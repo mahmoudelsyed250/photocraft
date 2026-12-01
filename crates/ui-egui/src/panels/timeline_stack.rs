@@ -1,0 +1,1084 @@
+//! Hybrid multi-layer timeline helpers: compact single-row stack badges (`3L`/`20L`), Frame
+//! Cross-Section Popover, hierarchical Layer Folders (`F.1`), optional pinned 2D Camera row (`F.2`),
+//! and On-Demand Multi-Track Stack View (`All` / `At Current Frame`) with 2D sticky headers and
+//! 2D virtualization.
+
+use std::collections::BTreeSet;
+
+use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use photocraft_doc::{CelId, CelKind, Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, Timeline, VideoData};
+use serde_json::{Value, json};
+
+use crate::PhotocraftApp;
+use crate::panels::timeline_audio::{AUDIO_ROW_H, AudioMenuResult, paint_audio_stack_header, paint_audio_track_row};
+use crate::panels::timeline_camera::{CAMERA_ROW_H, CameraMenuResult, paint_camera_stack_header, paint_camera_track_row};
+use crate::theme::Tokens;
+use crate::timeline_ui::{
+    CELL_H, MAX_CELL_PITCH, MIN_CELL_PITCH, StripActions, StripDrag, TimelineViewMode, clamp_pitch, expand_draw_bounds, finish_or_click_cell,
+    is_contiguous, kind_fill, show_cell_context_menu, start_cell_drag, update_cell_drag,
+};
+
+const RULER_H: f32 = 18.0;
+const ROW_H: f32 = 26.0;
+const HEADER_W_FULL: f32 = 136.0;
+const HEADER_W_MINI: f32 = 28.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DrawnLayerInfo {
+    pub id: LayerId,
+    pub name: String,
+    pub visible: bool,
+    pub kind: CelKind,
+    pub cel_id: CelId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StackRowInfo {
+    pub id: LayerId,
+    pub name: String,
+    pub visible: bool,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub depth: usize,
+    pub collapsed: bool,
+    pub descendant_video_ids: Vec<LayerId>,
+}
+
+/// Lists layers (top-to-bottom matching Layers panel) that hold a non-empty cel at `frame`.
+pub(crate) fn drawn_layers_at_frame(doc: &Document, frame: usize) -> Vec<DrawnLayerInfo> {
+    let mut out = Vec::new();
+    for (_, _, layer) in doc.walk().into_iter().rev() {
+        let Some(video) = &layer.video else { continue };
+        let Some(cid) = video.cel_at(frame).filter(|c| !c.is_empty()) else { continue };
+        let kind = video.cel(cid).map_or(CelKind::Key, |c| c.kind);
+        out.push(DrawnLayerInfo {
+            id: layer.id,
+            name: layer.name.clone(),
+            visible: layer.visible,
+            kind,
+            cel_id: cid,
+        });
+    }
+    out
+}
+
+/// Collects all descendant animation layer IDs inside `group_id` (bounded by `MAX_GROUP_DEPTH`).
+pub(crate) fn group_descendant_video_ids(doc: &Document, group_id: LayerId) -> Vec<LayerId> {
+    let mut out = Vec::new();
+    let Some(root) = doc.layer(group_id) else { return out };
+    let LayerContent::Group(g) = &root.content else { return out };
+    let mut stack: Vec<(&Layer, usize)> = g.children.iter().rev().map(|c| (c, 0usize)).collect();
+    while let Some((layer, depth)) = stack.pop() {
+        if layer.video.is_some() {
+            out.push(layer.id);
+        }
+        if depth < MAX_GROUP_DEPTH
+            && let LayerContent::Group(child_group) = &layer.content
+        {
+            for child in child_group.children.iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Counts how many video layers in `video_ids` hold a non-empty cel at `frame`.
+pub(crate) fn group_drawn_count_at(doc: &Document, video_ids: &[LayerId], frame: usize) -> usize {
+    let mut count = 0usize;
+    for &vid in video_ids {
+        if doc
+            .layer(vid)
+            .and_then(|l| l.video.as_ref())
+            .and_then(|v| v.cel_at(frame))
+            .is_some_and(|c| !c.is_empty())
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn layer_drawn_at(doc: &Document, id: LayerId, frame: usize) -> bool {
+    doc.layer(id)
+        .and_then(|l| l.video.as_ref())
+        .and_then(|v| v.cel_at(frame))
+        .is_some_and(|c| !c.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_tree_rows(
+    doc: &Document,
+    layers: &[Layer],
+    depth: usize,
+    active_layer: Option<LayerId>,
+    cur_frame: usize,
+    mode: TimelineViewMode,
+    include_static: bool,
+    collapsed_groups: &BTreeSet<u64>,
+    out: &mut Vec<StackRowInfo>,
+) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    for layer in layers.iter().rev() {
+        if let LayerContent::Group(g) = &layer.content {
+            let desc_videos = group_descendant_video_ids(doc, layer.id);
+            let keep = match mode {
+                TimelineViewMode::SingleRow | TimelineViewMode::StackAll => !desc_videos.is_empty() || include_static || active_layer == Some(layer.id),
+                TimelineViewMode::StackAtFrame => {
+                    active_layer == Some(layer.id)
+                        || desc_videos.iter().any(|&vid| active_layer == Some(vid) || layer_drawn_at(doc, vid, cur_frame))
+                }
+            };
+            if !keep {
+                continue;
+            }
+            let collapsed = collapsed_groups.contains(&layer.id.0);
+            out.push(StackRowInfo {
+                id: layer.id,
+                name: layer.name.clone(),
+                visible: layer.visible,
+                is_video: false,
+                is_group: true,
+                depth,
+                collapsed,
+                descendant_video_ids: desc_videos,
+            });
+            if !collapsed {
+                collect_tree_rows(doc, &g.children, depth + 1, active_layer, cur_frame, mode, include_static, collapsed_groups, out);
+            }
+            continue;
+        }
+
+        let Some(video) = &layer.video else {
+            if include_static || active_layer == Some(layer.id) {
+                out.push(StackRowInfo {
+                    id: layer.id,
+                    name: layer.name.clone(),
+                    visible: layer.visible,
+                    is_video: false,
+                    is_group: false,
+                    depth,
+                    collapsed: false,
+                    descendant_video_ids: Vec::new(),
+                });
+            }
+            continue;
+        };
+        let keep = match mode {
+            TimelineViewMode::SingleRow | TimelineViewMode::StackAll => true,
+            TimelineViewMode::StackAtFrame => video.cel_at(cur_frame).is_some_and(|c| !c.is_empty()) || active_layer == Some(layer.id),
+        };
+        if keep {
+            out.push(StackRowInfo {
+                id: layer.id,
+                name: layer.name.clone(),
+                visible: layer.visible,
+                is_video: true,
+                is_group: false,
+                depth,
+                collapsed: false,
+                descendant_video_ids: Vec::new(),
+            });
+        }
+    }
+}
+
+/// Computes the hierarchical ordered rows visible in `StackAll` or `StackAtFrame` view modes.
+pub(crate) fn stack_visible_layers(
+    doc: &Document,
+    active_layer: Option<LayerId>,
+    cur_frame: usize,
+    mode: TimelineViewMode,
+    include_static: bool,
+    collapsed_groups: &BTreeSet<u64>,
+) -> Vec<StackRowInfo> {
+    let mut out = Vec::new();
+    collect_tree_rows(doc, &doc.layers, 0, active_layer, cur_frame, mode, include_static, collapsed_groups, &mut out);
+    out
+}
+
+/// Formats a compact hover summary of layers drawn on `frame`.
+pub(crate) fn stack_tooltip_summary(doc: &Document, frame: usize) -> Option<String> {
+    let drawn = drawn_layers_at_frame(doc, frame);
+    if drawn.len() < 2 {
+        return None;
+    }
+    let names: Vec<String> = drawn.iter().take(5).map(|d| d.name.clone()).collect();
+    let extra = if drawn.len() > 5 { format!(" +{} more", drawn.len() - 5) } else { String::new() };
+    Some(format!("{} layers: {}{}", drawn.len(), names.join(", "), extra))
+}
+
+/// Paints constant-size stack indicators (`2px` bottom bar + `3L`/`20L` pill) ONLY for visible
+/// cells in Single-Row mode, and opens the Cross-Section Popover when clicked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_single_row_stack_badges(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    doc: &Document,
+    strip_rect: Rect,
+    p: f32,
+    first_vis: usize,
+    last_vis: usize,
+    out: &mut StripActions,
+) {
+    for at in first_vis..=last_vis {
+        let drawn = drawn_layers_at_frame(doc, at);
+        if drawn.len() < 2 {
+            continue;
+        }
+        let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
+        let bar = Rect::from_min_max(pos2(cell_rect.left() + 2.0, cell_rect.bottom() - 3.5), pos2(cell_rect.right() - 2.0, cell_rect.bottom() - 1.5));
+        ui.painter().rect_filled(bar, egui::CornerRadius::from(1.0), t.accent_text);
+
+        let badge_text = format!("{}L", drawn.len());
+        let badge_w = (badge_text.len() as f32 * 5.8 + 5.0).clamp(16.0, (p - 2.0).max(16.0));
+        let badge_rect = Rect::from_min_size(pos2(cell_rect.right() - badge_w - 1.0, cell_rect.top() + 14.5), vec2(badge_w, 11.5));
+        let resp = ui.interact(badge_rect, ui.make_persistent_id(("tl-stack-pill", at)), Sense::click());
+        let fill = if resp.hovered() { t.accent_soft } else { t.card };
+        ui.painter().rect_filled(badge_rect, egui::CornerRadius::from(2.0), fill);
+        ui.painter().rect_stroke(badge_rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.accent_border), StrokeKind::Inside);
+        ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER, &badge_text, egui::FontId::monospace(8.5), t.accent_text);
+        if let Some(summary) = stack_tooltip_summary(doc, at) {
+            let resp = resp.on_hover_text(format!("{summary} (click to inspect & switch layer)"));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Inspect frame {} stack", at + 1)));
+            if resp.clicked() {
+                out.stop = true;
+                out.open_popover = Some(Some(at));
+            }
+        }
+    }
+}
+
+/// Lightweight scrollable popover listing only layers drawn at `TimelineUi::popover_frame`.
+pub(crate) fn cross_section_popover(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !app.ui.timeline.open || app.ui.timeline.view_mode != TimelineViewMode::SingleRow {
+        return;
+    }
+    let Some(frame) = app.ui.timeline.popover_frame else { return };
+    let Some((drawn, active_id, cur_frame)) = app.session.active().and_then(|st| {
+        let t = st.doc.timeline.as_ref()?;
+        let clamped = frame.min(t.duration.saturating_sub(1));
+        Some((drawn_layers_at_frame(&st.doc, clamped), st.active_layer, clamped))
+    }) else {
+        app.ui.timeline.popover_frame = None;
+        return;
+    };
+
+    let t = Tokens::get(ctx);
+    let mut actions: Vec<(&'static str, Value)> = Vec::new();
+    let mut close = false;
+    let frame_chrome = egui::Frame::NONE
+        .fill(t.card)
+        .stroke(Stroke::new(1.0, t.accent_border))
+        .corner_radius(egui::CornerRadius::same(t.radius_lg as u8))
+        .shadow(egui::Shadow { offset: [0, 8], blur: 22, spread: 0, color: t.shadow })
+        .inner_margin(egui::Margin::same(8));
+    let default_anchor = app
+        .ui
+        .timeline
+        .last_strip_rect
+        .map_or_else(|| pos2(80.0, 220.0), |r| pos2(r.left() + 24.0, (r.top() - 180.0).max(24.0)));
+
+    egui::Window::new(format!("Frame {} Layers", cur_frame + 1))
+        .id(egui::Id::unique("timeline-cross-section"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .frame(frame_chrome)
+        .default_pos(default_anchor)
+        .show(ctx, |ui| {
+            ui.set_width(240.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Frame {} Layers ({})", cur_frame + 1, drawn.len())).strong().color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::icons::button(ui, "x", 18.0, false, tl!("Close Frame Layers")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            if drawn.is_empty() {
+                ui.weak(tl!("No drawn cels on this frame."));
+            } else {
+                egui::ScrollArea::vertical().id_salt("timeline-cross-section-scroll").max_height(210.0).show(ui, |ui| {
+                    for item in &drawn {
+                        cross_section_row(ui, &t, item, active_id == Some(item.id), cur_frame, &mut actions, &mut close);
+                    }
+                });
+            }
+        });
+
+    if !actions.is_empty() {
+        app.ui.timeline.playing = false;
+        for (cmd, params) in actions {
+            let _ = app.run(cmd, params);
+        }
+    }
+    if close {
+        app.ui.timeline.popover_frame = None;
+    }
+}
+
+fn cross_section_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    item: &DrawnLayerInfo,
+    is_active: bool,
+    cur_frame: usize,
+    actions: &mut Vec<(&'static str, Value)>,
+    close: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        let eye_icon = if item.visible { "eye" } else { "eye-off" };
+        let eye_label = format!("Toggle visibility {}", item.name);
+        if crate::icons::button(ui, eye_icon, 18.0, item.visible, &eye_label).clicked() {
+            actions.push(("layer.setProps", json!({ "layer": item.id.0, "visible": !item.visible })));
+        }
+        let kind_tag = match item.kind {
+            CelKind::Key => "K",
+            CelKind::Breakdown => "B",
+            CelKind::InBetween => "I",
+        };
+        let label = format!("{} [{kind_tag}]", item.name);
+        let fill = if is_active { t.accent_soft } else { t.field };
+        let stroke = if is_active { Stroke::new(1.0, t.accent) } else { Stroke::new(1.0, t.field_border) };
+        let btn = egui::Button::new(RichText::new(label).color(if is_active { t.accent_text } else { t.text }))
+            .fill(fill)
+            .stroke(stroke)
+            .min_size(vec2(ui.available_width().max(60.0), 20.0));
+        if ui.add(btn).clicked() {
+            actions.push(("timeline.setFrame", json!({ "frame": cur_frame })));
+            actions.push(("layer.select", json!({ "layer": item.id.0 })));
+            *close = true;
+        }
+    });
+}
+
+/// Paints the virtualized summary exposure cells for a folder row over `first_vis..=last_vis`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_group_summary_cells(
+    painter: &egui::Painter,
+    t: &Tokens,
+    doc: &Document,
+    row_rect: Rect,
+    p: f32,
+    video_ids: &[LayerId],
+    collapsed: bool,
+    is_active: bool,
+    first_vis: usize,
+    last_vis: usize,
+    cur: usize,
+) {
+    let row_h = row_rect.height();
+    for f in first_vis..=last_vis {
+        let count = group_drawn_count_at(doc, video_ids, f);
+        let slot_rect = Rect::from_min_size(pos2(row_rect.left() + f as f32 * p, row_rect.top()), vec2(p, row_h)).shrink2(vec2(1.0, 2.5));
+        if count == 0 {
+            painter.rect_filled(slot_rect, egui::CornerRadius::from(2.0), t.chrome);
+        } else {
+            let fill = if collapsed || is_active { t.accent_soft } else { t.card };
+            let stroke = if is_active { t.accent } else { t.accent_border };
+            painter.rect_filled(slot_rect, egui::CornerRadius::from(t.radius_sm), fill);
+            painter.rect_stroke(slot_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, stroke), StrokeKind::Inside);
+            if p >= 16.0 && collapsed {
+                painter.text(slot_rect.center(), egui::Align2::CENTER_CENTER, count.to_string(), egui::FontId::monospace(9.0), t.accent_text);
+            }
+        }
+        if f == cur && is_active {
+            painter.rect_stroke(slot_rect, egui::CornerRadius::from(2.0), Stroke::new(1.5, t.text), StrokeKind::Inside);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_stack_row_cells(
+    painter: &egui::Painter,
+    t: &Tokens,
+    doc: &Document,
+    row: &StackRowInfo,
+    row_rect: Rect,
+    p: f32,
+    video: Option<&VideoData>,
+    first_vis: usize,
+    last_vis: usize,
+    draw_start: usize,
+    draw_end: usize,
+    cur: usize,
+    is_active_row: bool,
+    selected_frames: &BTreeSet<usize>,
+    active_stretch: Option<(usize, i32)>,
+) {
+    if row.is_group {
+        paint_group_summary_cells(
+            painter,
+            t,
+            doc,
+            row_rect,
+            p,
+            &row.descendant_video_ids,
+            row.collapsed,
+            is_active_row,
+            first_vis,
+            last_vis,
+            cur,
+        );
+        return;
+    }
+    let Some(v) = video else {
+        let bar = row_rect.shrink2(vec2(2.0, 4.0));
+        painter.rect_filled(bar, egui::CornerRadius::from(t.radius_sm), t.card_border);
+        painter.text(bar.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "STATIC", egui::FontId::monospace(9.5), t.text_dim);
+        return;
+    };
+    let mut i = draw_start;
+    while i <= draw_end {
+        let cid = v.cel_at(i).unwrap_or(CelId::EMPTY);
+        if cid.is_empty() {
+            let slot_rect = Rect::from_min_size(pos2(row_rect.left() + i as f32 * p, row_rect.top()), vec2(p, ROW_H)).shrink2(vec2(1.0, 2.0));
+            painter.rect_filled(slot_rect, egui::CornerRadius::from(2.0), t.field);
+            if is_active_row && selected_frames.contains(&i) {
+                painter.rect_stroke(slot_rect, egui::CornerRadius::from(2.0), Stroke::new(1.5, t.accent_text), StrokeKind::Inside);
+            }
+            i += 1;
+        } else {
+            let head = i;
+            let mut tail = i;
+            while tail < draw_end && v.cel_at(tail + 1) == Some(cid) {
+                tail += 1;
+            }
+            let span = tail - head + 1;
+            let preview_span = match active_stretch {
+                Some((h, delta)) if is_active_row && h == head => (span as i32 + delta).max(1) as usize,
+                _ => span,
+            };
+            let bx0 = row_rect.left() + head as f32 * p;
+            let bw = preview_span as f32 * p;
+            let body_rect = Rect::from_min_size(pos2(bx0, row_rect.top()), vec2(bw, ROW_H)).shrink2(vec2(1.0, 2.0));
+            let kind = v.cel(cid).map_or(CelKind::Key, |c| c.kind);
+            let mut fill = kind_fill(t, kind);
+            if !is_active_row {
+                fill = fill.gamma_multiply(0.68);
+            }
+            painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), fill);
+            let any_sel = is_active_row && (head..=tail).any(|f| selected_frames.contains(&f));
+            let stroke = if any_sel {
+                Stroke::new(1.5, t.accent_text)
+            } else if is_active_row {
+                Stroke::new(1.0, t.accent)
+            } else {
+                Stroke::new(1.0, t.card_border)
+            };
+            painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+
+            if body_rect.width() >= 14.0 {
+                let text = if preview_span > 1 && body_rect.width() >= 38.0 {
+                    format!("#{} ({}f)", cid.0, preview_span)
+                } else {
+                    format!("#{}", cid.0)
+                };
+                let clip = body_rect.shrink2(vec2(4.0, 1.0));
+                painter.with_clip_rect(clip).text(pos2(clip.left(), clip.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::monospace(9.5), t.primary_text);
+            }
+            if is_active_row && p >= 14.0 && body_rect.width() >= 12.0 {
+                let gx1 = body_rect.right() - 2.0;
+                let gx0 = (gx1 - 6.0).max(body_rect.left() + 2.0);
+                let gy1 = body_rect.bottom() - 2.0;
+                let gy0 = (gy1 - 6.0).max(body_rect.top() + 2.0);
+                painter.add(egui::Shape::convex_polygon(vec![pos2(gx1, gy0), pos2(gx1, gy1), pos2(gx0, gy1)], t.primary_text, Stroke::NONE));
+            }
+            if (head..=tail).contains(&cur) && !is_active_row {
+                let cur_x = row_rect.left() + (cur as f32 + 0.5) * p;
+                painter.circle_filled(pos2(cur_x, body_rect.top() + 2.5), 1.5, t.primary_text);
+            }
+            i = tail + 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sticky_top_ruler(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tl: &Timeline,
+    ruler_rect: Rect,
+    scroll_x: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    out: &mut StripActions,
+) {
+    ui.painter().rect_filled(ruler_rect, egui::CornerRadius::ZERO, t.chrome);
+    let clipped = ui.painter().with_clip_rect(ruler_rect);
+    let content_x0 = ruler_rect.left() - scroll_x;
+    let first = (((ruler_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
+    let last = (((ruler_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
+    let work_start = tl.work_start.min(len - 1);
+    let work_end = tl.work_end.clamp(work_start + 1, len);
+
+    for f in first..=last {
+        let cell = Rect::from_min_size(pos2(content_x0 + f as f32 * p, ruler_rect.top()), vec2(p, RULER_H)).shrink2(vec2(0.5, 0.5));
+        let in_work = (work_start..work_end).contains(&f);
+        let fill = if f == cur { t.accent_soft } else if in_work { t.card } else { t.chrome };
+        clipped.rect_filled(cell, egui::CornerRadius::ZERO, fill);
+        if p >= 16.0 || f == 0 || (f + 1).is_multiple_of(5) || f == cur {
+            let fg = if f == cur { t.accent_text } else { t.text_dim };
+            clipped.text(cell.center(), egui::Align2::CENTER_CENTER, (f + 1).to_string(), egui::FontId::monospace(9.5), fg);
+        }
+    }
+    if work_start > 0 || work_end < len {
+        let wx0 = content_x0 + work_start as f32 * p;
+        let wx1 = content_x0 + work_end as f32 * p;
+        clipped.rect_filled(Rect::from_min_max(pos2(wx0, ruler_rect.top()), pos2(wx1, ruler_rect.top() + 2.0)), egui::CornerRadius::ZERO, t.accent_border);
+    }
+    ui.painter().line_segment([ruler_rect.left_bottom(), ruler_rect.right_bottom()], Stroke::new(1.0, t.card_border));
+
+    let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+    {
+        let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+        if target != cur {
+            out.stop = true;
+            out.scrubbed_frame = Some(target);
+            out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_left_header_row(
+    ui: &mut egui::Ui,
+    app: &PhotocraftApp,
+    t: &Tokens,
+    row_rect: Rect,
+    row: &StackRowInfo,
+    is_active: bool,
+    names_collapsed: bool,
+    out: &mut StripActions,
+) {
+    let bg = if is_active { t.accent_soft } else { t.card };
+    ui.painter().rect_filled(row_rect.shrink2(vec2(0.0, 0.5)), egui::CornerRadius::ZERO, bg);
+    if is_active {
+        ui.painter().rect_filled(Rect::from_min_size(row_rect.min, vec2(3.0, ROW_H)), egui::CornerRadius::ZERO, t.accent);
+    }
+
+    if names_collapsed {
+        if row.is_group {
+            let tog_rect = Rect::from_min_size(pos2(row_rect.left() + 5.0, row_rect.top() + 3.0), vec2(18.0, 20.0));
+            let tog_resp = ui.interact(tog_rect, ui.make_persistent_id(("tl-row-fold-mini", row.id.0)), Sense::click());
+            let icon = if row.collapsed { "chevron-right" } else { "chevron-down" };
+            crate::icons::paint(ui, tog_rect, icon, 12.0, t.icon);
+            let tog_resp = tog_resp.on_hover_text(if row.collapsed { tl!("Expand folder") } else { tl!("Collapse folder") });
+            tog_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle folder {}", row.name)));
+            if tog_resp.clicked() {
+                out.toggle_group_collapse = Some(row.id.0);
+            }
+            return;
+        }
+        let eye_rect = Rect::from_min_size(pos2(row_rect.left() + 5.0, row_rect.top() + 3.0), vec2(18.0, 20.0));
+        let eye_resp = ui.interact(eye_rect, ui.make_persistent_id(("tl-row-eye", row.id.0)), Sense::click());
+        crate::icons::paint(ui, eye_rect, if row.visible { "eye" } else { "eye-off" }, 12.0, if row.visible { t.icon } else { t.text_dim });
+        eye_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle visibility {}", row.name)));
+        if eye_resp.clicked() {
+            out.actions.push(("layer.setProps", json!({ "layer": row.id.0, "visible": !row.visible })));
+        }
+        return;
+    }
+
+    let eye_rect = Rect::from_min_size(pos2(row_rect.left() + 5.0, row_rect.top() + 3.0), vec2(16.0, 20.0));
+    let eye_resp = ui.interact(eye_rect, ui.make_persistent_id(("tl-row-eye", row.id.0)), Sense::click());
+    crate::icons::paint(ui, eye_rect, if row.visible { "eye" } else { "eye-off" }, 12.0, if row.visible { t.icon } else { t.text_dim });
+    let eye_resp = eye_resp.on_hover_text(format!("Toggle visibility: {}", row.name));
+    eye_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle visibility {}", row.name)));
+    if eye_resp.clicked() {
+        out.actions.push(("layer.setProps", json!({ "layer": row.id.0, "visible": !row.visible })));
+    }
+
+    let indent = (row.depth.min(4) as f32) * 10.0;
+    let mut text_left = eye_rect.right() + 3.0 + indent;
+    if row.is_group {
+        if !row.descendant_video_ids.is_empty() {
+            let all_muted = row.descendant_video_ids.iter().all(|id| app.ui.timeline.onion.muted_layers.contains(&id.0));
+            let dot_rect = Rect::from_min_size(pos2(text_left, row_rect.top() + 5.0), vec2(11.0, 16.0));
+            let dot_resp = ui.interact(dot_rect, ui.make_persistent_id(("tl-row-onion-grp", row.id.0)), Sense::click());
+            ui.painter().circle_filled(dot_rect.center(), 3.8, if all_muted { t.card_border } else { t.accent });
+            dot_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle folder onion skin {}", row.name)));
+            if dot_resp.clicked() {
+                out.toggle_group_onion_mute = Some(row.descendant_video_ids.iter().map(|id| id.0).collect());
+            }
+            text_left = dot_rect.right() + 2.0;
+        }
+        let fold_rect = Rect::from_min_size(pos2(text_left, row_rect.top() + 4.0), vec2(14.0, 18.0));
+        let fold_resp = ui.interact(fold_rect, ui.make_persistent_id(("tl-row-fold", row.id.0)), Sense::click());
+        crate::icons::paint(ui, fold_rect, if row.collapsed { "chevron-right" } else { "chevron-down" }, 11.0, t.icon);
+        fold_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle folder {}", row.name)));
+        if fold_resp.clicked() {
+            out.toggle_group_collapse = Some(row.id.0);
+        }
+        let ficon_rect = Rect::from_min_size(pos2(fold_rect.right() + 1.0, row_rect.top() + 4.0), vec2(14.0, 18.0));
+        crate::icons::paint(ui, ficon_rect, if row.collapsed { "folder" } else { "folder-open" }, 11.5, t.accent_text);
+        text_left = ficon_rect.right() + 3.0;
+    } else if row.is_video {
+        let muted = app.ui.timeline.onion.muted_layers.contains(&row.id.0);
+        let dot_rect = Rect::from_min_size(pos2(text_left, row_rect.top() + 5.0), vec2(11.0, 16.0));
+        let dot_resp = ui.interact(dot_rect, ui.make_persistent_id(("tl-row-onion", row.id.0)), Sense::click());
+        ui.painter().circle_filled(dot_rect.center(), 3.8, if muted { t.card_border } else { t.accent });
+        let dot_resp = dot_resp.on_hover_text(if muted { tl!("Enable onion skin on this layer") } else { tl!("Mute onion skin on this layer") });
+        dot_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle onion skin {}", row.name)));
+        if dot_resp.clicked() {
+            out.toggle_onion_mute = Some(row.id.0);
+        }
+        text_left = dot_rect.right() + 3.0;
+    }
+
+    let body_rect = Rect::from_min_max(pos2(text_left.min(row_rect.right() - 12.0), row_rect.top()), row_rect.max);
+    let sel_resp = ui.interact(body_rect, ui.make_persistent_id(("tl-row-sel", row.id.0)), Sense::click());
+    let name_col = if is_active { t.accent_text } else if row.visible { t.text } else { t.text_dim };
+    ui.painter().with_clip_rect(body_rect.shrink2(vec2(2.0, 0.0))).text(
+        pos2(body_rect.left() + 2.0, body_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &row.name,
+        egui::FontId::proportional(11.5),
+        name_col,
+    );
+    sel_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Select track {}", row.name)));
+    if sel_resp.clicked() && !is_active {
+        out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sticky_left_headers(
+    ui: &mut egui::Ui,
+    app: &PhotocraftApp,
+    t: &Tokens,
+    left_rect: Rect,
+    scroll_y: f32,
+    rows: &[StackRowInfo],
+    first_row: usize,
+    last_row: usize,
+    active_layer: Option<LayerId>,
+    names_collapsed: bool,
+    out: &mut StripActions,
+) {
+    ui.painter().rect_filled(left_rect, egui::CornerRadius::ZERO, t.chrome);
+    let content_y0 = left_rect.top() - scroll_y;
+    for row_idx in first_row..=last_row {
+        let Some(row) = rows.get(row_idx) else { continue };
+        let row_rect = Rect::from_min_size(pos2(left_rect.left(), content_y0 + row_idx as f32 * ROW_H), vec2(left_rect.width(), ROW_H));
+        if !row_rect.intersects(left_rect) {
+            continue;
+        }
+        render_left_header_row(ui, app, t, row_rect, row, active_layer == Some(row.id), names_collapsed, out);
+    }
+    ui.painter().line_segment([left_rect.right_top(), left_rect.right_bottom()], Stroke::new(1.0, t.card_border));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interact_group_summary_row(
+    ui: &mut egui::Ui,
+    row: &StackRowInfo,
+    row_rect: Rect,
+    grid_origin_x: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    active_layer: Option<LayerId>,
+    scrub_target: &mut Option<usize>,
+    out: &mut StripActions,
+) {
+    let resp = ui.interact(row_rect, ui.make_persistent_id(("tl-stack-group-row", row.id.0)), Sense::click_and_drag());
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+    {
+        let target = (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+        out.stop = true;
+        if active_layer != Some(row.id) && resp.clicked() {
+            out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
+        }
+        if target != cur {
+            *scrub_target = Some(target);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interact_stack_active_row(
+    ui: &mut egui::Ui,
+    row: &StackRowInfo,
+    row_rect: Rect,
+    grid_origin_x: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    first_vis: usize,
+    last_vis: usize,
+    active_layer: Option<LayerId>,
+    v: Option<&VideoData>,
+    work_cropped: bool,
+    has_clip: bool,
+    link_tracks: bool,
+    selected_frames: &mut BTreeSet<usize>,
+    selection_anchor: &mut Option<usize>,
+    strip_drag: &mut Option<StripDrag>,
+    context_frame: &mut Option<usize>,
+    scrub_target: &mut Option<usize>,
+    out: &mut StripActions,
+) {
+    if row.is_group {
+        interact_group_summary_row(ui, row, row_rect, grid_origin_x, p, len, cur, active_layer, scrub_target, out);
+        return;
+    }
+    let is_active_row = active_layer == Some(row.id);
+    let sel_sorted: Vec<usize> = selected_frames.iter().copied().collect();
+    let sel_contiguous = is_contiguous(selected_frames);
+    let range_from = selected_frames.first().copied();
+    let range_to = selected_frames.last().copied();
+    let sel_len = selected_frames.len();
+
+    for at in first_vis..=last_vis {
+        let cell_rect = Rect::from_min_size(pos2(grid_origin_x + at as f32 * p, row_rect.top()), vec2(p, ROW_H));
+        let resp = ui.interact(cell_rect, ui.make_persistent_id(("tl-stack-cell", row.id.0, at)), Sense::click_and_drag());
+        let access_name = format!("{} frame {}", row.name, at + 1);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access_name.clone()));
+
+        if !is_active_row {
+            if resp.clicked() {
+                out.stop = true;
+                if at != cur {
+                    out.actions.push(("timeline.setFrame", json!({ "frame": at })));
+                }
+                out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
+            }
+            continue;
+        }
+
+        let cid = v.and_then(|video| video.cel_at(at)).unwrap_or(CelId::EMPTY);
+        let is_block_tail = !cid.is_empty() && v.is_some_and(|video| at + 1 >= video.len() || video.cel_at(at + 1) != Some(cid));
+        let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + 2.0), cell_rect.max);
+        if is_block_tail && p >= 14.0 && resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| grip_rect.contains(pos))) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+
+        if resp.drag_started() {
+            start_cell_drag(
+                ui,
+                cell_rect,
+                grip_rect,
+                p,
+                at,
+                cur,
+                cid,
+                v,
+                is_block_tail,
+                sel_len,
+                sel_contiguous,
+                range_from,
+                range_to,
+                selected_frames,
+                selection_anchor,
+                strip_drag,
+            );
+        }
+        if resp.dragged() {
+            update_cell_drag(ui, cell_rect, row_rect, p, len, selected_frames, strip_drag, scrub_target);
+        }
+        finish_or_click_cell(ui, &resp, at, cur, selected_frames, selection_anchor, strip_drag, context_frame, false, link_tracks, out);
+
+        if v.is_some() {
+            let ctx_at = context_frame.unwrap_or(at);
+            let menu_frames = if sel_sorted.is_empty() { vec![ctx_at] } else { sel_sorted.clone() };
+            show_cell_context_menu(
+                &resp,
+                len,
+                ctx_at,
+                work_cropped,
+                &menu_frames,
+                has_clip,
+                sel_contiguous && sel_len >= 2,
+                sel_contiguous && sel_len >= 1,
+                range_from.unwrap_or(ctx_at),
+                range_to.unwrap_or(ctx_at),
+                link_tracks,
+                out,
+            );
+        }
+    }
+}
+
+fn handle_stack_wheel(
+    ui: &mut egui::Ui,
+    outer_rect: Rect,
+    ruler_rect: Rect,
+    grid_w: f32,
+    len: usize,
+    pitch: &mut f32,
+    stack_scroll: egui::Vec2,
+) -> Option<f32> {
+    if !ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| outer_rect.contains(pos))) {
+        return None;
+    }
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
+    let over_ruler = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| ruler_rect.contains(pos)));
+    if !ctrl && !shift && !over_ruler {
+        return None;
+    }
+    let wheel = ui.input_mut(|i| {
+        let mut total = 0.0f32;
+        for ev in &i.events {
+            if let egui::Event::MouseWheel { delta, .. } = ev {
+                total += delta.y + delta.x;
+            }
+        }
+        if total.abs() > 0.0 {
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+        total
+    });
+    if ctrl && wheel.abs() > 0.0 {
+        *pitch = (*pitch + wheel * 0.08).clamp(MIN_CELL_PITCH, MAX_CELL_PITCH);
+        return None;
+    }
+    if (shift || over_ruler) && wheel.abs() > 0.0 {
+        let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
+        return Some((stack_scroll.x - wheel).clamp(0.0, max_sx));
+    }
+    None
+}
+
+fn render_stack_corner(ui: &mut egui::Ui, t: &Tokens, corner_rect: Rect, names_collapsed: bool, count: usize, out: &mut StripActions) {
+    ui.painter().rect_filled(corner_rect, egui::CornerRadius::ZERO, t.chrome);
+    let collapse_tip = if names_collapsed { tl!("Expand track names") } else { tl!("Collapse track names") };
+    let btn_rect = Rect::from_min_size(corner_rect.min + vec2(3.0, 1.0), vec2(20.0, RULER_H - 2.0));
+    let resp = ui.interact(btn_rect, ui.make_persistent_id("tl-stack-collapse"), Sense::click()).on_hover_text(collapse_tip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Toggle track names")));
+    crate::icons::paint(ui, btn_rect, "panel-left", 11.0, if resp.hovered() { t.text } else { t.icon });
+    if resp.clicked() {
+        out.toggle_names_collapsed = true;
+    }
+    if !names_collapsed {
+        ui.painter().text(
+            pos2(corner_rect.right() - 6.0, corner_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{count}L"),
+            egui::FontId::monospace(9.5),
+            t.text_dim,
+        );
+    }
+    ui.painter().line_segment([corner_rect.left_bottom(), corner_rect.right_bottom()], Stroke::new(1.0, t.card_border));
+}
+
+/// Renders the On-Demand 2D Virtualized Multi-Track Stack View (`StackAll` / `StackAtFrame`)
+/// with a single pinned top frame ruler, optional 2D Camera row, and collapsible folder headers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multi_track_stack_view(
+    app: &PhotocraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tl: &Timeline,
+    pitch: &mut f32,
+    selected_frames: &mut BTreeSet<usize>,
+    selection_anchor: &mut Option<usize>,
+    strip_drag: &mut Option<StripDrag>,
+    context_frame: &mut Option<usize>,
+    last_strip_rect: &mut Option<Rect>,
+    last_scrolled_frame: &mut Option<usize>,
+    stack_scroll: &mut egui::Vec2,
+    audio_slip_drag: &mut Option<(f32, i32)>,
+    out: &mut StripActions,
+) {
+    let Some(st) = app.session.active() else { return };
+    let doc = &st.doc;
+    let len = tl.duration.max(1);
+    let cur = tl.current.min(len - 1);
+    selected_frames.retain(|&f| f < len);
+    *pitch = clamp_pitch(*pitch);
+    let has_clip = app.session.frame_clipboard.is_some();
+
+    let rows = stack_visible_layers(
+        doc,
+        st.active_layer,
+        cur,
+        app.ui.timeline.view_mode,
+        app.ui.timeline.stack_include_static,
+        &app.ui.timeline.collapsed_groups,
+    );
+    let row_count = rows.len().max(1);
+    let cam_h = if tl.camera.is_some() { CAMERA_ROW_H } else { 0.0 };
+    let audio_opt = doc.audio.as_ref().filter(|_| app.ui.timeline.audio_slip_open);
+    let audio_h = if audio_opt.is_some() { AUDIO_ROW_H } else { 0.0 };
+    let avail = ui.available_size();
+    let min_h = RULER_H + cam_h + audio_h + ROW_H * 1.5;
+    let alloc_h = if app.ui.timeline.docked_bottom {
+        avail.y.max(min_h)
+    } else {
+        let rows_fit = (row_count.clamp(1, 6) as f32 * ROW_H) + 12.0;
+        (RULER_H + cam_h + audio_h + rows_fit).clamp(min_h, 340.0)
+    };
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(avail.x.max(220.0), alloc_h), Sense::hover());
+
+    let names_collapsed = app.ui.timeline.stack_names_collapsed;
+    let header_w = (if names_collapsed { HEADER_W_MINI } else { HEADER_W_FULL }).min(outer_rect.width() * 0.42);
+    let corner_rect = Rect::from_min_size(outer_rect.min, vec2(header_w, RULER_H));
+    let ruler_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, outer_rect.top()), pos2(outer_rect.right(), outer_rect.top() + RULER_H));
+    let cam_left_rect = Rect::from_min_size(pos2(outer_rect.left(), outer_rect.top() + RULER_H), vec2(header_w, cam_h));
+    let cam_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, outer_rect.top() + RULER_H), vec2((outer_rect.width() - header_w).max(1.0), cam_h));
+    let aud_left_rect = Rect::from_min_size(pos2(outer_rect.left(), outer_rect.top() + RULER_H + cam_h), vec2(header_w, audio_h));
+    let aud_track_rect = Rect::from_min_size(
+        pos2(outer_rect.left() + header_w, outer_rect.top() + RULER_H + cam_h),
+        vec2((outer_rect.width() - header_w).max(1.0), audio_h),
+    );
+    let body_top = outer_rect.top() + RULER_H + cam_h + audio_h;
+    let left_rect = Rect::from_min_max(pos2(outer_rect.left(), body_top), pos2(outer_rect.left() + header_w, outer_rect.bottom()));
+    let grid_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, body_top), outer_rect.max);
+    *last_strip_rect = Some(grid_rect.union(ruler_rect));
+
+    let horiz_override = handle_stack_wheel(ui, outer_rect, ruler_rect, grid_rect.width(), len, pitch, *stack_scroll);
+    let p = *pitch;
+    let mut visible_rows = (0usize, row_count - 1);
+    let mut visible_frames = (0usize, (len - 1).min(64));
+    let mut scroll_now = *stack_scroll;
+    let mut scrub_target: Option<usize> = None;
+    let active_stretch = match *strip_drag {
+        Some(StripDrag::Stretch { head, delta, .. }) => Some((head, delta)),
+        _ => None,
+    };
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
+        let mut area = egui::ScrollArea::both().id_salt("timeline-stack-grid").auto_shrink([false, false]);
+        if let Some(hx) = horiz_override {
+            area = area.horizontal_scroll_offset(hx);
+        }
+        let scroll_out = area.show(ui, |ui| {
+            let vis = ui.clip_rect();
+            let content_w = (len as f32 * p).max(grid_rect.width().max(1.0));
+            let content_h = (row_count as f32 * ROW_H).max(grid_rect.height().max(ROW_H));
+            let (canvas_rect, _) = ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
+
+            if *last_scrolled_frame != Some(cur) && strip_drag.is_none() {
+                let ph_rect = Rect::from_min_size(pos2(canvas_rect.left() + cur as f32 * p, vis.top()), vec2(p, vis.height().min(ROW_H)));
+                if ph_rect.left() < vis.left() || ph_rect.right() > vis.right() {
+                    ui.scroll_to_rect(ph_rect, None);
+                }
+                *last_scrolled_frame = Some(cur);
+            }
+
+            let clipped = vis.intersect(canvas_rect);
+            let (first_vis, last_vis) = if clipped.width() > 0.0 {
+                (
+                    (((clipped.left() - canvas_rect.left()) / p).floor().max(0.0) as usize).min(len - 1),
+                    (((clipped.right() - canvas_rect.left()) / p).ceil().max(0.0) as usize).min(len - 1),
+                )
+            } else {
+                (0, (len - 1).min(64))
+            };
+            visible_frames = (first_vis, last_vis);
+            let (first_row, last_row) = if clipped.height() > 0.0 {
+                (
+                    (((clipped.top() - canvas_rect.top()) / ROW_H).floor().max(0.0) as usize).min(row_count - 1),
+                    (((clipped.bottom() - canvas_rect.top()) / ROW_H).ceil().max(0.0) as usize).min(row_count - 1),
+                )
+            } else {
+                (0, (row_count - 1).min(16))
+            };
+            visible_rows = (first_row, last_row);
+
+            for r_idx in first_row..=last_row {
+                let Some(row) = rows.get(r_idx) else { continue };
+                let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + r_idx as f32 * ROW_H), vec2(content_w, ROW_H));
+                let v = doc.layer(row.id).and_then(|l| l.video.as_ref());
+                let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
+                let is_active_row = st.active_layer == Some(row.id);
+                paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selected_frames, active_stretch);
+                interact_stack_active_row(
+                    ui,
+                    row,
+                    row_rect,
+                    canvas_rect.left(),
+                    p,
+                    len,
+                    cur,
+                    first_vis,
+                    last_vis,
+                    st.active_layer,
+                    v,
+                    tl.work_start > 0 || tl.work_end < tl.duration,
+                    has_clip,
+                    app.ui.timeline.link_tracks,
+                    selected_frames,
+                    selection_anchor,
+                    strip_drag,
+                    context_frame,
+                    &mut scrub_target,
+                    out,
+                );
+            }
+
+            if (first_vis..=last_vis).contains(&cur) {
+                let px = canvas_rect.left() + cur as f32 * p;
+                let rows_bottom = (canvas_rect.top() + row_count as f32 * ROW_H).min(canvas_rect.bottom());
+                let ph_beam = Rect::from_min_max(pos2(px, canvas_rect.top()), pos2(px + p, rows_bottom));
+                ui.painter().rect_stroke(ph_beam, egui::CornerRadius::ZERO, Stroke::new(1.5, t.text), StrokeKind::Inside);
+            }
+            if let Some(StripDrag::RangeMove { target, .. }) = *strip_drag {
+                let ix = canvas_rect.left() + target.min(len) as f32 * p;
+                let rows_bottom = (canvas_rect.top() + row_count as f32 * ROW_H).min(canvas_rect.bottom());
+                ui.painter().line_segment([pos2(ix, canvas_rect.top()), pos2(ix, rows_bottom)], Stroke::new(2.0, t.accent_text));
+            }
+        });
+        scroll_now = scroll_out.state.clamped_offset();
+    });
+    *stack_scroll = scroll_now;
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(corner_rect), |ui| {
+        render_stack_corner(ui, t, corner_rect, names_collapsed, rows.len(), out);
+    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(ruler_rect), |ui| {
+        paint_sticky_top_ruler(ui, t, tl, ruler_rect, scroll_now.x, p, len, cur, out);
+    });
+    if let Some(cam) = tl.camera.as_ref() {
+        let mut cam_res = CameraMenuResult::default();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cam_left_rect), |ui| {
+            paint_camera_stack_header(ui, t, cam_left_rect, cam, names_collapsed, &mut cam_res);
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cam_track_rect), |ui| {
+            let content_x0 = cam_track_rect.left() - scroll_now.x;
+            paint_camera_track_row(ui, t, cam, cam_track_rect, content_x0, p, visible_frames.0, visible_frames.1, len, cur, "stack", &mut cam_res);
+        });
+        if cam_res.stop {
+            out.stop = true;
+        }
+        if cam_res.scrubbed_frame.is_some() {
+            out.scrubbed_frame = cam_res.scrubbed_frame;
+        }
+        out.actions.extend(cam_res.actions);
+    }
+    if let Some(audio) = audio_opt {
+        let mut aud_res = AudioMenuResult::default();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(aud_left_rect), |ui| {
+            paint_audio_stack_header(ui, t, aud_left_rect, audio, tl, names_collapsed, &mut aud_res);
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(aud_track_rect), |ui| {
+            let content_x0 = aud_track_rect.left() - scroll_now.x;
+            paint_audio_track_row(ui, t, tl, audio, aud_track_rect, content_x0, p, len, cur, "stack", audio_slip_drag, false, &mut aud_res);
+        });
+        if aud_res.stop {
+            out.stop = true;
+        }
+        out.actions.extend(aud_res.actions);
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        render_sticky_left_headers(ui, app, t, left_rect, scroll_now.y, &rows, visible_rows.0, visible_rows.1, st.active_layer, names_collapsed, out);
+    });
+
+    if let Some(target) = scrub_target
+        && target != cur
+        && out.actions.is_empty()
+    {
+        out.stop = true;
+        out.scrubbed_frame = Some(target);
+        out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+    }
+}
