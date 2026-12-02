@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use photocraft_doc::Timeline;
+use photocraft_doc::{Document, FrameOverrides, Layer, Timeline};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -130,6 +130,50 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn retime_video_layers(doc: &mut Document, old_fps: f32, new_fps: f32, target_frames: usize, format: photocraft_color::PixelFormat) {
+    fn walk(layers: &mut [Layer], ratio: f64, target_frames: usize, format: photocraft_color::PixelFormat) {
+        for l in layers.iter_mut() {
+            if let Some(v) = &mut l.video {
+                let old_len = v.exposure.len();
+                if old_len == 0 {
+                    v.resize(target_frames, format);
+                } else {
+                    let mut new_exp = Vec::with_capacity(target_frames);
+                    let mut new_ov = FrameOverrides::default();
+                    for f_new in 0..target_frames {
+                        let f_old = (((f_new as f64) * ratio).floor() as usize).min(old_len - 1);
+                        new_exp.push(v.exposure[f_old]);
+                        if let Some(ov) = v.overrides.at(f_old) {
+                            new_ov.set(f_new, ov.clone());
+                        }
+                    }
+                    v.exposure = new_exp;
+                    v.overrides = new_ov;
+                    v.compact();
+                }
+            }
+            if let Some(ch) = l.children_mut() {
+                walk(ch, ratio, target_frames, format);
+            }
+        }
+    }
+    let ratio = f64::from(old_fps.max(1e-3)) / f64::from(new_fps.max(1e-3));
+    walk(&mut doc.layers, ratio, target_frames, format);
+}
+
+fn remap_audio_markers_for_fps(doc: &mut Document, old_fps: f32, new_fps: f32, length: usize) {
+    let Some(audio) = doc.audio.as_mut() else { return };
+    if audio.markers.is_empty() {
+        return;
+    }
+    let ratio = f64::from(new_fps.max(1e-3)) / f64::from(old_fps.max(1e-3));
+    let max_frame = length.saturating_sub(1) as f64;
+    for m in &mut audio.markers {
+        m.frame = (((m.frame as f64) * ratio).round().clamp(0.0, max_frame)) as usize;
+    }
+    audio.markers.sort_by(|a, b| a.frame.cmp(&b.frame).then_with(|| a.id.0.cmp(&b.id.0)));
+}
+
 /// `timeline.setScene`: the scene's length and frame rate. Unlike `timeline.setProps`, which
 /// changes the timeline alone, this one changes the scene: every video layer's frame count
 /// follows the new length, so a scene of 48 frames really has 48 frames to draw on (and a shorter
@@ -148,27 +192,62 @@ fn set_scene(s: &mut Session, p: &Value) -> Result<Value> {
         ),
     };
     let fps = fps_param("timeline.setScene", p)?;
+    let retime_drawings = match p.get("retimeDrawings") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(bad("timeline.setScene", format!("`retimeDrawings` must be true or false, got {v}"))),
+    };
     if frames.is_none() && fps.is_none() {
         return Err(EngineError::BadParams { cmd: "timeline.setScene".into(), msg: "need `frames` or `fps`".into() });
     }
     s.edit("Scene Settings", |doc, _active| {
-        let Some(t) = doc.timeline.as_mut() else {
-            return Err(EngineError::BadParams { cmd: "timeline.setScene".into(), msg: "no timeline (create one first)".into() });
+        let (old_fps, old_duration) = {
+            let Some(t) = doc.timeline.as_ref() else {
+                return Err(EngineError::BadParams { cmd: "timeline.setScene".into(), msg: "no timeline (create one first)".into() });
+            };
+            (t.fps.max(1e-3), t.duration.max(1))
         };
-        if let Some(fps) = fps {
-            t.fps = fps;
+        let new_fps = fps.unwrap_or(old_fps);
+        let fps_changed = (new_fps - old_fps).abs() > 1e-4;
+        let target_frames = if let Some(d) = frames {
+            d
+        } else if retime_drawings && fps_changed {
+            ((old_duration as f64) * (f64::from(new_fps) / f64::from(old_fps)))
+                .round()
+                .clamp(1.0, max_frames as f64) as usize
+        } else {
+            old_duration
+        };
+
+        if retime_drawings && fps_changed {
+            crate::video_cmds::store(doc);
         }
-        if let Some(d) = frames {
-            // A work area that reached the old end follows the new one, as in `set_props`.
-            if t.work_end >= t.duration {
-                t.work_end = d;
+        if let Some(t) = doc.timeline.as_mut() {
+            t.fps = new_fps;
+            if retime_drawings && fps_changed {
+                let scale = f64::from(new_fps) / f64::from(old_fps);
+                t.current = (((t.current as f64) * scale).round().clamp(0.0, target_frames.saturating_sub(1) as f64)) as usize;
+                t.work_start = (((t.work_start as f64) * scale).round().clamp(0.0, target_frames.saturating_sub(1) as f64)) as usize;
+                if t.work_end >= old_duration {
+                    t.work_end = target_frames;
+                } else {
+                    t.work_end = (((t.work_end as f64) * scale).round().clamp(1.0, target_frames as f64)) as usize;
+                }
+            } else if t.work_end >= t.duration {
+                // A work area that reached the old end follows the new one, as in `set_props`.
+                t.work_end = target_frames;
             }
-            t.duration = d;
+            t.duration = target_frames;
         }
-        // The layers that draw in the scene follow its length.
         let length = doc.timeline.as_ref().map_or(1, |t| t.duration);
         let format = doc.pixel_format();
+        if retime_drawings && fps_changed {
+            retime_video_layers(doc, old_fps, new_fps, length, format);
+        }
         crate::video_cmds::resize_layers(doc, length, format);
+        if fps_changed {
+            remap_audio_markers_for_fps(doc, old_fps, new_fps, length);
+        }
         if let Some(t) = doc.timeline.as_mut() {
             t.clamp();
         }
@@ -220,7 +299,7 @@ pub fn specs() -> Vec<CommandSpec> {
             run: |s, _| step(s, -1),
         },
         spec!("timeline.setProps", "Timeline Settings", r#"{fps?, duration?, workStart?, workEnd?} → {timeline}"#, has_timeline, |s, p| set_props(s, p)),
-        spec!("timeline.setScene", "Scene Settings", r#"{frames?, fps?} → {timeline}"#, has_timeline, |s, p| set_scene(s, p)),
+        spec!("timeline.setScene", "Scene Settings", r#"{frames?, fps?, retimeDrawings?:false} → {timeline}"#, has_timeline, |s, p| set_scene(s, p)),
         spec!("timeline.info", "Timeline Info", "{} → {timeline}", has_doc, |s, _| info(s)),
     ]
 }
@@ -381,5 +460,66 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
         assert!(s.execute("timeline.setFrame", json!({"frame": 1})).is_err());
+    }
+
+    #[test]
+    fn set_scene_fps_keeps_audio_seconds_remaps_markers_and_retimes_only_when_requested() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        s.execute("layer.new.layer", json!({"name": "Anim"})).unwrap();
+        let lid = s.active().unwrap().active_layer.unwrap();
+
+        // Draw distinct cels at frame 0 (red) and frame 8 (blue).
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 8})).unwrap();
+        s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        // Attach audio clip at 0.5s and marker at frame 12 (0.5s @ 24fps).
+        let audio = photocraft_doc::AudioTimeline::from_f32_samples("vox.wav", &vec![0.25f32; 8000], 8000, 1).unwrap();
+        {
+            let st = s.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            let mut a = audio;
+            a.tracks[0].clips[0].timeline_start_sec = 0.5;
+            doc.audio = Some(a);
+            st.doc = Arc::new(doc);
+        }
+        s.execute("animation.audio.addMarker", json!({"frame": 12, "label": "كلمة"})).unwrap();
+
+        // 1) Default FPS change (24 -> 12, retimeDrawings omitted / false):
+        // drawings stay at frame 0 & 8, audio clip stays at 0.5s, marker remaps 12 -> 6!
+        s.execute("timeline.setScene", json!({"fps": 12.0})).unwrap();
+        let st = s.active().unwrap();
+        assert_eq!(st.doc.timeline.as_ref().unwrap().duration, 24);
+        assert_eq!(st.doc.audio.as_ref().unwrap().primary_clip().unwrap().timeline_start_sec, 0.5);
+        assert_eq!(st.doc.audio.as_ref().unwrap().markers[0].frame, 6);
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert!(!v.cel_at(8).unwrap().is_empty());
+        assert!(v.cel_at(4).unwrap().is_empty());
+
+        // Undo back to 24fps @ 24 frames, marker back at 12.
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().markers[0].frame, 12);
+
+        // 2) Explicit retimeDrawings: true (24 -> 12): duration becomes 12, frame 8 drawing moves to frame 4!
+        s.execute("timeline.setScene", json!({"fps": 12.0, "retimeDrawings": true})).unwrap();
+        let st = s.active().unwrap();
+        assert_eq!(st.doc.timeline.as_ref().unwrap().duration, 12);
+        assert_eq!(st.doc.audio.as_ref().unwrap().primary_clip().unwrap().timeline_start_sec, 0.5);
+        assert_eq!(st.doc.audio.as_ref().unwrap().markers[0].frame, 6);
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert!(!v.cel_at(4).unwrap().is_empty(), "frame 8 @ 24fps maps to frame 4 @ 12fps");
+
+        // Undo restores original 24 frames, marker 12, and drawing at frame 8 in 1 step.
+        assert!(s.undo());
+        let st = s.active().unwrap();
+        assert_eq!(st.doc.timeline.as_ref().unwrap().duration, 24);
+        assert_eq!(st.doc.audio.as_ref().unwrap().markers[0].frame, 12);
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert!(!v.cel_at(8).unwrap().is_empty());
+        assert!(v.cel_at(4).unwrap().is_empty());
     }
 }

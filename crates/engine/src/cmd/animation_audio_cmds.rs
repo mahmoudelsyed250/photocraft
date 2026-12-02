@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use photocraft_doc::{
-    AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioTimeline, AudioTrack, AudioTrackId, Document, FadeCurve, Timeline,
+    AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioMarker, AudioMarkerId, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, Document,
+    FadeCurve, Timeline,
 };
 use serde_json::{Value, json};
 
@@ -443,7 +444,7 @@ fn remove_audio(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(audio) = doc.audio.as_mut() {
                 audio.tracks.retain(|t| t.id != tid);
                 audio.prune_unused_assets();
-                if audio.is_empty() {
+                if audio.is_empty() && audio.markers.is_empty() {
                     doc.audio = None;
                 }
             }
@@ -1070,9 +1071,216 @@ fn delete_clips(s: &mut Session, p: &Value) -> Result<Value> {
     info(s)
 }
 
+fn opt_marker_kind(cmd: &str, p: &Value) -> Result<Option<AudioMarkerKind>> {
+    let Some(v) = p.get("kind").filter(|v| !v.is_null()) else { return Ok(None) };
+    match v.as_str() {
+        Some("beat") => Ok(Some(AudioMarkerKind::Beat)),
+        Some("dialogue") => Ok(Some(AudioMarkerKind::Dialogue)),
+        Some("cue") => Ok(Some(AudioMarkerKind::Cue)),
+        Some("note") => Ok(Some(AudioMarkerKind::Note)),
+        _ => Err(bad(cmd, format!("`kind` must be beat, dialogue, cue, or note, got {v}"))),
+    }
+}
+
+fn marker_kind_str(kind: AudioMarkerKind) -> &'static str {
+    match kind {
+        AudioMarkerKind::Beat => "beat",
+        AudioMarkerKind::Dialogue => "dialogue",
+        AudioMarkerKind::Cue => "cue",
+        AudioMarkerKind::Note => "note",
+    }
+}
+
+fn opt_marker_text(cmd: &str, p: &Value, key: &str, max_chars: usize) -> Result<Option<String>> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(raw) = v.as_str() else {
+        return Err(bad(cmd, format!("`{key}` must be a string")));
+    };
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > max_chars {
+        return Err(bad(cmd, format!("`{key}` must be at most {max_chars} characters")));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn sort_markers(audio: &mut AudioTimeline) {
+    audio.markers.sort_by(|a, b| a.frame.cmp(&b.frame).then_with(|| a.id.0.cmp(&b.id.0)));
+}
+
+fn marker_to_json(m: &AudioMarker) -> Value {
+    json!({
+        "id": m.id.0,
+        "frame": m.frame,
+        "label": m.label,
+        "note": m.note,
+        "color": m.color,
+        "kind": marker_kind_str(m.kind),
+    })
+}
+
+fn default_marker_color(kind: AudioMarkerKind) -> [u8; 4] {
+    match kind {
+        AudioMarkerKind::Beat => [242, 184, 75, 255],
+        AudioMarkerKind::Dialogue => [76, 154, 248, 255],
+        AudioMarkerKind::Cue => [68, 198, 134, 255],
+        AudioMarkerKind::Note => [186, 114, 242, 255],
+    }
+}
+
+fn navigate_to_frame(s: &mut Session, target: usize) -> Result<()> {
+    let st = s.active_mut().ok_or(EngineError::NoDocument)?;
+    let generation = photocraft_raster::spill::read_error_generation();
+    let mut doc = (*st.doc).clone();
+    crate::video_cmds::store(&mut doc);
+    if let Some(t) = &mut doc.timeline {
+        t.current = target;
+        t.clamp();
+    }
+    crate::video_cmds::sync(&mut doc);
+    photocraft_raster::spill::check_since(generation).and_then(|()| doc.scratch_health()).map_err(EngineError::Other)?;
+    let before = st.doc.clone();
+    st.doc = Arc::new(doc);
+    st.revision += 1;
+    st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
+    Ok(())
+}
+
+fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.addMarker";
+    let frame_opt = opt_usize(CMD, p, "frame")?;
+    let label_opt = opt_marker_text(CMD, p, "label", 128)?;
+    let note_opt = opt_marker_text(CMD, p, "note", 512)?;
+    let color_opt = opt_color(CMD, p)?;
+    let kind = opt_marker_kind(CMD, p)?.unwrap_or(AudioMarkerKind::Dialogue);
+    let mut created = AudioMarker::default();
+
+    s.edit("Add Audio Marker", |doc, _| {
+        let Some(tl) = doc.timeline.as_ref() else {
+            return Err(bad(CMD, "no timeline (create one first)"));
+        };
+        let max_frame = tl.duration.saturating_sub(1);
+        let frame = frame_opt.unwrap_or(tl.current).min(max_frame);
+        let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
+        let id = AudioMarkerId(audio.alloc_id());
+        let label = label_opt.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Marker {}", audio.markers.len() + 1));
+        let marker = AudioMarker {
+            id,
+            frame,
+            label,
+            note: note_opt.unwrap_or_default(),
+            color: color_opt.unwrap_or_else(|| default_marker_color(kind)),
+            kind,
+        };
+        created = marker.clone();
+        audio.markers.push(marker);
+        sort_markers(audio);
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("markerId".into(), json!(created.id.0));
+        obj.insert("marker".into(), marker_to_json(&created));
+    }
+    Ok(reply)
+}
+
+fn edit_marker(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.editMarker";
+    let marker_id = opt_u64(CMD, p, "markerId")?.map(AudioMarkerId).ok_or_else(|| bad(CMD, "need `markerId`"))?;
+    let frame_opt = opt_usize(CMD, p, "frame")?;
+    let label_opt = opt_marker_text(CMD, p, "label", 128)?;
+    let note_opt = opt_marker_text(CMD, p, "note", 512)?;
+    let color_opt = opt_color(CMD, p)?;
+    let kind_opt = opt_marker_kind(CMD, p)?;
+    if frame_opt.is_none() && label_opt.is_none() && note_opt.is_none() && color_opt.is_none() && kind_opt.is_none() {
+        return Err(bad(CMD, "need at least one marker field to update"));
+    }
+    let mut updated = AudioMarker::default();
+
+    s.edit("Edit Audio Marker", |doc, _| {
+        let max_frame = doc.timeline.as_ref().map_or(0, |t| t.duration.saturating_sub(1));
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio markers"))?;
+        let Some(marker) = audio.markers.iter_mut().find(|m| m.id == marker_id) else {
+            return Err(bad(CMD, format!("audio marker {} not found", marker_id.0)));
+        };
+        if let Some(f) = frame_opt {
+            marker.frame = f.min(max_frame);
+        }
+        if let Some(label) = label_opt {
+            marker.label = label;
+        }
+        if let Some(note) = note_opt {
+            marker.note = note;
+        }
+        if let Some(col) = color_opt {
+            marker.color = col;
+        }
+        if let Some(kind) = kind_opt {
+            marker.kind = kind;
+        }
+        updated = marker.clone();
+        sort_markers(audio);
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("marker".into(), marker_to_json(&updated));
+    }
+    Ok(reply)
+}
+
+fn delete_marker(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.deleteMarker";
+    let marker_id = opt_u64(CMD, p, "markerId")?.map(AudioMarkerId).ok_or_else(|| bad(CMD, "need `markerId`"))?;
+    let exists = s.active().is_some_and(|st| st.doc.audio.as_ref().is_some_and(|a| a.markers.iter().any(|m| m.id == marker_id)));
+    if !exists {
+        return Err(bad(CMD, format!("audio marker {} not found", marker_id.0)));
+    }
+    s.edit("Delete Audio Marker", |doc, _| {
+        if let Some(audio) = doc.audio.as_mut() {
+            audio.markers.retain(|m| m.id != marker_id);
+        }
+        Ok(())
+    })?;
+    info(s)
+}
+
+fn jump_marker(s: &mut Session, forward: bool) -> Result<Value> {
+    let (cur, target_marker) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad("animation.audio.jumpMarker", "no timeline (create one first)"))?;
+        let max_f = tl.duration.saturating_sub(1);
+        let cur = tl.current.min(max_f);
+        let found = st.doc.audio.as_ref().and_then(|audio| {
+            if forward {
+                audio.markers.iter().filter(|m| m.frame.min(max_f) > cur).min_by_key(|m| (m.frame, m.id.0)).cloned()
+            } else {
+                audio.markers.iter().filter(|m| m.frame.min(max_f) < cur).max_by_key(|m| (m.frame, m.id.0)).cloned()
+            }
+        });
+        (cur, found)
+    };
+    if let Some(m) = target_marker {
+        let target = m.frame;
+        navigate_to_frame(s, target)?;
+        let actual = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(target, |t| t.current);
+        Ok(json!({ "frame": actual, "marker": marker_to_json(&m) }))
+    } else {
+        Ok(json!({ "frame": cur, "marker": Value::Null }))
+    }
+}
+
 fn info(s: &Session) -> Result<Value> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let offset = st.doc.timeline.as_ref().map_or(0, |t| t.audio_offset);
+    let marker_list: Vec<Value> = st
+        .doc
+        .audio
+        .as_ref()
+        .map(|a| a.markers.iter().map(marker_to_json).collect())
+        .unwrap_or_default();
     Ok(match &st.doc.audio {
         Some(a) if !a.is_empty() => {
             let primary = a.primary_track();
@@ -1129,10 +1337,11 @@ fn info(s: &Session) -> Result<Value> {
                     "trackCount": a.tracks.len(),
                     "tracks": tracks_json,
                     "markers": a.markers.len(),
+                    "markerList": marker_list,
                 }
             })
         }
-        _ => json!({ "audio": null }),
+        _ => json!({ "audio": null, "markerList": marker_list }),
     })
 }
 
@@ -1210,6 +1419,50 @@ pub fn specs() -> Vec<CommandSpec> {
             has_audio,
             |s, p| delete_clips(s, p)
         ),
+        CommandSpec {
+            id: "animation.audio.addMarker",
+            label: "Add Audio Marker",
+            menu: &[],
+            shortcut: Some("Alt+M"),
+            params: r#"{frame?:usize, label?:str, note?:str, color?:[u8;4], kind?:"beat"|"dialogue"|"cue"|"note"} → {audio, markerId, marker}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: |s, p| add_marker(s, p),
+        },
+        spec!(
+            "animation.audio.editMarker",
+            "Edit Audio Marker",
+            r#"{markerId:u64, frame?:usize, label?:str, note?:str, color?:[u8;4], kind?:str} → {audio, marker}"#,
+            has_timeline,
+            |s, p| edit_marker(s, p)
+        ),
+        spec!(
+            "animation.audio.deleteMarker",
+            "Delete Audio Marker",
+            r#"{markerId:u64} → {audio}"#,
+            has_timeline,
+            |s, p| delete_marker(s, p)
+        ),
+        CommandSpec {
+            id: "animation.audio.prevMarker",
+            label: "Previous Audio Marker",
+            menu: &[],
+            shortcut: Some("Ctrl+Alt+PageUp"),
+            params: "{} → {frame, marker}",
+            enabled: has_timeline,
+            journal: false,
+            run: |s, _| jump_marker(s, false),
+        },
+        CommandSpec {
+            id: "animation.audio.nextMarker",
+            label: "Next Audio Marker",
+            menu: &[],
+            shortcut: Some("Ctrl+Alt+PageDown"),
+            params: "{} → {frame, marker}",
+            enabled: has_timeline,
+            journal: false,
+            run: |s, _| jump_marker(s, true),
+        },
         CommandSpec {
             id: "animation.audio.info",
             label: "Audio Info",
@@ -1373,5 +1626,56 @@ mod tests {
         s.execute("animation.audio.setProps", json!({"trackId": t2, "locked": true})).unwrap();
         assert!(s.execute("animation.audio.setProps", json!({"trackId": t2, "clipId": pasted_id, "startSec": 0.0})).is_err());
         assert!(s.execute("animation.audio.moveClips", json!({"clips": [{"clipId": pasted_id, "targetTrackId": t2, "startSec": 0.0}]})).is_err());
+    }
+
+    #[test]
+    fn audio_markers_utf8_crud_jump_and_undo_redo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 48, "fps": 24.0})).unwrap();
+
+        // Add Arabic UTF-8 dialogue marker at frame 10 and beat marker at frame 30.
+        s.execute("timeline.setFrame", json!({"frame": 10})).unwrap();
+        let m1 = s
+            .execute(
+                "animation.audio.addMarker",
+                json!({"label": "مرحبا", "note": "بداية الجملة", "color": [236, 98, 128, 255], "kind": "dialogue"}),
+            )
+            .unwrap();
+        let m1_id = m1["markerId"].as_u64().unwrap();
+        assert_eq!(m1["marker"]["frame"], 10);
+        assert_eq!(m1["marker"]["label"], "مرحبا");
+
+        let m2 = s
+            .execute("animation.audio.addMarker", json!({"frame": 30, "label": "ضربة", "kind": "beat"}))
+            .unwrap();
+        let m2_id = m2["markerId"].as_u64().unwrap();
+
+        // Prev/Next marker navigation from frame 0 -> 10 -> 30 -> 10.
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        let r = s.execute("animation.audio.nextMarker", json!({})).unwrap();
+        assert_eq!(r["frame"], 10);
+        assert_eq!(r["marker"]["label"], "مرحبا");
+        let r = s.execute("animation.audio.nextMarker", json!({})).unwrap();
+        assert_eq!(r["frame"], 30);
+        let r = s.execute("animation.audio.prevMarker", json!({})).unwrap();
+        assert_eq!(r["frame"], 10);
+
+        // Edit marker label/color/frame and delete second marker, then Undo/Redo.
+        let edited = s
+            .execute(
+                "animation.audio.editMarker",
+                json!({"markerId": m1_id, "frame": 15, "label": "كلمة محدثة", "color": [68, 198, 134, 255]}),
+            )
+            .unwrap();
+        assert_eq!(edited["marker"]["frame"], 15);
+        assert_eq!(edited["marker"]["label"], "كلمة محدثة");
+
+        s.execute("animation.audio.deleteMarker", json!({"markerId": m2_id})).unwrap();
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().markers.len(), 1);
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().markers.len(), 2);
+        assert!(s.redo());
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().markers.len(), 1);
     }
 }

@@ -4,16 +4,32 @@
 //! - Non-destructive clip gestures (Select, Move across tracks with 6px Snap & Ghosts, Trim L/R, Fade In/Out, Alt+Slip, Split, Join, Copy/Cut/Paste, Delete/Ripple Delete).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{AudioClip, AudioClipId, AudioTimeline, AudioTrack, AudioTrackId, Timeline};
+use photocraft_doc::{
+    AudioAsset, AudioClip, AudioClipId, AudioMarker, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, Timeline,
+};
 use serde_json::{Value, json};
+use web_time::{Duration, Instant};
 
 use crate::theme::Tokens;
 use crate::timeline_ui::{TimelineSelection, playhead_color, selection_stroke};
 
 /// Height of a frame-aligned Audio Waveform Track row.
 pub(crate) const AUDIO_ROW_H: f32 = 48.0;
+pub(crate) const DEFAULT_SCRUB_WINDOW_MS: f32 = 75.0;
+pub(crate) const MIN_SCRUB_WINDOW_MS: f32 = 30.0;
+pub(crate) const MAX_SCRUB_WINDOW_MS: f32 = 180.0;
+pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
+
+const SCRUB_HANN_FADE_MS: f32 = 6.0;
+const PLAY_HANN_FADE_MS: f32 = 4.0;
+const LOOP_HANN_FADE_MS: f32 = 2.0;
+const DRAG_SCRUB_MIN_INTERVAL_MS: u64 = 32;
+const AUDIO_STARTUP_LATENCY_COMP_SEC: f64 = 0.020;
+const MAX_MIX_OUT_FRAMES: usize = 48_000 * 180;
 const SNAP_THRESHOLD_PX: f32 = 6.0;
 const MIN_CLIP_DUR_SEC: f64 = 0.01;
 const EDGE_HIT_PX: f32 = 6.0;
@@ -31,7 +47,275 @@ const AUDIO_COLOR_PRESETS: [[u8; 4]; 8] = [
     [244, 124, 72, 255],
 ];
 
-type AudioCacheKey = (u64, u32, usize, usize);
+type AudioCacheKey = (u64, u32, u32, usize, usize);
+
+/// Authoritative audio clock snapshot sampled on the UI thread during playback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlaybackClockSample {
+    /// Background audio worker is preparing/opening the audio device for playback.
+    Pending,
+    /// Audio playback is active at `timeline_sec`; `wrapped_end` is true once a non-looping
+    /// `play_from` slice reaches the work-area end and needs to transition into loop playback.
+    Running { timeline_sec: f64, wrapped_end: bool },
+    /// No active audio playback clock.
+    Stopped,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AudioClockState {
+    active_gen: u64,
+    pending: bool,
+    started_at: Option<Instant>,
+    anchor_sec: f64,
+    end_sec: f64,
+    loop_start_sec: f64,
+    loop_dur_sec: f64,
+    is_loop: bool,
+    speed: f64,
+}
+
+enum AudioCommand {
+    Scrub {
+        req_gen: u64,
+        audio: AudioTimeline,
+        start_sec: f64,
+        window_sec: f64,
+        scrub_volume: f32,
+        is_drag: bool,
+    },
+    PlayFrom {
+        req_gen: u64,
+        audio: AudioTimeline,
+        start_sec: f64,
+        dur_sec: f64,
+        speed: f32,
+    },
+    PlayLoop {
+        req_gen: u64,
+        key: AudioCacheKey,
+        audio: AudioTimeline,
+        start_sec: f64,
+        dur_sec: f64,
+        speed: f32,
+    },
+    Stop {
+        req_gen: u64,
+    },
+    Shutdown,
+}
+
+struct AudioWorkerShared {
+    slot: Mutex<Option<AudioCommand>>,
+    cv: Condvar,
+    generation: AtomicU64,
+    clock: Mutex<AudioClockState>,
+    instance_id: u64,
+}
+
+impl AudioWorkerShared {
+    fn new(instance_id: u64) -> Self {
+        Self {
+            slot: Mutex::new(None),
+            cv: Condvar::new(),
+            generation: AtomicU64::new(0),
+            clock: Mutex::new(AudioClockState::default()),
+            instance_id,
+        }
+    }
+
+    fn next_gen(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn push(&self, cmd: AudioCommand) {
+        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(cmd);
+        self.cv.notify_one();
+    }
+}
+
+fn stereo_pan_gains(pan: f32) -> (f32, f32) {
+    let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    let angle = (p + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
+}
+
+fn write_stereo_wav_header(out: &mut Vec<u8>, sample_rate: u32, data_bytes: u32) {
+    let byte_rate = sample_rate.saturating_mul(4);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&36u32.saturating_add(data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+}
+
+fn audio_has_audible_overlap(audio: &AudioTimeline, start_sec: f64, end_sec: f64) -> bool {
+    for track in &audio.tracks {
+        if !audio.track_is_audible(track) {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip.timeline_end_sec() > start_sec && clip.timeline_start_sec < end_sec && audio.assets.contains_key(&clip.asset_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_resampled_clip(
+    asset: &AudioAsset,
+    clip: &AudioClip,
+    track_vol: f32,
+    pan_l: f32,
+    pan_r: f32,
+    start_sec: f64,
+    timeline_dur_sec: f64,
+    speed: f64,
+    out_rate: f64,
+    out_frames: usize,
+    mix_l: &mut [f32],
+    mix_r: &mut [f32],
+) {
+    let asset_dur = asset.duration_seconds();
+    if asset_dur <= 0.0 || asset.frame_count() == 0 {
+        return;
+    }
+    let ov_start = start_sec.max(clip.timeline_start_sec);
+    let ov_end = (start_sec + timeline_dur_sec).min(clip.timeline_end_sec());
+    if ov_end <= ov_start {
+        return;
+    }
+    let i_start = (((ov_start - start_sec) / speed * out_rate).floor().max(0.0) as usize).min(out_frames);
+    let i_end = (((ov_end - start_sec) / speed * out_rate).ceil().max(0.0) as usize).min(out_frames);
+    let asset_rate = f64::from(asset.sample_rate.max(1));
+    let clip_rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+    let clip_gain = clip.gain.clamp(0.0, 2.0) * track_vol;
+    let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
+
+    for i in i_start..i_end {
+        let t = start_sec + (i as f64 / out_rate) * speed;
+        let local_sec = t - clip.timeline_start_sec;
+        if local_sec < 0.0 || local_sec >= clip.duration_sec {
+            continue;
+        }
+        let src_sec = (src_off + local_sec * clip_rate).clamp(0.0, asset_dur);
+        let (sl, sr) = asset.sample_interpolated_stereo(src_sec * asset_rate);
+        let env = clip.fade_envelope(local_sec) as f32;
+        let g = clip_gain * env;
+        if let Some(slot_l) = mix_l.get_mut(i) {
+            *slot_l += sl * g * pan_l;
+        }
+        if let Some(slot_r) = mix_r.get_mut(i) {
+            *slot_r += sr * g * pan_r;
+        }
+    }
+}
+
+fn hann_micro_envelope(i: usize, out_frames: usize, fade_samples: usize) -> f32 {
+    if fade_samples == 0 || out_frames == 0 {
+        return 1.0;
+    }
+    let fi = if i < fade_samples {
+        let phase = std::f32::consts::PI * (i as f32 / fade_samples as f32);
+        0.5 * (1.0 - phase.cos())
+    } else {
+        1.0
+    };
+    let fo = if i >= out_frames - fade_samples {
+        let rem = out_frames - 1 - i;
+        let phase = std::f32::consts::PI * (rem as f32 / fade_samples as f32);
+        0.5 * (1.0 - phase.cos())
+    } else {
+        1.0
+    };
+    fi.min(fo)
+}
+
+/// Mixes all audible tracks (`!mute`, or `solo` when any track is soloed) across
+/// `[start_sec, start_sec + timeline_dur_sec)` at `speed` (`0.25..=2.0`) with clip gain, fades,
+/// track volume/pan, `gain_mul`, and a smooth Hann micro-envelope (`hann_fade_ms`).
+pub(crate) fn mix_stereo_wav_slice(
+    audio: &AudioTimeline,
+    start_sec: f64,
+    timeline_dur_sec: f64,
+    speed: f32,
+    gain_mul: f32,
+    hann_fade_ms: f32,
+) -> Option<Vec<u8>> {
+    if !start_sec.is_finite() || !timeline_dur_sec.is_finite() || timeline_dur_sec <= 0.0 {
+        return None;
+    }
+    if !audio_has_audible_overlap(audio, start_sec, start_sec + timeline_dur_sec) {
+        return None;
+    }
+    let out_sr = audio.output_sample_rate();
+    let out_rate = f64::from(out_sr.max(1));
+    let spd = if speed.is_finite() { f64::from(speed.clamp(0.25, 2.0)) } else { 1.0 };
+    let wall_dur = (timeline_dur_sec / spd).max(0.005);
+    let out_frames = ((wall_dur * out_rate).round() as usize).clamp(1, MAX_MIX_OUT_FRAMES);
+    let data_bytes = u32::try_from(out_frames.checked_mul(4)?).ok()?;
+    let fade_samples = if hann_fade_ms.is_finite() && hann_fade_ms > 0.0 {
+        ((hann_fade_ms.clamp(0.0, 50.0) / 1000.0) * out_sr as f32).round() as usize
+    } else {
+        0
+    }
+    .min(out_frames / 2);
+
+    let mut mix_l = vec![0.0f32; out_frames];
+    let mut mix_r = vec![0.0f32; out_frames];
+    for track in &audio.tracks {
+        if !audio.track_is_audible(track) {
+            continue;
+        }
+        let (pan_l, pan_r) = stereo_pan_gains(track.pan);
+        let tr_vol = track.volume.clamp(0.0, 2.0);
+        for clip in &track.clips {
+            if clip.timeline_end_sec() <= start_sec || clip.timeline_start_sec >= start_sec + timeline_dur_sec {
+                continue;
+            }
+            let Some(asset) = audio.assets.get(&clip.asset_id) else { continue };
+            accumulate_resampled_clip(
+                asset,
+                clip,
+                tr_vol,
+                pan_l,
+                pan_r,
+                start_sec,
+                timeline_dur_sec,
+                spd,
+                out_rate,
+                out_frames,
+                &mut mix_l,
+                &mut mix_r,
+            );
+        }
+    }
+
+    let gain = if gain_mul.is_finite() { gain_mul.clamp(0.0, 2.0) } else { 1.0 };
+    let mut out = Vec::with_capacity(44usize.saturating_add(data_bytes as usize));
+    write_stereo_wav_header(&mut out, out_sr, data_bytes);
+    for i in 0..out_frames {
+        let env = hann_micro_envelope(i, out_frames, fade_samples) * gain;
+        let l_q = (mix_l.get(i).copied().unwrap_or(0.0) * env * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        let r_q = (mix_r.get(i).copied().unwrap_or(0.0) * env * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        out.extend_from_slice(&l_q.to_le_bytes());
+        out.extend_from_slice(&r_q.to_le_bytes());
+    }
+    Some(out)
+}
 
 /// Active drag state on an audio clip.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,134 +386,460 @@ pub(crate) struct AudioUiState<'a> {
     pub has_clipboard: bool,
 }
 
-/// Desktop audio playback & scrubbing controller (clean-room safe wrapper around Windows `winmm`).
+#[cfg(not(target_arch = "wasm32"))]
+struct AudioWorkerDiskState {
+    instance_id: u64,
+    ping_idx: usize,
+    ping_paths: [PathBuf; 2],
+    play_path: Option<PathBuf>,
+    cached_loop: Option<(AudioCacheKey, PathBuf)>,
+    last_scrub_at: Option<Instant>,
+    seq: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AudioWorkerDiskState {
+    fn new(instance_id: u64) -> Self {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        Self {
+            instance_id,
+            ping_idx: 0,
+            ping_paths: [
+                dir.join(format!("photocraft_scrub_{pid}_{instance_id}_0.wav")),
+                dir.join(format!("photocraft_scrub_{pid}_{instance_id}_1.wav")),
+            ],
+            play_path: None,
+            cached_loop: None,
+            last_scrub_at: None,
+            seq: 0,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        for p in &self.ping_paths {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = self.play_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some((_, p)) = self.cached_loop.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn winmm_stop() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = winsafe::PlaySound(winsafe::Snd::Stop);
+    }
+}
+
+fn winmm_play_file(path: &std::path::Path, loops: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let path_str = path.to_string_lossy().into_owned();
+        let _ = winsafe::PlaySound(winsafe::Snd::FileAsync {
+            path: &path_str,
+            default: false,
+            stop: true,
+            sentry: false,
+            loops,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (path, loops);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_scrub_debounce(shared: &AudioWorkerShared, last_scrub_at: Option<Instant>, req_gen: u64) -> bool {
+    let Some(prev) = last_scrub_at else {
+        return shared.current_gen() == req_gen;
+    };
+    let min_gap = Duration::from_millis(DRAG_SCRUB_MIN_INTERVAL_MS);
+    let elapsed = prev.elapsed();
+    if elapsed >= min_gap {
+        return shared.current_gen() == req_gen;
+    }
+    let mut rem = min_gap.saturating_sub(elapsed);
+    let mut guard = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    while guard.is_none() && shared.current_gen() == req_gen && !rem.is_zero() {
+        let (next_guard, res) = shared.cv.wait_timeout(guard, rem).unwrap_or_else(PoisonError::into_inner);
+        guard = next_guard;
+        if res.timed_out() {
+            break;
+        }
+        rem = min_gap.saturating_sub(prev.elapsed());
+    }
+    guard.is_none() && shared.current_gen() == req_gen
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn handle_worker_scrub(
+    shared: &AudioWorkerShared,
+    disk: &mut AudioWorkerDiskState,
+    req_gen: u64,
+    audio: AudioTimeline,
+    start_sec: f64,
+    window_sec: f64,
+    scrub_volume: f32,
+    is_drag: bool,
+) {
+    if is_drag && !wait_scrub_debounce(shared, disk.last_scrub_at, req_gen) {
+        return;
+    }
+    if shared.current_gen() != req_gen {
+        return;
+    }
+    let Some(wav) = mix_stereo_wav_slice(&audio, start_sec, window_sec, 1.0, scrub_volume, SCRUB_HANN_FADE_MS) else {
+        if shared.current_gen() == req_gen {
+            winmm_stop();
+        }
+        return;
+    };
+    if shared.current_gen() != req_gen {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let slot_idx = disk.ping_idx;
+        disk.ping_idx ^= 1;
+        let path = &disk.ping_paths[slot_idx];
+        if std::fs::write(path, &wav).is_ok() && shared.current_gen() == req_gen {
+            winmm_play_file(path, false);
+            disk.last_scrub_at = Some(Instant::now());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = wav;
+        disk.last_scrub_at = Some(Instant::now());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_clock_started(shared: &AudioWorkerShared, req_gen: u64) {
+    let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
+    if clk.active_gen == req_gen {
+        clk.pending = false;
+        clk.started_at = Some(Instant::now());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn handle_worker_play_from(
+    shared: &AudioWorkerShared,
+    disk: &mut AudioWorkerDiskState,
+    req_gen: u64,
+    audio: AudioTimeline,
+    start_sec: f64,
+    dur_sec: f64,
+    speed: f32,
+) {
+    let wav = mix_stereo_wav_slice(&audio, start_sec, dur_sec, speed, 1.0, PLAY_HANN_FADE_MS);
+    if shared.current_gen() != req_gen {
+        return;
+    }
+    if let Some(wav_bytes) = wav {
+        #[cfg(target_os = "windows")]
+        {
+            disk.seq = disk.seq.saturating_add(1);
+            let path = std::env::temp_dir().join(format!("photocraft_play_{}_{}_{}.wav", std::process::id(), disk.instance_id, disk.seq));
+            if std::fs::write(&path, &wav_bytes).is_ok() && shared.current_gen() == req_gen {
+                if let Some(old) = disk.play_path.replace(path.clone()) {
+                    let _ = std::fs::remove_file(old);
+                }
+                winmm_play_file(&path, false);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = wav_bytes;
+    } else {
+        winmm_stop();
+    }
+    mark_clock_started(shared, req_gen);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn handle_worker_play_loop(
+    shared: &AudioWorkerShared,
+    disk: &mut AudioWorkerDiskState,
+    req_gen: u64,
+    key: AudioCacheKey,
+    audio: AudioTimeline,
+    start_sec: f64,
+    dur_sec: f64,
+    speed: f32,
+) {
+    if let Some((cached_key, cached_path)) = &disk.cached_loop
+        && *cached_key == key
+        && cached_path.exists()
+    {
+        if shared.current_gen() == req_gen {
+            winmm_play_file(cached_path, true);
+            mark_clock_started(shared, req_gen);
+        }
+        return;
+    }
+    let wav = mix_stereo_wav_slice(&audio, start_sec, dur_sec, speed, 1.0, LOOP_HANN_FADE_MS);
+    if shared.current_gen() != req_gen {
+        return;
+    }
+    if let Some(wav_bytes) = wav {
+        #[cfg(target_os = "windows")]
+        {
+            disk.seq = disk.seq.saturating_add(1);
+            let path = std::env::temp_dir().join(format!("photocraft_loop_{}_{}_{}.wav", std::process::id(), disk.instance_id, disk.seq));
+            if std::fs::write(&path, &wav_bytes).is_ok() && shared.current_gen() == req_gen {
+                if let Some((_, old)) = disk.cached_loop.replace((key, path.clone())) {
+                    let _ = std::fs::remove_file(old);
+                }
+                winmm_play_file(&path, true);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = wav_bytes;
+    } else {
+        winmm_stop();
+    }
+    mark_clock_started(shared, req_gen);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_audio_worker(shared: Arc<AudioWorkerShared>) {
+    let instance_id = shared.instance_id;
+    let _ = std::thread::Builder::new().name("pc-audio-worker".into()).spawn(move || {
+        let mut disk = AudioWorkerDiskState::new(instance_id);
+        loop {
+            let cmd = {
+                let mut guard = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                while guard.is_none() {
+                    guard = shared.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                }
+                guard.take()
+            };
+            match cmd {
+                Some(AudioCommand::Shutdown) | None => break,
+                Some(AudioCommand::Stop { req_gen }) => {
+                    if shared.current_gen() == req_gen {
+                        winmm_stop();
+                    }
+                }
+                Some(AudioCommand::Scrub { req_gen, audio, start_sec, window_sec, scrub_volume, is_drag }) => {
+                    handle_worker_scrub(&shared, &mut disk, req_gen, audio, start_sec, window_sec, scrub_volume, is_drag);
+                }
+                Some(AudioCommand::PlayFrom { req_gen, audio, start_sec, dur_sec, speed }) => {
+                    handle_worker_play_from(&shared, &mut disk, req_gen, audio, start_sec, dur_sec, speed);
+                }
+                Some(AudioCommand::PlayLoop { req_gen, key, audio, start_sec, dur_sec, speed }) => {
+                    handle_worker_play_loop(&shared, &mut disk, req_gen, key, audio, start_sec, dur_sec, speed);
+                }
+            }
+        }
+        winmm_stop();
+        disk.cleanup();
+    });
+}
+
+/// Desktop audio playback & scrubbing controller with a non-blocking `pc-audio-worker`
+/// thread, ping-pong `FileAsync` scrubbing, review-speed resampling, and audio-master clock.
 #[derive(Default)]
 pub struct AudioPlayer {
-    active_paths: Vec<PathBuf>,
-    cached_loop: Option<(AudioCacheKey, PathBuf)>,
+    worker: Option<Arc<AudioWorkerShared>>,
     is_looping_key: Option<AudioCacheKey>,
-    seq: u64,
+    has_played: bool,
 }
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
-        if let Some((_, p)) = self.cached_loop.take() {
-            let _ = std::fs::remove_file(p);
-        }
-        for p in self.active_paths.drain(..) {
-            let _ = std::fs::remove_file(p);
+        if let Some(shared) = self.worker.take() {
+            shared.next_gen();
+            shared.push(AudioCommand::Shutdown);
         }
     }
 }
 
 impl AudioPlayer {
-    /// Plays `audio` aligned to `from_frame..end_frame` in true wall-clock seconds.
-    pub fn play_from(&mut self, audio: &AudioTimeline, tl: &Timeline, from_frame: usize, end_frame: usize) {
+    fn ensure_worker(&mut self) -> Arc<AudioWorkerShared> {
+        if let Some(w) = &self.worker {
+            return Arc::clone(w);
+        }
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let shared = Arc::new(AudioWorkerShared::new(NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)));
+        #[cfg(not(target_arch = "wasm32"))]
+        spawn_audio_worker(Arc::clone(&shared));
+        self.worker = Some(Arc::clone(&shared));
+        shared
+    }
+
+    /// Plays `audio` aligned to `from_frame..end_frame` at review `speed` (`0.25..=2.0`).
+    pub fn play_from(&mut self, audio: &AudioTimeline, tl: &Timeline, from_frame: usize, end_frame: usize, speed: f32) {
         self.is_looping_key = None;
+        self.has_played = true;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = from_frame as f64 / fps;
         let frames = end_frame.saturating_sub(from_frame).max(1);
         let dur_sec = frames as f64 / fps;
-        if let Some(wav) = audio.extract_wav_slice(start_sec, dur_sec, 4.0) {
-            self.play_wav_bytes(&wav, false);
-        } else {
-            self.stop();
+        let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
+
+        let shared = self.ensure_worker();
+        let req_gen = shared.next_gen();
+        {
+            let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
+            *clk = AudioClockState {
+                active_gen: req_gen,
+                pending: cfg!(not(target_arch = "wasm32")),
+                started_at: cfg!(target_arch = "wasm32").then(Instant::now),
+                anchor_sec: start_sec,
+                end_sec: start_sec + dur_sec,
+                loop_start_sec: start_sec,
+                loop_dur_sec: dur_sec,
+                is_loop: false,
+                speed: f64::from(spd),
+            };
         }
+        shared.push(AudioCommand::PlayFrom {
+            req_gen,
+            audio: audio.clone(),
+            start_sec,
+            dur_sec,
+            speed: spd,
+        });
     }
 
-    /// Plays and loops `audio` continuously across `start_frame..end_frame` using a cached WAV slice.
-    pub fn play_loop(&mut self, audio: &AudioTimeline, tl: &Timeline, start_frame: usize, end_frame: usize) {
-        let key: AudioCacheKey = (audio.identity_hash(), tl.fps.to_bits(), start_frame, end_frame);
+    /// Plays and loops `audio` continuously across `start_frame..end_frame` at review `speed`.
+    pub fn play_loop(&mut self, audio: &AudioTimeline, tl: &Timeline, start_frame: usize, end_frame: usize, speed: f32) {
+        let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
+        let key: AudioCacheKey = (audio.identity_hash(), tl.fps.to_bits(), spd.to_bits(), start_frame, end_frame);
         if self.is_looping_key == Some(key) {
             return;
         }
-        if let Some((cached_key, path)) = &self.cached_loop
-            && *cached_key == key
-            && path.exists()
-        {
-            self.play_wav_file(path, true);
-            self.is_looping_key = Some(key);
-            return;
-        }
+        self.is_looping_key = Some(key);
+        self.has_played = true;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = start_frame as f64 / fps;
         let frames = end_frame.saturating_sub(start_frame).max(1);
         let dur_sec = frames as f64 / fps;
-        if let Some(wav) = audio.extract_wav_slice(start_sec, dur_sec, 2.0) {
-            #[cfg(target_os = "windows")]
-            {
-                self.seq = self.seq.saturating_add(1);
-                let path = std::env::temp_dir().join(format!("photocraft_audio_loop_{}_{}.wav", std::process::id(), self.seq));
-                if std::fs::write(&path, &wav).is_ok() {
-                    if let Some((_, old)) = self.cached_loop.replace((key, path.clone())) {
-                        let _ = std::fs::remove_file(old);
-                    }
-                    self.play_wav_file(&path, true);
-                    self.is_looping_key = Some(key);
-                    return;
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            let _ = wav;
-            self.is_looping_key = Some(key);
-        } else {
-            self.stop();
+
+        let shared = self.ensure_worker();
+        let req_gen = shared.next_gen();
+        {
+            let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
+            *clk = AudioClockState {
+                active_gen: req_gen,
+                pending: cfg!(not(target_arch = "wasm32")),
+                started_at: cfg!(target_arch = "wasm32").then(Instant::now),
+                anchor_sec: start_sec,
+                end_sec: start_sec + dur_sec,
+                loop_start_sec: start_sec,
+                loop_dur_sec: dur_sec,
+                is_loop: true,
+                speed: f64::from(spd),
+            };
         }
+        shared.push(AudioCommand::PlayLoop {
+            req_gen,
+            key,
+            audio: audio.clone(),
+            start_sec,
+            dur_sec,
+            speed: spd,
+        });
     }
 
-    /// Plays a short click-free (`4 ms` fade-in/out) audio slice for the scrubbed `frame`.
-    pub fn play_scrub_frame(&mut self, audio: &AudioTimeline, tl: &Timeline, frame: usize) {
+    /// Enqueues a latest-position-wins click-free Hann-windowed scrub slice for `frame`.
+    pub fn play_scrub_frame(
+        &mut self,
+        audio: &AudioTimeline,
+        tl: &Timeline,
+        frame: usize,
+        window_ms: f32,
+        scrub_volume: f32,
+        is_drag: bool,
+    ) {
         self.is_looping_key = None;
+        self.has_played = true;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = frame as f64 / fps;
-        let dur_sec = (1.0 / fps).clamp(0.04, 0.10);
-        if let Some(wav) = audio.extract_wav_slice(start_sec, dur_sec, 4.0) {
-            self.play_wav_bytes(&wav, false);
+        let win_ms = if window_ms.is_finite() {
+            window_ms.clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS)
+        } else {
+            DEFAULT_SCRUB_WINDOW_MS
+        };
+        let window_sec = f64::from(win_ms) / 1000.0;
+        let vol = if scrub_volume.is_finite() { scrub_volume.clamp(0.0, 2.0) } else { 1.0 };
+
+        let shared = self.ensure_worker();
+        let req_gen = shared.next_gen();
+        {
+            let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
+            clk.active_gen = 0;
+            clk.pending = false;
+            clk.started_at = None;
         }
+        shared.push(AudioCommand::Scrub {
+            req_gen,
+            audio: audio.clone(),
+            start_sec,
+            window_sec,
+            scrub_volume: vol,
+            is_drag,
+        });
     }
 
-    /// Stops any active asynchronous audio playback.
-    pub fn stop(&mut self) {
-        self.is_looping_key = None;
-        #[cfg(target_os = "windows")]
-        {
-            let _ = winsafe::PlaySound(winsafe::Snd::Stop);
+    /// Samples the authoritative audio-master timeline position in seconds.
+    pub fn sample_clock(&self) -> PlaybackClockSample {
+        let Some(shared) = &self.worker else {
+            return PlaybackClockSample::Stopped;
+        };
+        let clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
+        if clk.active_gen == 0 {
+            return PlaybackClockSample::Stopped;
         }
-    }
-
-    fn play_wav_file(&self, path: &std::path::Path, loops: bool) {
-        #[cfg(target_os = "windows")]
-        {
-            let path_str = path.to_string_lossy().into_owned();
-            let _ = winsafe::PlaySound(winsafe::Snd::FileAsync {
-                path: &path_str,
-                default: false,
-                stop: true,
-                sentry: false,
-                loops,
-            });
+        if clk.pending {
+            return PlaybackClockSample::Pending;
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = (path, loops);
-    }
-
-    fn play_wav_bytes(&mut self, wav: &[u8], loops: bool) {
-        #[cfg(target_os = "windows")]
-        {
-            self.seq = self.seq.saturating_add(1);
-            let path = std::env::temp_dir().join(format!("photocraft_audio_{}_{}.wav", std::process::id(), self.seq));
-            if std::fs::write(&path, wav).is_ok() {
-                self.play_wav_file(&path, loops);
-                self.active_paths.push(path);
-                while self.active_paths.len() > 2 {
-                    let old = self.active_paths.remove(0);
-                    let _ = std::fs::remove_file(old);
-                }
+        let Some(started) = clk.started_at else {
+            return PlaybackClockSample::Stopped;
+        };
+        let wall_elapsed = (started.elapsed().as_secs_f64() - AUDIO_STARTUP_LATENCY_COMP_SEC).max(0.0);
+        let tl_elapsed = wall_elapsed * clk.speed;
+        if clk.is_loop {
+            let dur = clk.loop_dur_sec.max(1e-4);
+            PlaybackClockSample::Running {
+                timeline_sec: clk.loop_start_sec + (tl_elapsed % dur),
+                wrapped_end: false,
+            }
+        } else {
+            let t = clk.anchor_sec + tl_elapsed;
+            if t >= clk.end_sec {
+                PlaybackClockSample::Running { timeline_sec: clk.end_sec, wrapped_end: true }
+            } else {
+                PlaybackClockSample::Running { timeline_sec: t, wrapped_end: false }
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = (wav, loops);
+    }
+
+    /// Stops any active asynchronous audio playback immediately.
+    pub fn stop(&mut self) {
+        self.is_looping_key = None;
+        if let Some(shared) = &self.worker {
+            let req_gen = shared.next_gen();
+            {
+                let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
+                clk.active_gen = 0;
+                clk.pending = false;
+                clk.started_at = None;
+            }
+            shared.push(AudioCommand::Stop { req_gen });
+        }
+        if self.has_played {
+            winmm_stop();
+        }
     }
 }
 
@@ -242,6 +852,10 @@ pub(crate) struct AudioMenuResult {
     pub set_in_frames: Option<bool>,
     pub set_slip_open: Option<bool>,
     pub set_scrub_enabled: Option<bool>,
+    pub set_scrub_volume: Option<f32>,
+    pub set_scrub_window_ms: Option<f32>,
+    pub open_marker_editor: Option<Option<u64>>,
+    pub jump_to_frame: Option<usize>,
 }
 
 fn volume_to_db(vol: f32) -> f32 {
@@ -926,11 +1540,23 @@ pub(crate) fn paint_audio_track_row(
         }
     }
 
-    for marker in &audio.markers {
-        if (first..=last).contains(&marker.frame) {
-            let mx = content_x0 + (marker.frame as f32 + 0.5) * p;
-            let mc = egui::Color32::from_rgba_unmultiplied(marker.color[0], marker.color[1], marker.color[2], 220);
-            clipped.line_segment([pos2(mx, track_rect.top()), pos2(mx, track_rect.bottom())], Stroke::new(1.5, mc));
+    let mut visible_markers: Vec<&AudioMarker> = audio.markers.iter().filter(|m| (first..=last).contains(&m.frame)).collect();
+    visible_markers.sort_by_key(|m| (m.frame, m.id.0));
+    let label_font = egui::FontId::proportional(9.0);
+    for (idx, marker) in visible_markers.iter().enumerate() {
+        let mx = content_x0 + (marker.frame as f32 + 0.5) * p;
+        let mc = egui::Color32::from_rgba_unmultiplied(marker.color[0], marker.color[1], marker.color[2], 235);
+        clipped.line_segment([pos2(mx, track_rect.top()), pos2(mx, track_rect.bottom())], Stroke::new(1.5, mc));
+        if !marker.label.is_empty() {
+            let next_mx = visible_markers.get(idx + 1).map_or(track_rect.right(), |nm| content_x0 + (nm.frame as f32 + 0.5) * p);
+            let avail_w = (next_mx - mx - 8.0).min(110.0);
+            let shown = elide_marker_label(&clipped, &marker.label, &label_font, t.text, avail_w);
+            if !shown.is_empty() {
+                let text_w = clipped.layout_no_wrap(shown.clone(), label_font.clone(), t.text).size().x;
+                let pill = Rect::from_min_size(pos2(mx + 2.0, track_rect.top() + 2.0), vec2(text_w + 6.0, 12.0));
+                clipped.rect_filled(pill, egui::CornerRadius::from(2.0), mc.gamma_multiply(0.85));
+                clipped.text(pill.center(), egui::Align2::CENTER_CENTER, shown, label_font.clone(), egui::Color32::WHITE);
+            }
         }
     }
 
@@ -1596,6 +2222,305 @@ pub(crate) fn audio_slip_ribbon(
     }
 }
 
+fn elide_marker_label(painter: &egui::Painter, label: &str, font: &egui::FontId, color: egui::Color32, max_w: f32) -> String {
+    if max_w <= 14.0 || label.is_empty() {
+        return String::new();
+    }
+    if let Some(elided) = crate::text::bidi_text::elide(label, |s| painter.layout_no_wrap(s.to_string(), font.clone(), color).size().x <= max_w) {
+        return elided;
+    }
+    if painter.layout_no_wrap(label.to_string(), font.clone(), color).size().x <= max_w {
+        return label.to_string();
+    }
+    let mut out = String::new();
+    for ch in label.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push('…');
+        if painter.layout_no_wrap(cand, font.clone(), color).size().x > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() { String::new() } else { format!("{out}…") }
+}
+
+fn marker_kind_str(kind: AudioMarkerKind) -> &'static str {
+    match kind {
+        AudioMarkerKind::Beat => "beat",
+        AudioMarkerKind::Dialogue => "dialogue",
+        AudioMarkerKind::Cue => "cue",
+        AudioMarkerKind::Note => "note",
+    }
+}
+
+fn marker_kind_label(kind: AudioMarkerKind) -> &'static str {
+    match kind {
+        AudioMarkerKind::Dialogue => "Dialogue",
+        AudioMarkerKind::Beat => "Beat",
+        AudioMarkerKind::Cue => "Cue",
+        AudioMarkerKind::Note => "Note",
+    }
+}
+
+/// Interactive audio/dialogue marker pin bar drawn on top of a timeline ruler or strip header.
+/// Returns `true` when the pointer interacted with a marker pin so underlying ruler scrub skips.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_ruler_markers(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    audio: Option<&AudioTimeline>,
+    ruler_rect: Rect,
+    content_x0: f32,
+    p: f32,
+    first_vis: usize,
+    last_vis: usize,
+    id_salt: &str,
+    out: &mut AudioMenuResult,
+) -> bool {
+    let Some(audio) = audio else { return false };
+    if audio.markers.is_empty() {
+        return false;
+    }
+    let mut visible: Vec<&AudioMarker> = audio.markers.iter().filter(|m| (first_vis..=last_vis).contains(&m.frame)).collect();
+    visible.sort_by_key(|m| (m.frame, m.id.0));
+    if visible.is_empty() {
+        return false;
+    }
+
+    let clipped = ui.painter().with_clip_rect(ruler_rect);
+    let font = egui::FontId::proportional(9.0);
+    let mut hit_marker = false;
+
+    for (idx, marker) in visible.iter().enumerate() {
+        let mx = content_x0 + (marker.frame as f32 + 0.5) * p;
+        let mc = egui::Color32::from_rgba_unmultiplied(marker.color[0], marker.color[1], marker.color[2], 245);
+        let pin_top = ruler_rect.top() + 1.0;
+        let pin_mid = (pin_top + 7.0).min(ruler_rect.bottom() - 2.0);
+        clipped.line_segment([pos2(mx, pin_top), pos2(mx, ruler_rect.bottom())], Stroke::new(1.5, mc));
+        clipped.add(egui::Shape::convex_polygon(
+            vec![pos2(mx, pin_top), pos2(mx + 4.5, pin_mid * 0.5 + pin_top * 0.5), pos2(mx, pin_mid), pos2(mx - 4.5, pin_mid * 0.5 + pin_top * 0.5)],
+            mc,
+            Stroke::new(1.0, egui::Color32::from_black_alpha(120)),
+        ));
+
+        let next_mx = visible.get(idx + 1).map_or(ruler_rect.right(), |nm| content_x0 + (nm.frame as f32 + 0.5) * p);
+        let avail_w = (next_mx - mx - 10.0).min(115.0);
+        let shown = elide_marker_label(&clipped, &marker.label, &font, t.text, avail_w);
+        let mut hit_w = 12.0;
+        if !shown.is_empty() {
+            let tw = clipped.layout_no_wrap(shown.clone(), font.clone(), t.text).size().x;
+            let pill_w = tw + 6.0;
+            let pill = Rect::from_min_size(pos2(mx + 4.0, pin_top), vec2(pill_w, 12.0));
+            clipped.rect_filled(pill, egui::CornerRadius::from(2.0), mc.gamma_multiply(0.88));
+            clipped.text(pill.center(), egui::Align2::CENTER_CENTER, shown, font.clone(), egui::Color32::WHITE);
+            hit_w = (pill_w + 8.0).max(12.0);
+        }
+
+        let hit_rect = Rect::from_min_size(pos2(mx - 6.0, ruler_rect.top()), vec2(hit_w, ruler_rect.height().min(16.0)));
+        let resp = ui.interact(hit_rect, ui.make_persistent_id(("tl-aud-marker", id_salt, marker.id.0)), Sense::click());
+        let tip = if marker.note.is_empty() {
+            format!("F{} [{}] {}\nClick: Jump | Double-click: Edit", marker.frame + 1, marker_kind_label(marker.kind), marker.label)
+        } else {
+            format!("F{} [{}] {}\n{}\nClick: Jump | Double-click: Edit", marker.frame + 1, marker_kind_label(marker.kind), marker.label, marker.note)
+        };
+        let resp = resp.on_hover_text(tip);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Audio marker {}", marker.id.0)));
+        if resp.double_clicked() {
+            hit_marker = true;
+            out.stop = true;
+            out.open_marker_editor = Some(Some(marker.id.0));
+        } else if resp.clicked() {
+            hit_marker = true;
+            out.stop = true;
+            out.jump_to_frame = Some(marker.frame);
+            out.actions.push(("timeline.setFrame", json!({ "frame": marker.frame })));
+        } else if resp.secondary_clicked() {
+            hit_marker = true;
+        }
+        resp.context_menu(|ui| {
+            ui.label(RichText::new(format!("F{}: {}", marker.frame + 1, marker.label)).strong().color(t.text));
+            ui.separator();
+            if ui.button(tl!("Jump to Marker")).clicked() {
+                out.stop = true;
+                out.jump_to_frame = Some(marker.frame);
+                out.actions.push(("timeline.setFrame", json!({ "frame": marker.frame })));
+                ui.close();
+            }
+            if ui.button(tl!("Edit Marker...")).clicked() {
+                out.stop = true;
+                out.open_marker_editor = Some(Some(marker.id.0));
+                ui.close();
+            }
+            if ui.button(tl!("Delete Marker")).clicked() {
+                out.stop = true;
+                out.actions.push(("animation.audio.deleteMarker", json!({ "markerId": marker.id.0 })));
+                ui.close();
+            }
+        });
+    }
+    hit_marker
+}
+
+/// Active dialog/editor state for creating or editing an [`AudioMarker`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerEditorState {
+    pub marker_id: Option<u64>,
+    pub frame: usize,
+    pub label: String,
+    pub note: String,
+    pub color: [u8; 4],
+    pub kind: AudioMarkerKind,
+    pub focus_label: bool,
+}
+
+impl MarkerEditorState {
+    pub fn for_new(frame: usize) -> Self {
+        Self {
+            marker_id: None,
+            frame,
+            label: String::new(),
+            note: String::new(),
+            color: AUDIO_COLOR_PRESETS[0],
+            kind: AudioMarkerKind::Dialogue,
+            focus_label: true,
+        }
+    }
+
+    pub fn from_marker(m: &AudioMarker) -> Self {
+        Self {
+            marker_id: Some(m.id.0),
+            frame: m.frame,
+            label: m.label.clone(),
+            note: m.note.clone(),
+            color: m.color,
+            kind: m.kind,
+            focus_label: true,
+        }
+    }
+}
+
+/// Floating compact editor window for creating, editing, color-coding, and deleting [`AudioMarker`]s.
+pub(crate) fn marker_editor_window(
+    ctx: &egui::Context,
+    t: &Tokens,
+    editor: &mut Option<MarkerEditorState>,
+    out: &mut AudioMenuResult,
+) {
+    let Some(state) = editor.as_mut() else { return };
+    let title = if state.marker_id.is_some() { tl!("Edit Audio Marker") } else { tl!("Add Audio Marker") };
+    let mut open = true;
+    let mut save = false;
+    let mut delete_id = None;
+    let mut cancel = false;
+
+    egui::Window::new(title)
+        .id(egui::Id::unique("tl-audio-marker-editor"))
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .default_width(270.0)
+        .show(ctx, |ui| {
+            ui.label(RichText::new(format!("Frame {}", state.frame + 1)).color(t.text_dim).monospace());
+            ui.add_space(4.0);
+            let lbl_title = ui.label(RichText::new(tl!("Label (Word / Hit / Beat)")).color(t.text_dim));
+            let lbl_id = egui::Id::unique("tl-aud-marker-label");
+            let lbl_resp = ui
+                .add(egui::TextEdit::singleline(&mut state.label).id(lbl_id).desired_width(240.0))
+                .labelled_by(lbl_title.id);
+            if state.focus_label {
+                lbl_resp.request_focus();
+                state.focus_label = false;
+            }
+            let note_title = ui.label(RichText::new(tl!("Note")).color(t.text_dim));
+            let note_resp = ui
+                .add(egui::TextEdit::singleline(&mut state.note).desired_width(240.0))
+                .labelled_by(note_title.id);
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Type")).color(t.text_dim));
+                for kind in [AudioMarkerKind::Dialogue, AudioMarkerKind::Beat, AudioMarkerKind::Cue, AudioMarkerKind::Note] {
+                    if ui.selectable_label(state.kind == kind, marker_kind_label(kind)).clicked() {
+                        state.kind = kind;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Color")).color(t.text_dim));
+                for (i, &rgba) in AUDIO_COLOR_PRESETS.iter().enumerate() {
+                    let sw_col = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    let (r, sw_resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                    ui.painter().rect_filled(r, egui::CornerRadius::from(3.0), sw_col);
+                    if state.color == rgba {
+                        ui.painter().rect_stroke(r, egui::CornerRadius::from(3.0), Stroke::new(1.5, t.accent_text), StrokeKind::Inside);
+                    }
+                    sw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Marker color {i}")));
+                    if sw_resp.clicked() {
+                        state.color = rgba;
+                    }
+                }
+            });
+
+            if (lbl_resp.has_focus() || note_resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                save = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, tl!("Save"), 80.0).clicked() {
+                    save = true;
+                }
+                if let Some(mid) = state.marker_id
+                    && crate::widgets::secondary_button(ui, tl!("Delete"), 70.0).clicked()
+                {
+                    delete_id = Some(mid);
+                }
+                if crate::widgets::secondary_button(ui, tl!("Cancel"), 70.0).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if let Some(mid) = delete_id {
+        out.stop = true;
+        out.actions.push(("animation.audio.deleteMarker", json!({ "markerId": mid })));
+        *editor = None;
+    } else if save {
+        let trimmed_label = state.label.trim().to_string();
+        let trimmed_note = state.note.trim().to_string();
+        if let Some(mid) = state.marker_id {
+            out.actions.push((
+                "animation.audio.editMarker",
+                json!({
+                    "markerId": mid,
+                    "frame": state.frame,
+                    "label": trimmed_label,
+                    "note": trimmed_note,
+                    "color": state.color,
+                    "kind": marker_kind_str(state.kind),
+                }),
+            ));
+        } else {
+            out.actions.push((
+                "animation.audio.addMarker",
+                json!({
+                    "frame": state.frame,
+                    "label": trimmed_label,
+                    "note": trimmed_note,
+                    "color": state.color,
+                    "kind": marker_kind_str(state.kind),
+                }),
+            ));
+        }
+        *editor = None;
+    } else if !open || cancel {
+        *editor = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audio_loaded_dropdown_menu(
     ui: &mut egui::Ui,
@@ -1605,6 +2530,8 @@ fn audio_loaded_dropdown_menu(
     in_frames: bool,
     slip_open: bool,
     scrub_enabled: bool,
+    scrub_volume: f32,
+    scrub_window_ms: f32,
     out: &mut AudioMenuResult,
 ) {
     let sr = a.output_sample_rate();
@@ -1632,9 +2559,25 @@ fn audio_loaded_dropdown_menu(
         out.set_slip_open = Some(slip);
     }
     let mut scrub = scrub_enabled;
-    if ui.checkbox(&mut scrub, tl!("Scrub Audio While Dragging")).changed() {
+    if ui.checkbox(&mut scrub, tl!("Scrub Audio")).changed() {
         out.set_scrub_enabled = Some(scrub);
     }
+    ui.add_enabled_ui(scrub, |ui| {
+        let mut s_vol = (scrub_volume * 100.0).round() as i32;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tl!("Scrub Volume")).color(t.text_dim));
+            if ui.add(egui::Slider::new(&mut s_vol, 0..=200).suffix("%")).changed() {
+                out.set_scrub_volume = Some(s_vol.clamp(0, 200) as f32 / 100.0);
+            }
+        });
+        let mut s_win = scrub_window_ms.round().clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS) as i32;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tl!("Scrub Window")).color(t.text_dim));
+            if ui.add(egui::Slider::new(&mut s_win, 30..=180).suffix(" ms")).changed() {
+                out.set_scrub_window_ms = Some(s_win.clamp(30, 180) as f32);
+            }
+        });
+    });
     if let Some(clip) = primary.clips.first()
         && clip.timeline_start_sec.abs() > 1e-4
         && ui.button(tl!("Reset Audio Start to 0s")).clicked()
@@ -1676,6 +2619,8 @@ pub(crate) fn audio_toolbar_dropdown(
     in_frames: bool,
     slip_open: bool,
     scrub_enabled: bool,
+    scrub_volume: f32,
+    scrub_window_ms: f32,
     out: &mut AudioMenuResult,
 ) {
     let tip = match audio.filter(|a| !a.is_empty()) {
@@ -1688,11 +2633,22 @@ pub(crate) fn audio_toolbar_dropdown(
     };
     let resp = crate::timeline_ui::compact_dropdown_button(ui, t, "audio-wave", &tip, tl!("Timeline audio"));
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(245.0);
+        ui.set_min_width(255.0);
         if let Some(a) = audio.filter(|a| !a.is_empty())
             && let Some(primary) = a.primary_track()
         {
-            audio_loaded_dropdown_menu(ui, t, a, primary, in_frames, slip_open, scrub_enabled, out);
+            audio_loaded_dropdown_menu(
+                ui,
+                t,
+                a,
+                primary,
+                in_frames,
+                slip_open,
+                scrub_enabled,
+                scrub_volume,
+                scrub_window_ms,
+                out,
+            );
         } else {
             ui.weak(tl!("No audio loaded (0 timeline rows used)."));
             ui.separator();
@@ -1703,4 +2659,32 @@ pub(crate) fn audio_toolbar_dropdown(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mix_stereo_wav_slice_respects_hann_envelope_speed_and_mute_solo() {
+        let samples = vec![0.8f32; 4800]; // 0.1s @ 48kHz
+        let mut tl = AudioTimeline::from_f32_samples("t1.wav", &samples, 48_000, 1).unwrap();
+        let asset2 = Arc::new(AudioAsset::from_f32_mono(photocraft_doc::AudioAssetId::fresh(), "t2.wav", &vec![-0.4f32; 4800], 48_000).unwrap());
+        tl.add_asset_as_track(asset2, 0.0);
+
+        // Speed 0.5x doubles output frame count for same timeline slice.
+        let wav_half = mix_stereo_wav_slice(&tl, 0.0, 0.075, 0.5, 1.0, 6.0).expect("wav 0.5x");
+        let pcm_half = &wav_half[44..];
+        assert_eq!(pcm_half.len(), 7200 * 4);
+        assert_eq!(i16::from_le_bytes([pcm_half[0], pcm_half[1]]), 0);
+        assert_eq!(i16::from_le_bytes([pcm_half[pcm_half.len() - 4], pcm_half[pcm_half.len() - 3]]), 0);
+
+        // Solo track 2 isolates negative signal, mute silences it.
+        tl.tracks[1].solo = true;
+        let wav_solo = mix_stereo_wav_slice(&tl, 0.0, 0.05, 1.0, 1.0, 6.0).expect("solo");
+        let mid_l = i16::from_le_bytes([wav_solo[44 + 1200 * 4], wav_solo[44 + 1200 * 4 + 1]]);
+        assert!(mid_l < -10_000, "expected negative solo track sample, got {mid_l}");
+        tl.tracks[1].mute = true;
+        assert!(mix_stereo_wav_slice(&tl, 0.0, 0.05, 1.0, 1.0, 6.0).is_none());
+    }
 }

@@ -515,6 +515,7 @@ fn paint_sticky_top_ruler(
     ui: &mut egui::Ui,
     t: &Tokens,
     tl: &Timeline,
+    audio: Option<&photocraft_doc::AudioTimeline>,
     ruler_rect: Rect,
     scroll_x: f32,
     p: f32,
@@ -557,14 +558,30 @@ fn paint_sticky_top_ruler(
     }
     ui.painter().line_segment([ruler_rect.left_bottom(), ruler_rect.right_bottom()], Stroke::new(1.0, t.card_border));
 
+    let mut marker_out = AudioMenuResult::default();
+    let hit_marker = crate::panels::timeline_audio::paint_ruler_markers(ui, t, audio, ruler_rect, content_x0, p, first, last, "stack", &mut marker_out);
+    if marker_out.stop {
+        out.stop = true;
+    }
+    if let Some(jf) = marker_out.jump_to_frame {
+        out.scrubbed_frame = Some(jf);
+        out.scrub_is_drag = false;
+    }
+    if marker_out.open_marker_editor.is_some() {
+        out.open_marker_editor = marker_out.open_marker_editor;
+    }
+    out.actions.extend(marker_out.actions);
+
     let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
-    if (resp.clicked() || resp.dragged())
+    if !hit_marker
+        && (resp.clicked() || resp.dragged())
         && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
     {
         let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
         if target != cur {
             out.stop = true;
             out.scrubbed_frame = Some(target);
+            out.scrub_is_drag = resp.dragged();
             out.actions.push(("timeline.setFrame", json!({ "frame": target })));
         }
     }
@@ -1823,7 +1840,7 @@ pub(crate) fn multi_track_stack_view(
         render_stack_corner(ui, t, corner_rect, names_collapsed, rows.len(), out);
     });
     ui.scope_builder(egui::UiBuilder::new().max_rect(ruler_rect), |ui| {
-        paint_sticky_top_ruler(ui, t, tl, ruler_rect, scroll_now.x, p, len, cur, out);
+        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, scroll_now.x, p, len, cur, out);
     });
     if let Some(p_row) = pinned_layer.as_ref() {
         render_pinned_active_layer_strip(

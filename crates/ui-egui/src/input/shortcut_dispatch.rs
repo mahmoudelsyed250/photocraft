@@ -623,9 +623,40 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, last: boo
             crate::menus::invoke(app, ctx, id, json!({}))
         };
         match r {
-            Ok(_) => {
-                if matches!(id, "timeline.previousFrame" | "timeline.nextFrame" | "animation.previousDrawing" | "animation.nextDrawing") {
+            Ok(val) => {
+                if matches!(
+                    id,
+                    "timeline.previousFrame"
+                        | "timeline.nextFrame"
+                        | "animation.previousDrawing"
+                        | "animation.nextDrawing"
+                        | "animation.audio.prevMarker"
+                        | "animation.audio.nextMarker"
+                ) {
                     app.ui.timeline.playing = false;
+                    app.audio_player.stop();
+                    if app.ui.timeline.audio_scrub_enabled
+                        && let Some(st) = app.session.active()
+                        && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
+                    {
+                        app.audio_player.play_scrub_frame(
+                            audio,
+                            t,
+                            t.current,
+                            app.ui.timeline.audio_scrub_window_ms,
+                            app.ui.timeline.audio_scrub_volume,
+                            false,
+                        );
+                    }
+                } else if id == "animation.audio.addMarker" {
+                    app.ui.timeline.playing = false;
+                    app.audio_player.stop();
+                    if let Some(mid) = val.get("markerId").and_then(serde_json::Value::as_u64)
+                        && let Some(st) = app.session.active()
+                        && let Some(marker) = st.doc.audio.as_ref().and_then(|a| a.markers.iter().find(|m| m.id.0 == mid))
+                    {
+                        app.ui.timeline.marker_editor = Some(crate::panels::timeline_audio::MarkerEditorState::from_marker(marker));
+                    }
                 }
                 Outcome::Ran
             }

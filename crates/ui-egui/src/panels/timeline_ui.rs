@@ -556,6 +556,10 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_scrub_window_ms() -> f32 {
+    crate::panels::timeline_audio::DEFAULT_SCRUB_WINDOW_MS
+}
+
 /// Timeline panel view state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimelineUi {
@@ -701,6 +705,18 @@ pub struct TimelineUi {
     /// Play a click-free short audio slice when scrubbing/clicking frames.
     #[serde(default = "default_true")]
     pub audio_scrub_enabled: bool,
+    /// Independent gain multiplier for audio scrubbing (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub audio_scrub_volume: f32,
+    /// Adjustable scrub slice window in milliseconds (`30.0..=180.0`, default `75.0`).
+    #[serde(default = "default_scrub_window_ms")]
+    pub audio_scrub_window_ms: f32,
+    /// Review playback speed multiplier (`0.25`, `0.5`, `0.75`, `1.0`, `1.5`, `2.0`).
+    #[serde(default = "default_one_f32")]
+    pub playback_speed: f32,
+    /// Active floating editor for creating or modifying an audio/dialogue marker.
+    #[serde(default, skip)]
+    pub marker_editor: Option<crate::panels::timeline_audio::MarkerEditorState>,
     /// Default Playblast output scale (`0.25`, `0.5`, or `1.0`).
     #[serde(default = "default_playblast_scale")]
     pub playblast_scale: f32,
@@ -832,6 +848,10 @@ impl Default for TimelineUi {
             audio_waveform_in_frames: true,
             audio_slip_open: false,
             audio_scrub_enabled: true,
+            audio_scrub_volume: 1.0,
+            audio_scrub_window_ms: crate::panels::timeline_audio::DEFAULT_SCRUB_WINDOW_MS,
+            playback_speed: 1.0,
+            marker_editor: None,
             playblast_scale: 1.0,
             playblast_transparent_bg: false,
             audio_waveform_gain: 1.0,
@@ -1011,6 +1031,18 @@ pub struct SceneSettings {
     /// Pending frame rate for `Create Video Timeline` before a timeline exists.
     #[serde(default = "default_pending_fps")]
     pub pending_fps: f32,
+    /// Optional FPS retime checkbox: resample drawings to match new FPS (OFF by default).
+    #[serde(default, skip)]
+    pub retime_drawings: bool,
+    /// Snapshot of scene frames when Scene Settings opened (for proportional frame suggestion).
+    #[serde(default, skip)]
+    pub orig_frames: usize,
+    /// Snapshot of scene FPS when Scene Settings opened.
+    #[serde(default, skip)]
+    pub orig_fps: f32,
+    /// Last FPS string used to auto-suggest frames when `retime_drawings` is enabled.
+    #[serde(default, skip)]
+    pub last_auto_retime_fps: Option<String>,
 }
 
 impl Default for SceneSettings {
@@ -1021,6 +1053,10 @@ impl Default for SceneSettings {
             fps: String::new(),
             pending_frames: default_pending_frames(),
             pending_fps: default_pending_fps(),
+            retime_drawings: false,
+            orig_frames: default_pending_frames(),
+            orig_fps: default_pending_fps(),
+            last_auto_retime_fps: None,
         }
     }
 }
@@ -1733,6 +1769,9 @@ pub(crate) struct StripActions {
     pub(crate) actions: Vec<(&'static str, Value)>,
     pub(crate) stop: bool,
     pub(crate) scrubbed_frame: Option<usize>,
+    pub(crate) scrub_is_drag: bool,
+    pub(crate) scrub_after_actions: bool,
+    pub(crate) open_marker_editor: Option<Option<u64>>,
     pub(crate) open_seq_import: Option<SequenceImportTarget>,
     pub(crate) open_popover: Option<Option<usize>>,
     pub(crate) toggle_onion_mute: Option<u64>,
@@ -2115,6 +2154,7 @@ pub(crate) fn finish_or_click_cell(
             *selection_anchor = Some(SelectionAnchor { layer: layer_id, frame: at });
             out.stop = true;
             out.scrubbed_frame = Some(at);
+            out.scrub_is_drag = false;
             out.actions.push(("timeline.setFrame", json!({ "frame": at })));
         }
     }
@@ -2545,13 +2585,46 @@ fn unified_frame_strip(
         if let Some(doc) = doc_opt {
             crate::panels::timeline_stack::paint_single_row_stack_badges(ui, t, doc, strip_rect, p, first_vis, last_vis, out);
         }
+        let mut hit_marker = false;
+        if filter_tab != TimelineFilterTab::Layers
+            && let Some(audio) = audio_opt
+            && !audio.markers.is_empty()
+        {
+            let marker_band = Rect::from_min_max(strip_rect.min, pos2(strip_rect.right(), strip_rect.top() + SUBHEADER_H + 2.0));
+            let mut marker_out = crate::panels::timeline_audio::AudioMenuResult::default();
+            hit_marker = crate::panels::timeline_audio::paint_ruler_markers(
+                ui,
+                t,
+                Some(audio),
+                marker_band,
+                strip_rect.left(),
+                p,
+                first_vis,
+                last_vis,
+                "strip",
+                &mut marker_out,
+            );
+            if marker_out.stop {
+                out.stop = true;
+            }
+            if let Some(jf) = marker_out.jump_to_frame {
+                out.scrubbed_frame = Some(jf);
+                out.scrub_is_drag = false;
+            }
+            if marker_out.open_marker_editor.is_some() {
+                out.open_marker_editor = marker_out.open_marker_editor;
+            }
+            out.actions.extend(marker_out.actions);
+        }
 
-        if let Some(target) = scrub_target
+        if !hit_marker
+            && let Some(target) = scrub_target
             && target != cur
             && out.actions.is_empty()
         {
             out.stop = true;
             out.scrubbed_frame = Some(target);
+            out.scrub_is_drag = true;
             out.actions.push(("timeline.setFrame", json!({ "frame": target })));
         }
     });
@@ -2973,6 +3046,8 @@ struct TimelineFrameCollect {
     toggle_play: bool,
     stop_play: bool,
     scrubbed_frame: Option<usize>,
+    scrub_is_drag: bool,
+    scrub_after_actions: bool,
     scene: bool,
     scene_open: bool,
     dock_toggle: bool,
@@ -2999,6 +3074,10 @@ struct TimelineFrameCollect {
     set_audio_in_frames: Option<bool>,
     set_audio_slip_open: Option<bool>,
     set_audio_scrub_enabled: Option<bool>,
+    set_audio_scrub_volume: Option<f32>,
+    set_audio_scrub_window_ms: Option<f32>,
+    set_playback_speed: Option<f32>,
+    open_marker_editor: Option<Option<u64>>,
     toggle_camera_view: bool,
     set_camera_overlay_visible: Option<bool>,
     toggle_camera_edit_on_canvas: bool,
@@ -3030,6 +3109,19 @@ impl TimelineFrameCollect {
         }
         if a.set_scrub_enabled.is_some() {
             self.set_audio_scrub_enabled = a.set_scrub_enabled;
+        }
+        if a.set_scrub_volume.is_some() {
+            self.set_audio_scrub_volume = a.set_scrub_volume;
+        }
+        if a.set_scrub_window_ms.is_some() {
+            self.set_audio_scrub_window_ms = a.set_scrub_window_ms;
+        }
+        if a.open_marker_editor.is_some() {
+            self.open_marker_editor = a.open_marker_editor;
+        }
+        if let Some(jf) = a.jump_to_frame {
+            self.scrubbed_frame = Some(jf);
+            self.scrub_is_drag = false;
         }
     }
 
@@ -3146,6 +3238,95 @@ fn timeline_settings_menu(
             ui.close();
         }
     });
+}
+
+fn playback_speed_dropdown_button(ui: &mut egui::Ui, t: &Tokens, speed: f32, collected: &mut TimelineFrameCollect) {
+    let active = (speed - 1.0).abs() > 0.02;
+    let label = if (speed - 0.25).abs() < 0.02 {
+        "0.25x"
+    } else if (speed - 0.75).abs() < 0.02 {
+        "0.75x"
+    } else if (speed - 0.5).abs() < 0.02 {
+        "0.5x"
+    } else if (speed - 1.5).abs() < 0.02 {
+        "1.5x"
+    } else if (speed - 2.0).abs() < 0.02 {
+        "2.0x"
+    } else {
+        "1.0x"
+    };
+    let fill = if active { t.accent_soft } else { t.field };
+    let stroke = Stroke::new(1.0, if active { t.accent } else { t.field_border });
+    let fg = if active { t.accent_text } else { t.text_dim };
+    let btn = egui::Button::new(RichText::new(label).monospace().size(10.5).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::from(t.radius_sm))
+        .min_size(vec2(36.0, 22.0));
+    let resp = ui.add(btn).on_hover_text(tl!("Review Playback Speed (0.25x .. 2.0x)"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Playback speed")));
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(90.0);
+        for &spd in &crate::panels::timeline_audio::PLAYBACK_SPEEDS {
+            let text = format!("{spd:.2}x").replace(".00x", ".0x").replace(".50x", ".5x");
+            if ui.selectable_label((speed - spd).abs() < 0.02, text).clicked() {
+                collected.set_playback_speed = Some(spd);
+                ui.close();
+            }
+        }
+    });
+}
+
+fn marker_toolbar_buttons(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    audio: Option<&photocraft_doc::AudioTimeline>,
+    cur: usize,
+    collected: &mut TimelineFrameCollect,
+) {
+    let has_markers = audio.is_some_and(|a| !a.markers.is_empty());
+    let has_prev = audio.is_some_and(|a| a.markers.iter().any(|m| m.frame < cur));
+    let has_next = audio.is_some_and(|a| a.markers.iter().any(|m| m.frame > cur));
+    let at_cur = audio.and_then(|a| a.markers.iter().find(|m| m.frame == cur));
+
+    let prev_btn = egui::Button::new(RichText::new("<M").monospace().size(10.0).color(if has_prev { t.text } else { t.text_dim }))
+        .fill(t.field)
+        .stroke(Stroke::new(1.0, t.field_border))
+        .corner_radius(egui::CornerRadius::from(t.radius_sm))
+        .min_size(vec2(24.0, 22.0));
+    let prev_resp = ui
+        .add_enabled(has_prev, prev_btn)
+        .on_hover_text(tl!("Previous Audio Marker (Ctrl+Alt+PageUp)"))
+        .on_disabled_hover_text(if has_markers { tl!("No earlier audio marker") } else { tl!("No audio markers yet") });
+    prev_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, has_prev, tl!("Previous audio marker")));
+    if prev_resp.clicked() {
+        collected.stop_play = true;
+        collected.scrub_after_actions = true;
+        collected.actions.push(("animation.audio.prevMarker", json!({})));
+    }
+
+    let pin_resp = crate::icons::button(ui, "pin", 22.0, at_cur.is_some(), tl!("Add / Edit Audio Marker at Playhead (Alt+M)"));
+    pin_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Add or edit audio marker")));
+    if pin_resp.clicked() {
+        collected.stop_play = true;
+        collected.open_marker_editor = Some(at_cur.map(|m| m.id.0));
+    }
+
+    let next_btn = egui::Button::new(RichText::new("M>").monospace().size(10.0).color(if has_next { t.text } else { t.text_dim }))
+        .fill(t.field)
+        .stroke(Stroke::new(1.0, t.field_border))
+        .corner_radius(egui::CornerRadius::from(t.radius_sm))
+        .min_size(vec2(24.0, 22.0));
+    let next_resp = ui
+        .add_enabled(has_next, next_btn)
+        .on_hover_text(tl!("Next Audio Marker (Ctrl+Alt+PageDown)"))
+        .on_disabled_hover_text(if has_markers { tl!("No later audio marker") } else { tl!("No audio markers yet") });
+    next_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, has_next, tl!("Next audio marker")));
+    if next_resp.clicked() {
+        collected.stop_play = true;
+        collected.scrub_after_actions = true;
+        collected.actions.push(("animation.audio.nextMarker", json!({})));
+    }
 }
 
 fn render_filter_tabs(ui: &mut egui::Ui, t: &Tokens, current: TimelineFilterTab, collected: &mut TimelineFrameCollect) {
@@ -3331,8 +3512,10 @@ fn render_timeline_contents(
                         collected.actions.push(("timeline.setProps", json!({ "workStart": ws, "workEnd": (we + 1).min(tl.duration) })));
                     }
                 }
+                playback_speed_dropdown_button(ui, t, app.ui.timeline.playback_speed, collected);
                 if crate::icons::button(ui, "chevron-left", 22.0, false, tl!("Previous frame")).clicked() {
                     collected.stop_play = true;
+                    collected.scrub_after_actions = true;
                     collected.actions.push(("timeline.previousFrame", json!({})));
                 }
                 ui.label(RichText::new(tl!("Frame")).color(t.text_dim));
@@ -3364,10 +3547,12 @@ fn render_timeline_contents(
                 ui.label(RichText::new(format!("/ {}", tl.duration)).color(t.text).monospace());
                 if crate::icons::button(ui, "chevron-right", 22.0, false, tl!("Next frame")).clicked() {
                     collected.stop_play = true;
+                    collected.scrub_after_actions = true;
                     collected.actions.push(("timeline.nextFrame", json!({})));
                 }
                 ui.separator();
                 ui.label(RichText::new(format!("{:.2}s", tl.time())).color(t.text_dim).monospace());
+                marker_toolbar_buttons(ui, t, app.session.active().and_then(|st| st.doc.audio.as_ref()), tl.current, collected);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::icons::button(ui, "trash", 20.0, false, tl!("Delete Timeline")).clicked() {
                         collected.stop_play = true;
@@ -3453,6 +3638,8 @@ fn render_timeline_contents(
                     app.ui.timeline.audio_waveform_in_frames,
                     app.ui.timeline.audio_slip_open,
                     app.ui.timeline.audio_scrub_enabled,
+                    app.ui.timeline.audio_scrub_volume,
+                    app.ui.timeline.audio_scrub_window_ms,
                     &mut audio_out,
                 );
                 collected.merge_audio(audio_out);
@@ -3524,6 +3711,13 @@ fn render_timeline_contents(
             }
             if strip_out.scrubbed_frame.is_some() {
                 collected.scrubbed_frame = strip_out.scrubbed_frame;
+                collected.scrub_is_drag = strip_out.scrub_is_drag;
+            }
+            if strip_out.scrub_after_actions {
+                collected.scrub_after_actions = true;
+            }
+            if strip_out.open_marker_editor.is_some() {
+                collected.open_marker_editor = strip_out.open_marker_editor;
             }
             collected.actions.extend(strip_out.actions);
             if let Some(target) = strip_out.open_seq_import {
@@ -3771,6 +3965,15 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if let Some(scrub_en) = c.set_audio_scrub_enabled {
         app.ui.timeline.audio_scrub_enabled = scrub_en;
     }
+    if let Some(vol) = c.set_audio_scrub_volume {
+        app.ui.timeline.audio_scrub_volume = vol.clamp(0.0, 2.0);
+    }
+    if let Some(win_ms) = c.set_audio_scrub_window_ms {
+        app.ui.timeline.audio_scrub_window_ms = win_ms.clamp(
+            crate::panels::timeline_audio::MIN_SCRUB_WINDOW_MS,
+            crate::panels::timeline_audio::MAX_SCRUB_WINDOW_MS,
+        );
+    }
     if let Some(enabled) = c.auto_unlink_toggle {
         let _ = app.run("animation.setAutoUnlink", json!({ "enabled": enabled }));
     }
@@ -3788,6 +3991,10 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         };
         app.ui.timeline.scene.frames = frames.to_string();
         app.ui.timeline.scene.fps = format_fps(fps);
+        app.ui.timeline.scene.retime_drawings = false;
+        app.ui.timeline.scene.orig_frames = frames;
+        app.ui.timeline.scene.orig_fps = fps;
+        app.ui.timeline.scene.last_auto_retime_fps = None;
     }
     if c.close {
         app.ui.timeline.open = false;
@@ -3824,6 +4031,27 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     }
 }
 
+fn start_playback_audio_at_current(app: &mut PhotocraftApp, now: f64) {
+    let speed = app.ui.timeline.playback_speed.clamp(0.25, 2.0);
+    if let Some(st) = app.session.active()
+        && let Some(t) = st.doc.timeline.as_ref()
+    {
+        let start = t.work_start.min(t.duration.saturating_sub(1));
+        let end = t.work_end.clamp(start + 1, t.duration);
+        let cur = if t.current < start || t.current >= end { start } else { t.current };
+        app.ui.timeline.play_anchor_time = now;
+        app.ui.timeline.play_anchor_frame = cur;
+        app.ui.timeline.play_last_steps = 0;
+        if let Some(audio) = st.doc.audio.as_ref() {
+            if cur == start {
+                app.audio_player.play_loop(audio, t, start, end, speed);
+            } else {
+                app.audio_player.play_from(audio, t, cur, end, speed);
+            }
+        }
+    }
+}
+
 fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play: bool, toggle_play: bool) {
     if stop_play {
         app.ui.timeline.playing = false;
@@ -3837,23 +4065,7 @@ fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play
     let now = ctx.input(|i| i.time);
     app.ui.timeline.last_time = now;
     if app.ui.timeline.playing {
-        if let Some(st) = app.session.active()
-            && let Some(t) = st.doc.timeline.as_ref()
-        {
-            let start = t.work_start.min(t.duration.saturating_sub(1));
-            let end = t.work_end.clamp(start + 1, t.duration);
-            let cur = if t.current < start || t.current >= end { start } else { t.current };
-            app.ui.timeline.play_anchor_time = now;
-            app.ui.timeline.play_anchor_frame = cur;
-            app.ui.timeline.play_last_steps = 0;
-            if let Some(audio) = st.doc.audio.as_ref() {
-                if cur == start {
-                    app.audio_player.play_loop(audio, t, start, end);
-                } else {
-                    app.audio_player.play_from(audio, t, cur, end);
-                }
-            }
-        }
+        start_playback_audio_at_current(app, now);
     } else {
         app.audio_player.stop();
     }
@@ -3905,6 +4117,13 @@ pub(crate) fn toggle_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
     apply_timeline_toggles(app, ctx, tl, &c);
     apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play);
+    if let Some(spd) = c.set_playback_speed {
+        app.ui.timeline.playback_speed = spd.clamp(0.25, 2.0);
+        if app.ui.timeline.playing {
+            let now = ctx.input(|i| i.time);
+            start_playback_audio_at_current(app, now);
+        }
+    }
     for (cmd, p) in c.actions {
         let chain_layer = c.scene && cmd == "timeline.create";
         let result = app.run(cmd, p);
@@ -3929,17 +4148,47 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
             let _ = app.run("layer.new.layer", json!({}));
         }
     }
-    if let Some(target) = c.scrubbed_frame
-        && !app.ui.timeline.playing
-        && app.ui.timeline.audio_scrub_enabled
-        && app.ui.timeline.last_scrub_audio_frame != Some(target)
+    if let Some(marker_id_opt) = c.open_marker_editor
+        && let Some(st) = app.session.active()
+        && let Some(t) = st.doc.timeline.as_ref()
     {
-        app.ui.timeline.last_scrub_audio_frame = Some(target);
-        if let Some(st) = app.session.active()
-            && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
-        {
-            app.audio_player.play_scrub_frame(audio, t, target);
+        let existing = match marker_id_opt {
+            Some(mid) => st.doc.audio.as_ref().and_then(|a| a.markers.iter().find(|m| m.id.0 == mid)),
+            None => st.doc.audio.as_ref().and_then(|a| a.markers.iter().find(|m| m.frame == t.current)),
+        };
+        app.ui.timeline.marker_editor = Some(match existing {
+            Some(m) => crate::panels::timeline_audio::MarkerEditorState::from_marker(m),
+            None => crate::panels::timeline_audio::MarkerEditorState::for_new(t.current),
+        });
+    }
+    let scrub_req = c.scrubbed_frame.map(|f| (f, c.scrub_is_drag)).or_else(|| {
+        if c.scrub_after_actions {
+            app.session.active().and_then(|st| st.doc.timeline.as_ref()).map(|t| (t.current, false))
+        } else {
+            None
         }
+    });
+    if let Some((target, is_drag)) = scrub_req {
+        if !app.ui.timeline.playing
+            && app.ui.timeline.audio_scrub_enabled
+            && (!is_drag || app.ui.timeline.last_scrub_audio_frame != Some(target))
+        {
+            app.ui.timeline.last_scrub_audio_frame = Some(target);
+            if let Some(st) = app.session.active()
+                && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
+            {
+                app.audio_player.play_scrub_frame(
+                    audio,
+                    t,
+                    target,
+                    app.ui.timeline.audio_scrub_window_ms,
+                    app.ui.timeline.audio_scrub_volume,
+                    is_drag,
+                );
+            }
+        }
+    } else if !ctx.input(|i| i.pointer.any_down()) {
+        app.ui.timeline.last_scrub_audio_frame = None;
     }
     if let Some(target) = c.open_seq_import {
         start_sequence_import_dialog(app, target);
@@ -4421,6 +4670,10 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.ui.timeline.scene.open {
         let mut scene_frames = app.ui.timeline.scene.frames.clone();
         let mut scene_fps = app.ui.timeline.scene.fps.clone();
+        let mut scene_retime = app.ui.timeline.scene.retime_drawings;
+        let orig_frames = app.ui.timeline.scene.orig_frames.max(1);
+        let orig_fps = app.ui.timeline.scene.orig_fps.max(1e-3);
+        let mut last_auto_fps = app.ui.timeline.scene.last_auto_retime_fps.clone();
         let max_frames = photocraft_doc::video::MAX_FRAMES;
         crate::analysis_ui::panel_window(app, ctx, "timeline-scene", tl!("Scene Settings"), vec2(0.0, 300.0), 340.0, |ui| {
             ui.horizontal(|ui| {
@@ -4456,6 +4709,22 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     }
                 }
             });
+            let retime_resp = ui.checkbox(&mut scene_retime, tl!("Retime Drawings to Match New FPS")).on_hover_text(tl!(
+                "Audio clips stay fixed in real seconds and audio markers follow audio time. Enable only to resample drawings to the new FPS."
+            ));
+            if retime_resp.changed() && !scene_retime {
+                last_auto_fps = None;
+            }
+            if scene_retime
+                && let Some(new_f) = scene_fps.trim().parse::<f32>().ok().filter(|f| f.is_finite() && (1.0..=1000.0).contains(f))
+                && last_auto_fps.as_deref() != Some(scene_fps.trim())
+            {
+                let suggested = ((orig_frames as f64) * (f64::from(new_f) / f64::from(orig_fps)))
+                    .round()
+                    .clamp(1.0, max_frames as f64) as usize;
+                scene_frames = suggested.to_string();
+                last_auto_fps = Some(scene_fps.trim().to_string());
+            }
             let frames = scene_frames.trim().parse::<usize>().ok().filter(|n| (1..=max_frames).contains(n));
             let fps = scene_fps.trim().parse::<f32>().ok().filter(|f| f.is_finite() && (1.0..=1000.0).contains(f));
             let bad = (!scene_frames.trim().is_empty() && frames.is_none()) || (!scene_fps.trim().is_empty() && fps.is_none());
@@ -4475,6 +4744,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         });
         app.ui.timeline.scene.frames = scene_frames;
         app.ui.timeline.scene.fps = scene_fps;
+        app.ui.timeline.scene.retime_drawings = scene_retime;
+        app.ui.timeline.scene.last_auto_retime_fps = last_auto_fps;
     }
 
     if scene_apply {
@@ -4486,7 +4757,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.ui.timeline.scene.pending_frames = n;
             app.ui.timeline.scene.pending_fps = f;
             if tl.is_some() {
-                let _ = app.run("timeline.setScene", json!({ "frames": n, "fps": f }));
+                let retime = app.ui.timeline.scene.retime_drawings;
+                let _ = app.run("timeline.setScene", json!({ "frames": n, "fps": f, "retimeDrawings": retime }));
                 sync_timeline_selection_from_app(app);
             }
             app.ui.timeline.scene.open = false;
@@ -4497,6 +4769,15 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     light_table_window(app, ctx);
     pending_audio_drop_window(app, ctx);
+    let mut marker_out = crate::panels::timeline_audio::AudioMenuResult::default();
+    crate::panels::timeline_audio::marker_editor_window(ctx, &t, &mut app.ui.timeline.marker_editor, &mut marker_out);
+    if marker_out.stop {
+        app.ui.timeline.playing = false;
+        app.audio_player.stop();
+    }
+    for (cmd, p) in marker_out.actions {
+        let _ = app.run(cmd, p);
+    }
     crate::panels::timeline_stack::cross_section_popover(app, ctx);
     let _ = handle_timeline_escape(app, ctx);
 
@@ -4610,6 +4891,40 @@ fn maybe_prefetch_upcoming_frames(app: &mut PhotocraftApp) {
     slot.1.notify_one();
 }
 
+fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timeline, audio: &photocraft_doc::AudioTimeline, now: f64) -> bool {
+    use crate::panels::timeline_audio::PlaybackClockSample;
+
+    let fps = f64::from(t.fps.max(1.0));
+    let speed = app.ui.timeline.playback_speed.clamp(0.25, 2.0);
+    let start = t.work_start.min(t.duration.saturating_sub(1));
+    let end = t.work_end.clamp(start + 1, t.duration);
+    let work_len = (end - start).max(1);
+
+    match app.audio_player.sample_clock() {
+        PlaybackClockSample::Pending => true,
+        PlaybackClockSample::Running { timeline_sec, wrapped_end } => {
+            if wrapped_end {
+                app.ui.timeline.play_anchor_time = now;
+                app.ui.timeline.play_anchor_frame = start;
+                app.ui.timeline.play_last_steps = 0;
+                app.audio_player.play_loop(audio, t, start, end, speed);
+                if start != t.current {
+                    let _ = app.run("timeline.setFrame", json!({ "frame": start as u64 }));
+                }
+            } else {
+                let abs_frame = (timeline_sec * fps + 1e-6).floor().max(0.0) as usize;
+                let next = start + (abs_frame.saturating_sub(start) % work_len);
+                app.ui.timeline.last_time = now;
+                if next != t.current {
+                    let _ = app.run("timeline.setFrame", json!({ "frame": next as u64 }));
+                }
+            }
+            true
+        }
+        PlaybackClockSample::Stopped => false,
+    }
+}
+
 fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some((t, audio_opt)) = app.session.active().and_then(|d| d.doc.timeline.clone().map(|t| (t, d.doc.audio.clone()))) else {
         app.ui.timeline.playing = false;
@@ -4617,7 +4932,15 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     };
     let now = ctx.input(|i| i.time);
-    let fps = f64::from(t.fps.max(1.0));
+    if let Some(audio) = audio_opt.as_ref().filter(|a| !a.is_empty())
+        && tick_audio_master_playback(app, &t, audio, now)
+    {
+        ctx.request_repaint();
+        return;
+    }
+
+    let speed = f64::from(app.ui.timeline.playback_speed.clamp(0.25, 2.0));
+    let fps = f64::from(t.fps.max(1.0)) * speed;
     let elapsed = (now - app.ui.timeline.play_anchor_time).max(0.0);
     let steps = (elapsed * fps + 1e-6).floor() as usize;
     if steps > app.ui.timeline.play_last_steps {
@@ -4635,7 +4958,7 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.ui.timeline.play_anchor_frame = next;
             app.ui.timeline.play_last_steps = 0;
             if let Some(audio) = audio_opt.as_ref() {
-                app.audio_player.play_loop(audio, &t, start, end);
+                app.audio_player.play_loop(audio, &t, start, end, speed as f32);
             }
         }
         if next != t.current {
@@ -5700,5 +6023,43 @@ mod tests {
         assert_eq!(tl_ui.audio_track_at(pos2(50.0, 120.0)), Some(AudioTrackId(1)));
         assert_eq!(tl_ui.audio_track_at(pos2(50.0, 170.0)), Some(AudioTrackId(2)));
         assert_eq!(tl_ui.audio_track_at(pos2(50.0, 220.0)), None);
+    }
+
+    #[test]
+    fn playback_speed_markers_and_scene_retime_ui() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 32, "height": 32})).unwrap();
+        app.run("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        app.run("animation.audio.addMarker", json!({"frame": 6, "label": "ضربة"})).unwrap();
+        app.run("animation.audio.addMarker", json!({"frame": 18, "label": "كلمة"})).unwrap();
+
+        let mut h = harness(app);
+        h.get_by_label("Playback speed").click();
+        h.run_steps(2);
+        h.get_by_label("0.5x").click();
+        h.run_steps(2);
+        assert!((h.state().ui.timeline.playback_speed - 0.5).abs() < 1e-4);
+
+        h.get_by_label("Next audio marker").click();
+        h.run_steps(2);
+        assert_eq!(h.state().session.active().unwrap().doc.timeline.as_ref().unwrap().current, 6);
+        h.get_by_label("Next audio marker").click();
+        h.run_steps(2);
+        assert_eq!(h.state().session.active().unwrap().doc.timeline.as_ref().unwrap().current, 18);
+        h.get_by_label("Previous audio marker").click();
+        h.run_steps(2);
+        assert_eq!(h.state().session.active().unwrap().doc.timeline.as_ref().unwrap().current, 6);
+
+        // Open Scene Settings -> change FPS to 12 -> check Retime Drawings -> frames suggested = 12.
+        h.get_by_label("Scene Settings").click();
+        h.run_steps(2);
+        assert!(!h.state().ui.timeline.scene.retime_drawings);
+        h.get_by_label("12 fps").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.scene.frames, "24", "OFF by default keeps frame count 24");
+        h.get_by_label("Retime Drawings to Match New FPS").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.scene.retime_drawings);
+        assert_eq!(h.state().ui.timeline.scene.frames, "12", "suggests proportional frame count");
     }
 }
