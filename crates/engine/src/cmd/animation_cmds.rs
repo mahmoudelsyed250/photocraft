@@ -580,10 +580,27 @@ fn reduce_hold_group(s: &mut Session, cmd: &str, p: &Value, by: usize) -> Result
     })
 }
 
+/// Resolves the hold/reduce count: explicit `by` wins, otherwise `useStep: true` uses `Timeline.step`, else `1`.
+fn resolve_hold_by(cmd: &str, p: &Value, s: &Session) -> Result<usize> {
+    let use_step = bool_opt(cmd, p, "useStep", false)?;
+    if p.get("by").filter(|v| !v.is_null()).is_some() {
+        return by_param(cmd, p);
+    }
+    if use_step {
+        let step = s
+            .active()
+            .and_then(|st| st.doc.timeline.as_ref())
+            .map_or(1, |t| t.step as usize)
+            .clamp(1, photocraft_doc::video::MAX_STEP as usize);
+        return Ok(step);
+    }
+    Ok(1)
+}
+
 fn hold(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.hold";
     object_param(cmd, p)?;
-    let by = by_param(cmd, p)?;
+    let by = resolve_hold_by(cmd, p, s)?;
     let linked = bool_opt(cmd, p, "linked", false)?;
     if !linked {
         let active_is_group = s.active().and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id))).is_some_and(|l| l.video.is_none() && l.is_group());
@@ -642,7 +659,7 @@ fn hold(s: &mut Session, p: &Value) -> Result<Value> {
 fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.reduceHold";
     object_param(cmd, p)?;
-    let by = by_param(cmd, p)?;
+    let by = resolve_hold_by(cmd, p, s)?;
     let linked = bool_opt(cmd, p, "linked", false)?;
     if !linked {
         let active_is_group = s.active().and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id))).is_some_and(|l| l.video.is_none() && l.is_group());
@@ -1060,14 +1077,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.hold",
             "Hold Cel",
-            r#"{frame?:current, by?:1, linked?:false} → {frame, cel?, frames?, cels?, layersUpdated?}"#,
+            r#"{frame?:current, by?:1, useStep?:false, linked?:false} → {frame, cel?, frames?, cels?, layersUpdated?}"#,
             has_video_or_video_group,
             |s, p| hold(s, p)
         ),
         spec!(
             "animation.reduceHold",
             "Reduce Hold",
-            r#"{frame?:current, by?:1, linked?:false} → {frame, reduced, frames?, cels?, layersUpdated?}"#,
+            r#"{frame?:current, by?:1, useStep?:false, linked?:false} → {frame, reduced, frames?, cels?, layersUpdated?}"#,
             has_video_or_video_group,
             |s, p| reduce_hold(s, p)
         ),
@@ -1526,5 +1543,37 @@ mod tests {
         let v_back = video(&s);
         assert!(v_back.frame(0).unwrap().rgba(1, 1)[0] > 0.9);
         assert!(v_back.frame(2).unwrap().rgba(1, 1)[2] > 0.9);
+    }
+
+    #[test]
+    fn hold_and_reduce_respect_use_step_in_one_undo_step() {
+        let mut s = session();
+        s.execute("animation.setStep", json!({"step": 3})).unwrap();
+        let initial_len = video(&s).len();
+
+        // Omitting useStep keeps the default by=1 behavior.
+        s.execute("animation.hold", json!({"frame": 0})).unwrap();
+        assert_eq!(video(&s).len(), initial_len + 1);
+        assert!(s.undo());
+        assert_eq!(video(&s).len(), initial_len);
+
+        // useStep: true extends by Timeline.step (3 frames) in a single Undo step.
+        s.execute("animation.hold", json!({"frame": 0, "useStep": true})).unwrap();
+        let v_held = video(&s);
+        assert_eq!(v_held.len(), initial_len + 3);
+        let c0 = v_held.cel_at(0).unwrap();
+        assert_eq!(v_held.cel_at(1), Some(c0));
+        assert_eq!(v_held.cel_at(2), Some(c0));
+        assert_eq!(v_held.cel_at(3), Some(c0));
+
+        // useStep: true reduces by Timeline.step (3 frames) in a single Undo step.
+        s.execute("animation.reduceHold", json!({"frame": 0, "useStep": true})).unwrap();
+        assert_eq!(video(&s).len(), initial_len);
+        assert!(s.undo());
+        assert_eq!(video(&s).len(), initial_len + 3);
+        assert!(s.undo());
+        assert_eq!(video(&s).len(), initial_len);
+
+        assert!(s.execute("animation.hold", json!({"useStep": "yes"})).is_err());
     }
 }

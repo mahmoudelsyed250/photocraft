@@ -17,3 +17,7 @@ target/
 dist/
 plan/pending/
 plan/code_index/
+
+*.rar
+
+*.rar

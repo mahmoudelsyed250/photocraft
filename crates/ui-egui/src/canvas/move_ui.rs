@@ -403,13 +403,14 @@ pub(crate) fn carries_selection(app: &PhotocraftApp) -> bool {
 }
 
 pub(crate) fn with_selected_frames(app: &PhotocraftApp, mut params: serde_json::Value) -> serde_json::Value {
-    let is_anim = app.session.active().and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id))).is_some_and(|l| l.video.is_some());
-    if is_anim
-        && app.ui.timeline.selected_frames.len() > 1
-        && let Some(obj) = params.as_object_mut()
-    {
-        let frames: Vec<usize> = app.ui.timeline.selected_frames.iter().copied().collect();
-        obj.insert("frames".into(), json!(frames));
+    let Some(st) = app.session.active() else { return params };
+    let is_anim = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.video.is_some());
+    if is_anim && let Some(obj) = params.as_object_mut() {
+        let sel = app.ui.timeline.active_selected_frames(&st.doc, st.active_layer);
+        if sel.len() > 1 {
+            let frames: Vec<usize> = sel.into_iter().collect();
+            obj.insert("frames".into(), json!(frames));
+        }
     }
     params
 }
