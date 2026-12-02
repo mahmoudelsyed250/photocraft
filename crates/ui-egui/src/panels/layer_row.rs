@@ -168,14 +168,14 @@ pub(super) fn paint_clipping_indicator(painter: &egui::Painter, at: Pos2, color:
 /// Where the row's disclosure triangle starts (after the eye column and the depth's indentation) and
 /// the layer thumbnail's size, for a row `rect` with thumbnails of `base` (0 when off). The painted
 /// row and an off-screen group's widget-only triangle share it, so the hit area is the same (#13117).
-fn triangle_x_and_thumb_size(l: &Layer, depth: usize, rect: Rect, base: f32, has_timeline: bool) -> (f32, f32) {
+fn triangle_x_and_thumb_size(l: &Layer, depth: usize, rect: Rect, base: f32, has_timeline: bool, is_ref_layer: bool) -> (f32, f32) {
     // Everything but the thumbnails, the indentation and the name, so a narrow panel squeezes
     // the indentation first, then the thumbnails (a layer with two masks has three).
     let others = 6.0
         + 28.0
         + if l.is_group() { crate::layer_tree_ui::TRIANGLE_W } else { 0.0 }
         + if l.clipped { 12.0 } else { 0.0 }
-        + crate::layer_row_ui::reserved_width_in(l, has_timeline);
+        + crate::layer_row_ui::reserved_width_with_ref(l, has_timeline, is_ref_layer);
     let ts = if base == 0.0 { 0.0 } else { crate::mask_thumbs_ui::thumb_size(l, base, rect.width() - others) };
     let fixed = others + if ts == 0.0 { 0.0 } else { ts + 6.0 + crate::mask_thumbs_ui::width(l, ts) };
     // A layer inside a group (or an artboard) indents one step more than its depth, past the
@@ -239,9 +239,10 @@ pub(super) fn layer_row(
     // its disclosure widget (accessibility, scroll-to) and paints nothing (#13117). A row whose
     // menu (its own or the eye column's) is open, or that is being renamed, stays whole.
     let has_timeline = doc.timeline.is_some();
+    let is_ref_layer = has_timeline && app.ui.timeline.anim_color.line_layer_id == Some(l.id.0);
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() && !eye_menu_open(ui, l) && crate::layer_row_ui::renaming(ctx) != Some(l.id.0) {
         if l.is_group() {
-            let (x, _) = triangle_x_and_thumb_size(l, depth, rect, base, has_timeline);
+            let (x, _) = triangle_x_and_thumb_size(l, depth, rect, base, has_timeline, is_ref_layer);
             crate::layer_tree_ui::disclosure_widget(ui, rect, x, l, actions);
         }
         return rect;
@@ -253,7 +254,7 @@ pub(super) fn layer_row(
     }
     paint_row_background(&painter, &t, l, rect, selected, is_hovered);
     let eye_resp = eye_column(app, ui, l, row, rect, actions);
-    let (mut x, ts) = triangle_x_and_thumb_size(l, depth, rect, base, has_timeline);
+    let (mut x, ts) = triangle_x_and_thumb_size(l, depth, rect, base, has_timeline, is_ref_layer);
     let toggled = crate::layer_tree_ui::disclosure(ui, rect, &mut x, l, actions);
     if l.clipped {
         paint_clipping_indicator(&painter, pos2(x, rect.center().y), t.text_faint);
@@ -275,7 +276,8 @@ pub(super) fn layer_row(
     paint_target_brackets(app, &painter, &t, &rc);
     // Right-hand indicators first; the name gets what is left and ends in "…" (#144).
     let fx_open = app.session.active().is_none_or(|d| !d.fx_collapsed.contains(&l.id));
-    let (name_right, indicators, indicator_clicked) = crate::layer_row_ui::indicators(ui, &painter, rect, x, l, fx_open, has_timeline, actions);
+    let (name_right, indicators, indicator_clicked) =
+        crate::layer_row_ui::indicators_with_ref(ui, &painter, rect, x, l, fx_open, has_timeline, is_ref_layer, actions);
     // Dragging the fx badge drags all the layer's effects, not the layer (Photoshop). Like the eye,
     // it takes the drag from the row; clicks still reach the row.
     if let Some(&(_, badge)) = indicators.iter().find(|(k, _)| *k == crate::layer_row_ui::Indicator::Fx)

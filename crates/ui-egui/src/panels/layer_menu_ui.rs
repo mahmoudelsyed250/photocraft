@@ -176,6 +176,13 @@ pub fn show(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bo
                 actions.push(("animation.layer.toggleKind".into(), json!({"layer": l.id.0})));
                 ui.close();
             }
+            let is_ref = app.ui.timeline.anim_color.line_layer_id == Some(l.id.0);
+            let ref_label = if is_ref { tl!("Clear Reference Layer") } else { tl!("Set as Reference Layer") };
+            if ui.button(ref_label).clicked() {
+                let val = if is_ref { Value::Null } else { json!(l.id.0) };
+                actions.push(("ui.animRefLayer".into(), val));
+                ui.close();
+            }
         }
         ui.separator();
         if ui.button(tl!("Rename Layer…")).clicked() {

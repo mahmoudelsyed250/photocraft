@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Color32, CursorIcon, PointerButton, Pos2, Rect, Stroke, pos2, vec2};
+use photocraft_algo::anim_fill::{GapBridge, MAX_FILL_PIXELS, SmartFillOptions, detect_endpoint_bridges};
 use photocraft_doc::{Document, Layer, LayerId};
 use photocraft_geom::Rect as DRect;
 use serde_json::json;
@@ -14,11 +15,12 @@ use serde_json::json;
 use super::paint::paint_mapped_image_at;
 use super::view_xform::ViewXform;
 use crate::PhotocraftApp;
-use crate::panels::timeline_anim_tools::{AnimColorMode, CanvasInspectorMode, SpacingArcState};
+use crate::panels::timeline_anim_tools::{AnimColorMode, CanvasInspectorMode, EncloseSubMode, FillLineSource, SpacingArcState};
 use crate::theme::Tokens;
 
 const MAX_INSPECT_SIDE: usize = 1024;
 const MAX_INSPECT_CACHE: usize = 8;
+const MAX_GAP_PREVIEW_CACHE: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct InspectCacheKey {
@@ -400,79 +402,134 @@ fn handle_arc_drag(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui
     false
 }
 
+fn handle_smart_bucket_input(app: &mut PhotocraftApp, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
+    let hover = if response.hovered() {
+        response.hover_pos().map(|p| {
+            let d = xf.to_doc(p);
+            [d[0] as f32, d[1] as f32]
+        })
+    } else {
+        None
+    };
+    app.ui.timeline.anim_color.hover_doc_pos = hover;
+
+    if response.clicked_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let ac = &app.ui.timeline.anim_color;
+        let d = xf.to_doc(pos);
+        let mut params = json!({
+            "x": d[0].round() as i32,
+            "y": d[1].round() as i32,
+            "gapRadius": ac.gap_radius,
+            "areaScale": ac.area_scale,
+            "lineSource": ac.line_source.as_param(),
+            "frame": frame
+        });
+        if ac.line_source == FillLineSource::RefLayer
+            && let Some(lid) = ac.line_layer_id
+        {
+            params["lineLayer"] = json!(lid);
+        }
+        let _ = app.run("animation.fill.smart", params);
+        return true;
+    }
+    false
+}
+
+fn handle_enclose_input(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
+    app.ui.timeline.anim_color.hover_doc_pos = None;
+    let enclose_mode = app.ui.timeline.anim_color.enclose_mode;
+    let erasing = enclose_mode == EncloseSubMode::FreehandErase
+        || (enclose_mode == EncloseSubMode::FreehandFill && ctx.input(|i| i.modifiers.alt));
+
+    if response.dragged_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let pt = xf.to_doc(pos);
+        app.ui.timeline.anim_color.lasso_erasing = erasing;
+        let pts = &mut app.ui.timeline.anim_color.lasso_pts;
+        if pts.last().is_none_or(|p| (p[0] - pt[0]).hypot(p[1] - pt[1]) >= 2.0) && pts.len() < 8192 {
+            pts.push(pt);
+        }
+        return true;
+    }
+    if response.drag_stopped() && !app.ui.timeline.anim_color.lasso_pts.is_empty() {
+        let pts = std::mem::take(&mut app.ui.timeline.anim_color.lasso_pts);
+        let was_erasing = std::mem::take(&mut app.ui.timeline.anim_color.lasso_erasing);
+        if pts.len() >= 3 {
+            let ac = &app.ui.timeline.anim_color;
+            let mode_str = if was_erasing {
+                "freehandErase"
+            } else {
+                match enclose_mode {
+                    EncloseSubMode::FreehandFill => "freehandFill",
+                    EncloseSubMode::FreehandErase => "freehandErase",
+                    EncloseSubMode::EncloseLineart => "lineart",
+                }
+            };
+            let active_id = app.session.active().and_then(|st| st.active_layer);
+            let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
+            let mut params = json!({
+                "points": pts,
+                "mode": mode_str,
+                "gapRadius": ac.gap_radius,
+                "areaScale": ac.area_scale,
+                "fillTinyGaps": ac.fill_tiny_gaps,
+                "lineSource": ac.line_source.as_param(),
+                "frame": frame
+            });
+            if selected_frames.len() > 1 {
+                params["frames"] = json!(selected_frames);
+            }
+            if ac.line_source == FillLineSource::RefLayer
+                && let Some(lid) = ac.line_layer_id
+            {
+                params["lineLayer"] = json!(lid);
+            }
+            let _ = app.run("animation.fill.enclose", params);
+        }
+        return true;
+    }
+    false
+}
+
+fn handle_range_fill_input(app: &mut PhotocraftApp, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
+    app.ui.timeline.anim_color.hover_doc_pos = None;
+    if response.clicked_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let pt = xf.to_doc(pos);
+        if app.ui.timeline.anim_color.range_start.is_none() || app.ui.timeline.anim_color.range_end.is_some() {
+            app.ui.timeline.anim_color.range_start = Some((frame, pt));
+            app.ui.timeline.anim_color.range_end = None;
+        } else {
+            app.ui.timeline.anim_color.range_end = Some((frame, pt));
+        }
+        return true;
+    }
+    false
+}
+
 fn handle_color_suite_input(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform) -> bool {
     let mode = app.ui.timeline.anim_color.mode;
     if mode == AnimColorMode::Off {
         app.ui.timeline.anim_color.lasso_pts.clear();
+        app.ui.timeline.anim_color.lasso_erasing = false;
+        app.ui.timeline.anim_color.hover_doc_pos = None;
         return false;
     }
     let Some((_, _, frame)) = active_doc_size_or_none(app) else {
         return false;
     };
-    let line_layer = app.ui.timeline.anim_color.line_layer_id;
-    let gap_r = app.ui.timeline.anim_color.gap_radius;
-    let area_scale = app.ui.timeline.anim_color.area_scale;
-    let fill_tiny = app.ui.timeline.anim_color.fill_tiny_gaps;
-
     if response.hovered() {
         ctx.set_cursor_icon(CursorIcon::Crosshair);
     }
-
     match mode {
         AnimColorMode::Off => false,
-        AnimColorMode::SmartBucket => {
-            if response.clicked_by(PointerButton::Primary)
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                let d = xf.to_doc(pos);
-                let mut params = json!({ "x": d[0].round() as i32, "y": d[1].round() as i32, "gapRadius": gap_r, "areaScale": area_scale, "frame": frame });
-                if let Some(lid) = line_layer {
-                    params["lineLayer"] = json!(lid);
-                }
-                let _ = app.run("animation.fill.smart", params);
-                return true;
-            }
-            false
-        }
-        AnimColorMode::EncloseFill => {
-            if response.dragged_by(PointerButton::Primary)
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                let pt = xf.to_doc(pos);
-                let pts = &mut app.ui.timeline.anim_color.lasso_pts;
-                if pts.last().is_none_or(|p| (p[0] - pt[0]).hypot(p[1] - pt[1]) >= 2.0) && pts.len() < 8192 {
-                    pts.push(pt);
-                }
-                return true;
-            }
-            if response.drag_stopped() && !app.ui.timeline.anim_color.lasso_pts.is_empty() {
-                let pts = std::mem::take(&mut app.ui.timeline.anim_color.lasso_pts);
-                if pts.len() >= 3 {
-                    let mut params = json!({ "points": pts, "gapRadius": gap_r, "areaScale": area_scale, "fillTinyGaps": fill_tiny, "frame": frame });
-                    if let Some(lid) = line_layer {
-                        params["lineLayer"] = json!(lid);
-                    }
-                    let _ = app.run("animation.fill.enclose", params);
-                }
-                return true;
-            }
-            false
-        }
-        AnimColorMode::RangeFill => {
-            if response.clicked_by(PointerButton::Primary)
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                let pt = xf.to_doc(pos);
-                if app.ui.timeline.anim_color.range_start.is_none() || app.ui.timeline.anim_color.range_end.is_some() {
-                    app.ui.timeline.anim_color.range_start = Some((frame, pt));
-                    app.ui.timeline.anim_color.range_end = None;
-                } else {
-                    app.ui.timeline.anim_color.range_end = Some((frame, pt));
-                }
-                return true;
-            }
-            false
-        }
+        AnimColorMode::SmartBucket => handle_smart_bucket_input(app, response, xf, frame),
+        AnimColorMode::EncloseFill => handle_enclose_input(app, ctx, response, xf, frame),
+        AnimColorMode::RangeFill => handle_range_fill_input(app, response, xf, frame),
     }
 }
 
@@ -496,8 +553,119 @@ pub(crate) fn handle_anim_tools_input(app: &mut PhotocraftApp, ctx: &egui::Conte
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GapPreviewKey {
+    doc_id: u64,
+    frame: usize,
+    source_mode: u8,
+    ref_layer: u64,
+    active_layer: u64,
+    gap_radius: u8,
+    fingerprint: u64,
+}
+
+#[derive(Default)]
+struct GapPreviewCache {
+    clock: u64,
+    entries: HashMap<GapPreviewKey, (u64, Vec<GapBridge>)>,
+}
+
+impl GapPreviewCache {
+    fn get_or_compute(&mut self, key: GapPreviewKey, compute: impl FnOnce() -> Vec<GapBridge>) -> Vec<GapBridge> {
+        self.clock = self.clock.saturating_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = stamp;
+            return entry.1.clone();
+        }
+        let bridges = compute();
+        while self.entries.len() >= MAX_GAP_PREVIEW_CACHE {
+            let Some(victim) = self.entries.iter().min_by_key(|(_, (s, _))| *s).map(|(k, _)| *k) else { break };
+            self.entries.remove(&victim);
+        }
+        self.entries.insert(key, (stamp, bridges.clone()));
+        bridges
+    }
+}
+
+fn gap_preview_cache(ctx: &egui::Context) -> Arc<Mutex<GapPreviewCache>> {
+    let id = egui::Id::unique("photocraft-gap-preview-cache");
+    ctx.data_mut(|d| Arc::clone(d.get_temp_mut_or_default::<Arc<Mutex<GapPreviewCache>>>(id)))
+}
+
+fn resolve_gap_preview_surfaces(
+    doc: &Document,
+    frame: usize,
+    source: FillLineSource,
+    active_id: Option<LayerId>,
+    ref_id: Option<u64>,
+) -> Vec<&photocraft_raster::Surface> {
+    match source {
+        FillLineSource::CurrentLayer => active_id
+            .and_then(|id| doc.layer(id))
+            .and_then(|l| layer_surface_at(l, frame))
+            .into_iter()
+            .collect(),
+        FillLineSource::AllVisible => doc
+            .walk()
+            .into_iter()
+            .filter(|(_, _, l)| l.visible && !l.is_group())
+            .filter_map(|(_, _, l)| layer_surface_at(l, frame))
+            .collect(),
+        FillLineSource::RefLayer => ref_id
+            .map(LayerId)
+            .and_then(|id| doc.layer(id))
+            .and_then(|l| layer_surface_at(l, frame))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn paint_gap_preview_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, doc: &Document, t: &Tokens) {
+    let ac = &app.ui.timeline.anim_color;
+    if ac.mode != AnimColorMode::SmartBucket || !ac.gap_preview || ac.gap_radius == 0 || ac.hover_doc_pos.is_none() {
+        return;
+    }
+    let bounds = doc.bounds();
+    if bounds.is_empty() || u64::from(bounds.width()).saturating_mul(u64::from(bounds.height())) > MAX_FILL_PIXELS {
+        return;
+    }
+    let frame = active_doc_frame(doc);
+    let active_id = app.session.active().and_then(|st| st.active_layer);
+    let surfaces = resolve_gap_preview_surfaces(doc, frame, ac.line_source, active_id, ac.line_layer_id);
+    if surfaces.is_empty() {
+        return;
+    }
+    let mut fp = 0x9e37_79b9_7f4a_7c15u64;
+    for &s in &surfaces {
+        fp = fp.rotate_left(7) ^ crate::surface_fingerprint(s);
+    }
+    let key = GapPreviewKey {
+        doc_id: doc.id.0,
+        frame,
+        source_mode: ac.line_source.as_u8(),
+        ref_layer: ac.line_layer_id.unwrap_or(0),
+        active_layer: active_id.map_or(0, |id| id.0),
+        gap_radius: ac.gap_radius,
+        fingerprint: fp,
+    };
+    let cache = gap_preview_cache(painter.ctx());
+    let bridges = cache.lock().unwrap_or_else(PoisonError::into_inner).get_or_compute(key, || {
+        let opts = SmartFillOptions { gap_radius: u32::from(ac.gap_radius), ..Default::default() };
+        detect_endpoint_bridges(&surfaces, bounds, opts)
+    });
+    for b in bridges {
+        let p0 = xf.to_screen(b.a[0] as f32 + 0.5, b.a[1] as f32 + 0.5);
+        let p1 = xf.to_screen(b.b[0] as f32 + 0.5, b.b[1] as f32 + 0.5);
+        painter.line_segment([p0, p1], Stroke::new(2.0, t.warning));
+        painter.circle_filled(p0, 2.5, t.warning);
+        painter.circle_filled(p1, 2.5, t.warning);
+    }
+}
+
 /// Paints interactive Spacing Arc ruler, Arc Tracker Pins, and Coloring Suite live guides over canvas.
 pub(crate) fn paint_motion_guides(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, doc: &Document, t: &Tokens) {
+    paint_gap_preview_overlay(app, painter, xf, doc, t);
     if app.ui.timeline.guides.arc.enabled {
         let arc = &app.ui.timeline.guides.arc;
         let (p0, ctrl, p1) = arc_points(arc, doc);
@@ -545,7 +713,8 @@ pub(crate) fn paint_motion_guides(app: &PhotocraftApp, painter: &egui::Painter, 
         if let Some(&first) = pts.first() {
             pts.push(first);
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(1.5, t.accent)));
+        let lasso_col = if app.ui.timeline.anim_color.lasso_erasing { t.danger } else { t.accent };
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, lasso_col)));
     }
     if let Some((f0, p0)) = app.ui.timeline.anim_color.range_start {
         let sp = xf.to_screen(p0[0] as f32, p0[1] as f32);

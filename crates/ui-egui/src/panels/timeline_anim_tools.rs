@@ -38,10 +38,50 @@ pub enum AnimColorMode {
     RangeFill,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EncloseSubMode {
+    FreehandFill,
+    FreehandErase,
+    #[default]
+    EncloseLineart,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FillLineSource {
+    CurrentLayer,
+    #[default]
+    AllVisible,
+    RefLayer,
+}
+
+impl FillLineSource {
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::CurrentLayer => "current",
+            Self::AllVisible => "allVisible",
+            Self::RefLayer => "ref",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::CurrentLayer => 0,
+            Self::AllVisible => 1,
+            Self::RefLayer => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnimColorUiState {
     #[serde(default)]
     pub mode: AnimColorMode,
+    #[serde(default)]
+    pub enclose_mode: EncloseSubMode,
+    #[serde(default)]
+    pub line_source: FillLineSource,
+    #[serde(default = "default_true")]
+    pub gap_preview: bool,
     #[serde(default = "default_gap")]
     pub gap_radius: u8,
     #[serde(default = "default_expand")]
@@ -55,6 +95,10 @@ pub struct AnimColorUiState {
     #[serde(default, skip)]
     pub lasso_pts: Vec<[f64; 2]>,
     #[serde(default, skip)]
+    pub lasso_erasing: bool,
+    #[serde(default, skip)]
+    pub hover_doc_pos: Option<[f32; 2]>,
+    #[serde(default, skip)]
     pub range_start: Option<(usize, [f64; 2])>,
     #[serde(default, skip)]
     pub range_end: Option<(usize, [f64; 2])>,
@@ -64,12 +108,17 @@ impl Default for AnimColorUiState {
     fn default() -> Self {
         Self {
             mode: AnimColorMode::Off,
+            enclose_mode: EncloseSubMode::EncloseLineart,
+            line_source: FillLineSource::AllVisible,
+            gap_preview: true,
             gap_radius: default_gap(),
             area_scale: default_expand(),
             fill_tiny_gaps: true,
             line_layer_id: None,
             swatches: Vec::new(),
             lasso_pts: Vec::new(),
+            lasso_erasing: false,
+            hover_doc_pos: None,
             range_start: None,
             range_end: None,
         }
@@ -151,6 +200,9 @@ pub(crate) struct AnimToolsCollect {
     pub actions: Vec<(&'static str, Value)>,
     pub stop: bool,
     pub set_color_mode: Option<AnimColorMode>,
+    pub set_enclose_mode: Option<EncloseSubMode>,
+    pub set_line_source: Option<FillLineSource>,
+    pub set_gap_preview: Option<bool>,
     pub set_gap_radius: Option<u8>,
     pub set_area_scale: Option<u8>,
     pub set_fill_tiny_gaps: Option<bool>,
@@ -252,14 +304,28 @@ fn color_mode_pills(ui: &mut egui::Ui, cur: AnimColorMode, out: &mut AnimToolsCo
     });
 }
 
-fn lineart_layer_combo(ui: &mut egui::Ui, doc: Option<&Document>, cur: Option<u64>, out: &mut AnimToolsCollect) {
+fn enclose_mode_pills(ui: &mut egui::Ui, cur: EncloseSubMode, out: &mut AnimToolsCollect) {
+    ui.horizontal(|ui| {
+        for (mode, label) in [
+            (EncloseSubMode::FreehandFill, tl!("Freehand Fill")),
+            (EncloseSubMode::FreehandErase, tl!("Freehand Erase")),
+            (EncloseSubMode::EncloseLineart, tl!("Enclose Lineart")),
+        ] {
+            if ui.selectable_label(cur == mode, label).clicked() {
+                out.set_enclose_mode = Some(mode);
+            }
+        }
+    });
+}
+
+fn ref_layer_combo(ui: &mut egui::Ui, doc: Option<&Document>, cur: Option<u64>, out: &mut AnimToolsCollect) {
     let selected_name = cur
         .and_then(|id| doc.and_then(|d| d.layer(photocraft_doc::LayerId(id))).map(|l| l.name.clone()))
-        .unwrap_or_else(|| "Auto".into());
+        .unwrap_or_else(|| tl!("Pick layer...").to_string());
     ui.horizontal(|ui| {
-        ui.label(tl!("Lineart:"));
-        craft_ui::ComboBox::from_id_salt(egui::Id::unique("pc-anim-lineart-combo")).selected_text(selected_name).show_ui(ui, |ui| {
-            if ui.selectable_label(cur.is_none(), tl!("Auto (top line layer)")).clicked() {
+        ui.label(tl!("Ref:"));
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique("pc-anim-ref-layer-combo")).selected_text(selected_name).show_ui(ui, |ui| {
+            if ui.selectable_label(cur.is_none(), tl!("None")).clicked() {
                 out.set_line_layer = Some(None);
             }
             if let Some(d) = doc {
@@ -270,6 +336,70 @@ fn lineart_layer_combo(ui: &mut egui::Ui, doc: Option<&Document>, cur: Option<u6
                 }
             }
         });
+    });
+}
+
+fn line_source_buttons(ui: &mut egui::Ui, doc: Option<&Document>, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
+    ui.horizontal(|ui| {
+        ui.label(tl!("Source:"));
+        for (src, label) in [
+            (FillLineSource::CurrentLayer, tl!("Current Layer")),
+            (FillLineSource::AllVisible, tl!("All Visible")),
+            (FillLineSource::RefLayer, tl!("Ref Layer")),
+        ] {
+            if ui.selectable_label(state.line_source == src, label).clicked() {
+                out.set_line_source = Some(src);
+            }
+        }
+    });
+    if state.line_source == FillLineSource::RefLayer {
+        ref_layer_combo(ui, doc, state.line_layer_id, out);
+    }
+}
+
+fn color_mode_hint(state: &AnimColorUiState) -> &'static str {
+    match state.mode {
+        AnimColorMode::Off => "Choose Bucket, Enclose lasso, or Frame Range fill.",
+        AnimColorMode::SmartBucket => "Click inside closed lineart on canvas to fill.",
+        AnimColorMode::EncloseFill => match state.enclose_mode {
+            EncloseSubMode::FreehandFill => "Drag lasso to fill interior immediately (Alt+Drag erases).",
+            EncloseSubMode::FreehandErase => "Drag lasso to erase interior pixels.",
+            EncloseSubMode::EncloseLineart => "Drag lasso around lineart pockets to enclose & fill.",
+        },
+        AnimColorMode::RangeFill => "Click region at Frame A, scrub to Frame B & click, then Fill.",
+    }
+}
+
+fn range_fill_controls(ui: &mut egui::Ui, t: &Tokens, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
+    ui.separator();
+    let a_txt = state.range_start.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
+    let b_txt = state.range_end.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("A: {a_txt}  B: {b_txt}")).monospace().color(t.text_dim));
+        let ready = state.range_start.zip(state.range_end);
+        if ui.add_enabled(ready.is_some(), egui::Button::new(tl!("Fill Range"))).clicked()
+            && let Some(((f0, p0), (f1, p1))) = ready
+        {
+            let mut params = json!({
+                "x0": p0[0], "y0": p0[1],
+                "x1": p1[0], "y1": p1[1],
+                "fromFrame": f0, "toFrame": f1,
+                "gapRadius": state.gap_radius,
+                "areaScale": state.area_scale,
+                "lineSource": state.line_source.as_param()
+            });
+            if state.line_source == FillLineSource::RefLayer
+                && let Some(lid) = state.line_layer_id
+            {
+                params["lineLayer"] = json!(lid);
+            }
+            out.stop = true;
+            out.actions.push(("animation.fill.multiFrame", params));
+            out.clear_range = true;
+        }
+        if (state.range_start.is_some() || state.range_end.is_some()) && ui.small_button(tl!("Clear")).clicked() {
+            out.clear_range = true;
+        }
     });
 }
 
@@ -310,61 +440,41 @@ pub(crate) fn color_suite_toolbar_dropdown(
     let resp = compact_dropdown_chrome(ui, t, "paint-bucket", active, tip, tl!("Animator Coloring"));
 
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(250.0);
+        ui.set_min_width(276.0);
         color_mode_pills(ui, state.mode, out);
-        let hint = match state.mode {
-            AnimColorMode::Off => "Choose Bucket, Enclose lasso, or Frame Range fill.",
-            AnimColorMode::SmartBucket => "Click inside closed lineart on canvas to fill.",
-            AnimColorMode::EncloseFill => "Drag a lasso around areas on canvas to enclose & fill.",
-            AnimColorMode::RangeFill => "Click region at Frame A, scrub to Frame B & click, then Fill.",
-        };
-        ui.weak(hint);
-        ui.separator();
-
-        let mut gap = state.gap_radius;
-        if ui.add(egui::Slider::new(&mut gap, 0..=15).text(tl!("Gap Closing (px)"))).changed() {
-            out.set_gap_radius = Some(gap);
-        }
-        let mut scale = state.area_scale;
-        if ui.add(egui::Slider::new(&mut scale, 0..=3).text(tl!("Expand under line (px)"))).changed() {
-            out.set_area_scale = Some(scale);
-        }
         if state.mode == AnimColorMode::EncloseFill {
-            let mut tiny = state.fill_tiny_gaps;
-            if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
-                out.set_fill_tiny_gaps = Some(tiny);
-            }
+            enclose_mode_pills(ui, state.enclose_mode, out);
         }
-        lineart_layer_combo(ui, doc, state.line_layer_id, out);
+        ui.weak(tl!(color_mode_hint(state)));
+
+        let uses_lineart = state.mode != AnimColorMode::EncloseFill || state.enclose_mode == EncloseSubMode::EncloseLineart;
+        if uses_lineart {
+            ui.separator();
+            let mut gap = state.gap_radius;
+            if ui.add(egui::Slider::new(&mut gap, 0..=15).text(tl!("Gap Closing (px)"))).changed() {
+                out.set_gap_radius = Some(gap);
+            }
+            let mut scale = state.area_scale;
+            if ui.add(egui::Slider::new(&mut scale, 0..=3).text(tl!("Expand under line (px)"))).changed() {
+                out.set_area_scale = Some(scale);
+            }
+            if state.mode == AnimColorMode::SmartBucket {
+                let mut preview = state.gap_preview;
+                if ui.checkbox(&mut preview, tl!("Gap Preview")).changed() {
+                    out.set_gap_preview = Some(preview);
+                }
+            }
+            if state.mode == AnimColorMode::EncloseFill {
+                let mut tiny = state.fill_tiny_gaps;
+                if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
+                    out.set_fill_tiny_gaps = Some(tiny);
+                }
+            }
+            line_source_buttons(ui, doc, state, out);
+        }
 
         if state.mode == AnimColorMode::RangeFill {
-            ui.separator();
-            let a_txt = state.range_start.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
-            let b_txt = state.range_end.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("A: {a_txt}  B: {b_txt}")).monospace().color(t.text_dim));
-                let ready = state.range_start.zip(state.range_end);
-                if ui.add_enabled(ready.is_some(), egui::Button::new(tl!("Fill Range"))).clicked()
-                    && let Some(((f0, p0), (f1, p1))) = ready
-                {
-                    let mut params = json!({
-                        "x0": p0[0], "y0": p0[1],
-                        "x1": p1[0], "y1": p1[1],
-                        "fromFrame": f0, "toFrame": f1,
-                        "gapRadius": state.gap_radius,
-                        "areaScale": state.area_scale
-                    });
-                    if let Some(lid) = state.line_layer_id {
-                        params["lineLayer"] = json!(lid);
-                    }
-                    out.stop = true;
-                    out.actions.push(("animation.fill.multiFrame", params));
-                    out.clear_range = true;
-                }
-                if (state.range_start.is_some() || state.range_end.is_some()) && ui.small_button(tl!("Clear")).clicked() {
-                    out.clear_range = true;
-                }
-            });
+            range_fill_controls(ui, t, state, out);
         }
         ui.separator();
         swatch_strip(ui, t, &state.swatches, out);
@@ -439,10 +549,23 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     if let Some(m) = c.set_color_mode {
         ac.mode = m;
         ac.lasso_pts.clear();
+        ac.lasso_erasing = false;
+        ac.hover_doc_pos = None;
         if m != AnimColorMode::RangeFill {
             ac.range_start = None;
             ac.range_end = None;
         }
+    }
+    if let Some(em) = c.set_enclose_mode {
+        ac.enclose_mode = em;
+        ac.lasso_pts.clear();
+        ac.lasso_erasing = false;
+    }
+    if let Some(src) = c.set_line_source {
+        ac.line_source = src;
+    }
+    if let Some(gp) = c.set_gap_preview {
+        ac.gap_preview = gp;
     }
     if let Some(g) = c.set_gap_radius {
         ac.gap_radius = g.min(15);

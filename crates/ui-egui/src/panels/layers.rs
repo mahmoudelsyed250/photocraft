@@ -556,6 +556,14 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             app.select_filter_mask_target(p.as_u64());
             continue;
         }
+        if id == "ui.animRefLayer" {
+            let next_id = p.as_u64();
+            app.ui.timeline.anim_color.line_layer_id = next_id;
+            if next_id.is_some() {
+                app.ui.timeline.anim_color.line_source = crate::panels::timeline_anim_tools::FillLineSource::RefLayer;
+            }
+            continue;
+        }
         // Double-clicking a mask thumbnail opens its settings: show Properties.
         if id == "ui.properties" {
             app.ui.panels.properties = true;

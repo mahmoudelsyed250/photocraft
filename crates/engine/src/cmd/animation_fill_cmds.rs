@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 
 use photocraft_algo::anim_fill::{
-    MAX_AREA_SCALE, MAX_GAP_RADIUS, SmartFillOptions, enclose_and_fill_mask, extract_dominant_swatches, smart_bucket_mask, write_mask_to_surface,
+    MAX_AREA_SCALE, MAX_GAP_RADIUS, SmartFillOptions, combined_line_barrier, enclose_and_fill_mask_from_surfaces, extract_dominant_swatches, polygon_mask,
+    same_color_barrier, smart_bucket_mask_with_barrier, write_mask_to_surface,
 };
 use photocraft_doc::{CelId, Document, LayerId};
 use photocraft_raster::Surface;
@@ -72,6 +73,68 @@ fn opt_line_layer(cmd: &str, p: &Value) -> Result<Option<LayerId>> {
     Ok(Some(LayerId(id)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineSource {
+    Auto,
+    Current,
+    AllVisible,
+    Ref,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncloseMode {
+    Lineart,
+    FreehandFill,
+    FreehandErase,
+}
+
+fn opt_line_source(cmd: &str, p: &Value) -> Result<LineSource> {
+    let Some(v) = p.get("lineSource").filter(|v| !v.is_null()) else {
+        return Ok(LineSource::Auto);
+    };
+    let s = v.as_str().ok_or_else(|| bad(cmd, "`lineSource` must be a string"))?;
+    match s {
+        "auto" => Ok(LineSource::Auto),
+        "current" => Ok(LineSource::Current),
+        "allVisible" => Ok(LineSource::AllVisible),
+        "ref" => Ok(LineSource::Ref),
+        _ => Err(bad(cmd, format!("invalid `lineSource`: `{s}`"))),
+    }
+}
+
+fn opt_enclose_mode(cmd: &str, p: &Value) -> Result<EncloseMode> {
+    let Some(v) = p.get("mode").filter(|v| !v.is_null()) else {
+        return Ok(EncloseMode::Lineart);
+    };
+    let s = v.as_str().ok_or_else(|| bad(cmd, "`mode` must be a string"))?;
+    match s {
+        "lineart" => Ok(EncloseMode::Lineart),
+        "freehandFill" => Ok(EncloseMode::FreehandFill),
+        "freehandErase" => Ok(EncloseMode::FreehandErase),
+        _ => Err(bad(cmd, format!("invalid `mode`: `{s}`"))),
+    }
+}
+
+fn opt_enclose_frames(cmd: &str, p: &Value) -> Result<Option<BTreeSet<usize>>> {
+    let Some(v) = p.get("frames").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = v.as_array().ok_or_else(|| bad(cmd, "`frames` must be an array of frame indices"))?;
+    if arr.len() > MAX_MULTI_FILL_FRAMES {
+        return Err(bad(cmd, format!("too many frames in `frames` (max {MAX_MULTI_FILL_FRAMES})")));
+    }
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let f = item
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+            .ok_or_else(|| bad(cmd, format!("invalid frame index {item} in `frames`")))?;
+        set.insert(f);
+    }
+    Ok((!set.is_empty()).then_some(set))
+}
+
 fn opt_frame(cmd: &str, p: &Value, key: &str) -> Result<Option<usize>> {
     let Some(v) = p.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -111,6 +174,102 @@ fn surface_of_layer_at(doc: &Document, id: LayerId, frame: usize) -> Option<Surf
     l.surface().cloned()
 }
 
+fn all_visible_surfaces_at(doc: &Document, frame: usize, exclude_id: Option<LayerId>) -> Vec<Surface> {
+    let mut out = Vec::new();
+    for (_, _, l) in doc.walk() {
+        if !l.visible || l.is_group() || Some(l.id) == exclude_id {
+            continue;
+        }
+        if let Some(s) = surface_of_layer_at(doc, l.id, frame) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct SmartBarrierReq {
+    active_id: LayerId,
+    frame: usize,
+    source: LineSource,
+    req_line: Option<LayerId>,
+    bounds: photocraft_geom::Rect,
+    seed_idx: usize,
+    opts: SmartFillOptions,
+}
+
+fn resolve_smart_barrier(cmd: &str, doc: &Document, cur_surf: &Surface, req: SmartBarrierReq) -> Result<Vec<bool>> {
+    match req.source {
+        LineSource::Current => Ok(same_color_barrier(cur_surf, req.bounds, req.seed_idx, req.opts.tolerance)),
+        LineSource::AllVisible => {
+            let other_surfs = all_visible_surfaces_at(doc, req.frame, Some(req.active_id));
+            let refs: Vec<&Surface> = other_surfs.iter().collect();
+            let mut barrier = same_color_barrier(cur_surf, req.bounds, req.seed_idx, req.opts.tolerance);
+            if !refs.is_empty() {
+                let extra = combined_line_barrier(&refs, req.bounds, req.opts.line_alpha_threshold);
+                for (dst, src) in barrier.iter_mut().zip(extra) {
+                    *dst |= src;
+                }
+            }
+            Ok(barrier)
+        }
+        LineSource::Ref => {
+            let lid = req.req_line.ok_or_else(|| bad(cmd, "no reference layer selected for `lineSource=\"ref\"`"))?;
+            let surf = surface_of_layer_at(doc, lid, req.frame).ok_or_else(|| bad(cmd, "reference layer has no raster surface"))?;
+            Ok(combined_line_barrier(&[&surf], req.bounds, req.opts.line_alpha_threshold))
+        }
+        LineSource::Auto => {
+            let line_id = req.req_line.or_else(|| auto_line_layer_id(doc, req.active_id)).filter(|lid| *lid != req.active_id);
+            if let Some(surf) = line_id.and_then(|lid| surface_of_layer_at(doc, lid, req.frame)) {
+                Ok(combined_line_barrier(&[&surf], req.bounds, req.opts.line_alpha_threshold))
+            } else {
+                Ok(same_color_barrier(cur_surf, req.bounds, req.seed_idx, req.opts.tolerance))
+            }
+        }
+    }
+}
+
+fn resolve_enclose_line_surfaces(
+    cmd: &str,
+    doc: &Document,
+    active_id: LayerId,
+    frame: usize,
+    source: LineSource,
+    req_line: Option<LayerId>,
+) -> Result<Vec<Surface>> {
+    match source {
+        LineSource::Current => {
+            let surf = surface_of_layer_at(doc, active_id, frame).ok_or_else(|| bad(cmd, "active layer has no raster surface"))?;
+            Ok(vec![surf])
+        }
+        LineSource::AllVisible => {
+            let mut surfs = all_visible_surfaces_at(doc, frame, None);
+            if surfs.is_empty()
+                && let Some(cur) = surface_of_layer_at(doc, active_id, frame)
+            {
+                surfs.push(cur);
+            }
+            if surfs.is_empty() {
+                return Err(bad(cmd, "no lineart surface available for enclose fill"));
+            }
+            Ok(surfs)
+        }
+        LineSource::Ref => {
+            let lid = req_line.ok_or_else(|| bad(cmd, "no reference layer selected for `lineSource=\"ref\"`"))?;
+            let surf = surface_of_layer_at(doc, lid, frame).ok_or_else(|| bad(cmd, "reference layer has no raster surface"))?;
+            Ok(vec![surf])
+        }
+        LineSource::Auto => {
+            let line_id = req_line.or_else(|| auto_line_layer_id(doc, active_id)).filter(|lid| *lid != active_id);
+            let surf = line_id
+                .and_then(|lid| surface_of_layer_at(doc, lid, frame))
+                .or_else(|| surface_of_layer_at(doc, active_id, frame))
+                .ok_or_else(|| bad(cmd, "no lineart surface available for enclose fill"))?;
+            Ok(vec![surf])
+        }
+    }
+}
+
 fn check_unlocked_target(cmd: &str, doc: &Document, id: LayerId) -> Result<()> {
     let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
     if l.is_group() {
@@ -132,6 +291,7 @@ fn smart_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let gap_radius = opt_u32_clamped(CMD, p, "gapRadius", 3, MAX_GAP_RADIUS)?;
     let area_scale = opt_u32_clamped(CMD, p, "areaScale", 1, MAX_AREA_SCALE)?;
     let req_line = opt_line_layer(CMD, p)?;
+    let line_source = opt_line_source(CMD, p)?;
     let req_frame = opt_frame(CMD, p, "frame")?;
 
     s.edit("Smart Animator Fill", move |doc, active| {
@@ -143,12 +303,12 @@ fn smart_fill(s: &mut Session, p: &Value) -> Result<Value> {
         if !bounds.contains(x, y) {
             return Err(bad(CMD, "seed point is outside canvas bounds"));
         }
-        let line_id = req_line.or_else(|| auto_line_layer_id(doc, id)).filter(|lid| *lid != id);
-        let line_surf = line_id.and_then(|lid| surface_of_layer_at(doc, lid, frame));
         let cur_surf = surface_of_layer_at(doc, id, frame).ok_or_else(|| bad(CMD, "active layer has no raster surface"))?;
-
+        let seed_idx = ((y - bounds.y0) as usize) * (bounds.width() as usize) + ((x - bounds.x0) as usize);
         let opts = SmartFillOptions { gap_radius, area_scale, ..Default::default() };
-        let res = smart_bucket_mask(line_surf.as_ref(), &cur_surf, bounds, x, y, opts);
+        let req = SmartBarrierReq { active_id: id, frame, source: line_source, req_line, bounds, seed_idx, opts };
+        let barrier = resolve_smart_barrier(CMD, doc, &cur_surf, req)?;
+        let res = smart_bucket_mask_with_barrier(&barrier, bounds, x, y, opts);
         if res.pixel_count == 0 {
             return Ok(json!({ "filled": 0, "touchedBorder": res.touched_border }));
         }
@@ -167,20 +327,142 @@ fn smart_fill(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "animation.fill.enclose";
-    opt_obj(CMD, p)?;
-    let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(CMD, "`points` array is required"))?;
+fn parse_lasso_points(cmd: &str, p: &Value) -> Result<Vec<[f64; 2]>> {
+    let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`points` array is required"))?;
     if arr.len() < 3 || arr.len() > MAX_LASSO_POINTS {
-        return Err(bad(CMD, format!("`points` must contain 3..={MAX_LASSO_POINTS} vertices")));
+        return Err(bad(cmd, format!("`points` must contain 3..={MAX_LASSO_POINTS} vertices")));
     }
     let mut pts = Vec::with_capacity(arr.len());
     for item in arr {
-        let pair = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(CMD, "each point must be [x, y]"))?;
-        let px = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad(CMD, "non-finite lasso x"))?;
-        let py = pair[1].as_f64().filter(|y| y.is_finite()).ok_or_else(|| bad(CMD, "non-finite lasso y"))?;
+        let pair = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "each point must be [x, y]"))?;
+        let px = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "non-finite lasso x"))?;
+        let py = pair[1].as_f64().filter(|y| y.is_finite()).ok_or_else(|| bad(cmd, "non-finite lasso y"))?;
         pts.push([px, py]);
     }
+    Ok(pts)
+}
+
+#[derive(Clone, Copy)]
+struct EncloseParams {
+    mode: EncloseMode,
+    line_source: LineSource,
+    req_line: Option<LayerId>,
+    opts: SmartFillOptions,
+    fill_tiny: bool,
+    write_rgba: [f32; 4],
+}
+
+fn compute_enclose_mask_at(
+    cmd: &str,
+    doc: &Document,
+    id: LayerId,
+    frame: usize,
+    pts: &[[f64; 2]],
+    ep: EncloseParams,
+) -> Result<Vec<bool>> {
+    let bounds = doc.bounds();
+    match ep.mode {
+        EncloseMode::FreehandFill | EncloseMode::FreehandErase => Ok(polygon_mask(bounds, pts).mask),
+        EncloseMode::Lineart => {
+            let line_surfs = resolve_enclose_line_surfaces(cmd, doc, id, frame, ep.line_source, ep.req_line)?;
+            let refs: Vec<&Surface> = line_surfs.iter().collect();
+            Ok(enclose_and_fill_mask_from_surfaces(&refs, bounds, pts, ep.opts, ep.fill_tiny).mask)
+        }
+    }
+}
+
+fn enclose_multi_frames(
+    cmd: &str,
+    doc: &mut Document,
+    id: LayerId,
+    selected_frames: &BTreeSet<usize>,
+    pts: &[[f64; 2]],
+    ep: EncloseParams,
+) -> Result<Value> {
+    let fmt = doc.pixel_format();
+    let bounds = doc.bounds();
+    let (target_cels, rep_frames) = {
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let v = layer.video.as_mut().ok_or_else(|| bad(cmd, "active layer has no animation frames"))?;
+        let v_len = v.len();
+        if let Some(&bad_f) = selected_frames.iter().find(|&&f| f >= v_len) {
+            return Err(bad(cmd, format!("frame {bad_f} exceeds layer length {v_len}")));
+        }
+        let target_cels = crate::video_cmds::unlink_selected_cels(v, selected_frames, false, fmt);
+        let mut reps = Vec::with_capacity(target_cels.len());
+        for &cid in &target_cels {
+            let rep = selected_frames
+                .iter()
+                .copied()
+                .find(|&f| v.cel_at(f) == Some(cid))
+                .unwrap_or(0);
+            reps.push((cid, rep));
+        }
+        (target_cels, reps)
+    };
+    if target_cels.is_empty() {
+        crate::video_cmds::sync(doc);
+        return Ok(json!({ "filled": 0, "updatedCels": 0, "frames": selected_frames.len() }));
+    }
+
+    let shared_poly = match ep.mode {
+        EncloseMode::FreehandFill | EncloseMode::FreehandErase => Some(polygon_mask(bounds, pts).mask),
+        EncloseMode::Lineart => None,
+    };
+    let mut cel_masks: Vec<(CelId, Vec<bool>)> = Vec::with_capacity(rep_frames.len());
+    for (cid, rep) in rep_frames {
+        let mask = match &shared_poly {
+            Some(m) => m.clone(),
+            None => compute_enclose_mask_at(cmd, doc, id, rep, pts, ep)?,
+        };
+        cel_masks.push((cid, mask));
+    }
+
+    let mut total_written = 0usize;
+    let mut updated_cels = 0usize;
+    if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
+        for (cid, mask) in cel_masks {
+            if let Some(cel) = v.cel_mut(cid) {
+                let written = write_mask_to_surface(&mut cel.surface, bounds, &mask, ep.write_rgba);
+                if written > 0 {
+                    total_written += written;
+                    updated_cels += 1;
+                }
+            }
+        }
+        v.touch();
+    }
+    crate::video_cmds::sync(doc);
+    Ok(json!({ "filled": total_written, "updatedCels": updated_cels, "frames": selected_frames.len() }))
+}
+
+fn enclose_single_frame(cmd: &str, doc: &mut Document, id: LayerId, frame: usize, pts: &[[f64; 2]], ep: EncloseParams) -> Result<Value> {
+    let bounds = doc.bounds();
+    let cur_surf = surface_of_layer_at(doc, id, frame).ok_or_else(|| bad(cmd, "active layer has no raster surface"))?;
+    let mask = compute_enclose_mask_at(cmd, doc, id, frame, pts, ep)?;
+    if !mask.iter().any(|&v| v) {
+        return Ok(json!({ "filled": 0, "frame": frame }));
+    }
+    let mut next_surf = cur_surf;
+    let written = write_mask_to_surface(&mut next_surf, bounds, &mask, ep.write_rgba);
+    let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+    if let Some(v) = &mut layer.video {
+        let f_clamped = frame.min(v.len().saturating_sub(1));
+        crate::video_cmds::set_frame_surface(v, f_clamped, next_surf);
+    } else if let Some(s_mut) = layer.surface_mut() {
+        *s_mut = next_surf;
+    }
+    crate::video_cmds::sync(doc);
+    Ok(json!({ "filled": written, "frame": frame }))
+}
+
+fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.fill.enclose";
+    opt_obj(CMD, p)?;
+    let pts = parse_lasso_points(CMD, p)?;
+    let mode = opt_enclose_mode(CMD, p)?;
+    let line_source = opt_line_source(CMD, p)?;
+    let req_frames = opt_enclose_frames(CMD, p)?;
     let rgba = fill_color_rgba(CMD, s, p)?;
     let gap_radius = opt_u32_clamped(CMD, p, "gapRadius", 2, MAX_GAP_RADIUS)?;
     let area_scale = opt_u32_clamped(CMD, p, "areaScale", 1, MAX_AREA_SCALE)?;
@@ -192,35 +474,34 @@ fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let req_line = opt_line_layer(CMD, p)?;
     let req_frame = opt_frame(CMD, p, "frame")?;
 
-    s.edit("Enclose & Fill", move |doc, active| {
+    let undo_label = match mode {
+        EncloseMode::FreehandFill => "Freehand Fill",
+        EncloseMode::FreehandErase => "Freehand Erase",
+        EncloseMode::Lineart => "Enclose & Fill",
+    };
+    let ep = EncloseParams {
+        mode,
+        line_source,
+        req_line,
+        opts: SmartFillOptions { gap_radius, area_scale, ..Default::default() },
+        fill_tiny,
+        write_rgba: if mode == EncloseMode::FreehandErase { [0.0, 0.0, 0.0, 0.0] } else { rgba },
+    };
+
+    s.edit(undo_label, move |doc, active| {
         crate::video_cmds::store(doc);
         let id = active.ok_or(EngineError::NoDocument)?;
         check_unlocked_target(CMD, doc, id)?;
-        let frame = req_frame.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
-        let bounds = doc.bounds();
-        let line_id = req_line.or_else(|| auto_line_layer_id(doc, id)).filter(|lid| *lid != id);
-        let line_surf = line_id
-            .and_then(|lid| surface_of_layer_at(doc, lid, frame))
-            .or_else(|| surface_of_layer_at(doc, id, frame))
-            .ok_or_else(|| bad(CMD, "no lineart surface available for enclose fill"))?;
-        let cur_surf = surface_of_layer_at(doc, id, frame).ok_or_else(|| bad(CMD, "active layer has no raster surface"))?;
-
-        let opts = SmartFillOptions { gap_radius, area_scale, ..Default::default() };
-        let res = enclose_and_fill_mask(&line_surf, bounds, &pts, opts, fill_tiny);
-        if res.pixel_count == 0 {
-            return Ok(json!({ "filled": 0, "frame": frame }));
+        let is_video = doc.layer(id).is_some_and(|l| l.video.is_some());
+        if let Some(frames) = req_frames.as_ref().filter(|f| f.len() > 1 && is_video) {
+            return enclose_multi_frames(CMD, doc, id, frames, &pts, ep);
         }
-        let mut next_surf = cur_surf;
-        let written = write_mask_to_surface(&mut next_surf, bounds, &res.mask, rgba);
-        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-        if let Some(v) = &mut layer.video {
-            let f_clamped = frame.min(v.len().saturating_sub(1));
-            crate::video_cmds::set_frame_surface(v, f_clamped, next_surf);
-        } else if let Some(s_mut) = layer.surface_mut() {
-            *s_mut = next_surf;
-        }
-        crate::video_cmds::sync(doc);
-        Ok(json!({ "filled": written, "frame": frame }))
+        let frame = req_frames
+            .as_ref()
+            .and_then(|f| f.iter().next().copied())
+            .or(req_frame)
+            .unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+        enclose_single_frame(CMD, doc, id, frame, &pts, ep)
     })
 }
 
@@ -244,6 +525,7 @@ fn multi_frame_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let gap_radius = opt_u32_clamped(CMD, p, "gapRadius", 3, MAX_GAP_RADIUS)?;
     let area_scale = opt_u32_clamped(CMD, p, "areaScale", 1, MAX_AREA_SCALE)?;
     let req_line = opt_line_layer(CMD, p)?;
+    let line_source = opt_line_source(CMD, p)?;
 
     s.edit("Frame-Range Guided Fill", move |doc, active| {
         crate::video_cmds::store(doc);
@@ -255,7 +537,6 @@ fn multi_frame_fill(s: &mut Session, p: &Value) -> Result<Value> {
         if to >= v_len {
             return Err(bad(CMD, format!("frame range {from}..={to} exceeds layer length {v_len}")));
         }
-        let line_id = req_line.or_else(|| auto_line_layer_id(doc, id)).filter(|lid| *lid != id);
         let bounds = doc.bounds();
         let opts = SmartFillOptions { gap_radius, area_scale, ..Default::default() };
 
@@ -273,9 +554,11 @@ fn multi_frame_fill(s: &mut Session, p: &Value) -> Result<Value> {
             if !bounds.contains(sx, sy) {
                 continue;
             }
-            let line_surf = line_id.and_then(|lid| surface_of_layer_at(doc, lid, f));
             let Some(cur_surf) = surface_of_layer_at(doc, id, f) else { continue };
-            let res = smart_bucket_mask(line_surf.as_ref(), &cur_surf, bounds, sx, sy, opts);
+            let seed_idx = ((sy - bounds.y0) as usize) * (bounds.width() as usize) + ((sx - bounds.x0) as usize);
+            let req = SmartBarrierReq { active_id: id, frame: f, source: line_source, req_line, bounds, seed_idx, opts };
+            let barrier = resolve_smart_barrier(CMD, doc, &cur_surf, req)?;
+            let res = smart_bucket_mask_with_barrier(&barrier, bounds, sx, sy, opts);
             if res.touched_border {
                 leaked_frames += 1;
                 continue;
@@ -322,7 +605,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Smart Animator Fill",
             menu: &[],
             shortcut: None,
-            params: r#"{x:i32, y:i32, color?:str, lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3, frame?:usize} → {filled, touchedBorder}"#,
+            params: r#"{x:i32, y:i32, color?:str, lineSource?:"auto"|"current"|"allVisible"|"ref", lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3, frame?:usize} → {filled, touchedBorder}"#,
             enabled: has_doc,
             journal: true,
             run: |s, p| smart_fill(s, p),
@@ -332,7 +615,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Enclose & Fill",
             menu: &[],
             shortcut: None,
-            params: r#"{points:[[f64,f64]], color?:str, lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3, fillTinyGaps?:true, frame?:usize} → {filled}"#,
+            params: r#"{points:[[f64,f64]], mode?:"lineart"|"freehandFill"|"freehandErase", frames?:[usize], color?:str, lineSource?:"auto"|"current"|"allVisible"|"ref", lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3, fillTinyGaps?:true, frame?:usize} → {filled}"#,
             enabled: has_doc,
             journal: true,
             run: |s, p| enclose_fill(s, p),
@@ -342,7 +625,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Frame-Range Guided Fill",
             menu: &[],
             shortcut: None,
-            params: r#"{x0:f64, y0:f64, x1?:f64, y1?:f64, fromFrame:usize, toFrame:usize, color?:str, lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3} → {updated, leakedSkipped}"#,
+            params: r#"{x0:f64, y0:f64, x1?:f64, y1?:f64, fromFrame:usize, toFrame:usize, color?:str, lineSource?:"auto"|"current"|"allVisible"|"ref", lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3} → {updated, leakedSkipped}"#,
             enabled: has_doc,
             journal: true,
             run: |s, p| multi_frame_fill(s, p),
@@ -402,5 +685,109 @@ mod tests {
         }
         assert!(s.execute("animation.fill.enclose", json!({"points": [[0.0, 0.0]]})).is_err());
         assert!(s.execute("animation.fill.multiFrame", json!({"x0": 5, "y0": 5, "fromFrame": 3, "toFrame": 1})).is_err());
+    }
+
+    #[test]
+    fn enclose_modes_multi_frame_auto_unlinks_and_single_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+        let color_id = LayerId(s.execute("layer.new.layer", json!({"name": "Color"})).unwrap()["layer"].as_u64().unwrap());
+
+        s.edit("Setup Cels", |doc, _| {
+            let v = doc.layer_mut(color_id).unwrap().video.as_mut().unwrap();
+            let mut s0 = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            s0.write_pixel(1, 1, &[0.1, 0.1, 0.1, 1.0]);
+            crate::video_cmds::set_frame_surface(v, 0, s0);
+            v.exposure[1] = CelId::EMPTY;
+            let mut s2 = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            s2.write_pixel(1, 1, &[0.2, 0.2, 0.2, 1.0]);
+            crate::video_cmds::set_frame_surface(v, 2, s2);
+            let shared = v.exposure[2];
+            v.exposure[3] = shared;
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": color_id.0})).unwrap();
+        let lasso = json!([[4.0, 4.0], [12.0, 4.0], [12.0, 12.0], [4.0, 12.0]]);
+        let res = s
+            .execute(
+                "animation.fill.enclose",
+                json!({
+                    "points": lasso,
+                    "mode": "freehandFill",
+                    "frames": [0, 1, 2],
+                    "color": "#ff0000"
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["updatedCels"], 2);
+
+        let st = s.active().unwrap();
+        let v = st.doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        let mut px = [0.0f32; 4];
+        v.frame(0).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "drawn frame 0 must be filled");
+        assert!(v.cel_at(1).unwrap().is_empty(), "empty slot 1 must remain empty");
+        v.frame(2).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "drawn frame 2 must be filled");
+        v.frame(3).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[3] < 0.05, "held frame 3 outside selection must be auto-unlinked and untouched");
+
+        assert!(s.undo());
+        let st2 = s.active().unwrap();
+        let v2 = st2.doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        v2.frame(0).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[3] < 0.05, "one undo must revert all selected frames");
+        v2.frame(2).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[3] < 0.05, "one undo must revert frame 2 as well");
+
+        // Verify Freehand Erase clears pixels on frame 0.
+        s.execute(
+            "animation.fill.enclose",
+            json!({ "points": lasso, "mode": "freehandFill", "frame": 0, "color": "#00ff00" }),
+        )
+        .unwrap();
+        s.execute(
+            "animation.fill.enclose",
+            json!({ "points": lasso, "mode": "freehandErase", "frame": 0 }),
+        )
+        .unwrap();
+        let st3 = s.active().unwrap();
+        let v3 = st3.doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        v3.frame(0).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[3] < 0.05, "freehandErase must erase interior pixels");
+    }
+
+    #[test]
+    fn smart_fill_explicit_line_sources_behave_distinctly() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16, "background": "transparent"})).unwrap();
+        let base_id = LayerId(s.execute("layer.new.staticLayer", json!({"name": "Fill"})).unwrap()["layer"].as_u64().unwrap());
+        let ref_id = LayerId(s.execute("layer.new.staticLayer", json!({"name": "RefLine"})).unwrap()["layer"].as_u64().unwrap());
+
+        s.edit("Draw Ref Box", |doc, _| {
+            let surf = doc.layer_mut(ref_id).unwrap().surface_mut().unwrap();
+            for x in 4..=12 {
+                surf.write_pixel(x, 4, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x, 12, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for y in 4..=12 {
+                surf.write_pixel(4, y, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(12, y, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": base_id.0})).unwrap();
+        assert!(s.execute("animation.fill.smart", json!({"x": 8, "y": 8, "lineSource": "ref"})).is_err());
+
+        let r_ref = s
+            .execute("animation.fill.smart", json!({"x": 8, "y": 8, "lineSource": "ref", "lineLayer": ref_id.0, "color": "#2080ff"}))
+            .unwrap();
+        assert_eq!(r_ref["touchedBorder"], false);
+        assert!(r_ref["filled"].as_u64().unwrap() > 0);
     }
 }

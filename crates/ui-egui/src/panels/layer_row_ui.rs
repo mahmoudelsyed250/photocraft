@@ -39,6 +39,7 @@ pub enum Indicator {
     Fx,
     SmartFilters,
     Link,
+    RefLayer,
     AnimBadge,
     Blend,
 }
@@ -98,6 +99,11 @@ pub fn reserved_width(l: &Layer) -> f32 {
 
 /// [`reserved_width`] with timeline-aware indicators included when `has_timeline` is true.
 pub fn reserved_width_in(l: &Layer, has_timeline: bool) -> f32 {
+    reserved_width_with_ref(l, has_timeline, false)
+}
+
+/// [`reserved_width_in`] including the Reference Layer pin indicator when `is_ref_layer` is true.
+pub fn reserved_width_with_ref(l: &Layer, has_timeline: bool, is_ref_layer: bool) -> f32 {
     let mut w = RIGHT_PAD;
     if unsupported_key(l).is_some() {
         w += ICON_W + GAP;
@@ -116,6 +122,9 @@ pub fn reserved_width_in(l: &Layer, has_timeline: bool) -> f32 {
         w += ICON_W + GAP;
     }
     if l.link_group.is_some() {
+        w += ICON_W + GAP;
+    }
+    if is_ref_layer {
         w += ICON_W + GAP;
     }
     if shows_anim_badge(l, has_timeline) {
@@ -168,6 +177,21 @@ pub fn indicators(
     has_timeline: bool,
     actions: &mut Vec<(String, Value)>,
 ) -> (f32, Vec<(Indicator, Rect)>, bool) {
+    indicators_with_ref(ui, painter, row, name_left, l, fx_open, has_timeline, false, actions)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn indicators_with_ref(
+    ui: &egui::Ui,
+    painter: &Painter,
+    row: Rect,
+    name_left: f32,
+    l: &Layer,
+    fx_open: bool,
+    has_timeline: bool,
+    is_ref_layer: bool,
+    actions: &mut Vec<(String, Value)>,
+) -> (f32, Vec<(Indicator, Rect)>, bool) {
     let t = Tokens::get(ui.ctx());
     let locked = l.locks.any();
     let fx_font = theme::semibold(11.0);
@@ -197,6 +221,9 @@ pub fn indicators(
     if l.link_group.is_some() {
         items.push((Indicator::Link, ICON_W));
     }
+    if is_ref_layer {
+        items.push((Indicator::RefLayer, ICON_W));
+    }
     if shows_anim_badge(l, has_timeline) {
         items.push((Indicator::AnimBadge, ANIM_BADGE_W));
     }
@@ -216,6 +243,11 @@ pub fn indicators(
             }
             Indicator::Lock => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "lock", 12.0, t.text_faint),
             Indicator::Link => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "link-2", 12.0, t.text_faint),
+            Indicator::RefLayer => {
+                icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "pin", 12.0, t.accent_text);
+                ui.interact(r, ui.scope_id().with(("row-ref-layer", l.id.0)), Sense::hover())
+                    .on_hover_text(tl!("Reference Layer for Smart Fill"));
+            }
             Indicator::AnimBadge => {
                 let is_anim = l.video.is_some();
                 let pill = Rect::from_center_size(r.center(), vec2(r.width(), 16.0));
