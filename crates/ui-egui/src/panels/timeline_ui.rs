@@ -2095,6 +2095,16 @@ pub(crate) fn expand_draw_bounds(v: Option<&VideoData>, first_vis: usize, last_v
     (draw_start, draw_end)
 }
 
+fn handle_pose_bank_cell_drop(ui: &egui::Ui, t: &Tokens, cell_rect: Rect, resp: &egui::Response, at: usize, out: &mut StripActions) {
+    if resp.dnd_hover_payload::<crate::panels::timeline_anim_3b::PoseBankDrag>().is_some() {
+        ui.painter().rect_stroke(cell_rect.shrink(1.0), egui::CornerRadius::from(3.0), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    if let Some(drag) = resp.dnd_release_payload::<crate::panels::timeline_anim_3b::PoseBankDrag>() {
+        out.stop = true;
+        out.actions.push(("animation.bank.applySwatch", json!({ "id": drag.id, "frame": at })));
+    }
+}
+
 /// Virtualized single-row unified frame strip (`CELL_H = 38.0`): top 14px beat header for pure
 /// interactive scrubbing, 24px body for merged self-stretching hold blocks, range selection/drag,
 /// geometric corner stretch handle, and right-click context menu.
@@ -2252,6 +2262,8 @@ fn unified_frame_strip(
             if is_block_tail && p >= 14.0 && resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| grip_rect.contains(pos))) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
+
+            handle_pose_bank_cell_drop(ui, t, cell_rect, &resp, at, out);
 
             if resp.drag_started() {
                 start_cell_drag(
@@ -3587,7 +3599,7 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
         start_playblast_dialog(app, fmt);
     }
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, c.anim_tools);
-    crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, c.anim_3b);
+    crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, ctx, c.anim_3b);
     let (doc_opt, active_layer) = match app.session.active() {
         Some(st) => (Some(&*st.doc), st.active_layer),
         None => (None, None),
@@ -4110,6 +4122,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     maybe_prefetch_upcoming_frames(app);
     crate::panels::timeline_anim_tools::tick_hold_to_flip(app, ctx);
     crate::panels::timeline_anim_3b::blueprint_window(app, ctx);
+    crate::panels::timeline_anim_3b::paint_pose_bank_drag_ghost(ctx);
 }
 
 #[cfg(target_arch = "wasm32")]

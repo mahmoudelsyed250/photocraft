@@ -1036,12 +1036,14 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
         buttons.dragged = false;
         buttons.stopped = false;
     }
-    let arc_owns = !input.hand_pan
+    let pose_bank_drop_owns = !under_dialog && crate::panels::timeline_anim_3b::handle_canvas_pose_bank_drop(app, ctx, response, rect, *xf);
+    let arc_owns = !pose_bank_drop_owns
+        && !input.hand_pan
         && !input.space_hand
         && !input.menu_dismiss_press
         && !under_dialog
         && crate::canvas::anim_inspect_overlay::handle_arc_priority_input(app, ctx, response, rect, xf);
-    if !arc_owns {
+    if !pose_bank_drop_owns && !arc_owns {
         // The Crop tool's frame is edited from the press (before egui's drag threshold), so the
         // pixels past the canvas show at once, as in Photoshop.
         if tool == Tool::Crop
@@ -1828,6 +1830,7 @@ fn paint_primary_overlays(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut
     crate::snap_ui::draw(app, painter, xf);
     crate::canvas::camera_overlay::paint_viewfinder_overlay(app, painter, xf, doc, &crate::theme::Tokens::get(ctx));
     crate::canvas::anim_inspect_overlay::paint_motion_guides(app, painter, xf, doc, &crate::theme::Tokens::get(ctx));
+    crate::panels::timeline_anim_3b::paint_canvas_pose_bank_drop_preview(ctx, painter, *xf);
 
     draw_canvas_tool_cursor(app, ui, input, resizing);
 }
