@@ -261,6 +261,7 @@ impl Session {
         let restrict = self.color_restrict;
         let filter_mask_layer = self.filter_mask_layer;
         let auto_unlink_held = self.auto_unlink_held;
+        let auto_classify_new_cels = self.auto_classify_new_cels;
         let sampler_map = self.sampler_map.take();
         let symmetry_map = self.symmetry_map.take();
         let st = self.active_mut().ok_or(EngineError::NoDocument)?;
@@ -292,7 +293,7 @@ impl Session {
         // It runs after `restrict_to_color`, which restores the untargeted channels of the
         // layer's surface: storing before that would keep the unrestored pixels in the drawing.
         if doc.has_video_layers() {
-            crate::video_cmds::store_with(&mut doc, auto_unlink_held);
+            crate::video_cmds::store_with_opts(&mut doc, auto_unlink_held, auto_classify_new_cels);
         }
         st.doc = Arc::new(doc);
         st.active_layer = active;

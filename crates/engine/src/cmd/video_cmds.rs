@@ -5,7 +5,7 @@
 //! into the drawing at the playhead before anything re-syncs. Headless and scriptable. `.pcraft`
 //! saves every drawing and the exposure (crates/format `VideoDataM`).
 
-use photocraft_doc::{Cel, Document, Layer, LayerContent, Timeline, VideoData};
+use photocraft_doc::{Cel, CelKind, Document, Layer, LayerContent, Timeline, VideoData};
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
@@ -90,8 +90,29 @@ pub fn store(doc: &mut Document) {
 /// Like [`store`], optionally splitting a held cel from the playhead forward when its pixels
 /// actually changed and `auto_unlink_held` is enabled (`[A, A, A]` at frame 1 -> `[A, B, B]`).
 pub fn store_with(doc: &mut Document, auto_unlink_held: bool) {
+    store_with_opts(doc, auto_unlink_held, false);
+}
+
+/// Like [`store_with`], optionally auto-classifying newly forked cels as Key / Breakdown /
+/// In-Between based on neighboring drawn cels.
+pub fn store_with_opts(doc: &mut Document, auto_unlink_held: bool, auto_classify: bool) {
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
-    store_layers(&mut doc.layers, cur, auto_unlink_held);
+    store_layers(&mut doc.layers, cur, auto_unlink_held, auto_classify);
+}
+
+/// Infers Key / Breakdown / In-Between for a new cel at `frame` from neighboring drawn cels.
+pub(crate) fn infer_cel_kind(v: &VideoData, frame: usize) -> CelKind {
+    let before = (0..frame).rev().find_map(|f| {
+        v.cel_at(f).filter(|c| !c.is_empty()).and_then(|c| v.cel(c)).map(|cel| cel.kind)
+    });
+    let after = ((frame + 1)..v.len()).find_map(|f| {
+        v.cel_at(f).filter(|c| !c.is_empty()).and_then(|c| v.cel(c)).map(|cel| cel.kind)
+    });
+    match (before, after) {
+        (Some(CelKind::Key), Some(CelKind::Key)) => CelKind::Breakdown,
+        (Some(_), Some(_)) => CelKind::InBetween,
+        _ => CelKind::Key,
+    }
 }
 
 /// A copy of `doc` as a save, autosave or export should write it: paint made on a video layer's
@@ -104,7 +125,7 @@ pub fn snapshot_for_write(doc: &Document) -> Document {
     copy
 }
 
-fn store_layers(layers: &mut [Layer], cur: usize, auto_unlink_held: bool) {
+fn store_layers(layers: &mut [Layer], cur: usize, auto_unlink_held: bool, auto_classify: bool) {
     for l in layers.iter_mut() {
         if let (Some(v), LayerContent::Raster(s)) = (&mut l.video, &l.content) {
             // When showing the original, the layer's displayed surface is a preview,
@@ -112,11 +133,11 @@ fn store_layers(layers: &mut [Layer], cur: usize, auto_unlink_held: bool) {
             if v.show_altered || v.original_frames.is_none() {
                 // A playhead past the last drawing edits the last one, as the frame stack did.
                 let at = cur.min(v.len().saturating_sub(1));
-                set_frame_surface_with(v, at, s.clone(), auto_unlink_held);
+                set_frame_surface_with_opts(v, at, s.clone(), auto_unlink_held, auto_classify);
             }
         }
         if let Some(ch) = l.children_mut() {
-            store_layers(ch, cur, auto_unlink_held);
+            store_layers(ch, cur, auto_unlink_held, auto_classify);
         }
     }
 }
@@ -135,6 +156,10 @@ pub(crate) fn set_frame_surface(v: &mut VideoData, frame: usize, surface: Surfac
 }
 
 pub(crate) fn set_frame_surface_with(v: &mut VideoData, frame: usize, surface: Surface, auto_unlink_held: bool) {
+    set_frame_surface_with_opts(v, frame, surface, auto_unlink_held, false);
+}
+
+pub(crate) fn set_frame_surface_with_opts(v: &mut VideoData, frame: usize, surface: Surface, auto_unlink_held: bool, auto_classify: bool) {
     let Some(id) = v.cel_at(frame) else { return };
     if v.frame(frame).is_some_and(|existing| same_surface_tiles(&surface, existing)) {
         return;
@@ -146,7 +171,11 @@ pub(crate) fn set_frame_surface_with(v: &mut VideoData, frame: usize, surface: S
             return;
         }
         let format = surface.format();
-        let fork = v.push_cel(Cel::blank(format));
+        let mut cel = Cel::blank(format);
+        if auto_classify {
+            cel.kind = infer_cel_kind(v, frame);
+        }
+        let fork = v.push_cel(cel);
         if let Some(slot) = v.exposure.get_mut(frame) {
             *slot = fork;
         }

@@ -156,7 +156,7 @@ pub enum StripDrag {
     Scrub,
     Stretch { head: usize, start_x: f32, delta: i32 },
     RangeSelect { anchor_layer: LayerId, anchor_frame: usize, additive: bool },
-    RangeMove { from: usize, to: usize, grab_offset: usize, target: usize },
+    MoveSelection { grab_frame: usize, delta: i32 },
 }
 
 /// Anchor cell `(layer, frame)` for Shift+Click / Ctrl+Shift+Click range selection.
@@ -164,6 +164,22 @@ pub enum StripDrag {
 pub struct SelectionAnchor {
     pub layer: LayerId,
     pub frame: usize,
+}
+
+/// Active vertical drag & drop layer reorder state in Stack View.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StackLayerDrag {
+    pub drag_id: LayerId,
+    pub target: Option<(LayerId, bool)>,
+}
+
+/// Active left-column interaction state for Multi-Track Stack View.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StackColumnState {
+    pub selected_layers: BTreeSet<LayerId>,
+    pub layer_anchor: Option<LayerId>,
+    pub rename: Option<(LayerId, String)>,
+    pub layer_drag: Option<StackLayerDrag>,
 }
 
 /// Active multi-edge resize state for the floating Timeline window.
@@ -541,6 +557,21 @@ pub struct TimelineUi {
     /// Same-frame guard so toggling Dock -> Float never renders both docked and floating panels in one frame.
     #[serde(default, skip)]
     pub drawn_docked_this_frame: bool,
+    /// True when the user last interacted inside the Timeline panel (for contextual Space / Copy / Delete).
+    #[serde(default, skip)]
+    pub focused: bool,
+    /// Multi-selected layer rows in the Stack View left header column (`Ctrl+Click` / `Shift+Click`).
+    #[serde(default, skip)]
+    pub stack_selected_layers: BTreeSet<LayerId>,
+    /// Anchor layer row for Shift+Click range selection in Stack View.
+    #[serde(default, skip)]
+    pub stack_layer_anchor: Option<LayerId>,
+    /// Active double-click inline layer rename `(layer_id, edit_buffer)` in Stack View.
+    #[serde(default, skip)]
+    pub stack_rename: Option<(LayerId, String)>,
+    /// Active vertical drag & drop layer reorder in Stack View.
+    #[serde(default, skip)]
+    pub(crate) stack_layer_drag: Option<StackLayerDrag>,
 }
 
 impl Default for TimelineUi {
@@ -601,6 +632,11 @@ impl Default for TimelineUi {
             guides: crate::panels::timeline_anim_tools::AnimGuidesUiState::default(),
             anim_3b: crate::panels::timeline_anim_3b::Anim3bUiState::default(),
             drawn_docked_this_frame: false,
+            focused: false,
+            stack_selected_layers: BTreeSet::new(),
+            stack_layer_anchor: None,
+            stack_rename: None,
+            stack_layer_drag: None,
         }
     }
 }
@@ -629,6 +665,12 @@ impl TimelineUi {
         }
         self.selected_frames = self.selection.active_layer_frames(active_layer);
         self.selection_anchor = self.selection_cell_anchor.map(|a| a.frame);
+        self.stack_selected_layers.retain(|lid| doc.layer(*lid).is_some());
+        if let Some(anchor) = self.stack_layer_anchor
+            && doc.layer(anchor).is_none()
+        {
+            self.stack_layer_anchor = None;
+        }
     }
 
     /// Returns sanitized active-layer selected frames for canvas Move tool / transforms.
@@ -842,6 +884,100 @@ pub(crate) fn is_contiguous(sel: &BTreeSet<usize>) -> bool {
 
 pub(crate) fn clamp_pitch(pitch: f32) -> f32 {
     if pitch.is_finite() { pitch.clamp(MIN_CELL_PITCH, MAX_CELL_PITCH) } else { DEFAULT_CELL_PITCH }
+}
+
+/// Converts `TimelineSelection` (1D or 2D) into a `targets` JSON array `[{"layer": id, "frames": [...]}]`.
+pub(crate) fn selection_targets_value(selection: &TimelineSelection, active_layer: Option<LayerId>, fallback_frame: usize) -> Value {
+    if let TimelineSelection::Drawing(map) = selection {
+        let arr: Vec<Value> = map
+            .iter()
+            .filter(|(_, frames)| !frames.is_empty())
+            .map(|(lid, frames)| {
+                let fs: Vec<usize> = frames.iter().copied().collect();
+                json!({ "layer": lid.0, "frames": fs })
+            })
+            .collect();
+        if !arr.is_empty() {
+            return Value::Array(arr);
+        }
+    }
+    let lid = active_layer.unwrap_or(LayerId(0));
+    json!([{ "layer": lid.0, "frames": [fallback_frame] }])
+}
+
+/// Returns `(selected_layer_ids, sorted_union_frames)` when `selection` spans 2+ Drawing layers.
+pub(crate) fn selection_multi_layer_range(selection: &TimelineSelection) -> Option<(Vec<u64>, Vec<usize>)> {
+    let TimelineSelection::Drawing(map) = selection else { return None };
+    let non_empty: Vec<(&LayerId, &BTreeSet<usize>)> = map.iter().filter(|(_, f)| !f.is_empty()).collect();
+    if non_empty.len() < 2 {
+        return None;
+    }
+    let layers: Vec<u64> = non_empty.iter().map(|(lid, _)| lid.0).collect();
+    let mut union = BTreeSet::new();
+    for (_, frames) in non_empty {
+        union.extend(frames.iter().copied());
+    }
+    Some((layers, union.into_iter().collect()))
+}
+
+/// Shifts all selected Drawing frame indices by `delta` so moved cells remain highlighted.
+pub(crate) fn shift_selection_frames(selection: &mut TimelineSelection, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if let TimelineSelection::Drawing(map) = selection {
+        for frames in map.values_mut() {
+            let shifted: BTreeSet<usize> = frames
+                .iter()
+                .filter_map(|&f| {
+                    let nf = i64::try_from(f).ok()?.checked_add(i64::from(delta))?;
+                    usize::try_from(nf).ok()
+                })
+                .collect();
+            *frames = shifted;
+        }
+        map.retain(|_, s| !s.is_empty());
+    }
+}
+
+/// Paints a subtle geometric per-frame hidden indicator inside a cell body.
+pub(crate) fn paint_hidden_frame_badge(painter: &egui::Painter, t: &Tokens, rect: Rect) {
+    painter.rect_filled(rect, egui::CornerRadius::from(t.radius_sm), t.chrome.gamma_multiply(0.55));
+    let pad = rect.shrink(3.0);
+    if pad.width() >= 4.0 && pad.height() >= 4.0 {
+        painter.line_segment([pad.left_bottom(), pad.right_top()], Stroke::new(1.2, t.text_dim));
+        painter.circle_filled(pos2(rect.left() + 4.0, rect.top() + 4.0), 2.0, t.text_dim);
+    }
+}
+
+/// Paints translucent ghost cells for an active `MoveSelection` drag across `[first_vis..=last_vis]`.
+pub(crate) fn paint_move_ghosts(
+    painter: &egui::Painter,
+    t: &Tokens,
+    origin_x: f32,
+    y_range: [f32; 2],
+    p: f32,
+    frames: &BTreeSet<usize>,
+    delta: i32,
+) {
+    if delta == 0 || frames.is_empty() {
+        return;
+    }
+    let fill = t.accent.gamma_multiply(0.32);
+    let stroke = Stroke::new(1.5, t.accent_text);
+    for &f in frames {
+        let dest = f as i64 + i64::from(delta);
+        if dest < 0 {
+            continue;
+        }
+        let x0 = origin_x + dest as f32 * p + 1.0;
+        let x1 = x0 + p - 2.0;
+        if x1 > x0 {
+            let rect = Rect::from_min_max(pos2(x0, y_range[0]), pos2(x1, y_range[1]));
+            painter.rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
+            painter.rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+        }
+    }
 }
 
 pub(crate) fn compact_dropdown_button(ui: &mut egui::Ui, t: &Tokens, icon: &str, tooltip: &str, access_label: &str) -> egui::Response {
@@ -1238,6 +1374,7 @@ fn paint_empty_slot(
     work_start: usize,
     work_end: usize,
     selected: bool,
+    hidden_override: bool,
 ) {
     let slot_rect = Rect::from_min_size(pos2(strip_rect.left() + i as f32 * p, strip_rect.top()), vec2(p, CELL_H));
     let top_rect = Rect::from_min_size(slot_rect.min, vec2(p, SUBHEADER_H)).shrink2(vec2(0.5, 0.5));
@@ -1256,6 +1393,9 @@ fn paint_empty_slot(
     painter.rect_filled(top_rect, egui::CornerRadius::ZERO, top_fill);
     painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), empty_slot_fill(t));
     painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
+    if hidden_override {
+        paint_hidden_frame_badge(painter, t, body_rect);
+    }
     if p >= 16.0 || i == 0 || (i + 1).is_multiple_of(5) || i == cur {
         let num_color = if i == cur { t.accent_text } else { t.text_dim };
         painter.text(top_rect.center(), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::monospace(9.5), num_color);
@@ -1322,6 +1462,18 @@ fn paint_drawn_block(
     painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), body_fill);
     painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, border_col), StrokeKind::Inside);
 
+    if let Some(vid) = video {
+        for f in head..=tail {
+            if vid.overrides.at(f).and_then(|o| o.visible) == Some(false) {
+                let slot_body = Rect::from_min_max(
+                    pos2(strip_rect.left() + f as f32 * p + 1.0, body_rect.top()),
+                    pos2(strip_rect.left() + (f + 1) as f32 * p - 1.0, body_rect.bottom()),
+                );
+                paint_hidden_frame_badge(painter, t, slot_body);
+            }
+        }
+    }
+
     if body_rect.width() >= 34.0 {
         let label_text = if preview_span > 1 && body_rect.width() >= 48.0 {
             format!("#{} ({}f)", cid.0, preview_span)
@@ -1378,7 +1530,8 @@ fn paint_strip_visuals(
         let cid = v.and_then(|video| video.cel_at(i)).unwrap_or(CelId::EMPTY);
         if cid.is_empty() {
             let sel = selected_frames.contains(&i);
-            paint_empty_slot(painter, t, strip_rect, p, i, cur, work_start, work_end, sel);
+            let hidden = v.is_some_and(|video| video.overrides.at(i).and_then(|o| o.visible) == Some(false));
+            paint_empty_slot(painter, t, strip_rect, p, i, cur, work_start, work_end, sel, hidden);
             if sel {
                 visual_sel.insert(i);
             }
@@ -1420,9 +1573,16 @@ fn paint_strip_visuals(
         painter.rect_stroke(cur_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.5, t.text), StrokeKind::Inside);
     }
 
-    if let Some(StripDrag::RangeMove { target, .. }) = strip_drag {
-        let ix = strip_rect.left() + target.min(len) as f32 * p;
-        painter.line_segment([pos2(ix, strip_rect.top()), pos2(ix, strip_rect.bottom())], Stroke::new(2.0, t.accent_text));
+    if let Some(StripDrag::MoveSelection { delta, .. }) = strip_drag {
+        paint_move_ghosts(
+            painter,
+            t,
+            strip_rect.left(),
+            [strip_rect.top() + SUBHEADER_H + 1.5, strip_rect.bottom() - 1.5],
+            p,
+            selected_frames,
+            delta,
+        );
     }
 }
 
@@ -1438,20 +1598,17 @@ pub(crate) fn start_cell_drag(
     cid: CelId,
     v: Option<&VideoData>,
     is_block_tail: bool,
-    sel_len: usize,
-    sel_contiguous: bool,
-    range_from: Option<usize>,
-    range_to: Option<usize>,
-    selection: &TimelineSelection,
+    allow_subheader_scrub: bool,
+    selection: &mut TimelineSelection,
     selection_anchor: &mut Option<SelectionAnchor>,
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
 ) {
     let press_pos = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())).unwrap_or(cell_rect.center());
-    let mods = ui.input(|i| i.modifiers);
-    if press_pos.y < cell_rect.top() + SUBHEADER_H {
+    let (mods, middle_down) = ui.input(|i| (i.modifiers, i.pointer.button_down(egui::PointerButton::Middle)));
+    if allow_subheader_scrub && press_pos.y < cell_rect.top() + SUBHEADER_H && !middle_down {
         *strip_drag = Some(StripDrag::Scrub);
-    } else if is_block_tail && p >= 14.0 && grip_rect.contains(press_pos) {
+    } else if is_block_tail && p >= 14.0 && grip_rect.contains(press_pos) && !middle_down {
         let mut head = at;
         if let Some(video) = v {
             while head > 0 && video.cel_at(head - 1) == Some(cid) {
@@ -1459,16 +1616,18 @@ pub(crate) fn start_cell_drag(
             }
         }
         *strip_drag = Some(StripDrag::Stretch { head, start_x: press_pos.x, delta: 0 });
-    } else if mods.shift {
+    } else if mods.shift && !middle_down {
         let anchor = selection_anchor.unwrap_or(SelectionAnchor { layer: layer_id, frame: cur });
         *selection_anchor = Some(anchor);
         let additive = mods.ctrl || mods.command;
         *drag_base = additive.then(|| selection.clone());
         *strip_drag = Some(StripDrag::RangeSelect { anchor_layer: anchor.layer, anchor_frame: anchor.frame, additive });
-    } else if v.is_some() && sel_len > 1 && sel_contiguous && selection.contains_drawing(layer_id, at) && !(mods.ctrl || mods.command) {
-        let from = range_from.unwrap_or(at);
-        let to = range_to.unwrap_or(at);
-        *strip_drag = Some(StripDrag::RangeMove { from, to, grab_offset: at.saturating_sub(from), target: at });
+    } else if v.is_some() && (middle_down || (selection.contains_drawing(layer_id, at) && !(mods.ctrl || mods.command))) {
+        if middle_down && !selection.contains_drawing(layer_id, at) {
+            selection.set_single_drawing(layer_id, at);
+            *selection_anchor = Some(SelectionAnchor { layer: layer_id, frame: at });
+        }
+        *strip_drag = Some(StripDrag::MoveSelection { grab_frame: at, delta: 0 });
     } else {
         *strip_drag = Some(StripDrag::Scrub);
     }
@@ -1507,10 +1666,11 @@ pub(crate) fn update_cell_drag(
                 selection.set_drawing_range(&[layer_id], lo, hi);
             }
         }
-        Some(StripDrag::RangeMove { from, to, grab_offset, target }) => {
-            let raw_start = hovered.saturating_sub(*grab_offset);
-            let span = *to - *from + 1;
-            *target = if raw_start > *from { (raw_start + span).min(len) } else { raw_start.min(len) };
+        Some(StripDrag::MoveSelection { grab_frame, delta }) => {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let min_f = selection.frame_bounds().map_or(*grab_frame, |(lo, _)| lo);
+            let raw = hovered as i32 - *grab_frame as i32;
+            *delta = raw.max(-(min_f as i32));
         }
         None => {}
     }
@@ -1541,9 +1701,11 @@ pub(crate) fn finish_or_click_cell(
                     out.stop = true;
                     out.actions.push(("animation.cel.stretch", json!({ "frame": head, "delta": delta, "clearOnly": clear_only, "linked": link_tracks })));
                 }
-                StripDrag::RangeMove { from, to, target, .. } if !(from..=to + 1).contains(&target) => {
+                StripDrag::MoveSelection { delta, .. } if delta != 0 => {
                     out.stop = true;
-                    out.actions.push(("animation.range.move", json!({ "from": from, "to": to, "target": target })));
+                    let targets = selection_targets_value(selection, Some(layer_id), at);
+                    shift_selection_frames(selection, delta);
+                    out.actions.push(("animation.range.move", json!({ "targets": targets, "delta": delta })));
                 }
                 _ => {}
             }
@@ -1582,6 +1744,106 @@ pub(crate) fn finish_or_click_cell(
     }
 }
 
+fn cell_menu_clipboard_items(ui: &mut egui::Ui, ctx_at: usize, targets: &Value, has_clip: bool, out: &mut StripActions) {
+    if ui.button(tl!("Copy Frames")).clicked() {
+        out.actions.push(("animation.cel.copy", json!({ "targets": targets })));
+        ui.close();
+    }
+    if ui.button(tl!("Cut Frames")).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.cel.cut", json!({ "targets": targets })));
+        ui.close();
+    }
+    if ui.add_enabled(has_clip, egui::Button::new(tl!("Paste Frames (Insert)"))).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.cel.paste", json!({ "at": ctx_at, "mode": "insert" })));
+        ui.close();
+    }
+    if ui.add_enabled(has_clip, egui::Button::new(tl!("Paste Frames (Replace)"))).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.cel.paste", json!({ "at": ctx_at, "mode": "replace" })));
+        ui.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cell_menu_timing_items(
+    ui: &mut egui::Ui,
+    ctx_at: usize,
+    targets: &Value,
+    can_range: bool,
+    can_cycle: bool,
+    r_from: usize,
+    r_to: usize,
+    link_tracks: bool,
+    out: &mut StripActions,
+) {
+    ui.menu_button(tl!("Duplicate"), |ui| {
+        if ui.button(tl!("Duplicate In-Place")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.duplicateCel", json!({ "targets": targets, "mode": "inPlace" })));
+            ui.close();
+        }
+        if ui.button(tl!("Duplicate as Block")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.duplicateCel", json!({ "targets": targets, "mode": "block" })));
+            ui.close();
+        }
+    });
+    ui.menu_button(tl!("Set Kind"), |ui| {
+        for (label, kind_id) in [(tl!("Key"), "key"), (tl!("Breakdown"), "breakdown"), (tl!("In-Between"), "inBetween")] {
+            if ui.button(label).clicked() {
+                out.stop = true;
+                out.actions.push(("animation.cel.setKind", json!({ "targets": targets, "kind": kind_id })));
+                ui.close();
+            }
+        }
+    });
+    if ui.button(tl!("Hold Selected (+Step)")).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.hold", json!({ "targets": targets, "useStep": true, "linked": link_tracks })));
+        ui.close();
+    }
+    if ui.button(tl!("Reduce Selected (-Step)")).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.reduceHold", json!({ "targets": targets, "useStep": true, "linked": link_tracks })));
+        ui.close();
+    }
+    if ui.button(tl!("Unlink Selected Cel(s)")).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.unlinkCel", json!({ "targets": targets })));
+        ui.close();
+    }
+    if ui.add_enabled(can_range, egui::Button::new(tl!("Reverse Selected Frames"))).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.range.reverse", json!({ "from": r_from, "to": r_to })));
+        ui.close();
+    }
+    ui.add_enabled_ui(can_cycle, |ui| {
+        ui.menu_button(tl!("Cycle / Repeat"), |ui| {
+            ui.menu_button(tl!("Selected Frames Only (No Gaps)"), |ui| {
+                for count in [2usize, 3, 4] {
+                    if ui.button(format!("Repeat x{count}")).clicked() {
+                        out.stop = true;
+                        out.actions.push(("animation.range.cycle", json!({ "targets": targets, "count": count, "mode": "selectedOnly" })));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(tl!("Full Range (With Gaps)"), |ui| {
+                for count in [2usize, 3, 4] {
+                    if ui.button(format!("Repeat x{count}")).clicked() {
+                        out.stop = true;
+                        out.actions.push(("animation.range.cycle", json!({ "targets": targets, "count": count, "mode": "fullRange" })));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    let _ = ctx_at;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_cell_context_menu(
     resp: &egui::Response,
@@ -1589,6 +1851,8 @@ pub(crate) fn show_cell_context_menu(
     ctx_at: usize,
     work_cropped: bool,
     menu_frames: &[usize],
+    targets_json: &Value,
+    multi_layer_merge: Option<(Vec<u64>, Vec<usize>)>,
     has_clip: bool,
     can_range: bool,
     can_cycle: bool,
@@ -1598,26 +1862,8 @@ pub(crate) fn show_cell_context_menu(
     out: &mut StripActions,
 ) {
     resp.context_menu(|ui| {
-        ui.set_min_width(210.0);
-        if ui.button(tl!("Copy Frames")).clicked() {
-            out.actions.push(("animation.cel.copy", json!({ "frames": menu_frames })));
-            ui.close();
-        }
-        if ui.button(tl!("Cut Frames")).clicked() {
-            out.stop = true;
-            out.actions.push(("animation.cel.cut", json!({ "frames": menu_frames })));
-            ui.close();
-        }
-        if ui.add_enabled(has_clip, egui::Button::new(tl!("Paste Frames (Insert)"))).clicked() {
-            out.stop = true;
-            out.actions.push(("animation.cel.paste", json!({ "at": ctx_at, "mode": "insert" })));
-            ui.close();
-        }
-        if ui.add_enabled(has_clip, egui::Button::new(tl!("Paste Frames (Replace)"))).clicked() {
-            out.stop = true;
-            out.actions.push(("animation.cel.paste", json!({ "at": ctx_at, "mode": "replace" })));
-            ui.close();
-        }
+        ui.set_min_width(225.0);
+        cell_menu_clipboard_items(ui, ctx_at, targets_json, has_clip, out);
         ui.separator();
         let loop_from = menu_frames.first().copied().unwrap_or(ctx_at);
         let loop_to = menu_frames.last().copied().unwrap_or(ctx_at);
@@ -1630,31 +1876,20 @@ pub(crate) fn show_cell_context_menu(
             ui.close();
         }
         ui.separator();
-        ui.menu_button(tl!("Set Kind"), |ui| {
-            for (label, kind_id) in [(tl!("Key"), "key"), (tl!("Breakdown"), "breakdown"), (tl!("In-Between"), "inBetween")] {
-                if ui.button(label).clicked() {
-                    out.stop = true;
-                    out.actions.push(("animation.cel.setKind", json!({ "frames": menu_frames, "kind": kind_id })));
-                    ui.close();
-                }
-            }
-        });
-        if ui.add_enabled(can_range, egui::Button::new(tl!("Reverse Selected Frames"))).clicked() {
+        cell_menu_timing_items(ui, ctx_at, targets_json, can_range, can_cycle, r_from, r_to, link_tracks, out);
+        ui.separator();
+        if ui.button(tl!("Hide / Unhide Selected Frame(s)")).clicked() {
             out.stop = true;
-            out.actions.push(("animation.range.reverse", json!({ "from": r_from, "to": r_to })));
+            out.actions.push(("animation.frame.toggleVisible", json!({ "targets": targets_json })));
             ui.close();
         }
-        ui.add_enabled_ui(can_cycle, |ui| {
-            ui.menu_button(tl!("Cycle / Repeat Range"), |ui| {
-                for count in [2usize, 3, 4] {
-                    if ui.button(format!("Repeat x{count}")).clicked() {
-                        out.stop = true;
-                        out.actions.push(("animation.range.cycle", json!({ "from": r_from, "to": r_to, "count": count })));
-                        ui.close();
-                    }
-                }
-            });
-        });
+        if let Some((merge_layers, merge_frames)) = &multi_layer_merge
+            && ui.button(tl!("Merge Selected Range")).clicked()
+        {
+            out.stop = true;
+            out.actions.push(("animation.layers.merge", json!({ "layers": merge_layers, "frames": merge_frames, "keepOriginals": false })));
+            ui.close();
+        }
         ui.separator();
         if ui.button(tl!("Insert Blank Frame After")).clicked() {
             out.stop = true;
@@ -1668,17 +1903,12 @@ pub(crate) fn show_cell_context_menu(
         }
         if ui.button(tl!("Clear Cel Drawing")).clicked() {
             out.stop = true;
-            let payload = if menu_frames.len() > 1 {
-                json!({ "frames": menu_frames })
-            } else {
-                json!({ "frame": ctx_at })
-            };
-            out.actions.push(("animation.deleteCel", payload));
+            out.actions.push(("animation.deleteCel", json!({ "targets": targets_json })));
             ui.close();
         }
         if ui.add_enabled(len > 1, egui::Button::new(tl!("Delete Frame Slot(s)"))).clicked() {
             out.stop = true;
-            out.actions.push(("animation.frame.delete", json!({ "frames": menu_frames, "linked": link_tracks })));
+            out.actions.push(("animation.frame.delete", json!({ "targets": targets_json, "linked": link_tracks })));
             ui.close();
         }
     });
@@ -1830,6 +2060,7 @@ fn unified_frame_strip(
         let range_to = row_sel.last().copied();
         let sel_len = row_sel.len();
         let link_tracks = app.ui.timeline.link_tracks;
+        let multi_layer_merge = selection_multi_layer_range(selection);
 
         for at in first_vis..=last_vis {
             let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
@@ -1866,10 +2097,7 @@ fn unified_frame_strip(
                     cid,
                     v,
                     is_block_tail,
-                    sel_len,
-                    sel_contiguous,
-                    range_from,
-                    range_to,
+                    true,
                     selection,
                     selection_anchor,
                     drag_base,
@@ -1884,15 +2112,18 @@ fn unified_frame_strip(
             if v.is_some() {
                 let ctx_at = context_frame.unwrap_or(at);
                 let menu_frames = if sel_sorted.is_empty() { vec![ctx_at] } else { sel_sorted.clone() };
+                let targets_json = selection_targets_value(selection, Some(layer_id), ctx_at);
                 show_cell_context_menu(
                     &resp,
                     len,
                     ctx_at,
                     tl.work_start > 0 || tl.work_end < tl.duration,
                     &menu_frames,
+                    &targets_json,
+                    multi_layer_merge.clone(),
                     has_clip,
                     sel_contiguous && sel_len >= 2,
-                    sel_contiguous && sel_len >= 1,
+                    !menu_frames.is_empty(),
                     range_from.unwrap_or(ctx_at),
                     range_to.unwrap_or(ctx_at),
                     link_tracks,
@@ -1985,6 +2216,7 @@ fn animation_panel(
     last_strip_rect: &mut Option<Rect>,
     last_scrolled_frame: &mut Option<usize>,
     stack_scroll: &mut egui::Vec2,
+    stack_col: &mut StackColumnState,
     audio_slip_drag: &mut Option<(f32, i32)>,
     out: &mut StripActions,
 ) {
@@ -2069,6 +2301,7 @@ fn animation_panel(
                 last_strip_rect,
                 last_scrolled_frame,
                 stack_scroll,
+                stack_col,
                 audio_slip_drag,
                 out,
             );
@@ -2082,8 +2315,9 @@ fn animation_panel(
     let max_step = photocraft_doc::video::MAX_STEP;
     let current_cid = v.cel_at(cur).unwrap_or(CelId::EMPTY);
     let current_kind = (!current_cid.is_empty()).then(|| v.cel(current_cid).map_or(CelKind::Key, |c| c.kind));
-    let active_sel = selection.active_layer_frames(st.active_layer);
-    let kind_frames: Vec<usize> = if active_sel.is_empty() { vec![cur] } else { active_sel.iter().copied().collect() };
+    let targets_json = selection_targets_value(selection, st.active_layer, cur);
+    let multi_sel = selection.is_multi();
+    let auto_classify = app.session.auto_classify_new_cels;
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -2100,7 +2334,22 @@ fn animation_panel(
             out.stop = true;
             out.actions.push(("animation.insertCel", json!({ "frame": cur, "after": true, "useStep": true })));
         }
-        if crate::icons::button(ui, "copy", 22.0, false, tl!("Duplicate cel")).clicked() {
+        if multi_sel {
+            let dup_resp = crate::icons::button(ui, "copy", 22.0, false, tl!("Duplicate cel"));
+            egui::Popup::menu(&dup_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(175.0);
+                if ui.button(tl!("Duplicate In-Place")).clicked() {
+                    out.stop = true;
+                    out.actions.push(("animation.duplicateCel", json!({ "targets": targets_json, "mode": "inPlace" })));
+                    ui.close();
+                }
+                if ui.button(tl!("Duplicate as Block")).clicked() {
+                    out.stop = true;
+                    out.actions.push(("animation.duplicateCel", json!({ "targets": targets_json, "mode": "block" })));
+                    ui.close();
+                }
+            });
+        } else if crate::icons::button(ui, "copy", 22.0, false, tl!("Duplicate cel")).clicked() {
             out.stop = true;
             out.actions.push(("animation.duplicateCel", json!({ "frame": cur, "after": true, "useStep": true })));
         }
@@ -2109,41 +2358,53 @@ fn animation_panel(
             .clicked()
         {
             out.stop = true;
-            let payload = if active_sel.len() > 1 {
-                json!({ "frames": active_sel.iter().copied().collect::<Vec<_>>() })
-            } else {
-                json!({ "frame": cur })
-            };
+            let payload = if multi_sel { json!({ "targets": targets_json }) } else { json!({ "frame": cur }) };
             out.actions.push(("animation.deleteCel", payload));
         }
         if ui
             .add_enabled_ui(v.len() > 1, |ui| {
                 crate::icons::button_with_icon_size_tip(ui, "trash", 22.0, 12.0, false, tl!("Delete frame"), false)
-                    .on_hover_text(tl!("Delete Frame Slot: Remove this frame from the timeline and shift following frames left"))
+                    .on_hover_text(tl!("Delete Frame Slot: Remove selected frame(s) from the timeline and shift following frames left"))
             })
             .inner
             .clicked()
             && v.len() > 1
         {
             out.stop = true;
-            out.actions.push(("animation.frame.delete", json!({ "at": cur, "linked": link_tracks })));
+            let payload = if !selection.is_empty() {
+                json!({ "targets": targets_json, "linked": link_tracks })
+            } else {
+                json!({ "at": cur, "linked": link_tracks })
+            };
+            out.actions.push(("animation.frame.delete", payload));
         }
-        let hold_tip = format!("Hold Cel (+{step} Frame(s)): Extend how long this drawing stays on screen by Timeline Step ({step})");
+        let hold_tip = format!("Hold Cel (+{step} Frame(s)): Extend how long selected drawing(s) stay on screen by Timeline Step ({step})");
         if compact_letter_button(ui, t, "H", tl!("Hold"), &hold_tip).clicked() {
             out.stop = true;
-            out.actions.push(("animation.hold", json!({ "frame": cur, "useStep": true, "linked": link_tracks })));
+            let payload = if multi_sel {
+                json!({ "targets": targets_json, "useStep": true, "linked": link_tracks })
+            } else {
+                json!({ "frame": cur, "useStep": true, "linked": link_tracks })
+            };
+            out.actions.push(("animation.hold", payload));
         }
-        let reduce_tip = format!("Reduce Hold (-{step} Frame(s)): Shorten a held drawing by Timeline Step ({step})");
+        let reduce_tip = format!("Reduce Hold (-{step} Frame(s)): Shorten selected held drawing(s) by Timeline Step ({step})");
         if compact_letter_button(ui, t, "R", tl!("Reduce"), &reduce_tip).clicked() {
             out.stop = true;
-            out.actions.push(("animation.reduceHold", json!({ "frame": cur, "useStep": true, "linked": link_tracks })));
+            let payload = if multi_sel {
+                json!({ "targets": targets_json, "useStep": true, "linked": link_tracks })
+            } else {
+                json!({ "frame": cur, "useStep": true, "linked": link_tracks })
+            };
+            out.actions.push(("animation.reduceHold", payload));
         }
         if crate::icons::button_with_icon_size_tip(ui, "unlink", 22.0, 12.0, false, tl!("Unlink cel"), false)
-            .on_hover_text(tl!("Unlink Held Cel (Make Unique): Split this held frame into an independent copy so painting here won't change earlier held frames"))
+            .on_hover_text(tl!("Unlink Held Cel (Make Unique): Split selected held frame(s) into independent copies"))
             .clicked()
         {
             out.stop = true;
-            out.actions.push(("animation.unlinkCel", json!({ "frame": cur })));
+            let payload = if multi_sel { json!({ "targets": targets_json }) } else { json!({ "frame": cur }) };
+            out.actions.push(("animation.unlinkCel", payload));
         }
         if crate::icons::button_with_icon_size_tip(ui, "link", 22.0, 12.0, link_tracks, tl!("Link tracks"), false)
             .on_hover_text(tl!("Link Tracks: Apply Hold, Reduce, Stretch, and Insert/Delete Frame across all unlocked animation layers in one Undo step"))
@@ -2151,10 +2412,34 @@ fn animation_panel(
         {
             out.toggle_link_tracks = true;
         }
+        for (letter, kind_id, kind_val, access_label, tip) in [
+            ("K", "key", CelKind::Key, tl!("Set Key"), tl!("Classify selected cel(s) as Key (Alt+Shift+1)")),
+            ("B", "breakdown", CelKind::Breakdown, tl!("Set Breakdown"), tl!("Classify selected cel(s) as Breakdown (Alt+Shift+2)")),
+            ("I", "inBetween", CelKind::InBetween, tl!("Set In-Between"), tl!("Classify selected cel(s) as In-Between (Alt+Shift+3)")),
+        ] {
+            let active_k = current_kind == Some(kind_val);
+            let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            let (fill, stroke, fg) = if active_k {
+                (kind_fill(t, kind_val), Stroke::new(1.0, t.accent_border), t.primary_text)
+            } else if resp.hovered() {
+                (t.hover, Stroke::new(1.0, t.field_border), t.text)
+            } else {
+                (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
+            };
+            ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
+            ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.0), fg);
+            let resp = resp.on_hover_text(tip);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access_label));
+            if resp.clicked() {
+                out.stop = true;
+                out.actions.push(("animation.cel.setKind", json!({ "targets": targets_json, "kind": kind_id })));
+            }
+        }
         let kind_tip = current_kind.map_or_else(|| tl!("Cel Kind & Key Navigation").to_string(), |k| format!("Cel Kind ({}) & Key Navigation", kind_name(k)));
         let kind_resp = compact_dropdown_button(ui, t, "diamond", &kind_tip, tl!("Cel Kind"));
         egui::Popup::menu(&kind_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(175.0);
+            ui.set_min_width(195.0);
             for (label, kind_id, kind_val) in [
                 (tl!("Key"), "key", CelKind::Key),
                 (tl!("Breakdown"), "breakdown", CelKind::Breakdown),
@@ -2163,9 +2448,14 @@ fn animation_panel(
                 let checked = current_kind == Some(kind_val);
                 if ui.selectable_label(checked, label).clicked() {
                     out.stop = true;
-                    out.actions.push(("animation.cel.setKind", json!({ "frames": &kind_frames, "kind": kind_id })));
+                    out.actions.push(("animation.cel.setKind", json!({ "targets": targets_json, "kind": kind_id })));
                     ui.close();
                 }
+            }
+            ui.separator();
+            let mut auto_cls = auto_classify;
+            if ui.checkbox(&mut auto_cls, tl!("Auto-Classify New Drawings")).clicked() {
+                out.actions.push(("animation.setAutoClassify", json!({ "enabled": auto_cls })));
             }
             ui.separator();
             if ui.button(tl!("Previous Key")).clicked() {
@@ -2249,6 +2539,7 @@ fn animation_panel(
             last_strip_rect,
             last_scrolled_frame,
             stack_scroll,
+            stack_col,
             audio_slip_drag,
             out,
         );
@@ -2277,6 +2568,7 @@ struct TimelineFrameCollect {
     toggle_link_tracks: bool,
     open_seq_import: Option<SequenceImportTarget>,
     auto_unlink_toggle: Option<bool>,
+    auto_classify_toggle: Option<bool>,
     open_audio_import: bool,
     set_audio_in_frames: Option<bool>,
     set_audio_slip_open: Option<bool>,
@@ -2376,6 +2668,10 @@ fn timeline_settings_menu(
         if ui.checkbox(&mut auto_flag, tl!("Auto-Unlink Held Frames on Paint")).clicked() {
             collected.auto_unlink_toggle = Some(auto_flag);
         }
+        let mut auto_cls = app.session.auto_classify_new_cels;
+        if ui.checkbox(&mut auto_cls, tl!("Auto-Classify New Drawings")).clicked() {
+            collected.auto_classify_toggle = Some(auto_cls);
+        }
         ui.separator();
         let bounds = selection.frame_bounds();
         if ui.add_enabled(bounds.is_some(), egui::Button::new(tl!("Set Work Area to Selection"))).clicked()
@@ -2439,6 +2735,7 @@ fn render_timeline_contents(
     last_strip_rect: &mut Option<Rect>,
     last_scrolled_frame: &mut Option<usize>,
     stack_scroll: &mut egui::Vec2,
+    stack_col: &mut StackColumnState,
     audio_slip_drag: &mut Option<(f32, i32)>,
     collected: &mut TimelineFrameCollect,
 ) {
@@ -2713,6 +3010,7 @@ fn render_timeline_contents(
                 last_strip_rect,
                 last_scrolled_frame,
                 stack_scroll,
+                stack_col,
                 audio_slip_drag,
                 &mut strip_out,
             );
@@ -2849,6 +3147,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, tl: &Option<photocraft_doc::T
     if let Some(enabled) = c.auto_unlink_toggle {
         let _ = app.run("animation.setAutoUnlink", json!({ "enabled": enabled }));
     }
+    if let Some(enabled) = c.auto_classify_toggle {
+        let _ = app.run("animation.setAutoClassify", json!({ "enabled": enabled }));
+    }
     if c.scene_open && !app.ui.timeline.scene.open {
         app.ui.timeline.scene.open = true;
         let (frames, fps) = match tl {
@@ -2966,6 +3267,11 @@ fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play
     } else {
         app.audio_player.stop();
     }
+}
+
+/// Public entry point for contextual Spacebar Play/Pause playback toggle.
+pub(crate) fn toggle_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    apply_playback_toggle(app, ctx, false, true);
 }
 
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
@@ -3139,6 +3445,8 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.audio_slip_drag = None;
     tl_ui.camera_drag_preview = None;
     tl_ui.float_resize = None;
+    tl_ui.stack_layer_drag = None;
+    tl_ui.stack_rename = None;
     tl_ui.onion.shift_trace_editing = false;
     tl_ui.camera_edit_on_canvas = false;
 }
@@ -3165,6 +3473,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.audio_slip_drag.is_some()
         || tl_ui.camera_drag_preview.is_some()
         || tl_ui.float_resize.is_some()
+        || tl_ui.stack_layer_drag.is_some()
+        || tl_ui.stack_rename.is_some()
         || tl_ui.onion.shift_trace_editing
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.popover_frame.is_some() || tl_ui.onion.popup_open || tl_ui.scene.open || tl_ui.anim_3b.blueprint_open;
@@ -3219,6 +3529,12 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut last_strip_rect = app.ui.timeline.last_strip_rect;
     let mut last_scrolled_frame = app.ui.timeline.last_scrolled_frame;
     let mut stack_scroll = app.ui.timeline.stack_scroll;
+    let mut stack_col = StackColumnState {
+        selected_layers: app.ui.timeline.stack_selected_layers.clone(),
+        layer_anchor: app.ui.timeline.stack_layer_anchor,
+        rename: app.ui.timeline.stack_rename.clone(),
+        layer_drag: app.ui.timeline.stack_layer_drag,
+    };
     let mut audio_slip_drag = app.ui.timeline.audio_slip_drag;
     let mut collected = TimelineFrameCollect::default();
 
@@ -3250,6 +3566,7 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             &mut last_strip_rect,
             &mut last_scrolled_frame,
             &mut stack_scroll,
+            &mut stack_col,
             &mut audio_slip_drag,
             &mut collected,
         );
@@ -3259,6 +3576,9 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.timeline.docked_height = resp.response.rect.height().clamp(130.0, 480.0);
     }
     app.ui.timeline.last_rect = Some(resp.response.rect);
+    if ui.ctx().input(|i| i.pointer.any_pressed()) {
+        app.ui.timeline.focused = ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| resp.response.rect.contains(p));
+    }
     app.ui.timeline.hide_sources = hide_sources;
     app.ui.timeline.import_use_step = import_use_step;
     app.ui.timeline.cell_pitch = pitch;
@@ -3273,6 +3593,10 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.last_strip_rect = last_strip_rect;
     app.ui.timeline.last_scrolled_frame = last_scrolled_frame;
     app.ui.timeline.stack_scroll = stack_scroll;
+    app.ui.timeline.stack_selected_layers = stack_col.selected_layers;
+    app.ui.timeline.stack_layer_anchor = stack_col.layer_anchor;
+    app.ui.timeline.stack_rename = stack_col.rename;
+    app.ui.timeline.stack_layer_drag = stack_col.layer_drag;
     app.ui.timeline.audio_slip_drag = audio_slip_drag;
 
     let ctx = ui.ctx().clone();
@@ -3285,6 +3609,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.timeline.last_rect = None;
         app.ui.timeline.last_win_layer = None;
         app.ui.timeline.float_resize = None;
+        app.ui.timeline.focused = false;
         return;
     }
     sync_timeline_selection_from_app(app);
@@ -3320,6 +3645,12 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let mut last_strip_rect = app.ui.timeline.last_strip_rect;
         let mut last_scrolled_frame = app.ui.timeline.last_scrolled_frame;
         let mut stack_scroll = app.ui.timeline.stack_scroll;
+        let mut stack_col = StackColumnState {
+            selected_layers: app.ui.timeline.stack_selected_layers.clone(),
+            layer_anchor: app.ui.timeline.stack_layer_anchor,
+            rename: app.ui.timeline.stack_rename.clone(),
+            layer_drag: app.ui.timeline.stack_layer_drag,
+        };
         let mut audio_slip_drag = app.ui.timeline.audio_slip_drag;
         let mut collected = TimelineFrameCollect::default();
 
@@ -3361,6 +3692,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     &mut last_strip_rect,
                     &mut last_scrolled_frame,
                     &mut stack_scroll,
+                    &mut stack_col,
                     &mut audio_slip_drag,
                     &mut collected,
                 );
@@ -3369,6 +3701,9 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if let Some(ir) = win_resp {
             app.ui.timeline.last_rect = Some(ir.response.rect);
             app.ui.timeline.last_win_layer = Some(ir.response.layer_id);
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                app.ui.timeline.focused = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| ir.response.rect.contains(p));
+            }
         }
         if collected.titlebar_drag_delta != egui::Vec2::ZERO
             && let Some(cur_pos) = app.ui.timeline.float_pos
@@ -3390,6 +3725,10 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.timeline.last_strip_rect = last_strip_rect;
         app.ui.timeline.last_scrolled_frame = last_scrolled_frame;
         app.ui.timeline.stack_scroll = stack_scroll;
+        app.ui.timeline.stack_selected_layers = stack_col.selected_layers;
+        app.ui.timeline.stack_layer_anchor = stack_col.layer_anchor;
+        app.ui.timeline.stack_rename = stack_col.rename;
+        app.ui.timeline.stack_layer_drag = stack_col.layer_drag;
         app.ui.timeline.audio_slip_drag = audio_slip_drag;
 
         apply_collected(app, ctx, &tl, collected);

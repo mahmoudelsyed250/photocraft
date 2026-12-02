@@ -869,6 +869,22 @@ fn build() -> Vec<CommandSpec> {
         ),
         cmd!("layer.mergeDown", "Merge Down", ["Layer"], None, r##"{"layer":id?}"##, has_layer, |s, p| {
             let id = layer_param(s, p)?;
+            let anim_pair = {
+                let st = s.active().ok_or(EngineError::NoDocument)?;
+                let path = st.doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
+                let Some((&idx, parent)) = path.split_last() else { return Err(EngineError::NoLayer(id)) };
+                if idx == 0 {
+                    return Err(EngineError::Other("no layer below to merge into".into()));
+                }
+                let mut below = parent.to_vec();
+                below.push(idx - 1);
+                let lower = st.doc.layer_at(&below).ok_or(EngineError::NoLayer(id))?;
+                let upper = st.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+                (lower.video.is_some() || upper.video.is_some()).then_some(vec![lower.id, upper.id])
+            };
+            if let Some(pair) = anim_pair {
+                return crate::animation_bake_cmds::merge_animation_layers_direct(s, pair, false, None, None);
+            }
             s.edit("Merge Down", |doc, active| {
                 let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
                 let Some((&idx, parent)) = path.split_last() else { return Err(EngineError::NoLayer(id)) };

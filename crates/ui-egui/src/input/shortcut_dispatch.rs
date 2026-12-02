@@ -241,21 +241,22 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
         return false;
     }
     const TEXT_OWNED: [&str; 6] = ["edit.copy", "edit.cut", "edit.paste", "edit.copyMerged", "select.all", "edit.pasteSpecial.pasteInPlace"];
-    let table: Vec<(String, KeyboardShortcut)> =
+    let raw_table: Vec<(String, KeyboardShortcut)> =
         bindings(app).into_iter().filter(|(id, sc)| focus.allows(sc) && !(editing && TEXT_OWNED.contains(&id.as_str()))).collect();
+    let table = raw_table;
     let command = |e: &egui::Event| match e {
         egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
             let by_position = physical_key
                 .filter(|p| POSITIONAL.contains(p))
                 .and_then(|p| table.iter().find(|(_, sc)| sc.modifiers.command && sc.logical_key == p && key_matches(sc, p, *modifiers)));
             let bound =
-                by_position.or_else(|| table.iter().find(|(_, sc)| key_matches(sc, *key, *modifiers))).map(|(id, _)| (id.clone(), *key == Key::Tab, false));
+                by_position.or_else(|| table.iter().find(|(_, sc)| key_matches(sc, *key, *modifiers))).map(|(id, _)| (id.clone(), *key == Key::Tab, false, modifiers.shift));
             // Photoshop: ⌥ added to an adjustment's own key opens it at its last settings (⌥⌘L,
             // ⌥⌘M, #8900), unless that key is bound to something else.
             bound.or_else(|| {
                 let plain = egui::Modifiers { alt: false, ..*modifiers };
                 let last = modifiers.alt.then(|| table.iter().find(|(id, sc)| crate::adjust_dialog::has_dialog(id) && key_matches(sc, *key, plain))).flatten();
-                last.map(|(id, _)| (id.clone(), false, true))
+                last.map(|(id, _)| (id.clone(), false, true, modifiers.shift))
             })
         }
         _ => None,
@@ -267,11 +268,16 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
             i.events.remove(at);
             Some(hit)
         });
-        let Some((id, tab, last)) = next else { break };
+        let Some((id, tab, last, shift)) = next else { break };
         if tab {
             // egui already read this Tab as "focus the next widget" (Photoshop's Tab hides the
             // panels instead, #1313): the shortcut took it, so cancel that move.
             ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        let id = route_anim_nav_command(app, id);
+        if try_dispatch_timeline_shortcut(app, ctx, &id, shift) {
+            ran = true;
+            continue;
         }
         let id = clip_key_command(app, delete_key_command(app, id));
         let owner = key_owner(app, ctx);
@@ -282,6 +288,182 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
         }
     }
     ran
+}
+
+/// True when the pointer is currently hovering the open Timeline panel.
+pub(crate) fn pointer_over_timeline(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    app.ui.timeline.open
+        && app
+            .ui
+            .timeline
+            .last_rect
+            .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
+}
+
+/// True when Timeline shortcuts (clipboard/delete/play) should take precedence over Canvas.
+pub(crate) fn timeline_has_focus(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    app.ui.timeline.open
+        && app.session.active().is_some_and(|st| st.doc.timeline.is_some())
+        && (pointer_over_timeline(app, ctx) || app.ui.timeline.focused)
+}
+
+/// True when Timeline owns plain `Space` for Play/Pause instead of Canvas Hand/Pan.
+pub(crate) fn timeline_owns_space(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    Focus::of(ctx) != Focus::Text
+        && app.ui.text_edit.is_none()
+        && app.drag.is_none()
+        && !crate::menu_nav::is_open(ctx)
+        && app.ui.dialogs.is_empty()
+        && app.discard.is_none()
+        && !app.smart_svg.modal_open()
+        && !app.save_options_open()
+        && timeline_has_focus(app, ctx)
+}
+
+/// PR #17: Contextually routes `,` / `.` / `Shift+,` / `Shift+.` to frame/cel navigation when
+/// an animation layer is active on a timeline document, keeping Brush Presets intact elsewhere.
+pub(crate) fn route_anim_nav_command(app: &PhotocraftApp, id: String) -> String {
+    let on_anim = app.session.active().is_some_and(|st| {
+        st.doc.timeline.is_some()
+            && st.active_layer.and_then(|lid| st.doc.layer(lid)).is_some_and(|l| l.video.is_some())
+    });
+    if !on_anim {
+        return id;
+    }
+    match id.as_str() {
+        "tools.previousBrush" => "timeline.previousFrame".into(),
+        "tools.nextBrush" => "timeline.nextFrame".into(),
+        "tools.firstBrush" => "animation.previousDrawing".into(),
+        "tools.lastBrush" => "animation.nextDrawing".into(),
+        _ => id,
+    }
+}
+
+fn record_shortcut_outcome(ctx: &egui::Context, id: &str, outcome: Outcome) {
+    ctx.data_mut(|d| {
+        let log = d.get_temp_mut_or_default::<Vec<(String, Outcome)>>(log_id());
+        if log.len() >= 64 {
+            log.remove(0);
+        }
+        log.push((id.to_string(), outcome));
+    });
+}
+
+fn run_timeline_cmd(app: &mut PhotocraftApp, ctx: &egui::Context, cmd: &str, params: serde_json::Value, mutating: bool) {
+    if mutating {
+        app.ui.timeline.playing = false;
+    }
+    let outcome = match crate::menus::invoke(app, ctx, cmd, params) {
+        Ok(_) => {
+            let (doc_cloned, active_layer) = match app.session.active() {
+                Some(st) => (Some(st.doc.clone()), st.active_layer),
+                None => (None, None),
+            };
+            app.ui.timeline.sanitize_and_sync_selection(doc_cloned.as_deref(), active_layer);
+            Outcome::Ran
+        }
+        Err(e) => {
+            app.ui.status = e.clone();
+            app.ui.status_error = true;
+            Outcome::Failed(e)
+        }
+    };
+    record_shortcut_outcome(ctx, cmd, outcome);
+}
+
+fn dispatch_audio_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, _start: usize, _end: usize) -> bool {
+    match id {
+        "edit.clear" => {
+            run_timeline_cmd(app, ctx, "animation.audio.remove", json!({}), true);
+            true
+        }
+        "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
+            app.ui.status = tl!("Audio clip copy/paste is available in Batch 3.").into();
+            app.ui.status_error = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Hook for Batch 3 Audio Split (`S` key when an Audio selection is active on Timeline).
+pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, _ctx: &egui::Context) {
+    app.ui.status = tl!("Audio split (S) hook ready for Batch 3.").into();
+    app.ui.status_error = false;
+}
+
+fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, frames: &[usize]) -> bool {
+    match id {
+        "edit.clear" => {
+            app.ui.timeline.playing = false;
+            for &f in frames {
+                run_timeline_cmd(app, ctx, "animation.camera.deleteKey", json!({ "frame": f }), true);
+            }
+            true
+        }
+        "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
+            app.ui.status = tl!("Camera keyframe copy/paste is available in Batch 4.").into();
+            app.ui.status_error = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Contextual Shift+Delete / Shift+Backspace on focused Timeline deletes frame slots.
+pub(crate) fn dispatch_timeline_delete_slots(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some(st) = app.session.active() else { return };
+    let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let active_layer = st.active_layer;
+    let targets = crate::timeline_ui::selection_targets_value(&app.ui.timeline.selection, active_layer, cur);
+    let linked = app.ui.timeline.link_tracks;
+    run_timeline_cmd(app, ctx, "animation.frame.delete", json!({ "targets": targets, "linked": linked }), true);
+}
+
+/// PR #13: Routes Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+Shift+V / Delete contextually from TimelineSelection.
+fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, shift: bool) -> bool {
+    if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear") {
+        return false;
+    }
+    if !timeline_has_focus(app, ctx) {
+        return false;
+    }
+    use crate::timeline_ui::TimelineSelection;
+    match app.ui.timeline.selection.clone() {
+        TimelineSelection::Audio { start, end } => dispatch_audio_timeline_shortcut(app, ctx, id, start, end),
+        TimelineSelection::Camera(frames) => {
+            let list: Vec<usize> = frames.into_iter().collect();
+            dispatch_camera_timeline_shortcut(app, ctx, id, &list)
+        }
+        TimelineSelection::Drawing(_) | TimelineSelection::None => {
+            let Some(st) = app.session.active() else { return false };
+            let active_is_anim = st.active_layer.and_then(|lid| st.doc.layer(lid)).is_some_and(|l| l.video.is_some());
+            if matches!(app.ui.timeline.selection, TimelineSelection::None) && !active_is_anim {
+                return false;
+            }
+            let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+            let active_layer = st.active_layer;
+            let targets = crate::timeline_ui::selection_targets_value(&app.ui.timeline.selection, active_layer, cur);
+            match id {
+                "edit.copy" => run_timeline_cmd(app, ctx, "animation.cel.copy", json!({ "targets": targets }), false),
+                "edit.cut" => run_timeline_cmd(app, ctx, "animation.cel.cut", json!({ "targets": targets }), true),
+                "edit.paste" => run_timeline_cmd(app, ctx, "animation.cel.paste", json!({ "at": cur, "mode": "insert" }), true),
+                "edit.pasteSpecial.pasteInPlace" => {
+                    run_timeline_cmd(app, ctx, "animation.cel.paste", json!({ "at": cur, "mode": "replace" }), true);
+                }
+                "edit.clear" => {
+                    if shift {
+                        let linked = app.ui.timeline.link_tracks;
+                        run_timeline_cmd(app, ctx, "animation.frame.delete", json!({ "targets": targets, "linked": linked }), true);
+                    } else {
+                        run_timeline_cmd(app, ctx, "animation.deleteCel", json!({ "targets": targets }), true);
+                    }
+                }
+                _ => return false,
+            }
+            true
+        }
+    }
 }
 
 /// Clear's key (Delete / Backspace) with nothing selected deletes the selected layers, of any

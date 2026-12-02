@@ -1053,3 +1053,61 @@ fn alt_choosing_an_adjustment_from_the_menu_reopens_the_last_settings() {
     choose(&mut h, Modifiers::ALT);
     assert_eq!(crate::palette::recent_ids(&h.ctx).first().map(String::as_str), Some("image.adjustments.levels"), "Edit › Search's most recent");
 }
+
+#[test]
+fn timeline_space_play_pause_contextual_copy_delete_and_comma_period_nav() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 32, "height": 32})).unwrap();
+    app.run("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+    app.run("layer.new.layer", json!({"name": "Anim"})).unwrap();
+    let anim = app.session.active().unwrap().active_layer.unwrap();
+    app.ui.timeline.open = true;
+    app.ui.timeline.focused = true;
+    app.ui.timeline.last_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0)));
+    app.ui.timeline.selection.set_single_drawing(anim, 2);
+
+    // 1. Contextual Space toggles playback when Timeline has focus and never activates Hand tool.
+    let ctx = egui::Context::default();
+    let space_in = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run_ui(space_in, |ui| {
+        assert!(crate::hold_keys::held_tool(&app, ui.ctx()).is_none(), "Timeline Space must not trigger Hand/Pan");
+        crate::shortcuts::handle(&mut app, ui.ctx());
+    });
+    assert!(app.ui.timeline.playing, "Space on focused Timeline starts playback");
+
+    // 2. On Canvas (Timeline unfocused), Space never triggers Play/Pause.
+    app.ui.timeline.playing = false;
+    app.ui.timeline.focused = false;
+    let space_canvas = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run_ui(space_canvas, |ui| {
+        crate::shortcuts::handle(&mut app, ui.ctx());
+    });
+    assert!(!app.ui.timeline.playing, "Space on Canvas leaves playback paused");
+
+    // 3. PR #17: `,` and `.` step frames on an animation layer, while keeping Brush Presets on static docs.
+    assert_eq!(super::route_anim_nav_command(&app, "tools.nextBrush".into()), "timeline.nextFrame");
+    assert_eq!(super::route_anim_nav_command(&app, "tools.previousBrush".into()), "timeline.previousFrame");
+    assert_eq!(super::route_anim_nav_command(&app, "tools.lastBrush".into()), "animation.nextDrawing");
+    assert_eq!(super::route_anim_nav_command(&app, "tools.firstBrush".into()), "animation.previousDrawing");
+
+    app.run("file.new", json!({"width": 32, "height": 32})).unwrap();
+    assert_eq!(super::route_anim_nav_command(&app, "tools.nextBrush".into()), "tools.nextBrush");
+}

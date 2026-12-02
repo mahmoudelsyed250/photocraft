@@ -1,13 +1,14 @@
 //! 2D animation cycle C commands: baking visible layers into frames or new animation layers,
 //! safe animated/static layer toggling, and direct shape/path rasterization onto raster cels.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use photocraft_algo::selection as sel;
 use photocraft_color::{BlendMode, PixelFormat};
 use photocraft_doc::{Cel, CelId, Document, Layer, LayerContent, LayerId, VideoData};
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -367,6 +368,348 @@ fn shape_rasterize(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "layer": id.0, "bounds": [area.x0, area.y0, area.width(), area.height()] }))
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum MergeSlotKey {
+    Hidden,
+    Static,
+    Cel(CelId, u32, u8),
+    OrigFrame(usize, u32, u8),
+}
+
+struct PreparedMergeInputs {
+    ordered_ids: Vec<LayerId>,
+    ancestor_visible: Vec<bool>,
+    out_len: usize,
+    target_frames: Vec<usize>,
+    fps: f32,
+    top_id: LayerId,
+    merged_name: String,
+    fmt: PixelFormat,
+}
+
+fn parse_merge_layer_ids(s: &Session, p: &Value, cmd: &str) -> Result<Vec<LayerId>> {
+    let ids = if let Some(arr) = p.get("layers").filter(|v| !v.is_null()) {
+        let items = arr.as_array().ok_or_else(|| bad(cmd, "`layers` must be an array of layer ids"))?;
+        let mut out = Vec::with_capacity(items.len());
+        for v in items {
+            let id = v.as_u64().map(LayerId).ok_or_else(|| bad(cmd, format!("invalid layer id {v}")))?;
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    } else {
+        s.active().ok_or(EngineError::NoDocument)?.selected_layers()
+    };
+    if ids.len() < 2 {
+        return Err(bad(cmd, "select 2 or more layers to merge"));
+    }
+    Ok(ids)
+}
+
+fn parse_merge_frames_filter(p: &Value, cmd: &str) -> Result<Option<Vec<usize>>> {
+    let Some(arr) = p.get("frames").filter(|v| !v.is_null()) else { return Ok(None) };
+    let items = arr.as_array().ok_or_else(|| bad(cmd, "`frames` must be an array of frame numbers"))?;
+    if items.is_empty() || items.len() > photocraft_doc::video::MAX_FRAMES {
+        return Err(bad(cmd, format!("`frames` must contain 1..={} frame indices", photocraft_doc::video::MAX_FRAMES)));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let f = item
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+            .ok_or_else(|| bad(cmd, format!("invalid frame index {item}")))?;
+        out.push(f);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(Some(out))
+}
+
+fn prepare_merge_inputs(doc: &Document, layer_ids: &[LayerId], frames_filter: Option<Vec<usize>>, name: Option<String>, cmd: &str) -> Result<PreparedMergeInputs> {
+    let wanted: BTreeSet<LayerId> = layer_ids.iter().copied().collect();
+    let mut ordered_ids = Vec::new();
+    let mut ancestor_visible = Vec::new();
+    for (path, _, layer) in doc.walk() {
+        if !wanted.contains(&layer.id) {
+            continue;
+        }
+        if layer.is_group() {
+            return Err(bad(cmd, format!("cannot merge folder layer \"{}\" with Merge Animation Layers", layer.name)));
+        }
+        let locks = doc.effective_locks(layer.id);
+        if locks.all || locks.pixels || locks.position {
+            return Err(EngineError::Other(format!("Cannot merge animation layers: layer \"{}\" is locked", layer.name)));
+        }
+        let anc_vis = (1..path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.visible));
+        ordered_ids.push(layer.id);
+        ancestor_visible.push(anc_vis);
+    }
+    if ordered_ids.len() < 2 {
+        return Err(bad(cmd, "select 2 or more valid layers to merge"));
+    }
+    let top_id = *ordered_ids.last().ok_or_else(|| bad(cmd, "no top layer"))?;
+    let top_layer = doc.layer(top_id).ok_or(EngineError::NoLayer(top_id))?;
+    let out_len = ordered_ids
+        .iter()
+        .filter_map(|&id| doc.layer(id).and_then(|l| l.video.as_ref()).map(VideoData::len))
+        .max()
+        .unwrap_or_else(|| doc.timeline.as_ref().map_or(1, |t| t.duration))
+        .clamp(1, photocraft_doc::video::MAX_FRAMES);
+    let target_frames = match frames_filter {
+        Some(fs) => {
+            for &f in &fs {
+                if f >= out_len {
+                    return Err(bad(cmd, format!("frame {f} is outside the merged {out_len} frames")));
+                }
+            }
+            fs
+        }
+        None => (0..out_len).collect(),
+    };
+    let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
+    let merged_name = name.unwrap_or_else(|| format!("{} (Merged)", top_layer.name));
+    Ok(PreparedMergeInputs {
+        ordered_ids,
+        ancestor_visible,
+        out_len,
+        target_frames,
+        fps,
+        top_id,
+        merged_name,
+        fmt: with_alpha(doc),
+    })
+}
+
+fn build_slot_keys(doc: &Document, layers: &[&Layer], ancestor_visible: &[bool], frame: usize) -> Option<Vec<MergeSlotKey>> {
+    let mut keys = Vec::with_capacity(layers.len());
+    let mut any_visible = false;
+    for (i, &layer) in layers.iter().enumerate() {
+        let props = doc.props_at(layer, frame);
+        if !ancestor_visible[i] || !props.visible {
+            keys.push(MergeSlotKey::Hidden);
+            continue;
+        }
+        let op = props.opacity.to_bits();
+        let bl = props.blend as u8;
+        match &layer.video {
+            Some(v) => {
+                if frame >= v.len() {
+                    keys.push(MergeSlotKey::Hidden);
+                } else if !v.show_altered && v.original_frames.is_some() {
+                    any_visible = true;
+                    keys.push(MergeSlotKey::OrigFrame(frame, op, bl));
+                } else {
+                    let cid = v.cel_at(frame).unwrap_or(CelId::EMPTY);
+                    if cid.is_empty() {
+                        keys.push(MergeSlotKey::Hidden);
+                    } else {
+                        any_visible = true;
+                        keys.push(MergeSlotKey::Cel(cid, op, bl));
+                    }
+                }
+            }
+            None => {
+                any_visible = true;
+                keys.push(MergeSlotKey::Static);
+            }
+        }
+    }
+    any_visible.then_some(keys)
+}
+
+fn composite_tuple_frame(doc: &Document, base_solo: &Document, orig_layers: &[&Layer], ancestor_visible: &[bool], frame: usize, fmt: PixelFormat) -> Surface {
+    let mut tmp = base_solo.clone();
+    for (idx, layer_mut) in tmp.layers.iter_mut().enumerate() {
+        let orig = orig_layers[idx];
+        let props = doc.props_at(orig, frame);
+        if !ancestor_visible[idx] || !props.visible {
+            layer_mut.visible = false;
+            continue;
+        }
+        if let Some(v) = &orig.video {
+            if frame >= v.len() {
+                layer_mut.visible = false;
+                continue;
+            }
+            let shown = if v.show_altered || v.original_frames.is_none() {
+                let cid = v.cel_at(frame).unwrap_or(CelId::EMPTY);
+                if cid.is_empty() {
+                    None
+                } else {
+                    v.frame(frame)
+                }
+            } else {
+                v.original_frames.as_ref().and_then(|o| o.get(frame))
+            };
+            let Some(surf) = shown else {
+                layer_mut.visible = false;
+                continue;
+            };
+            layer_mut.visible = true;
+            layer_mut.opacity = props.opacity;
+            layer_mut.blend = props.blend;
+            layer_mut.content = LayerContent::Raster(surf.clone());
+            layer_mut.video = None;
+        } else {
+            layer_mut.visible = true;
+            layer_mut.opacity = props.opacity;
+            layer_mut.blend = props.blend;
+        }
+    }
+    photocraft_compose::flatten_to_surface(&tmp, fmt, None)
+}
+
+pub(crate) fn merge_animation_layers_direct(
+    s: &mut Session,
+    layer_ids: Vec<LayerId>,
+    keep_originals: bool,
+    frames_filter: Option<Vec<usize>>,
+    name: Option<String>,
+) -> Result<Value> {
+    const CMD: &str = "animation.layers.merge";
+    let (prep, frame_to_unique, unique_surfaces, is_range) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let snap = crate::video_cmds::snapshot_for_write(&st.doc);
+        let is_range = frames_filter.is_some();
+        let prep = prepare_merge_inputs(&snap, &layer_ids, frames_filter, name, CMD)?;
+        let orig_layers: Vec<&Layer> = prep.ordered_ids.iter().filter_map(|&id| snap.layer(id)).collect();
+        let mut tuple_map: HashMap<Vec<MergeSlotKey>, usize> = HashMap::new();
+        let mut unique_rep_frames: Vec<usize> = Vec::new();
+        let mut frame_to_unique: Vec<(usize, Option<usize>)> = Vec::with_capacity(prep.target_frames.len());
+
+        for &f in &prep.target_frames {
+            let Some(key) = build_slot_keys(&snap, &orig_layers, &prep.ancestor_visible, f) else {
+                frame_to_unique.push((f, None));
+                continue;
+            };
+            let uid = if let Some(&existing) = tuple_map.get(&key) {
+                existing
+            } else {
+                let next = unique_rep_frames.len();
+                tuple_map.insert(key, next);
+                unique_rep_frames.push(f);
+                next
+            };
+            frame_to_unique.push((f, Some(uid)));
+        }
+
+        let mut base_solo = snap.clone();
+        base_solo.layers = orig_layers.iter().map(|l| (*l).clone()).collect();
+        let surfaces: Vec<Surface> = unique_rep_frames
+            .par_iter()
+            .map(|&rep_f| composite_tuple_frame(&snap, &base_solo, &orig_layers, &prep.ancestor_visible, rep_f, prep.fmt))
+            .collect();
+        (prep, frame_to_unique, surfaces, is_range)
+    };
+
+    let label = if is_range {
+        "Merge Selected Animation Range"
+    } else if keep_originals {
+        "Merge Animation Layers (Keep Originals)"
+    } else {
+        "Merge Animation Layers"
+    };
+    let unique_count = unique_surfaces.len();
+    let merged_count = prep.ordered_ids.len();
+    let out_len = prep.out_len;
+
+    let merged_id = s.edit(label, move |doc, active| {
+        crate::video_cmds::store(doc);
+        let mut cels = vec![Cel::blank(prep.fmt)];
+        let mut unique_cids = Vec::with_capacity(unique_surfaces.len());
+        for surf in unique_surfaces {
+            if surf.content_bounds().is_empty() {
+                unique_cids.push(CelId::EMPTY);
+            } else {
+                let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
+                cels.push(Cel::from_surface(surf));
+                unique_cids.push(cid);
+            }
+        }
+        let mut exposure = vec![CelId::EMPTY; prep.out_len];
+        for (f, u_opt) in frame_to_unique {
+            if let Some(uid) = u_opt
+                && f < exposure.len()
+            {
+                exposure[f] = unique_cids[uid];
+            }
+        }
+        let mut merged = Layer::raster(prep.merged_name.clone(), prep.fmt);
+        let top_orig = doc.layer(prep.top_id).ok_or(EngineError::NoLayer(prep.top_id))?.clone();
+        merged.label = top_orig.label;
+        merged.video = Some(VideoData::from_cels(cels, exposure, prep.fps));
+
+        let new_id = if is_range {
+            let nid = crate::layer_place::insert_new(doc, Some(prep.top_id), merged, crate::layer_place::Place::Above);
+            if !keep_originals {
+                for &lid in &prep.ordered_ids {
+                    if let Some(v) = doc.layer_mut(lid).and_then(|l| l.video.as_mut()) {
+                        for &f in &prep.target_frames {
+                            let _ = v.delete_cel_at(f);
+                        }
+                        v.compact();
+                        v.touch();
+                    }
+                }
+            }
+            nid
+        } else if keep_originals {
+            crate::layer_place::insert_new(doc, Some(prep.top_id), merged, crate::layer_place::Place::Above)
+        } else {
+            let nid = merged.id;
+            for &lid in &prep.ordered_ids {
+                if lid != prep.top_id {
+                    doc.remove(lid);
+                }
+            }
+            *doc.layer_mut(prep.top_id).ok_or(EngineError::NoLayer(prep.top_id))? = merged;
+            nid
+        };
+
+        if let Some(t) = &mut doc.timeline {
+            crate::video_cmds::grow_duration(t, prep.out_len);
+            t.clamp();
+        }
+        crate::video_cmds::sync_other_video_lengths(doc, prep.out_len);
+        *active = Some(new_id);
+        crate::video_cmds::sync(doc);
+        Ok(new_id)
+    })?;
+
+    select_only(s, merged_id);
+    Ok(json!({
+        "layer": merged_id.0,
+        "frames": out_len,
+        "uniqueCels": unique_count,
+        "mergedCount": merged_count,
+        "keepOriginals": keep_originals,
+    }))
+}
+
+fn layers_merge(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.layers.merge";
+    object(p, CMD)?;
+    let layer_ids = parse_merge_layer_ids(s, p, CMD)?;
+    let keep_originals = bool_param(CMD, p, "keepOriginals", false)?;
+    let frames_filter = parse_merge_frames_filter(p, CMD)?;
+    let name = match p.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.clone()),
+        Some(v) => return Err(bad(CMD, format!("`name` must be a string, got {v}"))),
+    };
+    merge_animation_layers_direct(s, layer_ids, keep_originals, frames_filter, name)
+}
+
+fn can_merge_layers(s: &Session) -> std::result::Result<(), String> {
+    let Some(st) = s.active() else { return Err("no document".into()) };
+    if st.doc.timeline.is_none() && !st.doc.has_video_layers() {
+        return Err("no timeline or animation layers".into());
+    }
+    Ok(())
+}
+
 macro_rules! spec {
     ($id:expr, $label:expr, $params:expr, $en:expr, $run:expr) => {
         CommandSpec { id: $id, label: $label, menu: &[], shortcut: None, params: $params, enabled: $en, journal: true, run: $run }
@@ -396,6 +739,13 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"layer":id?,"kind":"rect|roundedRect|ellipse|triangle|polygon|star|line|path"="rect",...} → {layer, bounds:[x,y,w,h]}"#,
             can_rasterize_shape,
             |s, p| shape_rasterize(s, p)
+        ),
+        spec!(
+            "animation.layers.merge",
+            "Merge Animation Layers",
+            r#"{"layers"?:[id,…],"keepOriginals"?:false,"frames"?:[usize,…],"name"?:str} → {layer, frames, uniqueCels, mergedCount, keepOriginals}"#,
+            can_merge_layers,
+            |s, p| layers_merge(s, p)
         ),
     ]
 }
@@ -623,5 +973,68 @@ mod tests {
         assert!(s.execute("animation.cel.bake", json!({})).is_err());
         assert!(s.execute("animation.layer.toggleKind", json!({"layer": anim.0})).is_err());
         assert!(s.execute("animation.shape.rasterize", json!({"kind": "rect", "rect": [0, 0, 10, 10]})).is_err());
+    }
+
+    #[test]
+    fn pr38_animation_layers_merge_dedups_holds_respects_overrides_and_routes_cmd_e() {
+        let (mut s, _bg, l1) = anim_session(8);
+        s.execute("layer.new.layer", json!({"name": "Lineart"})).unwrap();
+        let l2 = s.active().unwrap().active_layer.unwrap();
+        s.execute("layer.setProps", json!({"layer": l2.0, "blend": "multiply"})).unwrap();
+
+        // Layer 1 (bottom): red fill on frames 0..=2 (held).
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 16, "height": 16})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff8080"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("animation.hold", json!({"frame": 0, "by": 2})).unwrap();
+
+        // Layer 2 (top, Multiply): green fill on frame 0..=2, frame 1 hidden via FrameOverrides.
+        s.execute("layer.select", json!({"layer": l2.0})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 16, "height": 16})).unwrap();
+        s.execute("edit.fill", json!({"color": "#80ff80"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("animation.hold", json!({"frame": 0, "by": 2})).unwrap();
+        s.execute("animation.frame.toggleVisible", json!({"layer": l2.0, "frames": [1], "visible": false})).unwrap();
+
+        // Locked layer refusal.
+        s.execute("layer.setProps", json!({"layer": l2.0, "locks": {"pixels": true}})).unwrap();
+        assert!(s.execute("animation.layers.merge", json!({"layers": [l1.0, l2.0]})).is_err());
+        s.execute("layer.setProps", json!({"layer": l2.0, "locks": {"pixels": false}})).unwrap();
+
+        // Merge with Keep Originals: deduplicates identical tuples (frames 0 and 2 share 1 cel!).
+        let res = s.execute("animation.layers.merge", json!({"layers": [l1.0, l2.0], "keepOriginals": true})).unwrap();
+        let merged_keep = LayerId(res["layer"].as_u64().unwrap());
+        assert_eq!(res["uniqueCels"], 2, "frame 0 & 2 share tuple, frame 1 has hidden l2");
+        assert!(s.active().unwrap().doc.layer(l1).is_some());
+        assert!(s.active().unwrap().doc.layer(l2).is_some());
+        let vm = s.active().unwrap().doc.layer(merged_keep).unwrap().video.as_ref().unwrap();
+        assert_eq!(vm.cel_at(0), vm.cel_at(2));
+        assert_ne!(vm.cel_at(0), vm.cel_at(1));
+        assert!(close(vm.frame(0).unwrap().rgba(4, 4), [0.5, 0.5, 0.25, 1.0]), "Multiply blend applied");
+        assert!(close(vm.frame(1).unwrap().rgba(4, 4), [1.0, 0.5, 0.5, 1.0]), "Hidden l2 frame 1 contributes 0 pixels");
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.layer(merged_keep).is_none());
+
+        // Selected Range merge [0] leaves frame 1 & 2 intact on originals.
+        let r_range = s.execute("animation.layers.merge", json!({"layers": [l1.0, l2.0], "frames": [0], "keepOriginals": false})).unwrap();
+        let range_id = LayerId(r_range["layer"].as_u64().unwrap());
+        let vr = s.active().unwrap().doc.layer(range_id).unwrap().video.as_ref().unwrap();
+        assert_ne!(vr.cel_at(0), Some(CelId::EMPTY));
+        assert_eq!(vr.cel_at(1), Some(CelId::EMPTY));
+        assert!(!s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(2).unwrap().is_empty());
+        assert!(s.undo());
+
+        // Auto-route layer.mergeDown / layer.mergeLayers on animation layers in 1 Undo step.
+        s.execute("layer.select", json!({"layer": l2.0})).unwrap();
+        s.execute("layer.mergeDown", json!({})).unwrap();
+        assert!(s.active().unwrap().doc.layer(l1).is_none());
+        let top_merged = s.active().unwrap().active_layer.unwrap();
+        assert!(s.active().unwrap().doc.layer(top_merged).unwrap().video.is_some());
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.layer(l1).is_some());
+        assert!(s.active().unwrap().doc.layer(l2).is_some());
     }
 }

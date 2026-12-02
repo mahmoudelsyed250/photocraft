@@ -6,10 +6,10 @@
 //! Timeline panel and by scripts/agents; they carry no menu path, so `cargo xtask parity` does not
 //! list them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use photocraft_doc::{CelId, CelKind, Document, LayerId, PixelFormat, Surface, VideoData};
+use photocraft_doc::{Cel, CelId, CelKind, Document, FrameOverride, LayerId, PixelFormat, Surface, VideoData};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -130,6 +130,100 @@ fn frames_list_param(cmd: &str, p: &Value, v_len: usize) -> Result<Option<Vec<us
     Ok(Some(out))
 }
 
+/// Per-layer sorted frame target list for 2D multi-layer timeline commands.
+pub(crate) type LayerFrameTargets = Vec<(LayerId, Vec<usize>)>;
+
+/// Parses optional `"targets": [{"layer": id, "frames": [usize, ...]}]` for 2D multi-layer operations.
+pub(crate) fn parse_targets_param(cmd: &str, p: &Value) -> Result<Option<LayerFrameTargets>> {
+    let Some(raw) = p.get("targets").filter(|v| !v.is_null()) else { return Ok(None) };
+    let items = raw.as_array().ok_or_else(|| bad(cmd, "`targets` must be an array of {layer, frames}"))?;
+    if items.is_empty() || items.len() > 4096 {
+        return Err(bad(cmd, "`targets` must be a non-empty array"));
+    }
+    let mut grouped: BTreeMap<LayerId, BTreeSet<usize>> = BTreeMap::new();
+    for entry in items {
+        let obj = entry.as_object().ok_or_else(|| bad(cmd, "each target must be an object {layer, frames}"))?;
+        let lid = obj
+            .get("layer")
+            .and_then(Value::as_u64)
+            .map(LayerId)
+            .ok_or_else(|| bad(cmd, "target `layer` must be a layer id"))?;
+        let f_arr = obj
+            .get("frames")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad(cmd, "target `frames` must be an array of frame numbers"))?;
+        if f_arr.is_empty() || f_arr.len() > photocraft_doc::video::MAX_FRAMES {
+            return Err(bad(cmd, "target `frames` must be non-empty"));
+        }
+        let set = grouped.entry(lid).or_default();
+        for fval in f_arr {
+            let f = fval
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+                .ok_or_else(|| bad(cmd, format!("invalid frame index {fval} in target")))?;
+            set.insert(f);
+        }
+    }
+    Ok(Some(grouped.into_iter().map(|(lid, s)| (lid, s.into_iter().collect())).collect()))
+}
+
+/// Resolves target `(LayerId, sorted_frames)` from `"targets"`, or `"frames"` on active layer.
+pub(crate) fn resolve_multi_targets(cmd: &str, p: &Value, active_id: LayerId) -> Result<Option<LayerFrameTargets>> {
+    if let Some(targets) = parse_targets_param(cmd, p)? {
+        return Ok(Some(targets));
+    }
+    let Some(arr) = p.get("frames").filter(|v| !v.is_null()) else { return Ok(None) };
+    let items = arr.as_array().ok_or_else(|| bad(cmd, "`frames` must be an array of frame numbers"))?;
+    if items.is_empty() || items.len() > photocraft_doc::video::MAX_FRAMES {
+        return Err(bad(cmd, format!("`frames` must contain 1..={} frame indices", photocraft_doc::video::MAX_FRAMES)));
+    }
+    let mut set = BTreeSet::new();
+    for item in items {
+        let f = item
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+            .ok_or_else(|| bad(cmd, format!("invalid frame index {item} in `frames`")))?;
+        set.insert(f);
+    }
+    Ok(Some(vec![(active_id, set.into_iter().collect())]))
+}
+
+/// Checks pixel+position lock on `layer_id` and returns a clean error if locked.
+fn ensure_layer_unlocked(doc: &Document, layer_id: LayerId) -> Result<()> {
+    let locks = doc.effective_locks(layer_id);
+    if locks.all || locks.pixels || locks.position {
+        let name = doc.layer(layer_id).map_or("layer", |l| l.name.as_str());
+        return Err(EngineError::Other(format!("Could not complete your request because the layer \"{name}\" is locked")));
+    }
+    Ok(())
+}
+
+/// Deduplicates selected frames sharing the same non-empty contiguous hold run so Hold/Reduce acts once per block.
+fn dedup_hold_heads(v: &VideoData, frames_asc: &[usize]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev_run_head: Option<(CelId, usize)> = None;
+    for &f in frames_asc {
+        let Some(cid) = v.cel_at(f) else { continue };
+        if cid.is_empty() {
+            prev_run_head = None;
+            out.push(f);
+            continue;
+        }
+        let mut head = f;
+        while head > 0 && v.cel_at(head - 1) == Some(cid) {
+            head -= 1;
+        }
+        if prev_run_head == Some((cid, head)) {
+            continue;
+        }
+        prev_run_head = Some((cid, head));
+        out.push(head);
+    }
+    out
+}
+
 fn in_range(cmd: &str, v: &VideoData, frame: usize) -> Result<()> {
     if frame < v.len() {
         Ok(())
@@ -239,6 +333,7 @@ fn insert_cel(s: &mut Session, p: &Value) -> Result<Value> {
     object_param(cmd, p)?;
     let after = bool_opt(cmd, p, "after", false)?;
     let use_step = bool_opt(cmd, p, "useStep", false)?;
+    let auto_classify = s.auto_classify_new_cels;
     edit_cels_playhead(s, cmd, "Insert Cel", p, move |v, frame, doc_step, format| {
         let count = if use_step { doc_step } else { 1 };
         if v.len().saturating_add(count) > photocraft_doc::video::MAX_FRAMES {
@@ -246,6 +341,12 @@ fn insert_cel(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let at = if after { after_slot(v, frame) } else { frame.min(v.len()) };
         let id = v.insert_blank_at(at, format).ok_or_else(|| bad(cmd, format!("frame {frame} is outside the layer's {} frames", v.len())))?;
+        if auto_classify {
+            let inferred = crate::video_cmds::infer_cel_kind(v, at);
+            if let Some(cel) = v.cel_mut(id) {
+                cel.kind = inferred;
+            }
+        }
         if let Some(original) = &mut v.original_frames {
             original.insert(at.min(original.len()), Surface::new(format));
         }
@@ -261,9 +362,100 @@ fn insert_cel(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn duplicate_cel_multi(s: &mut Session, cmd: &str, p: &Value, targets: Vec<(LayerId, Vec<usize>)>, count: usize, mode: &str) -> Result<Value> {
+    let block_mode = mode == "block";
+    let use_step = bool_opt(cmd, p, "useStep", false)?;
+    let format = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
+    s.edit("Duplicate Cel(s)", move |doc, _| {
+        crate::video_cmds::store(doc);
+        let step_n = if use_step {
+            doc.timeline.as_ref().map_or(1, |t| t.step as usize).clamp(1, photocraft_doc::video::MAX_STEP as usize)
+        } else {
+            count
+        };
+        let mut layers_updated = 0usize;
+        let mut duplicated = 0usize;
+        let mut last_at = None;
+        for (lid, frames) in targets {
+            ensure_layer_unlocked(doc, lid)?;
+            let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+            for &f in &frames {
+                in_range(cmd, v, f)?;
+            }
+            if block_mode {
+                let mut cloned_ids = Vec::with_capacity(frames.len());
+                let mut prev_src: Option<CelId> = None;
+                let mut prev_new = CelId::EMPTY;
+                for &f in &frames {
+                    let src_id = v.cel_at(f).unwrap_or(CelId::EMPTY);
+                    if src_id.is_empty() {
+                        prev_src = Some(CelId::EMPTY);
+                        prev_new = CelId::EMPTY;
+                        cloned_ids.push(CelId::EMPTY);
+                    } else if prev_src == Some(src_id) {
+                        cloned_ids.push(prev_new);
+                    } else {
+                        let cel = v.cel(src_id).cloned().unwrap_or_else(|| Cel::blank(format));
+                        let nid = v.push_cel(cel);
+                        prev_src = Some(src_id);
+                        prev_new = nid;
+                        cloned_ids.push(nid);
+                    }
+                }
+                if v.len().saturating_add(cloned_ids.len()) > photocraft_doc::video::MAX_FRAMES {
+                    return Err(too_many_frames(cmd));
+                }
+                let insert_at = (frames.last().copied().unwrap_or(0) + 1).min(v.len());
+                let added = cloned_ids.len();
+                v.exposure.splice(insert_at..insert_at, cloned_ids);
+                for (off, &src_f) in frames.iter().enumerate() {
+                    copy_original(v, src_f, insert_at + off, format);
+                }
+                v.touch();
+                duplicated += added;
+                last_at = Some(insert_at);
+            } else {
+                let extra_total = frames.len().saturating_mul(step_n);
+                if v.len().saturating_add(extra_total) > photocraft_doc::video::MAX_FRAMES {
+                    return Err(too_many_frames(cmd));
+                }
+                for &f in frames.iter().rev() {
+                    let src_id = v.cel_at(f).unwrap_or(CelId::EMPTY);
+                    let at = (f + 1).min(v.len());
+                    if src_id.is_empty() {
+                        v.insert_frames_at(at, step_n, format);
+                    } else {
+                        let cel = v.cel(src_id).cloned().unwrap_or_else(|| Cel::blank(format));
+                        let nid = v.push_cel(cel);
+                        v.exposure.splice(at..at, std::iter::repeat_n(nid, step_n));
+                    }
+                    for _ in 0..step_n {
+                        copy_original(v, f, at, format);
+                    }
+                    duplicated += step_n;
+                    last_at = Some(at);
+                }
+                v.touch();
+            }
+            layers_updated += 1;
+        }
+        finish_linked_timing(doc, false, last_at);
+        Ok(json!({ "duplicated": duplicated, "layersUpdated": layers_updated, "mode": mode }))
+    })
+}
+
 fn duplicate_cel(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.duplicateCel";
     object_param(cmd, p)?;
+    let mode = match p.get("mode") {
+        None | Some(Value::Null) => "inPlace",
+        Some(Value::String(m)) if m == "inPlace" || m == "block" => m.as_str(),
+        Some(v) => return Err(bad(cmd, format!("`mode` must be \"inPlace\" or \"block\", got {v}"))),
+    };
+    let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
+    if let Some(targets) = resolve_multi_targets(cmd, p, active_id)? {
+        return duplicate_cel_multi(s, cmd, p, targets, 1, mode);
+    }
     let after = bool_opt(cmd, p, "after", false)?;
     let use_step = bool_opt(cmd, p, "useStep", false)?;
     edit_cels_playhead(s, cmd, "Duplicate Cel", p, move |v, frame, doc_step, format| {
@@ -294,6 +486,34 @@ fn delete_cel(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "animation.deleteCel";
     if !matches!(p, Value::Object(_)) {
         return Err(bad(CMD, "expected a JSON object"));
+    }
+    if let Some(targets) = parse_targets_param(CMD, p)? {
+        return s.edit("Clear Cels", move |doc, _| {
+            crate::video_cmds::store(doc);
+            let mut cleared = 0usize;
+            let mut updated = 0usize;
+            for (lid, frames) in targets {
+                ensure_layer_unlocked(doc, lid)?;
+                let v = doc
+                    .layer_mut(lid)
+                    .and_then(|l| l.video.as_mut())
+                    .ok_or_else(|| EngineError::Other("selected layer is not an animation layer".into()))?;
+                for &f in &frames {
+                    in_range(CMD, v, f)?;
+                }
+                for &f in &frames {
+                    if v.cel_at(f).is_some_and(|c| !c.is_empty()) {
+                        cleared += 1;
+                    }
+                    let _ = v.delete_cel_at(f);
+                }
+                v.compact();
+                v.touch();
+                updated += 1;
+            }
+            crate::video_cmds::sync(doc);
+            Ok(json!({ "cleared": cleared, "layersUpdated": updated }))
+        });
     }
     if let Some(arr) = p.get("frames").and_then(Value::as_array) {
         if arr.is_empty() || arr.len() > photocraft_doc::video::MAX_FRAMES {
@@ -597,11 +817,55 @@ fn resolve_hold_by(cmd: &str, p: &Value, s: &Session) -> Result<usize> {
     Ok(1)
 }
 
+fn hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usize>)>, by: usize, linked: bool) -> Result<Value> {
+    let format = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
+    s.edit("Hold Cel(s)", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let mut updated = 0usize;
+        let active_id = active.ok_or(EngineError::NoDocument)?;
+        let extra_layers: Vec<LayerId> = if linked { unlocked_video_layers(doc, active_id) } else { Vec::new() };
+        let mut primary_heads: Vec<usize> = Vec::new();
+        for (lid, frames) in &targets {
+            ensure_layer_unlocked(doc, *lid)?;
+            let v = doc.layer_mut(*lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+            for &f in frames {
+                in_range(cmd, v, f)?;
+            }
+            let heads = dedup_hold_heads(v, frames);
+            if *lid == active_id || primary_heads.is_empty() {
+                primary_heads = heads.clone();
+            }
+            for head in heads.into_iter().rev() {
+                extend_layer_hold(v, cmd, head, by, format)?;
+            }
+            updated += 1;
+        }
+        if linked {
+            let target_ids: BTreeSet<LayerId> = targets.iter().map(|(id, _)| *id).collect();
+            for tid in extra_layers.into_iter().filter(|id| !target_ids.contains(id)) {
+                let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else { continue };
+                for &head in primary_heads.iter().rev() {
+                    if head < v.len() {
+                        extend_layer_hold(v, cmd, head, by, format)?;
+                    }
+                }
+                updated += 1;
+            }
+        }
+        finish_linked_timing(doc, false, None);
+        Ok(json!({ "layersUpdated": updated, "linked": linked }))
+    })
+}
+
 fn hold(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.hold";
     object_param(cmd, p)?;
     let by = resolve_hold_by(cmd, p, s)?;
     let linked = bool_opt(cmd, p, "linked", false)?;
+    let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
+    if let Some(targets) = resolve_multi_targets(cmd, p, active_id)? {
+        return hold_multi(s, cmd, targets, by, linked);
+    }
     if !linked {
         let active_is_group = s.active().and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id))).is_some_and(|l| l.video.is_none() && l.is_group());
         if active_is_group {
@@ -656,11 +920,66 @@ fn hold(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn reduce_hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usize>)>, by: usize, linked: bool) -> Result<Value> {
+    s.edit("Reduce Hold(s)", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let mut updated = 0usize;
+        let mut any_removed = false;
+        let active_id = active.ok_or(EngineError::NoDocument)?;
+        let extra_layers: Vec<LayerId> = if linked { unlocked_video_layers(doc, active_id) } else { Vec::new() };
+        let mut primary_heads: Vec<usize> = Vec::new();
+        for (lid, frames) in &targets {
+            ensure_layer_unlocked(doc, *lid)?;
+            let v = doc.layer_mut(*lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+            for &f in frames {
+                in_range(cmd, v, f)?;
+            }
+            let heads = dedup_hold_heads(v, frames);
+            if *lid == active_id || primary_heads.is_empty() {
+                primary_heads = heads.clone();
+            }
+            let mut layer_changed = false;
+            for head in heads.into_iter().rev() {
+                let (changed, removed) = reduce_layer_hold(v, head, by);
+                layer_changed |= changed;
+                any_removed |= removed > 0;
+            }
+            if layer_changed {
+                updated += 1;
+            }
+        }
+        if linked && any_removed {
+            let target_ids: BTreeSet<LayerId> = targets.iter().map(|(id, _)| *id).collect();
+            for tid in extra_layers.into_iter().filter(|id| !target_ids.contains(id)) {
+                let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else { continue };
+                let mut layer_changed = false;
+                for &head in primary_heads.iter().rev() {
+                    if head < v.len() {
+                        let (changed, _) = reduce_layer_hold(v, head, by);
+                        layer_changed |= changed;
+                    }
+                }
+                if layer_changed {
+                    updated += 1;
+                }
+            }
+        }
+        if any_removed {
+            finish_linked_timing(doc, true, None);
+        }
+        Ok(json!({ "reduced": any_removed, "layersUpdated": updated, "linked": linked }))
+    })
+}
+
 fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.reduceHold";
     object_param(cmd, p)?;
     let by = resolve_hold_by(cmd, p, s)?;
     let linked = bool_opt(cmd, p, "linked", false)?;
+    let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
+    if let Some(targets) = resolve_multi_targets(cmd, p, active_id)? {
+        return reduce_hold_multi(s, cmd, targets, by, linked);
+    }
     if !linked {
         let active_is_group = s.active().and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id))).is_some_and(|l| l.video.is_none() && l.is_group());
         if active_is_group {
@@ -726,6 +1045,39 @@ fn unlink_cel(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.unlinkCel";
     object_param(cmd, p)?;
     let split_hold = bool_opt(cmd, p, "splitHold", false)?;
+    let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
+    if let Some(targets) = resolve_multi_targets(cmd, p, active_id)? {
+        return s.edit("Unlink Cel(s)", move |doc, _| {
+            crate::video_cmds::store(doc);
+            let mut unlinked = 0usize;
+            for (lid, frames) in targets {
+                ensure_layer_unlocked(doc, lid)?;
+                let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+                for &f in &frames {
+                    in_range(cmd, v, f)?;
+                }
+                for &f in &frames {
+                    let Some(id) = v.cel_at(f) else { continue };
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let held = (f > 0 && v.cel_at(f - 1) == Some(id)) || (f + 1 < v.len() && v.cel_at(f + 1) == Some(id));
+                    if !held {
+                        continue;
+                    }
+                    let res = if split_hold { v.split_hold_at(f) } else { v.unlink_at(f) };
+                    if res.is_some() {
+                        unlinked += 1;
+                    }
+                }
+            }
+            if unlinked == 0 {
+                return Err(bad(cmd, "no held drawing in the selection to unlink"));
+            }
+            crate::video_cmds::sync(doc);
+            Ok(json!({ "unlinked": unlinked }))
+        });
+    }
     edit_cels(s, cmd, "Unlink Cel", p, move |v, frame, _format| {
         in_range(cmd, v, frame)?;
         let id = v.cel_at(frame).ok_or_else(|| bad(cmd, format!("frame {frame} is outside the layer's {} frames", v.len())))?;
@@ -759,12 +1111,102 @@ fn set_auto_unlink(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "autoUnlink": s.auto_unlink_held }))
 }
 
+fn set_auto_classify(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.setAutoClassify";
+    if !matches!(p, Value::Object(_)) {
+        return Err(bad(cmd, "expected a JSON object with `enabled`"));
+    }
+    let enabled = p
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad(cmd, "`enabled` must be a boolean"))?;
+    s.auto_classify_new_cels = enabled;
+    Ok(json!({ "autoClassify": s.auto_classify_new_cels }))
+}
+
+fn toggle_frame_visible(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.frame.toggleVisible";
+    object_param(cmd, p)?;
+    let explicit_visible = match p.get("visible") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => return Err(bad(cmd, format!("`visible` must be true or false, got {v}"))),
+    };
+    let active_id = s.active().and_then(|st| st.active_layer).ok_or_else(|| bad(cmd, "select an animation layer"))?;
+    let layer_override_id = match p.get("layer") {
+        None | Some(Value::Null) => active_id,
+        Some(v) => LayerId(v.as_u64().ok_or_else(|| bad(cmd, "`layer` must be a layer id"))?),
+    };
+    let requested = frame_param(cmd, p)?;
+    s.edit("Toggle Frame Visibility", move |doc, _| {
+        crate::video_cmds::store(doc);
+        let cur = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+        let targets = match resolve_multi_targets(cmd, p, layer_override_id)? {
+            Some(t) => t,
+            None => vec![(layer_override_id, vec![cur])],
+        };
+        let all_hidden = explicit_visible.is_none()
+            && targets.iter().all(|(lid, frames)| {
+                doc.layer(*lid).and_then(|l| l.video.as_ref()).is_some_and(|v| {
+                    frames.iter().all(|&f| f < v.len() && v.overrides.at(f).and_then(|o| o.visible) == Some(false))
+                })
+            });
+        let target_visible = explicit_visible.unwrap_or(all_hidden);
+        let mut updated = 0usize;
+        for (lid, frames) in targets {
+            let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+            for f in frames {
+                in_range(cmd, v, f)?;
+                let mut ov = v.overrides.at(f).cloned().unwrap_or_else(FrameOverride::default);
+                ov.visible = if target_visible { None } else { Some(false) };
+                v.overrides.set(f, ov);
+                updated += 1;
+            }
+            v.touch();
+        }
+        crate::video_cmds::sync(doc);
+        Ok(json!({ "updated": updated, "hidden": !target_visible }))
+    })
+}
+
 fn set_cel_kind(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.cel.setKind";
     if !matches!(p, Value::Object(_)) {
         return Err(bad(cmd, "expected a JSON object with `kind`"));
     }
     let kind = kind_param(cmd, p)?;
+    if let Some(targets) = parse_targets_param(cmd, p)? {
+        return s.edit("Set Cel Kind", move |doc, _| {
+            crate::video_cmds::store(doc);
+            let mut updated = 0usize;
+            for (lid, frames) in targets {
+                let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+                let mut cel_ids = BTreeSet::new();
+                for f in frames {
+                    in_range(cmd, v, f)?;
+                    if let Some(cid) = v.cel_at(f)
+                        && !cid.is_empty()
+                    {
+                        cel_ids.insert(cid);
+                    }
+                }
+                for cid in &cel_ids {
+                    if let Some(cel) = v.cel_mut(*cid) {
+                        cel.kind = kind;
+                    }
+                }
+                if !cel_ids.is_empty() {
+                    v.touch();
+                    updated += cel_ids.len();
+                }
+            }
+            if updated == 0 {
+                return Err(bad(cmd, "selected frames are empty; paint or insert a cel before setting its kind"));
+            }
+            crate::video_cmds::sync(doc);
+            Ok(json!({ "kind": kind, "updated": updated }))
+        });
+    }
     let requested = frame_param(cmd, p)?;
     s.edit("Set Cel Kind", move |doc, active| {
         crate::video_cmds::store(doc);
@@ -779,13 +1221,20 @@ fn set_cel_kind(s: &mut Session, p: &Value) -> Result<Value> {
                 vec![cur]
             }
         };
+        let multi = frames.len() > 1;
         let mut cel_ids = BTreeSet::new();
         for f in &frames {
             let cid = v.cel_at(*f).ok_or_else(|| bad(cmd, format!("frame {f} is outside the layer's {} frames", v.len())))?;
             if cid.is_empty() {
+                if multi {
+                    continue;
+                }
                 return Err(bad(cmd, format!("frame {f} is empty; paint or insert a cel before setting its kind")));
             }
             cel_ids.insert(cid);
+        }
+        if cel_ids.is_empty() {
+            return Err(bad(cmd, "selected frames are empty; paint or insert a cel before setting its kind"));
         }
         for cid in &cel_ids {
             if let Some(cel) = v.cel_mut(*cid) {
@@ -1101,6 +1550,20 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{enabled:bool} → {autoUnlink}"#,
             |_| Ok(()),
             |s, p| set_auto_unlink(s, p)
+        ),
+        spec!(
+            "animation.setAutoClassify",
+            "Auto-Classify New Drawings",
+            r#"{enabled:bool} → {autoClassify}"#,
+            |_| Ok(()),
+            |s, p| set_auto_classify(s, p)
+        ),
+        spec!(
+            "animation.frame.toggleVisible",
+            "Toggle Frame Visibility",
+            r#"{layer?:id, frame?:current, frames?:[usize], targets?:[{layer,frames}], visible?:bool} → {updated, hidden}"#,
+            has_video,
+            |s, p| toggle_frame_visible(s, p)
         ),
         spec!(
             "animation.cel.setKind",
@@ -1575,5 +2038,69 @@ mod tests {
         assert_eq!(video(&s).len(), initial_len);
 
         assert!(s.execute("animation.hold", json!({"useStep": "yes"})).is_err());
+    }
+
+    #[test]
+    fn multilayer_targets_execute_in_one_undo_step_and_toggle_visibility() {
+        let mut s = session();
+        let l1 = layer_id(&s);
+        let l2 = LayerId(s.execute("layer.new.layer", json!({"name": "L2"})).unwrap()["layer"].as_u64().unwrap());
+        for lid in [l1, l2] {
+            s.execute("layer.select", json!({"layer": lid.0})).unwrap();
+            for f in [0usize, 1] {
+                s.execute("timeline.setFrame", json!({"frame": f})).unwrap();
+                s.execute("select.rect", json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap();
+                s.execute("edit.fill", json!({"color": if f == 0 { "#ff0000" } else { "#00ff00" }})).unwrap();
+                s.execute("select.deselect", json!({})).unwrap();
+            }
+        }
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        let targets = json!([
+            { "layer": l1.0, "frames": [0, 1] },
+            { "layer": l2.0, "frames": [0, 1] }
+        ]);
+
+        // Set CelKind across both layers in 1 Undo step.
+        s.execute("animation.cel.setKind", json!({"targets": targets, "kind": "breakdown"})).unwrap();
+        let v1 = s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap();
+        let v2 = s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap();
+        assert_eq!(v1.cel(v1.cel_at(0).unwrap()).unwrap().kind, CelKind::Breakdown);
+        assert_eq!(v2.cel(v2.cel_at(1).unwrap()).unwrap().kind, CelKind::Breakdown);
+        assert!(s.undo());
+        let v2_back = s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap();
+        assert_eq!(v2_back.cel(v2_back.cel_at(1).unwrap()).unwrap().kind, CelKind::Key);
+
+        // Duplicate In-Place vs Block across multiple layers in 1 Undo step.
+        let len_before = frames(&s);
+        s.execute("animation.duplicateCel", json!({"targets": targets, "mode": "block"})).unwrap();
+        assert_eq!(frames(&s), len_before + 2);
+        assert!(s.undo());
+        assert_eq!(frames(&s), len_before);
+
+        // Per-frame visibility toggle via FrameOverrides in 1 Undo step.
+        let vis_res = s.execute("animation.frame.toggleVisible", json!({"targets": [{"layer": l1.0, "frames": [1]}]})).unwrap();
+        assert_eq!(vis_res["hidden"], true);
+        let doc = &s.active().unwrap().doc;
+        assert!(doc.props_at(doc.layer(l1).unwrap(), 0).visible);
+        assert!(!doc.props_at(doc.layer(l1).unwrap(), 1).visible);
+        assert!(s.undo());
+        let doc_back = &s.active().unwrap().doc;
+        assert!(doc_back.props_at(doc_back.layer(l1).unwrap(), 1).visible);
+
+        // Auto-classify newly inserted/drawn cels.
+        s.execute("animation.setAutoClassify", json!({"enabled": true})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 2})).unwrap();
+        let ins = s.execute("animation.insertCel", json!({"frame": 1, "after": false})).unwrap();
+        let cid = CelId(ins["cel"].as_u64().unwrap() as u32);
+        let v_ins = s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap();
+        assert_eq!(v_ins.cel(cid).unwrap().kind, CelKind::Breakdown);
+
+        // Multi-layer deleteCel clears all selected cells in 1 Undo step.
+        s.execute("animation.deleteCel", json!({"targets": targets})).unwrap();
+        let doc_clr = &s.active().unwrap().doc;
+        assert!(doc_clr.layer(l1).unwrap().video.as_ref().unwrap().cel_at(0).unwrap().is_empty());
+        assert!(doc_clr.layer(l2).unwrap().video.as_ref().unwrap().cel_at(0).unwrap().is_empty());
+        assert!(s.undo());
+        assert!(!s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap().cel_at(0).unwrap().is_empty());
     }
 }

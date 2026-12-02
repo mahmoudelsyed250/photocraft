@@ -163,6 +163,15 @@ pub(super) fn merge_layers(s: &mut Session) -> Result<Value> {
         }
         return s.execute("layer.mergeDown", json!({}));
     }
+    let anim_ids = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let ids = top_level(&st.doc, &sel);
+        let has_anim = ids.iter().any(|id| st.doc.layer(*id).is_some_and(|l| l.video.is_some()));
+        has_anim.then_some(ids)
+    };
+    if let Some(ids) = anim_ids {
+        return crate::animation_bake_cmds::merge_animation_layers_direct(s, ids, false, None, None);
+    }
     let mid = s.edit("Merge Layers", |doc, active| {
         let ids = top_level(doc, &sel);
         let lowest_id = *ids.first().ok_or_else(|| EngineError::Other("Merge Layers needs two or more layers".into()))?;

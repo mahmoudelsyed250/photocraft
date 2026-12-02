@@ -246,7 +246,23 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     if let Some(shown) = memo_display(app, &snapshot, 1 << 41, || photocraft_engine::mode_cmds::display_document(&snapshot)) {
         return (shown, 1 << 41);
     }
+    // Per-frame visibility/opacity/blend overrides (2D animation FrameOverrides) resolved once per snapshot.
+    if has_video_overrides(&snapshot.layers, 0)
+        && let Some(shown) = memo_display(app, &snapshot, 1 << 42, || Some(snapshot.frame_resolved().into_owned()))
+    {
+        return (shown, 1 << 42);
+    }
     (snapshot, 0)
+}
+
+fn has_video_overrides(layers: &[photocraft_doc::Layer], depth: usize) -> bool {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return false;
+    }
+    layers.iter().any(|l| {
+        l.video.as_ref().is_some_and(|v| !v.overrides.is_empty())
+            || l.children().is_some_and(|ch| has_video_overrides(ch, depth + 1))
+    })
 }
 
 /// `display_doc`'s live-adjust and Duotone documents, built once per document snapshot and key

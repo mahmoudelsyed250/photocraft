@@ -255,6 +255,8 @@ pub struct Session {
     pub frame_clipboard: Option<animation_clipboard_cmds::FrameClipboard>,
     /// Automatically break held cels on paint/edit into a separate downstream hold in one undo step.
     pub auto_unlink_held: bool,
+    /// Automatically classify newly drawn/inserted cels as Key / Breakdown / In-Between from neighbors.
+    pub auto_classify_new_cels: bool,
     /// Layer › Layer Style › Copy Layer Style: the effects and the Blending Options
     /// ([`CopiedStyle`]: blend mode, fill opacity, Advanced Blending, Blend If, channels).
     pub style_clipboard: Option<CopiedStyle>,

@@ -4,7 +4,7 @@
 //! they carry no menu path so `cargo xtask parity` excludes them.
 
 use photocraft_color::{ColorMode, SampleType};
-use photocraft_doc::{Cel, CelId, DocId, Document, Layer, LayerContent, Size, Surface, VideoData};
+use photocraft_doc::{Cel, CelId, DocId, Document, FrameOverride, Layer, LayerContent, LayerId, Size, Surface, VideoData};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -23,6 +23,7 @@ pub struct ClipRun {
 #[derive(Clone, Debug)]
 pub struct FrameClipboard {
     pub runs: Vec<ClipRun>,
+    pub layer_runs: Vec<(LayerId, Vec<ClipRun>)>,
     pub total_frames: usize,
     pub source_doc: DocId,
     pub size: Size,
@@ -112,7 +113,7 @@ fn resolve_selection(cmd: &str, p: &Value, v_len: usize, cur: usize) -> Result<V
     }
 }
 
-fn build_clipboard(doc: &Document, v: &VideoData, selected: &[usize]) -> FrameClipboard {
+fn build_runs(v: &VideoData, selected: &[usize]) -> Vec<ClipRun> {
     let mut runs: Vec<ClipRun> = Vec::new();
     let mut prev_id: Option<CelId> = None;
     for &idx in selected {
@@ -127,8 +128,14 @@ fn build_clipboard(doc: &Document, v: &VideoData, selected: &[usize]) -> FrameCl
         runs.push(ClipRun { cel, hold: 1 });
         prev_id = Some(id);
     }
+    runs
+}
+
+fn build_clipboard(doc: &Document, v: &VideoData, selected: &[usize]) -> FrameClipboard {
+    let runs = build_runs(v, selected);
     FrameClipboard {
         runs,
+        layer_runs: Vec::new(),
         total_frames: selected.len(),
         source_doc: doc.id,
         size: doc.size,
@@ -139,11 +146,47 @@ fn build_clipboard(doc: &Document, v: &VideoData, selected: &[usize]) -> FrameCl
     }
 }
 
+fn build_multi_clipboard(doc: &Document, targets: &[(LayerId, Vec<usize>)], cmd: &str) -> Result<FrameClipboard> {
+    let mut layer_runs = Vec::with_capacity(targets.len());
+    let mut total_frames = 0usize;
+    for (lid, frames) in targets {
+        let layer = doc.layer(*lid).ok_or(EngineError::NoLayer(*lid))?;
+        let v = layer.video.as_ref().ok_or_else(no_cels)?;
+        for &f in frames {
+            if f >= v.len() {
+                return Err(bad(cmd, format!("frame {f} is outside the layer's {} frames", v.len())));
+            }
+        }
+        total_frames = total_frames.max(frames.len());
+        layer_runs.push((*lid, build_runs(v, frames)));
+    }
+    let runs = layer_runs.first().map(|(_, r)| r.clone()).unwrap_or_default();
+    Ok(FrameClipboard {
+        runs,
+        layer_runs,
+        total_frames,
+        source_doc: doc.id,
+        size: doc.size,
+        mode: doc.mode,
+        depth: doc.depth,
+        icc_profile: doc.icc_profile.clone(),
+        resolution_dpi: doc.resolution_dpi,
+    })
+}
+
 fn copy_cels(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.cel.copy";
     object_param(cmd, p)?;
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let snap = crate::video_cmds::snapshot_for_write(&st.doc);
+    if let Some(targets) = crate::animation_cmds::parse_targets_param(cmd, p)? {
+        let clip = build_multi_clipboard(&snap, &targets, cmd)?;
+        let runs = clip.runs.len();
+        let total = clip.total_frames;
+        let layers = clip.layer_runs.len();
+        s.frame_clipboard = Some(clip);
+        return Ok(json!({ "copiedFrames": total, "runs": runs, "layers": layers }));
+    }
     let active = st.active_layer.ok_or_else(|| bad(cmd, "select an animation layer"))?;
     let layer = snap.layer(active).ok_or(EngineError::NoLayer(active))?;
     let v = layer.video.as_ref().ok_or_else(no_cels)?;
@@ -161,6 +204,35 @@ fn cut_cels(s: &mut Session, p: &Value) -> Result<Value> {
     object_param(cmd, p)?;
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let snap = crate::video_cmds::snapshot_for_write(&st.doc);
+    if let Some(targets) = crate::animation_cmds::parse_targets_param(cmd, p)? {
+        let clip = build_multi_clipboard(&snap, &targets, cmd)?;
+        let runs = clip.runs.len();
+        let total = clip.total_frames;
+        let layers = clip.layer_runs.len();
+        let clear_targets = targets;
+        s.edit("Cut Frames", move |doc, _| {
+            crate::video_cmds::store(doc);
+            for (lid, frames) in clear_targets {
+                let locks = doc.effective_locks(lid);
+                if locks.all || locks.pixels {
+                    let name = doc.layer(lid).map_or("layer", |l| l.name.as_str());
+                    return Err(EngineError::Other(format!("Could not complete your request because the layer \"{name}\" is locked")));
+                }
+                let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+                for idx in frames {
+                    if idx >= v.len() {
+                        return Err(bad(cmd, format!("frame {idx} is outside the layer's {} frames", v.len())));
+                    }
+                    v.delete_cel_at(idx);
+                }
+                v.compact();
+            }
+            crate::video_cmds::sync(doc);
+            Ok(())
+        })?;
+        s.frame_clipboard = Some(clip);
+        return Ok(json!({ "copiedFrames": total, "runs": runs, "layers": layers }));
+    }
     let active = st.active_layer.ok_or_else(|| bad(cmd, "select an animation layer"))?;
     let layer = snap.layer(active).ok_or(EngineError::NoLayer(active))?;
     let v = layer.video.as_ref().ok_or_else(no_cels)?;
@@ -192,8 +264,8 @@ fn cut_cels(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "copiedFrames": total, "runs": runs }))
 }
 
-fn adapt_runs_for_dest(s: &Session, clip: &FrameClipboard, dest: &Document) -> Result<(Vec<ClipRun>, bool, bool)> {
-    let mut runs = clip.runs.clone();
+fn adapt_runs_list(s: &Session, clip: &FrameClipboard, raw_runs: &[ClipRun], dest: &Document) -> Result<(Vec<ClipRun>, bool, bool)> {
+    let mut runs = raw_runs.to_vec();
     let target_fmt = dest.pixel_format();
     let src_raster_mode = Document::pixel_format_for(clip.mode, clip.depth).mode;
     let color_differs = (src_raster_mode, &clip.icc_profile) != (target_fmt.mode, &dest.icc_profile);
@@ -258,6 +330,108 @@ fn adapt_runs_for_dest(s: &Session, clip: &FrameClipboard, dest: &Document) -> R
     Ok((runs, converted, recentered))
 }
 
+fn apply_runs_paste_on_video(
+    cmd: &str,
+    v: &mut VideoData,
+    runs: Vec<ClipRun>,
+    at: usize,
+    replace_mode: bool,
+    format: photocraft_color::PixelFormat,
+) -> Result<usize> {
+    let total: usize = runs.iter().map(|r| r.hold).sum();
+    if replace_mode {
+        if at.checked_add(total).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
+            return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
+        }
+    } else if v.len().checked_add(total).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
+        return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
+    }
+    let mut pasted_ids = Vec::with_capacity(total);
+    for run in runs {
+        let cid = match run.cel {
+            Some(cel) => v.push_cel(cel),
+            None => CelId::EMPTY,
+        };
+        for _ in 0..run.hold {
+            pasted_ids.push(cid);
+        }
+    }
+    if replace_mode {
+        let needed = at.saturating_add(total);
+        if needed > v.len() {
+            v.resize(needed, format);
+        }
+        for (offset, cid) in pasted_ids.into_iter().enumerate() {
+            if let Some(slot) = v.exposure.get_mut(at + offset) {
+                *slot = cid;
+            }
+        }
+        v.compact();
+        v.touch();
+    } else {
+        let pos = at.min(v.len());
+        v.exposure.splice(pos..pos, pasted_ids);
+        if let Some(orig) = &mut v.original_frames {
+            let insert_at = pos.min(orig.len());
+            orig.splice(insert_at..insert_at, std::iter::repeat_n(Surface::new(format), total));
+        }
+        v.touch();
+    }
+    Ok(total)
+}
+
+fn paste_multi_layers(s: &mut Session, cmd: &str, clip: &FrameClipboard, at: usize, replace_mode: bool) -> Result<Value> {
+    let mut adapted = Vec::with_capacity(clip.layer_runs.len());
+    let mut converted = false;
+    let mut recentered = false;
+    {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        for (lid, runs) in &clip.layer_runs {
+            let (r, c, rc) = adapt_runs_list(s, clip, runs, &st.doc)?;
+            converted |= c;
+            recentered |= rc;
+            adapted.push((*lid, r));
+        }
+    }
+    let mut pasted_layers = 0usize;
+    let total_pasted = clip.total_frames;
+    s.edit("Paste Frames", move |doc, _| {
+        crate::video_cmds::store(doc);
+        let format = doc.pixel_format();
+        for (lid, runs) in adapted {
+            let locks = doc.effective_locks(lid);
+            if locks.all || locks.pixels {
+                continue;
+            }
+            let Some(v) = doc.layer_mut(lid).and_then(|l| l.video.as_mut()) else {
+                continue;
+            };
+            apply_runs_paste_on_video(cmd, v, runs, at, replace_mode, format)?;
+            pasted_layers += 1;
+        }
+        if pasted_layers == 0 {
+            return Err(bad(cmd, "none of the copied animation layers exist or are unlocked"));
+        }
+        let max_len = crate::video_cmds::max_video_len(doc).max(1);
+        if let Some(t) = &mut doc.timeline {
+            crate::video_cmds::grow_duration(t, max_len);
+            t.current = at.min(t.duration.saturating_sub(1));
+            t.clamp();
+        }
+        crate::video_cmds::sync_other_video_lengths(doc, max_len);
+        crate::video_cmds::sync(doc);
+        Ok(())
+    })?;
+    Ok(json!({
+        "at": at,
+        "pastedFrames": total_pasted,
+        "layers": pasted_layers,
+        "mode": if replace_mode { "replace" } else { "insert" },
+        "converted": converted,
+        "recentered": recentered,
+    }))
+}
+
 fn paste_cels(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.cel.paste";
     object_param(cmd, p)?;
@@ -271,6 +445,15 @@ fn paste_cels(s: &mut Session, p: &Value) -> Result<Value> {
     if clip.total_frames == 0 || clip.total_frames > photocraft_doc::video::MAX_FRAMES {
         return Err(bad(cmd, "invalid frame clipboard size"));
     }
+    if clip.layer_runs.len() > 1 {
+        let at_default = {
+            let st = s.active().ok_or(EngineError::NoDocument)?;
+            let len = st.doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
+            st.doc.timeline.as_ref().map_or(0, |t| t.current).min(len - 1)
+        };
+        let at = requested_at.unwrap_or(at_default);
+        return paste_multi_layers(s, cmd, &clip, at, mode == "replace");
+    }
 
     let (runs, converted, recentered, at_default, v_len) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
@@ -278,7 +461,7 @@ fn paste_cels(s: &mut Session, p: &Value) -> Result<Value> {
         let layer = st.doc.layer(active_id).ok_or(EngineError::NoLayer(active_id))?;
         let v = layer.video.as_ref().ok_or_else(no_cels)?;
         let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current).min(v.len().saturating_sub(1));
-        let (runs, converted, recentered) = adapt_runs_for_dest(s, &clip, &st.doc)?;
+        let (runs, converted, recentered) = adapt_runs_list(s, &clip, &clip.runs, &st.doc)?;
         (runs, converted, recentered, cur, v.len())
     };
     let at = requested_at.unwrap_or(at_default);
@@ -365,10 +548,113 @@ fn paste_cels(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+fn move_selection_by_delta(s: &mut Session, cmd: &str, p: &Value, delta: i64) -> Result<Value> {
+    if delta.unsigned_abs() > photocraft_doc::video::MAX_FRAMES as u64 {
+        return Err(bad(cmd, "`delta` is out of range"));
+    }
+    if delta == 0 {
+        return Ok(json!({ "moved": false, "delta": 0 }));
+    }
+    let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
+    let targets = crate::animation_cmds::resolve_multi_targets(cmd, p, active_id)?
+        .ok_or_else(|| bad(cmd, "`targets` or `frames` is required when `delta` is given"))?;
+
+    s.edit("Move Selected Frames", move |doc, _| {
+        crate::video_cmds::store(doc);
+        let format = doc.pixel_format();
+        let mut layers_updated = 0usize;
+        let mut last_dest = None;
+        for (lid, frames) in targets {
+            let locks = doc.effective_locks(lid);
+            if locks.all || locks.position || locks.pixels {
+                let name = doc.layer(lid).map_or("layer", |l| l.name.as_str());
+                return Err(EngineError::Other(format!("Could not complete your request because the layer \"{name}\" is locked")));
+            }
+            let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+            let mut max_dest = 0usize;
+            for &f in &frames {
+                if f >= v.len() {
+                    return Err(bad(cmd, format!("frame {f} is outside the layer's {} frames", v.len())));
+                }
+                let dest = i64::try_from(f).unwrap_or(i64::MAX).saturating_add(delta);
+                if dest < 0 || dest >= photocraft_doc::video::MAX_FRAMES as i64 {
+                    return Err(bad(cmd, format!("moving frame {f} by {delta} leaves valid frame bounds")));
+                }
+                max_dest = max_dest.max(dest as usize);
+            }
+            struct MovedSlot {
+                old_f: usize,
+                cid: CelId,
+                orig: Option<Surface>,
+                ov: Option<FrameOverride>,
+            }
+            let captured: Vec<MovedSlot> = frames
+                .iter()
+                .map(|&f| MovedSlot {
+                    old_f: f,
+                    cid: v.cel_at(f).unwrap_or(CelId::EMPTY),
+                    orig: v.original_frames.as_ref().and_then(|o| o.get(f).cloned()),
+                    ov: v.overrides.at(f).cloned(),
+                })
+                .collect();
+            for &f in &frames {
+                if let Some(slot) = v.exposure.get_mut(f) {
+                    *slot = CelId::EMPTY;
+                }
+                v.overrides.clear(f);
+                if let Some(orig) = &mut v.original_frames
+                    && f < orig.len()
+                {
+                    orig[f] = Surface::new(format);
+                }
+            }
+            if max_dest >= v.len() {
+                let extra = max_dest + 1 - v.len();
+                v.resize(max_dest + 1, format);
+                if let Some(orig) = &mut v.original_frames {
+                    orig.extend(std::iter::repeat_n(Surface::new(format), extra));
+                }
+            }
+            for item in captured {
+                let dest = (item.old_f as i64 + delta) as usize;
+                if let Some(slot) = v.exposure.get_mut(dest) {
+                    *slot = item.cid;
+                }
+                if let Some(ov) = item.ov {
+                    v.overrides.set(dest, ov);
+                }
+                if let (Some(orig), Some(orig_vec)) = (item.orig, &mut v.original_frames)
+                    && dest < orig_vec.len()
+                {
+                    orig_vec[dest] = orig;
+                }
+                last_dest = Some(dest);
+            }
+            v.compact();
+            v.touch();
+            layers_updated += 1;
+        }
+        let max_len = crate::video_cmds::max_video_len(doc).max(1);
+        if let Some(t) = &mut doc.timeline {
+            crate::video_cmds::grow_duration(t, max_len);
+            if let Some(dest) = last_dest {
+                t.current = dest.min(t.duration.saturating_sub(1));
+            }
+            t.clamp();
+        }
+        crate::video_cmds::sync_other_video_lengths(doc, max_len);
+        crate::video_cmds::sync(doc);
+        Ok(json!({ "moved": true, "delta": delta, "layersUpdated": layers_updated }))
+    })
+}
+
 fn move_range(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.range.move";
     if !matches!(p, Value::Object(_)) {
         return Err(bad(cmd, "expected a JSON object"));
+    }
+    if let Some(delta) = p.get("delta").and_then(Value::as_i64) {
+        return move_selection_by_delta(s, cmd, p, delta);
     }
     let from = usize_param(cmd, p, "from", photocraft_doc::video::MAX_FRAMES)?.ok_or_else(|| bad(cmd, "`from` is required"))?;
     let to = usize_param(cmd, p, "to", photocraft_doc::video::MAX_FRAMES)?.ok_or_else(|| bad(cmd, "`to` is required"))?;
@@ -560,6 +846,54 @@ fn insert_frames(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete_frames(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.frame.delete";
     object_param(cmd, p)?;
+    if let Some(targets) = crate::animation_cmds::parse_targets_param(cmd, p)? {
+        return s.edit("Delete Frame Slot(s)", move |doc, active_id| {
+            crate::video_cmds::store(doc);
+            let format = doc.pixel_format();
+            let id = active_id.ok_or(EngineError::NoDocument)?;
+            let mut deleted = 0usize;
+            let mut updated = 0usize;
+            for (lid, frames) in targets {
+                let locks = doc.effective_locks(lid);
+                if locks.all || locks.position || locks.pixels {
+                    let name = doc.layer(lid).map_or("layer", |l| l.name.as_str());
+                    return Err(EngineError::Other(format!("Could not complete your request because the layer \"{name}\" is locked")));
+                }
+                let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+                if v.len() <= 1 {
+                    return Err(bad(cmd, "cannot delete the only remaining frame slot; use Clear Cel Drawing instead"));
+                }
+                for &f in &frames {
+                    if f >= v.len() {
+                        return Err(bad(cmd, format!("frame {f} is outside the layer's {} frames", v.len())));
+                    }
+                }
+                let rem = delete_indices_desc(v, &frames);
+                if rem > 0 {
+                    updated += 1;
+                    deleted = deleted.max(rem);
+                }
+            }
+            let max_len = crate::video_cmds::max_video_len(doc).max(1);
+            if let Some(v_mut) = doc.layer_mut(id).and_then(|l| l.video.as_mut())
+                && v_mut.len() < max_len
+            {
+                v_mut.resize(max_len, format);
+            }
+            crate::video_cmds::sync_other_video_lengths(doc, max_len);
+            if let Some(t) = &mut doc.timeline {
+                let old = t.duration;
+                t.duration = max_len;
+                if t.work_end >= old || t.work_end > t.duration {
+                    t.work_end = t.duration;
+                }
+                t.clamp();
+            }
+            crate::video_cmds::sync(doc);
+            let frames_now = doc.layer(id).and_then(|l| l.video.as_ref()).map_or(1, VideoData::len);
+            Ok(json!({ "deleted": deleted, "frames": frames_now, "duration": max_len, "layersUpdated": updated }))
+        });
+    }
     let requested = usize_param(cmd, p, "at", photocraft_doc::video::MAX_FRAMES)?;
     let count = usize_param(cmd, p, "count", photocraft_doc::video::MAX_INSERTED_FRAMES)?.unwrap_or(1);
     if count == 0 {
@@ -705,14 +1039,96 @@ fn reverse_range(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn clone_cels_sequence(v: &mut VideoData, indices: &[usize], count: usize, format: photocraft_color::PixelFormat) -> Vec<CelId> {
+    let mut inserted = Vec::with_capacity(indices.len() * (count - 1));
+    for _ in 0..(count - 1) {
+        let mut prev_old: Option<CelId> = None;
+        let mut prev_new = CelId::EMPTY;
+        for &idx in indices {
+            let old_id = v.cel_at(idx).unwrap_or(CelId::EMPTY);
+            if old_id.is_empty() {
+                prev_old = Some(CelId::EMPTY);
+                prev_new = CelId::EMPTY;
+                inserted.push(CelId::EMPTY);
+            } else if prev_old == Some(old_id) {
+                inserted.push(prev_new);
+            } else {
+                let cel = v.cel(old_id).cloned().unwrap_or_else(|| Cel::blank(format));
+                let new_id = v.push_cel(cel);
+                prev_old = Some(old_id);
+                prev_new = new_id;
+                inserted.push(new_id);
+            }
+        }
+    }
+    inserted
+}
+
+fn cycle_video_frames(v: &mut VideoData, cmd: &str, frames: &[usize], count: usize, selected_only: bool, format: photocraft_color::PixelFormat) -> Result<()> {
+    let from = frames[0];
+    let to = *frames.last().unwrap_or(&from);
+    if to >= v.len() {
+        return Err(bad(cmd, format!("range {from}..={to} is outside {} frames", v.len())));
+    }
+    let source_indices: Vec<usize> = if selected_only { frames.to_vec() } else { (from..=to).collect() };
+    let extra = (count - 1).checked_mul(source_indices.len()).ok_or_else(|| bad(cmd, "cycle length overflows"))?;
+    if v.len().checked_add(extra).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
+        return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
+    }
+    let inserted = clone_cels_sequence(v, &source_indices, count, format);
+    let pos = (to + 1).min(v.exposure.len());
+    v.exposure.splice(pos..pos, inserted);
+    if let Some(orig) = &mut v.original_frames
+        && to < orig.len()
+    {
+        let mut orig_insert = Vec::with_capacity(extra);
+        for _ in 0..(count - 1) {
+            for &idx in &source_indices {
+                orig_insert.push(orig.get(idx).cloned().unwrap_or_else(|| Surface::new(format)));
+            }
+        }
+        let opos = (to + 1).min(orig.len());
+        orig.splice(opos..opos, orig_insert);
+    }
+    v.touch();
+    Ok(())
+}
+
 fn cycle_range(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.range.cycle";
     if !matches!(p, Value::Object(_)) {
         return Err(bad(cmd, "expected a JSON object"));
     }
+    let mode = match p.get("mode") {
+        None | Some(Value::Null) => "fullRange",
+        Some(Value::String(m)) if m == "fullRange" || m == "selectedOnly" => m.as_str(),
+        Some(v) => return Err(bad(cmd, format!("`mode` must be \"fullRange\" or \"selectedOnly\", got {v}"))),
+    };
+    let count = usize_param(cmd, p, "count", MAX_CYCLE_COUNT)?.filter(|c| *c >= 2).ok_or_else(|| bad(cmd, format!("`count` must be 2..={MAX_CYCLE_COUNT}")))?;
+    let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
+    if let Some(targets) = crate::animation_cmds::resolve_multi_targets(cmd, p, active_id)? {
+        let selected_only = mode == "selectedOnly";
+        return s.edit("Cycle Frame Range", move |doc, _| {
+            crate::video_cmds::store(doc);
+            let format = doc.pixel_format();
+            let mut layers_updated = 0usize;
+            for (lid, frames) in targets {
+                let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+                cycle_video_frames(v, cmd, &frames, count, selected_only, format)?;
+                layers_updated += 1;
+            }
+            let max_len = crate::video_cmds::max_video_len(doc).max(1);
+            if let Some(t) = &mut doc.timeline {
+                crate::video_cmds::grow_duration(t, max_len);
+                t.clamp();
+            }
+            crate::video_cmds::sync_other_video_lengths(doc, max_len);
+            crate::video_cmds::sync(doc);
+            Ok(json!({ "count": count, "mode": mode, "frames": max_len, "layersUpdated": layers_updated }))
+        });
+    }
     let from = usize_param(cmd, p, "from", photocraft_doc::video::MAX_FRAMES)?.ok_or_else(|| bad(cmd, "`from` is required"))?;
     let to = usize_param(cmd, p, "to", photocraft_doc::video::MAX_FRAMES)?.ok_or_else(|| bad(cmd, "`to` is required"))?;
-    let count = usize_param(cmd, p, "count", MAX_CYCLE_COUNT)?.filter(|c| *c >= 2).ok_or_else(|| bad(cmd, format!("`count` must be 2..={MAX_CYCLE_COUNT}")))?;
     if from > to {
         return Err(bad(cmd, format!("invalid range {from}..={to}")));
     }
@@ -726,59 +1142,8 @@ fn cycle_range(s: &mut Session, p: &Value) -> Result<Value> {
         if to >= v.len() {
             return Err(bad(cmd, format!("range {from}..={to} is outside {} frames", v.len())));
         }
-        let span = to - from + 1;
-        let extra = (count - 1).checked_mul(span).ok_or_else(|| bad(cmd, "cycle length overflows"))?;
-        if v.len().checked_add(extra).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
-            return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
-        }
-
-        if from == to {
-            if !v.cycle(from, to, count, format) {
-                return Err(bad(cmd, "could not cycle frame"));
-            }
-            if let Some(orig) = &mut v.original_frames
-                && from < orig.len()
-            {
-                let src = orig[from].clone();
-                orig.splice(from + 1..from + 1, std::iter::repeat_n(src, count - 1));
-            }
-        } else {
-            let slice: Vec<CelId> = v.exposure[from..=to].to_vec();
-            let mut inserted = Vec::with_capacity(extra);
-            for _ in 0..(count - 1) {
-                let mut prev_old: Option<CelId> = None;
-                let mut prev_new = CelId::EMPTY;
-                for &old_id in &slice {
-                    if old_id.is_empty() {
-                        prev_old = Some(CelId::EMPTY);
-                        prev_new = CelId::EMPTY;
-                        inserted.push(CelId::EMPTY);
-                    } else if prev_old == Some(old_id) {
-                        inserted.push(prev_new);
-                    } else {
-                        let cel = v.cel(old_id).cloned().unwrap_or_else(|| Cel::blank(format));
-                        let new_id = v.push_cel(cel);
-                        prev_old = Some(old_id);
-                        prev_new = new_id;
-                        inserted.push(new_id);
-                    }
-                }
-            }
-            let pos = (to + 1).min(v.exposure.len());
-            v.exposure.splice(pos..pos, inserted);
-            if let Some(orig) = &mut v.original_frames
-                && to < orig.len()
-            {
-                let orig_slice: Vec<Surface> = orig[from..=to].to_vec();
-                let mut orig_insert = Vec::with_capacity(extra);
-                for _ in 0..(count - 1) {
-                    orig_insert.extend(orig_slice.iter().cloned());
-                }
-                let opos = (to + 1).min(orig.len());
-                orig.splice(opos..opos, orig_insert);
-            }
-            v.touch();
-        }
+        let frames: Vec<usize> = (from..=to).collect();
+        cycle_video_frames(v, cmd, &frames, count, false, format)?;
 
         let n = v.len();
         let mut sync_len = None;
@@ -832,7 +1197,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.range.move",
             "Move Frame Range",
-            r#"{from:usize, to:usize, target:usize} → {from, to, target, moved}"#,
+            r#"{from?:usize, to?:usize, target?:usize, delta?:i64, frames?:[usize], targets?:[{layer,frames}]} → {moved}"#,
             true,
             has_video,
             |s, p| move_range(s, p)
@@ -864,7 +1229,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.range.cycle",
             "Cycle Frame Range",
-            r#"{from:usize, to:usize, count:2..=100} → {from, to, count, frames}"#,
+            r#"{from?:usize, to?:usize, frames?:[usize], targets?:[{layer,frames}], count:2..=100, mode?:"fullRange"|"selectedOnly"} → {count, frames}"#,
             true,
             has_video,
             |s, p| cycle_range(s, p)
@@ -1009,5 +1374,55 @@ mod tests {
         s.execute("animation.frame.delete", json!({"at": 0, "count": 1, "linked": true})).unwrap();
         assert_eq!(video(&s).len(), start - 1);
         assert_eq!(s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap().cel_at(0), Some(c2_before));
+    }
+
+    #[test]
+    fn pr13_14_15_multilayer_clipboard_disjoint_move_and_cycle_modes() {
+        let mut s = session();
+        let l1 = layer_id(&s);
+        let l2 = LayerId(s.execute("layer.new.layer", json!({"name": "L2"})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        paint_frame(&mut s, 0, "#ff0000");
+        paint_frame(&mut s, 2, "#00ff00");
+        s.execute("layer.select", json!({"layer": l2.0})).unwrap();
+        paint_frame(&mut s, 0, "#0000ff");
+        paint_frame(&mut s, 2, "#ffff00");
+
+        let targets = json!([
+            { "layer": l1.0, "frames": [0, 2] },
+            { "layer": l2.0, "frames": [0, 2] }
+        ]);
+        // 2D copy & paste across both layers in 1 Undo step.
+        let c = s.execute("animation.cel.copy", json!({"targets": targets})).unwrap();
+        assert_eq!(c["layers"], 2);
+        s.execute("animation.cel.paste", json!({"at": 4, "mode": "replace"})).unwrap();
+        assert!(!s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(4).unwrap().is_empty());
+        assert!(!s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap().cel_at(5).unwrap().is_empty());
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap().cel_at(5).unwrap().is_empty());
+
+        // Disjoint 2D range.move by delta +1 in 1 Undo step.
+        let c1_0 = s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(0).unwrap();
+        let c1_2 = s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(2).unwrap();
+        s.execute("animation.range.move", json!({"targets": targets, "delta": 1})).unwrap();
+        let v1_moved = s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap();
+        assert_eq!(v1_moved.cel_at(0), Some(CelId::EMPTY));
+        assert_eq!(v1_moved.cel_at(1), Some(c1_0));
+        assert_eq!(v1_moved.cel_at(3), Some(c1_2));
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(0), Some(c1_0));
+
+        // PR #15 Cycle modes: selectedOnly (no gaps) vs fullRange (with gaps).
+        let before_len = video(&s).len();
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        s.execute("animation.range.cycle", json!({"frames": [0, 2], "count": 2, "mode": "selectedOnly"})).unwrap();
+        assert_eq!(video(&s).len(), before_len + 2, "selectedOnly repeats only 2 selected frames without gap");
+        assert!(!video(&s).cel_at(3).unwrap().is_empty());
+        assert!(!video(&s).cel_at(4).unwrap().is_empty());
+        assert!(s.undo());
+
+        s.execute("animation.range.cycle", json!({"frames": [0, 2], "count": 2, "mode": "fullRange"})).unwrap();
+        assert_eq!(video(&s).len(), before_len + 3, "fullRange repeats 0..=2 including empty gap at 1");
+        assert!(video(&s).cel_at(4).unwrap().is_empty());
     }
 }

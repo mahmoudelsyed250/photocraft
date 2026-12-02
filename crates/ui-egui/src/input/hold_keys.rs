@@ -185,8 +185,12 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
     let mut cmd_move = false;
     let mut alt = false;
     let mut hand = None;
+    let timeline_space = crate::shortcut_dispatch::timeline_owns_space(app, ctx);
     ctx.input(|i| {
         for t in Temporary::BOUND {
+            if timeline_space && t == Temporary::Hand {
+                continue;
+            }
             if let Some(sc) = binding(app, t)
                 && held(i, &sc)
                 && best.is_none_or(|(n, ..)| count(&sc) > n)
@@ -221,7 +225,10 @@ pub fn erase_held(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
 
 /// Is the reposition key (the Hand key, any modifiers) down?
 pub fn reposition_held(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
-    !ctx.text_edit_focused() && app.ui.text_edit.is_none() && binding(app, Temporary::Hand).is_some_and(|sc| ctx.input(|i| i.key_down(sc.logical_key)))
+    !ctx.text_edit_focused()
+        && app.ui.text_edit.is_none()
+        && !crate::shortcut_dispatch::timeline_owns_space(app, ctx)
+        && binding(app, Temporary::Hand).is_some_and(|sc| ctx.input(|i| i.key_down(sc.logical_key)))
 }
 
 /// Tools whose in-progress drag the reposition key moves.

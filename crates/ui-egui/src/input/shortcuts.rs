@@ -784,6 +784,74 @@ fn handle_pen_and_work_path_keys(app: &mut PhotocraftApp, ctx: &egui::Context, f
     false
 }
 
+/// Handles Timeline-specific keys that are contextually gated from Canvas:
+/// - Plain Space (non-repeat) toggles Play/Pause when Timeline owns Space, consuming the key so Hand/Pan never activates.
+/// - Shift+Delete / Shift+Backspace deletes selected frame slots when Timeline has focus.
+/// - `S` when Audio range is selected hooks into Batch 3 Audio Split.
+/// - `Alt+Shift+1/2/3` classifies selected cel(s) as Key / Breakdown / In-Between.
+fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
+    if crate::shortcut_dispatch::timeline_owns_space(app, ctx) {
+        let mut saw_space = false;
+        let mut non_repeat = false;
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| {
+                if let egui::Event::Key { key: Key::Space, pressed: true, repeat, modifiers, .. } = ev
+                    && modifiers.is_none()
+                {
+                    saw_space = true;
+                    if !*repeat {
+                        non_repeat = true;
+                    }
+                    return false;
+                }
+                true
+            });
+        });
+        if saw_space {
+            if non_repeat {
+                crate::timeline_ui::toggle_playback(app, ctx);
+            }
+            return true;
+        }
+    }
+    if !crate::shortcut_dispatch::timeline_has_focus(app, ctx) {
+        return false;
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete) || i.consume_key(Modifiers::SHIFT, Key::Backspace)) {
+        crate::shortcut_dispatch::dispatch_timeline_delete_slots(app, ctx);
+        return true;
+    }
+    if matches!(app.ui.timeline.selection, crate::timeline_ui::TimelineSelection::Audio { .. })
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S))
+    {
+        crate::shortcut_dispatch::dispatch_audio_split_hook(app, ctx);
+        return true;
+    }
+    let kind_mods = Modifiers::ALT | Modifiers::SHIFT;
+    let kind_hit = [
+        (Key::Num1, "key"),
+        (Key::Exclamationmark, "key"),
+        (Key::Num2, "breakdown"),
+        (Key::Num3, "inBetween"),
+    ]
+    .into_iter()
+    .find(|(k, _)| ctx.input_mut(|i| i.consume_key(kind_mods, *k)))
+    .map(|(_, kind)| kind);
+    if let Some(kind) = kind_hit
+        && let Some(st) = app.session.active()
+    {
+        let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+        let targets = crate::timeline_ui::selection_targets_value(&app.ui.timeline.selection, st.active_layer, cur);
+        app.ui.timeline.playing = false;
+        if let Err(e) = app.run("animation.cel.setKind", json!({ "targets": targets, "kind": kind })) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+        return true;
+    }
+    false
+}
+
 /// Magnetic Lasso, lasso vertices, guides, slices and smart-filter rows: each owns ⌫/Delete (and ↩/Esc)
 /// in its own context, so none of them reaches Edit › Clear. Returns true when one consumed the key.
 fn handle_object_tool_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
@@ -824,6 +892,10 @@ fn handle_registry_and_tool_keys(app: &mut PhotocraftApp, ctx: &egui::Context, f
     }
     // Inline type editing eats text and navigation keys; ⌘-shortcuts still reach the menus.
     let editing = crate::type_tool::handle_keys(app, ctx);
+    // Context-aware Timeline shortcuts (Space Play/Pause, Shift+Delete slots, Audio S split, Alt+Shift+1/2/3 CelKind).
+    if !editing && focus != crate::shortcut_dispatch::Focus::Text && handle_timeline_context_keys(app, ctx) {
+        return true;
+    }
     // ⌥⇧⌘N: a new layer at once, without the New Layer dialog ⇧⌘N opens (#4794).
     if new_layer_without_dialog(app, ctx) {
         return true;
