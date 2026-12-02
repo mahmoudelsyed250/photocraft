@@ -783,21 +783,95 @@ pub fn extract_dominant_swatches(surface: &Surface, area: Rect, max_swatches: us
     out
 }
 
-/// Detects enclosed unfilled transparent pockets inside `line_surface` for Black-Light inspection.
-pub fn detect_unfilled_gaps(color_surface: Option<&Surface>, line_surface: &Surface, area: Rect) -> Vec<bool> {
-    let Some((w, h)) = check_area(area) else {
-        return Vec::new();
-    };
-    let line_px = rgba_pixels(line_surface, area);
-    let mut solid: Vec<bool> = line_px.into_iter().map(|c| c[3] >= 0.15).collect();
-    if let Some(color) = color_surface {
-        for (slot, c) in solid.iter_mut().zip(rgba_pixels(color, area)) {
-            if c[3] >= 0.15 {
-                *slot = true;
+/// Computes Rec.709 luminance for normalized linear/sRGB `[r, g, b, a]` pixels.
+#[inline]
+pub fn pixel_luma(rgba: [f32; 4]) -> f32 {
+    0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]
+}
+
+/// Returns `true` when a pixel represents unfilled paper (transparent or opaque bright white).
+#[inline]
+pub fn is_paper_pixel(rgba: [f32; 4], alpha_thresh: f32, paper_luma_thresh: f32) -> bool {
+    rgba[3] < alpha_thresh || (paper_luma_thresh < 1.0 && pixel_luma(rgba) > paper_luma_thresh)
+}
+
+fn border_is_opaque_paper(pixels: &[[f32; 4]], w: usize, h: usize, alpha_thresh: f32, paper_luma_thresh: f32) -> bool {
+    if w == 0 || h == 0 || paper_luma_thresh >= 1.0 {
+        return false;
+    }
+    let mut sampled = 0usize;
+    let mut paper_like = 0usize;
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    for x in (0..w).step_by(step_x) {
+        for y in [0, h - 1] {
+            let p = pixels[y * w + x];
+            sampled += 1;
+            if p[3] >= alpha_thresh && pixel_luma(p) > paper_luma_thresh {
+                paper_like += 1;
             }
         }
     }
+    for y in (0..h).step_by(step_y) {
+        for x in [0, w - 1] {
+            let p = pixels[y * w + x];
+            sampled += 1;
+            if p[3] >= alpha_thresh && pixel_luma(p) > paper_luma_thresh {
+                paper_like += 1;
+            }
+        }
+    }
+    sampled > 0 && paper_like * 2 >= sampled
+}
+
+fn filter_small_gap_components(w: usize, h: usize, raw: Vec<bool>, min_component_px: usize) -> Vec<bool> {
+    if min_component_px <= 1 {
+        return raw;
+    }
     let n = w * h;
+    let mut visited = vec![false; n];
+    let mut out = vec![false; n];
+    let mut q = VecDeque::new();
+    let mut comp = Vec::new();
+    for start in 0..n {
+        if !raw[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        q.push_back(start);
+        comp.clear();
+        while let Some(idx) = q.pop_front() {
+            comp.push(idx);
+            let x = idx % w;
+            let y = idx / w;
+            let nbs = [
+                (x > 0).then(|| idx - 1),
+                (x + 1 < w).then(|| idx + 1),
+                (y > 0).then(|| idx - w),
+                (y + 1 < h).then(|| idx + w),
+            ];
+            for nb in nbs.into_iter().flatten() {
+                if raw[nb] && !visited[nb] {
+                    visited[nb] = true;
+                    q.push_back(nb);
+                }
+            }
+        }
+        if comp.len() >= min_component_px {
+            for &idx in &comp {
+                out[idx] = true;
+            }
+        }
+    }
+    out
+}
+
+/// Detects enclosed unfilled gaps on a precomputed `solid` occupancy grid (`true` = inked/filled).
+pub fn detect_unfilled_gaps_grid(w: usize, h: usize, solid: &[bool], min_component_px: usize) -> Vec<bool> {
+    let n = w.saturating_mul(h);
+    if n == 0 || solid.len() != n {
+        return Vec::new();
+    }
     let mut edge_seeds = Vec::new();
     for x in 0..w {
         if !solid[x] {
@@ -818,8 +892,396 @@ pub fn detect_unfilled_gaps(color_surface: Option<&Surface>, line_surface: &Surf
             edge_seeds.push(right);
         }
     }
-    let (exterior, _) = flood_from_seeds(w, h, &solid, &edge_seeds);
-    (0..n).map(|i| !solid[i] && !exterior[i]).collect()
+    let (exterior, _) = flood_from_seeds(w, h, solid, &edge_seeds);
+    let raw: Vec<bool> = (0..n).map(|i| !solid[i] && !exterior[i]).collect();
+    filter_small_gap_components(w, h, raw, min_component_px)
+}
+
+/// Detects enclosed unfilled gaps inside `line_surface` using alpha + paper luminance thresholds.
+pub fn detect_unfilled_gaps_with_threshold(
+    color_surface: Option<&Surface>,
+    line_surface: &Surface,
+    area: Rect,
+    alpha_thresh: f32,
+    paper_luma_thresh: f32,
+    min_component_px: usize,
+) -> Vec<bool> {
+    let Some((w, h)) = check_area(area) else {
+        return Vec::new();
+    };
+    let line_px = rgba_pixels(line_surface, area);
+    let mut solid: Vec<bool> = line_px
+        .into_iter()
+        .map(|c| !is_paper_pixel(c, alpha_thresh, paper_luma_thresh))
+        .collect();
+    if let Some(color) = color_surface {
+        let color_px = rgba_pixels(color, area);
+        let white_is_paper = border_is_opaque_paper(&color_px, w, h, alpha_thresh, paper_luma_thresh);
+        for (slot, c) in solid.iter_mut().zip(color_px) {
+            let filled = if white_is_paper {
+                !is_paper_pixel(c, alpha_thresh, paper_luma_thresh)
+            } else {
+                c[3] >= alpha_thresh
+            };
+            if filled {
+                *slot = true;
+            }
+        }
+    }
+    detect_unfilled_gaps_grid(w, h, &solid, min_component_px)
+}
+
+/// Detects enclosed unfilled transparent pockets inside `line_surface` for Black-Light inspection.
+pub fn detect_unfilled_gaps(color_surface: Option<&Surface>, line_surface: &Surface, area: Rect) -> Vec<bool> {
+    detect_unfilled_gaps_with_threshold(color_surface, line_surface, area, 0.15, 1.0, 1)
+}
+
+/// Compact geometric & pixel signature of a filled cel region for consecutive-frame matching.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionSignature {
+    pub area: usize,
+    /// Inclusive bounding box `[x0, y0, x1, y1]` in document coordinates.
+    pub bbox: [i32; 4],
+    pub centroid: [f32; 2],
+    pub mask_rect: Rect,
+    pub compact_mask: Vec<bool>,
+}
+
+/// Outcome of matching a previous frame's `RegionSignature` in the next frame's lineart barrier.
+#[derive(Clone, Debug)]
+pub struct RegionMatchResult {
+    pub seed: Option<[i32; 2]>,
+    pub signature: Option<RegionSignature>,
+    pub full_mask: Vec<bool>,
+    pub score: f32,
+    pub touched_border: bool,
+    pub matched: bool,
+}
+
+/// Extracts a compact `RegionSignature` from a canvas-sized boolean `mask` over `area`.
+pub fn extract_region_signature(area: Rect, mask: &[bool]) -> Option<RegionSignature> {
+    let (w, h) = check_area(area)?;
+    if mask.len() != w * h {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    let mut area_px = 0usize;
+    let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if mask[row + x] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                area_px += 1;
+                sx += (area.x0 + x as i32) as f64;
+                sy += (area.y0 + y as i32) as f64;
+            }
+        }
+    }
+    if area_px == 0 {
+        return None;
+    }
+    let mw = x1 - x0 + 1;
+    let mh = y1 - y0 + 1;
+    let mut compact_mask = Vec::with_capacity(mw * mh);
+    for y in y0..=y1 {
+        let row = y * w;
+        compact_mask.extend_from_slice(&mask[row + x0..=row + x1]);
+    }
+    let mask_rect = Rect::new(area.x0 + x0 as i32, area.y0 + y0 as i32, area.x0 + x1 as i32 + 1, area.y0 + y1 as i32 + 1);
+    Some(RegionSignature {
+        area: area_px,
+        bbox: [mask_rect.x0, mask_rect.y0, mask_rect.x1 - 1, mask_rect.y1 - 1],
+        centroid: [(sx / area_px as f64) as f32, (sy / area_px as f64) as f32],
+        mask_rect,
+        compact_mask,
+    })
+}
+
+/// Computes exact pixel IoU between `prev` and a candidate full-canvas mask over `area`.
+pub fn mask_iou_with_signature(prev: &RegionSignature, area: Rect, cand_mask: &[bool], cand_bbox: [i32; 4], cand_area: usize) -> f32 {
+    if prev.area == 0 || cand_area == 0 {
+        return 0.0;
+    }
+    let ix0 = prev.bbox[0].max(cand_bbox[0]);
+    let iy0 = prev.bbox[1].max(cand_bbox[1]);
+    let ix1 = prev.bbox[2].min(cand_bbox[2]);
+    let iy1 = prev.bbox[3].min(cand_bbox[3]);
+    if ix0 > ix1 || iy0 > iy1 {
+        return 0.0;
+    }
+    let w = area.width() as usize;
+    let pw = prev.mask_rect.width() as usize;
+    let mut inter = 0usize;
+    for y in iy0..=iy1 {
+        let py = (y - prev.mask_rect.y0) as usize;
+        let cy = (y - area.y0) as usize;
+        for x in ix0..=ix1 {
+            let px = (x - prev.mask_rect.x0) as usize;
+            let cx = (x - area.x0) as usize;
+            if prev.compact_mask[py * pw + px] && cand_mask[cy * w + cx] {
+                inter += 1;
+            }
+        }
+    }
+    let union = prev.area + cand_area - inter;
+    if union == 0 { 0.0 } else { inter as f32 / union as f32 }
+}
+
+/// Writes `sig`'s compact mask pixels into `target`.
+pub fn write_signature_to_surface(target: &mut Surface, sig: &RegionSignature, rgba: [f32; 4]) -> usize {
+    write_mask_to_surface(target, sig.mask_rect, &sig.compact_mask, rgba)
+}
+
+fn rect_iou(a: [i32; 4], b: [i32; 4]) -> f32 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = a[2].min(b[2]);
+    let iy1 = a[3].min(b[3]);
+    if ix0 > ix1 || iy0 > iy1 {
+        return 0.0;
+    }
+    let inter = f64::from(ix1 - ix0 + 1) * f64::from(iy1 - iy0 + 1);
+    let area_a = f64::from(a[2] - a[0] + 1) * f64::from(a[3] - a[1] + 1);
+    let area_b = f64::from(b[2] - b[0] + 1) * f64::from(b[3] - b[1] + 1);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 { 0.0 } else { (inter / union) as f32 }
+}
+
+fn sig_iou_with_indices(prev: &RegionSignature, w: usize, area: Rect, indices: &[usize], cand_area: usize) -> f32 {
+    if prev.area == 0 || cand_area == 0 {
+        return 0.0;
+    }
+    let pw = prev.mask_rect.width() as usize;
+    let mut inter = 0usize;
+    for &idx in indices {
+        let gx = area.x0 + (idx % w) as i32;
+        let gy = area.y0 + (idx / w) as i32;
+        if prev.mask_rect.contains(gx, gy) {
+            let px = (gx - prev.mask_rect.x0) as usize;
+            let py = (gy - prev.mask_rect.y0) as usize;
+            if prev.compact_mask[py * pw + px] {
+                inter += 1;
+            }
+        }
+    }
+    let union = prev.area + cand_area - inter;
+    if union == 0 { 0.0 } else { inter as f32 / union as f32 }
+}
+
+struct CandRegion {
+    indices: Vec<usize>,
+    bbox: [i32; 4],
+    seed: [i32; 2],
+    score: f32,
+}
+
+fn score_candidate_region(
+    prev: &RegionSignature,
+    cand_area: usize,
+    cand_bbox: [i32; 4],
+    cand_centroid: [f32; 2],
+    iou: f32,
+    max_dist: f32,
+) -> Option<f32> {
+    let min_a = prev.area.min(cand_area) as f32;
+    let max_a = prev.area.max(cand_area) as f32;
+    let area_ratio = if max_a > 0.0 { min_a / max_a } else { 0.0 };
+    if prev.area >= 32 && area_ratio < 0.12 {
+        return None;
+    }
+    let bbox_iou = rect_iou(prev.bbox, cand_bbox);
+    let dist = (cand_centroid[0] - prev.centroid[0]).hypot(cand_centroid[1] - prev.centroid[1]);
+    let dist_score = (1.0 - dist / max_dist.max(1.0)).clamp(0.0, 1.0);
+    let pw = (prev.bbox[2] - prev.bbox[0] + 1).max(1) as f32;
+    let ph = (prev.bbox[3] - prev.bbox[1] + 1).max(1) as f32;
+    let cw = (cand_bbox[2] - cand_bbox[0] + 1).max(1) as f32;
+    let ch = (cand_bbox[3] - cand_bbox[1] + 1).max(1) as f32;
+    let p_asp = pw / ph;
+    let c_asp = cw / ch;
+    let aspect_sim = p_asp.min(c_asp) / p_asp.max(c_asp);
+
+    let score = if iou > 0.0 {
+        0.45 * iou + 0.25 * area_ratio + 0.15 * bbox_iou + 0.15 * dist_score
+    } else {
+        (0.45 * area_ratio + 0.35 * dist_score + 0.20 * aspect_sim) * 0.80
+    };
+    (score >= 0.30).then_some(score)
+}
+
+fn flood_component_at(w: usize, h: usize, area: Rect, barrier: &[bool], visited: &mut [bool], start: usize, q: &mut VecDeque<usize>) -> (Vec<usize>, bool, [i32; 4], [f32; 2]) {
+    let mut comp = Vec::new();
+    let mut touched_border = false;
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    visited[start] = true;
+    q.push_back(start);
+    while let Some(idx) = q.pop_front() {
+        comp.push(idx);
+        let lx = idx % w;
+        let ly = idx / w;
+        if lx == 0 || lx + 1 == w || ly == 0 || ly + 1 == h {
+            touched_border = true;
+        }
+        let gx = area.x0 + lx as i32;
+        let gy = area.y0 + ly as i32;
+        x0 = x0.min(gx);
+        y0 = y0.min(gy);
+        x1 = x1.max(gx);
+        y1 = y1.max(gy);
+        sx += f64::from(gx);
+        sy += f64::from(gy);
+        let nbs = [
+            (lx > 0).then(|| idx - 1),
+            (lx + 1 < w).then(|| idx + 1),
+            (ly > 0).then(|| idx - w),
+            (ly + 1 < h).then(|| idx + w),
+        ];
+        for nb in nbs.into_iter().flatten() {
+            if !barrier[nb] && !visited[nb] {
+                visited[nb] = true;
+                q.push_back(nb);
+            }
+        }
+    }
+    let n = comp.len().max(1) as f64;
+    (comp, touched_border, [x0, y0, x1, y1], [(sx / n) as f32, (sy / n) as f32])
+}
+
+fn pick_interior_seed(w: usize, area: Rect, indices: &[usize], centroid: [f32; 2]) -> [i32; 2] {
+    let mut best = [area.x0, area.y0];
+    let mut best_d2 = f32::MAX;
+    for &idx in indices {
+        let gx = area.x0 + (idx % w) as i32;
+        let gy = area.y0 + (idx / w) as i32;
+        let dx = gx as f32 - centroid[0];
+        let dy = gy as f32 - centroid[1];
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = [gx, gy];
+        }
+    }
+    best
+}
+
+fn build_compact_signature(area: Rect, indices: &[usize], bbox: [i32; 4], area_scale: usize) -> Option<RegionSignature> {
+    let pad = area_scale as i32;
+    let rx0 = (bbox[0] - pad).max(area.x0);
+    let ry0 = (bbox[1] - pad).max(area.y0);
+    let rx1 = (bbox[2] + 1 + pad).min(area.x1);
+    let ry1 = (bbox[3] + 1 + pad).min(area.y1);
+    let sub = Rect::new(rx0, ry0, rx1, ry1);
+    let (sw, sh) = check_area(sub)?;
+    let w = area.width() as usize;
+    let mut mask = vec![false; sw * sh];
+    for &idx in indices {
+        let gx = area.x0 + (idx % w) as i32;
+        let gy = area.y0 + (idx / w) as i32;
+        if sub.contains(gx, gy) {
+            let sx = (gx - sub.x0) as usize;
+            let sy = (gy - sub.y0) as usize;
+            mask[sy * sw + sx] = true;
+        }
+    }
+    let (scaled, _) = finalize_area_scale(sw, sh, mask, area_scale);
+    extract_region_signature(sub, &scaled)
+}
+
+fn search_roi(area: Rect, prev: &RegionSignature, predicted_seed: [i32; 2]) -> (usize, usize, usize, usize) {
+    let prev_w = (prev.bbox[2] - prev.bbox[0] + 1).max(1);
+    let prev_h = (prev.bbox[3] - prev.bbox[1] + 1).max(1);
+    let margin = (prev_w.max(prev_h) * 3 / 4).clamp(24, 180);
+    let gx0 = (prev.bbox[0] - margin).min(predicted_seed[0] - 24).max(area.x0);
+    let gy0 = (prev.bbox[1] - margin).min(predicted_seed[1] - 24).max(area.y0);
+    let gx1 = (prev.bbox[2] + margin).max(predicted_seed[0] + 24).min(area.x1 - 1);
+    let gy1 = (prev.bbox[3] + margin).max(predicted_seed[1] + 24).min(area.y1 - 1);
+    (
+        (gx0 - area.x0) as usize,
+        (gy0 - area.y0) as usize,
+        (gx1 - area.x0) as usize,
+        (gy1 - area.y0) as usize,
+    )
+}
+
+/// Matches the region most consistent with `prev` (Area + BBox + IoU) inside a precomputed barrier.
+pub fn match_region_in_barrier(
+    orig_barrier: &[bool],
+    area: Rect,
+    prev: &RegionSignature,
+    predicted_seed: [i32; 2],
+    opts: SmartFillOptions,
+) -> RegionMatchResult {
+    let empty = RegionMatchResult { seed: None, signature: None, full_mask: Vec::new(), score: 0.0, touched_border: false, matched: false };
+    let Some((w, h)) = check_area(area) else {
+        return empty;
+    };
+    if orig_barrier.len() != w * h || prev.area == 0 {
+        return empty;
+    }
+    let gap_r = opts.gap_radius.min(MAX_GAP_RADIUS);
+    let area_scale = opts.area_scale.min(MAX_AREA_SCALE) as usize;
+    let barrier = build_bridged_barrier(w, h, area, orig_barrier, gap_r);
+    let (rx0, ry0, rx1, ry1) = search_roi(area, prev, predicted_seed);
+    let max_dist = ((rx1 - rx0 + 1) as f32).hypot((ry1 - ry0 + 1) as f32).max(32.0);
+    let min_noise = if prev.area < 16 { 1 } else { 4 };
+
+    let mut visited = vec![false; w * h];
+    let mut q = VecDeque::new();
+    let mut best: Option<CandRegion> = None;
+    let mut seed_leaked = false;
+
+    let mut try_start = |start: usize, is_pred: bool| {
+        if barrier[start] || visited[start] {
+            return;
+        }
+        let (comp, touched_border, bbox, centroid) = flood_component_at(w, h, area, &barrier, &mut visited, start, &mut q);
+        if touched_border {
+            if is_pred {
+                seed_leaked = true;
+            }
+            return;
+        }
+        if comp.len() < min_noise {
+            return;
+        }
+        let iou = sig_iou_with_indices(prev, w, area, &comp, comp.len());
+        let Some(score) = score_candidate_region(prev, comp.len(), bbox, centroid, iou, max_dist) else {
+            return;
+        };
+        if best.as_ref().is_none_or(|b| score > b.score) {
+            let seed = pick_interior_seed(w, area, &comp, centroid);
+            best = Some(CandRegion { indices: comp, bbox, seed, score });
+        }
+    };
+
+    if area.contains(predicted_seed[0], predicted_seed[1]) {
+        let sx = (predicted_seed[0] - area.x0) as usize;
+        let sy = (predicted_seed[1] - area.y0) as usize;
+        try_start(sy * w + sx, true);
+    }
+    for y in ry0..=ry1 {
+        let row = y * w;
+        for x in rx0..=rx1 {
+            try_start(row + x, false);
+        }
+    }
+
+    let Some(win) = best else {
+        return RegionMatchResult { touched_border: seed_leaked, ..empty };
+    };
+    let sig = build_compact_signature(area, &win.indices, win.bbox, area_scale);
+    RegionMatchResult {
+        seed: Some(win.seed),
+        signature: sig,
+        full_mask: Vec::new(),
+        score: win.score,
+        touched_border: false,
+        matched: true,
+    }
 }
 
 #[cfg(test)]
@@ -942,5 +1404,70 @@ mod tests {
         let res = polygon_mask(area, &lasso);
         assert_eq!(res.pixel_count, 64);
         assert!(!res.touched_border);
+    }
+
+    #[test]
+    fn region_matching_tracks_shifted_box_when_linear_seed_misses() {
+        let area = Rect::new(0, 0, 48, 48);
+        let mut s0 = Surface::new(PixelFormat::RGBA8);
+        let mut s1 = Surface::new(PixelFormat::RGBA8);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        for x in 6..=14 {
+            s0.write_pixel(x, 6, &black);
+            s0.write_pixel(x, 14, &black);
+        }
+        for y in 6..=14 {
+            s0.write_pixel(6, y, &black);
+            s0.write_pixel(14, y, &black);
+        }
+        for x in 16..=24 {
+            s1.write_pixel(x, 16, &black);
+            s1.write_pixel(x, 24, &black);
+        }
+        for y in 16..=24 {
+            s1.write_pixel(16, y, &black);
+            s1.write_pixel(24, y, &black);
+        }
+        let target = Surface::new(PixelFormat::RGBA8);
+        let opts = SmartFillOptions { gap_radius: 1, area_scale: 0, ..Default::default() };
+        let m0 = smart_bucket_mask(Some(&s0), &target, area, 10, 10, opts);
+        let sig0 = extract_region_signature(area, &m0.mask).unwrap();
+        let barrier1 = combined_line_barrier(&[&s1], area, opts.line_alpha_threshold);
+        let matched = match_region_in_barrier(&barrier1, area, &sig0, [10, 10], opts);
+        assert!(matched.matched);
+        let sig1 = matched.signature.unwrap();
+        assert_eq!(sig1.area, sig0.area);
+        assert!(sig1.centroid[0] > 18.0 && sig1.centroid[1] > 18.0);
+    }
+
+    #[test]
+    fn black_light_threshold_treats_opaque_white_as_paper_and_filters_speckles() {
+        let area = Rect::new(0, 0, 16, 16);
+        let mut line = Surface::new(PixelFormat::RGBA8);
+        let white = [1.0f32, 1.0, 1.0, 1.0];
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        for y in 0..16 {
+            for x in 0..16 {
+                line.write_pixel(x, y, &white);
+            }
+        }
+        for x in 4..=12 {
+            line.write_pixel(x, 4, &black);
+            line.write_pixel(x, 12, &black);
+        }
+        for y in 4..=12 {
+            line.write_pixel(4, y, &black);
+            line.write_pixel(12, y, &black);
+        }
+        // 1px isolated hollow speckle outside should be suppressed when min_component_px=2
+        line.write_pixel(1, 1, &black);
+        line.write_pixel(2, 0, &black);
+        line.write_pixel(2, 2, &black);
+        line.write_pixel(3, 1, &black);
+
+        let gaps = detect_unfilled_gaps_with_threshold(None, &line, area, 0.15, 0.90, 2);
+        assert!(gaps[8 * 16 + 8], "enclosed white interior must register as unfilled gap");
+        assert!(!gaps[0], "outer white paper must not register as gap");
+        assert!(!gaps[16 + 2], "1px speckle must be suppressed");
     }
 }

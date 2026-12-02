@@ -1,7 +1,9 @@
 //! Recorded Replace Color samples are a Lab box, not a single RGB colour.
-use craft_cms::{Builtin, TransformOptions};
+use std::sync::Arc;
+
+use craft_cms::{Builtin, Transform, TransformOptions};
 use photocraft_algo::{selection, tone};
-use photocraft_doc::{PixelFormat, SampleType};
+use photocraft_doc::{Document, PixelFormat, SampleType};
 use photocraft_geom::{Rect, TileCoord};
 use photocraft_raster::Surface;
 use serde_json::Value;
@@ -173,6 +175,152 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Option<Value>> {
         Ok(Value::Null)
     })
     .map(Some)
+}
+
+/// Reusable Lab color-range matcher that directly replaces matched pixels with `target_rgb`.
+pub(crate) struct DirectLabReplacer {
+    format: PixelFormat,
+    transform: Arc<Transform>,
+    range: selection::LabRange,
+    fuzz: f32,
+    target_rgb: [f32; 3],
+}
+
+impl DirectLabReplacer {
+    pub(crate) fn new(
+        cmd: &str,
+        doc: &Document,
+        format: PixelFormat,
+        source_rgb: [f32; 3],
+        target_rgb: [f32; 3],
+        tolerance: f32,
+    ) -> Result<Self> {
+        if format.mode != doc.mode {
+            return Err(bad(cmd, "pixel layout does not match the document profile"));
+        }
+        let transform = craft_cms::cached(&crate::color_cmds::document_profile(doc), Builtin::LabD50.profile(), TransformOptions::default())
+            .map_err(|e| bad(cmd, format!("Lab colour transform: {e}")))?;
+        if transform.inputs() != format.mode.color_channels()
+            || transform.outputs() != 3
+            || format.channels() != transform.inputs() + usize::from(format.alpha)
+        {
+            return Err(bad(cmd, "unsupported Lab colour-transform layout"));
+        }
+        let src_native = photocraft_raster::from_rgba(&format, [source_rgb[0], source_rgb[1], source_rgb[2], 1.0]);
+        let mut src_lab_buf = [[0.0f32, 0.0, 0.0, 1.0]];
+        transform
+            .convert_f32(&src_native, format.channels(), src_lab_buf.as_flattened_mut(), 4, true)
+            .map_err(crate::color_cmds::cms_err)?;
+        let src_lab = [
+            src_lab_buf[0][0] * 100.0,
+            src_lab_buf[0][1] * 255.0 - 128.0,
+            src_lab_buf[0][2] * 255.0 - 128.0,
+        ];
+        let mut range = selection::LabRange { lo: src_lab, hi: src_lab };
+        if format.sample == SampleType::U8 {
+            range.lo = selection::quantize_lab8(range.lo);
+            range.hi = selection::quantize_lab8(range.hi);
+        }
+        Ok(Self {
+            format,
+            transform,
+            range,
+            fuzz: tolerance.clamp(0.0, 200.0),
+            target_rgb,
+        })
+    }
+
+    fn coverage(&self, sample: &[f32; 4]) -> f32 {
+        if sample[3].is_nan() || sample[3] <= 0.0 {
+            return 0.0;
+        }
+        let value = [sample[0] * 100.0, sample[1] * 255.0 - 128.0, sample[2] * 255.0 - 128.0];
+        if self.format.sample == SampleType::U8 {
+            selection::lab_range_coverage_8bit(selection::quantize_lab8(value), &self.range, self.fuzz)
+        } else {
+            selection::lab_range_coverage(value, &self.range, self.fuzz)
+        }
+    }
+
+    fn replace_pixel(&self, pixel: &mut [f32], sample: &[f32; 4]) -> bool {
+        let cov = self.coverage(sample);
+        if cov <= 0.0 {
+            return false;
+        }
+        let orig = photocraft_raster::to_rgba(&self.format, pixel);
+        if orig[3] <= 0.0 {
+            return false;
+        }
+        let next = [
+            (orig[0] * (1.0 - cov) + self.target_rgb[0] * cov).clamp(0.0, 1.0),
+            (orig[1] * (1.0 - cov) + self.target_rgb[1] * cov).clamp(0.0, 1.0),
+            (orig[2] * (1.0 - cov) + self.target_rgb[2] * cov).clamp(0.0, 1.0),
+            orig[3],
+        ];
+        if next == orig {
+            return false;
+        }
+        photocraft_raster::from_rgba_into(&self.format, next, pixel);
+        true
+    }
+
+    pub(crate) fn apply_to_surface(&self, surface: &mut Surface, canvas: Rect) -> Result<usize> {
+        let format = surface.format();
+        if format != self.format {
+            return Ok(0);
+        }
+        let transparent_default = format.alpha && surface.default_pixel().last().is_some_and(|a| a.is_nan() || *a <= 0.0);
+        let content = surface.content_bounds();
+        let bounds = if transparent_default { content } else { content.union(&canvas) };
+        if bounds.is_empty() {
+            return Ok(0);
+        }
+        let mut default = surface.default_pixel();
+        let mut default_lab = [[0.0f32, 0.0, 0.0, 1.0]];
+        self.transform
+            .convert_f32(&default, format.channels(), default_lab.as_flattened_mut(), 4, true)
+            .map_err(crate::color_cmds::cms_err)?;
+        let default_changes = self.replace_pixel(&mut default, &default_lab[0]);
+        let tiles = work_tiles(surface, None, bounds, default_changes)?;
+
+        let mut total_changed = 0usize;
+        let ch = format.channels();
+        let mut process_tile = |tile: TileCoord| -> Result<()> {
+            let rect = tile.rect().intersect(&bounds);
+            if rect.is_empty() {
+                return Ok(());
+            }
+            let mut raw = crate::allocation::read_region(surface, rect, "Replace Color Range")?;
+            let mut lab = crate::allocation::filled(raw.len() / ch, [0.0, 0.0, 0.0, 1.0], "Replace Color Range")?;
+            self.transform
+                .convert_f32(&raw, ch, lab.as_flattened_mut(), 4, true)
+                .map_err(crate::color_cmds::cms_err)?;
+            let mut tile_changed = 0usize;
+            for (pixel, sample) in raw.chunks_exact_mut(ch).zip(&lab) {
+                if self.replace_pixel(pixel, sample) {
+                    tile_changed += 1;
+                }
+            }
+            if tile_changed > 0 {
+                surface
+                    .try_write_region(rect, &raw)
+                    .map_err(|e| crate::allocation::error("Replace Color Range", &e.to_string()))?;
+                total_changed += tile_changed;
+            }
+            Ok(())
+        };
+
+        if let Some(tiles) = tiles {
+            for tile in tiles {
+                process_tile(tile)?;
+            }
+        } else {
+            for tile in bounds.tiles() {
+                process_tile(tile)?;
+            }
+        }
+        Ok(total_changed)
+    }
 }
 
 #[cfg(test)]

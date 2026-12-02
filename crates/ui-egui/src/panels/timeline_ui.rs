@@ -3169,8 +3169,16 @@ fn render_timeline_contents(
                     .active()
                     .and_then(|st| st.active_layer.and_then(|lid| st.doc.layer(lid)))
                     .is_some_and(crate::panels::timeline_anim_tools::is_cleanup_layer);
+                let selected_frame_count = app.ui.timeline.selected_frames.len();
                 crate::panels::timeline_anim_tools::cleanup_toolbar_button(ui, t, active_cleanup, &mut anim_out);
-                crate::panels::timeline_anim_tools::color_suite_toolbar_dropdown(ui, t, doc_ref, &app.ui.timeline.anim_color, &mut anim_out);
+                crate::panels::timeline_anim_tools::color_suite_toolbar_dropdown(
+                    ui,
+                    t,
+                    doc_ref,
+                    &app.ui.timeline.anim_color,
+                    selected_frame_count,
+                    &mut anim_out,
+                );
                 crate::panels::timeline_anim_tools::inspector_toolbar_dropdown(ui, t, tl, &app.ui.timeline.guides, &mut anim_out);
                 if anim_out.stop {
                     collected.stop_play = true;

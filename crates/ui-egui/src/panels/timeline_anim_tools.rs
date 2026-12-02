@@ -3,9 +3,11 @@
 //! - Animator Coloring Suite (`animation.fill.*`: Smart Bucket, Enclose & Fill, Range Fill, Swatches)
 //! - Motion Guides & View Inspector (Silhouette, Black-Light Gaps, Spacing Arc, Arc Tracker Pins, Hold-to-Flip `Alt+Q`)
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Key, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use photocraft_algo::anim_fill::RegionSignature;
 use photocraft_doc::{BlendMode, Document, Effect, Layer, Timeline};
 use serde_json::{Value, json};
 
@@ -27,6 +29,22 @@ fn default_expand() -> u8 {
 
 fn default_steps() -> u8 {
     8
+}
+
+fn default_replace_src() -> [u8; 3] {
+    [255, 64, 32]
+}
+
+fn default_replace_dst() -> [u8; 3] {
+    [32, 160, 255]
+}
+
+fn default_replace_tol() -> u8 {
+    40
+}
+
+fn default_inspector_sensitivity() -> u8 {
+    50
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -72,6 +90,22 @@ impl FillLineSource {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangePreviewEntry {
+    pub seed: Option<[i32; 2]>,
+    pub signature: Option<RegionSignature>,
+    pub score: f32,
+    pub leaked: bool,
+    pub manual: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeFillPreview {
+    pub from: usize,
+    pub to: usize,
+    pub entries: BTreeMap<usize, RangePreviewEntry>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnimColorUiState {
     #[serde(default)]
@@ -89,6 +123,14 @@ pub struct AnimColorUiState {
     #[serde(default = "default_true")]
     pub fill_tiny_gaps: bool,
     #[serde(default)]
+    pub auto_next: bool,
+    #[serde(default = "default_replace_src")]
+    pub replace_src: [u8; 3],
+    #[serde(default = "default_replace_dst")]
+    pub replace_dst: [u8; 3],
+    #[serde(default = "default_replace_tol")]
+    pub replace_tolerance: u8,
+    #[serde(default)]
     pub line_layer_id: Option<u64>,
     #[serde(default)]
     pub swatches: Vec<String>,
@@ -102,6 +144,10 @@ pub struct AnimColorUiState {
     pub range_start: Option<(usize, [f64; 2])>,
     #[serde(default, skip)]
     pub range_end: Option<(usize, [f64; 2])>,
+    #[serde(default, skip)]
+    pub range_overrides: BTreeMap<usize, [i32; 2]>,
+    #[serde(default, skip)]
+    pub range_preview: Option<RangeFillPreview>,
 }
 
 impl Default for AnimColorUiState {
@@ -114,6 +160,10 @@ impl Default for AnimColorUiState {
             gap_radius: default_gap(),
             area_scale: default_expand(),
             fill_tiny_gaps: true,
+            auto_next: false,
+            replace_src: default_replace_src(),
+            replace_dst: default_replace_dst(),
+            replace_tolerance: default_replace_tol(),
             line_layer_id: None,
             swatches: Vec::new(),
             lasso_pts: Vec::new(),
@@ -121,6 +171,8 @@ impl Default for AnimColorUiState {
             hover_doc_pos: None,
             range_start: None,
             range_end: None,
+            range_overrides: BTreeMap::new(),
+            range_preview: None,
         }
     }
 }
@@ -153,6 +205,8 @@ pub struct SpacingArcState {
     pub pts_initialized: bool,
     #[serde(default, skip)]
     pub drag_handle: Option<u8>,
+    #[serde(default, skip)]
+    pub hover_handle: Option<u8>,
 }
 
 impl Default for SpacingArcState {
@@ -167,6 +221,7 @@ impl Default for SpacingArcState {
             p1: [0.0, 0.0],
             pts_initialized: false,
             drag_handle: None,
+            hover_handle: None,
         }
     }
 }
@@ -177,10 +232,12 @@ pub struct ArcPin {
     pub pos: [f32; 2],
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnimGuidesUiState {
     #[serde(default)]
     pub inspector: CanvasInspectorMode,
+    #[serde(default = "default_inspector_sensitivity")]
+    pub inspector_sensitivity: u8,
     #[serde(default)]
     pub arc: SpacingArcState,
     #[serde(default)]
@@ -195,6 +252,21 @@ pub struct AnimGuidesUiState {
     pub hold_flip_last_step: f64,
 }
 
+impl Default for AnimGuidesUiState {
+    fn default() -> Self {
+        Self {
+            inspector: CanvasInspectorMode::Off,
+            inspector_sensitivity: default_inspector_sensitivity(),
+            arc: SpacingArcState::default(),
+            track_pins_enabled: false,
+            track_pins: Vec::new(),
+            hold_flip_active: false,
+            hold_flip_frame: None,
+            hold_flip_last_step: 0.0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AnimToolsCollect {
     pub actions: Vec<(&'static str, Value)>,
@@ -206,10 +278,20 @@ pub(crate) struct AnimToolsCollect {
     pub set_gap_radius: Option<u8>,
     pub set_area_scale: Option<u8>,
     pub set_fill_tiny_gaps: Option<bool>,
+    pub set_auto_next: Option<bool>,
+    pub set_replace_src: Option<[u8; 3]>,
+    pub set_replace_dst: Option<[u8; 3]>,
+    pub set_replace_tolerance: Option<u8>,
+    pub pick_replace_src_fg: bool,
+    pub pick_replace_dst_fg: bool,
+    pub run_replace_color_range: bool,
     pub set_line_layer: Option<Option<u64>>,
+    pub preview_range: bool,
+    pub commit_range: bool,
     pub clear_range: bool,
     pub extract_swatches: bool,
     pub set_inspector: Option<CanvasInspectorMode>,
+    pub set_inspector_sensitivity: Option<u8>,
     pub set_arc_enabled: Option<bool>,
     pub set_arc_steps: Option<u8>,
     pub set_arc_ease_in: Option<bool>,
@@ -374,33 +456,103 @@ fn range_fill_controls(ui: &mut egui::Ui, t: &Tokens, state: &AnimColorUiState, 
     ui.separator();
     let a_txt = state.range_start.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
     let b_txt = state.range_end.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
+    let ready = state.range_start.is_some() && state.range_end.is_some();
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("A: {a_txt}  B: {b_txt}")).monospace().color(t.text_dim));
-        let ready = state.range_start.zip(state.range_end);
-        if ui.add_enabled(ready.is_some(), egui::Button::new(tl!("Fill Range"))).clicked()
-            && let Some(((f0, p0), (f1, p1))) = ready
-        {
-            let mut params = json!({
-                "x0": p0[0], "y0": p0[1],
-                "x1": p1[0], "y1": p1[1],
-                "fromFrame": f0, "toFrame": f1,
-                "gapRadius": state.gap_radius,
-                "areaScale": state.area_scale,
-                "lineSource": state.line_source.as_param()
-            });
-            if state.line_source == FillLineSource::RefLayer
-                && let Some(lid) = state.line_layer_id
-            {
-                params["lineLayer"] = json!(lid);
-            }
-            out.stop = true;
-            out.actions.push(("animation.fill.multiFrame", params));
-            out.clear_range = true;
+        if ui.add_enabled(ready, egui::Button::new(tl!("Preview"))).clicked() {
+            out.preview_range = true;
         }
-        if (state.range_start.is_some() || state.range_end.is_some()) && ui.small_button(tl!("Clear")).clicked() {
+        if ui.add_enabled(ready, egui::Button::new(tl!("Apply Range"))).clicked() {
+            out.stop = true;
+            out.commit_range = true;
+        }
+        if (state.range_start.is_some() || state.range_end.is_some() || state.range_preview.is_some())
+            && ui.small_button(tl!("Clear")).clicked()
+        {
             out.clear_range = true;
         }
     });
+    if let Some(prev) = &state.range_preview {
+        let total = prev.entries.len();
+        let matched = prev.entries.values().filter(|e| e.signature.is_some()).count();
+        let leaked = prev.entries.values().filter(|e| e.leaked).count();
+        let summary = if leaked > 0 {
+            format!("Matched {matched}/{total} ({leaked} leaked). Click canvas on frame to fix.")
+        } else {
+            format!("Matched {matched}/{total}. Click canvas on any frame in range to fix.")
+        };
+        ui.weak(summary);
+    }
+}
+
+fn replace_color_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    doc: Option<&Document>,
+    state: &AnimColorUiState,
+    selected_frame_count: usize,
+    out: &mut AnimToolsCollect,
+) {
+    if doc.is_none() {
+        return;
+    }
+    ui.separator();
+    ui.label(RichText::new(tl!("Replace Color on Range")).color(t.text_dim));
+    ui.horizontal(|ui| {
+        ui.label(tl!("A:"));
+        let mut src = state.replace_src;
+        if crate::widgets::color_edit_button_srgb(ui, &mut src, tl!("Source Color A")).changed() {
+            out.set_replace_src = Some(src);
+        }
+        if ui
+            .small_button(tl!("A<-FG"))
+            .on_hover_text(tl!("Sample Source A from Foreground"))
+            .clicked()
+        {
+            out.pick_replace_src_fg = true;
+        }
+        ui.label("-> B:");
+        let mut dst = state.replace_dst;
+        if crate::widgets::color_edit_button_srgb(ui, &mut dst, tl!("Target Color B")).changed() {
+            out.set_replace_dst = Some(dst);
+        }
+        if ui
+            .small_button(tl!("B<-FG"))
+            .on_hover_text(tl!("Sample Target B from Foreground"))
+            .clicked()
+        {
+            out.pick_replace_dst_fg = true;
+        }
+    });
+    let mut tol = state.replace_tolerance;
+    if ui.add(egui::Slider::new(&mut tol, 0..=200).text(tl!("Tolerance"))).changed() {
+        out.set_replace_tolerance = Some(tol);
+    }
+    let btn_label = if selected_frame_count > 1 {
+        format!("Replace Color ({selected_frame_count} Frames)")
+    } else {
+        tl!("Replace Color (All Frames)").to_string()
+    };
+    if ui.button(btn_label).clicked() {
+        out.stop = true;
+        out.run_replace_color_range = true;
+    }
+}
+
+fn auto_next_checkbox(ui: &mut egui::Ui, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
+    let eligible = state.mode == AnimColorMode::SmartBucket
+        || (state.mode == AnimColorMode::EncloseFill && state.enclose_mode != EncloseSubMode::FreehandErase);
+    if !eligible {
+        return;
+    }
+    let mut auto_next = state.auto_next;
+    if ui
+        .checkbox(&mut auto_next, tl!("Auto-Next Drawing"))
+        .on_hover_text(tl!("Automatically advance playhead to next drawing after fill, skipping Holds"))
+        .changed()
+    {
+        out.set_auto_next = Some(auto_next);
+    }
 }
 
 fn swatch_strip(ui: &mut egui::Ui, t: &Tokens, swatches: &[String], out: &mut AnimToolsCollect) {
@@ -433,19 +585,21 @@ pub(crate) fn color_suite_toolbar_dropdown(
     t: &Tokens,
     doc: Option<&Document>,
     state: &AnimColorUiState,
+    selected_frame_count: usize,
     out: &mut AnimToolsCollect,
 ) {
     let active = state.mode != AnimColorMode::Off;
-    let tip = tl!("Animator Coloring Suite: Smart Gap-Closing Bucket, Enclose & Fill, Range Fill, and Swatches");
+    let tip = tl!("Animator Coloring Suite: Smart Gap-Closing Bucket, Enclose & Fill, Range Fill, Replace Color, and Swatches");
     let resp = compact_dropdown_chrome(ui, t, "paint-bucket", active, tip, tl!("Animator Coloring"));
 
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(276.0);
+        ui.set_min_width(284.0);
         color_mode_pills(ui, state.mode, out);
         if state.mode == AnimColorMode::EncloseFill {
             enclose_mode_pills(ui, state.enclose_mode, out);
         }
         ui.weak(tl!(color_mode_hint(state)));
+        auto_next_checkbox(ui, state, out);
 
         let uses_lineart = state.mode != AnimColorMode::EncloseFill || state.enclose_mode == EncloseSubMode::EncloseLineart;
         if uses_lineart {
@@ -476,6 +630,7 @@ pub(crate) fn color_suite_toolbar_dropdown(
         if state.mode == AnimColorMode::RangeFill {
             range_fill_controls(ui, t, state, out);
         }
+        replace_color_section(ui, t, doc, state, selected_frame_count, out);
         ui.separator();
         swatch_strip(ui, t, &state.swatches, out);
     });
@@ -500,6 +655,12 @@ pub(crate) fn inspector_toolbar_dropdown(ui: &mut egui::Ui, t: &Tokens, tl: &Tim
                 }
             }
         });
+        if guides.inspector != CanvasInspectorMode::Off {
+            let mut sens = guides.inspector_sensitivity;
+            if ui.add(egui::Slider::new(&mut sens, 0..=100).text(tl!("Sensitivity"))).changed() {
+                out.set_inspector_sensitivity = Some(sens);
+            }
+        }
         ui.separator();
 
         let mut arc_on = guides.arc.enabled;
@@ -554,6 +715,8 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
         if m != AnimColorMode::RangeFill {
             ac.range_start = None;
             ac.range_end = None;
+            ac.range_overrides.clear();
+            ac.range_preview = None;
         }
     }
     if let Some(em) = c.set_enclose_mode {
@@ -563,25 +726,43 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     }
     if let Some(src) = c.set_line_source {
         ac.line_source = src;
+        ac.range_preview = None;
     }
     if let Some(gp) = c.set_gap_preview {
         ac.gap_preview = gp;
     }
     if let Some(g) = c.set_gap_radius {
         ac.gap_radius = g.min(15);
+        ac.range_preview = None;
     }
     if let Some(s) = c.set_area_scale {
         ac.area_scale = s.min(3);
+        ac.range_preview = None;
     }
     if let Some(b) = c.set_fill_tiny_gaps {
         ac.fill_tiny_gaps = b;
     }
+    if let Some(b) = c.set_auto_next {
+        ac.auto_next = b;
+    }
+    if let Some(src) = c.set_replace_src {
+        ac.replace_src = src;
+    }
+    if let Some(dst) = c.set_replace_dst {
+        ac.replace_dst = dst;
+    }
+    if let Some(tol) = c.set_replace_tolerance {
+        ac.replace_tolerance = tol.min(200);
+    }
     if let Some(lid) = c.set_line_layer {
         ac.line_layer_id = lid;
+        ac.range_preview = None;
     }
     if c.clear_range {
         ac.range_start = None;
         ac.range_end = None;
+        ac.range_overrides.clear();
+        ac.range_preview = None;
     }
 }
 
@@ -590,8 +771,15 @@ fn apply_guides_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     if let Some(m) = c.set_inspector {
         g.inspector = m;
     }
+    if let Some(s) = c.set_inspector_sensitivity {
+        g.inspector_sensitivity = s.min(100);
+    }
     if let Some(b) = c.set_arc_enabled {
         g.arc.enabled = b;
+        if !b {
+            g.arc.drag_handle = None;
+            g.arc.hover_handle = None;
+        }
     }
     if let Some(s) = c.set_arc_steps {
         g.arc.steps = s.clamp(3, 24);
@@ -604,6 +792,8 @@ fn apply_guides_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     }
     if c.reset_arc {
         g.arc.pts_initialized = false;
+        g.arc.drag_handle = None;
+        g.arc.hover_handle = None;
     }
     if let Some(b) = c.set_track_pins_enabled {
         g.track_pins_enabled = b;
@@ -613,10 +803,91 @@ fn apply_guides_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     }
 }
 
+fn fg_to_srgb_u8(fg: [f32; 4]) -> [u8; 3] {
+    [
+        (fg[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (fg[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (fg[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn commit_range_fill_action(app: &mut PhotocraftApp) {
+    let ac = &app.ui.timeline.anim_color;
+    let Some(((f0, p0), (f1, p1))) = ac.range_start.zip(ac.range_end) else {
+        return;
+    };
+    let ((from, pa), (to, pb)) = if f0 <= f1 { ((f0, p0), (f1, p1)) } else { ((f1, p1), (f0, p0)) };
+    let overrides: Vec<Value> = ac
+        .range_overrides
+        .iter()
+        .filter(|&(&f, _)| (from..=to).contains(&f))
+        .map(|(&f, &[x, y])| json!({ "frame": f, "x": x, "y": y }))
+        .collect();
+    let mut params = json!({
+        "x0": pa[0], "y0": pa[1],
+        "x1": pb[0], "y1": pb[1],
+        "fromFrame": from, "toFrame": to,
+        "gapRadius": ac.gap_radius,
+        "areaScale": ac.area_scale,
+        "lineSource": ac.line_source.as_param()
+    });
+    if !overrides.is_empty() {
+        params["overrides"] = json!(overrides);
+    }
+    if ac.line_source == FillLineSource::RefLayer
+        && let Some(lid) = ac.line_layer_id
+    {
+        params["lineLayer"] = json!(lid);
+    }
+    if let Err(e) = app.run("animation.fill.multiFrame", params) {
+        app.ui.status = e.to_string();
+    } else {
+        app.ui.timeline.anim_color.range_start = None;
+        app.ui.timeline.anim_color.range_end = None;
+        app.ui.timeline.anim_color.range_overrides.clear();
+        app.ui.timeline.anim_color.range_preview = None;
+    }
+}
+
+fn run_replace_color_range_action(app: &mut PhotocraftApp) {
+    let ac = &app.ui.timeline.anim_color;
+    let src_hex = format!("#{:02x}{:02x}{:02x}", ac.replace_src[0], ac.replace_src[1], ac.replace_src[2]);
+    let dst_hex = format!("#{:02x}{:02x}{:02x}", ac.replace_dst[0], ac.replace_dst[1], ac.replace_dst[2]);
+    let tol = f64::from(ac.replace_tolerance);
+    let active_id = app.session.active().and_then(|st| st.active_layer);
+    let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
+    let mut params = json!({
+        "sourceColor": src_hex,
+        "targetColor": dst_hex,
+        "tolerance": tol,
+    });
+    if selected_frames.len() > 1 {
+        params["frames"] = json!(selected_frames);
+    }
+    if let Err(e) = app.run("animation.fill.replaceColorRange", params) {
+        app.ui.status = e.to_string();
+    }
+}
+
 pub(crate) fn apply_anim_tools_collect(app: &mut PhotocraftApp, c: AnimToolsCollect) {
     apply_color_collect(app, &c);
     apply_guides_collect(app, &c);
 
+    if c.pick_replace_src_fg {
+        app.ui.timeline.anim_color.replace_src = fg_to_srgb_u8(app.session.tools.foreground);
+    }
+    if c.pick_replace_dst_fg {
+        app.ui.timeline.anim_color.replace_dst = fg_to_srgb_u8(app.session.tools.foreground);
+    }
+    if c.preview_range {
+        crate::canvas::anim_inspect_overlay::recompute_range_preview(app);
+    }
+    if c.commit_range {
+        commit_range_fill_action(app);
+    }
+    if c.run_replace_color_range {
+        run_replace_color_range_action(app);
+    }
     if c.pin_current
         && let Some(st) = app.session.active()
         && let Some(tl) = &st.doc.timeline

@@ -1036,71 +1036,78 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
         buttons.dragged = false;
         buttons.stopped = false;
     }
-    // The Crop tool's frame is edited from the press (before egui's drag threshold), so the
-    // pixels past the canvas show at once, as in Photoshop.
-    if tool == Tool::Crop
+    let arc_owns = !input.hand_pan
+        && !input.space_hand
         && !input.menu_dismiss_press
-        && response.is_pointer_button_down_on()
-        && ui.input(|i| i.pointer.primary_down())
-        && crate::crop_ui::press(app)
-    {
-        ctx.request_repaint();
-    }
-    // Capture intent at the press, before egui's drag threshold or click replay on release:
-    // Type transforms keep Command; selections keep Add/Subtract if Shift/Alt is released.
-    let capture_press =
-        tool.is_type() || matches!(tool, Tool::RectMarquee | Tool::EllipseMarquee | Tool::SingleRowMarquee | Tool::SingleColumnMarquee | Tool::ObjectSelection);
-    let tool_press = egui::Id::unique(("tool-pointer-press-modifiers", idx));
-    // Read from the raw events, so a dialog's modal layer doesn't block it: gated here, or a ⌘-press
-    // under a dialog would start a type transform (#12896).
-    if capture_press
         && !under_dialog
-        && !input.menu_dismiss_press
-        && let Some((p, press_mods)) = ui.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } if rect.contains(*pos) => Some((*pos, *modifiers)),
-                _ => None,
-            })
-        })
-    {
-        let press_mods = crate::workspace_ui::sticky_mods(app, press_mods);
-        ctx.data_mut(|d| d.insert_temp(tool_press, press_mods));
-        if tool.is_type() && press_mods.command && app.ui.text_edit.is_some() {
-            let d = xf.to_doc(p);
-            tool_input::tool_event_with_view(
-                app,
-                ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() },
-                press_mods,
-                Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
-            );
+        && crate::canvas::anim_inspect_overlay::handle_arc_priority_input(app, ctx, response, rect, xf);
+    if !arc_owns {
+        // The Crop tool's frame is edited from the press (before egui's drag threshold), so the
+        // pixels past the canvas show at once, as in Photoshop.
+        if tool == Tool::Crop
+            && !input.menu_dismiss_press
+            && response.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_down())
+            && crate::crop_ui::press(app)
+        {
+            ctx.request_repaint();
         }
-    }
+        // Capture intent at the press, before egui's drag threshold or click replay on release:
+        // Type transforms keep Command; selections keep Add/Subtract if Shift/Alt is released.
+        let capture_press =
+            tool.is_type() || matches!(tool, Tool::RectMarquee | Tool::EllipseMarquee | Tool::SingleRowMarquee | Tool::SingleColumnMarquee | Tool::ObjectSelection);
+        let tool_press = egui::Id::unique(("tool-pointer-press-modifiers", idx));
+        // Read from the raw events, so a dialog's modal layer doesn't block it: gated here, or a ⌘-press
+        // under a dialog would start a type transform (#12896).
+        if capture_press
+            && !under_dialog
+            && !input.menu_dismiss_press
+            && let Some((p, press_mods)) = ui.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } if rect.contains(*pos) => Some((*pos, *modifiers)),
+                    _ => None,
+                })
+            })
+        {
+            let press_mods = crate::workspace_ui::sticky_mods(app, press_mods);
+            ctx.data_mut(|d| d.insert_temp(tool_press, press_mods));
+            if tool.is_type() && press_mods.command && app.ui.text_edit.is_some() {
+                let d = xf.to_doc(p);
+                tool_input::tool_event_with_view(
+                    app,
+                    ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() },
+                    press_mods,
+                    Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
+                );
+            }
+        }
 
-    handle_canvas_tool_menus(app, input, mods, &mut buttons);
-    handle_canvas_tool_navigation(app, ui, view, input, &mut buttons);
-    let camera_drag_owns = !input.hand_pan
-        && !input.space_hand
-        && !input.menu_dismiss_press
-        && !under_dialog
-        && crate::canvas::camera_overlay::handle_camera_canvas_drag(app, ctx, response, xf);
-    let shift_trace_owns = !camera_drag_owns
-        && !input.hand_pan
-        && !input.space_hand
-        && !input.menu_dismiss_press
-        && !under_dialog
-        && crate::canvas::onion_skin::handle_canvas_input(app, ctx, response, xf, mods);
-    let anim_tools_owns = !camera_drag_owns
-        && !shift_trace_owns
-        && !input.hand_pan
-        && !input.space_hand
-        && !input.menu_dismiss_press
-        && !under_dialog
-        && crate::canvas::anim_inspect_overlay::handle_anim_tools_input(app, ctx, response, xf);
-    if !camera_drag_owns && !shift_trace_owns && !anim_tools_owns {
-        handle_canvas_tool_stroke(app, ui, input, mods, capture_press, tool_press, &mut buttons);
-        handle_canvas_tool_clicks(app, ui, view, input, mods, tool_press, &buttons);
+        handle_canvas_tool_menus(app, input, mods, &mut buttons);
+        handle_canvas_tool_navigation(app, ui, view, input, &mut buttons);
+        let camera_drag_owns = !input.hand_pan
+            && !input.space_hand
+            && !input.menu_dismiss_press
+            && !under_dialog
+            && crate::canvas::camera_overlay::handle_camera_canvas_drag(app, ctx, response, xf);
+        let shift_trace_owns = !camera_drag_owns
+            && !input.hand_pan
+            && !input.space_hand
+            && !input.menu_dismiss_press
+            && !under_dialog
+            && crate::canvas::onion_skin::handle_canvas_input(app, ctx, response, xf, mods);
+        let anim_tools_owns = !camera_drag_owns
+            && !shift_trace_owns
+            && !input.hand_pan
+            && !input.space_hand
+            && !input.menu_dismiss_press
+            && !under_dialog
+            && crate::canvas::anim_inspect_overlay::handle_anim_tools_input(app, ctx, response, xf);
+        if !camera_drag_owns && !shift_trace_owns && !anim_tools_owns {
+            handle_canvas_tool_stroke(app, ui, input, mods, capture_press, tool_press, &mut buttons);
+            handle_canvas_tool_clicks(app, ui, view, input, mods, tool_press, &buttons);
+        }
+        crate::tools::type_path_placement::cancel_missing_release(app, ctx);
     }
-    crate::tools::type_path_placement::cancel_missing_release(app, ctx);
     // Clear the menu-dismissal flag on the gesture's pointer release, even when the release
     // occurs outside the canvas and produces no `buttons.clicked` event. It sits below (not
     // above) the click handling, so a release over the canvas in a later frame is first
@@ -1855,6 +1862,10 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
     });
     if panning {
         // The fist set with the pan above stays (#2196).
+    } else if !input.lent
+        && let Some(icon) = crate::canvas::anim_inspect_overlay::arc_handle_owns_cursor(app, xf, response)
+    {
+        ui.ctx().set_cursor_icon(icon);
     } else if !input.lent && crate::canvas::onion_skin::shift_trace_editing_active(app) {
         let icon = if response.dragged_by(PointerButton::Primary) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move };
         ui.ctx().set_cursor_icon(icon);

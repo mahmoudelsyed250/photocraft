@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
-mod replace_color_range;
+pub(crate) mod replace_color_range;
 
 /// Built-in Color Lookup looks `(id, label)`.
 pub use craft_cms::lutfile::BUILTIN as LOOKS;
