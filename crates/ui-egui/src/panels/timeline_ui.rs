@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{CelId, CelKind, Document, LayerId, VideoData};
+use photocraft_doc::{AudioTrackId, CelId, CelKind, Document, LayerId, VideoData};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -385,7 +385,7 @@ impl TimelineSelection {
                 }
             }
             Self::Audio { start, end } => {
-                if doc.audio.is_none() || *start >= len {
+                if doc.audio.as_ref().is_none_or(photocraft_doc::AudioTimeline::is_empty) || *start >= len {
                     *self = Self::None;
                 } else {
                     *end = (*end).min(len - 1).max(*start);
@@ -412,6 +412,16 @@ pub enum TimelineViewMode {
     SingleRow,
     StackAll,
     StackAtFrame,
+}
+
+/// Top-level timeline content filter tabs: `Layers | Audio | Camera/Graph | All`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimelineFilterTab {
+    #[default]
+    All,
+    Layers,
+    Audio,
+    CameraGraph,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,6 +549,9 @@ pub struct TimelineUi {
     /// Strip display mode: single compact row, all animation tracks, or tracks drawn at current frame.
     #[serde(default)]
     pub view_mode: TimelineViewMode,
+    /// Active header filter tab (`Layers | Audio | Camera/Graph | All`).
+    #[serde(default)]
+    pub filter_tab: TimelineFilterTab,
     /// Collapse the left layer-name column in Multi-Track Stack View to maximize horizontal frame space.
     #[serde(default)]
     pub stack_names_collapsed: bool,
@@ -569,9 +582,9 @@ pub struct TimelineUi {
     /// Export Playblast with transparent background (hiding opaque Background layer on export).
     #[serde(default)]
     pub playblast_transparent_bg: bool,
-    /// Live mouse-drag delta on the Audio Slip Ribbon `(start_x, delta_frames)`.
+    /// Live mouse-drag delta on an audio track `(track_id, start_x, delta_sec)`.
     #[serde(default, skip)]
-    pub audio_slip_drag: Option<(f32, i32)>,
+    pub audio_slip_drag: Option<(AudioTrackId, f32, f64)>,
     /// Clock anchor timestamp (seconds) for drift-free playback.
     #[serde(default, skip)]
     pub play_anchor_time: f64,
@@ -673,6 +686,7 @@ impl Default for TimelineUi {
             onion: OnionSkinSettings::default(),
             eq_last_col: None,
             view_mode: TimelineViewMode::SingleRow,
+            filter_tab: TimelineFilterTab::All,
             stack_names_collapsed: false,
             stack_include_static: false,
             link_tracks: false,
@@ -1520,6 +1534,7 @@ pub(crate) struct StripActions {
     pub(crate) toggle_group_collapse: Option<u64>,
     pub(crate) toggle_names_collapsed: bool,
     pub(crate) toggle_link_tracks: bool,
+    pub(crate) open_audio_import: bool,
     pub(crate) strip_content_x0: Option<f32>,
     pub(crate) hovered_frame: Option<usize>,
 }
@@ -2123,7 +2138,7 @@ fn unified_frame_strip(
     context_frame: &mut Option<usize>,
     last_strip_rect: &mut Option<Rect>,
     last_scrolled_frame: &mut Option<usize>,
-    audio_slip_drag: &mut Option<(f32, i32)>,
+    audio_slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
     out: &mut StripActions,
 ) {
     let len = v.map_or(tl.duration, VideoData::len).max(1);
@@ -2137,7 +2152,8 @@ fn unified_frame_strip(
 
     let p = *pitch;
     let has_clip = app.session.frame_clipboard.is_some();
-    let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref());
+    let filter_tab = app.ui.timeline.filter_tab;
+    let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref()).filter(|a| !a.is_empty());
 
     let scroll_out = egui::ScrollArea::horizontal().id_salt("timeline-strip-scroll").auto_shrink([false, true]).max_height(CELL_H + 14.0).show(ui, |ui| {
         let vis = ui.clip_rect();
@@ -2189,10 +2205,10 @@ fn unified_frame_strip(
             &row_sel,
             *strip_drag,
         );
-        if app.ui.timeline.audio_waveform_in_frames
+        if filter_tab != TimelineFilterTab::Layers
+            && app.ui.timeline.audio_waveform_in_frames
             && let Some(audio) = audio_opt
         {
-            let drag_off = audio_slip_drag.map_or(0, |(_, d)| d);
             crate::panels::timeline_audio::paint_in_frame_waveform(
                 ui.painter(),
                 t,
@@ -2203,7 +2219,6 @@ fn unified_frame_strip(
                 first_vis,
                 last_vis,
                 tl.fps,
-                tl.audio_offset.saturating_add(drag_off),
                 audio,
             );
         }
@@ -2334,7 +2349,9 @@ fn unified_frame_strip(
         }
     });
 
-    if let Some(cam) = tl.camera.as_ref() {
+    if filter_tab != TimelineFilterTab::Layers
+        && let Some(cam) = tl.camera.as_ref()
+    {
         let cam_avail = ui.available_width().max(64.0);
         let (cam_rect, _) = ui.allocate_exact_size(vec2(cam_avail, crate::panels::timeline_camera::CAMERA_ROW_H), Sense::hover());
         let content_x0 = cam_rect.left() - scroll_out.state.clamped_offset().x;
@@ -2353,7 +2370,8 @@ fn unified_frame_strip(
         out.actions.extend(cam_res.actions);
     }
 
-    if app.ui.timeline.audio_slip_open
+    if filter_tab != TimelineFilterTab::Layers
+        && app.ui.timeline.audio_slip_open
         && let Some(audio) = audio_opt
     {
         let mut slip_res = crate::panels::timeline_audio::AudioMenuResult::default();
@@ -2397,12 +2415,14 @@ fn animation_panel(
     last_scrolled_frame: &mut Option<usize>,
     stack_scroll: &mut egui::Vec2,
     stack_col: &mut StackColumnState,
-    audio_slip_drag: &mut Option<(f32, i32)>,
+    audio_slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
     out: &mut StripActions,
 ) {
     let Some(st) = app.session.active() else { return };
     let v = st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| l.video.as_ref());
     let view_mode = app.ui.timeline.view_mode;
+    let filter_tab = app.ui.timeline.filter_tab;
+    let use_single_row = view_mode == TimelineViewMode::SingleRow && matches!(filter_tab, TimelineFilterTab::All | TimelineFilterTab::Layers);
     let link_tracks = app.ui.timeline.link_tracks;
     let step = tl.step;
     let Some(v) = v else {
@@ -2448,7 +2468,7 @@ fn animation_panel(
             });
         }
         ui.add_space(2.0);
-        if view_mode == TimelineViewMode::SingleRow {
+        if use_single_row {
             unified_frame_strip(
                 app,
                 ui,
@@ -2686,7 +2706,7 @@ fn animation_panel(
         });
     });
     ui.add_space(2.0);
-    if view_mode == TimelineViewMode::SingleRow {
+    if use_single_row {
         unified_frame_strip(
             app,
             ui,
@@ -2761,6 +2781,8 @@ struct TimelineFrameCollect {
     auto_unlink_toggle: Option<bool>,
     auto_classify_toggle: Option<bool>,
     open_audio_import: bool,
+    open_audio_add_track: bool,
+    set_filter_tab: Option<TimelineFilterTab>,
     set_audio_in_frames: Option<bool>,
     set_audio_slip_open: Option<bool>,
     set_audio_scrub_enabled: Option<bool>,
@@ -2783,6 +2805,9 @@ impl TimelineFrameCollect {
         self.actions.extend(a.actions);
         if a.open_import_dialog {
             self.open_audio_import = true;
+        }
+        if a.open_add_track_dialog {
+            self.open_audio_add_track = true;
         }
         if a.set_in_frames.is_some() {
             self.set_audio_in_frames = a.set_in_frames;
@@ -2910,6 +2935,53 @@ fn timeline_settings_menu(
     });
 }
 
+fn render_filter_tabs(ui: &mut egui::Ui, t: &Tokens, current: TimelineFilterTab, collected: &mut TimelineFrameCollect) {
+    ui.add_space(6.0);
+    for (tab, label, access) in [
+        (TimelineFilterTab::Layers, tl!("Layers"), "Timeline tab Layers"),
+        (TimelineFilterTab::Audio, tl!("Audio"), "Timeline tab Audio"),
+        (TimelineFilterTab::CameraGraph, tl!("Camera/Graph"), "Timeline tab Camera/Graph"),
+        (TimelineFilterTab::All, tl!("All"), "Timeline tab All"),
+    ] {
+        let active = current == tab;
+        let fill = if active { t.accent_soft } else { t.field };
+        let stroke = Stroke::new(1.0, if active { t.accent } else { t.field_border });
+        let fg = if active { t.accent_text } else { t.text_dim };
+        let btn = egui::Button::new(RichText::new(label).size(11.0).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::from(t.radius_sm))
+            .min_size(vec2(0.0, 18.0));
+        let resp = ui.add(btn);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access));
+        if resp.clicked() {
+            collected.set_filter_tab = Some(tab);
+        }
+    }
+}
+
+fn render_fps_duration_readout(ui: &mut egui::Ui, app: &PhotocraftApp, t: &Tokens, tl: &photocraft_doc::Timeline) {
+    let fps_f = f64::from(tl.fps.max(1e-3));
+    let scene_dur = tl.duration as f64 / fps_f;
+    let text = format!("{}f @ {}fps = {:.2}s", tl.duration, format_fps(tl.fps), scene_dur);
+    let audio_info = app
+        .session
+        .active()
+        .and_then(|st| st.doc.audio.as_ref())
+        .filter(|a| !a.is_empty())
+        .map(|a| (a.total_duration_seconds(), a.output_sample_rate()));
+    let mismatch = audio_info.is_some_and(|(adur, _)| adur > scene_dur + 0.05);
+    let col = if mismatch { t.warning } else { t.text_dim };
+    let tip = match audio_info {
+        Some((adur, sr)) if mismatch => {
+            format!("Scene duration is {scene_dur:.2}s, shorter than imported audio ({adur:.2}s @ {sr} Hz). Adjust FPS or Frames in Scene Settings.")
+        }
+        Some((adur, sr)) => format!("Scene duration: {scene_dur:.2}s | Audio: {adur:.2}s @ {sr} Hz"),
+        None => format!("Scene duration: {} frames at {} fps = {scene_dur:.2}s", tl.duration, format_fps(tl.fps)),
+    };
+    ui.label(RichText::new(text).color(col).monospace()).on_hover_text(tip);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_timeline_contents(
     app: &PhotocraftApp,
@@ -2932,7 +3004,7 @@ fn render_timeline_contents(
     last_scrolled_frame: &mut Option<usize>,
     stack_scroll: &mut egui::Vec2,
     stack_col: &mut StackColumnState,
-    audio_slip_drag: &mut Option<(f32, i32)>,
+    audio_slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
     collected: &mut TimelineFrameCollect,
 ) {
     let playing = app.ui.timeline.playing;
@@ -2944,9 +3016,17 @@ fn render_timeline_contents(
         .active()
         .and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id)))
         .is_some_and(|l| l.video.is_some());
+    if app
+        .session
+        .active()
+        .is_some_and(|st| st.doc.audio.as_ref().is_some_and(photocraft_doc::AudioTimeline::any_peaks_building))
+    {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    }
 
     let header_resp = ui.horizontal(|ui| {
         ui.label(RichText::new(tl!("Timeline")).strong().color(t.text));
+        render_filter_tabs(ui, t, app.ui.timeline.filter_tab, collected);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::icons::button(ui, "x", 20.0, false, tl!("Close")).clicked() {
                 collected.close = true;
@@ -3084,7 +3164,7 @@ fn render_timeline_contents(
                     if crate::widgets::secondary_button(ui, tl!("Scene Settings"), 0.0).clicked() {
                         collected.scene_open = true;
                     }
-                    ui.label(RichText::new(format!("{} fps", format_fps(tl.fps))).color(t.text_dim));
+                    render_fps_duration_readout(ui, app, t, tl);
                 });
             });
             ui.add_space(4.0);
@@ -3254,6 +3334,9 @@ fn render_timeline_contents(
             if strip_out.toggle_link_tracks {
                 collected.toggle_link_tracks = true;
             }
+            if strip_out.open_audio_import {
+                collected.open_audio_import = true;
+            }
             collected.strip_content_x0 = strip_out.strip_content_x0;
             collected.hovered_frame = strip_out.hovered_frame;
         }
@@ -3329,15 +3412,24 @@ fn start_sequence_import_dialog(app: &mut PhotocraftApp, target: SequenceImportT
     }
 }
 
-fn start_audio_import_dialog(app: &mut PhotocraftApp) {
+fn start_audio_import_dialog(app: &mut PhotocraftApp, add_track: bool) {
     let initial_dir = crate::file_dialog::last_used_dir(&app.ui.recent_files);
-    let extensions = Some(vec!["wav".into()]);
-    let res = app.ask_file(FileDialogRequest::Open { multiple: false, initial_dir, extensions }, |app, answer| match answer {
+    let extensions = Some(vec![
+        "wav".into(),
+        "mp3".into(),
+        "flac".into(),
+        "ogg".into(),
+        "m4a".into(),
+        "aac".into(),
+        "aif".into(),
+        "aiff".into(),
+    ]);
+    let res = app.ask_file(FileDialogRequest::Open { multiple: false, initial_dir, extensions }, move |app, answer| match answer {
         FileDialogAnswer::Paths(paths) => {
             let Some(path) = paths.into_iter().next() else { return Ok(Value::Null) };
-            app.run("animation.audio.import", json!({ "path": path }))
+            app.run("animation.audio.import", json!({ "path": path, "addTrack": add_track }))
         }
-        _ => Err("audio import requires a local WAV file path".into()),
+        _ => Err("audio import requires a local audio file path".into()),
     });
     if let Err(e) = res
         && e != crate::file_dialog::CANCELLED
@@ -3450,6 +3542,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     }
     if let Some(tr) = c.playblast_transparent_bg_set {
         app.ui.timeline.playblast_transparent_bg = tr;
+    }
+    if let Some(tab) = c.set_filter_tab {
+        app.ui.timeline.filter_tab = tab;
     }
     if let Some(in_frames) = c.set_audio_in_frames {
         app.ui.timeline.audio_waveform_in_frames = in_frames;
@@ -3592,8 +3687,10 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     if let Some(target) = c.open_seq_import {
         start_sequence_import_dialog(app, target);
     }
-    if c.open_audio_import {
-        start_audio_import_dialog(app);
+    if c.open_audio_add_track {
+        start_audio_import_dialog(app, true);
+    } else if c.open_audio_import {
+        start_audio_import_dialog(app, false);
     }
     if let Some(fmt) = c.playblast_format {
         start_playblast_dialog(app, fmt);
@@ -5255,5 +5352,30 @@ mod tests {
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["frames"], json!([1, 2, 3]));
         assert_eq!(arr[1]["frames"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn filter_tabs_switch_and_pin_active_drawing_layer_in_audio_and_camera_tabs() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 24, "height": 24})).unwrap();
+        app.run("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        app.run("layer.new.layer", json!({"name": "Hero"})).unwrap();
+
+        let mut h = harness(app);
+        assert!(h.query_by_label("24f @ 24fps = 1.00s").is_some(), "shows frame count, fps, and seconds duration");
+
+        h.get_by_label("Timeline tab Audio").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.filter_tab, TimelineFilterTab::Audio);
+        assert!(h.query_by_label("Toggle visibility Hero").is_some(), "active drawing layer stays pinned in Audio tab");
+
+        h.get_by_label("Timeline tab Camera/Graph").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.filter_tab, TimelineFilterTab::CameraGraph);
+        assert!(h.query_by_label("Toggle visibility Hero").is_some(), "active drawing layer stays pinned in Camera/Graph tab");
+
+        h.get_by_label("Timeline tab All").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.filter_tab, TimelineFilterTab::All);
     }
 }

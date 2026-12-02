@@ -12,8 +12,8 @@ use photocraft_geom::{TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile, decode_pixel, encode_pixel};
 
 use crate::manifest::{
-    AudioTrackM, ChannelM, CompAppearanceM, CompStateM, ContentM, DocM, EffectsM, FillCacheM, Hash, LayerCompM, LayerM, MaskM, MetadataM, NamedPathM,
-    PatternM, SmartSourceM, SurfaceM, TileRef, VectorPreviewM,
+    AudioAssetM, AudioTimelineM, ChannelM, CompAppearanceM, CompStateM, ContentM, DocM, EffectsM, FillCacheM, Hash, LayerCompM, LayerM,
+    MaskM, MetadataM, NamedPathM, PatternM, SmartSourceM, SurfaceM, TileRef, VectorPreviewM,
 };
 use crate::{FormatError, Result};
 
@@ -293,13 +293,22 @@ pub(crate) fn doc_m(d: &Document, sink: &mut dyn Sink) -> Result<DocM> {
         duotone: d.duotone.clone(),
         variables: d.variables.clone(),
         timeline: d.timeline.clone(),
-        audio: d.audio.as_ref().map(|a| AudioTrackM {
-            name: a.name.clone(),
-            sample_rate: a.sample_rate,
-            channels: a.channels,
-            volume: a.volume,
-            muted: a.muted,
-            pcm_i16_le: sink.blob(&a.pcm_i16_le),
+        audio: None,
+        audio_timeline: d.audio.as_ref().map(|at| AudioTimelineM {
+            assets: at
+                .assets
+                .values()
+                .map(|a| AudioAssetM {
+                    id: a.id.0,
+                    name: a.name.clone(),
+                    sample_rate: a.sample_rate,
+                    channels: a.channels,
+                    pcm_i16_le: sink.blob(&Arc::new(a.to_pcm_i16_le_bytes())),
+                })
+                .collect(),
+            tracks: at.tracks.clone(),
+            markers: at.markers.clone(),
+            next_id: at.next_id,
         }),
         file_encoding: d.file_encoding,
         layer_comps: d.layer_comps.iter().map(|c| comp_m(c, sink)).collect(),
@@ -758,16 +767,45 @@ impl Loader<'_> {
                 vd.layer = self.id_map.get(&vd.layer.0).copied().unwrap_or(LayerId(u64::MAX - vd.layer.0.min(u64::MAX / 2)));
             }
         }
-        let audio = match &m.audio {
-            Some(a) => {
-                let max_bytes = photocraft_doc::audio::MAX_AUDIO_FRAMES.saturating_mul(2);
-                let blob = self.fetch.blob_bounded(&a.pcm_i16_le, max_bytes)?;
-                Some(
-                    photocraft_doc::AudioTrack::from_pcm_i16_le(a.name.clone(), a.sample_rate, a.channels, a.volume, a.muted, blob)
-                        .map_err(FormatError::corrupt)?,
-                )
+        let audio = if let Some(at) = &m.audio_timeline {
+            let mut assets = std::collections::BTreeMap::new();
+            for am in &at.assets {
+                let blob = self.fetch.blob_bounded(&am.pcm_i16_le, photocraft_doc::MAX_AUDIO_PCM_BYTES)?;
+                let id = photocraft_doc::AudioAssetId(am.id);
+                let asset = photocraft_doc::AudioAsset::from_pcm_i16_le_bytes(id, am.name.clone(), am.sample_rate, am.channels, &blob)
+                    .map_err(FormatError::corrupt)?;
+                assets.insert(id, Arc::new(asset));
             }
-            None => None,
+            let mut tracks = at.tracks.clone();
+            for track in &mut tracks {
+                track.sanitize(&assets);
+            }
+            Some(photocraft_doc::AudioTimeline {
+                assets,
+                tracks,
+                markers: at.markers.clone(),
+                next_id: at.next_id.max(1),
+            })
+        } else if let Some(legacy) = &m.audio {
+            // Legacy .pcraft audio blobs stored mono i16 PCM; migrate `Timeline.audio_offset` once to seconds.
+            let blob = self.fetch.blob_bounded(&legacy.pcm_i16_le, photocraft_doc::MAX_AUDIO_PCM_BYTES)?;
+            let asset_id = photocraft_doc::AudioAssetId::fresh();
+            let asset = Arc::new(
+                photocraft_doc::AudioAsset::from_pcm_i16_le_bytes(asset_id, legacy.name.clone(), legacy.sample_rate, 1, &blob)
+                    .map_err(FormatError::corrupt)?,
+            );
+            let start_sec = m
+                .timeline
+                .as_ref()
+                .map_or(0.0, |tl| f64::from(tl.audio_offset) / f64::from(tl.fps.max(1e-3)));
+            let mut timeline = photocraft_doc::AudioTimeline::from_single_asset(asset, start_sec);
+            if let Some(tr) = timeline.primary_track_mut() {
+                tr.volume = if legacy.volume.is_finite() { legacy.volume.clamp(0.0, 2.0) } else { 1.0 };
+                tr.mute = legacy.muted;
+            }
+            Some(timeline)
+        } else {
+            None
         };
         let id = if self.preserve_ids { DocId(m.id) } else { DocId::fresh() };
         Ok(Document {
@@ -865,12 +903,13 @@ mod tests {
         let mut doc = Document::new("with-audio", photocraft_geom::Size::new(8, 8), photocraft_color::ColorMode::Rgb, SampleType::U8);
         doc.timeline = Some(photocraft_doc::Timeline::new(12, 24.0));
         doc.audio = Some(
-            photocraft_doc::AudioTrack::from_f32_samples("beep.wav", &[0.0, 0.5, -0.5, 0.25], 8000, 1).expect("audio track"),
+            photocraft_doc::AudioTimeline::from_f32_samples("beep.wav", &[0.0, 0.5, -0.5, 0.25], 48_000, 1).expect("audio track"),
         );
 
         let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save pcraft");
         let manifest = crate::read_manifest(&bytes).expect("read manifest");
-        assert!(manifest.document.audio.is_some());
+        assert!(manifest.document.audio_timeline.is_some());
+        assert!(manifest.document.audio.is_none());
 
         let loaded = crate::load_from_bytes(&bytes).expect("load pcraft");
         assert_eq!(loaded.audio, doc.audio);

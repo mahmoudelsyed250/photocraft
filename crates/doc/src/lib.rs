@@ -34,7 +34,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use adjust::Adjustment;
 pub use advanced::{AdvancedBlending, Knockout};
 pub use analysis::{CountGroup, Measurement, MeasurementScale, Note, Ruler};
-pub use audio::{AudioTrack, MAX_AUDIO_FRAMES, PEAKS_PER_SECOND};
+pub use audio::{
+    AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioMarker, AudioMarkerId, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, FadeCurve,
+    MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES, MAX_AUDIO_PCM_BYTES, MAX_AUDIO_SAMPLES, MAX_SAMPLE_RATE, PEAK_PYRAMID_BIN_SIZES, PEAKS_PER_SECOND, PeakBin,
+    PeakPyramid,
+};
 pub use blend_if::{BlendIf, BlendRange};
 pub use camera::{CameraInterp, CameraKey, CameraPose, CameraTrack};
 pub use comps::{Artboard, ArtboardBackground, CompAppearance, CompLayerState, LayerComp};
@@ -959,8 +963,8 @@ pub struct Document {
     pub variables: Variables,
     /// Window › Timeline (None until a video timeline is created).
     pub timeline: Option<Timeline>,
-    /// Embedded animation audio track (None until audio is imported).
-    pub audio: Option<AudioTrack>,
+    /// Embedded multi-track animation audio workspace (None until audio is imported).
+    pub audio: Option<AudioTimeline>,
     /// How the document's lossy file was encoded (its JPEG quality, WebP lossy or lossless,
     /// PNG stereo pairing), so a save writes it back the same way rather than at fixed defaults.
     pub file_encoding: FileEncoding,

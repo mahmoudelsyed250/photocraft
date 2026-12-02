@@ -846,7 +846,7 @@ fn a_cancelled_save_stops_between_the_bands_of_a_layer() {
 #[test]
 fn psd_round_trips_animation_timeline_cels_camera_and_audio() {
     use photocraft_doc::camera::{CameraInterp, CameraKey, CameraTrack};
-    use photocraft_doc::{AudioTrack, Cel, CelKind, Timeline, VideoData};
+    use photocraft_doc::{AudioTimeline, Cel, CelKind, Timeline, VideoData};
     use photocraft_geom::Rect;
 
     let mut doc = document(16, 16);
@@ -859,7 +859,7 @@ fn psd_round_trips_animation_timeline_cels_camera_and_audio() {
     cam.set_key(CameraKey { frame: 4, x: 12.0, y: -4.0, zoom: 1.5, rotation: 5.0, interp: CameraInterp::EaseInOut });
     tl.camera = Some(cam);
     doc.timeline = Some(tl);
-    doc.audio = Some(AudioTrack::from_f32_samples("voice.wav", &[0.0, 0.5, -0.5, 0.25], 8000, 1).unwrap());
+    doc.audio = Some(AudioTimeline::from_f32_samples("voice.wav", &[0.0, 0.5, -0.5, 0.25], 8000, 1).unwrap());
 
     let fmt = doc.pixel_format();
     let mut s1 = photocraft_raster::Surface::new(fmt);

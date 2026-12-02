@@ -866,38 +866,22 @@ fn auto_lip_sync_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.bank.autoLipSync";
     let threshold = p.get("threshold").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).map_or(0.02, |x| x as f32);
 
-    let (dur, fps, offset, sr, pcm_bytes, doc_w, doc_h) = {
+    let (dur, fps, samples, doc_w, doc_h) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "create a timeline first"))?;
-        let audio = st.doc.audio.as_ref().ok_or_else(|| bad(cmd, "import a WAV audio track first"))?;
-        (
-            tl.duration,
-            f64::from(tl.fps.max(1.0)),
-            tl.audio_offset,
-            audio.sample_rate.max(1) as f64,
-            audio.pcm_i16_le.clone(),
-            st.doc.size.width as i32,
-            st.doc.size.height as i32,
-        )
+        let audio = st.doc.audio.as_ref().filter(|a| !a.is_empty()).ok_or_else(|| bad(cmd, "import an audio track first"))?;
+        let fps = f64::from(tl.fps.max(1.0));
+        let total_sec = tl.duration as f64 / fps;
+        let samples = audio.mix_mono_f32_slice(0.0, total_sec, 16_000);
+        (tl.duration, fps, samples, st.doc.size.width as i32, st.doc.size.height as i32)
     };
 
-    let samples: Vec<f32> = pcm_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32_768.0)
-        .collect();
-    let spf = (sr / fps).max(1.0);
+    let spf = (16_000.0 / fps).max(1.0);
 
     let mut raw_poses = Vec::with_capacity(dur);
     for f in 0..dur {
-        let shifted = f as i64 - i64::from(offset);
-        if shifted < 0 {
-            raw_poses.push("X");
-            continue;
-        }
-        let s0 = ((shifted as f64) * spf) as usize;
-        let s1 = (((shifted + 1) as f64) * spf).ceil() as usize;
+        let s0 = (f as f64 * spf) as usize;
+        let s1 = ((f + 1) as f64 * spf).ceil() as usize;
         let slice = samples.get(s0.min(samples.len())..s1.min(samples.len())).unwrap_or(&[]);
         if slice.is_empty() {
             raw_poses.push("X");
@@ -1406,7 +1390,7 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use photocraft_doc::audio::AudioTrack;
+    use photocraft_doc::audio::AudioTimeline;
 
     #[test]
     fn bank_save_list_apply_and_delete_roundtrip() {
@@ -1490,7 +1474,7 @@ mod tests {
                     *sp = (i as f32 * 0.25).sin() * 0.6;
                 }
             }
-            doc.audio = Some(AudioTrack::from_f32_samples("voice.wav", &samples, 8000, 1).map_err(EngineError::Other)?);
+            doc.audio = Some(AudioTimeline::from_f32_samples("voice.wav", &samples, 8000, 1).map_err(EngineError::Other)?);
             Ok(())
         })
         .unwrap();

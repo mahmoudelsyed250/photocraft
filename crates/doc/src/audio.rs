@@ -1,239 +1,1111 @@
-//! Monophonic PCM audio track stored with a [`crate::Document`] for 2D animation timing and
-//! audio scrubbing.
+//! Multi-track PCM audio model stored with a [`crate::Document`] for 2D animation timing,
+//! waveform display, and click-free audio scrubbing.
+//!
+//! Decoded PCM is stored once as interleaved 16-bit signed integer samples inside
+//! [`Arc<AudioAsset>`](AudioAsset) and referenced by [`AudioClip`]s via [`AudioAssetId`].
+//! All clip timing (`timeline_start_sec`, `source_offset_sec`, `duration_sec`) is stored strictly
+//! in real seconds (`f64`) so FPS changes never shift or silence audio.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
-/// Longest audio track a document may hold (10 minutes at 48 kHz).
-pub const MAX_AUDIO_FRAMES: usize = 600 * 48_000;
+use serde::{Deserialize, Serialize};
+
+/// Maximum uncompressed 16-bit PCM payload size per asset (512 MiB).
+pub const MAX_AUDIO_PCM_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum number of `i16` samples across all channels in a single [`AudioAsset`] (256M samples).
+pub const MAX_AUDIO_SAMPLES: usize = MAX_AUDIO_PCM_BYTES / 2;
+/// Alias retained for format/codec callers bounding decoded audio lengths.
+pub const MAX_AUDIO_FRAMES: usize = MAX_AUDIO_SAMPLES;
 /// Highest supported sample rate in Hz.
 pub const MAX_SAMPLE_RATE: u32 = 384_000;
-/// Precomputed waveform peak buckets per second (`0..=255`).
+/// Maximum supported channel count per asset.
+pub const MAX_AUDIO_CHANNELS: u16 = 8;
+/// Default legacy peak bucket rate per second.
 pub const PEAKS_PER_SECOND: u32 = 200;
+/// Multi-resolution peak pyramid bin sizes (in source frames per bin).
+pub const PEAK_PYRAMID_BIN_SIZES: [usize; 3] = [64, 512, 4096];
 
-/// Embedded mono 16-bit PCM audio track with precomputed waveform peaks.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AudioTrack {
+const SYNC_PEAK_BUILD_LIMIT_FRAMES: usize = 240_000;
+const PEAK_CHUNK_FRAMES: usize = 65_536;
+
+static NEXT_AUDIO_ENTITY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_u64() -> u64 {
+    NEXT_AUDIO_ENTITY_ID.fetch_add(1, Ordering::Relaxed).max(1)
+}
+
+/// Unique identifier for an [`AudioAsset`] inside an [`AudioTimeline`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AudioAssetId(pub u64);
+
+impl AudioAssetId {
+    pub fn fresh() -> Self {
+        Self(fresh_u64())
+    }
+}
+
+/// Unique identifier for an [`AudioTrack`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AudioTrackId(pub u64);
+
+impl AudioTrackId {
+    pub fn fresh() -> Self {
+        Self(fresh_u64())
+    }
+}
+
+/// Unique identifier for an [`AudioClip`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AudioClipId(pub u64);
+
+impl AudioClipId {
+    pub fn fresh() -> Self {
+        Self(fresh_u64())
+    }
+}
+
+/// Unique identifier for an [`AudioMarker`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AudioMarkerId(pub u64);
+
+impl AudioMarkerId {
+    pub fn fresh() -> Self {
+        Self(fresh_u64())
+    }
+}
+
+/// Fade envelope curve applied to clip fade-in and fade-out regions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FadeCurve {
+    #[default]
+    Linear,
+    EqualPower,
+    Exponential,
+}
+
+impl FadeCurve {
+    pub fn eval(self, t: f64) -> f64 {
+        let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+        match self {
+            Self::Linear => u,
+            Self::EqualPower => (u * std::f64::consts::FRAC_PI_2).sin(),
+            Self::Exponential => u * u,
+        }
+    }
+}
+
+/// Semantic category for an [`AudioMarker`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioMarkerKind {
+    #[default]
+    Beat,
+    Dialogue,
+    Cue,
+    Note,
+}
+
+/// Quantized bipolar peak bucket (`-127..=127`) for accurate waveform rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeakBin {
+    pub min: i8,
+    pub max: i8,
+}
+
+impl PeakBin {
+    /// Maximum normalized absolute amplitude (`0.0..=1.0`).
+    pub fn amplitude(self) -> f32 {
+        let lo = i32::from(self.min).abs();
+        let hi = i32::from(self.max).abs();
+        (lo.max(hi) as f32 / 127.0).clamp(0.0, 1.0)
+    }
+
+    /// Normalized `(min, max)` pair in `-1.0..=1.0`.
+    pub fn range_f32(self) -> (f32, f32) {
+        (
+            (f32::from(self.min) / 127.0).clamp(-1.0, 1.0),
+            (f32::from(self.max) / 127.0).clamp(-1.0, 1.0),
+        )
+    }
+}
+
+/// Multi-resolution waveform peak cache (`64 / 512 / 4096` frames/bin) built progressively.
+#[derive(Debug)]
+pub struct PeakPyramid {
+    levels: RwLock<[Vec<PeakBin>; 3]>,
+    completed_frames: AtomicUsize,
+    total_frames: usize,
+}
+
+impl PeakPyramid {
+    pub fn new(total_frames: usize) -> Self {
+        let cap0 = total_frames.div_ceil(PEAK_PYRAMID_BIN_SIZES[0]);
+        let cap1 = total_frames.div_ceil(PEAK_PYRAMID_BIN_SIZES[1]);
+        let cap2 = total_frames.div_ceil(PEAK_PYRAMID_BIN_SIZES[2]);
+        Self {
+            levels: RwLock::new([
+                Vec::with_capacity(cap0),
+                Vec::with_capacity(cap1),
+                Vec::with_capacity(cap2),
+            ]),
+            completed_frames: AtomicUsize::new(0),
+            total_frames,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.completed_frames.load(Ordering::Acquire) >= self.total_frames
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.total_frames == 0 {
+            return 1.0;
+        }
+        (self.completed_frames.load(Ordering::Acquire) as f32 / self.total_frames as f32).clamp(0.0, 1.0)
+    }
+
+    /// Computes up to `chunk_frames` of all three pyramid resolutions, returning `true` when done.
+    pub fn compute_chunk(&self, pcm_i16: &[i16], channels: u16, chunk_frames: usize) -> bool {
+        let ch = usize::from(channels.max(1));
+        let total = (pcm_i16.len() / ch).min(self.total_frames);
+        let cur = self.completed_frames.load(Ordering::Acquire);
+        if cur >= total {
+            self.completed_frames.store(self.total_frames, Ordering::Release);
+            return true;
+        }
+        let target = cur.saturating_add(chunk_frames.max(PEAK_PYRAMID_BIN_SIZES[2])).min(total);
+        // Align non-final chunks to the coarsest bin boundary so partial bins never split.
+        let end = if target < total {
+            let step = PEAK_PYRAMID_BIN_SIZES[2];
+            ((target / step) * step).max(cur)
+        } else {
+            total
+        };
+        if end <= cur {
+            return end >= total;
+        }
+
+        let mut lvl0_chunk = Vec::new();
+        let mut lvl1_chunk = Vec::new();
+        let mut lvl2_chunk = Vec::new();
+        compute_level_range(pcm_i16, ch, cur, end, PEAK_PYRAMID_BIN_SIZES[0], &mut lvl0_chunk);
+        compute_level_range(pcm_i16, ch, cur, end, PEAK_PYRAMID_BIN_SIZES[1], &mut lvl1_chunk);
+        compute_level_range(pcm_i16, ch, cur, end, PEAK_PYRAMID_BIN_SIZES[2], &mut lvl2_chunk);
+
+        let mut guard = self.levels.write().unwrap_or_else(PoisonError::into_inner);
+        guard[0].extend_from_slice(&lvl0_chunk);
+        guard[1].extend_from_slice(&lvl1_chunk);
+        guard[2].extend_from_slice(&lvl2_chunk);
+        drop(guard);
+
+        let stored = if end >= total { self.total_frames } else { end };
+        self.completed_frames.store(stored, Ordering::Release);
+        stored >= self.total_frames
+    }
+
+    /// Queries normalized `(min, max)` in `-1.0..=1.0` across `[t0, t1)` seconds.
+    pub fn query_min_max(&self, pcm_i16: &[i16], channels: u16, sample_rate: u32, t0: f64, t1: f64) -> (f32, f32) {
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 || sample_rate == 0 || self.total_frames == 0 {
+            return (0.0, 0.0);
+        }
+        let ch = usize::from(channels.max(1));
+        let total = pcm_i16.len() / ch;
+        let dur = total as f64 / f64::from(sample_rate);
+        if t1 <= 0.0 || t0 >= dur {
+            return (0.0, 0.0);
+        }
+        let rate = f64::from(sample_rate);
+        let f0 = ((t0.max(0.0) * rate).floor() as usize).min(total);
+        let f1 = ((t1.min(dur) * rate).ceil() as usize).max(f0 + 1).min(total);
+        let span = f1.saturating_sub(f0);
+
+        let level_idx = if span >= PEAK_PYRAMID_BIN_SIZES[2] * 2 {
+            2
+        } else if span >= PEAK_PYRAMID_BIN_SIZES[1] * 2 {
+            1
+        } else {
+            0
+        };
+        let bin_size = PEAK_PYRAMID_BIN_SIZES[level_idx];
+        let done = self.completed_frames.load(Ordering::Acquire);
+        if f1 <= done && span >= bin_size {
+            let guard = self.levels.read().unwrap_or_else(PoisonError::into_inner);
+            let bins = &guard[level_idx];
+            let b0 = f0 / bin_size;
+            let b1 = f1.div_ceil(bin_size).min(bins.len());
+            if let Some(slice) = bins.get(b0..b1)
+                && !slice.is_empty()
+            {
+                let mut min_v = 127i8;
+                let mut max_v = -127i8;
+                for bin in slice {
+                    min_v = min_v.min(bin.min);
+                    max_v = max_v.max(bin.max);
+                }
+                return PeakBin { min: min_v, max: max_v }.range_f32();
+            }
+        }
+        bounded_strided_min_max(pcm_i16, ch, f0, f1)
+    }
+}
+
+fn quantize_i16_to_i8(v: i16) -> i8 {
+    (i32::from(v) >> 8).clamp(-127, 127) as i8
+}
+
+fn compute_level_range(pcm_i16: &[i16], channels: usize, start_frame: usize, end_frame: usize, bin_size: usize, out: &mut Vec<PeakBin>) {
+    let mut f = start_frame;
+    while f < end_frame {
+        let hi = f.saturating_add(bin_size).min(end_frame);
+        let mut min_s = i16::MAX;
+        let mut max_s = i16::MIN;
+        for frame in f..hi {
+            let base = frame.saturating_mul(channels);
+            if let Some(slice) = pcm_i16.get(base..base + channels) {
+                for &s in slice {
+                    min_s = min_s.min(s);
+                    max_s = max_s.max(s);
+                }
+            }
+        }
+        if min_s == i16::MAX {
+            out.push(PeakBin::default());
+        } else {
+            out.push(PeakBin { min: quantize_i16_to_i8(min_s), max: quantize_i16_to_i8(max_s) });
+        }
+        f = hi;
+    }
+}
+
+fn bounded_strided_min_max(pcm_i16: &[i16], channels: usize, f0: usize, f1: usize) -> (f32, f32) {
+    let span = f1.saturating_sub(f0);
+    if span == 0 {
+        return (0.0, 0.0);
+    }
+    let stride = (span / 64).max(1);
+    let mut min_v = 1.0f32;
+    let mut max_v = -1.0f32;
+    let mut any = false;
+    let mut f = f0;
+    while f < f1 {
+        let base = f.saturating_mul(channels);
+        if let Some(slice) = pcm_i16.get(base..base + channels) {
+            for &s in slice {
+                let norm = (f32::from(s) / 32_767.0).clamp(-1.0, 1.0);
+                min_v = min_v.min(norm);
+                max_v = max_v.max(norm);
+                any = true;
+            }
+        }
+        f = f.saturating_add(stride);
+    }
+    if any { (min_v, max_v) } else { (0.0, 0.0) }
+}
+
+type PeakJob = (Arc<Vec<i16>>, u16, Arc<PeakPyramid>);
+type PeakQueue = Arc<(Mutex<VecDeque<PeakJob>>, Condvar)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn enqueue_peak_build(pcm: Arc<Vec<i16>>, channels: u16, pyramid: Arc<PeakPyramid>) {
+    static WORKER: OnceLock<PeakQueue> = OnceLock::new();
+    let slot = WORKER.get_or_init(|| {
+        let q: PeakQueue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let bg = Arc::clone(&q);
+        let _ = std::thread::Builder::new().name("pc-audio-peaks".into()).spawn(move || {
+            loop {
+                let job = {
+                    let mut guard = bg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while guard.is_empty() {
+                        guard = bg.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    guard.pop_front()
+                };
+                if let Some((pcm_ref, ch, pyr)) = job {
+                    while !pyr.compute_chunk(&pcm_ref, ch, PEAK_CHUNK_FRAMES) {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        q
+    });
+    let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.push_back((pcm, channels, pyramid));
+    slot.1.notify_one();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn enqueue_peak_build(pcm: Arc<Vec<i16>>, channels: u16, pyramid: Arc<PeakPyramid>) {
+    let _ = pyramid.compute_chunk(&pcm, channels, usize::MAX);
+}
+
+/// Shared, immutable decoded audio asset stored as interleaved `i16` PCM.
+///
+/// Multiple [`AudioClip`]s (split, duplicated, or looped) reference the same [`Arc<AudioAsset>`]
+/// with zero sample-buffer duplication.
+#[derive(Clone, Debug)]
+pub struct AudioAsset {
+    pub id: AudioAssetId,
     pub name: String,
     pub sample_rate: u32,
     pub channels: u16,
-    pub volume: f32,
-    pub muted: bool,
-    /// Mono 16-bit signed little-endian PCM bytes (`Arc<Vec<u8>>` for O(1) clones and `.pcraft` deduplication).
-    pub pcm_i16_le: Arc<Vec<u8>>,
-    /// Precomputed absolute amplitude peaks (`0..=255`) at [`PEAKS_PER_SECOND`] buckets/sec.
-    pub peaks: Arc<Vec<u8>>,
+    /// Interleaved 16-bit signed PCM samples (`len == frame_count * channels`).
+    pub pcm_i16: Arc<Vec<i16>>,
+    /// Progressive multi-resolution peak cache (excluded from [`PartialEq`]).
+    pub peaks: Arc<PeakPyramid>,
 }
 
-impl AudioTrack {
-    /// Builds an [`AudioTrack`] from normalized mono `f32` samples in `-1.0..=1.0`.
-    pub fn from_f32_samples(name: impl Into<String>, samples: &[f32], sample_rate: u32, channels: u16) -> Result<Self, String> {
+impl PartialEq for AudioAsset {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.sample_rate == other.sample_rate
+            && self.channels == other.channels
+            && self.pcm_i16 == other.pcm_i16
+    }
+}
+
+impl AudioAsset {
+    /// Validates interleaved `i16` PCM and constructs a shared [`AudioAsset`].
+    pub fn from_pcm_i16(
+        id: AudioAssetId,
+        name: impl Into<String>,
+        sample_rate: u32,
+        channels: u16,
+        pcm_i16: Arc<Vec<i16>>,
+    ) -> Result<Self, String> {
         if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
             return Err(format!("invalid audio sample rate {sample_rate} Hz (expected 1..={MAX_SAMPLE_RATE})"));
         }
-        if channels == 0 {
-            return Err("audio channel count must be at least 1".into());
+        if channels == 0 || channels > MAX_AUDIO_CHANNELS {
+            return Err(format!("invalid audio channel count {channels} (expected 1..={MAX_AUDIO_CHANNELS})"));
         }
-        if samples.is_empty() {
-            return Err("audio track contains no samples".into());
+        let ch = usize::from(channels);
+        if pcm_i16.is_empty() || !pcm_i16.len().is_multiple_of(ch) {
+            return Err("corrupt or empty interleaved 16-bit PCM audio payload".into());
         }
-        if samples.len() > MAX_AUDIO_FRAMES {
-            return Err(format!("audio exceeds maximum length of {MAX_AUDIO_FRAMES} samples"));
+        if pcm_i16.len() > MAX_AUDIO_SAMPLES {
+            return Err(format!("audio exceeds maximum length of {MAX_AUDIO_SAMPLES} samples"));
         }
-        let mut pcm = Vec::with_capacity(samples.len().saturating_mul(2));
-        for &s in samples {
-            let clean = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-            let q = (clean * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
-            pcm.extend_from_slice(&q.to_le_bytes());
+        let frame_count = pcm_i16.len() / ch;
+        let peaks = Arc::new(PeakPyramid::new(frame_count));
+        if frame_count <= SYNC_PEAK_BUILD_LIMIT_FRAMES {
+            let _ = peaks.compute_chunk(&pcm_i16, channels, frame_count);
+        } else {
+            let done = peaks.compute_chunk(&pcm_i16, channels, PEAK_CHUNK_FRAMES);
+            if !done {
+                enqueue_peak_build(Arc::clone(&pcm_i16), channels, Arc::clone(&peaks));
+            }
         }
-        let arc_pcm = Arc::new(pcm);
-        let peaks = Arc::new(compute_peaks(&arc_pcm, sample_rate));
         Ok(Self {
+            id,
             name: name.into(),
             sample_rate,
             channels,
-            volume: 1.0,
-            muted: false,
-            pcm_i16_le: arc_pcm,
+            pcm_i16,
             peaks,
         })
     }
 
-    /// Reconstructs an [`AudioTrack`] from stored 16-bit little-endian mono PCM bytes.
-    pub fn from_pcm_i16_le(
-        name: String,
+    /// Reconstructs an [`AudioAsset`] from little-endian 16-bit interleaved PCM bytes.
+    pub fn from_pcm_i16_le_bytes(
+        id: AudioAssetId,
+        name: impl Into<String>,
         sample_rate: u32,
         channels: u16,
-        volume: f32,
-        muted: bool,
-        pcm_i16_le: Arc<Vec<u8>>,
+        bytes: &[u8],
     ) -> Result<Self, String> {
-        if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
-            return Err(format!("invalid audio sample rate {sample_rate} Hz"));
+        if bytes.is_empty() || !bytes.len().is_multiple_of(2) || bytes.len() > MAX_AUDIO_PCM_BYTES {
+            return Err("corrupt 16-bit PCM audio byte payload".into());
         }
-        if channels == 0 {
-            return Err("audio channel count must be at least 1".into());
+        let mut samples = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.as_chunks::<2>().0 {
+            samples.push(i16::from_le_bytes(*pair));
         }
-        if pcm_i16_le.is_empty() || !pcm_i16_le.len().is_multiple_of(2) {
-            return Err("corrupt 16-bit PCM audio payload".into());
-        }
-        let sample_count = pcm_i16_le.len() / 2;
-        if sample_count > MAX_AUDIO_FRAMES {
-            return Err(format!("audio payload exceeds {MAX_AUDIO_FRAMES} samples"));
-        }
-        let vol = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
-        let peaks = Arc::new(compute_peaks(&pcm_i16_le, sample_rate));
-        Ok(Self { name, sample_rate, channels, volume: vol, muted, pcm_i16_le, peaks })
+        Self::from_pcm_i16(id, name, sample_rate, channels, Arc::new(samples))
     }
 
-    /// Total number of mono samples in the track.
-    pub fn sample_count(&self) -> usize {
-        self.pcm_i16_le.len() / 2
+    /// Serializes `pcm_i16` to little-endian bytes for `.pcraft` binary blob storage.
+    pub fn to_pcm_i16_le_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pcm_i16.len().saturating_mul(2));
+        for &s in self.pcm_i16.iter() {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
     }
 
-    /// Duration of the track in seconds.
+    /// Builds a mono [`AudioAsset`] from normalized `f32` samples in `-1.0..=1.0`.
+    pub fn from_f32_mono(id: AudioAssetId, name: impl Into<String>, samples: &[f32], sample_rate: u32) -> Result<Self, String> {
+        if samples.is_empty() {
+            return Err("audio track contains no samples".into());
+        }
+        if samples.len() > MAX_AUDIO_SAMPLES {
+            return Err(format!("audio exceeds maximum length of {MAX_AUDIO_SAMPLES} samples"));
+        }
+        let mut pcm = Vec::with_capacity(samples.len());
+        for &s in samples {
+            let clean = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            pcm.push((clean * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16);
+        }
+        Self::from_pcm_i16(id, name, sample_rate, 1, Arc::new(pcm))
+    }
+
+    /// Total number of source frames (samples per channel).
+    pub fn frame_count(&self) -> usize {
+        self.pcm_i16.len() / usize::from(self.channels.max(1))
+    }
+
+    /// Duration of this asset in seconds.
     pub fn duration_seconds(&self) -> f64 {
-        self.sample_count() as f64 / f64::from(self.sample_rate.max(1))
+        self.frame_count() as f64 / f64::from(self.sample_rate.max(1))
     }
 
-    /// Maximum normalized amplitude (`0.0..=1.0`) across the time interval `[t0, t1)` in seconds.
+    /// Bipolar normalized `(min, max)` waveform range across `[t0, t1)` seconds.
+    pub fn min_max_for_time_range(&self, t0: f64, t1: f64) -> (f32, f32) {
+        self.peaks.query_min_max(&self.pcm_i16, self.channels, self.sample_rate, t0, t1)
+    }
+
+    /// Maximum normalized amplitude (`0.0..=1.0`) across `[t0, t1)` seconds.
     pub fn peak_for_time_range(&self, t0: f64, t1: f64) -> f32 {
-        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 || self.peaks.is_empty() {
-            return 0.0;
+        let (lo, hi) = self.min_max_for_time_range(t0, t1);
+        lo.abs().max(hi.abs()).clamp(0.0, 1.0)
+    }
+
+    /// Linearly interpolates a stereo `(left, right)` sample at fractional source `frame_pos`.
+    pub fn sample_interpolated_stereo(&self, frame_pos: f64) -> (f32, f32) {
+        let total = self.frame_count();
+        if total == 0 || !frame_pos.is_finite() {
+            return (0.0, 0.0);
         }
-        let dur = self.duration_seconds();
-        if t1 <= 0.0 || t0 >= dur {
-            return 0.0;
-        }
-        let rate = f64::from(PEAKS_PER_SECOND);
-        let lo = (t0.max(0.0) * rate).floor() as usize;
-        let hi = ((t1.min(dur) * rate).ceil() as usize).max(lo + 1).min(self.peaks.len());
-        let Some(slice) = self.peaks.get(lo..hi) else {
-            return 0.0;
+        let clamped = frame_pos.clamp(0.0, (total - 1) as f64);
+        let i0 = (clamped.floor() as usize).min(total - 1);
+        let i1 = (i0 + 1).min(total - 1);
+        let frac = (clamped - i0 as f64) as f32;
+        let (l0, r0) = self.read_stereo_frame(i0);
+        let (l1, r1) = self.read_stereo_frame(i1);
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+
+    fn read_stereo_frame(&self, frame_idx: usize) -> (f32, f32) {
+        let ch = usize::from(self.channels.max(1));
+        let base = frame_idx.saturating_mul(ch);
+        let Some(slice) = self.pcm_i16.get(base..base + ch) else {
+            return (0.0, 0.0);
         };
-        let max_u8 = slice.iter().copied().max().unwrap_or(0);
-        f32::from(max_u8) / 255.0
-    }
-
-    /// Extracts a 16-bit mono RIFF/WAVE slice starting at `start_sec` for `duration_sec`, applying
-    /// `self.volume` and a linear `fade_ms` envelope at both ends to prevent speaker clicks.
-    /// When `start_sec < 0.0` (positive `audio_offset`), leading silence is padded so timing aligns.
-    pub fn extract_wav_slice(&self, start_sec: f64, duration_sec: f64, fade_ms: f32) -> Option<Vec<u8>> {
-        if self.muted || !self.volume.is_finite() || self.volume <= 0.0001 {
-            return None;
-        }
-        if !start_sec.is_finite() || !duration_sec.is_finite() || duration_sec <= 0.0 {
-            return None;
-        }
-        let rate = f64::from(self.sample_rate.max(1));
-        let start_idx = (start_sec * rate).round() as i64;
-        let total_req = ((duration_sec * rate).round() as usize).clamp(1, MAX_AUDIO_FRAMES);
-        let end_idx = start_idx.saturating_add(i64::try_from(total_req).ok()?);
-        let total_samples = i64::try_from(self.sample_count()).ok()?;
-        if end_idx <= 0 || start_idx >= total_samples {
-            return None;
-        }
-
-        let leading_silence = usize::try_from((-start_idx).max(0)).unwrap_or(0).min(total_req);
-        let src_start = usize::try_from(start_idx.max(0)).ok()?;
-        let src_end = usize::try_from(end_idx.min(total_samples)).ok()?;
-        let available = src_end.saturating_sub(src_start);
-        let out_count = leading_silence.saturating_add(available).min(total_req);
-        if out_count == 0 {
-            return None;
-        }
-
-        let fade_samples = if fade_ms.is_finite() && fade_ms > 0.0 {
-            ((fade_ms.clamp(0.0, 50.0) / 1000.0) * self.sample_rate as f32).round() as usize
+        if ch == 1 {
+            let v = f32::from(slice.first().copied().unwrap_or(0)) / 32_768.0;
+            (v, v)
         } else {
-            0
+            let l = f32::from(slice.first().copied().unwrap_or(0)) / 32_768.0;
+            let r = f32::from(slice.get(1).copied().unwrap_or(0)) / 32_768.0;
+            (l, r)
         }
-        .min(out_count / 2);
-
-        let vol = f64::from(self.volume.clamp(0.0, 2.0));
-        let data_bytes = u32::try_from(out_count.checked_mul(2)?).ok()?;
-        let mut out = Vec::with_capacity(44usize.saturating_add(data_bytes as usize));
-        write_wav_header(&mut out, self.sample_rate, data_bytes);
-
-        for i in 0..out_count {
-            let raw_sample = if i < leading_silence {
-                0i16
-            } else {
-                let src_idx = src_start + (i - leading_silence);
-                read_i16_le(&self.pcm_i16_le, src_idx).unwrap_or(0)
-            };
-            let fade_in = if fade_samples > 0 && i < fade_samples {
-                i as f64 / fade_samples as f64
-            } else {
-                1.0
-            };
-            let fade_out = if fade_samples > 0 && i >= out_count - fade_samples {
-                (out_count - 1 - i) as f64 / fade_samples as f64
-            } else {
-                1.0
-            };
-            let scaled = (f64::from(raw_sample) * vol * fade_in.min(fade_out)).round().clamp(-32_768.0, 32_767.0) as i16;
-            out.extend_from_slice(&scaled.to_le_bytes());
-        }
-        Some(out)
     }
 
-    /// Stable hash representing the track's buffer identity, playback parameters, and mute flag.
     pub fn identity_hash(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        (Arc::as_ptr(&self.pcm_i16_le) as usize).hash(&mut h);
-        self.pcm_i16_le.len().hash(&mut h);
+        self.id.hash(&mut h);
+        (Arc::as_ptr(&self.pcm_i16) as usize).hash(&mut h);
+        self.pcm_i16.len().hash(&mut h);
         self.sample_rate.hash(&mut h);
-        self.volume.to_bits().hash(&mut h);
-        self.muted.hash(&mut h);
+        self.channels.hash(&mut h);
         h.finish()
     }
 }
 
-fn read_i16_le(pcm: &[u8], sample_idx: usize) -> Option<i16> {
-    let off = sample_idx.checked_mul(2)?;
-    let b = pcm.get(off..off.checked_add(2)?)?;
-    Some(i16::from_le_bytes([b.first().copied()?, b.get(1).copied()?]))
+/// Non-destructive audio clip placed on an [`AudioTrack`] using seconds-only positioning.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AudioClip {
+    pub id: AudioClipId,
+    pub asset_id: AudioAssetId,
+    /// Timeline start position in real seconds (`f64`).
+    pub timeline_start_sec: f64,
+    /// Offset into the source asset in seconds (`0.0..=asset_duration_sec`).
+    pub source_offset_sec: f64,
+    /// Clip duration on the timeline in seconds (`> 0.0`).
+    pub duration_sec: f64,
+    /// Linear clip gain multiplier (`0.0..=2.0`, default `1.0`).
+    pub gain: f32,
+    pub fade_in_sec: f64,
+    pub fade_out_sec: f64,
+    pub fade_curve: FadeCurve,
+    /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
+    pub playback_rate: f32,
 }
 
-fn compute_peaks(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
-    let samples = pcm.len() / 2;
-    if samples == 0 || sample_rate == 0 {
-        return Vec::new();
+impl Default for AudioClip {
+    fn default() -> Self {
+        Self {
+            id: AudioClipId(0),
+            asset_id: AudioAssetId(0),
+            timeline_start_sec: 0.0,
+            source_offset_sec: 0.0,
+            duration_sec: 0.0,
+            gain: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            fade_curve: FadeCurve::Linear,
+            playback_rate: 1.0,
+        }
     }
-    let step = (sample_rate / PEAKS_PER_SECOND).max(1) as usize;
-    let bucket_count = samples.div_ceil(step);
-    let mut peaks = Vec::with_capacity(bucket_count);
-    for b in 0..bucket_count {
-        let lo = b * step;
-        let hi = (lo + step).min(samples);
-        let mut max_abs = 0i32;
-        for idx in lo..hi {
-            if let Some(v) = read_i16_le(pcm, idx) {
-                let a = i32::from(v).abs().min(32_767);
-                if a > max_abs {
-                    max_abs = a;
+}
+
+impl AudioClip {
+    /// Clamps clip timing and gain parameters safely within valid asset bounds.
+    pub fn sanitize(&mut self, asset_duration_sec: f64) {
+        let max_dur = if asset_duration_sec.is_finite() { asset_duration_sec.max(0.0) } else { 0.0 };
+        if !self.timeline_start_sec.is_finite() {
+            self.timeline_start_sec = 0.0;
+        }
+        self.timeline_start_sec = self.timeline_start_sec.clamp(-36_000.0, 36_000.0);
+        if !self.source_offset_sec.is_finite() {
+            self.source_offset_sec = 0.0;
+        }
+        self.source_offset_sec = self.source_offset_sec.clamp(0.0, max_dur);
+        let rate = if self.playback_rate.is_finite() { self.playback_rate.clamp(0.25, 4.0) } else { 1.0 };
+        self.playback_rate = rate;
+        let max_clip_dur = (max_dur - self.source_offset_sec).max(0.0) / f64::from(rate);
+        if !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
+            self.duration_sec = max_clip_dur;
+        } else {
+            self.duration_sec = self.duration_sec.clamp(0.0, max_clip_dur.max(self.duration_sec.min(36_000.0)));
+        }
+        self.gain = if self.gain.is_finite() { self.gain.clamp(0.0, 2.0) } else { 1.0 };
+        self.fade_in_sec = if self.fade_in_sec.is_finite() {
+            self.fade_in_sec.clamp(0.0, self.duration_sec)
+        } else {
+            0.0
+        };
+        self.fade_out_sec = if self.fade_out_sec.is_finite() {
+            self.fade_out_sec.clamp(0.0, self.duration_sec)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn timeline_end_sec(&self) -> f64 {
+        self.timeline_start_sec + self.duration_sec.max(0.0)
+    }
+
+    pub fn fade_envelope(&self, local_sec: f64) -> f64 {
+        let dur = self.duration_sec.max(1e-6);
+        let mut env = 1.0;
+        if self.fade_in_sec > 1e-6 && local_sec < self.fade_in_sec {
+            env *= self.fade_curve.eval(local_sec / self.fade_in_sec);
+        }
+        if self.fade_out_sec > 1e-6 && local_sec > dur - self.fade_out_sec {
+            env *= self.fade_curve.eval((dur - local_sec) / self.fade_out_sec);
+        }
+        env.clamp(0.0, 1.0)
+    }
+}
+
+fn default_track_volume() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_track_height() -> f32 {
+    34.0
+}
+
+fn default_track_color() -> [u8; 4] {
+    [76, 154, 248, 255]
+}
+
+/// An audio track containing ordered non-destructive [`AudioClip`]s.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AudioTrack {
+    pub id: AudioTrackId,
+    pub name: String,
+    #[serde(default = "default_track_color")]
+    pub color: [u8; 4],
+    pub mute: bool,
+    pub solo: bool,
+    #[serde(default = "default_track_volume")]
+    pub volume: f32,
+    /// Stereo pan (`-1.0` left .. `0.0` center .. `1.0` right).
+    pub pan: f32,
+    pub locked: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default = "default_true")]
+    pub waveform_visible: bool,
+    #[serde(default = "default_track_height")]
+    pub height: f32,
+    pub clips: Vec<AudioClip>,
+}
+
+impl Default for AudioTrack {
+    fn default() -> Self {
+        Self {
+            id: AudioTrackId(0),
+            name: "Audio 1".into(),
+            color: default_track_color(),
+            mute: false,
+            solo: false,
+            volume: 1.0,
+            pan: 0.0,
+            locked: false,
+            visible: true,
+            waveform_visible: true,
+            height: 34.0,
+            clips: Vec::new(),
+        }
+    }
+}
+
+impl AudioTrack {
+    pub fn sanitize(&mut self, assets: &BTreeMap<AudioAssetId, Arc<AudioAsset>>) {
+        self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
+        self.pan = if self.pan.is_finite() { self.pan.clamp(-1.0, 1.0) } else { 0.0 };
+        self.height = if self.height.is_finite() { self.height.clamp(22.0, 160.0) } else { 34.0 };
+        for clip in &mut self.clips {
+            let dur = assets.get(&clip.asset_id).map_or(0.0, |a| a.duration_seconds());
+            clip.sanitize(dur);
+        }
+    }
+}
+
+/// Frame-anchored cue/beat/dialogue marker associated with the audio timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AudioMarker {
+    pub id: AudioMarkerId,
+    pub frame: usize,
+    pub label: String,
+    pub note: String,
+    #[serde(default = "default_track_color")]
+    pub color: [u8; 4],
+    pub kind: AudioMarkerKind,
+}
+
+impl Default for AudioMarker {
+    fn default() -> Self {
+        Self {
+            id: AudioMarkerId(0),
+            frame: 0,
+            label: String::new(),
+            note: String::new(),
+            color: [242, 184, 75, 255],
+            kind: AudioMarkerKind::Beat,
+        }
+    }
+}
+
+/// Complete multi-track audio workspace stored on [`crate::Document`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioTimeline {
+    pub assets: BTreeMap<AudioAssetId, Arc<AudioAsset>>,
+    pub tracks: Vec<AudioTrack>,
+    pub markers: Vec<AudioMarker>,
+    pub next_id: u64,
+}
+
+impl AudioTimeline {
+    pub fn new() -> Self {
+        Self { assets: BTreeMap::new(), tracks: Vec::new(), markers: Vec::new(), next_id: 1 }
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// Creates a single-track [`AudioTimeline`] from an existing shared [`Arc<AudioAsset>`].
+    pub fn from_single_asset(asset: Arc<AudioAsset>, start_sec: f64) -> Self {
+        let mut tl = Self::new();
+        let _ = tl.add_asset_as_track(asset, start_sec);
+        tl
+    }
+
+    /// Convenience builder from normalized `f32` samples (used by tests & legacy callers).
+    pub fn from_f32_samples(name: impl Into<String>, samples: &[f32], sample_rate: u32, _source_channels: u16) -> Result<Self, String> {
+        let asset_id = AudioAssetId::fresh();
+        let asset = Arc::new(AudioAsset::from_f32_mono(asset_id, name, samples, sample_rate)?);
+        Ok(Self::from_single_asset(asset, 0.0))
+    }
+
+    /// Registers `asset` (if not already present) and appends a new track holding one full-length clip.
+    pub fn add_asset_as_track(&mut self, asset: Arc<AudioAsset>, start_sec: f64) -> (AudioTrackId, AudioClipId) {
+        let asset_id = asset.id;
+        let track_name = asset.name.clone();
+        let dur_sec = asset.duration_seconds();
+        self.assets.insert(asset_id, asset);
+
+        let track_id = AudioTrackId(self.alloc_id());
+        let clip_id = AudioClipId(self.alloc_id());
+        let mut clip = AudioClip {
+            id: clip_id,
+            asset_id,
+            timeline_start_sec: if start_sec.is_finite() { start_sec.clamp(-36_000.0, 36_000.0) } else { 0.0 },
+            source_offset_sec: 0.0,
+            duration_sec: dur_sec,
+            gain: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            fade_curve: FadeCurve::Linear,
+            playback_rate: 1.0,
+        };
+        clip.sanitize(dur_sec);
+
+        let track = AudioTrack { id: track_id, name: track_name, clips: vec![clip], ..AudioTrack::default() };
+        self.tracks.push(track);
+        (track_id, clip_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    pub fn primary_track(&self) -> Option<&AudioTrack> {
+        self.tracks.first()
+    }
+
+    pub fn primary_track_mut(&mut self) -> Option<&mut AudioTrack> {
+        self.tracks.first_mut()
+    }
+
+    pub fn primary_clip(&self) -> Option<&AudioClip> {
+        self.tracks.first().and_then(|t| t.clips.first())
+    }
+
+    pub fn primary_clip_mut(&mut self) -> Option<&mut AudioClip> {
+        self.tracks.first_mut().and_then(|t| t.clips.first_mut())
+    }
+
+    pub fn primary_asset(&self) -> Option<&AudioAsset> {
+        self.primary_clip()
+            .and_then(|c| self.assets.get(&c.asset_id))
+            .map(Arc::as_ref)
+            .or_else(|| self.assets.values().next().map(Arc::as_ref))
+    }
+
+    pub fn track_by_id(&self, id: AudioTrackId) -> Option<&AudioTrack> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn track_by_id_mut(&mut self, id: AudioTrackId) -> Option<&mut AudioTrack> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|t| t.solo)
+    }
+
+    pub fn track_is_audible(&self, track: &AudioTrack) -> bool {
+        if track.mute || !track.volume.is_finite() || track.volume <= 0.0001 {
+            return false;
+        }
+        !self.any_solo() || track.solo
+    }
+
+    pub fn any_peaks_building(&self) -> bool {
+        self.assets.values().any(|a| !a.peaks.is_complete())
+    }
+
+    /// Removes assets not referenced by any remaining clip.
+    pub fn prune_unused_assets(&mut self) {
+        let mut used = std::collections::BTreeSet::new();
+        for t in &self.tracks {
+            for c in &t.clips {
+                used.insert(c.asset_id);
+            }
+        }
+        self.assets.retain(|id, _| used.contains(id));
+    }
+
+    /// True timeline end across all clips in seconds.
+    pub fn total_duration_seconds(&self) -> f64 {
+        let mut max_end = 0.0f64;
+        for track in &self.tracks {
+            for clip in &track.clips {
+                max_end = max_end.max(clip.timeline_end_sec());
+            }
+        }
+        max_end
+    }
+
+    /// Primary native sample rate preserved for device playback (never hardcoded to 44.1 kHz).
+    pub fn output_sample_rate(&self) -> u32 {
+        self.primary_asset()
+            .map(|a| a.sample_rate)
+            .or_else(|| self.assets.values().next().map(|a| a.sample_rate))
+            .unwrap_or(48_000)
+            .clamp(1, MAX_SAMPLE_RATE)
+    }
+
+    /// Evaluates mixed bipolar `(min, max)` waveform peak across `[t0, t1)` seconds.
+    pub fn min_max_for_time_range(&self, t0: f64, t1: f64) -> (f32, f32) {
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+            return (0.0, 0.0);
+        }
+        let mut min_v = 0.0f32;
+        let mut max_v = 0.0f32;
+        let mut any = false;
+        for track in &self.tracks {
+            if !self.track_is_audible(track) {
+                continue;
+            }
+            let (lo, hi) = self.track_min_max_for_time_range(track, t0, t1);
+            if lo != 0.0 || hi != 0.0 {
+                min_v = if any { min_v.min(lo) } else { lo };
+                max_v = if any { max_v.max(hi) } else { hi };
+                any = true;
+            }
+        }
+        if any { (min_v.clamp(-1.0, 1.0), max_v.clamp(-1.0, 1.0)) } else { (0.0, 0.0) }
+    }
+
+    /// Evaluates bipolar `(min, max)` waveform range for a single `track` across `[t0, t1)` seconds.
+    pub fn track_min_max_for_time_range(&self, track: &AudioTrack, t0: f64, t1: f64) -> (f32, f32) {
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+            return (0.0, 0.0);
+        }
+        let vol = if track.volume.is_finite() { track.volume.clamp(0.0, 2.0) } else { 1.0 };
+        let mut min_v = 0.0f32;
+        let mut max_v = 0.0f32;
+        let mut any = false;
+        for clip in &track.clips {
+            let c_start = clip.timeline_start_sec;
+            let c_end = clip.timeline_end_sec();
+            let ov0 = t0.max(c_start);
+            let ov1 = t1.min(c_end);
+            if ov1 <= ov0 {
+                continue;
+            }
+            let Some(asset) = self.assets.get(&clip.asset_id) else {
+                continue;
+            };
+            let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+            let s0 = clip.source_offset_sec + (ov0 - c_start) * rate;
+            let s1 = clip.source_offset_sec + (ov1 - c_start) * rate;
+            let (lo, hi) = asset.min_max_for_time_range(s0, s1);
+            let scale = vol * clip.gain.clamp(0.0, 2.0);
+            let lo_s = (lo * scale).clamp(-1.0, 1.0);
+            let hi_s = (hi * scale).clamp(-1.0, 1.0);
+            min_v = if any { min_v.min(lo_s) } else { lo_s };
+            max_v = if any { max_v.max(hi_s) } else { hi_s };
+            any = true;
+        }
+        if any { (min_v, max_v) } else { (0.0, 0.0) }
+    }
+
+    /// Maximum normalized amplitude (`0.0..=1.0`) across `[t0, t1)` seconds.
+    pub fn peak_for_time_range(&self, t0: f64, t1: f64) -> f32 {
+        let (lo, hi) = self.min_max_for_time_range(t0, t1);
+        lo.abs().max(hi.abs()).clamp(0.0, 1.0)
+    }
+
+    /// Mixes all audible tracks/clips across `[start_sec, start_sec + duration_sec)` into a
+    /// click-free 16-bit stereo RIFF/WAVE payload at `output_sample_rate()`.
+    pub fn extract_wav_slice(&self, start_sec: f64, duration_sec: f64, fade_ms: f32) -> Option<Vec<u8>> {
+        if !start_sec.is_finite() || !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return None;
+        }
+        let slice_end = start_sec + duration_sec;
+        if !self.has_audible_overlap(start_sec, slice_end) {
+            return None;
+        }
+        let out_sr = self.output_sample_rate();
+        let out_frames = ((duration_sec * f64::from(out_sr)).round() as usize).clamp(1, MAX_AUDIO_SAMPLES / 2);
+        let data_bytes = u32::try_from(out_frames.checked_mul(4)?).ok()?;
+        let fade_samples = if fade_ms.is_finite() && fade_ms > 0.0 {
+            ((fade_ms.clamp(0.0, 50.0) / 1000.0) * out_sr as f32).round() as usize
+        } else {
+            0
+        }
+        .min(out_frames / 2);
+
+        let mut mix_l = vec![0.0f32; out_frames];
+        let mut mix_r = vec![0.0f32; out_frames];
+        self.accumulate_stereo_mix(start_sec, out_sr, out_frames, &mut mix_l, &mut mix_r);
+
+        let mut out = Vec::with_capacity(44usize.saturating_add(data_bytes as usize));
+        write_stereo_wav_header(&mut out, out_sr, data_bytes);
+        for i in 0..out_frames {
+            let fade_in = if fade_samples > 0 && i < fade_samples {
+                i as f32 / fade_samples as f32
+            } else {
+                1.0
+            };
+            let fade_out = if fade_samples > 0 && i >= out_frames - fade_samples {
+                (out_frames - 1 - i) as f32 / fade_samples as f32
+            } else {
+                1.0
+            };
+            let env = fade_in.min(fade_out);
+            let l_q = (mix_l.get(i).copied().unwrap_or(0.0) * env * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+            let r_q = (mix_r.get(i).copied().unwrap_or(0.0) * env * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+            out.extend_from_slice(&l_q.to_le_bytes());
+            out.extend_from_slice(&r_q.to_le_bytes());
+        }
+        Some(out)
+    }
+
+    /// Mixes audible tracks across `[start_sec, start_sec + duration_sec)` into mono `f32` samples at `target_sr`.
+    pub fn mix_mono_f32_slice(&self, start_sec: f64, duration_sec: f64, target_sr: u32) -> Vec<f32> {
+        if !start_sec.is_finite() || !duration_sec.is_finite() || duration_sec <= 0.0 || target_sr == 0 {
+            return Vec::new();
+        }
+        let sr = target_sr.clamp(1, MAX_SAMPLE_RATE);
+        let out_frames = ((duration_sec * f64::from(sr)).round() as usize).clamp(1, MAX_AUDIO_SAMPLES);
+        let mut mix_l = vec![0.0f32; out_frames];
+        let mut mix_r = vec![0.0f32; out_frames];
+        self.accumulate_stereo_mix(start_sec, sr, out_frames, &mut mix_l, &mut mix_r);
+        let mut mono = Vec::with_capacity(out_frames);
+        for (l, r) in mix_l.iter().zip(mix_r.iter()) {
+            mono.push(((l + r) * 0.5).clamp(-1.0, 1.0));
+        }
+        mono
+    }
+
+    fn has_audible_overlap(&self, start_sec: f64, end_sec: f64) -> bool {
+        for track in &self.tracks {
+            if !self.track_is_audible(track) {
+                continue;
+            }
+            for clip in &track.clips {
+                if clip.timeline_end_sec() > start_sec
+                    && clip.timeline_start_sec < end_sec
+                    && self.assets.contains_key(&clip.asset_id)
+                {
+                    return true;
                 }
             }
         }
-        let q = ((max_abs * 255) / 32_767).clamp(0, 255) as u8;
-        peaks.push(q);
+        false
     }
-    peaks
+
+    fn accumulate_stereo_mix(&self, start_sec: f64, out_sr: u32, out_frames: usize, mix_l: &mut [f32], mix_r: &mut [f32]) {
+        let out_rate = f64::from(out_sr.max(1));
+        let slice_end = start_sec + out_frames as f64 / out_rate;
+        for track in &self.tracks {
+            if !self.track_is_audible(track) {
+                continue;
+            }
+            let (pan_l, pan_r) = stereo_pan_gains(track.pan);
+            let tr_vol = track.volume.clamp(0.0, 2.0);
+            for clip in &track.clips {
+                let c_start = clip.timeline_start_sec;
+                let c_end = clip.timeline_end_sec();
+                if c_end <= start_sec || c_start >= slice_end {
+                    continue;
+                }
+                let Some(asset) = self.assets.get(&clip.asset_id) else {
+                    continue;
+                };
+                mix_clip_into_stereo(asset, clip, tr_vol, pan_l, pan_r, start_sec, out_rate, out_frames, mix_l, mix_r);
+            }
+        }
+    }
+
+    pub fn identity_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.tracks.len().hash(&mut h);
+        for track in &self.tracks {
+            track.id.hash(&mut h);
+            track.mute.hash(&mut h);
+            track.solo.hash(&mut h);
+            track.volume.to_bits().hash(&mut h);
+            track.pan.to_bits().hash(&mut h);
+            track.clips.len().hash(&mut h);
+            for clip in &track.clips {
+                clip.id.hash(&mut h);
+                clip.asset_id.hash(&mut h);
+                clip.timeline_start_sec.to_bits().hash(&mut h);
+                clip.source_offset_sec.to_bits().hash(&mut h);
+                clip.duration_sec.to_bits().hash(&mut h);
+                clip.gain.to_bits().hash(&mut h);
+                clip.fade_in_sec.to_bits().hash(&mut h);
+                clip.fade_out_sec.to_bits().hash(&mut h);
+                clip.fade_curve.hash(&mut h);
+                clip.playback_rate.to_bits().hash(&mut h);
+                if let Some(asset) = self.assets.get(&clip.asset_id) {
+                    asset.identity_hash().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
 }
 
-fn write_wav_header(out: &mut Vec<u8>, sample_rate: u32, data_bytes: u32) {
-    let byte_rate = sample_rate.saturating_mul(2);
+fn stereo_pan_gains(pan: f32) -> (f32, f32) {
+    let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    let angle = (p + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_clip_into_stereo(
+    asset: &AudioAsset,
+    clip: &AudioClip,
+    track_vol: f32,
+    pan_l: f32,
+    pan_r: f32,
+    slice_start_sec: f64,
+    out_rate: f64,
+    out_frames: usize,
+    mix_l: &mut [f32],
+    mix_r: &mut [f32],
+) {
+    let asset_dur = asset.duration_seconds();
+    if asset_dur <= 0.0 || asset.frame_count() == 0 {
+        return;
+    }
+    let ov_start = slice_start_sec.max(clip.timeline_start_sec);
+    let ov_end = (slice_start_sec + out_frames as f64 / out_rate).min(clip.timeline_end_sec());
+    if ov_end <= ov_start {
+        return;
+    }
+    let i_start = (((ov_start - slice_start_sec) * out_rate).floor().max(0.0) as usize).min(out_frames);
+    let i_end = (((ov_end - slice_start_sec) * out_rate).ceil().max(0.0) as usize).min(out_frames);
+    let asset_rate = f64::from(asset.sample_rate.max(1));
+    let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+    let clip_gain = clip.gain.clamp(0.0, 2.0) * track_vol;
+    let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
+
+    for i in i_start..i_end {
+        let t = slice_start_sec + i as f64 / out_rate;
+        let local_sec = t - clip.timeline_start_sec;
+        if local_sec < 0.0 || local_sec >= clip.duration_sec {
+            continue;
+        }
+        let src_sec = (src_off + local_sec * rate).clamp(0.0, asset_dur);
+        let (sl, sr) = asset.sample_interpolated_stereo(src_sec * asset_rate);
+        let env = clip.fade_envelope(local_sec) as f32;
+        let g = clip_gain * env;
+        if let Some(slot_l) = mix_l.get_mut(i) {
+            *slot_l += sl * g * pan_l;
+        }
+        if let Some(slot_r) = mix_r.get_mut(i) {
+            *slot_r += sr * g * pan_r;
+        }
+    }
+}
+
+fn write_stereo_wav_header(out: &mut Vec<u8>, sample_rate: u32, data_bytes: u32) {
+    let byte_rate = sample_rate.saturating_mul(4);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&36u32.saturating_add(data_bytes).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    out.extend_from_slice(&2u16.to_le_bytes()); // Stereo
     out.extend_from_slice(&sample_rate.to_le_bytes());
     out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    out.extend_from_slice(&4u16.to_le_bytes()); // Block align (2ch * 2 bytes)
     out.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
@@ -244,41 +1116,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_f32_samples_computes_peaks_and_validates() {
+    fn from_f32_samples_computes_bipolar_pyramid_and_validates() {
         let mut samples = vec![0.0f32; 4000];
-        for s in samples.iter_mut().take(2000).skip(1000) {
-            *s = 0.5;
+        for (idx, s) in samples.iter_mut().enumerate().take(2000).skip(1000) {
+            *s = if idx.is_multiple_of(2) { 0.5 } else { -0.25 };
         }
-        let track = AudioTrack::from_f32_samples("voice.wav", &samples, 8000, 1).expect("valid track");
-        assert_eq!(track.sample_count(), 4000);
-        assert!((track.duration_seconds() - 0.5).abs() < 1e-6);
-        assert!(track.peak_for_time_range(0.0, 0.1) < 0.02);
-        assert!((track.peak_for_time_range(0.15, 0.22) - 0.5).abs() < 0.03);
-        assert_eq!(track.peak_for_time_range(2.0, 3.0), 0.0);
+        let tl = AudioTimeline::from_f32_samples("voice.wav", &samples, 8000, 1).expect("valid audio timeline");
+        let asset = tl.primary_asset().expect("primary asset");
+        assert_eq!(asset.frame_count(), 4000);
+        assert!((asset.duration_seconds() - 0.5).abs() < 1e-6);
+        assert!(tl.peak_for_time_range(0.0, 0.1) < 0.02);
+        let (lo, hi) = tl.min_max_for_time_range(0.15, 0.22);
+        assert!(lo < -0.20 && hi > 0.45, "got ({lo}, {hi})");
+        assert_eq!(tl.peak_for_time_range(2.0, 3.0), 0.0);
 
-        assert!(AudioTrack::from_f32_samples("bad", &[], 8000, 1).is_err());
-        assert!(AudioTrack::from_f32_samples("bad", &[0.0], 0, 1).is_err());
-        assert!(AudioTrack::from_f32_samples("bad", &[0.0], 8000, 0).is_err());
+        assert!(AudioTimeline::from_f32_samples("bad", &[], 8000, 1).is_err());
+        assert!(AudioTimeline::from_f32_samples("bad", &[0.0], 0, 1).is_err());
     }
 
     #[test]
-    fn extract_wav_slice_applies_click_free_fade_and_leading_silence() {
-        let samples = vec![1.0f32; 800]; // 0.1s at 8000 Hz
-        let mut track = AudioTrack::from_f32_samples("tone.wav", &samples, 8000, 1).expect("track");
+    fn shared_asset_and_partial_eq_ignores_peak_build_progress() {
+        let pcm = Arc::new(vec![16_000i16; 16_000]);
+        let a1 = AudioAsset::from_pcm_i16(AudioAssetId(10), "clip.wav", 48_000, 1, Arc::clone(&pcm)).expect("a1");
+        let a2 = AudioAsset::from_pcm_i16(AudioAssetId(10), "clip.wav", 48_000, 1, Arc::clone(&pcm)).expect("a2");
+        assert_eq!(a1, a2);
+        assert_eq!(Arc::as_ptr(&a1.pcm_i16), Arc::as_ptr(&a2.pcm_i16));
+    }
 
-        // Negative start pads leading silence.
-        let wav = track.extract_wav_slice(-0.025, 0.075, 4.0).expect("wav slice");
+    #[test]
+    fn extract_wav_slice_preserves_sample_rate_and_applies_click_free_fade() {
+        let samples = vec![1.0f32; 4800]; // 0.1s at 48,000 Hz
+        let mut tl = AudioTimeline::from_f32_samples("tone.wav", &samples, 48_000, 1).expect("track");
+
+        let wav = tl.extract_wav_slice(-0.02, 0.06, 4.0).expect("wav slice");
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
+        let sr = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+        assert_eq!(sr, 48_000);
         let pcm = &wav[44..];
-        assert_eq!(pcm.len(), 600 * 2);
-        // First 200 samples (0.025s) are silent.
+        assert_eq!(pcm.len(), 2880 * 4); // 0.06s stereo @ 48kHz
         assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 0);
-        // Very last sample faded out to 0.
-        let last = i16::from_le_bytes([pcm[pcm.len() - 2], pcm[pcm.len() - 1]]);
-        assert_eq!(last, 0);
+        let last_l = i16::from_le_bytes([pcm[pcm.len() - 4], pcm[pcm.len() - 3]]);
+        assert_eq!(last_l, 0);
 
-        track.muted = true;
-        assert!(track.extract_wav_slice(0.0, 0.05, 4.0).is_none());
+        tl.tracks[0].mute = true;
+        assert!(tl.extract_wav_slice(0.0, 0.05, 4.0).is_none());
+    }
+
+    #[test]
+    fn clip_sanitize_clamps_source_offset_so_low_fps_never_silences() {
+        let mut clip = AudioClip {
+            id: AudioClipId(1),
+            asset_id: AudioAssetId(1),
+            timeline_start_sec: 1.5,
+            source_offset_sec: 999.0,
+            duration_sec: 5.0,
+            ..AudioClip::default()
+        };
+        clip.sanitize(10.0);
+        assert!((clip.source_offset_sec - 10.0).abs() < 1e-6);
+        assert!((clip.timeline_start_sec - 1.5).abs() < 1e-6);
     }
 }

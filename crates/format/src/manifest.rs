@@ -76,9 +76,12 @@ pub struct DocM {
     /// Window › Timeline.
     #[serde(default)]
     pub timeline: Option<photocraft_doc::Timeline>,
-    /// Embedded animation audio track (mono i16 PCM stored as a binary blob).
+    /// Legacy single-track audio field (read-only migration for older `.pcraft` files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioTrackM>,
+    /// Embedded multi-track animation audio workspace (shared `i16` PCM asset blobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_timeline: Option<AudioTimelineM>,
     /// The JPEG quality / WebP encoding File › Save reuses.
     #[serde(default, skip_serializing_if = "photocraft_doc::FileEncoding::is_empty")]
     pub file_encoding: photocraft_doc::FileEncoding,
@@ -108,8 +111,33 @@ pub struct AudioTrackM {
     pub pcm_i16_le: Hash,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioAssetM {
+    pub id: u64,
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pcm_i16_le: Hash,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTimelineM {
+    #[serde(default)]
+    pub assets: Vec<AudioAssetM>,
+    #[serde(default)]
+    pub tracks: Vec<photocraft_doc::AudioTrack>,
+    #[serde(default)]
+    pub markers: Vec<photocraft_doc::AudioMarker>,
+    #[serde(default = "default_audio_next_id")]
+    pub next_id: u64,
+}
+
 fn default_audio_volume() -> f32 {
     1.0
+}
+
+fn default_audio_next_id() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

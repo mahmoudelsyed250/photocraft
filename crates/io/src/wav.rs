@@ -13,6 +13,172 @@ use std::fmt;
 /// (10 minutes at 48 kHz, about 57.6 MB stored as 16-bit PCM).
 pub const MAX_DECODED_SECONDS: u32 = 600;
 
+/// A decoded interleaved 16-bit PCM audio buffer with its native sample rate and channel count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedAudioPcm {
+    pub samples: Vec<i16>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Why multi-format audio decoding failed. Every variant is returned cleanly as `Result`, never a panic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioDecodeError {
+    EmptyInput,
+    UnsupportedOrCorrupt(String),
+    NoAudioTrack,
+    TooLong,
+    InvalidStream(String),
+}
+
+impl fmt::Display for AudioDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyInput => write!(f, "audio file is empty"),
+            Self::UnsupportedOrCorrupt(why) => write!(f, "unsupported or corrupt audio file: {why}"),
+            Self::NoAudioTrack => write!(f, "no decodable audio stream found in file"),
+            Self::TooLong => write!(f, "decoded audio exceeds the 512 MiB PCM memory limit"),
+            Self::InvalidStream(why) => write!(f, "invalid audio stream parameters: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for AudioDecodeError {}
+
+#[allow(clippy::type_complexity)]
+fn append_decoded_packet(
+    decoded: symphonia::core::audio::AudioBufferRef<'_>,
+    out_rate: &mut Option<u32>,
+    out_channels: &mut Option<u16>,
+    sample_buf: &mut Option<(usize, u32, usize, symphonia::core::audio::SampleBuffer<i16>)>,
+    out_samples: &mut Vec<i16>,
+) -> Result<(), AudioDecodeError> {
+    use symphonia::core::audio::SampleBuffer;
+
+    let spec = *decoded.spec();
+    let ch_count = spec.channels.count();
+    if spec.rate == 0 || spec.rate > MAX_SAMPLE_RATE {
+        return Err(AudioDecodeError::InvalidStream(format!("{} Hz is outside 1..={MAX_SAMPLE_RATE}", spec.rate)));
+    }
+    if ch_count == 0 || ch_count > usize::from(photocraft_doc::MAX_AUDIO_CHANNELS) {
+        return Err(AudioDecodeError::InvalidStream(format!("{ch_count} channels is unsupported")));
+    }
+    let ch_u16 = u16::try_from(ch_count).map_err(|_| AudioDecodeError::InvalidStream("invalid channel count".into()))?;
+    if let (Some(prev_r), Some(prev_c)) = (*out_rate, *out_channels)
+        && (prev_r != spec.rate || prev_c != ch_u16)
+    {
+        return Err(AudioDecodeError::InvalidStream("mid-stream sample rate or channel change is unsupported".into()));
+    }
+    *out_rate = Some(spec.rate);
+    *out_channels = Some(ch_u16);
+
+    let pkt_cap = decoded.capacity();
+    let pkt_frames = decoded.frames();
+    let cap_samples = pkt_cap.checked_mul(ch_count).ok_or(AudioDecodeError::TooLong)?;
+    let needed_samples = pkt_frames.checked_mul(ch_count).ok_or(AudioDecodeError::TooLong)?;
+    if cap_samples > photocraft_doc::MAX_AUDIO_SAMPLES
+        || out_samples.len().checked_add(needed_samples).is_none_or(|t| t > photocraft_doc::MAX_AUDIO_SAMPLES)
+    {
+        return Err(AudioDecodeError::TooLong);
+    }
+
+    let reuse = matches!(
+        sample_buf.as_ref(),
+        Some((cap, r, c, _)) if *cap >= pkt_cap && *r == spec.rate && *c == ch_count
+    );
+    if !reuse {
+        *sample_buf = Some((pkt_cap, spec.rate, ch_count, SampleBuffer::<i16>::new(pkt_cap as u64, spec)));
+    }
+    if let Some((_, _, _, buf)) = sample_buf.as_mut() {
+        buf.copy_interleaved_ref(decoded);
+        out_samples.extend_from_slice(buf.samples());
+    }
+    Ok(())
+}
+
+/// Decodes MP3, FLAC, WAV, AIFF, OGG, or M4A/AAC bytes into interleaved `i16` PCM while
+/// preserving the source's true `sample_rate` and `channels` and enforcing strict memory bounds.
+pub fn decode_audio(bytes: &[u8], hint_ext: Option<&str>) -> Result<DecodedAudioPcm, AudioDecodeError> {
+    use std::io::Cursor;
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    if bytes.is_empty() {
+        return Err(AudioDecodeError::EmptyInput);
+    }
+
+    let mut hint = Hint::new();
+    if let Some(ext) = hint_ext.map(str::trim).filter(|s| !s.is_empty()) {
+        hint.with_extension(ext.trim_start_matches('.'));
+    }
+
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| AudioDecodeError::UnsupportedOrCorrupt(e.to_string()))?
+        .format;
+
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or(AudioDecodeError::NoAudioTrack)?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| AudioDecodeError::UnsupportedOrCorrupt(e.to_string()))?;
+
+    let mut out_samples: Vec<i16> = Vec::new();
+    let mut out_rate: Option<u32> = None;
+    let mut out_channels: Option<u16> = None;
+    let mut sample_buf = None;
+    let mut consecutive_errors = 0usize;
+    let mut resets = 0usize;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) if resets < 4 => {
+                resets += 1;
+                decoder.reset();
+                continue;
+            }
+            Err(e) => return Err(AudioDecodeError::UnsupportedOrCorrupt(e.to_string())),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                consecutive_errors = 0;
+                append_decoded_packet(decoded, &mut out_rate, &mut out_channels, &mut sample_buf, &mut out_samples)?;
+            }
+            Err(SymphoniaError::DecodeError(_)) if consecutive_errors < 64 => {
+                consecutive_errors += 1;
+            }
+            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) if resets < 4 => {
+                resets += 1;
+                decoder.reset();
+            }
+            Err(e) => return Err(AudioDecodeError::UnsupportedOrCorrupt(e.to_string())),
+        }
+    }
+
+    let (Some(sample_rate), Some(channels)) = (out_rate, out_channels) else {
+        return Err(AudioDecodeError::NoAudioTrack);
+    };
+    if out_samples.is_empty() {
+        return Err(AudioDecodeError::NoAudioTrack);
+    }
+    Ok(DecodedAudioPcm { samples: out_samples, sample_rate, channels })
+}
+
 /// A decoded mono track: samples in `-1.0..=1.0`, plus the source's own rate and channel count.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedAudio {
@@ -361,5 +527,21 @@ mod tests {
         let data = vec![128u8; frames as usize];
         let file = wav(1, 1, 8_000, 8, &data);
         assert_eq!(decode_wav(&file), Err(WavError::TooLong { seconds: MAX_DECODED_SECONDS + 1 }));
+    }
+
+    #[test]
+    fn decode_audio_preserves_sample_rate_and_interleaved_channels() {
+        let mut pcm = Vec::new();
+        for (l, r) in [(10_000i16, -10_000i16), (20_000, -20_000)] {
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let file = wav(1, 2, 48_000, 16, &pcm);
+        let decoded = decode_audio(&file, Some("wav")).expect("symphonia decodes 48kHz stereo WAV");
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.samples, vec![10_000, -10_000, 20_000, -20_000]);
+        assert!(decode_audio(&[], Some("wav")).is_err());
+        assert!(decode_audio(b"not valid audio", Some("mp3")).is_err());
     }
 }
