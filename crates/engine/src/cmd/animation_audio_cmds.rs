@@ -1,9 +1,12 @@
-//! 2D animation audio commands: import multi-format audio into the document, inspect properties,
-//! adjust timing/volume/pan/mute/solo, or remove tracks (`animation.audio.*`).
+//! 2D animation audio commands: multi-track import, non-destructive clip editing (move, trim,
+//! slip, fade, split, copy/cut/paste, duplicate, join, delete/ripple delete), track headers, and
+//! batch drag-and-drop (`animation.audio.*`).
 
 use std::sync::Arc;
 
-use photocraft_doc::{AudioAsset, AudioAssetId, AudioClipId, AudioTimeline, AudioTrackId, Timeline};
+use photocraft_doc::{
+    AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioTimeline, AudioTrack, AudioTrackId, Document, FadeCurve, Timeline,
+};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -12,6 +15,33 @@ use crate::{EngineError, Result, Session};
 const MAX_AUDIO_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_AUDIO_OFFSET: i32 = 100_000;
 const MAX_AUDIO_SECONDS: f64 = 36_000.0;
+const MIN_CLIP_DUR_SEC: f64 = 0.005;
+
+const DEFAULT_TRACK_PALETTE: [[u8; 4]; 8] = [
+    [76, 154, 248, 255],
+    [68, 198, 134, 255],
+    [240, 168, 64, 255],
+    [186, 114, 242, 255],
+    [236, 98, 128, 255],
+    [64, 200, 212, 255],
+    [146, 206, 78, 255],
+    [244, 124, 72, 255],
+];
+
+/// Single copied audio clip entry retained in [`Session::audio_clipboard`] with shared PCM.
+#[derive(Clone, Debug)]
+pub struct AudioClipboardEntry {
+    pub clip: AudioClip,
+    pub asset: Arc<AudioAsset>,
+    pub track_offset: usize,
+}
+
+/// Session-wide multi-clip audio clipboard (`animation.audio.copy` / `cut` / `paste`).
+#[derive(Clone, Debug, Default)]
+pub struct AudioClipboard {
+    pub entries: Vec<AudioClipboardEntry>,
+    pub base_sec: f64,
+}
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -35,6 +65,15 @@ fn has_timeline(s: &Session) -> std::result::Result<(), String> {
     if st.doc.timeline.is_some() { Ok(()) } else { Err("no timeline (create one first)".into()) }
 }
 
+fn has_audio_clipboard(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    if s.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty()) {
+        Ok(())
+    } else {
+        Err("audio clipboard is empty".into())
+    }
+}
+
 fn opt_offset(cmd: &str, p: &Value) -> Result<Option<i32>> {
     let Some(v) = p.get("offset").filter(|v| !v.is_null()) else { return Ok(None) };
     let n = v
@@ -54,6 +93,10 @@ fn opt_f64_range(cmd: &str, p: &Value, key: &str, min: f64, max: f64) -> Result<
     Ok(Some(val))
 }
 
+fn req_f64_range(cmd: &str, p: &Value, key: &str, min: f64, max: f64) -> Result<f64> {
+    opt_f64_range(cmd, p, key, min, max)?.ok_or_else(|| bad(cmd, format!("need `{key}`")))
+}
+
 fn opt_f32_range(cmd: &str, p: &Value, key: &str, min: f64, max: f64) -> Result<Option<f32>> {
     Ok(opt_f64_range(cmd, p, key, min, max)?.map(|f| f as f32))
 }
@@ -64,12 +107,177 @@ fn opt_u64(cmd: &str, p: &Value, key: &str) -> Result<Option<u64>> {
     Ok(Some(val))
 }
 
+fn opt_usize(cmd: &str, p: &Value, key: &str) -> Result<Option<usize>> {
+    let Some(v) = opt_u64(cmd, p, key)? else { return Ok(None) };
+    let val = usize::try_from(v).map_err(|_| bad(cmd, format!("`{key}` out of range")))?;
+    Ok(Some(val))
+}
+
 fn opt_bool(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(v) => Err(bad(cmd, format!("`{key}` must be true or false, got {v}"))),
     }
+}
+
+fn opt_name(cmd: &str, p: &Value) -> Result<Option<String>> {
+    let Some(v) = p.get("name").filter(|v| !v.is_null()) else { return Ok(None) };
+    let s = v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 128);
+    s.map(|name| Some(name.to_string())).ok_or_else(|| bad(cmd, "`name` must be a non-empty string (<= 128 chars)"))
+}
+
+fn opt_color(cmd: &str, p: &Value) -> Result<Option<[u8; 4]>> {
+    let Some(v) = p.get("color").filter(|v| !v.is_null()) else { return Ok(None) };
+    let arr = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| bad(cmd, "`color` must be [r, g, b, a]"))?;
+    let mut rgba = [0u8; 4];
+    for (dst, item) in rgba.iter_mut().zip(arr.iter()) {
+        let n = item
+            .as_u64()
+            .and_then(|u| u8::try_from(u).ok())
+            .ok_or_else(|| bad(cmd, "`color` channels must be integers in 0..=255"))?;
+        *dst = n;
+    }
+    Ok(Some(rgba))
+}
+
+fn opt_fade_curve(cmd: &str, p: &Value) -> Result<Option<FadeCurve>> {
+    let Some(v) = p.get("fadeCurve").filter(|v| !v.is_null()) else { return Ok(None) };
+    match v.as_str() {
+        Some("linear") => Ok(Some(FadeCurve::Linear)),
+        Some("equalPower") => Ok(Some(FadeCurve::EqualPower)),
+        Some("exponential") => Ok(Some(FadeCurve::Exponential)),
+        _ => Err(bad(cmd, format!("`fadeCurve` must be linear, equalPower, or exponential, got {v}"))),
+    }
+}
+
+fn fade_curve_str(curve: FadeCurve) -> &'static str {
+    match curve {
+        FadeCurve::Linear => "linear",
+        FadeCurve::EqualPower => "equalPower",
+        FadeCurve::Exponential => "exponential",
+    }
+}
+
+fn req_clip_ids(cmd: &str, p: &Value) -> Result<Vec<AudioClipId>> {
+    let arr = p
+        .get("clipIds")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| bad(cmd, "need non-empty `clipIds` array"))?;
+    let mut ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.as_u64().ok_or_else(|| bad(cmd, "each clipId must be a non-negative integer"))?;
+        let cid = AudioClipId(id);
+        if !ids.contains(&cid) {
+            ids.push(cid);
+        }
+    }
+    Ok(ids)
+}
+
+/// Strictly clamps non-destructive clip bounds so `source_offset_sec + duration_sec * rate <= asset_dur`
+/// and `fade_in_sec + fade_out_sec <= duration_sec`.
+fn clamp_clip_non_destructive(clip: &mut AudioClip, asset_dur: f64, prefer_fade_out: bool) {
+    let dur_max = if asset_dur.is_finite() { asset_dur.max(0.0) } else { 0.0 };
+    if !clip.timeline_start_sec.is_finite() {
+        clip.timeline_start_sec = 0.0;
+    }
+    clip.timeline_start_sec = clip.timeline_start_sec.clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+    if !clip.source_offset_sec.is_finite() {
+        clip.source_offset_sec = 0.0;
+    }
+    clip.playback_rate = if clip.playback_rate.is_finite() { clip.playback_rate.clamp(0.25, 4.0) } else { 1.0 };
+    clip.source_offset_sec = clip.source_offset_sec.clamp(0.0, dur_max);
+
+    let rate = f64::from(clip.playback_rate);
+    let max_clip_dur = ((dur_max - clip.source_offset_sec).max(0.0)) / rate;
+    if dur_max > 0.0 {
+        let min_dur = MIN_CLIP_DUR_SEC.min(max_clip_dur);
+        let raw_dur = if clip.duration_sec.is_finite() && clip.duration_sec > 0.0 {
+            clip.duration_sec
+        } else {
+            max_clip_dur
+        };
+        clip.duration_sec = raw_dur.clamp(min_dur, max_clip_dur);
+    } else {
+        clip.duration_sec = 0.0;
+    }
+    clip.gain = if clip.gain.is_finite() { clip.gain.clamp(0.0, 2.0) } else { 1.0 };
+    clip.fade_in_sec = if clip.fade_in_sec.is_finite() {
+        clip.fade_in_sec.clamp(0.0, clip.duration_sec)
+    } else {
+        0.0
+    };
+    clip.fade_out_sec = if clip.fade_out_sec.is_finite() {
+        clip.fade_out_sec.clamp(0.0, clip.duration_sec)
+    } else {
+        0.0
+    };
+    if clip.fade_in_sec + clip.fade_out_sec > clip.duration_sec {
+        if prefer_fade_out {
+            clip.fade_in_sec = (clip.duration_sec - clip.fade_out_sec).max(0.0);
+        } else {
+            clip.fade_out_sec = (clip.duration_sec - clip.fade_in_sec).max(0.0);
+        }
+    }
+}
+
+fn sort_track_clips(track: &mut AudioTrack) {
+    track.clips.sort_by(|a, b| a.timeline_start_sec.total_cmp(&b.timeline_start_sec).then_with(|| a.id.0.cmp(&b.id.0)));
+}
+
+fn track_has_overlap(track: &AudioTrack, start_sec: f64, end_sec: f64) -> bool {
+    track
+        .clips
+        .iter()
+        .any(|c| c.timeline_start_sec < end_sec - 1e-4 && c.timeline_end_sec() > start_sec + 1e-4)
+}
+
+fn ensure_timeline_for_audio(doc: &mut Document, min_dur_sec: f64, offset: Option<i32>) -> f32 {
+    let fps = doc.timeline.as_ref().map_or(12.0f32, |t| t.fps.max(1e-3));
+    if let Some(t) = &mut doc.timeline {
+        if let Some(off) = offset {
+            t.audio_offset = off;
+        }
+    } else {
+        let needed = ((min_dur_sec * f64::from(fps)).ceil() as usize).clamp(12, photocraft_doc::video::MAX_FRAMES);
+        let mut tl = Timeline::new(needed, fps);
+        if let Some(off) = offset {
+            tl.audio_offset = off;
+        }
+        doc.timeline = Some(tl);
+    }
+    fps
+}
+
+fn decode_audio_asset_from_path(path_str: &str) -> Result<Arc<AudioAsset>> {
+    let resolved = crate::doc_path::resolve(path_str).map_err(|why| crate::doc_path::refusal("the audio file", path_str, why))?;
+    let bytes = crate::allocation::read_file_within(&resolved, MAX_AUDIO_FILE_BYTES)
+        .map_err(|e| EngineError::Other(format!("could not read `{}`: {e}", resolved.display())))?;
+    let path_obj = std::path::Path::new(path_str);
+    let hint_ext = path_obj.extension().and_then(|e| e.to_str());
+    let decoded = photocraft_io::wav::decode_audio(&bytes, hint_ext)
+        .map_err(|e| EngineError::Other(format!("could not decode audio `{path_str}`: {e}")))?;
+    let display_name = path_obj.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav").to_string();
+    Ok(Arc::new(
+        AudioAsset::from_pcm_i16(AudioAssetId::fresh(), display_name, decoded.sample_rate, decoded.channels, Arc::new(decoded.samples))
+            .map_err(EngineError::Other)?,
+    ))
+}
+
+fn new_empty_track(audio: &mut AudioTimeline, name: Option<String>, color: Option<[u8; 4]>) -> usize {
+    let idx = audio.tracks.len();
+    let id = AudioTrackId(audio.alloc_id());
+    let track_name = name.unwrap_or_else(|| format!("Audio {}", idx + 1));
+    let track_color = color.unwrap_or_else(|| DEFAULT_TRACK_PALETTE[idx % DEFAULT_TRACK_PALETTE.len()]);
+    audio.tracks.push(AudioTrack {
+        id,
+        name: track_name,
+        color: track_color,
+        ..AudioTrack::default()
+    });
+    idx
 }
 
 fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
@@ -84,48 +292,137 @@ fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
     let offset = opt_offset(CMD, p)?;
     let start_sec_param = opt_f64_range(CMD, p, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
     let add_track = opt_bool(CMD, p, "addTrack")?.unwrap_or(false);
-
-    let resolved = crate::doc_path::resolve(&path_str).map_err(|why| crate::doc_path::refusal("the audio file", &path_str, why))?;
-    let bytes = crate::allocation::read_file_within(&resolved, MAX_AUDIO_FILE_BYTES)
-        .map_err(|e| EngineError::Other(format!("could not read `{}`: {e}", resolved.display())))?;
-
-    let path_obj = std::path::Path::new(&path_str);
-    let hint_ext = path_obj.extension().and_then(|e| e.to_str());
-    let decoded = photocraft_io::wav::decode_audio(&bytes, hint_ext)
-        .map_err(|e| EngineError::Other(format!("could not decode audio `{path_str}`: {e}")))?;
-
-    let display_name = path_obj.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav").to_string();
-    let asset = Arc::new(
-        AudioAsset::from_pcm_i16(AudioAssetId::fresh(), display_name, decoded.sample_rate, decoded.channels, Arc::new(decoded.samples))
-            .map_err(EngineError::Other)?,
-    );
+    let asset = decode_audio_asset_from_path(&path_str)?;
 
     s.edit("Import Audio", |doc, _| {
         let dur_sec = asset.duration_seconds();
-        let fps = doc.timeline.as_ref().map_or(12.0f32, |t| t.fps.max(1e-3));
+        let fps = ensure_timeline_for_audio(doc, dur_sec, offset);
         let start_sec = start_sec_param.unwrap_or_else(|| offset.map_or(0.0, |off| f64::from(off) / f64::from(fps)));
 
-        if let Some(t) = &mut doc.timeline {
-            if let Some(off) = offset {
-                t.audio_offset = off;
-            }
-        } else {
-            let needed = ((dur_sec * f64::from(fps)).ceil() as usize).clamp(12, photocraft_doc::video::MAX_FRAMES);
-            let mut tl = Timeline::new(needed, fps);
-            if let Some(off) = offset {
-                tl.audio_offset = off;
-            }
-            doc.timeline = Some(tl);
-        }
-
         if add_track && let Some(audio) = doc.audio.as_mut() {
-            let _ = audio.add_asset_as_track(asset, start_sec);
+            let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
+            let (tid, _) = audio.add_asset_as_track(asset, start_sec);
+            if let Some(tr) = audio.track_by_id_mut(tid) {
+                tr.color = color;
+            }
         } else {
             doc.audio = Some(AudioTimeline::from_single_asset(asset, start_sec));
         }
         Ok(())
     })?;
     info(s)
+}
+
+fn resolve_batch_seq_track(audio: &mut AudioTimeline, target_track: Option<AudioTrackId>, start_sec: f64, total_dur: f64, fallback_name: &str, single: bool) -> usize {
+    let end_sec = start_sec + total_dur;
+    if let Some(tid) = target_track
+        && let Some(idx) = audio.tracks.iter().position(|t| t.id == tid && !t.locked && !track_has_overlap(t, start_sec, end_sec))
+    {
+        return idx;
+    }
+    if single
+        && target_track.is_none()
+        && let Some(idx) = audio.tracks.iter().position(|t| !t.locked && !track_has_overlap(t, start_sec, end_sec))
+    {
+        return idx;
+    }
+    new_empty_track(audio, Some(fallback_name.to_string()), None)
+}
+
+fn import_batch(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.importBatch";
+    let arr = p
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| bad(CMD, "need non-empty `paths` array"))?;
+    let mut paths = Vec::with_capacity(arr.len());
+    for v in arr {
+        let s_path = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(CMD, "each path must be non-empty"))?;
+        paths.push(s_path.to_string());
+    }
+    let mode = p.get("mode").and_then(Value::as_str).unwrap_or("parallel");
+    if !matches!(mode, "parallel" | "sequential") {
+        return Err(bad(CMD, "`mode` must be `parallel` or `sequential`"));
+    }
+    let start_sec_param = opt_f64_range(CMD, p, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+    let at_frame = opt_usize(CMD, p, "at")?;
+    let target_track = opt_u64(CMD, p, "targetTrackId")?.map(AudioTrackId);
+
+    let mut assets = Vec::with_capacity(paths.len());
+    for path in &paths {
+        assets.push(decode_audio_asset_from_path(path)?);
+    }
+
+    let mut created_ids: Vec<u64> = Vec::with_capacity(assets.len());
+    s.edit("Import Audio", |doc, _| {
+        let total_dur: f64 = assets.iter().map(|a| a.duration_seconds()).sum();
+        let fps = ensure_timeline_for_audio(doc, total_dur, None);
+        let start_sec = start_sec_param
+            .unwrap_or_else(|| at_frame.map_or(0.0, |f| f as f64 / f64::from(fps)))
+            .clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+        let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
+
+        if assets.len() == 1 || mode == "sequential" {
+            let first_name = assets.first().map_or_else(|| "Audio".to_string(), |a| a.name.clone());
+            let tr_idx = resolve_batch_seq_track(audio, target_track, start_sec, total_dur, &first_name, assets.len() == 1);
+            let mut cursor = start_sec;
+            for asset in assets {
+                let dur = asset.duration_seconds();
+                let asset_id = asset.id;
+                audio.assets.insert(asset_id, asset);
+                let cid = AudioClipId(audio.alloc_id());
+                let mut clip = AudioClip {
+                    id: cid,
+                    asset_id,
+                    timeline_start_sec: cursor,
+                    source_offset_sec: 0.0,
+                    duration_sec: dur,
+                    ..AudioClip::default()
+                };
+                clamp_clip_non_destructive(&mut clip, dur, false);
+                audio.tracks[tr_idx].clips.push(clip);
+                created_ids.push(cid.0);
+                cursor = (cursor + dur).clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+            }
+            sort_track_clips(&mut audio.tracks[tr_idx]);
+        } else {
+            for asset in assets {
+                let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
+                let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
+                if let Some(tr) = audio.track_by_id_mut(tid) {
+                    tr.color = color;
+                }
+                created_ids.push(cid.0);
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("createdClipIds".into(), json!(created_ids));
+    }
+    Ok(reply)
+}
+
+fn add_track(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.addTrack";
+    let name = opt_name(CMD, p)?;
+    let color = opt_color(CMD, p)?;
+    let mut created_tid = 0u64;
+    s.edit("Add Audio Track", |doc, _| {
+        let _ = ensure_timeline_for_audio(doc, 1.0, None);
+        let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
+        let idx = new_empty_track(audio, name, color);
+        created_tid = audio.tracks[idx].id.0;
+        Ok(())
+    })?;
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("trackId".into(), json!(created_tid));
+    }
+    Ok(reply)
 }
 
 fn remove_audio(s: &mut Session, p: &Value) -> Result<Value> {
@@ -161,6 +458,8 @@ fn remove_audio(s: &mut Session, p: &Value) -> Result<Value> {
 struct AudioPropUpdates {
     track_id: Option<AudioTrackId>,
     clip_id: Option<AudioClipId>,
+    name: Option<String>,
+    color: Option<[u8; 4]>,
     offset: Option<i32>,
     start_sec: Option<f64>,
     source_offset_sec: Option<f64>,
@@ -175,6 +474,7 @@ struct AudioPropUpdates {
     gain: Option<f32>,
     fade_in_sec: Option<f64>,
     fade_out_sec: Option<f64>,
+    fade_curve: Option<FadeCurve>,
     playback_rate: Option<f32>,
 }
 
@@ -187,10 +487,12 @@ impl AudioPropUpdates {
         let u = Self {
             track_id: opt_u64(cmd, p, "trackId")?.map(AudioTrackId),
             clip_id: opt_u64(cmd, p, "clipId")?.map(AudioClipId),
+            name: opt_name(cmd, p)?,
+            color: opt_color(cmd, p)?,
             offset: opt_offset(cmd, p)?,
             start_sec: opt_f64_range(cmd, p, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?,
             source_offset_sec: opt_f64_range(cmd, p, "sourceOffsetSec", 0.0, MAX_AUDIO_SECONDS)?,
-            duration_sec: opt_f64_range(cmd, p, "durationSec", 0.001, MAX_AUDIO_SECONDS)?,
+            duration_sec: opt_f64_range(cmd, p, "durationSec", MIN_CLIP_DUR_SEC, MAX_AUDIO_SECONDS)?,
             volume: opt_f32_range(cmd, p, "volume", 0.0, 2.0)?,
             pan: opt_f32_range(cmd, p, "pan", -1.0, 1.0)?,
             muted,
@@ -201,6 +503,7 @@ impl AudioPropUpdates {
             gain: opt_f32_range(cmd, p, "gain", 0.0, 2.0)?,
             fade_in_sec: opt_f64_range(cmd, p, "fadeInSec", 0.0, MAX_AUDIO_SECONDS)?,
             fade_out_sec: opt_f64_range(cmd, p, "fadeOutSec", 0.0, MAX_AUDIO_SECONDS)?,
+            fade_curve: opt_fade_curve(cmd, p)?,
             playback_rate: opt_f32_range(cmd, p, "playbackRate", 0.25, 4.0)?,
         };
         if u.is_empty() {
@@ -210,10 +513,9 @@ impl AudioPropUpdates {
     }
 
     fn is_empty(&self) -> bool {
-        self.offset.is_none()
-            && self.start_sec.is_none()
-            && self.source_offset_sec.is_none()
-            && self.duration_sec.is_none()
+        self.name.is_none()
+            && self.color.is_none()
+            && self.offset.is_none()
             && self.volume.is_none()
             && self.pan.is_none()
             && self.muted.is_none()
@@ -221,18 +523,25 @@ impl AudioPropUpdates {
             && self.locked.is_none()
             && self.visible.is_none()
             && self.waveform_visible.is_none()
-            && self.gain.is_none()
-            && self.fade_in_sec.is_none()
-            && self.fade_out_sec.is_none()
-            && self.playback_rate.is_none()
+            && !self.has_clip_edits()
+    }
+
+    fn has_clip_edits(&self) -> bool {
+        self.start_sec.is_some()
+            || self.source_offset_sec.is_some()
+            || self.duration_sec.is_some()
+            || self.gain.is_some()
+            || self.fade_in_sec.is_some()
+            || self.fade_out_sec.is_some()
+            || self.fade_curve.is_some()
+            || self.playback_rate.is_some()
     }
 
     fn needs_audio(&self) -> bool {
         self.track_id.is_some()
             || self.clip_id.is_some()
-            || self.start_sec.is_some()
-            || self.source_offset_sec.is_some()
-            || self.duration_sec.is_some()
+            || self.name.is_some()
+            || self.color.is_some()
             || self.volume.is_some()
             || self.pan.is_some()
             || self.muted.is_some()
@@ -240,14 +549,17 @@ impl AudioPropUpdates {
             || self.locked.is_some()
             || self.visible.is_some()
             || self.waveform_visible.is_some()
-            || self.gain.is_some()
-            || self.fade_in_sec.is_some()
-            || self.fade_out_sec.is_some()
-            || self.playback_rate.is_some()
+            || self.has_clip_edits()
     }
 }
 
-fn apply_track_updates(track: &mut photocraft_doc::AudioTrack, u: &AudioPropUpdates) {
+fn apply_track_updates(track: &mut AudioTrack, u: &AudioPropUpdates) {
+    if let Some(name) = &u.name {
+        track.name = name.clone();
+    }
+    if let Some(col) = u.color {
+        track.color = col;
+    }
     if let Some(v) = u.volume {
         track.volume = v;
     }
@@ -271,12 +583,7 @@ fn apply_track_updates(track: &mut photocraft_doc::AudioTrack, u: &AudioPropUpda
     }
 }
 
-fn apply_clip_updates(
-    clip: &mut photocraft_doc::AudioClip,
-    assets: &std::collections::BTreeMap<AudioAssetId, Arc<AudioAsset>>,
-    fps: f32,
-    u: &AudioPropUpdates,
-) {
+fn apply_clip_updates(clip: &mut AudioClip, assets: &std::collections::BTreeMap<AudioAssetId, Arc<AudioAsset>>, fps: f32, u: &AudioPropUpdates) {
     if let Some(s) = u.start_sec {
         clip.timeline_start_sec = s;
     } else if let Some(off) = u.offset {
@@ -297,14 +604,17 @@ fn apply_clip_updates(
     if let Some(fo) = u.fade_out_sec {
         clip.fade_out_sec = fo;
     }
+    if let Some(fc) = u.fade_curve {
+        clip.fade_curve = fc;
+    }
     if let Some(pr) = u.playback_rate {
         clip.playback_rate = pr;
     }
     let asset_dur = assets.get(&clip.asset_id).map_or(0.0, |a| a.duration_seconds());
-    clip.sanitize(asset_dur);
+    clamp_clip_non_destructive(clip, asset_dur, u.fade_out_sec.is_some() && u.fade_in_sec.is_none());
 }
 
-fn apply_audio_updates(doc: &mut photocraft_doc::Document, cmd: &str, u: &AudioPropUpdates) -> Result<()> {
+fn apply_audio_updates(doc: &mut Document, cmd: &str, u: &AudioPropUpdates) -> Result<()> {
     let fps = doc.timeline.as_ref().map_or(12.0f32, |t| t.fps.max(1e-3));
     if let Some(off) = u.offset {
         let Some(tl) = doc.timeline.as_mut() else {
@@ -320,15 +630,14 @@ fn apply_audio_updates(doc: &mut photocraft_doc::Document, cmd: &str, u: &AudioP
     };
     let track_idx = match u.track_id {
         Some(tid) => audio.tracks.iter().position(|t| t.id == tid).ok_or_else(|| bad(cmd, "audio track not found"))?,
-        None => {
-            if audio.tracks.is_empty() {
-                return Err(bad(cmd, "document has no audio track"));
-            }
-            0
-        }
+        None if audio.tracks.is_empty() => return Err(bad(cmd, "document has no audio track")),
+        None => 0,
     };
     let assets = &audio.assets;
     let track = audio.tracks.get_mut(track_idx).ok_or_else(|| bad(cmd, "audio track not found"))?;
+    if track.locked && u.locked != Some(false) && u.has_clip_edits() {
+        return Err(bad(cmd, "audio track is locked"));
+    }
     apply_track_updates(track, u);
     let clip_opt = match u.clip_id {
         Some(cid) => track.clips.iter_mut().find(|c| c.id == cid),
@@ -336,6 +645,9 @@ fn apply_audio_updates(doc: &mut photocraft_doc::Document, cmd: &str, u: &AudioP
     };
     if let Some(clip) = clip_opt {
         apply_clip_updates(clip, assets, fps, u);
+        sort_track_clips(track);
+    } else if u.clip_id.is_some() {
+        return Err(bad(cmd, "audio clip not found on track"));
     }
     Ok(())
 }
@@ -350,6 +662,411 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "document has no audio track"));
     }
     s.edit("Audio Properties", |doc, _| apply_audio_updates(doc, CMD, &updates))?;
+    info(s)
+}
+
+fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.moveClips";
+    let arr = p
+        .get("clips")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| bad(CMD, "need non-empty `clips` array"))?;
+    let mut moves: Vec<(AudioClipId, AudioTrackId, f64)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let cid = item.get("clipId").and_then(Value::as_u64).map(AudioClipId).ok_or_else(|| bad(CMD, "each entry needs `clipId`"))?;
+        let tid = item
+            .get("targetTrackId")
+            .and_then(Value::as_u64)
+            .map(AudioTrackId)
+            .ok_or_else(|| bad(CMD, "each entry needs `targetTrackId`"))?;
+        let start = req_f64_range(CMD, item, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+        moves.push((cid, tid, start));
+    }
+
+    s.edit("Move Audio Clips", |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        for &(cid, tid, _) in &moves {
+            let src = audio.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == cid)).ok_or_else(|| bad(CMD, "audio clip not found"))?;
+            if src.locked {
+                return Err(bad(CMD, "source audio track is locked"));
+            }
+            let dst = audio.track_by_id(tid).ok_or_else(|| bad(CMD, "target audio track not found"))?;
+            if dst.locked {
+                return Err(bad(CMD, "target audio track is locked"));
+            }
+        }
+        let mut extracted: Vec<(AudioTrackId, f64, AudioClip)> = Vec::with_capacity(moves.len());
+        for (cid, tid, start) in moves {
+            for track in &mut audio.tracks {
+                if let Some(pos) = track.clips.iter().position(|c| c.id == cid) {
+                    let mut clip = track.clips.remove(pos);
+                    clip.timeline_start_sec = start;
+                    extracted.push((tid, start, clip));
+                    break;
+                }
+            }
+        }
+        for (tid, _, clip) in extracted {
+            if let Some(dst) = audio.track_by_id_mut(tid) {
+                dst.clips.push(clip);
+            }
+        }
+        for track in &mut audio.tracks {
+            sort_track_clips(track);
+        }
+        Ok(())
+    })?;
+    info(s)
+}
+
+fn split_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.split";
+    let clip_ids = req_clip_ids(CMD, p)?;
+    let at_sec = req_f64_range(CMD, p, "atSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+    let mut created_ids: Vec<u64> = Vec::new();
+
+    s.edit("Split Audio Clips", |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        let mut plans: Vec<(usize, AudioClipId, AudioClip)> = Vec::new();
+        for (t_idx, track) in audio.tracks.iter().enumerate() {
+            if track.locked {
+                continue;
+            }
+            for clip in &track.clips {
+                if !clip_ids.contains(&clip.id) {
+                    continue;
+                }
+                if at_sec > clip.timeline_start_sec + MIN_CLIP_DUR_SEC && at_sec < clip.timeline_end_sec() - MIN_CLIP_DUR_SEC {
+                    plans.push((t_idx, clip.id, clip.clone()));
+                }
+            }
+        }
+        if plans.is_empty() {
+            return Err(bad(CMD, "playhead is not inside any selected unlocked audio clip"));
+        }
+        for (t_idx, orig_id, orig) in plans {
+            let new_id = AudioClipId(audio.alloc_id());
+            let left_dur = at_sec - orig.timeline_start_sec;
+            let right_dur = orig.duration_sec - left_dur;
+            let rate = f64::from(orig.playback_rate.clamp(0.25, 4.0));
+            let asset_dur = audio.assets.get(&orig.asset_id).map_or(0.0, |a| a.duration_seconds());
+
+            let mut right_clip = AudioClip {
+                id: new_id,
+                timeline_start_sec: at_sec,
+                source_offset_sec: orig.source_offset_sec + left_dur * rate,
+                duration_sec: right_dur,
+                fade_in_sec: 0.0,
+                fade_out_sec: orig.fade_out_sec.min(right_dur),
+                ..orig.clone()
+            };
+            clamp_clip_non_destructive(&mut right_clip, asset_dur, true);
+
+            if let Some(left_clip) = audio.tracks[t_idx].clips.iter_mut().find(|c| c.id == orig_id) {
+                left_clip.duration_sec = left_dur;
+                left_clip.fade_in_sec = left_clip.fade_in_sec.min(left_dur);
+                left_clip.fade_out_sec = 0.0;
+                clamp_clip_non_destructive(left_clip, asset_dur, false);
+            }
+            audio.tracks[t_idx].clips.push(right_clip);
+            sort_track_clips(&mut audio.tracks[t_idx]);
+            created_ids.push(new_id.0);
+        }
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("createdClipIds".into(), json!(created_ids));
+    }
+    Ok(reply)
+}
+
+fn collect_clipboard_from_doc(doc: &Document, clip_ids: &[AudioClipId], require_unlocked: bool) -> Result<AudioClipboard> {
+    let audio = doc.audio.as_ref().ok_or_else(|| bad("animation.audio.copy", "document has no audio track"))?;
+    let mut found: Vec<(usize, AudioClip, Arc<AudioAsset>)> = Vec::new();
+    for (t_idx, track) in audio.tracks.iter().enumerate() {
+        if require_unlocked && track.locked {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip_ids.contains(&clip.id)
+                && let Some(asset) = audio.assets.get(&clip.asset_id)
+            {
+                found.push((t_idx, clip.clone(), Arc::clone(asset)));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err(bad("animation.audio.copy", "no matching audio clips found"));
+    }
+    let min_track = found.iter().map(|(t, _, _)| *t).min().unwrap_or(0);
+    let base_sec = found.iter().map(|(_, c, _)| c.timeline_start_sec).fold(f64::INFINITY, f64::min);
+    let entries = found
+        .into_iter()
+        .map(|(t_idx, clip, asset)| AudioClipboardEntry { clip, asset, track_offset: t_idx - min_track })
+        .collect();
+    Ok(AudioClipboard { entries, base_sec })
+}
+
+fn copy_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.copy";
+    let clip_ids = req_clip_ids(CMD, p)?;
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let cb = collect_clipboard_from_doc(&st.doc, &clip_ids, false)?;
+    let count = cb.entries.len();
+    s.audio_clipboard = Some(cb);
+    Ok(json!({ "copied": count }))
+}
+
+fn cut_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.cut";
+    let clip_ids = req_clip_ids(CMD, p)?;
+    let cb = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        collect_clipboard_from_doc(&st.doc, &clip_ids, true)?
+    };
+    let count = cb.entries.len();
+    s.audio_clipboard = Some(cb);
+
+    s.edit("Cut Audio Clips", |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        for track in &mut audio.tracks {
+            if !track.locked {
+                track.clips.retain(|c| !clip_ids.contains(&c.id));
+            }
+        }
+        audio.prune_unused_assets();
+        Ok(())
+    })?;
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("copied".into(), json!(count));
+    }
+    Ok(reply)
+}
+
+fn paste_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.paste";
+    let at_sec = req_f64_range(CMD, p, "atSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+    let target_track = opt_u64(CMD, p, "targetTrackId")?.map(AudioTrackId);
+    let cb = s.audio_clipboard.clone().filter(|c| !c.entries.is_empty()).ok_or_else(|| bad(CMD, "audio clipboard is empty"))?;
+    let mut created_ids = Vec::with_capacity(cb.entries.len());
+
+    s.edit("Paste Audio Clips", |doc, _| {
+        let _ = ensure_timeline_for_audio(doc, 1.0, None);
+        let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
+        let base_idx = target_track.and_then(|tid| audio.tracks.iter().position(|t| t.id == tid)).unwrap_or(0);
+
+        for entry in &cb.entries {
+            let start = (at_sec + (entry.clip.timeline_start_sec - cb.base_sec)).clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+            let dur = entry.clip.duration_sec.max(MIN_CLIP_DUR_SEC);
+            let desired_idx = base_idx + entry.track_offset;
+            let dst_idx = if let Some(tr) = audio.tracks.get(desired_idx)
+                && !tr.locked
+                && !track_has_overlap(tr, start, start + dur)
+            {
+                desired_idx
+            } else {
+                new_empty_track(audio, Some(entry.asset.name.clone()), None)
+            };
+            audio.assets.entry(entry.asset.id).or_insert_with(|| Arc::clone(&entry.asset));
+            let new_id = AudioClipId(audio.alloc_id());
+            let mut new_clip = entry.clip.clone();
+            new_clip.id = new_id;
+            new_clip.timeline_start_sec = start;
+            clamp_clip_non_destructive(&mut new_clip, entry.asset.duration_seconds(), false);
+            audio.tracks[dst_idx].clips.push(new_clip);
+            sort_track_clips(&mut audio.tracks[dst_idx]);
+            created_ids.push(new_id.0);
+        }
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("createdClipIds".into(), json!(created_ids));
+    }
+    Ok(reply)
+}
+
+fn duplicate_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.duplicate";
+    let clip_ids = req_clip_ids(CMD, p)?;
+    let mut created_ids = Vec::new();
+
+    s.edit("Duplicate Audio Clips", |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        let mut picks: Vec<(usize, AudioClip)> = Vec::new();
+        for (t_idx, track) in audio.tracks.iter().enumerate() {
+            if track.locked {
+                continue;
+            }
+            for clip in &track.clips {
+                if clip_ids.contains(&clip.id) {
+                    picks.push((t_idx, clip.clone()));
+                }
+            }
+        }
+        if picks.is_empty() {
+            return Err(bad(CMD, "no unlocked matching clips to duplicate"));
+        }
+        let min_start = picks.iter().map(|(_, c)| c.timeline_start_sec).fold(f64::INFINITY, f64::min);
+        let max_end = picks.iter().map(|(_, c)| c.timeline_end_sec()).fold(f64::NEG_INFINITY, f64::max);
+
+        for (t_idx, orig) in picks {
+            let new_start = (max_end + (orig.timeline_start_sec - min_start)).clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+            let dst_idx = if !track_has_overlap(&audio.tracks[t_idx], new_start, new_start + orig.duration_sec) {
+                t_idx
+            } else {
+                let name = audio.assets.get(&orig.asset_id).map(|a| a.name.clone());
+                new_empty_track(audio, name, None)
+            };
+            let new_id = AudioClipId(audio.alloc_id());
+            let mut dup = orig;
+            dup.id = new_id;
+            dup.timeline_start_sec = new_start;
+            let asset_dur = audio.assets.get(&dup.asset_id).map_or(0.0, |a| a.duration_seconds());
+            clamp_clip_non_destructive(&mut dup, asset_dur, false);
+            audio.tracks[dst_idx].clips.push(dup);
+            sort_track_clips(&mut audio.tracks[dst_idx]);
+            created_ids.push(new_id.0);
+        }
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("createdClipIds".into(), json!(created_ids));
+    }
+    Ok(reply)
+}
+
+fn validate_join_group(clips: &[AudioClip]) -> Result<()> {
+    if clips.len() < 2 {
+        return Err(bad("animation.audio.join", "select at least 2 adjacent clips to join"));
+    }
+    let first_asset = clips[0].asset_id;
+    let first_rate = clips[0].playback_rate;
+    for pair in clips.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if b.asset_id != first_asset || (b.playback_rate - first_rate).abs() > 1e-4 {
+            return Err(bad("animation.audio.join", "cannot join clips: clips must share the same audio asset and speed"));
+        }
+        let gap_timeline = (b.timeline_start_sec - a.timeline_end_sec()).abs();
+        let expected_src = a.source_offset_sec + (b.timeline_start_sec - a.timeline_start_sec) * f64::from(first_rate.clamp(0.25, 4.0));
+        let gap_src = (b.source_offset_sec - expected_src).abs();
+        if gap_timeline > 0.05 || gap_src > 0.05 {
+            return Err(bad("animation.audio.join", "cannot join clips: selected clips must be adjacent and contiguous in the source"));
+        }
+    }
+    Ok(())
+}
+
+fn join_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.join";
+    let clip_ids = req_clip_ids(CMD, p)?;
+    if clip_ids.len() < 2 {
+        return Err(bad(CMD, "select at least 2 adjacent clips to join"));
+    }
+    let mut joined_id = 0u64;
+
+    s.edit("Join Audio Clips", |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        let mut track_idx: Option<usize> = None;
+        let mut selected: Vec<AudioClip> = Vec::new();
+        for (idx, track) in audio.tracks.iter().enumerate() {
+            for clip in &track.clips {
+                if clip_ids.contains(&clip.id) {
+                    if track.locked {
+                        return Err(bad(CMD, "audio track is locked"));
+                    }
+                    if let Some(prev) = track_idx
+                        && prev != idx
+                    {
+                        return Err(bad(CMD, "all clips to join must be on the same track"));
+                    }
+                    track_idx = Some(idx);
+                    selected.push(clip.clone());
+                }
+            }
+        }
+        let Some(t_idx) = track_idx else {
+            return Err(bad(CMD, "matching audio clips not found"));
+        };
+        selected.sort_by(|a, b| a.timeline_start_sec.total_cmp(&b.timeline_start_sec));
+        validate_join_group(&selected)?;
+
+        let first = &selected[0];
+        let last = &selected[selected.len() - 1];
+        let drop_ids: Vec<AudioClipId> = selected.iter().skip(1).map(|c| c.id).collect();
+        let new_dur = (last.timeline_end_sec() - first.timeline_start_sec).max(MIN_CLIP_DUR_SEC);
+        let asset_dur = audio.assets.get(&first.asset_id).map_or(0.0, |a| a.duration_seconds());
+
+        let track = &mut audio.tracks[t_idx];
+        if let Some(target) = track.clips.iter_mut().find(|c| c.id == first.id) {
+            target.duration_sec = new_dur;
+            target.fade_out_sec = last.fade_out_sec;
+            clamp_clip_non_destructive(target, asset_dur, false);
+            joined_id = target.id.0;
+        }
+        track.clips.retain(|c| !drop_ids.contains(&c.id));
+        sort_track_clips(track);
+        Ok(())
+    })?;
+
+    let mut reply = info(s)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("clipId".into(), json!(joined_id));
+    }
+    Ok(reply)
+}
+
+fn delete_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.deleteClips";
+    let clip_ids = req_clip_ids(CMD, p)?;
+    let ripple = opt_bool(CMD, p, "ripple")?.unwrap_or(false);
+    let label = if ripple { "Ripple Delete Audio Clips" } else { "Delete Audio Clips" };
+
+    s.edit(label, |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        let mut removed_any = false;
+        for track in &mut audio.tracks {
+            if track.locked {
+                continue;
+            }
+            let mut removed_spans: Vec<(f64, f64)> = Vec::new();
+            track.clips.retain(|c| {
+                if clip_ids.contains(&c.id) {
+                    removed_spans.push((c.timeline_start_sec, c.duration_sec.max(0.0)));
+                    removed_any = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if ripple && !removed_spans.is_empty() {
+                for clip in &mut track.clips {
+                    let shift: f64 = removed_spans
+                        .iter()
+                        .filter(|(s_start, _)| *s_start < clip.timeline_start_sec - 1e-6)
+                        .map(|(_, dur)| *dur)
+                        .sum();
+                    if shift > 0.0 {
+                        let min_s = if clip.timeline_start_sec >= 0.0 { 0.0 } else { -MAX_AUDIO_SECONDS };
+                        clip.timeline_start_sec = (clip.timeline_start_sec - shift).max(min_s);
+                    }
+                }
+                sort_track_clips(track);
+            }
+        }
+        if !removed_any {
+            return Err(bad(CMD, "no unlocked matching clips to delete"));
+        }
+        audio.prune_unused_assets();
+        Ok(())
+    })?;
     info(s)
 }
 
@@ -378,6 +1095,7 @@ fn info(s: &Session) -> Result<Value> {
                                 "gain": c.gain,
                                 "fadeInSec": c.fade_in_sec,
                                 "fadeOutSec": c.fade_out_sec,
+                                "fadeCurve": fade_curve_str(c.fade_curve),
                                 "playbackRate": c.playback_rate,
                             })
                         })
@@ -385,6 +1103,7 @@ fn info(s: &Session) -> Result<Value> {
                     json!({
                         "id": tr.id.0,
                         "name": tr.name,
+                        "color": tr.color,
                         "mute": tr.mute,
                         "solo": tr.solo,
                         "volume": tr.volume,
@@ -428,13 +1147,68 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("animation.audio.import", "Import Audio…", r#"{path, startSec?:0.0, offset?:0, addTrack?:false} → {audio}"#, has_doc, |s, p| {
             import_audio(s, p)
         }),
+        spec!(
+            "animation.audio.importBatch",
+            "Import Audio Batch…",
+            r#"{paths:[str], mode?:"parallel"|"sequential", startSec?:f64, at?:usize, targetTrackId?:u64} → {audio, createdClipIds}"#,
+            has_doc,
+            |s, p| import_batch(s, p)
+        ),
+        spec!("animation.audio.addTrack", "Add Audio Track", r#"{name?:str, color?:[u8;4]} → {audio, trackId}"#, has_doc, |s, p| add_track(s, p)),
         spec!("animation.audio.remove", "Remove Audio", r#"{trackId?:u64} → {audio}"#, has_audio, |s, p| remove_audio(s, p)),
         spec!(
             "animation.audio.setProps",
             "Set Audio Properties",
-            r#"{trackId?:u64, clipId?:u64, startSec?:f64, offset?:i32, sourceOffsetSec?:f64, durationSec?:f64, volume?:0..2, pan?:-1..1, muted?:bool, solo?:bool, locked?:bool, visible?:bool, waveformVisible?:bool, gain?:0..2, fadeInSec?:f64, fadeOutSec?:f64, playbackRate?:0.25..4} → {audio}"#,
+            r#"{trackId?:u64, clipId?:u64, name?:str, color?:[u8;4], startSec?:f64, offset?:i32, sourceOffsetSec?:f64, durationSec?:f64, volume?:0..2, pan?:-1..1, muted?:bool, solo?:bool, locked?:bool, visible?:bool, waveformVisible?:bool, gain?:0..2, fadeInSec?:f64, fadeOutSec?:f64, fadeCurve?:str, playbackRate?:0.25..4} → {audio}"#,
             has_timeline,
             |s, p| set_props(s, p)
+        ),
+        spec!(
+            "animation.audio.moveClips",
+            "Move Audio Clips",
+            r#"{clips:[{clipId:u64, targetTrackId:u64, startSec:f64}]} → {audio}"#,
+            has_audio,
+            |s, p| move_clips(s, p)
+        ),
+        spec!(
+            "animation.audio.split",
+            "Split Audio Clips",
+            r#"{clipIds:[u64], atSec:f64} → {audio, createdClipIds}"#,
+            has_audio,
+            |s, p| split_clips(s, p)
+        ),
+        CommandSpec {
+            id: "animation.audio.copy",
+            label: "Copy Audio Clips",
+            menu: &[],
+            shortcut: None,
+            params: r#"{clipIds:[u64]} → {copied}"#,
+            enabled: has_audio,
+            journal: false,
+            run: |s, p| copy_clips(s, p),
+        },
+        spec!("animation.audio.cut", "Cut Audio Clips", r#"{clipIds:[u64]} → {audio, copied}"#, has_audio, |s, p| cut_clips(s, p)),
+        spec!(
+            "animation.audio.paste",
+            "Paste Audio Clips",
+            r#"{atSec:f64, targetTrackId?:u64} → {audio, createdClipIds}"#,
+            has_audio_clipboard,
+            |s, p| paste_clips(s, p)
+        ),
+        spec!(
+            "animation.audio.duplicate",
+            "Duplicate Audio Clips",
+            r#"{clipIds:[u64]} → {audio, createdClipIds}"#,
+            has_audio,
+            |s, p| duplicate_clips(s, p)
+        ),
+        spec!("animation.audio.join", "Join Audio Clips", r#"{clipIds:[u64]} → {audio, clipId}"#, has_audio, |s, p| join_clips(s, p)),
+        spec!(
+            "animation.audio.deleteClips",
+            "Delete Audio Clips",
+            r#"{clipIds:[u64], ripple?:bool} → {audio}"#,
+            has_audio,
+            |s, p| delete_clips(s, p)
         ),
         CommandSpec {
             id: "animation.audio.info",
@@ -533,5 +1307,71 @@ mod tests {
         assert!(s.execute("animation.audio.setProps", json!({"offset": 9_999_999})).is_err());
         assert!(s.execute("animation.audio.setProps", json!({"volume": -1.0})).is_err());
         assert!(s.execute("animation.audio.setProps", json!({"startSec": 1e9})).is_err());
+    }
+
+    #[test]
+    fn split_join_copy_paste_duplicate_move_and_ripple_delete_are_single_undo_steps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_a = dir.path().join("a.wav");
+        let wav_b = dir.path().join("b.wav");
+        std::fs::write(&wav_a, test_wav(&vec![8_000i16; 16_000], 8_000)).expect("write a"); // 2.0s
+        std::fs::write(&wav_b, test_wav(&vec![6_000i16; 8_000], 8_000)).expect("write b"); // 1.0s
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 48, "fps": 12.0})).unwrap();
+
+        // Sequential batch import -> 1 track, 2 end-to-end clips, 1 Undo step.
+        let r = s
+            .execute(
+                "animation.audio.importBatch",
+                json!({
+                    "paths": [wav_a.to_string_lossy(), wav_b.to_string_lossy()],
+                    "mode": "sequential",
+                    "at": 12
+                }),
+            )
+            .unwrap();
+        let created = r["createdClipIds"].as_array().unwrap();
+        assert_eq!(created.len(), 2);
+        let c1 = created[0].as_u64().unwrap();
+        let c2 = created[1].as_u64().unwrap();
+        assert_eq!(r["audio"]["trackCount"], 1);
+        assert!((r["audio"]["tracks"][0]["clips"][0]["startSec"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert!((r["audio"]["tracks"][0]["clips"][1]["startSec"].as_f64().unwrap() - 3.0).abs() < 1e-6);
+
+        // Split c1 at 1.8s -> 2 contiguous halves sharing same AudioAsset.
+        let split_r = s.execute("animation.audio.split", json!({"clipIds": [c1], "atSec": 1.8})).unwrap();
+        let c1_right = split_r["createdClipIds"][0].as_u64().unwrap();
+        assert_eq!(split_r["audio"]["tracks"][0]["clips"].as_array().unwrap().len(), 3);
+
+        // Join c1 and c1_right back in 1 Undo step; joining non-same-asset c1+c2 fails cleanly.
+        assert!(s.execute("animation.audio.join", json!({"clipIds": [c1_right, c2]})).is_err());
+        let join_r = s.execute("animation.audio.join", json!({"clipIds": [c1, c1_right]})).unwrap();
+        assert_eq!(join_r["audio"]["tracks"][0]["clips"].as_array().unwrap().len(), 2);
+
+        // Undo Join -> back to 3 clips in 1 step.
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips.len(), 3);
+
+        // Ripple delete c1 -> shifts c1_right and c2 earlier by 0.8s.
+        let rip = s.execute("animation.audio.deleteClips", json!({"clipIds": [c1], "ripple": true})).unwrap();
+        let clips_after = rip["audio"]["tracks"][0]["clips"].as_array().unwrap();
+        assert_eq!(clips_after.len(), 2);
+        assert!((clips_after[0]["startSec"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        // Copy & Paste at 5.0s + Add Track + Move across tracks + Lock enforcement.
+        s.execute("animation.audio.copy", json!({"clipIds": [c2]})).unwrap();
+        let pasted = s.execute("animation.audio.paste", json!({"atSec": 5.0})).unwrap();
+        let pasted_id = pasted["createdClipIds"][0].as_u64().unwrap();
+        let added = s.execute("animation.audio.addTrack", json!({"name": "SFX", "color": [10, 20, 30, 255]})).unwrap();
+        let t2 = added["trackId"].as_u64().unwrap();
+        s.execute("animation.audio.moveClips", json!({"clips": [{"clipId": pasted_id, "targetTrackId": t2, "startSec": 4.5}]})).unwrap();
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().tracks[1].clips[0].id.0, pasted_id);
+
+        // Lock track prevents clip edits and move.
+        s.execute("animation.audio.setProps", json!({"trackId": t2, "locked": true})).unwrap();
+        assert!(s.execute("animation.audio.setProps", json!({"trackId": t2, "clipId": pasted_id, "startSec": 0.0})).is_err());
+        assert!(s.execute("animation.audio.moveClips", json!({"clips": [{"clipId": pasted_id, "targetTrackId": t2, "startSec": 0.0}]})).is_err());
     }
 }

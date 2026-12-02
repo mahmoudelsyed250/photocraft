@@ -821,8 +821,10 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) ->
         crate::shortcut_dispatch::dispatch_timeline_delete_slots(app, ctx);
         return true;
     }
-    if matches!(app.ui.timeline.selection, crate::timeline_ui::TimelineSelection::Audio { .. })
-        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S))
+    if matches!(
+        app.ui.timeline.selection,
+        crate::timeline_ui::TimelineSelection::Audio { ref clips, .. } if !clips.is_empty()
+    ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S))
     {
         crate::shortcut_dispatch::dispatch_audio_split_hook(app, ctx);
         return true;

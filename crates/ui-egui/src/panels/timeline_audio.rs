@@ -1,20 +1,106 @@
-//! On-demand interactive audio engine (`AudioPlayer`) and compact Timeline audio UI helpers:
+//! On-demand interactive audio engine (`AudioPlayer`) and multi-track Timeline audio UI:
 //! - In-Frame Waveform Overlay (renders peaks directly inside `exposure_strip` cells with 0 extra height)
-//! - Multi-track bipolar waveform rows with seconds-only (`f64`) clip positioning and drag-slip
-//! - Click-free fade-enveloped WAV playback and scrubbing via `winsafe::PlaySound` on Windows desktop.
+//! - Two-row multi-track audio headers (Color, Rename, Mute, Solo, Lock, Waveform Show/Hide, dB Vol, Pan, Visual WF Gain, Add/Remove)
+//! - Non-destructive clip gestures (Select, Move across tracks with 6px Snap & Ghosts, Trim L/R, Fade In/Out, Alt+Slip, Split, Join, Copy/Cut/Paste, Delete/Ripple Delete).
 
 use std::path::PathBuf;
 
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{AudioTimeline, AudioTrack, AudioTrackId, Timeline};
+use photocraft_doc::{AudioClip, AudioClipId, AudioTimeline, AudioTrack, AudioTrackId, Timeline};
 use serde_json::{Value, json};
 
 use crate::theme::Tokens;
+use crate::timeline_ui::{TimelineSelection, playhead_color, selection_stroke};
 
 /// Height of a frame-aligned Audio Waveform Track row.
-pub(crate) const AUDIO_ROW_H: f32 = 32.0;
+pub(crate) const AUDIO_ROW_H: f32 = 48.0;
+const SNAP_THRESHOLD_PX: f32 = 6.0;
+const MIN_CLIP_DUR_SEC: f64 = 0.01;
+const EDGE_HIT_PX: f32 = 6.0;
+const CORNER_HIT_W: f32 = 12.0;
+const CORNER_HIT_H: f32 = 12.0;
+
+const AUDIO_COLOR_PRESETS: [[u8; 4]; 8] = [
+    [76, 154, 248, 255],
+    [68, 198, 134, 255],
+    [240, 168, 64, 255],
+    [186, 114, 242, 255],
+    [236, 98, 128, 255],
+    [64, 200, 212, 255],
+    [146, 206, 78, 255],
+    [244, 124, 72, 255],
+];
 
 type AudioCacheKey = (u64, u32, usize, usize);
+
+/// Active drag state on an audio clip.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioClipDrag {
+    Move {
+        anchor_clip: AudioClipId,
+        origin_track: AudioTrackId,
+        start_x: f32,
+        delta_sec: f64,
+        target_track: AudioTrackId,
+        moved_clips: Vec<(AudioClipId, AudioTrackId, f64, f64)>,
+        snap_x: Option<f32>,
+    },
+    TrimLeft {
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        start_x: f32,
+        orig_start: f64,
+        orig_offset: f64,
+        orig_dur: f64,
+        orig_fade_in: f64,
+        orig_fade_out: f64,
+        new_start: f64,
+        new_offset: f64,
+        new_dur: f64,
+        snap_x: Option<f32>,
+    },
+    TrimRight {
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        start_x: f32,
+        orig_start: f64,
+        orig_dur: f64,
+        new_dur: f64,
+        snap_x: Option<f32>,
+    },
+    FadeIn {
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        clip_x0: f32,
+        clip_dur: f64,
+        max_fade: f64,
+        new_fade_in: f64,
+    },
+    FadeOut {
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        clip_x1: f32,
+        clip_dur: f64,
+        max_fade: f64,
+        new_fade_out: f64,
+    },
+    Slip {
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        start_x: f32,
+        orig_offset: f64,
+        new_offset: f64,
+    },
+}
+
+/// Ephemeral mutable UI bundle passed through timeline audio rows/headers.
+pub(crate) struct AudioUiState<'a> {
+    pub clip_drag: &'a mut Option<AudioClipDrag>,
+    pub rename: &'a mut Option<(AudioTrackId, String)>,
+    pub waveform_gain: &'a mut f32,
+    pub track_rects: &'a mut Vec<(AudioTrackId, Rect)>,
+    pub has_clipboard: bool,
+}
 
 /// Desktop audio playback & scrubbing controller (clean-room safe wrapper around Windows `winmm`).
 #[derive(Default)]
@@ -158,6 +244,43 @@ pub(crate) struct AudioMenuResult {
     pub set_scrub_enabled: Option<bool>,
 }
 
+fn volume_to_db(vol: f32) -> f32 {
+    if !vol.is_finite() || vol <= 0.001 {
+        -60.0
+    } else {
+        (20.0 * vol.log10()).clamp(-60.0, 6.02)
+    }
+}
+
+fn db_to_volume(db: f32) -> f32 {
+    if !db.is_finite() || db <= -59.5 {
+        0.0
+    } else {
+        10_f32.powf(db.clamp(-60.0, 6.02) / 20.0).clamp(0.0, 2.0)
+    }
+}
+
+fn format_db(vol: f32) -> String {
+    if !vol.is_finite() || vol <= 0.001 {
+        "-inf".into()
+    } else {
+        let db = volume_to_db(vol);
+        if db.abs() < 0.05 { "0dB".into() } else { format!("{db:+.1}dB") }
+    }
+}
+
+fn format_pan(pan: f32) -> String {
+    let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    let pct = (p * 100.0).round() as i32;
+    if pct.abs() <= 2 {
+        "C".into()
+    } else if pct < 0 {
+        format!("L{}", -pct)
+    } else {
+        format!("R{pct}")
+    }
+}
+
 /// Paints translucent audio waveform bars inside visible strip cell bodies (`0` extra vertical rows).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_in_frame_waveform(
@@ -194,7 +317,8 @@ pub(crate) fn paint_in_frame_waveform(
     }
 }
 
-/// Paints the pinned audio track header cell (Mute `M`, Solo `S`, and track name) in the left header column.
+/// Paints the pinned 2-row audio track header cell (Color, Rename, M/S/L/W, Vol dB, Pan, WF Gain, +, Menu).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_audio_stack_header(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -202,16 +326,16 @@ pub(crate) fn paint_audio_stack_header(
     track: &AudioTrack,
     audio: &AudioTimeline,
     names_collapsed: bool,
+    audio_ui: &mut AudioUiState<'_>,
     out: &mut AudioMenuResult,
 ) {
     ui.painter().rect_filled(row_rect.shrink2(vec2(0.0, 0.5)), egui::CornerRadius::ZERO, t.card);
     ui.painter().line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0, t.card_border));
 
     let audible = audio.track_is_audible(track);
-    let icon_rect = Rect::from_min_size(pos2(row_rect.left() + 4.0, row_rect.top() + 6.0), vec2(16.0, row_rect.height() - 12.0));
-    crate::icons::paint(ui, icon_rect, "audio-wave", 12.0, if audible { t.accent } else { t.text_dim });
-
     if names_collapsed {
+        let icon_rect = Rect::from_min_size(pos2(row_rect.left() + 4.0, row_rect.top() + 8.0), vec2(20.0, row_rect.height() - 16.0));
+        crate::icons::paint(ui, icon_rect, "audio-wave", 13.0, if audible { t.accent } else { t.text_dim });
         let m_resp = ui.interact(icon_rect, ui.make_persistent_id(("tl-aud-mute", track.id.0)), Sense::click());
         let tip = format!("{} — Click to {}", track.name, if track.mute { "Unmute" } else { "Mute" });
         let m_resp = m_resp.on_hover_text(tip);
@@ -223,28 +347,319 @@ pub(crate) fn paint_audio_stack_header(
         return;
     }
 
-    let btn_y = row_rect.center().y - 8.0;
-    let solo_rect = Rect::from_min_size(pos2(row_rect.right() - 20.0, btn_y), vec2(15.0, 16.0));
-    let mute_rect = Rect::from_min_size(pos2(solo_rect.left() - 17.0, btn_y), vec2(15.0, 16.0));
+    let top_row = Rect::from_min_max(row_rect.min, pos2(row_rect.right(), row_rect.top() + 24.0));
+    let bot_row = Rect::from_min_max(pos2(row_rect.left(), row_rect.top() + 24.0), row_rect.max);
+    paint_header_top_row(ui, t, top_row, track, audible, audio_ui.rename, out);
+    paint_header_bottom_row(ui, t, bot_row, track, audio_ui, out);
+}
 
-    paint_ms_toggle(ui, t, mute_rect, "M", track.mute, t.warning, ("tl-aud-mute", track.id.0), &format!("Mute {}", track.name), || {
+fn paint_header_top_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    top_row: Rect,
+    track: &AudioTrack,
+    audible: bool,
+    rename: &mut Option<(AudioTrackId, String)>,
+    out: &mut AudioMenuResult,
+) {
+    let col_rect = Rect::from_min_size(pos2(top_row.left() + 3.0, top_row.center().y - 7.0), vec2(8.0, 14.0));
+    let tr_col = egui::Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 255);
+    let col_resp = ui.interact(col_rect, ui.make_persistent_id(("tl-aud-col", track.id.0)), Sense::click());
+    ui.painter().rect_filled(col_rect, egui::CornerRadius::from(2.0), tr_col);
+    col_resp.clone().on_hover_text(tl!("Track Color"));
+    col_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Color {}", track.name)));
+    egui::Popup::menu(&col_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.label(RichText::new(tl!("Track Color")).strong().color(t.text));
+        ui.horizontal(|ui| {
+            for (i, &rgba) in AUDIO_COLOR_PRESETS.iter().enumerate() {
+                let sw_col = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                let (r, sw_resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                ui.painter().rect_filled(r, egui::CornerRadius::from(3.0), sw_col);
+                if track.color == rgba {
+                    ui.painter().rect_stroke(r, egui::CornerRadius::from(3.0), Stroke::new(1.5, t.accent_text), StrokeKind::Inside);
+                }
+                sw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Audio color {} {}", track.id.0, i)));
+                if sw_resp.clicked() {
+                    out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "color": rgba })));
+                    ui.close();
+                }
+            }
+        });
+    });
+
+    let btn_y = top_row.center().y - 7.5;
+    let w_rect = Rect::from_min_size(pos2(top_row.right() - 18.0, btn_y), vec2(15.0, 15.0));
+    let l_rect = Rect::from_min_size(pos2(w_rect.left() - 17.0, btn_y), vec2(15.0, 15.0));
+    let s_rect = Rect::from_min_size(pos2(l_rect.left() - 17.0, btn_y), vec2(15.0, 15.0));
+    let m_rect = Rect::from_min_size(pos2(s_rect.left() - 17.0, btn_y), vec2(15.0, 15.0));
+
+    paint_ms_toggle(ui, t, m_rect, "M", track.mute, t.warning, ("tl-aud-mute", track.id.0), &format!("Mute {}", track.name), || {
         out.stop = true;
         out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "muted": !track.mute })));
     });
-    paint_ms_toggle(ui, t, solo_rect, "S", track.solo, t.accent, ("tl-aud-solo", track.id.0), &format!("Solo {}", track.name), || {
+    paint_ms_toggle(ui, t, s_rect, "S", track.solo, t.accent, ("tl-aud-solo", track.id.0), &format!("Solo {}", track.name), || {
         out.stop = true;
         out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "solo": !track.solo })));
     });
+    paint_ms_toggle(ui, t, l_rect, "L", track.locked, t.danger, ("tl-aud-lock", track.id.0), &format!("Lock {}", track.name), || {
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "locked": !track.locked })));
+    });
+    paint_ms_toggle(
+        ui,
+        t,
+        w_rect,
+        "W",
+        track.waveform_visible,
+        t.accent_text,
+        ("tl-aud-wave", track.id.0),
+        &format!("Show/Hide Waveform {}", track.name),
+        || {
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "waveformVisible": !track.waveform_visible })));
+        },
+    );
 
-    let text_rect = Rect::from_min_max(pos2(icon_rect.right() + 3.0, row_rect.top()), pos2((mute_rect.left() - 3.0).max(icon_rect.right() + 6.0), row_rect.bottom()));
-    let clipped = ui.painter().with_clip_rect(text_rect);
+    let name_rect = Rect::from_min_max(pos2(col_rect.right() + 4.0, top_row.top() + 2.0), pos2((m_rect.left() - 3.0).max(col_rect.right() + 12.0), top_row.bottom() - 2.0));
+    if render_audio_inline_rename(ui, track, name_rect, rename, out) {
+        return;
+    }
+    let name_resp = ui.interact(name_rect, ui.make_persistent_id(("tl-aud-name", track.id.0)), Sense::click());
+    let clipped = ui.painter().with_clip_rect(name_rect);
     clipped.text(
-        pos2(text_rect.left(), row_rect.center().y),
+        pos2(name_rect.left(), name_rect.center().y),
         egui::Align2::LEFT_CENTER,
         &track.name,
         egui::FontId::proportional(10.5),
         if audible { t.text } else { t.text_dim },
     );
+    let _ = name_resp.clone().on_hover_text(format!("{} — Double-click to rename", track.name));
+    if name_resp.double_clicked() {
+        *rename = Some((track.id, track.name.clone()));
+        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", track.id.0))));
+    }
+}
+
+fn render_audio_inline_rename(
+    ui: &mut egui::Ui,
+    track: &AudioTrack,
+    name_rect: Rect,
+    rename: &mut Option<(AudioTrackId, String)>,
+    out: &mut AudioMenuResult,
+) -> bool {
+    let Some((rid, buf)) = rename else { return false };
+    if *rid != track.id {
+        return false;
+    }
+    let edit_id = egui::Id::unique(("tl-aud-rename", track.id.0));
+    let mut clear = false;
+    let resp = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(name_rect), |ui| {
+            ui.add(egui::TextEdit::singleline(buf).id(edit_id).desired_width(name_rect.width().max(24.0)))
+        })
+        .inner;
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if esc {
+        clear = true;
+    } else if enter || resp.lost_focus() {
+        let trimmed = buf.trim().to_string();
+        if !trimmed.is_empty() && trimmed != track.name {
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "name": trimmed })));
+        }
+        clear = true;
+    }
+    if clear {
+        *rename = None;
+    }
+    true
+}
+
+fn paint_header_bottom_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    bot_row: Rect,
+    track: &AudioTrack,
+    audio_ui: &mut AudioUiState<'_>,
+    out: &mut AudioMenuResult,
+) {
+    let y = bot_row.center().y - 8.0;
+    let menu_rect = Rect::from_min_size(pos2(bot_row.right() - 18.0, y), vec2(15.0, 16.0));
+    let add_rect = Rect::from_min_size(pos2(menu_rect.left() - 17.0, y), vec2(15.0, 16.0));
+
+    let avail_left = bot_row.left() + 3.0;
+    let avail_right = (add_rect.left() - 3.0).max(avail_left + 30.0);
+    let span = (avail_right - avail_left).max(30.0);
+    let vol_w = (span * 0.39).max(26.0);
+    let pan_w = (span * 0.31).max(22.0);
+    let wf_w = (span - vol_w - pan_w - 4.0).max(20.0);
+
+    let vol_rect = Rect::from_min_size(pos2(avail_left, y), vec2(vol_w, 16.0));
+    let pan_rect = Rect::from_min_size(pos2(vol_rect.right() + 2.0, y), vec2(pan_w, 16.0));
+    let wf_rect = Rect::from_min_size(pos2(pan_rect.right() + 2.0, y), vec2(wf_w, 16.0));
+
+    paint_db_drag_pill(ui, t, vol_rect, track, out);
+    paint_pan_drag_pill(ui, t, pan_rect, track, out);
+    paint_wf_gain_pill(ui, t, wf_rect, track.id, audio_ui.waveform_gain);
+    paint_track_add_button(ui, t, add_rect, track.id, out);
+    paint_track_menu_button(ui, t, menu_rect, track, audio_ui.rename, out);
+}
+
+fn paint_db_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-vol", track.id.0)), Sense::click_and_drag());
+    let temp_id = egui::Id::unique(("tl-aud-vol-live", track.id.0));
+    let mut live_vol = ui.ctx().data(|d| d.get_temp::<f32>(temp_id)).unwrap_or(track.volume);
+    if resp.drag_started() {
+        live_vol = track.volume;
+        ui.ctx().data_mut(|d| d.insert_temp(temp_id, live_vol));
+    }
+    if resp.dragged() {
+        let db = (volume_to_db(live_vol) + resp.drag_delta().x * 0.4).clamp(-60.0, 6.02);
+        live_vol = db_to_volume(db);
+        ui.ctx().data_mut(|d| d.insert_temp(temp_id, live_vol));
+    }
+    if resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(temp_id));
+        if (live_vol - track.volume).abs() > 1e-4 {
+            out.stop = true;
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "volume": live_vol })));
+        }
+    }
+    if resp.double_clicked() {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(temp_id));
+        out.stop = true;
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "volume": 1.0 })));
+    }
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let fill = if resp.hovered() || resp.dragged() { t.hover } else { t.field };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format_db(live_vol), egui::FontId::monospace(8.5), t.text);
+    let _ = resp.on_hover_text(tl!("Track Volume (dB) — Drag horizontally, double-click for 0dB"));
+}
+
+fn paint_pan_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-pan", track.id.0)), Sense::click_and_drag());
+    let temp_id = egui::Id::unique(("tl-aud-pan-live", track.id.0));
+    let mut live_pan = ui.ctx().data(|d| d.get_temp::<f32>(temp_id)).unwrap_or(track.pan);
+    if resp.drag_started() {
+        live_pan = track.pan;
+        ui.ctx().data_mut(|d| d.insert_temp(temp_id, live_pan));
+    }
+    if resp.dragged() {
+        live_pan = (live_pan + resp.drag_delta().x * 0.02).clamp(-1.0, 1.0);
+        ui.ctx().data_mut(|d| d.insert_temp(temp_id, live_pan));
+    }
+    if resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(temp_id));
+        if (live_pan - track.pan).abs() > 1e-4 {
+            out.stop = true;
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "pan": live_pan })));
+        }
+    }
+    if resp.double_clicked() {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(temp_id));
+        out.stop = true;
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "pan": 0.0 })));
+    }
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let fill = if resp.hovered() || resp.dragged() { t.hover } else { t.field };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format_pan(live_pan), egui::FontId::monospace(8.5), t.text_dim);
+    let _ = resp.on_hover_text(tl!("Stereo Pan — Drag L/R, double-click for Center"));
+}
+
+fn paint_wf_gain_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: AudioTrackId, waveform_gain: &mut f32) {
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-wfg", track_id.0)), Sense::click_and_drag());
+    if resp.dragged() {
+        *waveform_gain = (*waveform_gain + resp.drag_delta().x * 0.03).clamp(0.25, 4.0);
+    }
+    if resp.double_clicked() {
+        *waveform_gain = 1.0;
+    }
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let active = (*waveform_gain - 1.0).abs() > 0.05;
+    let fill = if resp.hovered() || resp.dragged() {
+        t.hover
+    } else if active {
+        t.accent_soft
+    } else {
+        t.field
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{:.1}x", *waveform_gain),
+        egui::FontId::monospace(8.5),
+        if active { t.accent_text } else { t.text_dim },
+    );
+    let _ = resp.on_hover_text(tl!("Visual Waveform Gain Display (visual only) — Drag or double-click to reset 1.0x"));
+}
+
+fn paint_track_add_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: AudioTrackId, out: &mut AudioMenuResult) {
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-add", track_id.0)), Sense::click());
+    let fill = if resp.hovered() { t.hover } else { t.field };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::monospace(10.0), t.text);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Add Audio Track {}", track_id.0)));
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if ui.button(tl!("Add Empty Track")).clicked() {
+            out.actions.push(("animation.audio.addTrack", json!({})));
+            ui.close();
+        }
+        if ui.button(tl!("Import Audio Track...")).clicked() {
+            out.stop = true;
+            out.open_add_track_dialog = true;
+            ui.close();
+        }
+    });
+}
+
+fn paint_track_menu_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    rect: Rect,
+    track: &AudioTrack,
+    rename: &mut Option<(AudioTrackId, String)>,
+    out: &mut AudioMenuResult,
+) {
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-menu", track.id.0)), Sense::click());
+    let fill = if resp.hovered() { t.hover } else { t.field };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "...", egui::FontId::monospace(8.5), t.text_dim);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Track Options {}", track.name)));
+    let ctx = ui.ctx().clone();
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if ui.button(tl!("Rename Track")).clicked() {
+            *rename = Some((track.id, track.name.clone()));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", track.id.0))));
+            ui.close();
+        }
+        if ui.button(tl!("Add Empty Track")).clicked() {
+            out.actions.push(("animation.audio.addTrack", json!({})));
+            ui.close();
+        }
+        if ui.button(tl!("Import Audio Track...")).clicked() {
+            out.stop = true;
+            out.open_add_track_dialog = true;
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(tl!("Delete Track")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.remove", json!({ "trackId": track.id.0 })));
+            ui.close();
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,8 +700,129 @@ fn paint_ms_toggle(
     }
 }
 
-/// Renders a frame-aligned bipolar waveform track for one [`AudioTrack`] with seconds-only
-/// clip positioning and horizontal drag-to-slip (`startSec`).
+struct ClipPreview {
+    start_sec: f64,
+    source_offset_sec: f64,
+    duration_sec: f64,
+    fade_in_sec: f64,
+    fade_out_sec: f64,
+}
+
+fn preview_for_clip(clip: &AudioClip, drag: Option<&AudioClipDrag>) -> ClipPreview {
+    let mut pv = ClipPreview {
+        start_sec: clip.timeline_start_sec,
+        source_offset_sec: clip.source_offset_sec,
+        duration_sec: clip.duration_sec,
+        fade_in_sec: clip.fade_in_sec,
+        fade_out_sec: clip.fade_out_sec,
+    };
+    match drag {
+        Some(AudioClipDrag::TrimLeft { clip_id, new_start, new_offset, new_dur, .. }) if *clip_id == clip.id => {
+            pv.start_sec = *new_start;
+            pv.source_offset_sec = *new_offset;
+            pv.duration_sec = *new_dur;
+            pv.fade_in_sec = pv.fade_in_sec.min(pv.duration_sec);
+            pv.fade_out_sec = pv.fade_out_sec.min((pv.duration_sec - pv.fade_in_sec).max(0.0));
+        }
+        Some(AudioClipDrag::TrimRight { clip_id, new_dur, .. }) if *clip_id == clip.id => {
+            pv.duration_sec = *new_dur;
+            pv.fade_out_sec = pv.fade_out_sec.min(pv.duration_sec);
+            pv.fade_in_sec = pv.fade_in_sec.min((pv.duration_sec - pv.fade_out_sec).max(0.0));
+        }
+        Some(AudioClipDrag::FadeIn { clip_id, new_fade_in, .. }) if *clip_id == clip.id => {
+            pv.fade_in_sec = *new_fade_in;
+        }
+        Some(AudioClipDrag::FadeOut { clip_id, new_fade_out, .. }) if *clip_id == clip.id => {
+            pv.fade_out_sec = *new_fade_out;
+        }
+        Some(AudioClipDrag::Slip { clip_id, new_offset, .. }) if *clip_id == clip.id => {
+            pv.source_offset_sec = *new_offset;
+        }
+        _ => {}
+    }
+    pv
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipZone {
+    FadeIn,
+    FadeOut,
+    TrimLeft,
+    TrimRight,
+    Body,
+}
+
+fn hit_test_clip_zone(clip_rect: Rect, pv: &ClipPreview, px_per_sec: f64, pos: egui::Pos2) -> ClipZone {
+    let fi_x = clip_rect.left() + (pv.fade_in_sec * px_per_sec) as f32;
+    let fo_x = clip_rect.right() - (pv.fade_out_sec * px_per_sec) as f32;
+    if pos.y <= clip_rect.top() + CORNER_HIT_H {
+        if (pos.x - fi_x).abs() <= CORNER_HIT_W * 0.7 || pos.x <= clip_rect.left() + CORNER_HIT_W {
+            return ClipZone::FadeIn;
+        }
+        if (pos.x - fo_x).abs() <= CORNER_HIT_W * 0.7 || pos.x >= clip_rect.right() - CORNER_HIT_W {
+            return ClipZone::FadeOut;
+        }
+    }
+    if clip_rect.width() >= EDGE_HIT_PX * 2.5 {
+        if pos.x <= clip_rect.left() + EDGE_HIT_PX {
+            return ClipZone::TrimLeft;
+        }
+        if pos.x >= clip_rect.right() - EDGE_HIT_PX {
+            return ClipZone::TrimRight;
+        }
+    }
+    ClipZone::Body
+}
+
+fn ordered_clip_ids(audio: &AudioTimeline) -> Vec<AudioClipId> {
+    let mut ids = Vec::new();
+    for tr in &audio.tracks {
+        for c in &tr.clips {
+            ids.push(c.id);
+        }
+    }
+    ids
+}
+
+fn collect_snap_candidates(
+    audio: &AudioTimeline,
+    content_x0: f32,
+    px_per_sec: f64,
+    cur: usize,
+    p: f32,
+    exclude_clips: &[AudioClipId],
+) -> Vec<f32> {
+    let mut xs = Vec::with_capacity(16);
+    xs.push(content_x0 + cur as f32 * p);
+    xs.push(content_x0 + (cur as f32 + 0.5) * p);
+    for m in &audio.markers {
+        xs.push(content_x0 + m.frame as f32 * p);
+    }
+    for tr in &audio.tracks {
+        for c in &tr.clips {
+            if exclude_clips.contains(&c.id) {
+                continue;
+            }
+            xs.push(content_x0 + (c.timeline_start_sec * px_per_sec) as f32);
+            xs.push(content_x0 + (c.timeline_end_sec() * px_per_sec) as f32);
+        }
+    }
+    xs
+}
+
+fn snap_edge(raw_x: f32, candidates: &[f32]) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, f32)> = None;
+    for &cx in candidates {
+        let dist = (raw_x - cx).abs();
+        if dist <= SNAP_THRESHOLD_PX && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, cx));
+        }
+    }
+    best.map(|(_, cx)| (cx - raw_x, cx))
+}
+
+/// Renders a frame-aligned bipolar waveform track for one [`AudioTrack`] with full non-destructive
+/// clip gestures (Select, Move, Trim, Fade, Slip, Split, Copy/Paste, Join, Delete/Ripple).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_audio_track_row(
     ui: &mut egui::Ui,
@@ -300,18 +836,13 @@ pub(crate) fn paint_audio_track_row(
     len: usize,
     cur: usize,
     id_salt: &str,
-    slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
+    audio_ui: &mut AudioUiState<'_>,
+    selection: &mut TimelineSelection,
     show_inline_badge: bool,
     out: &mut AudioMenuResult,
 ) {
+    audio_ui.track_rects.push((track.id, track_rect));
     let resp = ui.interact(track_rect, ui.make_persistent_id(("tl-aud-track", id_salt, track.id.0)), Sense::click_and_drag());
-    let drag_delta_sec = match *slip_drag {
-        Some((tid, _, d)) if tid == track.id => d,
-        _ => 0.0,
-    };
-    let first_start = track.clips.first().map_or(0.0, |c| c.timeline_start_sec) + drag_delta_sec;
-    let tip = format!("{} (start {:.2}s) — Drag horizontally to shift in seconds", track.name, first_start);
-    let resp = resp.on_hover_text(tip);
     let access_name = if id_salt == "single" {
         tl!("Audio slip ribbon").to_string()
     } else {
@@ -336,6 +867,7 @@ pub(crate) fn paint_audio_track_row(
     }
 
     let fps_f = f64::from(tl.fps.max(1e-3));
+    let px_per_sec = fps_f * f64::from(p);
     let audible = audio.track_is_audible(track);
     let track_col = egui::Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 230);
     let wave_col = if audible { track_col } else { t.text_dim };
@@ -345,20 +877,53 @@ pub(crate) fn paint_audio_track_row(
         let Some(asset) = audio.assets.get(&clip.asset_id) else {
             continue;
         };
-        let c_start = clip.timeline_start_sec + drag_delta_sec;
-        let c_end = c_start + clip.duration_sec.max(0.0);
-        let x0 = content_x0 + (c_start * fps_f * f64::from(p)) as f32;
-        let x1 = content_x0 + (c_end * fps_f * f64::from(p)) as f32;
+        let pv = preview_for_clip(clip, audio_ui.clip_drag.as_ref());
+        let x0 = content_x0 + (pv.start_sec * px_per_sec) as f32;
+        let x1 = content_x0 + ((pv.start_sec + pv.duration_sec) * px_per_sec) as f32;
         if x1 < track_rect.left() || x0 > track_rect.right() {
             continue;
         }
         let vis_x0 = x0.max(track_rect.left());
         let vis_x1 = x1.min(track_rect.right());
-        let clip_rect = Rect::from_min_max(pos2(vis_x0, track_rect.top() + 1.5), pos2(vis_x1.max(vis_x0 + 2.0), track_rect.bottom() - 1.5));
+        let clip_rect = Rect::from_min_max(pos2(vis_x0, track_rect.top() + 2.0), pos2(vis_x1.max(vis_x0 + 2.0), track_rect.bottom() - 2.0));
+        let selected = selection.contains_audio_clip(clip.id);
         clipped.rect_filled(clip_rect, egui::CornerRadius::from(3.0), clip_bg);
-        clipped.rect_stroke(clip_rect, egui::CornerRadius::from(3.0), Stroke::new(1.0, wave_col.gamma_multiply(0.55)), StrokeKind::Inside);
 
-        paint_bipolar_clip_waveform(&clipped, track_rect, clip_rect, content_x0, p, fps_f, c_start, clip, asset, track.volume, wave_col);
+        if track.waveform_visible {
+            paint_bipolar_clip_waveform(
+                &clipped,
+                track_rect,
+                clip_rect,
+                content_x0,
+                px_per_sec,
+                &pv,
+                clip,
+                asset,
+                track.volume,
+                *audio_ui.waveform_gain,
+                wave_col,
+            );
+        } else {
+            let cy = track_rect.center().y;
+            clipped.line_segment([pos2(clip_rect.left() + 2.0, cy), pos2(clip_rect.right() - 2.0, cy)], Stroke::new(1.0, wave_col.gamma_multiply(0.45)));
+        }
+        paint_clip_fades(&clipped, clip_rect, x0, x1, px_per_sec, &pv, t, wave_col, selected);
+
+        let stroke = if selected {
+            selection_stroke(t)
+        } else {
+            Stroke::new(1.0, wave_col.gamma_multiply(0.6))
+        };
+        clipped.rect_stroke(clip_rect, egui::CornerRadius::from(3.0), stroke, StrokeKind::Inside);
+        if clip_rect.width() >= 48.0 {
+            clipped.text(
+                pos2(clip_rect.left() + 5.0, clip_rect.top() + 3.0),
+                egui::Align2::LEFT_TOP,
+                &asset.name,
+                egui::FontId::proportional(9.0),
+                t.text.gamma_multiply(0.85),
+            );
+        }
     }
 
     for marker in &audio.markers {
@@ -370,14 +935,15 @@ pub(crate) fn paint_audio_track_row(
     }
 
     if show_inline_badge && track_rect.width() >= 110.0 {
+        let first_start = track.clips.first().map_or(0.0, |c| c.timeline_start_sec);
         let label = format!("{} ({:+.2}s)", track.name, first_start);
         let bw = (label.len() as f32 * 5.6 + 8.0).min(150.0);
-        let badge = Rect::from_min_size(pos2(track_rect.left() + 4.0, track_rect.top() + 2.0), vec2(bw, 13.0));
+        let badge = Rect::from_min_size(pos2(track_rect.left() + 4.0, track_rect.bottom() - 15.0), vec2(bw, 13.0));
         clipped.rect_filled(badge, egui::CornerRadius::from(2.0), egui::Color32::from_black_alpha(155));
         clipped.text(badge.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(9.0), t.text);
     }
 
-    handle_audio_track_interaction(ui, t, &resp, track, fps_f, p, slip_drag, out);
+    handle_audio_track_interaction(ui, t, &resp, track, track_rect, audio, content_x0, p, len, cur, px_per_sec, audio_ui, selection, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,32 +952,430 @@ fn paint_bipolar_clip_waveform(
     track_rect: Rect,
     clip_rect: Rect,
     content_x0: f32,
-    p: f32,
-    fps_f: f64,
-    clip_start_sec: f64,
-    clip: &photocraft_doc::AudioClip,
+    px_per_sec: f64,
+    pv: &ClipPreview,
+    clip: &AudioClip,
     asset: &photocraft_doc::AudioAsset,
     track_volume: f32,
+    wf_gain: f32,
     wave_col: egui::Color32,
 ) {
     let mid_y = track_rect.center().y;
-    let max_half = ((track_rect.height() - 6.0) * 0.5).max(2.0);
+    let max_half = ((track_rect.height() - 8.0) * 0.5).max(2.0);
     let step_px = 2.0f32;
     let bar_w = 1.5f32;
     let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
-    let scale = (track_volume.clamp(0.0, 2.0) * clip.gain.clamp(0.0, 2.0)).min(2.0);
+    let scale = (track_volume.clamp(0.0, 2.0) * clip.gain.clamp(0.0, 2.0) * wf_gain.clamp(0.25, 4.0)).min(4.0);
     let col = wave_col.gamma_multiply(0.9);
+    let preview_clip = AudioClip {
+        timeline_start_sec: pv.start_sec,
+        source_offset_sec: pv.source_offset_sec,
+        duration_sec: pv.duration_sec,
+        fade_in_sec: pv.fade_in_sec,
+        fade_out_sec: pv.fade_out_sec,
+        ..clip.clone()
+    };
     let mut x = (clip_rect.left() / step_px).floor() * step_px;
     while x < clip_rect.right() {
-        let t0 = ((x - content_x0) as f64 / f64::from(p)) / fps_f;
-        let t1 = ((x + step_px - content_x0) as f64 / f64::from(p)) / fps_f;
-        let s0 = clip.source_offset_sec + (t0 - clip_start_sec) * rate;
-        let s1 = clip.source_offset_sec + (t1 - clip_start_sec) * rate;
+        let t0 = (x - content_x0) as f64 / px_per_sec;
+        let t1 = (x + step_px - content_x0) as f64 / px_per_sec;
+        let local_mid = ((t0 + t1) * 0.5 - pv.start_sec).clamp(0.0, pv.duration_sec.max(1e-6));
+        let env = preview_clip.fade_envelope(local_mid) as f32;
+        let s0 = pv.source_offset_sec + (t0 - pv.start_sec) * rate;
+        let s1 = pv.source_offset_sec + (t1 - pv.start_sec) * rate;
         let (lo, hi) = asset.min_max_for_time_range(s0, s1);
-        let y_top = (mid_y - (hi * scale).clamp(-1.0, 1.0) * max_half).min(mid_y - 0.6);
-        let y_bot = (mid_y - (lo * scale).clamp(-1.0, 1.0) * max_half).max(mid_y + 0.6);
+        let y_top = (mid_y - (hi * scale * env).clamp(-1.0, 1.0) * max_half).min(mid_y - 0.6);
+        let y_bot = (mid_y - (lo * scale * env).clamp(-1.0, 1.0) * max_half).max(mid_y + 0.6);
         clipped.rect_filled(Rect::from_min_max(pos2(x, y_top), pos2(x + bar_w, y_bot)), egui::CornerRadius::ZERO, col);
         x += step_px;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_clip_fades(
+    clipped: &egui::Painter,
+    clip_rect: Rect,
+    full_x0: f32,
+    full_x1: f32,
+    px_per_sec: f64,
+    pv: &ClipPreview,
+    t: &Tokens,
+    wave_col: egui::Color32,
+    selected: bool,
+) {
+    let shade = egui::Color32::from_black_alpha(105);
+    let curve_stroke = Stroke::new(1.2, t.accent_text.gamma_multiply(0.85));
+    if pv.fade_in_sec > 1e-4 {
+        let fi_x = (full_x0 + (pv.fade_in_sec * px_per_sec) as f32).min(full_x1);
+        let pts = vec![pos2(full_x0, clip_rect.top()), pos2(fi_x, clip_rect.top()), pos2(full_x0, clip_rect.bottom())];
+        clipped.add(egui::Shape::convex_polygon(pts, shade, Stroke::NONE));
+        clipped.line_segment([pos2(full_x0, clip_rect.bottom()), pos2(fi_x, clip_rect.top())], curve_stroke);
+    }
+    if pv.fade_out_sec > 1e-4 {
+        let fo_x = (full_x1 - (pv.fade_out_sec * px_per_sec) as f32).max(full_x0);
+        let pts = vec![pos2(fo_x, clip_rect.top()), pos2(full_x1, clip_rect.top()), pos2(full_x1, clip_rect.bottom())];
+        clipped.add(egui::Shape::convex_polygon(pts, shade, Stroke::NONE));
+        clipped.line_segment([pos2(fo_x, clip_rect.top()), pos2(full_x1, clip_rect.bottom())], curve_stroke);
+    }
+    if selected && clip_rect.width() >= 20.0 {
+        let hi = (full_x0 + (pv.fade_in_sec * px_per_sec) as f32).clamp(clip_rect.left(), clip_rect.right());
+        let ho = (full_x1 - (pv.fade_out_sec * px_per_sec) as f32).clamp(clip_rect.left(), clip_rect.right());
+        clipped.circle_filled(pos2(hi, clip_rect.top() + 3.0), 2.5, wave_col);
+        clipped.circle_filled(pos2(ho, clip_rect.top() + 3.0), 2.5, wave_col);
+    }
+}
+
+/// Paints cross-track move ghosts and active vertical snap line on top of all visible audio rows.
+pub(crate) fn paint_audio_drag_overlay(
+    painter: &egui::Painter,
+    t: &Tokens,
+    audio_ui: &AudioUiState<'_>,
+    content_x0: f32,
+    px_per_sec: f64,
+    bounds_rect: Rect,
+) {
+    let Some(drag) = audio_ui.clip_drag.as_ref() else { return };
+    let clipped = painter.with_clip_rect(bounds_rect);
+    let snap_x = match drag {
+        AudioClipDrag::Move { origin_track, delta_sec, target_track, moved_clips, snap_x, .. } => {
+            let origin_idx = audio_ui.track_rects.iter().position(|(id, _)| id == origin_track);
+            let target_idx = audio_ui.track_rects.iter().position(|(id, _)| id == target_track);
+            let track_delta = match (origin_idx, target_idx) {
+                (Some(o), Some(tgt)) => tgt as isize - o as isize,
+                _ => 0,
+            };
+            for &(_, src_tid, c_start, c_dur) in moved_clips {
+                let Some(src_i) = audio_ui.track_rects.iter().position(|(id, _)| *id == src_tid) else { continue };
+                let dst_i = (src_i as isize + track_delta).clamp(0, audio_ui.track_rects.len().saturating_sub(1) as isize) as usize;
+                let Some((_, dst_rect)) = audio_ui.track_rects.get(dst_i) else { continue };
+                let gx0 = content_x0 + ((c_start + *delta_sec) * px_per_sec) as f32;
+                let gx1 = gx0 + (c_dur * px_per_sec) as f32;
+                let ghost = Rect::from_min_max(pos2(gx0, dst_rect.top() + 2.0), pos2(gx1.max(gx0 + 2.0), dst_rect.bottom() - 2.0));
+                clipped.rect_filled(ghost, egui::CornerRadius::from(3.0), t.accent.gamma_multiply(0.28));
+                clipped.rect_stroke(ghost, egui::CornerRadius::from(3.0), Stroke::new(1.5, t.accent_text), StrokeKind::Inside);
+            }
+            *snap_x
+        }
+        AudioClipDrag::TrimLeft { snap_x, .. } | AudioClipDrag::TrimRight { snap_x, .. } => *snap_x,
+        _ => None,
+    };
+    if let Some(sx) = snap_x {
+        clipped.line_segment([pos2(sx, bounds_rect.top()), pos2(sx, bounds_rect.bottom())], Stroke::new(1.5, t.warning));
+    }
+}
+
+fn find_clip_at_pos<'a>(
+    track: &'a AudioTrack,
+    track_rect: Rect,
+    content_x0: f32,
+    px_per_sec: f64,
+    pos: egui::Pos2,
+    drag: Option<&AudioClipDrag>,
+) -> Option<(&'a AudioClip, ClipZone, Rect, ClipPreview)> {
+    for clip in &track.clips {
+        let pv = preview_for_clip(clip, drag);
+        let x0 = content_x0 + (pv.start_sec * px_per_sec) as f32;
+        let x1 = content_x0 + ((pv.start_sec + pv.duration_sec) * px_per_sec) as f32;
+        let clip_rect = Rect::from_min_max(pos2(x0, track_rect.top() + 2.0), pos2(x1.max(x0 + 4.0), track_rect.bottom() - 2.0));
+        if clip_rect.contains(pos) {
+            let zone = hit_test_clip_zone(clip_rect, &pv, px_per_sec, pos);
+            return Some((clip, zone, clip_rect, pv));
+        }
+    }
+    None
+}
+
+fn update_hover_cursor(
+    ui: &egui::Ui,
+    track: &AudioTrack,
+    track_rect: Rect,
+    content_x0: f32,
+    px_per_sec: f64,
+    drag: Option<&AudioClipDrag>,
+) {
+    if track.locked {
+        return;
+    }
+    let icon = match drag {
+        Some(AudioClipDrag::Move { .. }) => Some(egui::CursorIcon::Grabbing),
+        Some(AudioClipDrag::TrimLeft { .. } | AudioClipDrag::TrimRight { .. } | AudioClipDrag::FadeIn { .. } | AudioClipDrag::FadeOut { .. } | AudioClipDrag::Slip { .. }) => {
+            Some(egui::CursorIcon::ResizeHorizontal)
+        }
+        None => ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+            let (_, zone, _, _) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)?;
+            Some(match zone {
+                ClipZone::Body if ui.input(|i| i.modifiers.alt) => egui::CursorIcon::ResizeHorizontal,
+                ClipZone::Body => egui::CursorIcon::Grab,
+                _ => egui::CursorIcon::ResizeHorizontal,
+            })
+        }),
+    };
+    if let Some(ic) = icon {
+        ui.ctx().set_cursor_icon(ic);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_clip_drag(
+    ui: &egui::Ui,
+    track: &AudioTrack,
+    track_rect: Rect,
+    audio: &AudioTimeline,
+    content_x0: f32,
+    px_per_sec: f64,
+    len: usize,
+    pos: egui::Pos2,
+    audio_ui: &mut AudioUiState<'_>,
+    selection: &mut TimelineSelection,
+) {
+    let Some((clip, zone, clip_rect, pv)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) else {
+        return;
+    };
+    let alt = ui.input(|i| i.modifiers.alt);
+    *audio_ui.clip_drag = Some(match zone {
+        ClipZone::FadeIn => AudioClipDrag::FadeIn {
+            track_id: track.id,
+            clip_id: clip.id,
+            clip_x0: clip_rect.left(),
+            clip_dur: clip.duration_sec,
+            max_fade: (clip.duration_sec - clip.fade_out_sec).max(0.0),
+            new_fade_in: clip.fade_in_sec,
+        },
+        ClipZone::FadeOut => AudioClipDrag::FadeOut {
+            track_id: track.id,
+            clip_id: clip.id,
+            clip_x1: clip_rect.right(),
+            clip_dur: clip.duration_sec,
+            max_fade: (clip.duration_sec - clip.fade_in_sec).max(0.0),
+            new_fade_out: clip.fade_out_sec,
+        },
+        ClipZone::TrimLeft => AudioClipDrag::TrimLeft {
+            track_id: track.id,
+            clip_id: clip.id,
+            start_x: pos.x,
+            orig_start: pv.start_sec,
+            orig_offset: pv.source_offset_sec,
+            orig_dur: pv.duration_sec,
+            orig_fade_in: pv.fade_in_sec,
+            orig_fade_out: pv.fade_out_sec,
+            new_start: pv.start_sec,
+            new_offset: pv.source_offset_sec,
+            new_dur: pv.duration_sec,
+            snap_x: None,
+        },
+        ClipZone::TrimRight => AudioClipDrag::TrimRight {
+            track_id: track.id,
+            clip_id: clip.id,
+            start_x: pos.x,
+            orig_start: pv.start_sec,
+            orig_dur: pv.duration_sec,
+            new_dur: pv.duration_sec,
+            snap_x: None,
+        },
+        ClipZone::Body if alt => AudioClipDrag::Slip {
+            track_id: track.id,
+            clip_id: clip.id,
+            start_x: pos.x,
+            orig_offset: pv.source_offset_sec,
+            new_offset: pv.source_offset_sec,
+        },
+        ClipZone::Body => {
+            if !selection.contains_audio_clip(clip.id) {
+                selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
+            }
+            let sel_ids = selection.selected_audio_clips();
+            let mut moved = Vec::new();
+            for tr in &audio.tracks {
+                if tr.locked {
+                    continue;
+                }
+                for c in &tr.clips {
+                    if sel_ids.contains(&c.id) {
+                        moved.push((c.id, tr.id, c.timeline_start_sec, c.duration_sec));
+                    }
+                }
+            }
+            if moved.is_empty() {
+                moved.push((clip.id, track.id, clip.timeline_start_sec, clip.duration_sec));
+            }
+            AudioClipDrag::Move {
+                anchor_clip: clip.id,
+                origin_track: track.id,
+                start_x: pos.x,
+                delta_sec: 0.0,
+                target_track: track.id,
+                moved_clips: moved,
+                snap_x: None,
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_active_clip_drag(
+    ui: &egui::Ui,
+    audio: &AudioTimeline,
+    content_x0: f32,
+    p: f32,
+    cur: usize,
+    px_per_sec: f64,
+    pos: egui::Pos2,
+    audio_ui: &mut AudioUiState<'_>,
+) {
+    let shift_bypass_snap = ui.input(|i| i.modifiers.shift);
+    let track_rects = &*audio_ui.track_rects;
+    let Some(drag) = audio_ui.clip_drag.as_mut() else { return };
+    match drag {
+        AudioClipDrag::Move { anchor_clip, start_x, delta_sec, target_track, moved_clips, snap_x, .. } => {
+            let mut d_sec = ((pos.x - *start_x) as f64) / px_per_sec;
+            *snap_x = None;
+            if !shift_bypass_snap
+                && let Some((_, _, a_start, a_dur)) = moved_clips.iter().find(|(id, _, _, _)| id == anchor_clip)
+            {
+                let exclude: Vec<AudioClipId> = moved_clips.iter().map(|(id, _, _, _)| *id).collect();
+                let cands = collect_snap_candidates(audio, content_x0, px_per_sec, cur, p, &exclude);
+                let raw_x0 = content_x0 + ((*a_start + d_sec) * px_per_sec) as f32;
+                let raw_x1 = content_x0 + ((*a_start + *a_dur + d_sec) * px_per_sec) as f32;
+                if let Some((dx, sx)) = snap_edge(raw_x0, &cands).or_else(|| snap_edge(raw_x1, &cands)) {
+                    d_sec += f64::from(dx) / px_per_sec;
+                    *snap_x = Some(sx);
+                }
+            }
+            *delta_sec = d_sec;
+            if let Some((tid, _)) = track_rects.iter().find(|(_, r)| (r.top()..=r.bottom()).contains(&pos.y)) {
+                *target_track = *tid;
+            }
+        }
+        AudioClipDrag::TrimLeft { track_id, clip_id, start_x, orig_start, orig_offset, orig_dur, new_start, new_offset, new_dur, snap_x, .. } => {
+            let Some(clip) = audio.track_by_id(*track_id).and_then(|tr| tr.clips.iter().find(|c| c.id == *clip_id)) else {
+                return;
+            };
+            let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+            let mut d_sec = ((pos.x - *start_x) as f64) / px_per_sec;
+            *snap_x = None;
+            if !shift_bypass_snap {
+                let cands = collect_snap_candidates(audio, content_x0, px_per_sec, cur, p, &[*clip_id]);
+                let raw_x = content_x0 + ((*orig_start + d_sec) * px_per_sec) as f32;
+                if let Some((dx, sx)) = snap_edge(raw_x, &cands) {
+                    d_sec += f64::from(dx) / px_per_sec;
+                    *snap_x = Some(sx);
+                }
+            }
+            let min_delta = -(*orig_offset / rate);
+            let max_delta = (*orig_dur - MIN_CLIP_DUR_SEC).max(0.0);
+            let clamped = d_sec.clamp(min_delta, max_delta);
+            *new_start = *orig_start + clamped;
+            *new_offset = *orig_offset + clamped * rate;
+            *new_dur = (*orig_dur - clamped).max(MIN_CLIP_DUR_SEC);
+        }
+        AudioClipDrag::TrimRight { track_id, clip_id, start_x, orig_start, orig_dur, new_dur, snap_x } => {
+            let Some(clip) = audio.track_by_id(*track_id).and_then(|tr| tr.clips.iter().find(|c| c.id == *clip_id)) else {
+                return;
+            };
+            let asset_dur = audio.assets.get(&clip.asset_id).map_or(*orig_dur, |a| a.duration_seconds());
+            let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+            let max_dur = ((asset_dur - clip.source_offset_sec).max(MIN_CLIP_DUR_SEC)) / rate;
+            let mut d_sec = ((pos.x - *start_x) as f64) / px_per_sec;
+            *snap_x = None;
+            if !shift_bypass_snap {
+                let cands = collect_snap_candidates(audio, content_x0, px_per_sec, cur, p, &[*clip_id]);
+                let raw_x = content_x0 + ((*orig_start + *orig_dur + d_sec) * px_per_sec) as f32;
+                if let Some((dx, sx)) = snap_edge(raw_x, &cands) {
+                    d_sec += f64::from(dx) / px_per_sec;
+                    *snap_x = Some(sx);
+                }
+            }
+            *new_dur = (*orig_dur + d_sec).clamp(MIN_CLIP_DUR_SEC.min(max_dur), max_dur);
+        }
+        AudioClipDrag::FadeIn { clip_x0, clip_dur, max_fade, new_fade_in, .. } => {
+            let sec = (f64::from(pos.x - *clip_x0) / px_per_sec).clamp(0.0, (*clip_dur).min(*max_fade));
+            *new_fade_in = if sec < 0.015 { 0.0 } else { sec };
+        }
+        AudioClipDrag::FadeOut { clip_x1, clip_dur, max_fade, new_fade_out, .. } => {
+            let sec = (f64::from(*clip_x1 - pos.x) / px_per_sec).clamp(0.0, (*clip_dur).min(*max_fade));
+            *new_fade_out = if sec < 0.015 { 0.0 } else { sec };
+        }
+        AudioClipDrag::Slip { track_id, clip_id, start_x, orig_offset, new_offset } => {
+            let Some(clip) = audio.track_by_id(*track_id).and_then(|tr| tr.clips.iter().find(|c| c.id == *clip_id)) else {
+                return;
+            };
+            let asset_dur = audio.assets.get(&clip.asset_id).map_or(0.0, |a| a.duration_seconds());
+            let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+            let max_off = (asset_dur - clip.duration_sec * rate).max(0.0);
+            let d_src = -((pos.x - *start_x) as f64 / px_per_sec) * rate;
+            *new_offset = (*orig_offset + d_src).clamp(0.0, max_off);
+        }
+    }
+}
+
+fn commit_clip_drag(drag: AudioClipDrag, audio_ui: &AudioUiState<'_>, out: &mut AudioMenuResult) {
+    match drag {
+        AudioClipDrag::Move { origin_track, delta_sec, target_track, moved_clips, .. } => {
+            let origin_idx = audio_ui.track_rects.iter().position(|(id, _)| *id == origin_track);
+            let target_idx = audio_ui.track_rects.iter().position(|(id, _)| *id == target_track);
+            let track_delta = match (origin_idx, target_idx) {
+                (Some(o), Some(tgt)) => tgt as isize - o as isize,
+                _ => 0,
+            };
+            if delta_sec.abs() <= 1e-4 && track_delta == 0 {
+                return;
+            }
+            let payload: Vec<Value> = moved_clips
+                .into_iter()
+                .map(|(cid, src_tid, c_start, _)| {
+                    let dst_tid = audio_ui
+                        .track_rects
+                        .iter()
+                        .position(|(id, _)| *id == src_tid)
+                        .and_then(|si| {
+                            let di = (si as isize + track_delta).clamp(0, audio_ui.track_rects.len().saturating_sub(1) as isize) as usize;
+                            audio_ui.track_rects.get(di).map(|(id, _)| *id)
+                        })
+                        .unwrap_or(target_track);
+                    json!({ "clipId": cid.0, "targetTrackId": dst_tid.0, "startSec": (c_start + delta_sec).clamp(-36_000.0, 36_000.0) })
+                })
+                .collect();
+            out.stop = true;
+            out.actions.push(("animation.audio.moveClips", json!({ "clips": payload })));
+        }
+        AudioClipDrag::TrimLeft { track_id, clip_id, orig_start, orig_fade_in, orig_fade_out, new_start, new_offset, new_dur, .. } => {
+            if (new_start - orig_start).abs() <= 1e-4 {
+                return;
+            }
+            let fi = orig_fade_in.min(new_dur);
+            let fo = orig_fade_out.min((new_dur - fi).max(0.0));
+            out.stop = true;
+            out.actions.push((
+                "animation.audio.setProps",
+                json!({
+                    "trackId": track_id.0, "clipId": clip_id.0,
+                    "startSec": new_start, "sourceOffsetSec": new_offset, "durationSec": new_dur,
+                    "fadeInSec": fi, "fadeOutSec": fo
+                }),
+            ));
+        }
+        AudioClipDrag::TrimRight { track_id, clip_id, orig_dur, new_dur, .. } => {
+            if (new_dur - orig_dur).abs() <= 1e-4 {
+                return;
+            }
+            out.stop = true;
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track_id.0, "clipId": clip_id.0, "durationSec": new_dur })));
+        }
+        AudioClipDrag::FadeIn { track_id, clip_id, new_fade_in, .. } => {
+            out.stop = true;
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track_id.0, "clipId": clip_id.0, "fadeInSec": new_fade_in })));
+        }
+        AudioClipDrag::FadeOut { track_id, clip_id, new_fade_out, .. } => {
+            out.stop = true;
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track_id.0, "clipId": clip_id.0, "fadeOutSec": new_fade_out })));
+        }
+        AudioClipDrag::Slip { track_id, clip_id, orig_offset, new_offset, .. } => {
+            if (new_offset - orig_offset).abs() <= 1e-4 {
+                return;
+            }
+            out.stop = true;
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track_id.0, "clipId": clip_id.0, "sourceOffsetSec": new_offset })));
+        }
     }
 }
 
@@ -421,42 +1385,139 @@ fn handle_audio_track_interaction(
     t: &Tokens,
     resp: &egui::Response,
     track: &AudioTrack,
-    fps_f: f64,
+    track_rect: Rect,
+    audio: &AudioTimeline,
+    content_x0: f32,
     p: f32,
-    slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
+    len: usize,
+    cur: usize,
+    px_per_sec: f64,
+    audio_ui: &mut AudioUiState<'_>,
+    selection: &mut TimelineSelection,
     out: &mut AudioMenuResult,
 ) {
-    let dragging_this = matches!(*slip_drag, Some((tid, _, _)) if tid == track.id);
-    if (resp.hovered() || dragging_this) && !track.locked {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
+    update_hover_cursor(ui, track, track_rect, content_x0, px_per_sec, audio_ui.clip_drag.as_ref());
+
     if !track.locked {
         if resp.drag_started()
             && let Some(pos) = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
         {
-            *slip_drag = Some((track.id, pos.x, 0.0));
+            start_clip_drag(ui, track, track_rect, audio, content_x0, px_per_sec, len, pos, audio_ui, selection);
         }
         if resp.dragged()
-            && let Some((tid, start_x, delta_sec)) = slip_drag.as_mut()
-            && *tid == track.id
             && let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
         {
-            *delta_sec = ((pos.x - *start_x) as f64 / f64::from(p)) / fps_f;
+            update_active_clip_drag(ui, audio, content_x0, p, cur, px_per_sec, pos, audio_ui);
         }
         if resp.drag_stopped()
-            && matches!(*slip_drag, Some((tid, _, _)) if tid == track.id)
-            && let Some((_, _, delta_sec)) = slip_drag.take()
-            && delta_sec.abs() > 1e-4
-            && let Some(clip) = track.clips.first()
+            && let Some(drag) = audio_ui.clip_drag.take()
         {
-            let next_start = (clip.timeline_start_sec + delta_sec).clamp(-36_000.0, 36_000.0);
-            out.stop = true;
-            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "startSec": next_start })));
+            commit_clip_drag(drag, audio_ui, out);
         }
     }
 
+    if resp.clicked()
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+    {
+        if let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
+            let max_f = len.saturating_sub(1);
+            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+            if shift {
+                let ordered = ordered_clip_ids(audio);
+                selection.select_audio_clip_range(&ordered, clip.id, 0, max_f, ctrl);
+            } else if ctrl {
+                selection.toggle_audio_clip(clip.id, 0, max_f);
+            } else {
+                selection.select_audio_clip(clip.id, 0, max_f);
+            }
+        } else if !ui.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift) {
+            selection.clear();
+        }
+    }
+
+    if resp.secondary_clicked()
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        && let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)
+        && !selection.contains_audio_clip(clip.id)
+    {
+        selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
+    }
+
+    show_audio_track_context_menu(resp, t, track, cur, px_per_sec / f64::from(p), audio_ui.has_clipboard, selection, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_audio_track_context_menu(
+    resp: &egui::Response,
+    t: &Tokens,
+    track: &AudioTrack,
+    cur: usize,
+    fps_f: f64,
+    has_clipboard: bool,
+    selection: &TimelineSelection,
+    out: &mut AudioMenuResult,
+) {
+    let playhead_sec = cur as f64 / fps_f;
+    let sel_clips: Vec<u64> = selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
+    let has_sel = !sel_clips.is_empty();
+    let can_join = sel_clips.len() >= 2;
+    let first_clip = track.clips.first();
+
     resp.context_menu(|ui| {
         ui.label(RichText::new(&track.name).strong().color(t.text));
+        ui.separator();
+        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Split at Playhead (S)")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.split", json!({ "clipIds": sel_clips, "atSec": playhead_sec })));
+            ui.close();
+        }
+        if ui.add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)")).clicked() {
+            out.actions.push(("animation.audio.copy", json!({ "clipIds": sel_clips })));
+            ui.close();
+        }
+        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Cut (Ctrl+X)")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.cut", json!({ "clipIds": sel_clips })));
+            ui.close();
+        }
+        if ui.add_enabled(has_clipboard, egui::Button::new("Paste at Playhead (Ctrl+V)")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.paste", json!({ "atSec": playhead_sec, "targetTrackId": track.id.0 })));
+            ui.close();
+        }
+        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Duplicate")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.duplicate", json!({ "clipIds": sel_clips })));
+            ui.close();
+        }
+        if ui.add_enabled(can_join && !track.locked, egui::Button::new("Join Selected Clips")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.join", json!({ "clipIds": sel_clips })));
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Delete (Leave Gap)")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.deleteClips", json!({ "clipIds": sel_clips, "ripple": false })));
+            ui.close();
+        }
+        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Ripple Delete (Close Gap)")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.deleteClips", json!({ "clipIds": sel_clips, "ripple": true })));
+            ui.close();
+        }
+        if let Some(clip) = first_clip {
+            if (clip.fade_in_sec > 1e-4 || clip.fade_out_sec > 1e-4) && !track.locked && ui.button("Reset Fades").clicked() {
+                out.stop = true;
+                out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "fadeInSec": 0.0, "fadeOutSec": 0.0 })));
+                ui.close();
+            }
+            if clip.timeline_start_sec.abs() > 1e-4 && !track.locked && ui.button("Reset Clip Start to 0.00s").clicked() {
+                out.stop = true;
+                out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "startSec": 0.0 })));
+                ui.close();
+            }
+        }
         ui.separator();
         if ui.button(if track.mute { "Unmute Track" } else { "Mute Track" }).clicked() {
             out.stop = true;
@@ -468,15 +1529,19 @@ fn handle_audio_track_interaction(
             out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "solo": !track.solo })));
             ui.close();
         }
-        if let Some(clip) = track.clips.first()
-            && clip.timeline_start_sec.abs() > 1e-4
-            && ui.button("Reset Clip Start to 0.00s").clicked()
-        {
-            out.stop = true;
-            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "startSec": 0.0 })));
+        if ui.button(if track.locked { "Unlock Track" } else { "Lock Track" }).clicked() {
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "locked": !track.locked })));
+            ui.close();
+        }
+        if ui.button(if track.waveform_visible { "Hide Waveform" } else { "Show Waveform" }).clicked() {
+            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "waveformVisible": !track.waveform_visible })));
             ui.close();
         }
         ui.separator();
+        if ui.button("Add Empty Track").clicked() {
+            out.actions.push(("animation.audio.addTrack", json!({})));
+            ui.close();
+        }
         if ui.button("Remove Track").clicked() {
             out.stop = true;
             out.actions.push(("animation.audio.remove", json!({ "trackId": track.id.0 })));
@@ -495,18 +1560,39 @@ pub(crate) fn audio_slip_ribbon(
     p: f32,
     len: usize,
     scroll_x: f32,
-    slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
+    audio_ui: &mut AudioUiState<'_>,
+    selection: &mut TimelineSelection,
     out: &mut AudioMenuResult,
 ) {
     let width = ui.available_width().max(60.0);
     let cur = tl.current.min(len.saturating_sub(1));
+    audio_ui.track_rects.clear();
+    let mut union_rect: Option<Rect> = None;
+    let mut first_x0 = 0.0f32;
     for track in &audio.tracks {
         if !track.visible {
             continue;
         }
         let (track_rect, _) = ui.allocate_exact_size(vec2(width, AUDIO_ROW_H), Sense::hover());
         let content_x0 = track_rect.left() - scroll_x;
-        paint_audio_track_row(ui, t, tl, audio, track, track_rect, content_x0, p, len, cur, "single", slip_drag, true, out);
+        if union_rect.is_none() {
+            first_x0 = content_x0;
+        }
+        union_rect = Some(match union_rect {
+            Some(r) => r.union(track_rect),
+            None => track_rect,
+        });
+        paint_audio_track_row(ui, t, tl, audio, track, track_rect, content_x0, p, len, cur, "single", audio_ui, selection, true, out);
+        if track_rect.contains(pos2(content_x0 + (cur as f32 + 0.5) * p, track_rect.center().y)) {
+            let ph_x = content_x0 + (cur as f32 + 0.5) * p;
+            ui.painter()
+                .with_clip_rect(track_rect)
+                .line_segment([pos2(ph_x, track_rect.top()), pos2(ph_x, track_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
+        }
+    }
+    if let Some(bounds) = union_rect {
+        let px_per_sec = f64::from(tl.fps.max(1e-3)) * f64::from(p);
+        paint_audio_drag_overlay(ui.painter(), t, audio_ui, first_x0, px_per_sec, bounds);
     }
 }
 
@@ -561,6 +1647,10 @@ fn audio_loaded_dropdown_menu(
     if ui.button(tl!("Add Audio Track...")).clicked() {
         out.stop = true;
         out.open_add_track_dialog = true;
+        ui.close();
+    }
+    if ui.button(tl!("Add Empty Track")).clicked() {
+        out.actions.push(("animation.audio.addTrack", json!({})));
         ui.close();
     }
     if ui.button(tl!("Replace Audio...")).clicked() {

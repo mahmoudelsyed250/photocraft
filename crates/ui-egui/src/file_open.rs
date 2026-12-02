@@ -378,7 +378,7 @@ impl PhotocraftApp {
     /// Preset files (brushes, gradients) always go to their libraries. Native drops carry an
     /// absolute path, read in bounded reads (#375) rather than egui's whole-file read.
     pub fn open_dropped(&mut self, ctx: &egui::Context, files: Vec<egui::DroppedFileHandle>, at: Option<egui::Pos2>) {
-        if self.try_drop_image_sequence_on_timeline(&files, at) {
+        if self.try_drop_on_timeline(&files, at) {
             return;
         }
         let target = self.drop_target(ctx, at);
@@ -420,7 +420,7 @@ impl PhotocraftApp {
         }
     }
 
-    fn try_drop_image_sequence_on_timeline(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>) -> bool {
+    fn try_drop_on_timeline(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>) -> bool {
         let on_timeline = self.ui.timeline.open
             && !self.ui.timeline.scene.open
             && !self.file_dialog_open()
@@ -430,25 +430,50 @@ impl PhotocraftApp {
         if !on_timeline {
             return false;
         }
+        let ext_lower = |p: &std::path::Path| p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         let is_flat_image = |p: &std::path::Path| {
-            matches!(
-                p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-                Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "gif")
-            )
+            matches!(ext_lower(p).as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "gif"))
         };
-        let mut paths = Vec::with_capacity(files.len());
+        let is_audio_file = |p: &std::path::Path| {
+            matches!(ext_lower(p).as_deref(), Some("wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" | "aif" | "aiff"))
+        };
+        let mut image_paths = Vec::new();
+        let mut audio_paths = Vec::new();
         for f in files {
             let path = f.path();
-            if !path.is_absolute() || folder_error(path).is_some() || !is_flat_image(path) {
+            if !path.is_absolute() || folder_error(path).is_some() {
                 return false;
             }
-            paths.push(path.to_string_lossy().into_owned());
+            if is_audio_file(path) {
+                audio_paths.push(path.to_string_lossy().into_owned());
+            } else if is_flat_image(path) {
+                image_paths.push(path.to_string_lossy().into_owned());
+            } else {
+                return false;
+            }
         }
+        let Some((target_frame, target_track_id)) = self.session.active().map(|st| {
+            (
+                self.ui.timeline.drop_target_frame(&st.doc, at),
+                at.and_then(|pos| self.ui.timeline.audio_track_at(pos)),
+            )
+        }) else {
+            return false;
+        };
+        if !image_paths.is_empty() {
+            self.drop_image_sequence_at_frame(image_paths, target_frame);
+        }
+        if !audio_paths.is_empty() {
+            self.drop_audio_files_at_frame(audio_paths, target_frame, target_track_id);
+        }
+        true
+    }
+
+    fn drop_image_sequence_at_frame(&mut self, paths: Vec<String>, target_frame: usize) {
         let use_step = self.ui.timeline.import_use_step;
         let step_mode = if use_step { "timelineStep" } else { "ones" };
-        let (target_frame, can_place_on_same_layer) = {
-            let Some(st) = self.session.active() else { return false };
-            let target_frame = self.ui.timeline.drop_target_frame(&st.doc, at);
+        let can_place_on_same_layer = {
+            let Some(st) = self.session.active() else { return };
             let step = if use_step {
                 st.doc.timeline.as_ref().map_or(1, |t| (t.step as usize).max(1))
             } else {
@@ -456,12 +481,10 @@ impl PhotocraftApp {
             };
             let span = paths.len().saturating_mul(step);
             let end_frame = target_frame.saturating_add(span);
-            let same_layer_free = st
-                .active_layer
+            st.active_layer
                 .and_then(|id| st.doc.layer(id))
                 .and_then(|l| l.video.as_ref())
-                .is_some_and(|v| (target_frame..end_frame).all(|f| v.cel_at(f).is_none_or(photocraft_doc::CelId::is_empty)));
-            (target_frame, same_layer_free)
+                .is_some_and(|v| (target_frame..end_frame).all(|f| v.cel_at(f).is_none_or(photocraft_doc::CelId::is_empty)))
         };
         let res = if can_place_on_same_layer {
             self.run(
@@ -493,7 +516,38 @@ impl PhotocraftApp {
             }
             Err(e) => self.failed(e),
         }
-        true
+    }
+
+    fn drop_audio_files_at_frame(&mut self, paths: Vec<String>, target_frame: usize, target_track_id: Option<photocraft_doc::AudioTrackId>) {
+        if paths.len() == 1 {
+            let res = self.run(
+                "animation.audio.importBatch",
+                serde_json::json!({
+                    "paths": paths,
+                    "mode": "parallel",
+                    "at": target_frame,
+                    "targetTrackId": target_track_id.map(|id| id.0),
+                }),
+            );
+            match res {
+                Ok(reply) => {
+                    self.ui.timeline.audio_slip_open = true;
+                    crate::timeline_ui::select_audio_clips_from_reply(self, "animation.audio.importBatch", &reply);
+                    let (doc_cloned, active_layer) = match self.session.active() {
+                        Some(st) => (Some(st.doc.clone()), st.active_layer),
+                        None => (None, None),
+                    };
+                    self.ui.timeline.sanitize_and_sync_selection(doc_cloned.as_deref(), active_layer);
+                }
+                Err(e) => self.failed(e),
+            }
+        } else {
+            self.ui.timeline.pending_audio_drop = Some(crate::timeline_ui::PendingAudioDrop {
+                paths,
+                target_frame,
+                target_track_id,
+            });
+        }
     }
 
     /// The pointer position, from the OS cursor service when available, falling back to egui's

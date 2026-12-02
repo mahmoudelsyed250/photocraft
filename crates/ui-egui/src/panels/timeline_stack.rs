@@ -6,11 +6,13 @@
 use std::collections::BTreeSet;
 
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{AudioTrackId, CelId, CelKind, Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, Timeline, VideoData};
+use photocraft_doc::{CelId, CelKind, Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, Timeline, VideoData};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
-use crate::panels::timeline_audio::{AUDIO_ROW_H, AudioMenuResult, paint_audio_stack_header, paint_audio_track_row};
+use crate::panels::timeline_audio::{
+    AUDIO_ROW_H, AudioMenuResult, AudioUiState, paint_audio_drag_overlay, paint_audio_stack_header, paint_audio_track_row,
+};
 use crate::panels::timeline_camera::{CAMERA_ROW_H, CameraMenuResult, paint_camera_stack_header, paint_camera_track_row};
 use crate::theme::Tokens;
 use crate::timeline_ui::{
@@ -23,6 +25,7 @@ use crate::timeline_ui::{
 const RULER_H: f32 = 18.0;
 const ROW_H: f32 = 26.0;
 const HEADER_W_FULL: f32 = 136.0;
+const HEADER_W_AUDIO: f32 = 172.0;
 const HEADER_W_MINI: f32 = 28.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1487,10 +1490,11 @@ fn render_audio_tracks_section(
     cur: usize,
     visible_frames: (usize, usize),
     names_collapsed: bool,
-    audio_slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
+    audio_ui: &mut AudioUiState<'_>,
     selection: &mut TimelineSelection,
     out: &mut StripActions,
 ) {
+    audio_ui.track_rects.clear();
     let Some(audio) = audio_opt.filter(|_| !tracks.is_empty()) else {
         let row_rect = Rect::from_min_size(pos2(outer_rect.left(), top_y), vec2(outer_rect.width(), AUDIO_ROW_H));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
@@ -1507,30 +1511,40 @@ fn render_audio_tracks_section(
     };
 
     let mut aud_res = AudioMenuResult::default();
+    let mut tracks_union: Option<Rect> = None;
     for (idx, track) in tracks.iter().enumerate() {
         let y = top_y + idx as f32 * AUDIO_ROW_H;
         let left_rect = Rect::from_min_size(pos2(outer_rect.left(), y), vec2(header_w, AUDIO_ROW_H));
         let track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, y), vec2((outer_rect.width() - header_w).max(1.0), AUDIO_ROW_H));
+        tracks_union = Some(match tracks_union {
+            Some(r) => r.union(track_rect),
+            None => track_rect,
+        });
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-            paint_audio_stack_header(ui, t, left_rect, track, audio, names_collapsed, &mut aud_res);
+            paint_audio_stack_header(ui, t, left_rect, track, audio, names_collapsed, audio_ui, &mut aud_res);
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(track_rect), |ui| {
             let content_x0 = track_rect.left() - scroll_x;
-            paint_audio_track_row(ui, t, tl, audio, track, track_rect, content_x0, p, len, cur, "stack", audio_slip_drag, false, &mut aud_res);
+            paint_audio_track_row(ui, t, tl, audio, track, track_rect, content_x0, p, len, cur, "stack", audio_ui, selection, false, &mut aud_res);
             if (visible_frames.0..=visible_frames.1).contains(&cur) {
                 let ph_x = content_x0 + (cur as f32 + 0.5) * p;
                 ui.painter().with_clip_rect(track_rect).line_segment([pos2(ph_x, track_rect.top()), pos2(ph_x, track_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
             }
         });
     }
-    if audio_slip_drag.is_some() {
-        selection.select_audio(0, len.saturating_sub(1));
+    if let Some(bounds) = tracks_union {
+        let content_x0 = outer_rect.left() + header_w - scroll_x;
+        let px_per_sec = f64::from(tl.fps.max(1e-3)) * f64::from(p);
+        paint_audio_drag_overlay(ui.painter(), t, audio_ui, content_x0, px_per_sec, bounds);
     }
     if aud_res.stop {
         out.stop = true;
     }
     if aud_res.open_import_dialog {
         out.open_audio_import = true;
+    }
+    if aud_res.open_add_track_dialog {
+        out.open_audio_add_track = true;
     }
     out.actions.extend(aud_res.actions);
 }
@@ -1633,7 +1647,7 @@ pub(crate) fn multi_track_stack_view(
     last_scrolled_frame: &mut Option<usize>,
     stack_scroll: &mut egui::Vec2,
     stack_col: &mut StackColumnState,
-    audio_slip_drag: &mut Option<(AudioTrackId, f32, f64)>,
+    audio_ui: &mut AudioUiState<'_>,
     out: &mut StripActions,
 ) {
     let Some(st) = app.session.active() else { return };
@@ -1689,7 +1703,9 @@ pub(crate) fn multi_track_stack_view(
     let (outer_rect, _) = ui.allocate_exact_size(vec2(avail.x.max(220.0), alloc_h), Sense::hover());
 
     let names_collapsed = app.ui.timeline.stack_names_collapsed;
-    let header_w = (if names_collapsed { HEADER_W_MINI } else { HEADER_W_FULL }).min(outer_rect.width() * 0.42);
+    let wants_audio_header = filter_tab == TimelineFilterTab::Audio || !visible_audio_tracks.is_empty();
+    let full_header_w = if wants_audio_header { HEADER_W_AUDIO } else { HEADER_W_FULL };
+    let header_w = (if names_collapsed { HEADER_W_MINI } else { full_header_w }).min(outer_rect.width() * 0.42);
     let corner_rect = Rect::from_min_size(outer_rect.min, vec2(header_w, RULER_H));
     let ruler_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, outer_rect.top()), pos2(outer_rect.right(), outer_rect.top() + RULER_H));
 
@@ -1848,10 +1864,12 @@ pub(crate) fn multi_track_stack_view(
             cur,
             visible_frames,
             names_collapsed,
-            audio_slip_drag,
+            audio_ui,
             selection,
             out,
         );
+    } else {
+        audio_ui.track_rects.clear();
     }
     if show_layer_rows {
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {

@@ -354,7 +354,8 @@ fn run_timeline_cmd(app: &mut PhotocraftApp, ctx: &egui::Context, cmd: &str, par
         app.ui.timeline.playing = false;
     }
     let outcome = match crate::menus::invoke(app, ctx, cmd, params) {
-        Ok(_) => {
+        Ok(reply) => {
+            crate::timeline_ui::select_audio_clips_from_reply(app, cmd, &reply);
             let (doc_cloned, active_layer) = match app.session.active() {
                 Some(st) => (Some(st.doc.clone()), st.active_layer),
                 None => (None, None),
@@ -371,25 +372,50 @@ fn run_timeline_cmd(app: &mut PhotocraftApp, ctx: &egui::Context, cmd: &str, par
     record_shortcut_outcome(ctx, cmd, outcome);
 }
 
-fn dispatch_audio_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, _start: usize, _end: usize) -> bool {
+fn playhead_seconds(app: &PhotocraftApp) -> f64 {
+    let Some(st) = app.session.active() else { return 0.0 };
+    let Some(tl) = st.doc.timeline.as_ref() else { return 0.0 };
+    tl.current as f64 / f64::from(tl.fps.max(1e-3))
+}
+
+fn dispatch_audio_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, shift: bool) -> bool {
+    let clip_ids: Vec<u64> = app.ui.timeline.selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
+    let at_sec = playhead_seconds(app);
     match id {
-        "edit.clear" => {
-            run_timeline_cmd(app, ctx, "animation.audio.remove", json!({}), true);
+        "edit.copy" => {
+            if !clip_ids.is_empty() {
+                run_timeline_cmd(app, ctx, "animation.audio.copy", json!({ "clipIds": clip_ids }), false);
+            }
             true
         }
-        "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
-            app.ui.status = tl!("Audio clip copy/paste is available in Batch 3.").into();
-            app.ui.status_error = false;
+        "edit.cut" => {
+            if !clip_ids.is_empty() {
+                run_timeline_cmd(app, ctx, "animation.audio.cut", json!({ "clipIds": clip_ids }), true);
+            }
+            true
+        }
+        "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
+            run_timeline_cmd(app, ctx, "animation.audio.paste", json!({ "atSec": at_sec }), true);
+            true
+        }
+        "edit.clear" => {
+            if !clip_ids.is_empty() {
+                run_timeline_cmd(app, ctx, "animation.audio.deleteClips", json!({ "clipIds": clip_ids, "ripple": shift }), true);
+            }
             true
         }
         _ => false,
     }
 }
 
-/// Hook for Batch 3 Audio Split (`S` key when an Audio selection is active on Timeline).
-pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, _ctx: &egui::Context) {
-    app.ui.status = tl!("Audio split (S) hook ready for Batch 3.").into();
-    app.ui.status_error = false;
+/// Audio Split (`S` key when an Audio clip selection is active on Timeline).
+pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let clip_ids: Vec<u64> = app.ui.timeline.selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
+    if clip_ids.is_empty() {
+        return;
+    }
+    let at_sec = playhead_seconds(app);
+    run_timeline_cmd(app, ctx, "animation.audio.split", json!({ "clipIds": clip_ids, "atSec": at_sec }), true);
 }
 
 fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, frames: &[usize]) -> bool {
@@ -410,8 +436,14 @@ fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Contex
     }
 }
 
-/// Contextual Shift+Delete / Shift+Backspace on focused Timeline deletes frame slots.
+/// Contextual Shift+Delete / Shift+Backspace on focused Timeline: Ripple Deletes selected audio clips,
+/// or deletes drawing frame slots.
 pub(crate) fn dispatch_timeline_delete_slots(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let audio_ids: Vec<u64> = app.ui.timeline.selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
+    if !audio_ids.is_empty() {
+        run_timeline_cmd(app, ctx, "animation.audio.deleteClips", json!({ "clipIds": audio_ids, "ripple": true }), true);
+        return;
+    }
     let Some(st) = app.session.active() else { return };
     let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
     let active_layer = st.active_layer;
@@ -428,12 +460,19 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
     if !timeline_has_focus(app, ctx) {
         return false;
     }
-    use crate::timeline_ui::TimelineSelection;
+    use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
     match app.ui.timeline.selection.clone() {
-        TimelineSelection::Audio { start, end } => dispatch_audio_timeline_shortcut(app, ctx, id, start, end),
+        TimelineSelection::Audio { .. } => dispatch_audio_timeline_shortcut(app, ctx, id, shift),
         TimelineSelection::Camera(frames) => {
             let list: Vec<usize> = frames.into_iter().collect();
             dispatch_camera_timeline_shortcut(app, ctx, id, &list)
+        }
+        TimelineSelection::None
+            if app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+                && matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace")
+                && app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty()) =>
+        {
+            dispatch_audio_timeline_shortcut(app, ctx, id, shift)
         }
         TimelineSelection::Drawing(_) | TimelineSelection::None => {
             let Some(st) = app.session.active() else { return false };
