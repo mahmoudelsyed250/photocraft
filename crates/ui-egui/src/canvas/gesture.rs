@@ -180,10 +180,23 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
         }
         Tool::Gradient if (end[0] - d.start[0]).abs() + (end[1] - d.start[1]).abs() >= 2.0 => {
             let o = app.ui.tool_options.clone();
-            let _ = app.run(
-                "paint.gradient",
-                json!({"from": [d.start[0], d.start[1]], "to": [end[0], end[1]], "style": o.gradient_style, "reverse": o.gradient_reverse, "dither": o.gradient_dither, "opacity": o.fill_opacity, "mode": o.gradient_blend_mode.label(), "target": paint_target(app)}),
-            );
+            let target = paint_target(app);
+            let mut params = json!({
+                "from": [d.start[0], d.start[1]],
+                "to": [end[0], end[1]],
+                "style": o.gradient_style,
+                "reverse": o.gradient_reverse,
+                "dither": o.gradient_dither,
+                "opacity": o.fill_opacity,
+                "mode": o.gradient_blend_mode.label(),
+                "target": target,
+            });
+            if target == json!("pixels")
+                && let Some(ft) = crate::timeline_ui::multi_frame_targets_json(app)
+            {
+                params["frameTargets"] = ft;
+            }
+            let _ = app.run("paint.gradient", params);
         }
         Tool::Move => {
             let (dx, dy) = ((end[0] - d.start[0]).round(), (end[1] - d.start[1]).round());

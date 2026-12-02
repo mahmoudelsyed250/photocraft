@@ -427,3 +427,52 @@ fn bucket_after_clearing_a_hard_selection_leaves_no_ring() {
         }
     }
 }
+
+#[test]
+fn gradient_frame_targets_rasterizes_multiple_frames_and_unlinks_in_one_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 16, "height": 16, "background": "transparent"})).unwrap();
+    s.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+    let lid = photocraft_doc::LayerId(s.execute("layer.videoLayers.newBlankVideoLayer", json!({"name": "Anim"})).unwrap()["layer"].as_u64().unwrap());
+
+    // Seed frame 0 & 1 sharing one drawn cel; frame 2 is blank.
+    s.edit("seed", |doc, _| {
+        let fmt = doc.pixel_format();
+        let v = doc.layer_mut(lid).unwrap().video.as_mut().unwrap();
+        let mut surf = photocraft_raster::Surface::new(fmt);
+        surf.fill_rect(Rect::new(0, 0, 16, 16), &[0.0, 0.0, 0.0, 1.0]);
+        let cid = v.push_cel(photocraft_doc::Cel::from_surface(surf));
+        v.exposure = vec![cid, cid, photocraft_doc::CelId::EMPTY, photocraft_doc::CelId::EMPTY];
+        crate::video_cmds::sync(doc);
+        Ok(())
+    })
+    .unwrap();
+
+    let steps = s.active().unwrap().history.past_len();
+    // Apply gradient to frames [1, 2] (leaving frame 0 untouched).
+    s.execute(
+        "paint.gradient",
+        json!({
+            "from": [0.0, 0.0],
+            "to": [16.0, 0.0],
+            "colors": ["#ff0000", "#0000ff"],
+            "dither": false,
+            "frameTargets": [{"layer": lid.0, "frames": [1, 2]}]
+        }),
+    )
+    .unwrap();
+
+    let st = s.active().unwrap();
+    assert_eq!(st.history.past_len(), steps + 1, "single Undo step across selected frames");
+    let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+    assert_ne!(v.cel_at(0), v.cel_at(1), "shared hold outside selection was auto-unlinked");
+    assert!(v.frame(0).unwrap().rgba(1, 8)[0] < 0.05, "frame 0 remains black");
+    assert!(v.frame(1).unwrap().rgba(1, 8)[0] > 0.8, "frame 1 received gradient");
+    assert!(!v.cel_at(2).unwrap().is_empty(), "blank frame 2 forked and received gradient");
+    assert!(v.frame(2).unwrap().rgba(14, 8)[2] > 0.8);
+
+    assert!(s.undo());
+    let v = s.active().unwrap().doc.layer(lid).unwrap().video.as_ref().unwrap();
+    assert_eq!(v.cel_at(0), v.cel_at(1));
+    assert!(v.cel_at(2).unwrap().is_empty());
+}

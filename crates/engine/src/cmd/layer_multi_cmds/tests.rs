@@ -2202,3 +2202,59 @@ fn translate_wrap_still_moves_a_frame() {
     assert_eq!(s.active().unwrap().history.past_len(), steps + 1, "a framed layer still records a whole-canvas move");
     assert_eq!(tx(&s), before + 8.0, "the frame kept the raw delta");
 }
+
+#[test]
+fn translate_frame_targets_moves_multiple_layers_and_auto_unlinks_in_one_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+    s.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+    let l1 = LayerId(s.execute("layer.videoLayers.newBlankVideoLayer", json!({"name": "A1"})).unwrap()["layer"].as_u64().unwrap());
+    let l2 = LayerId(s.execute("layer.videoLayers.newBlankVideoLayer", json!({"name": "A2"})).unwrap()["layer"].as_u64().unwrap());
+
+    s.edit("seed", |doc, _| {
+        let fmt = doc.pixel_format();
+        if let Some(v1) = &mut doc.layer_mut(l1).unwrap().video {
+            let mut s1 = photocraft_raster::Surface::new(fmt);
+            s1.fill_rect(Rect::new(2, 2, 6, 6), &[1.0, 0.0, 0.0, 1.0]);
+            let c1 = v1.push_cel(photocraft_doc::Cel::from_surface(s1));
+            v1.exposure = vec![c1, c1, photocraft_doc::CelId::EMPTY, photocraft_doc::CelId::EMPTY];
+        }
+        if let Some(v2) = &mut doc.layer_mut(l2).unwrap().video {
+            let mut s2 = photocraft_raster::Surface::new(fmt);
+            s2.fill_rect(Rect::new(8, 8, 12, 12), &[0.0, 0.0, 1.0, 1.0]);
+            let c2 = v2.push_cel(photocraft_doc::Cel::from_surface(s2));
+            v2.exposure = vec![photocraft_doc::CelId::EMPTY, c2, photocraft_doc::CelId::EMPTY, photocraft_doc::CelId::EMPTY];
+        }
+        crate::video_cmds::sync(doc);
+        Ok(())
+    })
+    .unwrap();
+
+    let steps = s.active().unwrap().history.past_len();
+    s.execute(
+        "layer.translate",
+        json!({
+            "dx": 4,
+            "dy": 2,
+            "frameTargets": [
+                {"layer": l1.0, "frames": [1]},
+                {"layer": l2.0, "frames": [1]}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let st = s.active().unwrap();
+    assert_eq!(st.history.past_len(), steps + 1);
+    let v1 = st.doc.layer(l1).unwrap().video.as_ref().unwrap();
+    let v2 = st.doc.layer(l2).unwrap().video.as_ref().unwrap();
+    assert_ne!(v1.cel_at(0), v1.cel_at(1), "shared hold outside selection was auto-unlinked");
+    assert_eq!(v1.frame(0).unwrap().content_bounds(), Rect::new(2, 2, 6, 6));
+    assert_eq!(v1.frame(1).unwrap().content_bounds(), Rect::new(6, 4, 10, 8));
+    assert_eq!(v2.frame(1).unwrap().content_bounds(), Rect::new(12, 10, 16, 14));
+
+    assert!(s.undo());
+    let st = s.active().unwrap();
+    assert_eq!(st.doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(0), st.doc.layer(l1).unwrap().video.as_ref().unwrap().cel_at(1));
+    assert_eq!(st.doc.layer(l2).unwrap().video.as_ref().unwrap().frame(1).unwrap().content_bounds(), Rect::new(8, 8, 12, 12));
+}

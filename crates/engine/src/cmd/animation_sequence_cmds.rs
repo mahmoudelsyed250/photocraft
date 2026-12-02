@@ -1,21 +1,29 @@
 //! Image sequence import commands (`animation.layer.importSequence` and `animation.cel.importSequence`).
 //!
 //! Uses natural filename ordering (`shot_2.png` before `shot_10.png`), pre-checks the `MAX_FRAMES`
-//! ceiling before reading or decoding any bytes, and enforces `MAX_FOOTAGE_BYTES`.
+//! ceiling before reading or decoding any bytes, decodes in parallel into RGBA8 with automatic
+//! disk-spill maintenance so large sequences do not fail at a hard 2048 MiB RAM cap, and exposes
+//! opt-in duplicate-hold and scale options.
 
 use std::cmp::Ordering;
 use std::path::Path;
 
+use photocraft_algo::transform::{Homography, Interp, warp_surface};
 use photocraft_color::PixelFormat;
-use photocraft_doc::{Cel, CelId, Layer, Timeline, VideoData, VideoSource};
+use photocraft_doc::{Cel, CelId, Layer, LayerContent, Timeline, VideoData, VideoSource};
+use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
-/// Frame storage limit across an imported image sequence (2 GiB).
-const MAX_FOOTAGE_BYTES: u64 = 2 << 30;
+/// Soft memory threshold above which we emit a warning only if disk spill is disabled/paused.
+const SOFT_RAM_WARNING_BYTES: u64 = 2 << 30;
+/// Maximum single image file size read from disk per frame.
+const MAX_SINGLE_FILE_BYTES: u64 = 512 << 20;
+/// Parallel decode chunk size between `spill::maintain_budget()` sweeps.
+const DECODE_CHUNK_SIZE: usize = 16;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -123,52 +131,335 @@ fn parse_center_align(cmd: &str, p: &Value) -> Result<bool> {
     }
 }
 
+fn parse_scale_opt(cmd: &str, p: &Value) -> Result<f64> {
+    match p.get("scale") {
+        None | Some(Value::Null) => Ok(1.0),
+        Some(v) => v
+            .as_f64()
+            .filter(|f| f.is_finite() && (0.05..=1.0).contains(f))
+            .ok_or_else(|| bad(cmd, "`scale` must be a number in 0.05..=1.0")),
+    }
+}
+
+fn parse_at_opt(cmd: &str, p: &Value) -> Result<Option<usize>> {
+    match p.get("at").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= photocraft_doc::video::MAX_FRAMES)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("`at` must be a whole frame number from 0 to {}, got {v}", photocraft_doc::video::MAX_FRAMES))),
+    }
+}
+
+struct DecodedFrame {
+    surface: Surface,
+    hash: Option<[u8; 32]>,
+}
+
+struct LoadedSequence {
+    frames: Vec<DecodedFrame>,
+    warning: Option<String>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn load_sequence_surfaces(s: &Session, cmd: &str, paths: &[String], target_fmt: PixelFormat, doc_size: photocraft_geom::Size, center_align: bool) -> Result<Vec<Surface>> {
-    let opts = crate::jobs::import_options(s.prefs());
-    let mut surfaces = Vec::with_capacity(paths.len());
-    let mut kept_bytes = 0u64;
-    for path_str in paths {
-        let path = Path::new(path_str);
-        let bytes = crate::allocation::read_file_within(path, MAX_FOOTAGE_BYTES)
-            .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
-        let name = path.to_string_lossy();
-        let mut imported = crate::file_cmds::import_with_options(&name, &bytes, &opts)?;
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")) {
-            photocraft_io::tga_alpha_channel_to_transparency(&mut imported);
+fn img_to_rgba8(img: &photocraft_codecs::Image) -> Option<Vec<u8>> {
+    use photocraft_codecs::{ChannelLayout, SampleType};
+    if img.sample_type() != SampleType::U8 {
+        return None;
+    }
+    let (w, h) = img.dimensions();
+    let px_count = (w as usize).checked_mul(h as usize)?;
+    let data = img.data();
+    match img.layout() {
+        ChannelLayout::Rgba => (data.len() == px_count * 4).then(|| data.to_vec()),
+        ChannelLayout::Rgb => {
+            if data.len() != px_count * 3 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for c in data.as_chunks::<3>().0 {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            Some(out)
         }
-        let mut surface = crate::file_cmds::flattened_checked(&imported, target_fmt, cmd)?;
-        if center_align {
-            let b = surface.content_bounds();
-            if !b.is_empty() && (b.width() != doc_size.width || b.height() != doc_size.height) {
-                let dx = (doc_size.width as i32 - b.width() as i32) / 2 - b.x0;
-                let dy = (doc_size.height as i32 - b.height() as i32) / 2 - b.y0;
-                if dx != 0 || dy != 0 {
-                    surface = crate::layer_multi_cmds::shift_surface(&surface, dx, dy);
-                }
+        ChannelLayout::Gray => {
+            if data.len() != px_count {
+                return None;
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &g in data {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            Some(out)
+        }
+        ChannelLayout::GrayA => {
+            if data.len() != px_count * 2 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for ga in data.as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn downscale_rgba8(w: u32, h: u32, src: &[u8], scale: f64) -> (u32, u32, Vec<u8>) {
+    if scale >= 0.999 {
+        return (w, h, src.to_vec());
+    }
+    let nw = ((f64::from(w) * scale).round() as u32).max(1);
+    let nh = ((f64::from(h) * scale).round() as u32).max(1);
+    let mut out = Vec::with_capacity((nw as usize) * (nh as usize) * 4);
+    let (sw, sh) = (w as usize, h as usize);
+    for dy in 0..nh {
+        let sy = ((f64::from(dy) + 0.5) * f64::from(h) / f64::from(nh)).floor() as usize;
+        let sy = sy.min(sh - 1);
+        for dx in 0..nw {
+            let sx = ((f64::from(dx) + 0.5) * f64::from(w) / f64::from(nw)).floor() as usize;
+            let idx = (sy * sw + sx.min(sw - 1)) * 4;
+            out.extend_from_slice(&src[idx..idx + 4]);
+        }
+    }
+    (nw, nh, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn center_offset(w: u32, h: u32, doc_size: photocraft_geom::Size, center_align: bool) -> (i32, i32) {
+    if center_align && (w != doc_size.width || h != doc_size.height) {
+        ((doc_size.width as i32 - w as i32) / 2, (doc_size.height as i32 - h as i32) / 2)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_fast_rgba8(
+    bytes: &[u8],
+    path: &Path,
+    target_fmt: PixelFormat,
+    doc_size: photocraft_geom::Size,
+    center_align: bool,
+    scale: f64,
+    hash_content: bool,
+) -> Option<DecodedFrame> {
+    if target_fmt != PixelFormat::RGBA8 {
+        return None;
+    }
+    let skip_ext = path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("tga") || e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")
+    });
+    if skip_ext {
+        return None;
+    }
+    let img = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()).ok()?;
+    if img.icc.is_some() {
+        return None;
+    }
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > photocraft_compose::MAX_RENDER_PIXELS {
+        return None;
+    }
+    let rgba = img_to_rgba8(&img)?;
+    let (fw, fh, rgba) = downscale_rgba8(w, h, &rgba, scale);
+    let hash = hash_content.then(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(&fw.to_le_bytes());
+        h.update(&fh.to_le_bytes());
+        h.update(&rgba);
+        *h.finalize().as_bytes()
+    });
+    let (dx, dy) = center_offset(fw, fh, doc_size, center_align);
+    let rect = Rect::new(dx, dy, dx.saturating_add(fw as i32), dy.saturating_add(fh as i32));
+    let mut surface = Surface::from_interleaved(PixelFormat::RGBA8, rect, &rgba);
+    surface.prune();
+    Some(DecodedFrame { surface, hash })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hash_surface(surface: &Surface) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let b = surface.content_bounds();
+    hasher.update(&b.x0.to_le_bytes());
+    hasher.update(&b.y0.to_le_bytes());
+    hasher.update(&b.x1.to_le_bytes());
+    hasher.update(&b.y1.to_le_bytes());
+    for (tc, tile) in surface.tiles() {
+        hasher.update(&tc.tx.to_le_bytes());
+        hasher.update(&tc.ty.to_le_bytes());
+        hasher.update(&tile.bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn decode_fallback(
+    bytes: &[u8],
+    path: &Path,
+    opts: &photocraft_io::ImportOptions,
+    cmd: &str,
+    target_fmt: PixelFormat,
+    doc_size: photocraft_geom::Size,
+    center_align: bool,
+    scale: f64,
+    hash_content: bool,
+) -> Result<DecodedFrame> {
+    let name = path.to_string_lossy();
+    let mut imported = crate::file_cmds::import_with_options(&name, bytes, opts)?;
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")) {
+        photocraft_io::tga_alpha_channel_to_transparency(&mut imported);
+    }
+    let mut surface = match imported.layers.as_slice() {
+        [single]
+            if single.visible
+                && single.mask.is_none()
+                && !photocraft_compose::effects::has_effects(single)
+                && (single.opacity - 1.0).abs() < 1e-6 =>
+        {
+            if let LayerContent::Raster(s) = &single.content {
+                s.try_convert(target_fmt).map_err(|e| EngineError::Other(e.to_string()))?
+            } else {
+                crate::file_cmds::flattened_checked(&imported, target_fmt, cmd)?
             }
         }
-        kept_bytes = kept_bytes.saturating_add(photocraft_raster::stored_tiles_bytes(surface.tile_count() as u64, &surface.format()));
-        if kept_bytes > MAX_FOOTAGE_BYTES {
-            return Err(EngineError::Other(format!(
-                "the image sequence exceeds the {} MiB memory limit",
-                MAX_FOOTAGE_BYTES >> 20
-            )));
+        _ => crate::file_cmds::flattened_checked(&imported, target_fmt, cmd)?,
+    };
+    if scale < 0.999 {
+        let b = surface.content_bounds();
+        if !b.is_empty() {
+            let h = Homography([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 1.0]);
+            surface = warp_surface(&surface, b, &h, Interp::Bilinear)?;
         }
-        surfaces.push(surface);
     }
-    Ok(surfaces)
+    if center_align {
+        let b = surface.content_bounds();
+        if !b.is_empty() && (b.width() != doc_size.width || b.height() != doc_size.height) {
+            let dx = (doc_size.width as i32 - b.width() as i32) / 2 - b.x0;
+            let dy = (doc_size.height as i32 - b.height() as i32) / 2 - b.y0;
+            if dx != 0 || dy != 0 {
+                surface = crate::layer_multi_cmds::shift_surface(&surface, dx, dy);
+            }
+        }
+    }
+    let hash = hash_content.then(|| hash_surface(&surface));
+    Ok(DecodedFrame { surface, hash })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn load_sequence_surfaces(
+    s: &Session,
+    cmd: &str,
+    paths: &[String],
+    target_fmt: PixelFormat,
+    doc_size: photocraft_geom::Size,
+    center_align: bool,
+    scale: f64,
+    hash_content: bool,
+) -> Result<LoadedSequence> {
+    use rayon::prelude::*;
+
+    let opts = crate::jobs::import_options(s.prefs());
+    let mut frames = Vec::with_capacity(paths.len());
+    let mut kept_bytes = 0u64;
+
+    for chunk in paths.chunks(DECODE_CHUNK_SIZE) {
+        let decoded: Vec<Result<DecodedFrame>> = chunk
+            .par_iter()
+            .map(|path_str| {
+                let path = Path::new(path_str);
+                let bytes = crate::allocation::read_file_within(path, MAX_SINGLE_FILE_BYTES)
+                    .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
+                if let Some(fast) = decode_fast_rgba8(&bytes, path, target_fmt, doc_size, center_align, scale, hash_content) {
+                    return Ok(fast);
+                }
+                decode_fallback(&bytes, path, &opts, cmd, target_fmt, doc_size, center_align, scale, hash_content)
+            })
+            .collect();
+
+        for item in decoded {
+            let frame = item?;
+            kept_bytes = kept_bytes.saturating_add(photocraft_raster::stored_tiles_bytes(
+                frame.surface.tile_count() as u64,
+                &frame.surface.format(),
+            ));
+            frames.push(frame);
+        }
+        photocraft_raster::spill::maintain_budget();
+    }
+
+    let warning = if kept_bytes > SOFT_RAM_WARNING_BYTES {
+        let spill_blocked = !photocraft_raster::spill::enabled()
+            || photocraft_raster::spill::paused()
+            || photocraft_raster::spill::last_error().is_some();
+        spill_blocked.then(|| {
+            let mb = kept_bytes >> 20;
+            let detail = photocraft_raster::spill::last_error().unwrap_or_else(|| "scratch disk spill is disabled or paused".into());
+            format!("Sequence uses {mb} MiB and {detail}; consider enabling a scratch disk with free space.")
+        })
+    } else {
+        None
+    };
+
+    Ok(LoadedSequence { frames, warning })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_sequence_surfaces(_s: &Session, _cmd: &str, _paths: &[String], _target_fmt: PixelFormat, _doc_size: photocraft_geom::Size, _center_align: bool) -> Result<Vec<Surface>> {
+#[allow(clippy::too_many_arguments)]
+fn load_sequence_surfaces(
+    _s: &Session,
+    _cmd: &str,
+    _paths: &[String],
+    _target_fmt: PixelFormat,
+    _doc_size: photocraft_geom::Size,
+    _center_align: bool,
+    _scale: f64,
+    _hash_content: bool,
+) -> Result<LoadedSequence> {
     Err(EngineError::Other("reading image sequence paths from disk is unavailable on the web".into()))
+}
+
+fn push_sequence_cels(
+    frames: Vec<DecodedFrame>,
+    step: usize,
+    auto_hold_duplicates: bool,
+    push_fn: &mut impl FnMut(Surface) -> CelId,
+) -> Vec<CelId> {
+    let mut exposure = Vec::with_capacity(frames.len() * step);
+    let mut prev: Option<([u8; 32], CelId)> = None;
+    for frame in frames {
+        let cid = if auto_hold_duplicates
+            && let (Some(h), Some((ph, pcid))) = (frame.hash, prev)
+            && h == ph
+        {
+            pcid
+        } else {
+            let new_cid = push_fn(frame.surface);
+            if let Some(h) = frame.hash {
+                prev = Some((h, new_cid));
+            }
+            new_cid
+        };
+        for _ in 0..step {
+            exposure.push(cid);
+        }
+    }
+    exposure
 }
 
 fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.layer.importSequence";
     let paths = parse_paths(cmd, p)?;
     let auto_extend = bool_opt(cmd, p, "autoExtendTimeline", true)?;
+    let auto_hold = bool_opt(cmd, p, "autoHoldDuplicates", false)?;
+    let scale = parse_scale_opt(cmd, p)?;
+    let requested_at = parse_at_opt(cmd, p)?;
     let center_align = parse_center_align(cmd, p)?;
     let custom_name = match p.get("name") {
         None | Some(Value::Null) => None,
@@ -183,14 +474,21 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step)
     };
     let step = parse_step_mode(cmd, p, timeline_step)?;
-    let total_frames = paths
+    let at = requested_at.unwrap_or(0);
+    let added_frames = paths
         .len()
         .checked_mul(step)
         .filter(|&n| (1..=photocraft_doc::video::MAX_FRAMES).contains(&n))
         .ok_or_else(|| bad(cmd, format!("sequence exceeds the {} frame limit", photocraft_doc::video::MAX_FRAMES)))?;
+    let total_frames = at
+        .checked_add(added_frames)
+        .filter(|&n| n <= photocraft_doc::video::MAX_FRAMES)
+        .ok_or_else(|| bad(cmd, format!("sequence exceeds the {} frame limit", photocraft_doc::video::MAX_FRAMES)))?;
 
-    let surfaces = load_sequence_surfaces(s, cmd, &paths, target_fmt, doc_size, center_align)?;
-    let image_count = surfaces.len();
+    let loaded = load_sequence_surfaces(s, cmd, &paths, target_fmt, doc_size, center_align, scale, auto_hold)?;
+    let image_count = loaded.frames.len();
+    let warning = loaded.warning;
+    let frames = loaded.frames;
 
     let layer_id = s.edit("Import Image Sequence Layer", move |doc, active| {
         crate::video_cmds::store(doc);
@@ -200,14 +498,13 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
         let mut cels = vec![Cel::blank(fmt)];
-        let mut exposure = Vec::with_capacity(total_frames);
-        for surf in surfaces {
+        let mut exposure = vec![CelId::EMPTY; at];
+        let mut seq_exposure = push_sequence_cels(frames, step, auto_hold, &mut |surf| {
             let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
             cels.push(Cel::from_surface(surf));
-            for _ in 0..step {
-                exposure.push(cid);
-            }
-        }
+            cid
+        });
+        exposure.append(&mut seq_exposure);
         let mut v = VideoData::from_cels(cels, exposure, fps);
         v.source = VideoSource::Blank;
         v.original_frames = None;
@@ -224,6 +521,10 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
             if v.len() < t.duration {
                 v.resize(t.duration, fmt);
             }
+            if requested_at.is_some() {
+                t.current = at.min(t.duration.saturating_sub(1));
+                t.clamp();
+            }
         }
         if let Some(len) = sync_len {
             crate::video_cmds::sync_other_video_lengths(doc, len);
@@ -238,12 +539,17 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(id)
     })?;
 
-    Ok(json!({
+    let mut out = json!({
         "layer": layer_id.0,
+        "at": at,
         "images": image_count,
-        "frames": total_frames,
+        "frames": added_frames,
         "step": step,
-    }))
+    });
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
+    Ok(out)
 }
 
 fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
@@ -254,15 +560,9 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(m)) if m == "insert" || m == "replace" => m.as_str(),
         Some(v) => return Err(bad(cmd, format!("`mode` must be \"insert\" or \"replace\", got {v}"))),
     };
-    let requested_at = match p.get("at").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => Some(
-            v.as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| n <= photocraft_doc::video::MAX_FRAMES)
-                .ok_or_else(|| bad(cmd, format!("`at` must be a whole frame number from 0 to {}, got {v}", photocraft_doc::video::MAX_FRAMES)))?,
-        ),
-    };
+    let requested_at = parse_at_opt(cmd, p)?;
+    let auto_hold = bool_opt(cmd, p, "autoHoldDuplicates", false)?;
+    let scale = parse_scale_opt(cmd, p)?;
 
     let center_align = parse_center_align(cmd, p)?;
     let (target_fmt, doc_size, timeline_step, at, v_len) = {
@@ -295,8 +595,10 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
     }
 
-    let surfaces = load_sequence_surfaces(s, cmd, &paths, target_fmt, doc_size, center_align)?;
-    let image_count = surfaces.len();
+    let loaded = load_sequence_surfaces(s, cmd, &paths, target_fmt, doc_size, center_align, scale, auto_hold)?;
+    let image_count = loaded.frames.len();
+    let warning = loaded.warning;
+    let frames = loaded.frames;
     let replace_mode = mode == "replace";
 
     let layer_frames = s.edit("Import Image Sequence into Cels", move |doc, active| {
@@ -305,13 +607,7 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         let id = active.ok_or(EngineError::NoDocument)?;
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let v = layer.video.as_mut().ok_or_else(no_cels_err)?;
-        let mut new_ids = Vec::with_capacity(total_added);
-        for surf in surfaces {
-            let cid = v.push_cel(Cel::from_surface(surf));
-            for _ in 0..step {
-                new_ids.push(cid);
-            }
-        }
+        let new_ids = push_sequence_cels(frames, step, auto_hold, &mut |surf| v.push_cel(Cel::from_surface(surf)));
         if replace_mode {
             let needed = at.saturating_add(total_added);
             if needed > v.len() {
@@ -351,14 +647,18 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(n)
     })?;
 
-    Ok(json!({
+    let mut out = json!({
         "at": at,
         "images": image_count,
         "insertedFrames": total_added,
         "frames": layer_frames,
         "mode": mode,
         "step": step,
-    }))
+    });
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
+    Ok(out)
 }
 
 fn no_cels_err() -> EngineError {
@@ -376,14 +676,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.layer.importSequence",
             "Import Image Sequence Layer",
-            r#"{paths:[str], stepMode?:"ones"|"timelineStep", autoExtendTimeline?:true, name?:str} → {layer, images, frames, step}"#,
+            r#"{paths:[str], stepMode?:"ones"|"timelineStep", autoExtendTimeline?:true, autoHoldDuplicates?:false, scale?:1.0, at?:0, name?:str} → {layer, at, images, frames, step}"#,
             has_doc,
             |s, p| import_layer_sequence(s, p)
         ),
         spec!(
             "animation.cel.importSequence",
             "Import Image Sequence into Layer",
-            r#"{paths:[str], mode?:"insert"|"replace", stepMode?:"ones"|"timelineStep", at?:current} → {at, images, insertedFrames, frames, mode, step}"#,
+            r#"{paths:[str], mode?:"insert"|"replace", stepMode?:"ones"|"timelineStep", autoHoldDuplicates?:false, scale?:1.0, at?:current} → {at, images, insertedFrames, frames, mode, step}"#,
             has_video,
             |s, p| import_cel_sequence(s, p)
         ),
@@ -474,6 +774,92 @@ mod tests {
         assert!(s.execute("animation.layer.importSequence", json!({"paths": []})).is_err());
         assert!(s.execute("animation.layer.importSequence", json!({"paths": [p1.to_string_lossy().into_owned()], "stepMode": "bad"})).is_err());
         assert!(s.execute("animation.cel.importSequence", json!({"paths": [p1.to_string_lossy().into_owned()], "mode": "bad"})).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_layer_sequence_at_target_frame_preserves_leading_empty_slots() {
+        let dir = std::env::temp_dir().join(format!("photocraft-seq-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = write_test_png(&dir, "a.png", [255, 0, 0, 255]);
+        let p2 = write_test_png(&dir, "b.png", [0, 255, 0, 255]);
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+
+        let paths = vec![p1.to_string_lossy().into_owned(), p2.to_string_lossy().into_owned()];
+        let r = s.execute("animation.layer.importSequence", json!({"paths": paths, "at": 15})).unwrap();
+        assert_eq!(r["at"], 15);
+        assert_eq!(r["frames"], 2);
+        let st = s.active().unwrap();
+        let id = LayerId(r["layer"].as_u64().unwrap());
+        let v = st.doc.layer(id).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.len(), 17);
+        for f in 0..15 {
+            assert!(v.cel_at(f).unwrap().is_empty(), "frame {f} must stay blank before target frame 15");
+        }
+        assert!(!v.cel_at(15).unwrap().is_empty());
+        assert!(v.frame(15).unwrap().rgba(3, 3)[0] > 0.9);
+        assert!(v.frame(16).unwrap().rgba(3, 3)[1] > 0.9);
+        assert_eq!(st.doc.timeline.as_ref().unwrap().current, 15);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_sequence_auto_hold_duplicates_reuses_cel_id_only_when_opted_in() {
+        let dir = std::env::temp_dir().join(format!("photocraft-seq-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = write_test_png(&dir, "f1.png", [255, 0, 0, 255]);
+        let p2 = write_test_png(&dir, "f2.png", [255, 0, 0, 255]);
+        let p3 = write_test_png(&dir, "f3.png", [0, 0, 255, 255]);
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8, "background": "transparent"})).unwrap();
+        let paths = vec![
+            p1.to_string_lossy().into_owned(),
+            p2.to_string_lossy().into_owned(),
+            p3.to_string_lossy().into_owned(),
+        ];
+
+        // Default (autoHoldDuplicates = false): creates distinct CelIds.
+        let r_off = s.execute("animation.layer.importSequence", json!({"paths": paths.clone()})).unwrap();
+        let v_off = s.active().unwrap().doc.layer(LayerId(r_off["layer"].as_u64().unwrap())).unwrap().video.as_ref().unwrap();
+        assert_ne!(v_off.cel_at(0), v_off.cel_at(1), "default must not merge duplicates");
+
+        // Opted-in (autoHoldDuplicates = true): merges consecutive identical frames into a hold.
+        let r_on = s
+            .execute("animation.layer.importSequence", json!({"paths": paths, "autoHoldDuplicates": true}))
+            .unwrap();
+        let v_on = s.active().unwrap().doc.layer(LayerId(r_on["layer"].as_u64().unwrap())).unwrap().video.as_ref().unwrap();
+        assert_eq!(v_on.cel_at(0), v_on.cel_at(1), "consecutive duplicates share one CelId when opted in");
+        assert_ne!(v_on.cel_at(1), v_on.cel_at(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_sequence_scale_downscales_imported_frames() {
+        let dir = std::env::temp_dir().join(format!("photocraft-seq-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = write_test_png(&dir, "big.png", [0, 255, 0, 255]);
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8, "background": "transparent"})).unwrap();
+        let r = s
+            .execute(
+                "animation.layer.importSequence",
+                json!({"paths": [p1.to_string_lossy().into_owned()], "scale": 0.5, "align": "topLeft"}),
+            )
+            .unwrap();
+        let v = s.active().unwrap().doc.layer(LayerId(r["layer"].as_u64().unwrap())).unwrap().video.as_ref().unwrap();
+        let b = v.frame(0).unwrap().content_bounds();
+        assert_eq!(b, Rect::new(0, 0, 2, 2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

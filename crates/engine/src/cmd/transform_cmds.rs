@@ -543,24 +543,33 @@ fn apply_transform(
         }
         _ => {
             if let Some(surf) = l.surface_mut() {
-                *surf = match doc_sel {
-                    // Only the selected pixels move: lift them, clear them, warp and paste back. The
-                    // lifted pixels' own bounds are the edge a stretch repeats (#3773).
-                    Some(sel) => {
-                        let (lifted, mut rest) = split_selected(surf, sel)?;
-                        let moved = warp_surface_with(&lifted, lifted.content_bounds(), h, interp, ctl)?.ok_or(EngineError::Cancelled)?;
-                        composite_over(&mut rest, &moved);
-                        rest.prune();
-                        rest
-                    }
-                    None => {
-                        let src = surf.content_bounds();
-                        warp_surface_with(surf, src, h, interp, ctl)?.ok_or(EngineError::Cancelled)?
-                    }
-                };
+                *surf = warp_raster_surface(surf, doc_sel, h, interp, ctl)?;
             }
         }
     }
+    transform_linked_masks(l, mask_sel, h, affine, interp)?;
+    Ok(())
+}
+
+fn warp_raster_surface(surf: &Surface, doc_sel: Option<&Surface>, h: &Homography, interp: Interp, ctl: &Interrupt) -> Result<Surface> {
+    match doc_sel {
+        // Only the selected pixels move: lift them, clear them, warp and paste back. The
+        // lifted pixels' own bounds are the edge a stretch repeats (#3773).
+        Some(sel) => {
+            let (lifted, mut rest) = split_selected(surf, sel)?;
+            let moved = warp_surface_with(&lifted, lifted.content_bounds(), h, interp, ctl)?.ok_or(EngineError::Cancelled)?;
+            composite_over(&mut rest, &moved);
+            rest.prune();
+            Ok(rest)
+        }
+        None => {
+            let src = surf.content_bounds();
+            Ok(warp_surface_with(surf, src, h, interp, ctl)?.ok_or(EngineError::Cancelled)?)
+        }
+    }
+}
+
+fn transform_linked_masks(l: &mut Layer, mask_sel: Option<&Surface>, h: &Homography, affine: Option<Affine>, interp: Interp) -> Result<()> {
     if let Some(m) = l.mask.as_mut()
         && m.linked
     {
@@ -866,6 +875,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad("`stepName` must be \"Transform Path\"")),
     };
     let p = &with_panel_target(s, p);
+    let frame_targets = crate::video_cmds::parse_frame_targets("edit.transform", p)?;
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let many = layers_param(&st.doc, p)?;
     if many.is_some()
@@ -897,6 +907,16 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             ids
         }
     };
+    if let Some(ft) = &frame_targets {
+        for &(lid, _) in ft {
+            if st.doc.layer(lid).is_none() {
+                return Err(EngineError::NoLayer(lid));
+            }
+            if !ids.contains(&lid) {
+                ids.push(lid);
+            }
+        }
+    }
     if let Some(missing) = ids.iter().find(|id| st.doc.layer(**id).is_none()) {
         return Err(EngineError::NoLayer(*missing));
     }
@@ -952,9 +972,90 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     crate::jobs::edit_job(
         s,
         step_name,
-        move |doc, _, ctx| ctx.stage(0.0, 1.0, "Transforming", |ctl| transform_doc(doc, id, &ids, &p, lone, &h, affine, interp, ctl)),
+        move |doc, _, ctx| {
+            ctx.stage(0.0, 1.0, "Transforming", |ctl| {
+                transform_doc(doc, id, &ids, frame_targets.as_deref(), &p, lone, &h, affine, interp, ctl)
+            })
+        },
         move |()| json!({"rect": rect, "layers": layers}),
     )
+}
+
+fn check_frame_targets(
+    doc: &Document,
+    targets: &[crate::video_cmds::FrameTarget],
+    sel: Option<&Surface>,
+    h: &Homography,
+) -> Result<()> {
+    for (lid, frames) in targets {
+        let l = doc.layer(*lid).ok_or(EngineError::NoLayer(*lid))?;
+        let locks = transform_locks(l, group_locks(doc, *lid), false);
+        if locks.position || locks.all {
+            return Err(EngineError::Other(format!("layer \"{}\" is locked", l.name)));
+        }
+        let Some(v) = &l.video else { continue };
+        let mut seen = std::collections::HashSet::new();
+        for &f in frames {
+            let Some(cid) = v.cel_at(f).filter(|c| !c.is_empty()) else { continue };
+            if !seen.insert(cid) {
+                continue;
+            }
+            if let Some(cel) = v.cel(cid) {
+                let src = match sel {
+                    Some(s) => cel.surface.content_bounds().intersect(&s.content_bounds()),
+                    None => cel.surface.content_bounds(),
+                };
+                check_budget(src, h, &format!("layer \"{}\"", l.name), cel.surface.format())?;
+            }
+        }
+        if let Some(m) = &l.mask
+            && m.linked
+        {
+            let src = match sel {
+                Some(s) => s.content_bounds(),
+                None => m.surface.content_bounds(),
+            };
+            check_budget(src, h, "layer mask", m.surface.format())?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_frame_targets(
+    doc: &mut Document,
+    targets: &[crate::video_cmds::FrameTarget],
+    sel: Option<&Surface>,
+    h: &Homography,
+    affine: Option<Affine>,
+    interp: Interp,
+    ctl: &Interrupt,
+) -> Result<std::collections::HashSet<LayerId>> {
+    crate::video_cmds::store(doc);
+    let fmt = doc.pixel_format();
+    let mut handled = std::collections::HashSet::new();
+    for (lid, frames) in targets {
+        let Some(l) = doc.layer_mut(*lid) else { continue };
+        if l.video.is_none() {
+            continue;
+        }
+        handled.insert(*lid);
+        l.fill_cache = None;
+        if let Some(v) = &mut l.video {
+            let cels = crate::video_cmds::unlink_selected_cels(v, frames, false, fmt);
+            for cid in cels {
+                if let Some(cel) = v.cel_mut(cid) {
+                    cel.surface = warp_raster_surface(&cel.surface, sel, h, interp, ctl)?;
+                }
+            }
+            v.touch();
+        }
+        transform_linked_masks(l, sel, h, affine, interp)?;
+    }
+    if !handled.is_empty() {
+        crate::video_cmds::sync(doc);
+    }
+    Ok(handled)
 }
 
 /// The edit of [`transform`]: the layers `ids` (or the lone mask or channel of `id`) and the
@@ -964,6 +1065,7 @@ fn transform_doc(
     doc: &mut Document,
     id: Option<LayerId>,
     ids: &[LayerId],
+    frame_targets: Option<&[crate::video_cmds::FrameTarget]>,
     p: &Value,
     lone: bool,
     h: &Homography,
@@ -995,15 +1097,32 @@ fn transform_doc(
     if ids.is_empty() {
         return Err(EngineError::Other("no active layer".into()));
     }
+    if let Some(targets) = frame_targets.filter(|t| !t.is_empty() && !h.is_identity()) {
+        check_frame_targets(doc, targets, sel.as_ref(), h)?;
+    }
+    let targeted_video_ids: std::collections::HashSet<LayerId> = frame_targets
+        .filter(|t| !t.is_empty() && !h.is_identity())
+        .map(|t| t.iter().filter(|(lid, _)| doc.layer(*lid).is_some_and(|l| l.video.is_some())).map(|(lid, _)| *lid).collect())
+        .unwrap_or_default();
     // A group moves whole: the selection doesn't limit what is inside it.
     let layer_sel = |l: &Layer| if l.is_group() { None } else { sel.as_ref() };
     // Every layer is priced before any is built, so one that doesn't fit leaves all as they were.
     for &id in ids {
+        if targeted_video_ids.contains(&id) {
+            continue;
+        }
         let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
         check_layer_budget(layer_sel(l), l, h)?;
     }
+    let handled_videos = match frame_targets.filter(|t| !t.is_empty() && !h.is_identity()) {
+        Some(targets) => apply_frame_targets(doc, targets, sel.as_ref(), h, affine, interp, ctl)?,
+        None => std::collections::HashSet::new(),
+    };
     let mut taken = Vec::new();
     for &id in ids {
+        if handled_videos.contains(&id) {
+            continue;
+        }
         let group = group_locks(doc, id);
         // Photoshop turns the Background into a normal layer before transforming it.
         crate::extra_cmds::background_to_layer(doc, id);
@@ -1037,7 +1156,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Free Transform",
         menu: &[],
         shortcut: None,
-        params: r##"{"layer":id?,"layers":[id,…]? (several layers moved by one box, one step; default with neither = the selected layers, as Photoshop's Free Transform with several selected; refused as locked when the Background is among several),"rect":[x0,y0,x1,y1]? (source frame; default = the layers' content ∩ selection),"quad":[[x,y]×4]? (where the frame's corners go, clockwise from top-left),"matrix":[a,b,c,d,e,f]? (affine alternative),"scaleX":%?,"scaleY":%?,"rotate":deg?,"dx":px?,"dy":px?,"reference":"center|topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight"|[x,y]="center" (relative alternative: scale and rotate about this point, then move),"interpolation":"bicubic|bilinear|nearest|bicubicSharper|bicubicSmoother|bicubicAutomatic"="bicubic" (Photoshop's bicubic variants render as Bicubic),"stepName":"Transform Path"? (History step name; the shape tools' bounding box sends it; default "Free Transform"; any other value is refused),"target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target (an unlinked mask, an alpha channel or the Quick Mask transforms alone; a linked mask moves with its layer)}"##,
+        params: r##"{"layer":id?,"layers":[id,…]? (several layers moved by one box, one step; default with neither = the selected layers, as Photoshop's Free Transform with several selected; refused as locked when the Background is among several),"frameTargets":[{"layer":id,"frames":[i,…]}]? (multi-frame/multi-layer animation cel targets, auto-unlinking shared cels),"rect":[x0,y0,x1,y1]? (source frame; default = the layers' content ∩ selection),"quad":[[x,y]×4]? (where the frame's corners go, clockwise from top-left),"matrix":[a,b,c,d,e,f]? (affine alternative),"scaleX":%?,"scaleY":%?,"rotate":deg?,"dx":px?,"dy":px?,"reference":"center|topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight"|[x,y]="center" (relative alternative: scale and rotate about this point, then move),"interpolation":"bicubic|bilinear|nearest|bicubicSharper|bicubicSmoother|bicubicAutomatic"="bicubic" (Photoshop's bicubic variants render as Bicubic),"stepName":"Transform Path"? (History step name; the shape tools' bounding box sends it; default "Free Transform"; any other value is refused),"target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target (an unlinked mask, an alpha channel or the Quick Mask transforms alone; a linked mask moves with its layer)}"##,
         enabled: has_layer,
         journal: true,
         run: transform,

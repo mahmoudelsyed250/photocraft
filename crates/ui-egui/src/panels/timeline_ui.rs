@@ -29,6 +29,21 @@ const DEFAULT_BEFORE_OPACITY: [f32; 10] = [0.45, 0.28, 0.18, 0.14, 0.11, 0.09, 0
 const DEFAULT_AFTER_OPACITY: [f32; 10] = [0.40, 0.25, 0.15, 0.12, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03];
 const DEFAULT_COLOR_BEFORE: [u8; 3] = [235, 65, 55];
 const DEFAULT_COLOR_AFTER: [u8; 3] = [55, 145, 245];
+pub const SHIFT_OFFSET_MAX: f32 = 100_000.0;
+pub const SHIFT_SCALE_MIN: f32 = 0.05;
+pub const SHIFT_SCALE_MAX: f32 = 20.0;
+
+pub fn sanitize_shift_offset(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-SHIFT_OFFSET_MAX, SHIFT_OFFSET_MAX) } else { 0.0 }
+}
+
+pub fn sanitize_shift_scale(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(SHIFT_SCALE_MIN, SHIFT_SCALE_MAX) } else { 1.0 }
+}
+
+fn default_shift_scale() -> f32 {
+    1.0
+}
 
 fn default_docked_height() -> f32 {
     DEFAULT_DOCKED_HEIGHT
@@ -114,6 +129,14 @@ pub struct OnionSkinSettings {
     pub shift_offset: [f32; 2],
     #[serde(default)]
     pub shift_rotation_deg: f32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_shift_scale")]
+    pub shift_scale: f32,
+    #[serde(default)]
+    pub shift_flip_h: bool,
+    #[serde(default)]
+    pub shift_flip_v: bool,
 }
 
 impl Default for OnionSkinSettings {
@@ -133,6 +156,10 @@ impl Default for OnionSkinSettings {
             shift_trace_editing: false,
             shift_offset: [0.0, 0.0],
             shift_rotation_deg: 0.0,
+            pinned: false,
+            shift_scale: 1.0,
+            shift_flip_h: false,
+            shift_flip_v: false,
         }
     }
 }
@@ -144,10 +171,13 @@ impl OnionSkinSettings {
         self.after_opacity = DEFAULT_AFTER_OPACITY;
     }
 
-    /// Resets Shift & Trace translation offset and rotation angle to zero without touching pixels.
+    /// Resets Shift & Trace translation offset, rotation, scale, and flips without touching pixels.
     pub fn reset_shift_trace(&mut self) {
         self.shift_offset = [0.0, 0.0];
         self.shift_rotation_deg = 0.0;
+        self.shift_scale = 1.0;
+        self.shift_flip_h = false;
+        self.shift_flip_v = false;
     }
 }
 
@@ -413,6 +443,9 @@ pub struct TimelineUi {
     /// Scoped pen tool mode while an animation layer is active (None = automatic "pixels").
     #[serde(default, skip)]
     pub anim_vector_mode: Option<String>,
+    /// Scoped Gradient tool override while an animation layer is active (`false` = rasterize into cels).
+    #[serde(default, skip)]
+    pub anim_gradient_fill_layer: bool,
     /// Whether the Timeline is docked at the bottom edge above the status bar.
     #[serde(default)]
     pub docked_bottom: bool,
@@ -428,6 +461,12 @@ pub struct TimelineUi {
     /// Hold imported sequence images by `Timeline.step` instead of 1 frame per image.
     #[serde(default)]
     pub import_use_step: bool,
+    /// Opt-in: merge consecutive identical images into held cels during menu sequence import.
+    #[serde(default)]
+    pub import_auto_hold_duplicates: bool,
+    /// Opt-in: downscale imported sequence images to 50% during menu sequence import.
+    #[serde(default)]
+    pub import_half_scale: bool,
     /// Last drawn panel/window rectangle for safe sequence Drag-and-Drop routing.
     #[serde(default, skip)]
     pub last_rect: Option<Rect>,
@@ -437,6 +476,21 @@ pub struct TimelineUi {
     /// Last drawn strip viewport rectangle for Ctrl+Wheel zoom targeting.
     #[serde(default, skip)]
     pub last_strip_rect: Option<Rect>,
+    /// Screen-space X of frame 0 inside the strip/stack scroll canvas.
+    #[serde(default, skip)]
+    pub last_strip_content_x0: Option<f32>,
+    /// Latest hovered 0-based frame index inside the exposure strip or stack grid.
+    #[serde(default, skip)]
+    pub hovered_frame: Option<usize>,
+    /// Screen rectangle of the Light Table split toolbar button for click-outside guards.
+    #[serde(default, skip)]
+    pub light_table_btn_rect: Option<Rect>,
+    /// egui pass counter when Light Table popover was opened, preventing same-click auto-close.
+    #[serde(default, skip)]
+    pub light_table_opened_pass: u64,
+    /// Last `(doc_id, frame)` sent to the background spill pre-fetch worker.
+    #[serde(default, skip)]
+    pub last_prefetch_key: Option<(photocraft_doc::DocId, usize)>,
     /// Last playhead frame that triggered auto-scroll.
     #[serde(default, skip)]
     pub last_scrolled_frame: Option<usize>,
@@ -584,14 +638,22 @@ impl Default for TimelineUi {
             hide_sources: false,
             anim_shape_mode: None,
             anim_vector_mode: None,
+            anim_gradient_fill_layer: false,
             docked_bottom: false,
             docked_height: DEFAULT_DOCKED_HEIGHT,
             float_size: DEFAULT_FLOAT_SIZE,
             cell_pitch: DEFAULT_CELL_PITCH,
             import_use_step: false,
+            import_auto_hold_duplicates: false,
+            import_half_scale: false,
             last_rect: None,
             last_header_rect: None,
             last_strip_rect: None,
+            last_strip_content_x0: None,
+            hovered_frame: None,
+            light_table_btn_rect: None,
+            light_table_opened_pass: 0,
+            last_prefetch_key: None,
             last_scrolled_frame: None,
             frame_input: String::new(),
             step_input: String::new(),
@@ -688,6 +750,60 @@ impl TimelineUi {
         }
         frames
     }
+
+    /// Resolves the target 0-based frame index for a sequence drop at `at` (fallback: hovered frame,
+    /// then current Playhead).
+    pub fn drop_target_frame(&self, doc: &Document, at: Option<egui::Pos2>) -> usize {
+        let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
+        if let (Some(pos), Some(strip_r), Some(x0)) = (at, self.last_strip_rect, self.last_strip_content_x0)
+            && strip_r.contains(pos)
+        {
+            let p = clamp_pitch(self.cell_pitch);
+            return (((pos.x - x0) / p).floor().max(0.0) as usize).min(max_f);
+        }
+        if let Some(hf) = self.hovered_frame {
+            return hf.min(max_f);
+        }
+        doc.timeline.as_ref().map_or(0, |t| t.current).min(max_f)
+    }
+}
+
+/// Returns `Some(Value::Array([{"layer": id, "frames": [...]}, ...]))` when the timeline
+/// Drawing selection covers 2+ cells or 2+ animation layers.
+pub(crate) fn multi_frame_targets_json(app: &PhotocraftApp) -> Option<Value> {
+    let st = app.session.active()?;
+    let TimelineSelection::Drawing(map) = &app.ui.timeline.selection else {
+        return None;
+    };
+    let mut layers: Vec<Value> = Vec::new();
+    let mut total_cells = 0usize;
+    for (lid, frames) in map {
+        if frames.is_empty() || st.doc.layer(*lid).is_none_or(|l| l.video.is_none()) {
+            continue;
+        }
+        total_cells += frames.len();
+        let fs: Vec<usize> = frames.iter().copied().collect();
+        layers.push(json!({ "layer": lid.0, "frames": fs }));
+    }
+    (total_cells > 1 || layers.len() > 1).then_some(Value::Array(layers))
+}
+
+/// Returns all animation `LayerId`s included in a multi-cell/multi-layer `TimelineSelection::Drawing`.
+pub(crate) fn selected_drawing_video_layers(app: &PhotocraftApp) -> Vec<LayerId> {
+    let Some(st) = app.session.active() else { return Vec::new() };
+    let TimelineSelection::Drawing(map) = &app.ui.timeline.selection else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut total_cells = 0usize;
+    for (lid, frames) in map {
+        if frames.is_empty() || st.doc.layer(*lid).is_none_or(|l| l.video.is_none()) {
+            continue;
+        }
+        total_cells += frames.len();
+        out.push(*lid);
+    }
+    if total_cells > 1 || out.len() > 1 { out } else { Vec::new() }
 }
 
 fn default_pending_frames() -> usize {
@@ -1016,25 +1132,39 @@ fn compact_letter_button(ui: &mut egui::Ui, t: &Tokens, letter: &str, access_lab
     resp
 }
 
-fn compact_light_table_button(ui: &mut egui::Ui, t: &Tokens, enabled: bool, open: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
-    let active = enabled || open;
-    let (fill, stroke, tint) = if active {
+fn compact_light_table_button(ui: &mut egui::Ui, t: &Tokens, enabled: bool, open: bool) -> (bool, bool, Rect) {
+    let (rect, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+    let icon_rect = Rect::from_min_max(rect.min, pos2(rect.left() + 23.0, rect.bottom()));
+    let arrow_rect = Rect::from_min_max(pos2(rect.left() + 23.0, rect.top()), rect.max);
+
+    let icon_resp = ui
+        .interact(icon_rect, ui.scope_id().with("lt-icon-toggle"), Sense::click())
+        .on_hover_text(tl!("Toggle Onion Skin (Light Table) ON/OFF"));
+    icon_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Toggle Light Table")));
+
+    let arrow_resp = ui
+        .interact(arrow_rect, ui.scope_id().with("lt-popover-open"), Sense::click())
+        .on_hover_text(tl!("Open Light Table (Onion Skin & Shift-Trace) settings"));
+    arrow_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Light Table")));
+
+    let hovered = icon_resp.hovered() || arrow_resp.hovered();
+    let (fill, stroke, icon_tint) = if enabled {
         (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text)
-    } else if resp.hovered() {
+    } else if open || hovered {
         (t.hover, Stroke::new(1.0, t.field_border), t.text)
     } else {
         (t.field, Stroke::new(1.0, t.field_border), t.icon)
     };
+    let arrow_tint = if open { t.accent_text } else { icon_tint };
     ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    let icon_rect = Rect::from_min_max(rect.min + vec2(3.0, 0.0), pos2(rect.left() + 19.0, rect.bottom()));
-    let arrow_rect = Rect::from_min_max(pos2(rect.right() - 13.0, rect.top()), rect.max - vec2(2.0, 0.0));
-    crate::icons::paint(ui, icon_rect, "layers", 13.0, tint);
-    crate::icons::paint(ui, arrow_rect, "chevron-down", 10.0, tint);
-    let resp = resp.on_hover_text(tl!("Light Table (Onion Skin & Shift-Trace): Preview before/after frames and offset ghosts"));
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Light Table")));
-    resp
+    ui.painter().line_segment(
+        [pos2(arrow_rect.left(), rect.top() + 3.0), pos2(arrow_rect.left(), rect.bottom() - 3.0)],
+        Stroke::new(0.75, t.card_border),
+    );
+    crate::icons::paint(ui, icon_rect.shrink2(vec2(2.0, 0.0)), "layers", 13.0, icon_tint);
+    crate::icons::paint(ui, arrow_rect.shrink2(vec2(1.0, 0.0)), "chevron-down", 10.0, arrow_tint);
+    (icon_resp.clicked(), arrow_resp.clicked(), rect)
 }
 
 fn apply_eq_column(onion: &mut OnionSkinSettings, col: usize, opacity: f32) {
@@ -1062,6 +1192,9 @@ fn light_table_header(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinSettin
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::icons::button(ui, "x", 20.0, false, tl!("Close Light Table")).clicked() {
                 *close = true;
+            }
+            if crate::icons::button(ui, "pin", 20.0, onion.pinned, tl!("Pin Light Table")).clicked() {
+                onion.pinned = !onion.pinned;
             }
         });
     });
@@ -1253,13 +1386,17 @@ fn light_table_shift_trace(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinS
     ui.add_enabled_ui(onion.shift_trace_enabled, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tl!("X")).color(t.text_dim));
-            ui.add(egui::Slider::new(&mut onion.shift_offset[0], -500.0..=500.0).fixed_decimals(1));
+            ui.add(egui::DragValue::new(&mut onion.shift_offset[0]).speed(1.0).range(-SHIFT_OFFSET_MAX..=SHIFT_OFFSET_MAX).fixed_decimals(1).suffix(" px"));
             ui.label(RichText::new(tl!("Y")).color(t.text_dim));
-            ui.add(egui::Slider::new(&mut onion.shift_offset[1], -500.0..=500.0).fixed_decimals(1));
+            ui.add(egui::DragValue::new(&mut onion.shift_offset[1]).speed(1.0).range(-SHIFT_OFFSET_MAX..=SHIFT_OFFSET_MAX).fixed_decimals(1).suffix(" px"));
+            ui.label(RichText::new(tl!("Scale")).color(t.text_dim));
+            ui.add(egui::DragValue::new(&mut onion.shift_scale).speed(0.01).range(SHIFT_SCALE_MIN..=SHIFT_SCALE_MAX).fixed_decimals(2).suffix("x"));
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new(tl!("Angle")).color(t.text_dim));
             ui.add(egui::Slider::new(&mut onion.shift_rotation_deg, -180.0..=180.0).suffix(" deg").fixed_decimals(1));
+            ui.toggle_value(&mut onion.shift_flip_h, tl!("Flip H"));
+            ui.toggle_value(&mut onion.shift_flip_v, tl!("Flip V"));
             if crate::widgets::secondary_button(ui, tl!("Reset Shift & Trace"), 0.0).clicked() {
                 onion.reset_shift_trace();
             }
@@ -1320,7 +1457,7 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .last_rect
         .map_or_else(|| pos2(24.0, 240.0), |r| pos2(r.left() + 16.0, (r.top() - 280.0).max(24.0)));
 
-    egui::Window::new(tl!("Light Table"))
+    let win_resp = egui::Window::new(tl!("Light Table"))
         .id(egui::Id::unique("timeline-light-table"))
         .title_bar(false)
         .collapsible(false)
@@ -1338,7 +1475,25 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             light_table_layer_mutes(ui, &t, &mut onion, &video_layers);
         });
 
-    if close_clicked {
+    onion.shift_offset[0] = sanitize_shift_offset(onion.shift_offset[0]);
+    onion.shift_offset[1] = sanitize_shift_offset(onion.shift_offset[1]);
+    onion.shift_scale = sanitize_shift_scale(onion.shift_scale);
+    if !onion.shift_rotation_deg.is_finite() {
+        onion.shift_rotation_deg = 0.0;
+    }
+
+    let clicked_outside = onion.popup_open
+        && !onion.pinned
+        && !onion.shift_trace_editing
+        && !close_clicked
+        && ctx.cumulative_pass_nr() > app.ui.timeline.light_table_opened_pass
+        && ctx.input(|i| i.pointer.primary_pressed())
+        && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+            let in_win = win_resp.as_ref().is_some_and(|r| r.response.rect.contains(pos));
+            let in_btn = app.ui.timeline.light_table_btn_rect.is_some_and(|r| r.contains(pos));
+            !in_win && !in_btn
+        });
+    if close_clicked || clicked_outside {
         onion.popup_open = false;
         onion.shift_trace_editing = false;
     }
@@ -1361,6 +1516,8 @@ pub(crate) struct StripActions {
     pub(crate) toggle_group_collapse: Option<u64>,
     pub(crate) toggle_names_collapsed: bool,
     pub(crate) toggle_link_tracks: bool,
+    pub(crate) strip_content_x0: Option<f32>,
+    pub(crate) hovered_frame: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1974,6 +2131,13 @@ fn unified_frame_strip(
 
         let total_w = (len as f32 * p).max(ui.available_width().max(1.0));
         let (strip_rect, _) = ui.allocate_exact_size(vec2(total_w, CELL_H), Sense::hover());
+        out.strip_content_x0 = Some(strip_rect.left());
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+            && vis.contains(pos)
+        {
+            let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
+            out.hovered_frame = Some((((pos.x - strip_rect.left()) / p).floor().max(0.0) as usize).min(max_f));
+        }
 
         let playhead_rect = Rect::from_min_size(pos2(strip_rect.left() + cur as f32 * p, strip_rect.top()), vec2(p, CELL_H));
         if *last_scrolled_frame != Some(cur) && strip_drag.is_none() {
@@ -2546,6 +2710,13 @@ fn animation_panel(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SeqImportUiOpts {
+    use_step: bool,
+    auto_hold_duplicates: bool,
+    half_scale: bool,
+}
+
 #[derive(Default)]
 struct TimelineFrameCollect {
     actions: Vec<(&'static str, Value)>,
@@ -2557,7 +2728,11 @@ struct TimelineFrameCollect {
     scene_open: bool,
     dock_toggle: bool,
     titlebar_drag_delta: egui::Vec2,
-    toggle_light_table: bool,
+    toggle_onion_enabled: bool,
+    toggle_light_table_popup: bool,
+    light_table_btn_rect: Option<Rect>,
+    strip_content_x0: Option<f32>,
+    hovered_frame: Option<usize>,
     view_mode_change: Option<TimelineViewMode>,
     include_static_toggle: Option<bool>,
     open_popover: Option<Option<usize>>,
@@ -2722,7 +2897,7 @@ fn render_timeline_contents(
     tl: &Option<photocraft_doc::Timeline>,
     have_doc: bool,
     hide_sources: &mut bool,
-    import_use_step: &mut bool,
+    seq_opts: &mut SeqImportUiOpts,
     pitch: &mut f32,
     frame_input: &mut String,
     step_input: &mut String,
@@ -2941,10 +3116,18 @@ fn render_timeline_contents(
                         ui.close();
                     }
                     ui.separator();
-                    ui.checkbox(import_use_step, tl!("Hold Each Image by Timeline Step"));
+                    ui.checkbox(&mut seq_opts.use_step, tl!("Hold Each Image by Timeline Step"));
+                    ui.checkbox(&mut seq_opts.auto_hold_duplicates, tl!("Auto-Hold Exact Duplicates"));
+                    ui.checkbox(&mut seq_opts.half_scale, tl!("Import at 50% Scale"));
                 });
-                if compact_light_table_button(ui, t, app.ui.timeline.onion.enabled, app.ui.timeline.onion.popup_open).clicked() {
-                    collected.toggle_light_table = true;
+                let (lt_toggle, lt_open, lt_rect) =
+                    compact_light_table_button(ui, t, app.ui.timeline.onion.enabled, app.ui.timeline.onion.popup_open);
+                collected.light_table_btn_rect = Some(lt_rect);
+                if lt_toggle {
+                    collected.toggle_onion_enabled = true;
+                }
+                if lt_open {
+                    collected.toggle_light_table_popup = true;
                 }
                 view_mode_dropdown_button(ui, t, app.ui.timeline.view_mode, app.ui.timeline.stack_include_static, collected);
                 let mut audio_out = crate::panels::timeline_audio::AudioMenuResult::default();
@@ -3042,6 +3225,8 @@ fn render_timeline_contents(
             if strip_out.toggle_link_tracks {
                 collected.toggle_link_tracks = true;
             }
+            collected.strip_content_x0 = strip_out.strip_content_x0;
+            collected.hovered_frame = strip_out.hovered_frame;
         }
     }
 }
@@ -3061,22 +3246,50 @@ fn start_sequence_import_dialog(app: &mut PhotocraftApp, target: SequenceImportT
     ]);
     let use_step = app.ui.timeline.import_use_step;
     let step_mode = if use_step { "timelineStep" } else { "ones" };
+    let auto_hold = app.ui.timeline.import_auto_hold_duplicates;
+    let scale = if app.ui.timeline.import_half_scale { 0.5 } else { 1.0 };
     let res = app.ask_file(FileDialogRequest::Open { multiple: true, initial_dir, extensions }, move |app, answer| match answer {
         FileDialogAnswer::Paths(paths) => {
             if paths.is_empty() {
                 return Ok(Value::Null);
             }
-            match target {
-                SequenceImportTarget::NewLayer => {
-                    app.run("animation.layer.importSequence", json!({ "paths": paths, "stepMode": step_mode, "autoExtendTimeline": true }))
-                }
-                SequenceImportTarget::CurrentInsert => {
-                    app.run("animation.cel.importSequence", json!({ "paths": paths, "mode": "insert", "stepMode": step_mode }))
-                }
-                SequenceImportTarget::CurrentReplace => {
-                    app.run("animation.cel.importSequence", json!({ "paths": paths, "mode": "replace", "stepMode": step_mode }))
-                }
+            let reply = match target {
+                SequenceImportTarget::NewLayer => app.run(
+                    "animation.layer.importSequence",
+                    json!({
+                        "paths": paths,
+                        "stepMode": step_mode,
+                        "autoExtendTimeline": true,
+                        "autoHoldDuplicates": auto_hold,
+                        "scale": scale,
+                    }),
+                )?,
+                SequenceImportTarget::CurrentInsert => app.run(
+                    "animation.cel.importSequence",
+                    json!({
+                        "paths": paths,
+                        "mode": "insert",
+                        "stepMode": step_mode,
+                        "autoHoldDuplicates": auto_hold,
+                        "scale": scale,
+                    }),
+                )?,
+                SequenceImportTarget::CurrentReplace => app.run(
+                    "animation.cel.importSequence",
+                    json!({
+                        "paths": paths,
+                        "mode": "replace",
+                        "stepMode": step_mode,
+                        "autoHoldDuplicates": auto_hold,
+                        "scale": scale,
+                    }),
+                )?,
+            };
+            if let Some(w) = reply.get("warning").and_then(Value::as_str) {
+                app.ui.status = w.to_owned();
+                crate::notices::post(app, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
             }
+            Ok(reply)
         }
         _ => Err("sequence import requires local file paths".into()),
     });
@@ -3125,7 +3338,56 @@ fn start_playblast_dialog(app: &mut PhotocraftApp, fmt: &'static str) {
     }
 }
 
-fn apply_timeline_toggles(app: &mut PhotocraftApp, tl: &Option<photocraft_doc::Timeline>, c: &TimelineFrameCollect) {
+fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) {
+    if c.toggle_onion_enabled {
+        app.ui.timeline.onion.enabled = !app.ui.timeline.onion.enabled;
+    }
+    if c.toggle_light_table_popup {
+        app.ui.timeline.onion.popup_open = !app.ui.timeline.onion.popup_open;
+        if app.ui.timeline.onion.popup_open {
+            app.ui.timeline.light_table_opened_pass = ctx.cumulative_pass_nr();
+        } else {
+            app.ui.timeline.onion.shift_trace_editing = false;
+        }
+    }
+    if let Some(mode) = c.view_mode_change {
+        app.ui.timeline.view_mode = mode;
+        if mode != TimelineViewMode::SingleRow {
+            app.ui.timeline.popover_frame = None;
+        }
+    }
+    if let Some(include) = c.include_static_toggle {
+        app.ui.timeline.stack_include_static = include;
+    }
+    if let Some(pop) = c.open_popover {
+        app.ui.timeline.popover_frame = pop;
+    }
+    if let Some(mute_id) = c.toggle_onion_mute
+        && !app.ui.timeline.onion.muted_layers.remove(&mute_id)
+    {
+        app.ui.timeline.onion.muted_layers.insert(mute_id);
+    }
+    if let Some(ids) = &c.toggle_group_onion_mute {
+        let all_muted = !ids.is_empty() && ids.iter().all(|id| app.ui.timeline.onion.muted_layers.contains(id));
+        for &id in ids {
+            if all_muted {
+                app.ui.timeline.onion.muted_layers.remove(&id);
+            } else {
+                app.ui.timeline.onion.muted_layers.insert(id);
+            }
+        }
+    }
+    if let Some(gid) = c.toggle_group_collapse
+        && !app.ui.timeline.collapsed_groups.remove(&gid)
+    {
+        app.ui.timeline.collapsed_groups.insert(gid);
+    }
+}
+
+fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: &TimelineFrameCollect) {
+    app.ui.timeline.light_table_btn_rect = c.light_table_btn_rect;
+    app.ui.timeline.last_strip_content_x0 = c.strip_content_x0;
+    app.ui.timeline.hovered_frame = c.hovered_frame;
     if c.dock_toggle {
         app.ui.timeline.docked_bottom = !app.ui.timeline.docked_bottom;
     }
@@ -3173,44 +3435,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, tl: &Option<photocraft_doc::T
         app.ui.timeline.camera_drag_preview = None;
         app.ui.timeline.popover_frame = None;
     }
-    if c.toggle_light_table {
-        app.ui.timeline.onion.popup_open = !app.ui.timeline.onion.popup_open;
-        if !app.ui.timeline.onion.popup_open {
-            app.ui.timeline.onion.shift_trace_editing = false;
-        }
-    }
-    if let Some(mode) = c.view_mode_change {
-        app.ui.timeline.view_mode = mode;
-        if mode != TimelineViewMode::SingleRow {
-            app.ui.timeline.popover_frame = None;
-        }
-    }
-    if let Some(include) = c.include_static_toggle {
-        app.ui.timeline.stack_include_static = include;
-    }
-    if let Some(pop) = c.open_popover {
-        app.ui.timeline.popover_frame = pop;
-    }
-    if let Some(mute_id) = c.toggle_onion_mute
-        && !app.ui.timeline.onion.muted_layers.remove(&mute_id)
-    {
-        app.ui.timeline.onion.muted_layers.insert(mute_id);
-    }
-    if let Some(ids) = &c.toggle_group_onion_mute {
-        let all_muted = !ids.is_empty() && ids.iter().all(|id| app.ui.timeline.onion.muted_layers.contains(id));
-        for &id in ids {
-            if all_muted {
-                app.ui.timeline.onion.muted_layers.remove(&id);
-            } else {
-                app.ui.timeline.onion.muted_layers.insert(id);
-            }
-        }
-    }
-    if let Some(gid) = c.toggle_group_collapse
-        && !app.ui.timeline.collapsed_groups.remove(&gid)
-    {
-        app.ui.timeline.collapsed_groups.insert(gid);
-    }
+    apply_onion_and_stack_toggles(app, ctx, c);
     if c.toggle_camera_view {
         app.ui.timeline.camera_view_active = !app.ui.timeline.camera_view_active;
         if app.ui.timeline.camera_view_active {
@@ -3275,7 +3500,7 @@ pub(crate) fn toggle_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
 }
 
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
-    apply_timeline_toggles(app, tl, &c);
+    apply_timeline_toggles(app, ctx, tl, &c);
     apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play);
     for (cmd, p) in c.actions {
         let chain_layer = c.scene && cmd == "timeline.create";
@@ -3454,7 +3679,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
 fn close_top_timeline_popover(tl_ui: &mut TimelineUi) {
     if tl_ui.popover_frame.is_some() {
         tl_ui.popover_frame = None;
-    } else if tl_ui.onion.popup_open {
+    } else if tl_ui.onion.popup_open && !tl_ui.onion.pinned {
         tl_ui.onion.popup_open = false;
     } else if tl_ui.scene.open {
         tl_ui.scene.open = false;
@@ -3477,7 +3702,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.stack_rename.is_some()
         || tl_ui.onion.shift_trace_editing
         || tl_ui.camera_edit_on_canvas;
-    let has_popover = tl_ui.popover_frame.is_some() || tl_ui.onion.popup_open || tl_ui.scene.open || tl_ui.anim_3b.blueprint_open;
+    let has_popover =
+        tl_ui.popover_frame.is_some() || (tl_ui.onion.popup_open && !tl_ui.onion.pinned) || tl_ui.scene.open || tl_ui.anim_3b.blueprint_open;
     let can_clear_sel = tl_ui.selection.is_multi()
         || (!tl_ui.selection.is_empty()
             && app.ui.view.screen_mode == "standard"
@@ -3516,7 +3742,11 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let is_single_row = app.ui.timeline.view_mode == TimelineViewMode::SingleRow;
 
     let mut hide_sources = app.ui.timeline.hide_sources;
-    let mut import_use_step = app.ui.timeline.import_use_step;
+    let mut seq_opts = SeqImportUiOpts {
+        use_step: app.ui.timeline.import_use_step,
+        auto_hold_duplicates: app.ui.timeline.import_auto_hold_duplicates,
+        half_scale: app.ui.timeline.import_half_scale,
+    };
     let mut pitch = app.ui.timeline.cell_pitch;
     let mut frame_input = app.ui.timeline.frame_input.clone();
     let mut step_input = app.ui.timeline.step_input.clone();
@@ -3553,7 +3783,7 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             &tl,
             have_doc,
             &mut hide_sources,
-            &mut import_use_step,
+            &mut seq_opts,
             &mut pitch,
             &mut frame_input,
             &mut step_input,
@@ -3580,7 +3810,9 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.timeline.focused = ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| resp.response.rect.contains(p));
     }
     app.ui.timeline.hide_sources = hide_sources;
-    app.ui.timeline.import_use_step = import_use_step;
+    app.ui.timeline.import_use_step = seq_opts.use_step;
+    app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
+    app.ui.timeline.import_half_scale = seq_opts.half_scale;
     app.ui.timeline.cell_pitch = pitch;
     app.ui.timeline.frame_input = frame_input;
     app.ui.timeline.step_input = step_input;
@@ -3632,7 +3864,11 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         });
 
         let mut hide_sources = app.ui.timeline.hide_sources;
-        let mut import_use_step = app.ui.timeline.import_use_step;
+        let mut seq_opts = SeqImportUiOpts {
+            use_step: app.ui.timeline.import_use_step,
+            auto_hold_duplicates: app.ui.timeline.import_auto_hold_duplicates,
+            half_scale: app.ui.timeline.import_half_scale,
+        };
         let mut pitch = app.ui.timeline.cell_pitch;
         let mut frame_input = app.ui.timeline.frame_input.clone();
         let mut step_input = app.ui.timeline.step_input.clone();
@@ -3679,7 +3915,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     &tl,
                     have_doc,
                     &mut hide_sources,
-                    &mut import_use_step,
+                    &mut seq_opts,
                     &mut pitch,
                     &mut frame_input,
                     &mut step_input,
@@ -3712,7 +3948,9 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.ui.timeline.float_pos = Some(clamp_float_pos(ctx, moved, [float_w, float_h]));
         }
         app.ui.timeline.hide_sources = hide_sources;
-        app.ui.timeline.import_use_step = import_use_step;
+        app.ui.timeline.import_use_step = seq_opts.use_step;
+        app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
+        app.ui.timeline.import_half_scale = seq_opts.half_scale;
         app.ui.timeline.cell_pitch = pitch;
         app.ui.timeline.frame_input = frame_input;
         app.ui.timeline.step_input = step_input;
@@ -3827,8 +4065,104 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.ui.timeline.playing {
         tick_playback(app, ctx);
     }
+    maybe_prefetch_upcoming_frames(app);
     crate::panels::timeline_anim_tools::tick_hold_to_flip(app, ctx);
     crate::panels::timeline_anim_3b::blueprint_window(app, ctx);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn maybe_prefetch_upcoming_frames(_app: &mut PhotocraftApp) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn maybe_prefetch_upcoming_frames(app: &mut PhotocraftApp) {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+
+    if !photocraft_raster::spill::enabled() {
+        return;
+    }
+    let Some(st) = app.session.active() else { return };
+    let Some(tl) = &st.doc.timeline else { return };
+    let key = (st.doc.id, tl.current);
+    if app.ui.timeline.last_prefetch_key == Some(key) {
+        return;
+    }
+    app.ui.timeline.last_prefetch_key = Some(key);
+
+    const LOOKAHEAD: usize = 6;
+    const MAX_PREFETCH_TILES: usize = 256;
+    let start = tl.work_start.min(tl.duration.saturating_sub(1));
+    let end = tl.work_end.clamp(start + 1, tl.duration);
+    let work_len = (end - start).max(1);
+    let mut tiles: Vec<Arc<photocraft_raster::Tile>> = Vec::new();
+    let mut seen_ptrs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (_, _, layer) in st.doc.walk() {
+        let Some(v) = &layer.video else { continue };
+        if !layer.visible || v.is_empty() {
+            continue;
+        }
+        let mut seen_cels = std::collections::HashSet::new();
+        for offset in 1..=LOOKAHEAD {
+            let f = if app.ui.timeline.playing {
+                start + ((tl.current.saturating_sub(start) + offset) % work_len)
+            } else {
+                let next = tl.current.saturating_add(offset);
+                if next >= v.len() {
+                    break;
+                }
+                next
+            };
+            let Some(cid) = v.cel_at(f).filter(|c| !c.is_empty()) else { continue };
+            if !seen_cels.insert(cid) {
+                continue;
+            }
+            let Some(cel) = v.cel(cid) else { continue };
+            for (_, tile) in cel.surface.tiles() {
+                if seen_ptrs.insert(Arc::as_ptr(tile) as usize) {
+                    tiles.push(Arc::clone(tile));
+                    if tiles.len() >= MAX_PREFETCH_TILES {
+                        break;
+                    }
+                }
+            }
+            if tiles.len() >= MAX_PREFETCH_TILES {
+                break;
+            }
+        }
+        if tiles.len() >= MAX_PREFETCH_TILES {
+            break;
+        }
+    }
+    if tiles.is_empty() {
+        return;
+    }
+
+    type QueueSlot = Arc<(Mutex<Option<Vec<Arc<photocraft_raster::Tile>>>>, Condvar)>;
+    static WORKER: OnceLock<QueueSlot> = OnceLock::new();
+    let slot = WORKER.get_or_init(|| {
+        let q: QueueSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let bg = Arc::clone(&q);
+        let _ = std::thread::Builder::new().name("pc-seq-prefetch".into()).spawn(move || {
+            loop {
+                let batch = {
+                    let mut guard = bg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while guard.is_none() {
+                        guard = bg.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    guard.take()
+                };
+                if let Some(tiles) = batch {
+                    for tile in tiles {
+                        let _ = tile.bytes();
+                    }
+                }
+            }
+        });
+        q
+    });
+    let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(tiles);
+    slot.1.notify_one();
 }
 
 fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -4775,5 +5109,96 @@ mod tests {
         let doc = &s.active().unwrap().doc;
         let v = doc.layer(lid).unwrap().video.as_ref().unwrap();
         assert!(is_drawn_cel(Some(v), v.cel_at(1).unwrap()), "painted cel must render kind_fill");
+    }
+
+    #[test]
+    fn light_table_split_button_pin_escape_and_shift_trace_guardrails() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+        app.run("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.ui.timeline.onion.shift_trace_enabled = true;
+        let mut h = harness(app);
+
+        // Left-clicking icon toggles Onion Skin directly without opening popover or turning Shift & Trace off.
+        h.get_by_label("Toggle Light Table").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.enabled);
+        assert!(!h.state().ui.timeline.onion.popup_open);
+        assert!(h.state().ui.timeline.onion.shift_trace_enabled);
+
+        // Clicking chevron opens popover without turning Onion Skin off.
+        h.get_by_label("Light Table").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.popup_open);
+        assert!(h.state().ui.timeline.onion.enabled);
+
+        // Pressing Esc closes unpinned popover WITHOUT disabling Onion Skin.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(!h.state().ui.timeline.onion.popup_open);
+        assert!(h.state().ui.timeline.onion.enabled, "closing popover must leave Onion Skin ON");
+
+        // Re-open and Pin: Esc and click-outside keep it open.
+        h.get_by_label("Light Table").click();
+        h.run_steps(2);
+        h.get_by_label("Pin Light Table").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.pinned);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.popup_open, "pinned popover stays open on Esc");
+
+        // Guardrails sanitize NaN/Inf/out-of-range Shift & Trace values.
+        assert_eq!(sanitize_shift_offset(f32::NAN), 0.0);
+        assert_eq!(sanitize_shift_offset(250_000.0), SHIFT_OFFSET_MAX);
+        assert_eq!(sanitize_shift_offset(-250_000.0), -SHIFT_OFFSET_MAX);
+        assert_eq!(sanitize_shift_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_shift_scale(0.0), SHIFT_SCALE_MIN);
+        assert_eq!(sanitize_shift_scale(100.0), SHIFT_SCALE_MAX);
+    }
+
+    #[test]
+    fn drop_target_frame_uses_cursor_hover_then_playhead() {
+        let mut s = photocraft_engine::Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 30, "fps": 12.0})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 7})).unwrap();
+        let doc = &s.active().unwrap().doc;
+
+        let mut tl_ui = TimelineUi {
+            cell_pitch: 20.0,
+            last_strip_rect: Some(Rect::from_min_size(pos2(100.0, 10.0), vec2(400.0, 40.0))),
+            last_strip_content_x0: Some(100.0),
+            hovered_frame: Some(11),
+            ..Default::default()
+        };
+
+        // Cursor directly inside strip at x=405 -> (405 - 100) / 20 = 15.25 -> frame 15.
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(405.0, 20.0))), 15);
+        // Drop elsewhere on panel -> falls back to hovered_frame (11).
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(50.0, 5.0))), 11);
+        // No hovered_frame -> falls back to Playhead (7).
+        tl_ui.hovered_frame = None;
+        assert_eq!(tl_ui.drop_target_frame(doc, None), 7);
+    }
+
+    #[test]
+    fn multi_frame_targets_json_collects_2d_drawing_selection() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+        app.run("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        let l1 = LayerId(app.run("layer.new.layer", json!({"name": "L1"})).unwrap()["layer"].as_u64().unwrap());
+        let l2 = LayerId(app.run("layer.new.layer", json!({"name": "L2"})).unwrap()["layer"].as_u64().unwrap());
+
+        app.ui.timeline.selection.set_single_drawing(l1, 2);
+        assert!(multi_frame_targets_json(&app).is_none(), "single cell uses regular single-frame path");
+
+        app.ui.timeline.selection.set_drawing_range(&[l1, l2], 1, 3);
+        let ft = multi_frame_targets_json(&app).expect("2D selection yields frameTargets");
+        let arr = ft.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["frames"], json!([1, 2, 3]));
+        assert_eq!(arr[1]["frames"], json!([1, 2, 3]));
     }
 }

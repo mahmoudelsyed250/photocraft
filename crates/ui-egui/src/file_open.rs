@@ -443,16 +443,54 @@ impl PhotocraftApp {
             }
             paths.push(path.to_string_lossy().into_owned());
         }
-        let step_mode = if self.ui.timeline.import_use_step { "timelineStep" } else { "ones" };
-        if let Err(e) = self.run(
-            "animation.layer.importSequence",
-            serde_json::json!({
-                "paths": paths,
-                "stepMode": step_mode,
-                "autoExtendTimeline": true,
-            }),
-        ) {
-            self.failed(e);
+        let use_step = self.ui.timeline.import_use_step;
+        let step_mode = if use_step { "timelineStep" } else { "ones" };
+        let (target_frame, can_place_on_same_layer) = {
+            let Some(st) = self.session.active() else { return false };
+            let target_frame = self.ui.timeline.drop_target_frame(&st.doc, at);
+            let step = if use_step {
+                st.doc.timeline.as_ref().map_or(1, |t| (t.step as usize).max(1))
+            } else {
+                1
+            };
+            let span = paths.len().saturating_mul(step);
+            let end_frame = target_frame.saturating_add(span);
+            let same_layer_free = st
+                .active_layer
+                .and_then(|id| st.doc.layer(id))
+                .and_then(|l| l.video.as_ref())
+                .is_some_and(|v| (target_frame..end_frame).all(|f| v.cel_at(f).is_none_or(photocraft_doc::CelId::is_empty)));
+            (target_frame, same_layer_free)
+        };
+        let res = if can_place_on_same_layer {
+            self.run(
+                "animation.cel.importSequence",
+                serde_json::json!({
+                    "paths": paths,
+                    "mode": "replace",
+                    "stepMode": step_mode,
+                    "at": target_frame,
+                }),
+            )
+        } else {
+            self.run(
+                "animation.layer.importSequence",
+                serde_json::json!({
+                    "paths": paths,
+                    "stepMode": step_mode,
+                    "autoExtendTimeline": true,
+                    "at": target_frame,
+                }),
+            )
+        };
+        match res {
+            Ok(val) => {
+                if let Some(w) = val.get("warning").and_then(serde_json::Value::as_str) {
+                    self.ui.status = w.to_owned();
+                    notices::post(self, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
+                }
+            }
+            Err(e) => self.failed(e),
         }
         true
     }

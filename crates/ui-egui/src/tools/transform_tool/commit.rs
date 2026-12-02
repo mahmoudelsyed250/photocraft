@@ -89,6 +89,8 @@ pub fn commit(app: &mut PhotocraftApp) {
         }
         if let Some(target) = &t.target {
             p["target"] = target.clone();
+        } else if let Some(ft) = crate::timeline_ui::multi_frame_targets_json(app) {
+            p["frameTargets"] = ft;
         }
         app.run("edit.transform", p)
     };

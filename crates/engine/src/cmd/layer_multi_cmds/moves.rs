@@ -167,19 +167,33 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(v) => return Err(bad("layer.translate", format!("`frames` must be an array of frame indices, got {v}"))),
     };
-    let multi_frame = all_frames || req_frames.is_some();
+    let frame_targets = crate::video_cmds::parse_frame_targets("layer.translate", p)?;
+    let multi_frame = all_frames || req_frames.is_some() || frame_targets.is_some();
     if dx == 0 && dy == 0 {
         return Ok(Value::Null);
     }
-    let roots = match crate::commands::explicit_layer(s, p)? {
+    let mut roots = match crate::commands::explicit_layer(s, p)? {
         Some(id) => vec![id],
         None => selected(s),
     };
+    let target_map: std::collections::BTreeMap<LayerId, std::collections::BTreeSet<usize>> = frame_targets
+        .map(|ft| ft.into_iter().collect())
+        .unwrap_or_default();
+    for &lid in target_map.keys() {
+        if !roots.contains(&lid) {
+            roots.push(lid);
+        }
+    }
     if roots.is_empty() {
         return Err(EngineError::Other("no active layer".into()));
     }
     let mask_target = p.get("target").and_then(Value::as_str) == Some("mask");
     let before = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    for &lid in target_map.keys() {
+        if before.layer(lid).is_none() {
+            return Err(EngineError::NoLayer(lid));
+        }
+    }
     let tile = wrap.then(|| before.bounds());
     // A whole number of canvases changes nothing only when every target is raster samples.
     // Text, shapes and the rest keep the raw delta, so they still move.
@@ -203,6 +217,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let moves: Vec<_> = plain_ids.iter().map(|&id| (id, dx, dy)).collect();
         move_layers_wrapped(doc, &before, &moves, tile)?;
+        let fmt = doc.pixel_format();
         for id in &video_ids {
             let locks = doc.effective_locks(*id);
             let l = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
@@ -210,22 +225,22 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::Other(format!("layer \"{}\" is position-locked", l.name)));
             }
             if let Some(v) = &mut l.video {
-                let mut target_cels = Vec::new();
-                if all_frames {
+                let target_cels = if all_frames {
+                    let mut cels = Vec::new();
                     for &cid in &v.exposure {
-                        if !cid.is_empty() && !target_cels.contains(&cid) {
-                            target_cels.push(cid);
+                        if !cid.is_empty() && !cels.contains(&cid) {
+                            cels.push(cid);
                         }
                     }
+                    cels
+                } else if let Some(sel_frames) = target_map.get(id) {
+                    crate::video_cmds::unlink_selected_cels(v, sel_frames, false, fmt)
                 } else if let Some(list) = &req_frames {
-                    for &f in list {
-                        if let Some(cid) = v.cel_at(f).filter(|c| !c.is_empty())
-                            && !target_cels.contains(&cid)
-                        {
-                            target_cels.push(cid);
-                        }
-                    }
-                }
+                    let set: std::collections::BTreeSet<usize> = list.iter().copied().collect();
+                    crate::video_cmds::unlink_selected_cels(v, &set, false, fmt)
+                } else {
+                    Vec::new()
+                };
                 for cid in target_cels {
                     if let Some(cel) = v.cel_mut(cid) {
                         cel.surface = move_surface(&cel.surface, dx, dy, tile);

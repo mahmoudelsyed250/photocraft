@@ -82,12 +82,18 @@ pub(crate) fn editing(app: &PhotocraftApp) -> bool {
     app.gradient.drag.is_some() || app.gradient.panel.is_some() || app.gradient.preset_stop.is_some()
 }
 
+/// True when the active layer is an animation layer and the user has NOT opted into creating a
+/// static Gradient Fill layer: the tool rasterizes directly into the active/selected cel(s).
+pub(crate) fn anim_raster_mode(app: &PhotocraftApp) -> bool {
+    crate::vector_ui::on_animation_layer(&app.session) && !app.ui.timeline.anim_gradient_fill_layer
+}
+
 /// Whether the Gradient tool is in its live (Gradient Fill layer) mode.
 /// Painting into a layer mask, an alpha channel or the Quick Mask stays classic (pixels), except
 /// that a selected gradient fill layer is always edited live (selecting it targets its mask), even
 /// with Classic gradient chosen ([`fill_layer_active`]).
 pub fn live_mode(app: &PhotocraftApp) -> bool {
-    if app.active_tool() != Tool::Gradient || (app.ui.tool_options.gradient_classic && !fill_layer_active(app)) {
+    if app.active_tool() != Tool::Gradient || anim_raster_mode(app) || (app.ui.tool_options.gradient_classic && !fill_layer_active(app)) {
         return false;
     }
     match crate::canvas::paint_target(app).as_str() {
@@ -681,7 +687,7 @@ pub fn editor_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
 pub fn options_changed(app: &mut PhotocraftApp, before: &crate::state::ToolOptions) {
     let o = app.ui.tool_options.clone();
     // A gradient fill layer is edited live whatever the stored choice (#12008).
-    if app.ui.tool != Tool::Gradient || (o.gradient_classic && !fill_layer_active(app)) {
+    if app.ui.tool != Tool::Gradient || anim_raster_mode(app) || (o.gradient_classic && !fill_layer_active(app)) {
         return;
     }
     let Some((l, ..)) = active_gradient(app) else { return };

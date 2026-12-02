@@ -163,12 +163,15 @@ fn shift_trace_point(x: f32, y: f32, doc: &Document, onion: &OnionSkinSettings) 
     }
     let cx = doc.size.width as f32 * 0.5;
     let cy = doc.size.height as f32 * 0.5;
+    let scale = crate::timeline_ui::sanitize_shift_scale(onion.shift_scale);
+    let sx = if onion.shift_flip_h { -scale } else { scale };
+    let sy = if onion.shift_flip_v { -scale } else { scale };
     let deg = if onion.shift_rotation_deg.is_finite() { onion.shift_rotation_deg } else { 0.0 };
     let (s, c) = deg.to_radians().sin_cos();
-    let ox = if onion.shift_offset[0].is_finite() { onion.shift_offset[0] } else { 0.0 };
-    let oy = if onion.shift_offset[1].is_finite() { onion.shift_offset[1] } else { 0.0 };
-    let dx = x - cx;
-    let dy = y - cy;
+    let ox = crate::timeline_ui::sanitize_shift_offset(onion.shift_offset[0]);
+    let oy = crate::timeline_ui::sanitize_shift_offset(onion.shift_offset[1]);
+    let dx = (x - cx) * sx;
+    let dy = (y - cy) * sy;
     (cx + dx * c - dy * s + ox, cy + dx * s + dy * c + oy)
 }
 
@@ -409,9 +412,12 @@ pub fn handle_canvas_input(
             let zoom = if xf.zoom.is_finite() && xf.zoom > 1e-4 { xf.zoom } else { 1.0 };
             let doc_delta = xf.unmap_vec(delta) / zoom;
             if doc_delta.x.is_finite() && doc_delta.y.is_finite() {
-                let ox = if onion.shift_offset[0].is_finite() { onion.shift_offset[0] } else { 0.0 };
-                let oy = if onion.shift_offset[1].is_finite() { onion.shift_offset[1] } else { 0.0 };
-                onion.shift_offset = [(ox + doc_delta.x).clamp(-10_000.0, 10_000.0), (oy + doc_delta.y).clamp(-10_000.0, 10_000.0)];
+                let ox = crate::timeline_ui::sanitize_shift_offset(onion.shift_offset[0]);
+                let oy = crate::timeline_ui::sanitize_shift_offset(onion.shift_offset[1]);
+                onion.shift_offset = [
+                    crate::timeline_ui::sanitize_shift_offset(ox + doc_delta.x),
+                    crate::timeline_ui::sanitize_shift_offset(oy + doc_delta.y),
+                ];
             }
         }
         ctx.request_repaint();
@@ -475,5 +481,34 @@ mod tests {
 
         let neighbor_hash_after = crate::surface_fingerprint(&video.cel(id_before).unwrap().surface);
         assert_eq!(neighbor_hash_before, neighbor_hash_after, "neighbor cel fingerprint must stay O(1) invariant when painting current cel");
+    }
+
+    #[test]
+    fn shift_trace_point_handles_unbounded_offsets_scale_flips_and_nan_guardrails() {
+        let doc = Document::new("t", photocraft_doc::Size::new(100, 100), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        let mut onion = OnionSkinSettings {
+            shift_trace_enabled: true,
+            shift_offset: [1200.0, -900.0],
+            shift_scale: 2.0,
+            shift_flip_h: true,
+            shift_flip_v: false,
+            shift_rotation_deg: 0.0,
+            ..Default::default()
+        };
+        // Point (60, 40) relative to center (50, 50) is (+10, -10).
+        // Flip H + Scale 2x -> (-20, -20) -> center + offset -> (50 - 20 + 1200, 50 - 20 - 900) = (1230, -870).
+        let (x, y) = shift_trace_point(60.0, 40.0, &doc, &onion);
+        assert!((x - 1230.0).abs() < 1e-4 && (y + 870.0).abs() < 1e-4, "got ({x}, {y})");
+
+        // Guardrail: NaN / Inf / 0.0 scale / huge offsets stay finite and clamped cleanly.
+        onion.shift_offset = [f32::NAN, f32::INFINITY];
+        onion.shift_scale = 0.0;
+        onion.shift_rotation_deg = f32::NAN;
+        onion.shift_flip_h = false;
+        let (gx, gy) = shift_trace_point(70.0, 50.0, &doc, &onion);
+        assert!(gx.is_finite() && gy.is_finite());
+        // scale 0.0 clamps to 0.05 -> 50 + 20 * 0.05 = 51.0; Inf offset clamps to 100_000.0.
+        assert!((gx - 51.0).abs() < 1e-4);
+        assert!((gy - (50.0 + crate::timeline_ui::SHIFT_OFFSET_MAX)).abs() < 1e-2);
     }
 }

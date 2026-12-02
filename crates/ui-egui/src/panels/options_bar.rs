@@ -546,20 +546,27 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         }
         Tool::Gradient => {
             // Live "Gradient" (a Gradient Fill layer) or "Classic gradient" (pixels).
-            // A gradient fill layer is always edited live: the choice reads "Gradient" and is greyed,
-            // and the stored one comes back for other layers (#12008).
+            // On an animation layer (without an active Gradient Fill layer), default to rasterizing
+            // directly into the cel(s) with an optional "Create Static Fill Layer" toggle.
             let fill = crate::gradient_ui::fill_layer_active(app);
-            let mut classic = app.ui.tool_options.gradient_classic && !fill;
-            if ui
-                .add_enabled_ui(!fill, |ui| {
-                    widgets::dropdown(ui, "gradient-mode", tl!("Mode"), &mut classic, &[(false, "Gradient"), (true, "Classic gradient")], 118.0)
-                })
-                .inner
-                // A list opened before a fill layer became active can still be clicked.
-                && !fill
-            {
-                app.ui.tool_options.gradient_classic = classic;
-            }
+            let on_anim = crate::vector_ui::on_animation_layer(&app.session) && !fill;
+            let classic = if on_anim {
+                widgets::checkbox(ui, &mut app.ui.timeline.anim_gradient_fill_layer, tl!("Create Static Fill Layer"));
+                !app.ui.timeline.anim_gradient_fill_layer
+            } else {
+                let mut classic = app.ui.tool_options.gradient_classic && !fill;
+                if ui
+                    .add_enabled_ui(!fill, |ui| {
+                        widgets::dropdown(ui, "gradient-mode", tl!("Mode"), &mut classic, &[(false, "Gradient"), (true, "Classic gradient")], 118.0)
+                    })
+                    .inner
+                    // A list opened before a fill layer became active can still be clicked.
+                    && !fill
+                {
+                    app.ui.tool_options.gradient_classic = classic;
+                }
+                classic
+            };
             // Live "Gradient" (a Gradient Fill layer) or "Classic gradient" (pixels):
             // both paint with the same engine-owned preset (#1651), and either swatch
             // click opens the Gradient Editor window, as in Photoshop.

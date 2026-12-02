@@ -1417,6 +1417,13 @@ pub(crate) fn multi_track_stack_view(
             let content_w = (len as f32 * p).max(grid_rect.width().max(1.0));
             let content_h = (row_count as f32 * ROW_H).max(grid_rect.height().max(ROW_H));
             let (canvas_rect, _) = ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
+            out.strip_content_x0 = Some(canvas_rect.left());
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+                && grid_rect.union(ruler_rect).contains(pos)
+            {
+                let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
+                out.hovered_frame = Some((((pos.x - canvas_rect.left()) / p).floor().max(0.0) as usize).min(max_f));
+            }
 
             if *last_scrolled_frame != Some(cur) && strip_drag.is_none() {
                 let ph_rect = Rect::from_min_size(pos2(canvas_rect.left() + cur as f32 * p, vis.top()), vec2(p, vis.height().min(ROW_H)));

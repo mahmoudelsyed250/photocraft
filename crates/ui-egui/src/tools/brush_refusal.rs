@@ -46,7 +46,7 @@ pub fn tool_name(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
         Tool::Sharpen => Some(tl!("sharpen tool")),
         Tool::Sponge => Some(tl!("sponge tool")),
         Tool::Smudge => Some(tl!("smudge tool")),
-        Tool::Gradient if app.ui.tool_options.gradient_classic => Some(tl!("gradient tool")),
+        Tool::Gradient if app.ui.tool_options.gradient_classic || crate::gradient_ui::anim_raster_mode(app) => Some(tl!("gradient tool")),
         _ => None,
     }
 }

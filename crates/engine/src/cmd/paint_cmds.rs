@@ -189,11 +189,46 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let blend = p.get("mode").and_then(Value::as_str).and_then(blend_from_str).unwrap_or(photocraft_color::BlendMode::Normal);
     let dither = b(p, "dither", true); // Photoshop dithers gradients by default (reduces banding).
     let layer = if p.get("layer").is_some() { Some(crate::commands::layer_param(s, p)?) } else { s.active().and_then(|st| st.active_layer) };
+    let frame_targets = crate::video_cmds::parse_frame_targets("paint.gradient", p)?;
+    let is_pixels_target = matches!(crate::channel_cmds::target_of(p), crate::channel_cmds::Target::Pixels);
     s.edit("Gradient", |doc, _| {
         let sel = doc.selection.clone();
         let area = sel.as_ref().map(|m| m.content_bounds()).filter(|r| !r.is_empty()).unwrap_or_else(|| doc.bounds()).intersect(&doc.bounds());
-        let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
-        paint_gradient(surf, area, from, to, shape, &stops, reverse, opacity, blend, dither, sel.as_ref(), lock);
+        if let Some(targets) = frame_targets.as_deref().filter(|t| !t.is_empty() && is_pixels_target) {
+            for (lid, _) in targets {
+                let l = doc.layer(*lid).ok_or(EngineError::NoLayer(*lid))?;
+                let locks = doc.effective_locks(*lid);
+                if locks.all || locks.pixels {
+                    return Err(EngineError::Other(format!("layer \"{}\" is locked", l.name)));
+                }
+            }
+            crate::video_cmds::store(doc);
+            let fmt = doc.pixel_format();
+            let mut any_video = false;
+            for (lid, frames) in targets {
+                let lock = doc.effective_locks(*lid).transparency;
+                let Some(l) = doc.layer_mut(*lid) else { continue };
+                if let Some(v) = l.video.as_mut() {
+                    any_video = true;
+                    let cels = crate::video_cmds::unlink_selected_cels(v, frames, true, fmt);
+                    for cid in cels {
+                        if let Some(cel) = v.cel_mut(cid) {
+                            paint_gradient(&mut cel.surface, area, from, to, shape, &stops, reverse, opacity, blend, dither, sel.as_ref(), lock);
+                        }
+                    }
+                    v.touch();
+                } else {
+                    let (surf, lock_single) = crate::channel_cmds::target_surface(doc, Some(*lid), p)?;
+                    paint_gradient(surf, area, from, to, shape, &stops, reverse, opacity, blend, dither, sel.as_ref(), lock_single);
+                }
+            }
+            if any_video {
+                crate::video_cmds::sync(doc);
+            }
+        } else {
+            let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
+            paint_gradient(surf, area, from, to, shape, &stops, reverse, opacity, blend, dither, sel.as_ref(), lock);
+        }
         Ok(())
     })?;
     Ok(Value::Null)
@@ -275,7 +310,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Gradient",
             menu: &[],
             shortcut: None,
-            params: r##"{"from":[x,y],"to":[x,y],"style":"linear|radial|angle|reflected|diamond"="linear","colors":["#rrggbb",…]? (evenly spaced),"gradient":preset name?,"stops":[[t,"#rrggbb"|"foreground"|"background"],…]?,"transparency":[[t,0..100],…]? (default: the current gradient, see gradient.presets.select),"method":"classic|perceptual|linear|smooth"? (Photoshop's interpolation; omitted: straight stops),"smoothness":0..100=100,"reverse":bool=false,"dither":bool=true,"opacity":1..100=100,"mode":"normal|multiply|…"="normal","target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            params: r##"{"from":[x,y],"to":[x,y],"style":"linear|radial|angle|reflected|diamond"="linear","colors":["#rrggbb",…]? (evenly spaced),"gradient":preset name?,"stops":[[t,"#rrggbb"|"foreground"|"background"],…]?,"transparency":[[t,0..100],…]? (default: the current gradient, see gradient.presets.select),"method":"classic|perceptual|linear|smooth"? (Photoshop's interpolation; omitted: straight stops),"smoothness":0..100=100,"reverse":bool=false,"dither":bool=true,"opacity":1..100=100,"mode":"normal|multiply|…"="normal","frameTargets":[{"layer":id,"frames":[i,…]}]?,"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             enabled: crate::commands::has_paintable,
             run: gradient,
             journal: true,

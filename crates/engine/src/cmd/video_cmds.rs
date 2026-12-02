@@ -251,6 +251,122 @@ pub fn resize_layers(doc: &mut Document, frames: usize, format: photocraft_color
     walk(&mut doc.layers, frames, format);
 }
 
+pub(crate) type FrameTarget = (photocraft_doc::LayerId, std::collections::BTreeSet<usize>);
+pub(crate) type FrameTargetList = Vec<FrameTarget>;
+
+pub(crate) fn parse_frame_targets(cmd: &str, p: &Value) -> Result<Option<FrameTargetList>> {
+    let Some(val) = p.get("frameTargets") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "`frameTargets` must be an array of {layer, frames}".into() })?;
+    let mut order: Vec<photocraft_doc::LayerId> = Vec::new();
+    let mut map: std::collections::HashMap<photocraft_doc::LayerId, std::collections::BTreeSet<usize>> = std::collections::HashMap::new();
+    let mut total_frames = 0usize;
+    for entry in arr {
+        let lid = entry
+            .get("layer")
+            .and_then(Value::as_u64)
+            .map(photocraft_doc::LayerId)
+            .ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "every entry in `frameTargets` needs numeric `layer`".into() })?;
+        let frames_arr = entry
+            .get("frames")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "every entry in `frameTargets` needs `frames` array".into() })?;
+        total_frames = total_frames.saturating_add(frames_arr.len());
+        if total_frames > photocraft_doc::video::MAX_FRAMES {
+            return Err(EngineError::BadParams {
+                cmd: cmd.into(),
+                msg: format!("too many frames in `frameTargets` (max {})", photocraft_doc::video::MAX_FRAMES),
+            });
+        }
+        let set = map.entry(lid).or_insert_with(|| {
+            order.push(lid);
+            std::collections::BTreeSet::new()
+        });
+        for fv in frames_arr {
+            let f = fv
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+                .ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: format!("invalid frame index {fv} in `frameTargets`") })?;
+            set.insert(f);
+        }
+    }
+    let out: Vec<_> = order
+        .into_iter()
+        .filter_map(|lid| map.remove(&lid).filter(|s| !s.is_empty()).map(|s| (lid, s)))
+        .collect();
+    Ok((!out.is_empty()).then_some(out))
+}
+
+/// Auto-unlinks any `CelId` referenced both inside `selected_frames` and outside it, optionally
+/// creating blank cels for empty selected slots, and returns the deduplicated `CelId`s in
+/// `selected_frames`.
+pub(crate) fn unlink_selected_cels(
+    v: &mut VideoData,
+    selected_frames: &std::collections::BTreeSet<usize>,
+    create_missing_blanks: bool,
+    fmt: photocraft_color::PixelFormat,
+) -> Vec<photocraft_doc::CelId> {
+    let in_sel: Vec<usize> = selected_frames.iter().copied().filter(|&f| f < v.len()).collect();
+    if in_sel.is_empty() {
+        return Vec::new();
+    }
+    if create_missing_blanks {
+        for &f in &in_sel {
+            if v.exposure[f].is_empty() {
+                let mut blank = Cel::blank(fmt);
+                blank.kind = infer_cel_kind(v, f);
+                let cid = v.push_cel(blank);
+                v.exposure[f] = cid;
+            }
+        }
+    }
+
+    let mut unique_in = Vec::new();
+    for &f in &in_sel {
+        let cid = v.exposure[f];
+        if !cid.is_empty() && !unique_in.contains(&cid) {
+            unique_in.push(cid);
+        }
+    }
+    if unique_in.is_empty() {
+        return Vec::new();
+    }
+
+    let outside_shared: std::collections::HashSet<photocraft_doc::CelId> = (0..v.len())
+        .filter(|f| !selected_frames.contains(f))
+        .filter_map(|f| {
+            let cid = v.exposure[f];
+            (!cid.is_empty() && unique_in.contains(&cid)).then_some(cid)
+        })
+        .collect();
+
+    for old_cid in outside_shared {
+        let Some(cloned) = v.cel(old_cid).cloned() else { continue };
+        let new_cid = v.push_cel(cloned);
+        for &f in &in_sel {
+            if v.exposure[f] == old_cid {
+                v.exposure[f] = new_cid;
+            }
+        }
+    }
+
+    let mut final_cels = Vec::new();
+    for &f in &in_sel {
+        let cid = v.exposure[f];
+        if !cid.is_empty() && !final_cels.contains(&cid) {
+            final_cels.push(cid);
+        }
+    }
+    final_cels
+}
+
 /// Replace a track's drawings with `frames`, keeping its frame rate and the overrides that still
 /// land inside the new length.
 fn set_frames(v: &mut VideoData, frames: Vec<Surface>) {

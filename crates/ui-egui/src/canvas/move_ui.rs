@@ -245,7 +245,13 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Do
     }
     let fresh = app.move_preview.as_ref().is_some_and(|p| p.doc == doc_id && p.revision == revision);
     if !fresh {
-        let ids = photocraft_engine::layer_multi_cmds::move_targets(&doc, &st.selected_layers());
+        let mut selected = st.selected_layers();
+        for lid in crate::timeline_ui::selected_drawing_video_layers(app) {
+            if !selected.contains(&lid) {
+                selected.push(lid);
+            }
+        }
+        let ids = photocraft_engine::layer_multi_cmds::move_targets(&doc, &selected);
         if ids.is_empty() {
             return None;
         }
@@ -402,7 +408,15 @@ pub(crate) fn carries_selection(app: &PhotocraftApp) -> bool {
     app.session.active().is_some_and(|st| st.doc.selection.is_some() && st.selected_layers().len() > 1)
 }
 
+/// Adds `"frameTargets"` (or `"frames"`) when multiple frames or multiple animation layers are
+/// selected in the timeline so `layer.translate` moves every selected drawing in one Undo step.
 pub(crate) fn with_selected_frames(app: &PhotocraftApp, mut params: serde_json::Value) -> serde_json::Value {
+    if let Some(ft) = crate::timeline_ui::multi_frame_targets_json(app)
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("frameTargets".into(), ft);
+        return params;
+    }
     let Some(st) = app.session.active() else { return params };
     let is_anim = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.video.is_some());
     if is_anim && let Some(obj) = params.as_object_mut() {
