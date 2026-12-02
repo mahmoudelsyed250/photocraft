@@ -14,7 +14,7 @@ use crate::{ExportSettings, PhotocraftApp};
 /// A save waiting on the DDS Options answer.
 pub struct Prompt {
     /// The document that requested the save, even if tabs change while this is open.
-    doc: photocraft_doc::DocId,
+    pub(crate) doc: photocraft_doc::DocId,
     /// Where the texture goes.
     pub path: String,
     /// The options chosen, starting uncompressed without mipmaps.

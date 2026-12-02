@@ -321,12 +321,32 @@ fn nearest(f: &Map<String, Value>) -> bool {
     f.get("resample").and_then(Value::as_str) == Some("nearest")
 }
 
+fn strip_layer_videos(layers: &mut [photocraft_doc::Layer], depth: usize) {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    for layer in layers {
+        layer.video = None;
+        if let photocraft_doc::LayerContent::Group(group) = &mut layer.content {
+            strip_layer_videos(&mut group.children, depth + 1);
+        }
+    }
+}
+
 /// The document as exported: scaled (engine Image Size, with the dialog's Resample method) and
 /// flattened over white when transparency is off or the format has no alpha.
 fn export_document(doc: &Document, f: &Map<String, Value>, max_side: Option<u32>, source_profile: &Profile) -> Result<Document, String> {
     let resample = resample_method(f, max_side)?;
     let srgb = s(f, "profile") == "srgb";
-    let mut copy = doc.clone();
+    let mut copy = if doc.has_video_layers() || doc.timeline.is_some() || doc.audio.is_some() {
+        let mut resolved = doc.frame_resolved().into_owned();
+        resolved.timeline = None;
+        resolved.audio = None;
+        strip_layer_videos(&mut resolved.layers, 0);
+        resolved
+    } else {
+        doc.clone()
+    };
     if srgb {
         copy.icc_profile = Some(source_profile.to_bytes());
     }

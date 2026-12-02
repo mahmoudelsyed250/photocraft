@@ -38,6 +38,18 @@ pub struct LayerExportReport {
     pub skipped: Vec<SkippedExportLayer>,
 }
 
+fn strip_video_data(layer: &mut Layer, depth: usize) {
+    layer.video = None;
+    if depth >= photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    if let LayerContent::Group(g) = &mut layer.content {
+        for child in &mut g.children {
+            strip_video_data(child, depth + 1);
+        }
+    }
+}
+
 /// The same export as [`export_layers_with`], with an explanation for every omitted top-level
 /// layer. Groups export merged, so their children are not separate exports or skips. Encoding
 /// and write failures remain errors, never successful skips. Existing numbering is preserved.
@@ -53,10 +65,18 @@ pub fn export_layers_report_with(s: &Session, p: &Value, mut write: impl FnMut(&
     // Callers outside `Session::execute` (headless workspace exports) carry the session's gate
     // into `encode`, so a PSD embeds no file a linked smart object names.
     let _authorization = crate::jobs::render_authorization_scope(s.authorize);
-    let save = SaveOpts::from_params(s, p, cmd)?;
+    let mut save = SaveOpts::from_params(s, p, cmd)?;
+    if format == "png" {
+        save.png_compression = Some(photocraft_codecs::PngCompression::Fast);
+    }
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let prefix = p.get("prefix").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| stem(&d.doc.name));
     let doc = d.doc.clone();
+    let flat_format = !matches!(format.as_str(), "pcraft" | "psd" | "psb");
+    let mut template = (*doc).clone();
+    template.layers.clear();
+    template.timeline = None;
+    template.audio = None;
     let mut report = LayerExportReport::default();
     // Hidden layers never consumed a filename index; adjustments that pass the visibility
     // filter did. Keep those filenames stable while reporting both kinds of omission.
@@ -72,11 +92,14 @@ pub fn export_layers_report_with(s: &Session, p: &Value, mut write: impl FnMut(&
             report.skipped.push(SkippedExportLayer { layer: l.id.0, name: l.name.clone(), reason: "adjustment layer has no pixels of its own" });
             continue;
         }
-        let mut one = (*doc).clone();
+        let mut one = template.clone();
         let mut only = l.clone();
+        if flat_format {
+            strip_video_data(&mut only, 0);
+        }
         only.visible = true;
         only.clipped = false;
-        one.layers = vec![only];
+        one.layers.push(only);
         if trim {
             let mut bounds = Rect::EMPTY;
             let _ = photocraft_compose::render_bands(&one, one.bounds(), 0, |band| -> std::result::Result<(), ()> {

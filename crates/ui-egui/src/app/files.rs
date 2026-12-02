@@ -79,6 +79,7 @@ impl PhotocraftApp {
         slot: Option<usize>,
         order: Option<crate::jobs_ui::OpenOrder>,
     ) -> Result<Vec<String>, String> {
+        self.prune_closed_document_save_state();
         if let Some(r) = preset_files_ui::open(self, name, bytes) {
             return r.map(|()| Vec::new());
         }
@@ -208,6 +209,7 @@ impl PhotocraftApp {
     /// (a flat file): confirming the document's own file is recorded as a `file.save` step,
     /// which writes whichever file the action is played on, not as a Save As to a fixed path.
     pub(crate) fn save_dialog_flow(&mut self, path: Option<String>, choices: FormatChoices, plain_save: bool) -> Result<Value, String> {
+        self.prune_closed_document_save_state();
         if self.smart_svg.modal_open() {
             return Err("Answer Edit SVG Contents before starting a save".into());
         }
@@ -313,6 +315,7 @@ impl PhotocraftApp {
     /// Targa, DDS or JPEG answer in `choices` (a replayed or scripted Save of a flat file brings
     /// its own).
     pub(crate) fn save_in_place(&mut self, path: String, choices: FormatChoices) -> Result<Value, String> {
+        self.prune_closed_document_save_state();
         if self.save_options_open() {
             return Err(SAVE_OPTIONS_OPEN.into());
         }
@@ -332,6 +335,7 @@ impl PhotocraftApp {
     /// Options, unless `choices` answer them; the answer writes the file and is recorded as a
     /// plain `file.save` (#3531). Anything else is written straight back.
     pub(crate) fn save_flat_in_place(&mut self, path: String, choices: FormatChoices) -> Result<Value, String> {
+        self.prune_closed_document_save_state();
         if self.save_options_open() {
             return Err(SAVE_OPTIONS_OPEN.into());
         }
@@ -582,6 +586,7 @@ impl PhotocraftApp {
     /// `None` when the save went to a background job (#2017), which finishes it in
     /// [`jobs_ui::tick`].
     pub(crate) fn write_document(&mut self, path: String, settings: &ExportSettings, copy: bool) -> Result<Option<(String, Vec<String>)>, String> {
+        self.prune_closed_document_save_state();
         if self.background_jobs
             && let Some(save) = self.services.save_file.clone()
         {
@@ -763,6 +768,26 @@ impl PhotocraftApp {
         own == path && self.services.file_stamp.as_ref().and_then(|stamp| stamp(path)).is_some_and(|now| now != *then)
     }
 
+    /// Clear stale per-document save/export bookkeeping for closed documents and finished save workers.
+    pub(crate) fn prune_closed_document_save_state(&mut self) {
+        let open: Vec<DocId> = self.session.documents().iter().map(|d| d.doc.id).collect();
+        self.disk_stamps.retain(|id, _| open.contains(id));
+        self.save_dirs.retain(|id, _| open.contains(id));
+        if self.tiff_options.as_ref().is_some_and(|p| !open.contains(&p.doc)) {
+            self.tiff_options = None;
+        }
+        if self.targa_options.as_ref().is_some_and(|p| !open.contains(&p.doc)) {
+            self.targa_options = None;
+        }
+        if self.dds_options.as_ref().is_some_and(|p| !open.contains(&p.doc)) {
+            self.dds_options = None;
+        }
+        if self.jpeg_options.as_ref().is_some_and(|p| !open.contains(&p.doc)) {
+            self.jpeg_options = None;
+        }
+        self.jobs.saves.retain(|s| !(s.ended && s.state.finished()));
+    }
+
     /// TIFF, Targa, DDS or JPEG Options is waiting on an answer before a save is written.
     pub(crate) fn save_options_open(&self) -> bool {
         self.tiff_options.is_some() || self.targa_options.is_some() || self.dds_options.is_some() || self.jpeg_options.is_some()
@@ -786,10 +811,7 @@ impl PhotocraftApp {
             self.session.journal.push((record.into(), step));
         }
         match written {
-            Err(e) => {
-                self.ui.status = crate::i18n::fmt(tl!("Save failed: {error}"), &[("error", &e)]);
-                self.ui.status_error = true;
-            }
+            Err(e) => notices::error(self, crate::i18n::fmt(tl!("Save failed: {error}"), &[("error", &e)])),
             Ok(Some(_)) if !copy => crate::discard_ui::saved_document(self, ctx, doc),
             // A background save releases the close prompt when it finishes (`jobs_ui`).
             Ok(_) => {}

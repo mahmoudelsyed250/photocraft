@@ -12,31 +12,31 @@ use serde_json::{Value, json};
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
-/// Maximum dense RGBA staging pixels in one animated GIF frame. A GIF also keeps the
-/// quantised frame and palette while rendering, so the document canvas limit is not enough.
+/// Maximum dense RGBA staging pixels in one animated GIF frame.
 const MAX_GIF_FRAME_PIXELS: u64 = 64 << 20;
-/// Largest total an animated GIF render keeps staged before encoding: one index byte per pixel plus
-/// a 768-byte palette for every frame, the same 2 GiB bound as imported footage ([`MAX_FOOTAGE_BYTES`]).
-/// The per-frame cap alone lets `frames × pixels` reach terabytes (a 4000 × 4000 canvas over a
-/// 1,000,000-frame timeline). 1920 × 1080 holds about 2,145 frames and 4096 × 2160 about 242.
-/// This bounds the staged frames only (indices and palettes). It does not bound the encoder's output
-/// buffer (LZW data, roughly 1.3-1.5 times the raw size, growing by doubling) or the per-frame
-/// transients (RGBA f32, 16 bytes per pixel), so it is not a bound on peak memory.
-const MAX_GIF_STAGED_BYTES: u64 = MAX_FOOTAGE_BYTES;
 /// The GIF format stores each side as 16 bits.
 const MAX_GIF_SIDE: u64 = 65_535;
 
-/// Reject a GIF render whose canvas or frames-times-canvas staging would be unreasonable, before any
-/// frame is rendered. All sums are checked in `u64`.
-pub(crate) fn check_gif_budget(w: u64, h: u64, frames: u64) -> std::result::Result<(), String> {
-    if w > MAX_GIF_SIDE || h > MAX_GIF_SIDE {
-        return Err(format!("{w} × {h} is too large to render as an animated GIF (the GIF format allows {MAX_GIF_SIDE} pixels per side)"));
+/// Reject a single GIF frame whose dimensions exceed GIF89a 16-bit bounds or per-frame pixel
+/// limits. Streaming writes one frame at a time directly to disk, so total sequence size is not
+/// capped by an in-memory staging ceiling.
+pub(crate) fn check_gif_frame_limits(w: u64, h: u64) -> std::result::Result<(), String> {
+    if w == 0 || h == 0 || w > MAX_GIF_SIDE || h > MAX_GIF_SIDE {
+        return Err(format!("{w} × {h} is too large to render as an animated GIF (the GIF format allows 1..={MAX_GIF_SIDE} pixels per side)"));
     }
-    let pixels = w.checked_mul(h).filter(|p| *p <= MAX_GIF_FRAME_PIXELS);
-    let Some(pixels) = pixels else {
+    if w.checked_mul(h).is_none_or(|p| p > MAX_GIF_FRAME_PIXELS) {
         return Err(format!("{w} × {h} is too large to render as an animated GIF (limit {MAX_GIF_FRAME_PIXELS} pixels per frame)"));
-    };
-    let per_frame = pixels + 768;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+const MAX_GIF_STAGED_BYTES: u64 = MAX_FOOTAGE_BYTES;
+
+#[cfg(test)]
+pub(crate) fn check_gif_budget(w: u64, h: u64, frames: u64) -> std::result::Result<(), String> {
+    check_gif_frame_limits(w, h)?;
+    let per_frame = w * h + 768;
     if frames.checked_mul(per_frame).is_none_or(|total| total > MAX_GIF_STAGED_BYTES) {
         return Err(format!(
             "{frames} frames of {w} × {h} are too large to render as an animated GIF (limit {} MiB staged in total); shorten the timeline or reduce the canvas",
@@ -44,6 +44,128 @@ pub(crate) fn check_gif_budget(w: u64, h: u64, frames: u64) -> std::result::Resu
         ));
     }
     Ok(())
+}
+
+/// One LZW-compressed GIF frame ready to write to a [`StreamingGifEncoder`].
+pub(crate) struct EncodedGifFrame {
+    palette: Vec<[u8; 3]>,
+    bits: u8,
+    transparent: Option<u8>,
+    lzw: Vec<u8>,
+}
+
+/// Quantized indices and local palette compressed with GIF LZW so the caller can drop all raw
+/// RGBA / index buffers before moving to the next frame.
+pub(crate) fn encode_gif_frame_lzw(frame: photocraft_codecs::web::GifFrame, w: usize, h: usize) -> Result<EncodedGifFrame> {
+    let expected = w.checked_mul(h).ok_or_else(|| EngineError::Other("GIF frame size overflow".into()))?;
+    if frame.palette.is_empty()
+        || frame.palette.len() > 256
+        || frame.indices.len() != expected
+        || frame.indices.iter().any(|&i| usize::from(i) >= frame.palette.len())
+    {
+        return Err(EngineError::Other("invalid GIF frame palette or index buffer".into()));
+    }
+    let bits = (1..=8u8).find(|b| (1usize << b) >= frame.palette.len()).unwrap_or(8);
+    let lzw = photocraft_codecs::web::lzw_encode(&frame.indices, bits.max(2));
+    Ok(EncodedGifFrame { palette: frame.palette, bits, transparent: frame.transparent, lzw })
+}
+
+/// Incremental GIF89a writer emitting one local-palette frame at a time straight to a sink.
+pub(crate) struct StreamingGifEncoder<W: std::io::Write> {
+    writer: W,
+    width: u16,
+    height: u16,
+    frames_written: usize,
+}
+
+impl<W: std::io::Write> StreamingGifEncoder<W> {
+    pub(crate) fn new(mut writer: W, width: u32, height: u32, loop_forever: bool) -> Result<Self> {
+        check_gif_frame_limits(u64::from(width), u64::from(height)).map_err(EngineError::Other)?;
+        let (w16, h16) = (width as u16, height as u16);
+        let io_err = |e: std::io::Error| EngineError::Other(format!("write GIF header: {e}"));
+        writer.write_all(b"GIF89a").map_err(io_err)?;
+        writer.write_all(&w16.to_le_bytes()).map_err(io_err)?;
+        writer.write_all(&h16.to_le_bytes()).map_err(io_err)?;
+        // No global colour table; 8-bit colour resolution.
+        writer.write_all(&[0x70, 0, 0]).map_err(io_err)?;
+        if loop_forever {
+            writer.write_all(&[0x21, 0xFF, 0x0B]).map_err(io_err)?;
+            writer.write_all(b"NETSCAPE2.0").map_err(io_err)?;
+            writer.write_all(&[0x03, 0x01, 0x00, 0x00, 0x00]).map_err(io_err)?;
+        }
+        Ok(Self { writer, width: w16, height: h16, frames_written: 0 })
+    }
+
+    pub(crate) fn write_encoded_frame(&mut self, frame: &EncodedGifFrame, delay_cs: u16) -> Result<()> {
+        let io_err = |e: std::io::Error| EngineError::Other(format!("write GIF frame: {e}"));
+        let packed = if frame.transparent.is_some() { 0x09 } else { 0x04 };
+        self.writer.write_all(&[0x21, 0xF9, 0x04, packed]).map_err(io_err)?;
+        self.writer.write_all(&delay_cs.to_le_bytes()).map_err(io_err)?;
+        self.writer.write_all(&[frame.transparent.unwrap_or(0), 0]).map_err(io_err)?;
+        self.writer.write_all(&[0x2C, 0, 0, 0, 0]).map_err(io_err)?;
+        self.writer.write_all(&self.width.to_le_bytes()).map_err(io_err)?;
+        self.writer.write_all(&self.height.to_le_bytes()).map_err(io_err)?;
+        self.writer.write_all(&[0x80 | (frame.bits - 1)]).map_err(io_err)?;
+        for i in 0..(1usize << frame.bits) {
+            let rgb = frame.palette.get(i).copied().unwrap_or([0, 0, 0]);
+            self.writer.write_all(&rgb).map_err(io_err)?;
+        }
+        self.writer.write_all(&[frame.bits.max(2)]).map_err(io_err)?;
+        for chunk in frame.lzw.chunks(255) {
+            self.writer.write_all(&[chunk.len() as u8]).map_err(io_err)?;
+            self.writer.write_all(chunk).map_err(io_err)?;
+        }
+        self.writer.write_all(&[0]).map_err(io_err)?;
+        self.frames_written += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<W> {
+        if self.frames_written == 0 {
+            return Err(EngineError::Other("an animated GIF needs at least one frame".into()));
+        }
+        let io_err = |e: std::io::Error| EngineError::Other(format!("finish GIF: {e}"));
+        self.writer.write_all(&[0x3B]).map_err(io_err)?;
+        self.writer.flush().map_err(io_err)?;
+        Ok(self.writer)
+    }
+}
+
+/// Stream an animated GIF directly to `path` one frame at a time without buffering all frames.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stream_gif_to_file<F>(path: &str, width: u32, height: u32, loop_forever: bool, emit: F) -> Result<()>
+where
+    F: FnOnce(&mut StreamingGifEncoder<std::io::BufWriter<std::fs::File>>) -> Result<()>,
+{
+    let out_path = std::path::Path::new(path);
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", parent.display())))?;
+    }
+    let file = std::fs::File::create(out_path).map_err(|e| EngineError::Other(format!("create `{path}`: {e}")))?;
+    let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut enc = match StreamingGifEncoder::new(writer, width, height, loop_forever) {
+        Ok(enc) => enc,
+        Err(e) => {
+            let _ = std::fs::remove_file(out_path);
+            return Err(e);
+        }
+    };
+    if let Err(e) = emit(&mut enc).and_then(|()| enc.finish().map(|_| ())) {
+        let _ = std::fs::remove_file(out_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn stream_gif_to_file<F>(path: &str, width: u32, height: u32, loop_forever: bool, emit: F) -> Result<()>
+where
+    F: FnOnce(&mut StreamingGifEncoder<Vec<u8>>) -> Result<()>,
+{
+    let mut enc = StreamingGifEncoder::new(Vec::new(), width, height, loop_forever)?;
+    emit(&mut enc)?;
+    let bytes = enc.finish()?;
+    crate::file_cmds::write_file(path, &bytes)
 }
 
 /// Set every video layer's displayed content to its frame at the playhead.
@@ -941,20 +1063,15 @@ pub(crate) fn safe_stem(name: &str) -> String {
 /// sequence (`{dir}/{stem}_NNNN.{format}`). Clean-room; no proprietary codec.
 fn render_video(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = p.get("dir").and_then(Value::as_str).ok_or_else(|| EngineError::BadParams { cmd: "file.export.renderVideo".into(), msg: "need `dir`".into() })?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if p.get("format").and_then(Value::as_str).unwrap_or("png").eq_ignore_ascii_case("gif") {
+        return render_video_gif_to_disk(s, dir);
+    }
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("mkdir `{dir}`: {e}")))?;
     render_video_with(s, p, |name, bytes| crate::file_cmds::write_file(&format!("{dir}/{name}"), bytes), |_, _| true)
 }
 
-/// Render through a caller-owned writer. The writer receives one filename, never an ambient
-/// directory. Returning false from progress stops at a frame boundary; the caller owns cleanup.
-pub fn render_video_with(
-    s: &Session,
-    p: &Value,
-    mut write: impl FnMut(&str, &[u8]) -> Result<()>,
-    mut progress: impl FnMut(usize, usize) -> bool,
-) -> Result<Value> {
-    let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
-    let format = p.get("format").and_then(Value::as_str).unwrap_or("png");
+fn prepare_render_video(s: &Session) -> Result<(Document, usize, f32, String)> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let mut base = (*st.doc).clone();
     store(&mut base);
@@ -967,38 +1084,128 @@ pub fn render_video_with(
     // valid timelines, so only an unusable loaded rate falls back to 30.
     let fps = base.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
     let stem = safe_stem(&base.name);
-    let fmt = base.pixel_format();
-    let bounds = base.bounds();
+    Ok((base, frames, fps, stem))
+}
+
+fn render_gif_frames<W: std::io::Write>(
+    doc: &mut Document,
+    frames: usize,
+    fps: f32,
+    enc: &mut StreamingGifEncoder<W>,
+    progress: &mut impl FnMut(usize, usize) -> bool,
+) -> Result<()> {
+    let fmt = doc.pixel_format();
+    let bounds = doc.bounds();
     let (w, h) = (bounds.width() as usize, bounds.height() as usize);
+    let delay = (100.0 / fps).round().clamp(1.0, 65535.0) as u16;
+    let mut last: Option<(u64, EncodedGifFrame)> = None;
+    for f in 0..frames {
+        let stamp = doc.content_stamp(f);
+        if let Some((prev_stamp, prev)) = &last
+            && *prev_stamp == stamp
+        {
+            enc.write_encoded_frame(prev, delay)?;
+        } else {
+            if let Some(t) = &mut doc.timeline {
+                t.current = f;
+            }
+            sync(doc);
+            let surf = crate::file_cmds::flattened(doc, fmt);
+            let mut px = vec![[0.0f32; 4]; w * h];
+            surf.read_rgba_into(bounds, &mut px);
+            drop(surf);
+            let encoded = encode_gif_frame_lzw(gif_frame(px, w, delay)?, w, h)?;
+            enc.write_encoded_frame(&encoded, delay)?;
+            last = Some((stamp, encoded));
+        }
+        // The final report follows encoding/writing, so total means the output exists.
+        if !progress((f + 1).min(frames.saturating_sub(1)), frames) {
+            return Err(EngineError::Other("render cancelled".into()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_video_gif_to_disk(s: &Session, dir: &str) -> Result<Value> {
+    let (mut doc, frames, fps, stem) = prepare_render_video(s)?;
+    let bounds = doc.bounds();
+    let (w, h) = (bounds.width(), bounds.height());
+    check_gif_frame_limits(u64::from(w), u64::from(h)).map_err(EngineError::Other)?;
+    let name = format!("{stem}.gif");
+    let path = format!("{dir}/{name}");
+    stream_gif_to_file(&path, w, h, true, |enc| render_gif_frames(&mut doc, frames, fps, enc, &mut |_, _| true))?;
+    Ok(json!({"frames": frames, "file": path}))
+}
+
+struct VideoSeqTarget<'a> {
+    stem: &'a str,
+    dir: &'a str,
+    format: &'a str,
+}
+
+fn render_video_sequence(
+    s: &Session,
+    mut doc: Document,
+    frames: usize,
+    target: VideoSeqTarget<'_>,
+    write: &mut impl FnMut(&str, &[u8]) -> Result<()>,
+    progress: &mut impl FnMut(usize, usize) -> bool,
+) -> Result<Value> {
+    // PSD / PSB frames would embed the files linked smart objects name: not for a restricted session.
+    let mut opts = photocraft_io::ExportOptions { read_linked_files: s.authorize.is_none(), ..Default::default() };
+    if target.format.eq_ignore_ascii_case("png") {
+        opts.encode.png_compression = photocraft_codecs::PngCompression::Fast;
+    }
+    let mut last: Option<(u64, Vec<u8>)> = None;
+    for f in 0..frames {
+        let path = format!("{}_{f:04}.{}", target.stem, target.format);
+        let stamp = doc.content_stamp(f);
+        if let Some((prev_stamp, prev_bytes)) = &last
+            && *prev_stamp == stamp
+        {
+            write(&path, prev_bytes)?;
+        } else {
+            if let Some(t) = &mut doc.timeline {
+                t.current = f;
+            }
+            sync(&mut doc);
+            let bytes = photocraft_io::export(&doc, target.format, &opts).map(|r| r.bytes).map_err(|e| EngineError::Other(format!("render frame {f}: {e}")))?;
+            write(&path, &bytes)?;
+            last = Some((stamp, bytes));
+        }
+        if !progress(f + 1, frames) {
+            return Err(EngineError::Other("render cancelled".into()));
+        }
+    }
+    Ok(json!({"frames": frames, "dir": target.dir}))
+}
+
+/// Render through a caller-owned writer. The writer receives one filename, never an ambient
+/// directory. Returning false from progress stops at a frame boundary; the caller owns cleanup.
+pub fn render_video_with(
+    s: &Session,
+    p: &Value,
+    mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+    mut progress: impl FnMut(usize, usize) -> bool,
+) -> Result<Value> {
+    let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
+    let format = p.get("format").and_then(Value::as_str).unwrap_or("png");
+    let (mut doc, frames, fps, stem) = prepare_render_video(s)?;
 
     let cancelled = || EngineError::Other("render cancelled".into());
     if !progress(0, frames) {
         return Err(cancelled());
     }
 
-    // Animated GIF: one file, every frame quantised to its own palette.
+    // Animated GIF: one file, every frame quantised to its own palette, encoded one frame at a time.
     if format.eq_ignore_ascii_case("gif") {
-        // Each frame is staged as f32 RGBA and every encoded frame is kept until the file is written;
-        // reject over-budget sizes before an infallible allocation can abort the process.
-        check_gif_budget(w as u64, h as u64, frames as u64).map_err(EngineError::Other)?;
-        let delay = (100.0 / fps).round().clamp(1.0, 65535.0) as u16;
-        let mut gframes = Vec::with_capacity(frames);
-        for f in 0..frames {
-            let mut doc = base.clone();
-            if let Some(t) = &mut doc.timeline {
-                t.current = f;
-            }
-            sync(&mut doc);
-            let surf = crate::file_cmds::flattened(&doc, fmt);
-            let mut px = vec![[0.0f32; 4]; w * h];
-            surf.read_rgba_into(bounds, &mut px);
-            gframes.push(gif_frame(px, w, delay)?);
-            // The final report follows encoding/writing, so total means the output exists.
-            if !progress((f + 1).min(frames.saturating_sub(1)), frames) {
-                return Err(cancelled());
-            }
-        }
-        let gif = photocraft_codecs::web::encode_gif_animated(w as u32, h as u32, &gframes, true).map_err(|e| EngineError::Other(e.to_string()))?;
+        let bounds = doc.bounds();
+        let (w, h) = (bounds.width(), bounds.height());
+        check_gif_frame_limits(u64::from(w), u64::from(h)).map_err(EngineError::Other)?;
+        let mut enc = StreamingGifEncoder::new(Vec::new(), w, h, true)?;
+        render_gif_frames(&mut doc, frames, fps, &mut enc, &mut progress)?;
+        let gif = enc.finish()?;
         let name = format!("{stem}.gif");
         write(&name, &gif)?;
         if !progress(frames, frames) {
@@ -1008,25 +1215,7 @@ pub fn render_video_with(
         return Ok(json!({"frames": frames, "file": path}));
     }
 
-    // Image sequence.
-    // PSD / PSB frames would embed the files linked smart objects name: not for a restricted session.
-    let opts = photocraft_io::ExportOptions { read_linked_files: s.authorize.is_none(), ..Default::default() };
-    let mut files = Vec::new();
-    for f in 0..frames {
-        let mut doc = base.clone();
-        if let Some(t) = &mut doc.timeline {
-            t.current = f;
-        }
-        sync(&mut doc);
-        let path = format!("{stem}_{f:04}.{format}");
-        let bytes = photocraft_io::export(&doc, format, &opts).map(|r| r.bytes).map_err(|e| EngineError::Other(format!("render frame {f}: {e}")))?;
-        write(&path, &bytes)?;
-        files.push(path);
-        if !progress(f + 1, frames) {
-            return Err(cancelled());
-        }
-    }
-    Ok(json!({"frames": files.len(), "dir": dir}))
+    render_video_sequence(s, doc, frames, VideoSeqTarget { stem: &stem, dir, format }, &mut write, &mut progress)
 }
 
 /// One animated GIF frame from straight RGBA pixels, as Save for Web's GIF does (#3061): pixels

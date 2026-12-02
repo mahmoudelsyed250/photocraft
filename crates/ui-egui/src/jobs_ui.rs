@@ -388,6 +388,7 @@ pub fn start_save(
     save: SaveFileFn,
     automation: bool,
 ) -> Result<Option<(String, Vec<String>)>, String> {
+    app.prune_closed_document_save_state();
     let st = app.session.active().ok_or("no document")?;
     if let Some(j) = app.session.job_on(st.doc.id) {
         // The engine's wording for a command refused while a job runs.
@@ -780,6 +781,7 @@ pub(crate) fn after_open(
 ) -> Result<(), String> {
     let index = app.session.documents().iter().position(|st| st.doc.id == document).ok_or("the opened document is missing")?;
     app.session.set_active(index);
+    app.prune_closed_document_save_state();
     if let Some(p) = path {
         app.opened_from(p);
     }

@@ -566,6 +566,9 @@ pub struct TimelineUi {
     /// Default Playblast output scale (`0.25`, `0.5`, or `1.0`).
     #[serde(default = "default_playblast_scale")]
     pub playblast_scale: f32,
+    /// Export Playblast with transparent background (hiding opaque Background layer on export).
+    #[serde(default)]
+    pub playblast_transparent_bg: bool,
     /// Live mouse-drag delta on the Audio Slip Ribbon `(start_x, delta_frames)`.
     #[serde(default, skip)]
     pub audio_slip_drag: Option<(f32, i32)>,
@@ -679,6 +682,7 @@ impl Default for TimelineUi {
             audio_slip_open: false,
             audio_scrub_enabled: true,
             playblast_scale: 1.0,
+            playblast_transparent_bg: false,
             audio_slip_drag: None,
             play_anchor_time: 0.0,
             play_anchor_frame: 0,
@@ -2753,6 +2757,7 @@ struct TimelineFrameCollect {
     toggle_camera_edit_on_canvas: bool,
     playblast_format: Option<&'static str>,
     playblast_scale_set: Option<f32>,
+    playblast_transparent_bg_set: Option<bool>,
     clear_playback_cache: bool,
     anim_tools: crate::panels::timeline_anim_tools::AnimToolsCollect,
     anim_3b: crate::panels::timeline_anim_3b::Anim3bCollect,
@@ -2876,6 +2881,10 @@ fn timeline_settings_menu(
                 }
             }
         });
+        let mut transparent_bg = app.ui.timeline.playblast_transparent_bg;
+        if ui.checkbox(&mut transparent_bg, tl!("Transparent Background")).changed() {
+            collected.playblast_transparent_bg_set = Some(transparent_bg);
+        }
         if ui.button(tl!("Export Playblast (Animated GIF)...")).clicked() {
             collected.stop_play = true;
             collected.playblast_format = Some("gif");
@@ -3317,24 +3326,46 @@ fn start_audio_import_dialog(app: &mut PhotocraftApp) {
     }
 }
 
+fn run_playblast_export(
+    app: &mut PhotocraftApp,
+    doc_id: Option<photocraft_doc::DocId>,
+    target: &str,
+    fmt: &'static str,
+    scale: f32,
+    transparent_bg: bool,
+) -> Result<Value, String> {
+    let params = json!({
+        "path": target,
+        "format": fmt,
+        "scale": scale,
+        "transparentBackground": transparent_bg,
+    });
+    let r = match doc_id {
+        Some(id) => app.with_document(id, |app| app.run("file.export.playblast", params)),
+        None => app.run("file.export.playblast", params),
+    }?;
+    let frames = r["frames"].as_u64().unwrap_or(0);
+    let out_path = r["path"].as_str().unwrap_or(target);
+    app.ui.status = format!("Exported playblast ({frames} frames) to {out_path}");
+    app.ui.status_error = false;
+    Ok(r)
+}
+
 fn start_playblast_dialog(app: &mut PhotocraftApp, fmt: &'static str) {
     let scale = app.ui.timeline.playblast_scale.clamp(0.25, 1.0);
-    let stem = app.session.active().map_or("playblast", |st| st.doc.name.as_str());
-    let req = if fmt == "gif" {
-        FileDialogRequest::Save { suggested: format!("{stem}_playblast.gif") }
+    let transparent_bg = app.ui.timeline.playblast_transparent_bg;
+    let doc_id = app.session.active().map(|st| st.doc.id);
+    let raw_name = app.session.active().map_or("playblast", |st| st.doc.name.as_str());
+    let stem = std::path::Path::new(raw_name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("playblast").to_string();
+    let res = if fmt == "gif" {
+        app.pick_export(&format!("{stem}_playblast.gif"), move |app, path| run_playblast_export(app, doc_id, &path, fmt, scale, transparent_bg))
     } else {
-        let initial_dir = crate::file_dialog::last_used_dir(&app.ui.recent_files);
-        FileDialogRequest::Folder { initial_dir }
+        app.ask_folder(move |app, dir| run_playblast_export(app, doc_id, &dir, fmt, scale, transparent_bg))
     };
-    let res = app.ask_file(req, move |app, answer| match answer {
-        FileDialogAnswer::SaveTo(path) => app.run("file.export.playblast", json!({ "path": path, "format": fmt, "scale": scale })),
-        FileDialogAnswer::FolderTo(dir) => app.run("file.export.playblast", json!({ "path": dir, "format": fmt, "scale": scale })),
-        _ => Err("playblast requires a local output path".into()),
-    });
     if let Err(e) = res
         && e != crate::file_dialog::CANCELLED
     {
-        app.ui.status = e;
+        crate::notices::error(app, e);
     }
 }
 
@@ -3396,6 +3427,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     }
     if let Some(s) = c.playblast_scale_set {
         app.ui.timeline.playblast_scale = s.clamp(0.1, 1.0);
+    }
+    if let Some(tr) = c.playblast_transparent_bg_set {
+        app.ui.timeline.playblast_transparent_bg = tr;
     }
     if let Some(in_frames) = c.set_audio_in_frames {
         app.ui.timeline.audio_waveform_in_frames = in_frames;

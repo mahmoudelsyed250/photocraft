@@ -1391,11 +1391,22 @@ fn collect_layer_videos(layers: &[Layer], out: &mut Vec<(String, Option<photocra
     }
 }
 
+fn normalize_restored_timeline(tl: &mut photocraft_doc::Timeline) {
+    tl.duration = tl.duration.max(1);
+    tl.current = tl.current.min(tl.duration - 1);
+    tl.work_start = tl.work_start.min(tl.duration - 1);
+    tl.work_end = tl.work_end.clamp(tl.work_start + 1, tl.duration);
+    if !tl.fps.is_finite() || tl.fps <= 0.0 {
+        tl.fps = 12.0;
+    }
+}
+
 fn apply_layer_videos(
     layers: &mut [Layer],
     videos: &[(String, Option<photocraft_doc::VideoData>)],
     idx: &mut usize,
     by_order: bool,
+    current: usize,
     depth: usize,
 ) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
@@ -1409,11 +1420,24 @@ fn apply_layer_videos(
         } else {
             videos.iter().find(|(n, v)| n == &l.name && v.is_some()).and_then(|(_, v)| v.clone())
         };
-        if matched.is_some() {
-            l.video = matched;
+        if let Some(video) = matched {
+            if let LayerContent::Raster(s) = &mut l.content
+                && s.content_bounds().is_empty()
+            {
+                let at = current.min(video.len().saturating_sub(1));
+                let frame = if video.show_altered || video.original_frames.is_none() {
+                    video.frame(at)
+                } else {
+                    video.original_frames.as_ref().and_then(|f| f.get(at))
+                };
+                if let Some(surface) = frame {
+                    *s = surface.clone();
+                }
+            }
+            l.video = Some(video);
         }
         if let LayerContent::Group(g) = &mut l.content {
-            apply_layer_videos(&mut g.children, videos, idx, by_order, depth + 1);
+            apply_layer_videos(&mut g.children, videos, idx, by_order, current, depth + 1);
         }
     }
 }
@@ -1429,7 +1453,11 @@ fn finish_import(mut doc: Document, mut cx: Ctx<'_>, ctl: &photocraft_raster::In
         match photocraft_format::load_from_bytes(anim_bytes) {
             Ok(anim_doc) => {
                 doc.timeline = anim_doc.timeline;
+                if let Some(tl) = &mut doc.timeline {
+                    normalize_restored_timeline(tl);
+                }
                 doc.audio = anim_doc.audio;
+                let current = doc.timeline.as_ref().map_or(0, |tl| tl.current);
                 let mut src_videos = Vec::new();
                 collect_layer_videos(&anim_doc.layers, &mut src_videos, 0);
                 let mut dst_count = 0usize;
@@ -1446,12 +1474,12 @@ fn finish_import(mut doc: Document, mut cx: Ctx<'_>, ctl: &photocraft_raster::In
                 }
                 count_layers(&doc.layers, &mut dst_count, 0);
                 let mut idx = 0usize;
-                apply_layer_videos(&mut doc.layers, &src_videos, &mut idx, dst_count == src_videos.len(), 0);
+                apply_layer_videos(&mut doc.layers, &src_videos, &mut idx, dst_count == src_videos.len(), current, 0);
             }
             Err(e) => cx.warn(format!("could not restore PhotoCraft animation data from PSD: {e}")),
         }
-        doc.metadata.psd_global_blocks.retain(|(_, k, _)| k != b"pcAn");
     }
+    doc.metadata.psd_global_blocks.retain(|(_, k, _)| k != b"pcAn");
     if ctl.cancelled() {
         return None;
     }

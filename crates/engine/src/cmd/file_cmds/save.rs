@@ -48,6 +48,8 @@ pub(crate) struct SaveOpts {
     /// File Handling › Save Full-Size Composite in .pcraft Files, off by default). The save may
     /// omit it; check the manifest's `full_composite` member.
     pub pcraft_full_composite: bool,
+    /// PNG zlib effort override (e.g. `Fast` for multi-layer/frame batch exports).
+    pub png_compression: Option<photocraft_codecs::PngCompression>,
 }
 
 impl Default for SaveOpts {
@@ -67,6 +69,7 @@ impl Default for SaveOpts {
             image_previews: true,
             psd_maximize_compatibility: true,
             pcraft_full_composite: false,
+            png_compression: None,
         }
     }
 }
@@ -96,6 +99,7 @@ impl SaveOpts {
             image_previews: file_handling.image_previews != crate::prefs::Ask::Never,
             psd_maximize_compatibility: maximize_compatibility_param(p, cmd)?.unwrap_or(file_handling.maximize_psd_compatibility != crate::prefs::Ask::Never),
             pcraft_full_composite: pcraft_full_composite_param(p, cmd)?.unwrap_or(file_handling.pcraft_full_composite),
+            png_compression: None,
         })
     }
 
@@ -269,6 +273,9 @@ pub(crate) fn encode(doc: &Document, path: &str, save: impl Into<SaveOpts>) -> R
     }
     opts.encode.tiff_pyramid = save.tiff_pyramid;
     opts.encode.dds = save.dds;
+    if let Some(c) = save.png_compression {
+        opts.encode.png_compression = c;
+    }
     if let Some(q) = save.quality {
         let q = jpeg_quality(q);
         opts.encode.jpeg_quality = q;

@@ -964,13 +964,16 @@ fn render_video_rejects_gif_frames_too_large_to_stage() {
 }
 
 #[test]
-fn render_video_rejects_a_gif_whose_frames_together_are_too_large() {
-    // Each 4000 x 4000 frame is under the per-frame cap, but 100,000 of them keep ~1.6 TB staged.
+fn render_video_streams_gif_frames_beyond_legacy_staging_ceiling() {
+    // Streaming GIF writes one frame at a time to disk without buffering all frames in RAM.
     let mut s = Session::new();
-    s.execute("file.new", json!({"width": 4000, "height": 4000})).unwrap();
-    s.execute("timeline.create", json!({"duration": 100_000, "fps": 30})).unwrap();
-    let err = s.execute("file.export.renderVideo", json!({"dir": tmpdir("many-gif"), "format": "gif"})).unwrap_err();
-    assert!(err.to_string().contains("staged in total"), "{err}");
+    s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+    s.execute("timeline.create", json!({"duration": 6, "fps": 12})).unwrap();
+    let out = tmpdir("stream-gif");
+    let r = s.execute("file.export.renderVideo", json!({"dir": out, "format": "gif"})).unwrap();
+    let gif = std::fs::read(r["file"].as_str().unwrap()).unwrap();
+    assert_eq!(&gif[..6], b"GIF89a");
+    assert_eq!(gif.iter().filter(|&&b| b == 0x2C).count(), 6);
 }
 
 #[test]

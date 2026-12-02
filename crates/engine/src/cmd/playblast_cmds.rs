@@ -1,9 +1,6 @@
 //! Fast animation preview export (`file.export.playblast`): composites frames across a requested
-//! range at configurable scale (`0.1..=1.0`), reusing composited buffers via `Document::content_stamp`
-//! across held cels so repeated drawings are never composited twice.
-
-use std::collections::HashMap;
-use std::sync::Arc;
+//! range at configurable scale (`0.1..=1.0`), streaming GIF frames one at a time directly to disk
+//! and reusing the previous frame's encoded result across consecutive held cels.
 
 use serde_json::{Value, json};
 
@@ -11,7 +8,6 @@ use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
-const MAX_PLAYBLAST_BUDGET_BYTES: u64 = 512 << 20;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -76,6 +72,24 @@ fn use_camera_param(cmd: &str, p: &Value) -> Result<bool> {
     }
 }
 
+fn transparent_bg_param(cmd: &str, p: &Value) -> Result<bool> {
+    match p.get("transparentBackground") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(bad(cmd, format!("`transparentBackground` must be a boolean, got {v}"))),
+    }
+}
+
+/// Hides a locked white/opaque Background layer on an export snapshot when transparent output is requested.
+fn hide_background_layer(doc: &mut photocraft_doc::Document) {
+    if let Some(id) = doc.layers.first().map(|l| l.id)
+        && doc.is_background(id)
+        && let Some(bottom) = doc.layers.first_mut()
+    {
+        bottom.visible = false;
+    }
+}
+
 fn render_playblast_frame(base: &photocraft_doc::Document, frame: usize, out_w: u32, out_h: u32, use_camera: bool) -> photocraft_compose::Buffer {
     let resolved = base.frame_at(frame);
     let cam_pose = if use_camera {
@@ -102,14 +116,19 @@ fn render_playblast_frame(base: &photocraft_doc::Document, frame: usize, out_w: 
     photocraft_compose::camera::apply_camera_to_buffer(&src, doc.size, pose, out_w, out_h)
 }
 
-fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: PlayblastFormat) -> Result<Vec<u8>> {
-    use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: PlayblastFormat, transparent_bg: bool) -> Result<Vec<u8>> {
+    use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image, PngCompression};
     match fmt {
-        PlayblastFormat::Png | PlayblastFormat::Webp => {
-            let rgba = buf.to_rgba8();
+        PlayblastFormat::Png => {
+            let rgba = if transparent_bg { buf.to_rgba8() } else { buf.over_background([1.0, 1.0, 1.0]).to_rgba8() };
             let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba.pixels).map_err(|e| EngineError::Other(e.to_string()))?;
-            let codec_fmt = if fmt == PlayblastFormat::Png { Format::Png } else { Format::WebP };
-            photocraft_codecs::encode(&img, codec_fmt, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
+            let opts = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
+            photocraft_codecs::encode(&img, Format::Png, &opts).map_err(|e| EngineError::Other(e.to_string()))
+        }
+        PlayblastFormat::Webp => {
+            let rgba = if transparent_bg { buf.to_rgba8() } else { buf.over_background([1.0, 1.0, 1.0]).to_rgba8() };
+            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba.pixels).map_err(|e| EngineError::Other(e.to_string()))?;
+            photocraft_codecs::encode(&img, Format::WebP, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
         }
         PlayblastFormat::Jpg => {
             let opaque = buf.over_background([1.0, 1.0, 1.0]).to_rgba8();
@@ -122,6 +141,80 @@ fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: Pla
         }
         PlayblastFormat::Gif => Err(EngineError::Other("internal GIF dispatch error".into())),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_playblast_gif(
+    base: &photocraft_doc::Document,
+    path: &str,
+    from: usize,
+    to: usize,
+    out_w: u32,
+    out_h: u32,
+    fps: f32,
+    use_camera: bool,
+    transparent_bg: bool,
+) -> Result<usize> {
+    crate::video_cmds::check_gif_frame_limits(u64::from(out_w), u64::from(out_h)).map_err(EngineError::Other)?;
+    let delay = (100.0 / fps).round().clamp(1.0, 65535.0) as u16;
+    let mut unique_rendered = 0usize;
+    crate::video_cmds::stream_gif_to_file(path, out_w, out_h, true, |enc| {
+        let mut last: Option<(u64, crate::video_cmds::EncodedGifFrame)> = None;
+        for f in from..=to {
+            let stamp = base.content_stamp(f);
+            if let Some((prev_stamp, prev)) = &last
+                && *prev_stamp == stamp
+            {
+                enc.write_encoded_frame(prev, delay)?;
+                continue;
+            }
+            let buf = render_playblast_frame(base, f, out_w, out_h, use_camera);
+            unique_rendered += 1;
+            let px = if transparent_bg { buf.into_px() } else { buf.over_background([1.0, 1.0, 1.0]).into_px() };
+            let gf = crate::video_cmds::gif_frame(px, out_w as usize, delay)?;
+            let encoded = crate::video_cmds::encode_gif_frame_lzw(gf, out_w as usize, out_h as usize)?;
+            enc.write_encoded_frame(&encoded, delay)?;
+            last = Some((stamp, encoded));
+        }
+        Ok(())
+    })?;
+    Ok(unique_rendered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_playblast_sequence(
+    base: &photocraft_doc::Document,
+    path: &str,
+    fmt: PlayblastFormat,
+    from: usize,
+    to: usize,
+    out_w: u32,
+    out_h: u32,
+    use_camera: bool,
+    transparent_bg: bool,
+) -> Result<usize> {
+    std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("mkdir `{path}`: {e}")))?;
+    let stem = crate::video_cmds::safe_stem(&base.name);
+    let ext = fmt.ext();
+    let mut unique_rendered = 0usize;
+    let mut last: Option<(u64, Vec<u8>)> = None;
+    for f in from..=to {
+        let stamp = base.content_stamp(f);
+        let file_path = format!("{path}/{stem}_{f:04}.{ext}");
+        if let Some((prev_stamp, prev_bytes)) = &last
+            && *prev_stamp == stamp
+        {
+            crate::file_cmds::write_file(&file_path, prev_bytes)?;
+            continue;
+        }
+        let buf = render_playblast_frame(base, f, out_w, out_h, use_camera);
+        let bytes = encode_frame_bytes(&buf, out_w, out_h, fmt, transparent_bg)?;
+        drop(buf);
+        unique_rendered += 1;
+        crate::file_cmds::write_file(&file_path, &bytes)?;
+        last = Some((stamp, bytes));
+    }
+    Ok(unique_rendered)
 }
 
 fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
@@ -137,9 +230,13 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     let fmt = PlayblastFormat::parse(fmt_str).ok_or_else(|| bad(CMD, format!("unsupported playblast `format`: `{fmt_str}`")))?;
     let scale = scale_param(CMD, p)?;
     let use_camera = use_camera_param(CMD, p)?;
+    let transparent_bg = transparent_bg_param(CMD, p)?;
 
     let st = s.active().ok_or(EngineError::NoDocument)?;
-    let base = crate::video_cmds::snapshot_for_write(&st.doc);
+    let mut base = crate::video_cmds::snapshot_for_write(&st.doc);
+    if transparent_bg {
+        hide_background_layer(&mut base);
+    }
     let duration = base.timeline.as_ref().map_or(1, |t| t.duration).max(1);
     let max_idx = duration - 1;
     let default_from = base.timeline.as_ref().map_or(0, |t| t.work_start.min(max_idx));
@@ -156,53 +253,13 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
 
     let out_w = ((base.size.width as f64 * f64::from(scale)).round() as u32).clamp(1, base.size.width.max(1));
     let out_h = ((base.size.height as f64 * f64::from(scale)).round() as u32).clamp(1, base.size.height.max(1));
-
     let fps = base.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(12.0);
-    let mut cache: HashMap<u64, Arc<photocraft_compose::Buffer>> = HashMap::new();
-    let mut unique_rendered = 0usize;
 
-    if fmt == PlayblastFormat::Gif {
-        crate::video_cmds::check_gif_budget(u64::from(out_w), u64::from(out_h), count as u64).map_err(EngineError::Other)?;
-        let staged_bytes = u64::from(out_w).saturating_mul(u64::from(out_h)).saturating_mul(4).saturating_mul(count as u64);
-        if staged_bytes > MAX_PLAYBLAST_BUDGET_BYTES {
-            return Err(EngineError::Other("playblast GIF exceeds 512 MiB staging limit; lower `scale` or shorten range".into()));
-        }
-        let delay = (100.0 / fps).round().clamp(1.0, 65535.0) as u16;
-        let mut gframes = Vec::with_capacity(count);
-        for f in from..=to {
-            let stamp = base.content_stamp(f);
-            let buf = if let Some(hit) = cache.get(&stamp) {
-                hit.clone()
-            } else {
-                let rendered = Arc::new(render_playblast_frame(&base, f, out_w, out_h, use_camera));
-                unique_rendered += 1;
-                cache.insert(stamp, rendered.clone());
-                rendered
-            };
-            gframes.push(crate::video_cmds::gif_frame(buf.px.clone(), out_w as usize, delay)?);
-        }
-        let gif = photocraft_codecs::web::encode_gif_animated(out_w, out_h, &gframes, true).map_err(|e| EngineError::Other(e.to_string()))?;
-        crate::file_cmds::write_file(&path, &gif)?;
+    let unique_rendered = if fmt == PlayblastFormat::Gif {
+        export_playblast_gif(&base, &path, from, to, out_w, out_h, fps, use_camera, transparent_bg)?
     } else {
-        std::fs::create_dir_all(&path).map_err(|e| EngineError::Other(format!("mkdir `{path}`: {e}")))?;
-        let stem = crate::video_cmds::safe_stem(&base.name);
-        let ext = fmt.ext();
-        let mut encoded_cache: HashMap<u64, Arc<Vec<u8>>> = HashMap::new();
-        for f in from..=to {
-            let stamp = base.content_stamp(f);
-            let bytes = if let Some(hit) = encoded_cache.get(&stamp) {
-                hit.clone()
-            } else {
-                let buf = render_playblast_frame(&base, f, out_w, out_h, use_camera);
-                let enc = Arc::new(encode_frame_bytes(&buf, out_w, out_h, fmt)?);
-                unique_rendered += 1;
-                encoded_cache.insert(stamp, enc.clone());
-                enc
-            };
-            let file_path = format!("{path}/{stem}_{f:04}.{ext}");
-            crate::file_cmds::write_file(&file_path, &bytes)?;
-        }
-    }
+        export_playblast_sequence(&base, &path, fmt, from, to, out_w, out_h, use_camera, transparent_bg)?
+    };
 
     Ok(json!({
         "frames": count,
@@ -220,7 +277,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"gif"|"png"|"jpg"|"webp", from?:0, to?:end, scale?:1.0, useCamera?:true} → {frames, uniqueRendered, width, height, format, path}"#,
+        params: r#"{path, format?:"gif"|"png"|"jpg"|"webp", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false} → {frames, uniqueRendered, width, height, format, path}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -298,5 +355,37 @@ mod tests {
             .expect("camera playblast");
         assert_eq!(r["frames"], 4);
         assert_eq!(r["uniqueRendered"], 3, "frames 2 and 3 hold same pose, 0->1->2 animate camera");
+    }
+
+    #[test]
+    fn playblast_transparent_background_hides_white_bg_only_in_export() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8, "background": "white"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 2, "fps": 12.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+
+        let trans_dir = dir.path().join("trans");
+        s.execute(
+            "file.export.playblast",
+            json!({"path": trans_dir.to_string_lossy(), "format": "png", "from": 0, "to": 1, "transparentBackground": true}),
+        )
+        .expect("transparent png playblast");
+        let trans_file = std::fs::read_dir(&trans_dir).unwrap().next().unwrap().unwrap().path();
+        let trans_img = photocraft_codecs::decode(&std::fs::read(&trans_file).unwrap()).unwrap();
+        assert_eq!(&trans_img.data()[..4], &[0, 0, 0, 0], "transparentBackground must hide white Background layer");
+
+        let opaque_dir = dir.path().join("opaque");
+        s.execute(
+            "file.export.playblast",
+            json!({"path": opaque_dir.to_string_lossy(), "format": "png", "from": 0, "to": 1, "transparentBackground": false}),
+        )
+        .expect("opaque png playblast");
+        let opaque_file = std::fs::read_dir(&opaque_dir).unwrap().next().unwrap().unwrap().path();
+        let opaque_img = photocraft_codecs::decode(&std::fs::read(&opaque_file).unwrap()).unwrap();
+        assert_eq!(&opaque_img.data()[..4], &[255, 255, 255, 255], "default playblast keeps opaque white background");
+
+        let live_bg = &s.active().unwrap().doc.layers[0];
+        assert!(live_bg.visible, "live document Background layer must remain visible");
     }
 }

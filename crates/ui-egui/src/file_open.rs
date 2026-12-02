@@ -242,6 +242,7 @@ impl PhotocraftApp {
         {
             st.path = Some(path.to_string());
             let doc = st.doc.id;
+            self.save_dirs.remove(&doc);
             self.remember_stamp(doc, path);
         }
         self.push_recent(path);

@@ -414,8 +414,7 @@ impl PhotocraftApp {
         if let Err(e) = &r
             && e != CANCELLED
         {
-            self.ui.status = e.clone();
-            self.ui.status_error = true;
+            crate::notices::error(self, e.clone());
         }
         r
     }
