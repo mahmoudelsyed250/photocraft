@@ -1164,7 +1164,13 @@ impl Default for SceneSettings {
 
 /// Menu checkmark for Window › Timeline.
 pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
-    (id == "window.panel.timeline").then_some(app.ui.timeline.open)
+    if id == "window.panel.timeline" {
+        if let Some(c) = crate::panel_docking::checked(app, id) {
+            return Some(c);
+        }
+        return Some(app.ui.timeline.open);
+    }
+    None
 }
 
 /// Ids this module owns (for parity / enablement).
@@ -1173,10 +1179,11 @@ pub fn handles(id: &str) -> bool {
 }
 
 /// Toggle the Timeline panel.
-pub fn menu(app: &mut PhotocraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if id == "window.panel.timeline" {
-        app.ui.timeline.open = !app.ui.timeline.open;
-        return Some(Ok(json!({ "open": app.ui.timeline.open })));
+        let res = crate::panel_docking::command(app, id, params);
+        app.ui.timeline.open = crate::panel_docking::checked(app, id).unwrap_or(false);
+        return res;
     }
     None
 }
@@ -2189,7 +2196,7 @@ pub(crate) fn start_cell_drag(
     let (mods, middle_down) = ui.input(|i| (i.modifiers, i.pointer.button_down(egui::PointerButton::Middle)));
     if allow_subheader_scrub && press_pos.y < cell_rect.top() + SUBHEADER_H && !middle_down {
         *strip_drag = Some(StripDrag::Scrub);
-    } else if is_block_tail && p >= 14.0 && grip_rect.contains(press_pos) && !middle_down {
+    } else if is_block_tail && p >= 8.0 && grip_rect.contains(press_pos) && !middle_down {
         let mut head = at;
         if let Some(video) = v {
             while head > 0 && video.cel_at(head - 1) == Some(cid) {
@@ -2203,7 +2210,7 @@ pub(crate) fn start_cell_drag(
         let additive = mods.ctrl || mods.command;
         *drag_base = additive.then(|| selection.clone());
         *strip_drag = Some(StripDrag::RangeSelect { anchor_layer: anchor.layer, anchor_frame: anchor.frame, additive });
-    } else if v.is_some() && (middle_down || (selection.contains_drawing(layer_id, at) && !(mods.ctrl || mods.command))) {
+    } else if v.is_some() && middle_down {
         if middle_down && !selection.contains_drawing(layer_id, at) {
             selection.set_single_drawing(layer_id, at);
             *selection_anchor = Some(SelectionAnchor { layer: layer_id, frame: at });
@@ -3565,28 +3572,27 @@ fn marker_toolbar_buttons(
 }
 
 fn render_filter_tabs(ui: &mut egui::Ui, t: &Tokens, current: TimelineFilterTab, collected: &mut TimelineFrameCollect) {
-    ui.add_space(6.0);
-    for (tab, label, access) in [
-        (TimelineFilterTab::Layers, tl!("Layers"), "Timeline tab Layers"),
-        (TimelineFilterTab::Audio, tl!("Audio"), "Timeline tab Audio"),
-        (TimelineFilterTab::CameraGraph, tl!("Camera/Graph"), "Timeline tab Camera/Graph"),
-        (TimelineFilterTab::All, tl!("All"), "Timeline tab All"),
-    ] {
-        let active = current == tab;
-        let fill = if active { t.accent_soft } else { t.field };
-        let stroke = Stroke::new(1.0, if active { t.accent } else { t.field_border });
-        let fg = if active { t.accent_text } else { t.text_dim };
-        let btn = egui::Button::new(RichText::new(label).size(11.0).color(fg))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(egui::CornerRadius::from(t.radius_sm))
-            .min_size(vec2(0.0, 18.0));
-        let resp = ui.add(btn);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access));
-        if resp.clicked() {
-            collected.set_filter_tab = Some(tab);
+    let (icon, cur_name) = match current {
+        TimelineFilterTab::Layers => ("layers", tl!("Layers")),
+        TimelineFilterTab::Audio => ("audio-wave", tl!("Audio")),
+        TimelineFilterTab::CameraGraph => ("scan", tl!("Camera/Graph")),
+        TimelineFilterTab::All => ("panels-top-left", tl!("All")),
+    };
+    let tip = format!("Timeline View: {cur_name} (Click to switch)");
+    let btn = compact_dropdown_button(ui, t, icon, &tip, "Timeline view mode");
+    egui::Popup::menu(&btn).id(egui::Id::unique("tl-view-mode-menu")).show(|ui| {
+        ui.set_min_width(130.0);
+        for (tab, label) in [
+            (TimelineFilterTab::Layers, tl!("Layers")),
+            (TimelineFilterTab::Audio, tl!("Audio")),
+            (TimelineFilterTab::CameraGraph, tl!("Camera/Graph")),
+            (TimelineFilterTab::All, tl!("All")),
+        ] {
+            if ui.selectable_label(current == tab, label).clicked() {
+                collected.set_filter_tab = Some(tab);
+            }
         }
-    }
+    });
 }
 
 fn render_fps_duration_readout(ui: &mut egui::Ui, app: &PhotocraftApp, t: &Tokens, tl: &photocraft_doc::Timeline) {
@@ -3656,7 +3662,6 @@ fn render_timeline_contents(
 
     let header_resp = ui.horizontal(|ui| {
         ui.label(RichText::new(tl!("Timeline")).strong().color(t.text));
-        render_filter_tabs(ui, t, app.ui.timeline.filter_tab, collected);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::icons::button(ui, "x", 20.0, false, tl!("Close")).clicked() {
                 collected.close = true;
@@ -3669,11 +3674,25 @@ fn render_timeline_contents(
             if crate::icons::button(ui, dock_icon, 20.0, docked, dock_tip).clicked() {
                 collected.dock_toggle = true;
             }
+            if tl.is_some() {
+                ui.add_space(6.0);
+                let mut z = *pitch;
+                let z_resp = ui.add(
+                    egui::Slider::new(&mut z, 10.0..=48.0)
+                        .show_value(false)
+                        .clamping(egui::SliderClamping::Always),
+                ).on_hover_text(format!("Timeline Zoom: {:.0} px", z));
+                if z_resp.changed() {
+                    *pitch = clamp_pitch(z);
+                }
+                ui.label(RichText::new(format!("{:.0}px", *pitch)).small().color(t.text_dim).monospace());
+            }
         });
     });
     let h_rect = header_resp.response.rect;
     if !docked && !locked && app.ui.timeline.float_resize.is_none() {
-        let drag_rect = Rect::from_min_max(h_rect.min, pos2((h_rect.right() - 48.0).max(h_rect.left() + 20.0), h_rect.bottom()));
+        let right_res = if tl.is_some() { 230.0 } else { 48.0 };
+        let drag_rect = Rect::from_min_max(h_rect.min, pos2((h_rect.right() - right_res).max(h_rect.left() + 20.0), h_rect.bottom()));
         let drag_resp = ui.interact(drag_rect, ui.make_persistent_id("tl-float-titlebar-drag"), Sense::drag());
         if drag_resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -3798,7 +3817,10 @@ fn render_timeline_contents(
                     if crate::widgets::secondary_button(ui, tl!("Scene Settings"), 0.0).clicked() {
                         collected.scene_open = true;
                     }
-                    render_fps_duration_readout(ui, app, t, tl);
+                    render_filter_tabs(ui, t, app.ui.timeline.filter_tab, collected);
+                    if ui.available_width() > 260.0 {
+                        render_fps_duration_readout(ui, app, t, tl);
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -4574,9 +4596,25 @@ fn edge_cursor(edges: u8) -> egui::CursorIcon {
 
 fn clamp_float_pos(ctx: &egui::Context, pos: [f32; 2], size: [f32; 2]) -> [f32; 2] {
     let screen = ctx.content_rect();
+    let min_y = screen.top() + 56.0;
     let max_x = (screen.right() - size[0]).max(screen.left());
-    let max_y = (screen.bottom() - size[1]).max(screen.top());
-    [pos[0].clamp(screen.left(), max_x), pos[1].clamp(screen.top(), max_y)]
+    let max_y = (screen.bottom() - size[1]).max(min_y);
+    [pos[0].clamp(screen.left(), max_x), pos[1].clamp(min_y, max_y)]
+}
+
+pub(crate) fn blocks_canvas_pointer(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    if !app.ui.timeline.open || app.ui.timeline.docked_bottom {
+        return false;
+    }
+    if app.ui.timeline.float_resize.is_some() {
+        return true;
+    }
+    let Some(lr) = app.ui.timeline.last_rect else {
+        return false;
+    };
+    let expanded = lr.expand(8.0);
+    ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        .is_some_and(|p| expanded.contains(p))
 }
 
 fn apply_resize_delta(start: Rect, edges: u8, dx: f32, dy: f32) -> ([f32; 2], [f32; 2]) {
@@ -4719,7 +4757,20 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
 }
 
 /// Render the Timeline docked at the bottom edge of the workspace (must run before `CentralPanel`).
+pub fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    app.ui.timeline.open = true;
+    app.ui.timeline.docked_bottom = true;
+    render_timeline_panel(app, ui, false);
+}
+
 pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    if app.ui.docking.is_some() {
+        return;
+    }
+    render_timeline_panel(app, ui, true);
+}
+
+fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel: bool) {
     if !app.ui.timeline.open || !app.ui.timeline.docked_bottom {
         return;
     }
@@ -4729,8 +4780,6 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let have_doc = app.session.active().is_some();
     let t = Tokens::get(ui.ctx());
     let locked = app.session.prefs().workspace_locked;
-    let is_single_row = app.ui.timeline.view_mode == TimelineViewMode::SingleRow
-        && matches!(app.ui.timeline.filter_tab, TimelineFilterTab::All | TimelineFilterTab::Layers);
 
     let mut hide_sources = app.ui.timeline.hide_sources;
     let mut seq_opts = SeqImportUiOpts {
@@ -4785,14 +4834,7 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     };
     let mut collected = TimelineFrameCollect::default();
 
-    let mut panel = egui::Panel::bottom("timeline_dock_bottom")
-        .resizable(!locked && !is_single_row)
-        .size_range(130.0..=480.0)
-        .frame(egui::Frame::NONE.fill(t.card).stroke(Stroke::new(1.0, t.card_border)).inner_margin(egui::Margin::same(8)));
-    if !is_single_row {
-        panel = panel.default_size(app.ui.timeline.docked_height.clamp(130.0, 480.0));
-    }
-    let resp = panel.show(ui, |ui| {
+    let draw_body = |ui: &mut egui::Ui| {
         render_timeline_contents(
             app,
             ui,
@@ -4818,14 +4860,28 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             &mut cam_ui,
             &mut collected,
         );
-    });
+    };
+    let panel_rect = if wrap_panel {
+        egui::Panel::bottom("timeline_dock_bottom")
+            .resizable(!locked)
+            .size_range(130.0..=720.0)
+            .default_size(app.ui.timeline.docked_height.clamp(130.0, 720.0))
+            .frame(egui::Frame::NONE.fill(t.card).stroke(Stroke::new(1.0, t.card_border)).inner_margin(egui::Margin::same(8)))
+            .show(ui, draw_body)
+            .response
+            .rect
+    } else {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, draw_body)
+            .response
+            .rect
+    };
 
-    if !is_single_row {
-        app.ui.timeline.docked_height = resp.response.rect.height().clamp(130.0, 480.0);
-    }
-    app.ui.timeline.last_rect = Some(resp.response.rect);
+    app.ui.timeline.docked_height = panel_rect.height().clamp(130.0, 720.0);
+    app.ui.timeline.last_rect = Some(panel_rect);
     if ui.ctx().input(|i| i.pointer.any_pressed()) {
-        app.ui.timeline.focused = ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| resp.response.rect.contains(p));
+        app.ui.timeline.focused = ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| panel_rect.contains(p));
     }
     app.ui.timeline.hide_sources = hide_sources;
     app.ui.timeline.import_use_step = seq_opts.use_step;
@@ -4863,6 +4919,9 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 /// Render the floating Timeline window (when not docked bottom), Scene Settings, and playback tick.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if app.ui.docking.is_some() {
+        app.ui.timeline.open = app.ui.panels.timeline;
+    }
     if !app.ui.timeline.open {
         app.ui.timeline.last_rect = None;
         app.ui.timeline.last_win_layer = None;
@@ -4885,9 +4944,11 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let float_w = app.ui.timeline.float_size[0].clamp(FLOAT_MIN_W, FLOAT_MAX_W);
         let float_h = app.ui.timeline.float_size[1].clamp(FLOAT_MIN_H, FLOAT_MAX_H);
         let canvas = app.last_canvas_rect;
-        let fp = *app.ui.timeline.float_pos.get_or_insert_with(|| {
-            clamp_float_pos(ctx, [(canvas.right() - float_w - 16.0).max(canvas.left() + 8.0), canvas.top() + 120.0], [float_w, float_h])
+        let raw_fp = *app.ui.timeline.float_pos.get_or_insert_with(|| {
+            [(canvas.right() - float_w - 16.0).max(canvas.left() + 8.0), canvas.top() + 120.0]
         });
+        let fp = clamp_float_pos(ctx, raw_fp, [float_w, float_h]);
+        app.ui.timeline.float_pos = Some(fp);
 
         let mut hide_sources = app.ui.timeline.hide_sources;
         let mut seq_opts = SeqImportUiOpts {

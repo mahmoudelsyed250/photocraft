@@ -370,7 +370,7 @@ pub fn track_right_press_view(response: &Response, view: &crate::state::View, fl
 /// `secondary_erase` or `brush_resize_armed` for this frame's `Down`. `xf` is this canvas's view,
 /// one cell of a Window › Arrange layout: it places a right-click on the image or the pasteboard.
 pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool, xf: &crate::canvas::ViewXform) -> Buttons {
-    if crate::brush_mode_menu::blocks_canvas(app, &response.ctx) {
+    if crate::brush_mode_menu::blocks_canvas(app, &response.ctx) || crate::timeline_ui::blocks_canvas_pointer(app, &response.ctx) {
         app.secondary_erase = false;
         return Buttons::default();
     }

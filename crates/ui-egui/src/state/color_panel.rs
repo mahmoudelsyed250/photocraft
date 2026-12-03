@@ -15,6 +15,7 @@ pub struct DockTabs {
     pub character: usize,
     /// Brushes presets.
     pub brushes: usize,
+    pub timeline: usize,
 }
 
 /// Color panel state.

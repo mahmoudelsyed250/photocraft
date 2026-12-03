@@ -395,7 +395,14 @@ fn dispatch_audio_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context
             true
         }
         "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
-            run_timeline_cmd(app, ctx, "animation.audio.paste", json!({ "atSec": at_sec }), true);
+            let target_track = ctx
+                .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+                .and_then(|pos| app.ui.timeline.audio_track_at(pos));
+            let mut params = json!({ "atSec": at_sec });
+            if let Some(tid) = target_track {
+                params["targetTrackId"] = json!(tid.0);
+            }
+            run_timeline_cmd(app, ctx, "animation.audio.paste", params, true);
             true
         }
         "edit.clear" => {

@@ -23,18 +23,17 @@ pub(crate) const MIN_SCRUB_WINDOW_MS: f32 = 30.0;
 pub(crate) const MAX_SCRUB_WINDOW_MS: f32 = 180.0;
 pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
-const OUTPUT_SAMPLE_RATE: usize = 44_100;
-const OUTPUT_SAMPLE_RATE_F64: f64 = 44_100.0;
+const OUTPUT_SAMPLE_RATE: usize = 48_000;
+const OUTPUT_SAMPLE_RATE_F64: f64 = 48_000.0;
 #[cfg(not(target_arch = "wasm32"))]
 const OUTPUT_CHANNELS: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
-const OUTPUT_CHANNEL_SAMPLES: usize = 512;
-const CROSSFADE_SAMPLES: usize = 220; // ~5.0 ms @ 44.1 kHz
-const SCRUB_TAIL_FADE_SAMPLES: usize = 353; // ~8.0 ms @ 44.1 kHz
+const OUTPUT_CHANNEL_SAMPLES: usize = 4096;
+const CROSSFADE_SAMPLES: usize = 240; // ~5.0 ms @ 48 kHz
+const SCRUB_TAIL_FADE_SAMPLES: usize = 384; // ~8.0 ms @ 48 kHz
 const FORWARD_SCRUB_EXTEND_MAX_SEC: f64 = 0.120;
 const FORWARD_SCRUB_BEHIND_TOL_SEC: f64 = 0.060;
 const DRAG_SCRUB_FLOOR_MS: f32 = 100.0;
-const HEADROOM_GAIN: f32 = 0.891_250_9; // -1.0 dB headroom
 const CLOCK_STATE_STOPPED: u8 = 0;
 const CLOCK_STATE_RUNNING: u8 = 1;
 const CLOCK_STATE_WRAPPED: u8 = 2;
@@ -89,16 +88,69 @@ pub enum PlaybackClockSample {
 
 fn stereo_pan_gains(pan: f32) -> (f32, f32) {
     let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
-    let angle = (p + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
-    (angle.cos(), angle.sin())
+    if p <= 0.0 {
+        (1.0, ((p + 1.0) * std::f32::consts::FRAC_PI_2).sin())
+    } else {
+        (((1.0 - p) * std::f32::consts::FRAC_PI_2).sin(), 1.0)
+    }
 }
 
 fn apply_headroom_limiter(sample: f32) -> f32 {
-    if sample.is_finite() {
-        sample.tanh() * HEADROOM_GAIN
-    } else {
-        0.0
+    if !sample.is_finite() {
+        return 0.0;
     }
+    let abs = sample.abs();
+    if abs <= 0.98 {
+        sample
+    } else {
+        let excess = abs - 0.98;
+        let limited = 0.98 + 0.02 * (excess / 0.02).tanh();
+        sample.signum() * limited
+    }
+}
+
+fn read_pcm_stereo(pcm: &[i16], ch: usize, idx: usize) -> (f32, f32) {
+    let base = idx.saturating_mul(ch);
+    let Some(slice) = pcm.get(base..base + ch) else { return (0.0, 0.0) };
+    if ch == 1 {
+        let v = f32::from(slice.first().copied().unwrap_or(0)) / 32_768.0;
+        (v, v)
+    } else {
+        let l = f32::from(slice.first().copied().unwrap_or(0)) / 32_768.0;
+        let r = f32::from(slice.get(1).copied().unwrap_or(0)) / 32_768.0;
+        (l, r)
+    }
+}
+
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+fn sample_cubic_stereo(asset: &photocraft_doc::AudioAsset, frame_pos: f64) -> (f32, f32) {
+    let total = asset.frame_count();
+    if total == 0 || !frame_pos.is_finite() {
+        return (0.0, 0.0);
+    }
+    let clamped = frame_pos.clamp(0.0, (total - 1) as f64);
+    let i1 = (clamped.floor() as usize).min(total - 1);
+    let ch = usize::from(asset.channels.max(1));
+    let frac = (clamped - i1 as f64) as f32;
+    if frac < 1e-6 || total < 4 {
+        return read_pcm_stereo(&asset.pcm_i16, ch, i1);
+    }
+    let i0 = i1.saturating_sub(1);
+    let i2 = (i1 + 1).min(total - 1);
+    let i3 = (i1 + 2).min(total - 1);
+    let (l0, r0) = read_pcm_stereo(&asset.pcm_i16, ch, i0);
+    let (l1, r1) = read_pcm_stereo(&asset.pcm_i16, ch, i1);
+    let (l2, r2) = read_pcm_stereo(&asset.pcm_i16, ch, i2);
+    let (l3, r3) = read_pcm_stereo(&asset.pcm_i16, ch, i3);
+    (catmull_rom(l0, l1, l2, l3, frac), catmull_rom(r0, r1, r2, r3, frac))
 }
 
 fn sample_timeline_stereo(audio: &AudioTimeline, timeline_sec: f64) -> (f32, f32) {
@@ -126,7 +178,7 @@ fn sample_timeline_stereo(audio: &AudioTimeline, timeline_sec: f64) -> (f32, f32
             let clip_rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
             let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
             let src_sec = (src_off + local_sec * clip_rate).clamp(0.0, asset_dur);
-            let (sl, sr) = asset.sample_interpolated_stereo(src_sec * f64::from(asset.sample_rate.max(1)));
+            let (sl, sr) = sample_cubic_stereo(asset, src_sec * f64::from(asset.sample_rate.max(1)));
             let g = clip.gain.clamp(0.0, 2.0) * tr_vol * (clip.fade_envelope(local_sec) as f32);
             sum_l += sl * g * pan_l;
             sum_r += sr * g * pan_r;

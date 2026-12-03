@@ -41,6 +41,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("channels", "Channels", Group::Layers),
     ("paths", "Paths", Group::Layers),
     ("brushes", "Brushes", Group::Brushes),
+    ("timeline", "Timeline", Group::Timeline),
 ];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
@@ -446,6 +447,11 @@ fn ensure(app: &PhotocraftApp, workspace: &mut Workspace, panel: &str) -> Result
 /// group's tabs; else a new group of the dock column, above the next native group there or below
 /// the one before it; else where craft-ui opens a panel.
 fn default_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str) -> Action<String> {
+    if panel == "timeline"
+        && let Ok(placement) = Placement::for_zone(layout, &"canvas".to_owned(), Zone::Bottom, crate::direction::is_rtl())
+    {
+        return Action::OpenAt { panel: panel.to_owned(), anchor: "canvas".to_owned(), placement };
+    }
     let open = Action::Open { panel: panel.to_owned(), anchor: None };
     let Some(group) = PANELS.iter().find(|p| p.0 == panel).map(|p| p.2) else { return open };
     let pro = app.ui.theme.is_pro();
@@ -526,7 +532,7 @@ pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Opti
         return Some(group_command(app, params));
     }
     if let Some(panel) = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")).and_then(normalize) {
-        if app.ui.docking.is_none() && panel != "brushes" {
+        if app.ui.docking.is_none() && !matches!(panel, "brushes" | "timeline") {
             return None;
         }
         let layout = app.ui.docking.as_ref().map(|workspace| &workspace.layout);
@@ -1488,6 +1494,7 @@ pub(crate) fn prepare_legacy_update(
                 Group::History => tabs.history,
                 Group::Layers => tabs.layers,
                 Group::Brushes => tabs.brushes,
+                Group::Timeline => tabs.timeline,
             };
             let id = group.tabs(pro).get(index).and_then(|label| normalize(label)).ok_or("dockTabs index is outside the panel group")?;
             if visibility == Some(false) {
