@@ -13,7 +13,10 @@ use crate::PhotocraftApp;
 use crate::panels::timeline_audio::{
     AUDIO_ROW_H, AudioMenuResult, AudioUiState, paint_audio_drag_overlay, paint_audio_stack_header, paint_audio_track_row,
 };
-use crate::panels::timeline_camera::{CAMERA_ROW_H, CameraMenuResult, paint_camera_stack_header, paint_camera_track_row};
+use crate::panels::timeline_camera::{
+    CAMERA_ROW_H, CUTS_ROW_H, CameraMenuResult, CameraUiState, paint_camera_cuts_stack_header, paint_camera_cuts_track_row,
+    paint_camera_stack_header, paint_camera_track_row,
+};
 use crate::theme::Tokens;
 use crate::timeline_ui::{
     CELL_H, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection, TimelineViewMode,
@@ -1454,6 +1457,7 @@ fn render_camera_section(
     cur: usize,
     names_collapsed: bool,
     selection: &mut TimelineSelection,
+    cam_ui: &mut CameraUiState<'_>,
     out: &mut StripActions,
 ) {
     if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref()) {
@@ -1463,21 +1467,28 @@ fn render_camera_section(
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(track_rect), |ui| {
             let content_x0 = track_rect.left() - scroll_x;
-            paint_camera_track_row(ui, t, cam, track_rect, content_x0, p, visible_frames.0, visible_frames.1, len, cur, "stack", &mut cam_res);
+            paint_camera_track_row(
+                ui,
+                t,
+                cam,
+                track_rect,
+                content_x0,
+                p,
+                visible_frames.0,
+                visible_frames.1,
+                len,
+                cur,
+                "stack",
+                selection,
+                cam_ui,
+                &mut cam_res,
+            );
             if (visible_frames.0..=visible_frames.1).contains(&cur) {
                 let ph_x = content_x0 + (cur as f32 + 0.5) * p;
                 ui.painter().with_clip_rect(track_rect).line_segment([pos2(ph_x, track_rect.top()), pos2(ph_x, track_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
             }
         });
-        if cam_res.stop {
-            out.stop = true;
-        }
-        if let Some(cf) = cam_res.scrubbed_frame {
-            out.scrubbed_frame = Some(cf);
-            let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            selection.select_camera_frame(cf, additive);
-        }
-        out.actions.extend(cam_res.actions);
+        out.merge_camera(cam_res);
     } else {
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect.union(track_rect)), |ui| {
             ui.horizontal(|ui| {
@@ -1666,6 +1677,7 @@ pub(crate) fn multi_track_stack_view(
     stack_scroll: &mut egui::Vec2,
     stack_col: &mut StackColumnState,
     audio_ui: &mut AudioUiState<'_>,
+    cam_ui: &mut CameraUiState<'_>,
     out: &mut StripActions,
 ) {
     let Some(st) = app.session.active() else { return };
@@ -1700,6 +1712,10 @@ pub(crate) fn multi_track_stack_view(
         TimelineFilterTab::Layers | TimelineFilterTab::Audio => false,
     };
     let cam_h = if show_camera { CAMERA_ROW_H } else { 0.0 };
+    let show_cuts = show_camera
+        && (filter_tab == TimelineFilterTab::CameraGraph
+            || doc.cameras.as_ref().is_some_and(|r| r.tracks.len() > 1 || !r.cuts.cuts.is_empty()));
+    let cuts_h = if show_cuts { CUTS_ROW_H } else { 0.0 };
 
     let visible_audio_tracks: Vec<&photocraft_doc::AudioTrack> = match filter_tab {
         TimelineFilterTab::Audio => doc.audio.as_ref().map_or(Vec::new(), |a| a.tracks.iter().filter(|tr| tr.visible).collect()),
@@ -1715,8 +1731,14 @@ pub(crate) fn multi_track_stack_view(
 
     let row_count = rows.len().max(1);
     let avail = ui.available_size();
-    let body_min_h = if show_layer_rows { ROW_H * 1.5 } else { 14.0 };
-    let min_h = RULER_H + pinned_h + cam_h + audio_h + body_min_h;
+    let body_min_h = if filter_tab == TimelineFilterTab::CameraGraph {
+        168.0
+    } else if show_layer_rows {
+        ROW_H * 1.5
+    } else {
+        14.0
+    };
+    let min_h = RULER_H + pinned_h + cam_h + cuts_h + audio_h + body_min_h;
     let alloc_h = avail.y.max(min_h);
     let (outer_rect, _) = ui.allocate_exact_size(vec2(avail.x.max(220.0), alloc_h), Sense::hover());
 
@@ -1735,7 +1757,10 @@ pub(crate) fn multi_track_stack_view(
     let cam_top = outer_rect.top() + RULER_H + pinned_h;
     let cam_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cam_top), vec2(header_w, cam_h));
     let cam_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cam_top), vec2((outer_rect.width() - header_w).max(1.0), cam_h));
-    let aud_top = cam_top + cam_h;
+    let cuts_top = cam_top + cam_h;
+    let cuts_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cuts_top), vec2(header_w, cuts_h));
+    let cuts_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cuts_top), vec2((outer_rect.width() - header_w).max(1.0), cuts_h));
+    let aud_top = cuts_top + cuts_h;
     let body_top = aud_top + audio_h;
     let left_rect = Rect::from_min_max(pos2(outer_rect.left(), body_top), pos2(outer_rect.left() + header_w, outer_rect.bottom()));
     let grid_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, body_top), outer_rect.max);
@@ -1864,7 +1889,41 @@ pub(crate) fn multi_track_stack_view(
         );
     }
     if show_camera {
-        render_camera_section(ui, t, doc, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, out);
+        render_camera_section(ui, t, doc, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, cam_ui, out);
+    }
+    if show_cuts {
+        let mut cuts_res = CameraMenuResult::default();
+        let active_cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_left_rect), |ui| {
+            paint_camera_cuts_stack_header(ui, t, cuts_left_rect, active_cam, cur, names_collapsed, &mut cuts_res);
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_track_rect), |ui| {
+            let content_x0 = cuts_track_rect.left() - scroll_now.x;
+            paint_camera_cuts_track_row(ui, t, doc, cuts_track_rect, content_x0, p, len, cur, &mut cuts_res);
+        });
+        out.merge_camera(cuts_res);
+    }
+    if filter_tab == TimelineFilterTab::CameraGraph {
+        let cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
+        let mut graph_res = CameraMenuResult::default();
+        crate::panels::timeline_camera_graph::paint_camera_graph_editor(
+            ui,
+            t,
+            Some(doc),
+            cam,
+            left_rect,
+            grid_rect,
+            scroll_now.x,
+            p,
+            len,
+            cur,
+            app.ui.timeline.camera_auto_key,
+            app.ui.timeline.camera_free_preview,
+            selection,
+            cam_ui,
+            &mut graph_res,
+        );
+        out.merge_camera(graph_res);
     }
     if show_audio_empty || !visible_audio_tracks.is_empty() {
         render_audio_tracks_section(

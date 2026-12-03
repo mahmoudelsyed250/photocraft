@@ -5,7 +5,7 @@ use std::f64::consts::{PI, TAU};
 
 use egui::{Color32, CornerRadius, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use photocraft_doc::camera::{MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MIN_CAMERA_ZOOM, pivot_zoom_rotate_offset};
-use photocraft_doc::{CameraPose, CameraSafeGuides, CameraTrack, Document};
+use photocraft_doc::{CameraInterp, CameraPose, CameraSafeGuides, CameraTrack, Document};
 use photocraft_engine::CameraChannelLocks;
 use serde_json::json;
 
@@ -16,13 +16,16 @@ use crate::theme::Tokens;
 
 const PIVOT_HIT_PX: f32 = 12.0;
 const CORNER_HIT_PX: f32 = 10.0;
+const MOTION_KEY_HIT_PX: f32 = 9.0;
 const ROTATE_EDGE_HIT_PX: f32 = 22.0;
 const ROTATE_CORNER_HIT_PX: f32 = 28.0;
+const ARROW_SPACING_PX: f32 = 56.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CameraGizmoHandle {
     Pivot,
     CornerZoom(usize),
+    MotionPathKey(u32),
     OuterRotate,
     MoveBody,
 }
@@ -182,6 +185,67 @@ fn paint_gizmo_handles(
     painter.line_segment([pivot_scr - vec2(0.0, 9.0), pivot_scr + vec2(0.0, 9.0)], Stroke::new(1.2, piv_col));
 }
 
+fn paint_camera_dirty_overlay_strip(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    bar_rect: Rect,
+    cam: &CameraTrack,
+    t: &Tokens,
+) {
+    let cur = app.session.active().and_then(|s| s.doc.timeline.as_ref()).map_or(0, |tl| tl.current);
+    let Some((cid, fp_frame, fp_pose)) = app.ui.timeline.camera_free_preview else { return };
+    if app.ui.timeline.camera_auto_key || cid != cam.id.0 || fp_frame != cur {
+        return;
+    }
+    let has_key = cam.key_at(cur as u32).is_some();
+    let warn_msg = if has_key {
+        format!("Modified key F{} (Auto-Key OFF)", cur + 1)
+    } else {
+        format!("Unkeyed pose F{} (Auto-Key OFF)", cur + 1)
+    };
+    let key_lbl = if has_key { "Update Key" } else { "Key Now" };
+    let wg = painter.layout_no_wrap(warn_msg, crate::theme::semibold(10.0), t.warning);
+    let warn_w = (wg.size().x + 140.0).clamp(240.0, (rect.width() - 24.0).max(240.0));
+    let warn_rect = Rect::from_center_size(pos2(rect.center().x, bar_rect.bottom() + 14.0), vec2(warn_w, 22.0));
+    app.ui.timeline.camera_banner_rect = Some(bar_rect.union(warn_rect));
+
+    painter.rect_filled(warn_rect, CornerRadius::from(4.0), t.card);
+    painter.rect_stroke(warn_rect, CornerRadius::from(4.0), Stroke::new(1.2, t.warning), egui::StrokeKind::Inside);
+    painter.galley(pos2(warn_rect.left() + 8.0, warn_rect.center().y - wg.size().y * 0.5), wg, t.warning);
+
+    let disc_rect = Rect::from_min_size(pos2(warn_rect.right() - 52.0, warn_rect.top() + 2.5), vec2(46.0, 17.0));
+    let key_rect = Rect::from_min_size(pos2(disc_rect.left() - 74.0, warn_rect.top() + 2.5), vec2(70.0, 17.0));
+
+    let key_resp = ui.interact(key_rect, ui.make_persistent_id("cam-banner-key-now"), Sense::click());
+    painter.rect_filled(key_rect, CornerRadius::from(3.0), if key_resp.hovered() { t.warning } else { t.accent_soft });
+    painter.rect_stroke(key_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
+    painter.text(key_rect.center(), egui::Align2::CENTER_CENTER, key_lbl, egui::FontId::monospace(9.0), t.text);
+    if key_resp.clicked() {
+        let _ = app.run(
+            "animation.camera.setKey",
+            json!({
+                "cameraId": cid,
+                "frame": cur,
+                "x": fp_pose.x,
+                "y": fp_pose.y,
+                "zoom": fp_pose.zoom,
+                "rotation": fp_pose.rotation,
+            }),
+        );
+        app.ui.timeline.camera_free_preview = None;
+    }
+
+    let disc_resp = ui.interact(disc_rect, ui.make_persistent_id("cam-banner-discard"), Sense::click());
+    painter.rect_filled(disc_rect, CornerRadius::from(3.0), if disc_resp.hovered() { t.hover } else { t.field });
+    painter.rect_stroke(disc_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    painter.text(disc_rect.center(), egui::Align2::CENTER_CENTER, "Discard", egui::FontId::monospace(9.0), t.text_dim);
+    if disc_resp.clicked() {
+        app.ui.timeline.camera_free_preview = None;
+    }
+}
+
 fn paint_camera_edit_banner(
     app: &mut PhotocraftApp,
     ui: &mut egui::Ui,
@@ -229,6 +293,127 @@ fn paint_camera_edit_banner(
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
     }
+
+    paint_camera_dirty_overlay_strip(app, ui, painter, rect, bar_rect, cam, t);
+}
+
+fn paint_spaced_arrowheads(painter: &egui::Painter, pts: &[Pos2], bounds: Rect, col: Color32) {
+    let mut accum = ARROW_SPACING_PX * 0.5;
+    for win in pts.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        let d = b - a;
+        let len = d.length();
+        if len < 1.5 {
+            continue;
+        }
+        let dir = d / len;
+        let perp = vec2(-dir.y, dir.x);
+        let mut cursor = ARROW_SPACING_PX - accum;
+        while cursor <= len {
+            let tip = a + dir * cursor;
+            if bounds.contains(tip) {
+                let left = tip - dir * 6.5 + perp * 3.4;
+                let right = tip - dir * 6.5 - perp * 3.4;
+                painter.add(egui::Shape::convex_polygon(vec![tip, left, right], col, Stroke::NONE));
+            }
+            cursor += ARROW_SPACING_PX;
+        }
+        accum = (accum + len) % ARROW_SPACING_PX;
+    }
+}
+
+fn paint_hold_jump_marker(painter: &egui::Painter, pa: Pos2, pb: Pos2, col: Color32, card_col: Color32) {
+    paint_dashed_line(painter, pa, pb, Stroke::new(1.2, col.gamma_multiply(0.7)));
+    let mid = pa.lerp(pb, 0.5);
+    painter.circle_filled(mid, 4.5, card_col);
+    painter.circle_stroke(mid, 4.5, Stroke::new(1.2, col));
+    painter.line_segment([mid - vec2(2.6, 2.6), mid + vec2(2.6, 2.6)], Stroke::new(1.2, col));
+    painter.line_segment([mid + vec2(-2.6, 2.6), mid + vec2(2.6, -2.6)], Stroke::new(1.2, col));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_motion_path(
+    app: &PhotocraftApp,
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    doc: &Document,
+    cam: &CameraTrack,
+    cur: usize,
+    fps: f32,
+    rect: Rect,
+    edit_mode: bool,
+    t: &Tokens,
+) {
+    if cam.keys.len() < 2 {
+        return;
+    }
+    let mut owned_cam: Option<CameraTrack> = None;
+    if let Some(drag) = &app.ui.timeline.camera_drag
+        && drag.camera_id == cam.id.0
+        && matches!(drag.handle, CameraGizmoHandle::MotionPathKey(_))
+    {
+        let mut c = cam.clone();
+        if let Some(k) = c.keys.iter_mut().find(|k| k.frame as usize == drag.frame) {
+            k.x = drag.current_pose.x;
+            k.y = drag.current_pose.y;
+        }
+        owned_cam = Some(c);
+    }
+    let path_cam = owned_cam.as_ref().unwrap_or(cam);
+    let doc_cx = doc.size.width as f32 * 0.5;
+    let doc_cy = doc.size.height as f32 * 0.5;
+    let bounds = rect.expand(16.0);
+    let path_col = if edit_mode { t.accent_text } else { t.accent.gamma_multiply(0.85) };
+    let total_span = path_cam.keys.last().map_or(0, |k| k.frame).saturating_sub(path_cam.keys[0].frame) as usize;
+    let step = (total_span / 1_500).max(1);
+
+    for win in path_cam.keys.windows(2) {
+        let [a, b] = [&win[0], &win[1]];
+        let pa = xf.to_screen(doc_cx + a.x, doc_cy + a.y);
+        let pb = xf.to_screen(doc_cx + b.x, doc_cy + b.y);
+        if a.effective_interp_x() == CameraInterp::Hold && a.effective_interp_y() == CameraInterp::Hold {
+            paint_hold_jump_marker(painter, pa, pb, t.warning, t.card);
+            continue;
+        }
+        let sf = a.frame as usize;
+        let ef = b.frame as usize;
+        let mut pts = Vec::with_capacity(((ef - sf) / step) + 2);
+        let mut f = sf;
+        while f < ef {
+            let pose = path_cam.eval_base_at(f, fps);
+            pts.push(xf.to_screen(doc_cx + pose.x, doc_cy + pose.y));
+            f = f.saturating_add(step);
+        }
+        let end_pose = path_cam.eval_base_at(ef, fps);
+        pts.push(xf.to_screen(doc_cx + end_pose.x, doc_cy + end_pose.y));
+
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, path_col.gamma_multiply(0.85))));
+            for pt in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
+                if bounds.contains(*pt) {
+                    painter.circle_filled(*pt, 1.8, path_col.gamma_multiply(0.9));
+                }
+            }
+            paint_spaced_arrowheads(painter, &pts, bounds, path_col);
+        }
+    }
+
+    for k in &path_cam.keys {
+        let pt = xf.to_screen(doc_cx + k.x, doc_cy + k.y);
+        if !bounds.contains(pt) {
+            continue;
+        }
+        let is_cur = k.frame as usize == cur;
+        let is_sel = app.ui.timeline.selection.contains_camera_frame(k.frame as usize);
+        let r = if edit_mode { if is_cur || is_sel { 5.4 } else { 4.5 } } else { 3.2 };
+        let fill = if is_sel { t.warning } else if is_cur { t.accent_text } else { t.card };
+        painter.circle_filled(pt, r, fill);
+        painter.circle_stroke(pt, r, Stroke::new(1.4, path_col));
+        if edit_mode {
+            painter.text(pt + vec2(7.0, -7.0), egui::Align2::LEFT_BOTTOM, format!("F{}", k.frame + 1), egui::FontId::monospace(9.0), path_col);
+        }
+    }
 }
 
 /// Paints the 2D Camera Viewfinder rectangle, safe guides, and interactive Edit Mode gizmos.
@@ -273,6 +458,7 @@ pub(crate) fn paint_viewfinder_overlay(
         }
     }
     paint_quad_safe_guides(painter, pts, cam.safe_guides, t);
+    paint_motion_path(app, painter, xf, doc, cam, tl.current, tl.fps, rect, edit_mode, t);
 
     let badge = Rect::from_min_size(pts[0] + vec2(4.0, 4.0), vec2(74.0, 15.0));
     painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
@@ -297,7 +483,7 @@ pub(crate) fn paint_viewfinder_overlay(
 fn handle_is_locked(handle: CameraGizmoHandle, locks: CameraChannelLocks) -> bool {
     match handle {
         CameraGizmoHandle::Pivot => false,
-        CameraGizmoHandle::MoveBody => locks.x && locks.y,
+        CameraGizmoHandle::MoveBody | CameraGizmoHandle::MotionPathKey(_) => locks.x && locks.y,
         CameraGizmoHandle::CornerZoom(_) => locks.zoom,
         CameraGizmoHandle::OuterRotate => locks.rotation,
     }
@@ -323,7 +509,7 @@ fn cursor_for_handle(handle: CameraGizmoHandle, locks: CameraChannelLocks, dragg
                 CursorIcon::Grab
             }
         }
-        CameraGizmoHandle::MoveBody => {
+        CameraGizmoHandle::MoveBody | CameraGizmoHandle::MotionPathKey(_) => {
             if dragging {
                 CursorIcon::Grabbing
             } else {
@@ -331,6 +517,20 @@ fn cursor_for_handle(handle: CameraGizmoHandle, locks: CameraChannelLocks, dragg
             }
         }
     }
+}
+
+fn hit_test_motion_path_key(pointer_scr: Pos2, doc: &Document, cam: &CameraTrack, xf: &ViewXform) -> Option<(u32, CameraPose)> {
+    let doc_cx = doc.size.width as f32 * 0.5;
+    let doc_cy = doc.size.height as f32 * 0.5;
+    let mut best: Option<(u32, CameraPose, f32)> = None;
+    for k in &cam.keys {
+        let pt = xf.to_screen(doc_cx + k.x, doc_cy + k.y);
+        let d = pointer_scr.distance(pt);
+        if d <= MOTION_KEY_HIT_PX && best.is_none_or(|(_, _, bd)| d < bd) {
+            best = Some((k.frame, k.pose(), d));
+        }
+    }
+    best.map(|(f, p, _)| (f, p))
 }
 
 fn compute_drag_pose(
@@ -352,7 +552,7 @@ fn compute_drag_pose(
             };
             return (pose, Some([snap.start_pivot_doc[0] + cdx, snap.start_pivot_doc[1] + cdy]));
         }
-        CameraGizmoHandle::MoveBody => {
+        CameraGizmoHandle::MoveBody | CameraGizmoHandle::MotionPathKey(_) => {
             let (mut mdx, mut mdy) = if mods.shift {
                 if dx.abs() >= dy.abs() { (dx as f32, 0.0) } else { (0.0, dy as f32) }
             } else {
@@ -415,7 +615,7 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
         return;
     }
     let p = snap.current_pose;
-    if app.ui.timeline.camera_auto_key {
+    if matches!(snap.handle, CameraGizmoHandle::MotionPathKey(_)) {
         let _ = app.run(
             "animation.camera.setKey",
             json!({
@@ -423,12 +623,28 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
                 "frame": snap.frame,
                 "x": p.x,
                 "y": p.y,
-                "zoom": p.zoom,
-                "rotation": p.rotation,
             }),
         );
-    } else {
-        app.ui.timeline.camera_free_preview = Some((snap.camera_id, snap.frame, p));
+        return;
+    }
+    let cam_opt = app.session.active().and_then(|st| {
+        st.doc
+            .cameras
+            .as_ref()
+            .and_then(|r| r.camera(photocraft_doc::CameraId(snap.camera_id)))
+            .or_else(|| active_camera_for_edit(&st.doc))
+            .cloned()
+    });
+    if let Some(cam) = cam_opt {
+        match crate::panels::timeline_camera::apply_pose_update_action(&cam, snap.frame, app.ui.timeline.camera_auto_key, p) {
+            Ok((cmd, params)) => {
+                let _ = app.run(cmd, params);
+                app.ui.timeline.camera_free_preview = None;
+            }
+            Err(fp) => {
+                app.ui.timeline.camera_free_preview = Some(fp);
+            }
+        }
     }
 }
 
@@ -444,16 +660,18 @@ pub(crate) fn handle_camera_canvas_drag(
         app.ui.timeline.camera_drag = None;
         return false;
     }
-    let Some((doc, cur, cam_id, locks, base_pose, out_size)) = app.session.active().and_then(|st| {
+    let Some((doc, cur, cam, locks, base_pose, out_size)) = app.session.active().and_then(|st| {
         let tl = st.doc.timeline.as_ref()?;
-        let cam = active_camera_for_edit(&st.doc)?;
+        let cam = active_camera_for_edit(&st.doc)?.clone();
         let locks = app.session.camera_channel_locks(st.doc.id, cam.id);
-        let pose = effective_edit_pose(app, cam, tl.current, tl.fps);
-        Some((st.doc.clone(), tl.current, cam.id.0, locks, pose, cam.output_size(st.doc.size)))
+        let pose = effective_edit_pose(app, &cam, tl.current, tl.fps);
+        let out_size = cam.output_size(st.doc.size);
+        Some((st.doc.clone(), tl.current, cam, locks, pose, out_size))
     }) else {
         app.ui.timeline.camera_drag = None;
         return false;
     };
+    let cam_id = cam.id.0;
 
     let corners_scr: [Pos2; 4] = base_pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
     let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(&doc, base_pose));
@@ -478,18 +696,34 @@ pub(crate) fn handle_camera_canvas_drag(
 
     if response.drag_started_by(PointerButton::Primary)
         && let Some(start_scr) = ctx.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
-        && let Some(handle) = hit_test_gizmo(start_scr, corners_scr, piv_scr)
     {
-        app.ui.timeline.camera_drag = Some(CameraDragSnapshot {
-            camera_id: cam_id,
-            frame: cur,
-            handle,
-            start_pose: base_pose,
-            current_pose: base_pose,
-            start_pivot_doc: piv_doc,
-            start_pointer_doc: xf.to_doc(start_scr),
-            moved: false,
-        });
+        let gizmo_hit = hit_test_gizmo(start_scr, corners_scr, piv_scr);
+        let motion_hit = (!matches!(gizmo_hit, Some(CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))))
+            .then(|| hit_test_motion_path_key(start_scr, &doc, &cam, xf))
+            .flatten();
+        if let Some((kf, key_pose)) = motion_hit {
+            app.ui.timeline.camera_drag = Some(CameraDragSnapshot {
+                camera_id: cam_id,
+                frame: kf as usize,
+                handle: CameraGizmoHandle::MotionPathKey(kf),
+                start_pose: key_pose,
+                current_pose: key_pose,
+                start_pivot_doc: piv_doc,
+                start_pointer_doc: xf.to_doc(start_scr),
+                moved: false,
+            });
+        } else if let Some(handle) = gizmo_hit {
+            app.ui.timeline.camera_drag = Some(CameraDragSnapshot {
+                camera_id: cam_id,
+                frame: cur,
+                handle,
+                start_pose: base_pose,
+                current_pose: base_pose,
+                start_pivot_doc: piv_doc,
+                start_pointer_doc: xf.to_doc(start_scr),
+                moved: false,
+            });
+        }
     }
 
     if response.dragged_by(PointerButton::Primary)
@@ -518,10 +752,15 @@ pub(crate) fn handle_camera_canvas_drag(
         return true;
     }
 
-    if let Some(p) = response.hover_pos()
-        && let Some(handle) = hit_test_gizmo(p, corners_scr, piv_scr)
-    {
-        ctx.set_cursor_icon(cursor_for_handle(handle, locks, false));
+    if let Some(p) = response.hover_pos() {
+        let gizmo_hit = hit_test_gizmo(p, corners_scr, piv_scr);
+        if let Some(handle @ (CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))) = gizmo_hit {
+            ctx.set_cursor_icon(cursor_for_handle(handle, locks, false));
+        } else if let Some((kf, _)) = hit_test_motion_path_key(p, &doc, &cam, xf) {
+            ctx.set_cursor_icon(cursor_for_handle(CameraGizmoHandle::MotionPathKey(kf), locks, false));
+        } else if let Some(handle) = gizmo_hit {
+            ctx.set_cursor_icon(cursor_for_handle(handle, locks, false));
+        }
     }
     true
 }

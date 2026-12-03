@@ -419,17 +419,32 @@ pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, ctx: &egui::Con
 }
 
 fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, frames: &[usize]) -> bool {
+    let cur = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.current);
     match id {
         "edit.clear" => {
-            app.ui.timeline.playing = false;
-            for &f in frames {
-                run_timeline_cmd(app, ctx, "animation.camera.deleteKey", json!({ "frame": f }), true);
+            if !frames.is_empty() {
+                run_timeline_cmd(app, ctx, "animation.camera.deleteKeys", json!({ "frames": frames }), true);
+                app.ui.timeline.selection.clear();
             }
             true
         }
-        "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
-            app.ui.status = tl!("Camera keyframe copy/paste is available in Batch 4.").into();
-            app.ui.status_error = false;
+        "edit.copy" => {
+            if !frames.is_empty() {
+                run_timeline_cmd(app, ctx, "animation.camera.copyKeys", json!({ "frames": frames }), false);
+                app.ui.status = tl!("Copied camera keyframes.").into();
+                app.ui.status_error = false;
+            }
+            true
+        }
+        "edit.cut" => {
+            if !frames.is_empty() {
+                run_timeline_cmd(app, ctx, "animation.camera.cutKeys", json!({ "frames": frames }), true);
+                app.ui.timeline.selection.clear();
+            }
+            true
+        }
+        "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
+            run_timeline_cmd(app, ctx, "animation.camera.pasteKeys", json!({ "atFrame": cur }), true);
             true
         }
         _ => false,
@@ -473,6 +488,13 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
                 && app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty()) =>
         {
             dispatch_audio_timeline_shortcut(app, ctx, id, shift)
+        }
+        TimelineSelection::None
+            if app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph
+                && matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace")
+                && app.session.camera_clipboard.as_ref().is_some_and(|c| !c.is_empty()) =>
+        {
+            dispatch_camera_timeline_shortcut(app, ctx, id, &[])
         }
         TimelineSelection::Drawing(_) | TimelineSelection::None => {
             let Some(st) = app.session.active() else { return false };
@@ -632,6 +654,8 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, last: boo
                         | "animation.nextDrawing"
                         | "animation.audio.prevMarker"
                         | "animation.audio.nextMarker"
+                        | "animation.camera.prevKey"
+                        | "animation.camera.nextKey"
                 ) {
                     app.ui.timeline.playing = false;
                     app.audio_player.stop();

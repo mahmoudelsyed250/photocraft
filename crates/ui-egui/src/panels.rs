@@ -62,6 +62,7 @@ pub(super) mod timeline_anim_3b;
 pub(super) mod timeline_anim_tools;
 pub(super) mod timeline_audio;
 pub(super) mod timeline_camera;
+pub(super) mod timeline_camera_graph;
 pub(super) mod timeline_stack;
 pub(super) mod timeline_ui;
 pub(crate) mod title_bar;

@@ -62,6 +62,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_stretch_factor() -> f32 {
+    1.5
+}
+
 fn default_playblast_scale() -> f32 {
     1.0
 }
@@ -461,6 +465,45 @@ impl TimelineSelection {
         }
     }
 
+    pub fn camera_frames(&self) -> Option<&BTreeSet<usize>> {
+        match self {
+            Self::Camera(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub fn contains_camera_frame(&self, frame: usize) -> bool {
+        match self {
+            Self::Camera(f) => f.contains(&frame),
+            _ => false,
+        }
+    }
+
+    pub fn set_camera_frames(&mut self, frames: impl IntoIterator<Item = usize>) {
+        let set: BTreeSet<usize> = frames.into_iter().collect();
+        *self = if set.is_empty() { Self::None } else { Self::Camera(set) };
+    }
+
+    pub fn select_camera_range(&mut self, all_key_frames: &[usize], anchor: usize, clicked: usize, additive: bool) {
+        let mut frames = if additive {
+            match self {
+                Self::Camera(f) => f.clone(),
+                _ => BTreeSet::new(),
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let lo = anchor.min(clicked);
+        let hi = anchor.max(clicked);
+        for &kf in all_key_frames {
+            if (lo..=hi).contains(&kf) {
+                frames.insert(kf);
+            }
+        }
+        frames.insert(clicked);
+        *self = if frames.is_empty() { Self::None } else { Self::Camera(frames) };
+    }
+
     /// Prunes missing layers and out-of-range frames after Undo, layer deletion, or duration shrink.
     pub fn sanitize(&mut self, doc: &Document) {
         let len = doc.timeline.as_ref().map_or(0, |t| t.duration);
@@ -505,7 +548,9 @@ impl TimelineSelection {
                 *end = (*end).min(len - 1).max(*start);
             }
             Self::Camera(frames) => {
-                if doc.timeline.as_ref().and_then(|t| t.camera.as_ref()).is_none() {
+                let has_cam = doc.cameras.as_ref().is_some_and(|r| !r.tracks.is_empty())
+                    || doc.timeline.as_ref().and_then(|t| t.camera.as_ref()).is_some();
+                if !has_cam {
                     *self = Self::None;
                 } else {
                     frames.retain(|&f| f < len);
@@ -789,6 +834,21 @@ pub struct TimelineUi {
     /// Screen rect of the top-center `CAMERA EDIT MODE` banner (blocks canvas drags on its buttons).
     #[serde(default, skip)]
     pub camera_banner_rect: Option<egui::Rect>,
+    /// Anchor keyframe for `Shift+Click` camera multi-select.
+    #[serde(default, skip)]
+    pub camera_key_anchor: Option<usize>,
+    /// Active horizontal keyframe drag on the camera track row.
+    #[serde(default, skip)]
+    pub(crate) camera_key_drag: Option<crate::panels::timeline_camera::CameraKeyDragState>,
+    /// Interactive Graph Editor state in `Camera/Graph` tab.
+    #[serde(default, skip)]
+    pub(crate) camera_graph: crate::panels::timeline_camera_graph::CameraGraphState,
+    /// Inline camera rename buffer `(camera_id, text)`.
+    #[serde(default, skip)]
+    pub camera_rename_buf: Option<(u64, String)>,
+    /// Last Time Stretch factor used in the camera keyframe context menu.
+    #[serde(default = "default_stretch_factor")]
+    pub camera_stretch_factor: f32,
     /// Stage 3A Animator Coloring Suite UI state (mode, gap closing, area scaling, swatches).
     #[serde(default)]
     pub anim_color: crate::panels::timeline_anim_tools::AnimColorUiState,
@@ -897,6 +957,11 @@ impl Default for TimelineUi {
             camera_fit_requested: false,
             camera_preview_cache: None,
             camera_banner_rect: None,
+            camera_key_anchor: None,
+            camera_key_drag: None,
+            camera_graph: crate::panels::timeline_camera_graph::CameraGraphState::default(),
+            camera_rename_buf: None,
+            camera_stretch_factor: default_stretch_factor(),
             anim_color: crate::panels::timeline_anim_tools::AnimColorUiState::default(),
             guides: crate::panels::timeline_anim_tools::AnimGuidesUiState::default(),
             anim_3b: crate::panels::timeline_anim_3b::Anim3bUiState::default(),
@@ -1811,6 +1876,34 @@ pub(crate) struct StripActions {
     pub(crate) open_audio_add_track: bool,
     pub(crate) strip_content_x0: Option<f32>,
     pub(crate) hovered_frame: Option<usize>,
+    pub(crate) set_camera_auto_key: Option<bool>,
+    pub(crate) set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
+    pub(crate) discard_camera_free_preview: bool,
+    pub(crate) camera_fit_range: Option<(usize, usize)>,
+}
+
+impl StripActions {
+    pub(crate) fn merge_camera(&mut self, c: crate::panels::timeline_camera::CameraMenuResult) {
+        if c.stop {
+            self.stop = true;
+        }
+        self.actions.extend(c.actions);
+        if c.set_auto_key.is_some() {
+            self.set_camera_auto_key = c.set_auto_key;
+        }
+        if c.set_free_preview.is_some() {
+            self.set_camera_free_preview = c.set_free_preview;
+        }
+        if c.discard_free_preview {
+            self.discard_camera_free_preview = true;
+        }
+        if c.fit_frame_range.is_some() {
+            self.camera_fit_range = c.fit_frame_range;
+        }
+        if let Some(cf) = c.scrubbed_frame {
+            self.scrubbed_frame = Some(cf);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2414,6 +2507,7 @@ fn unified_frame_strip(
     last_strip_rect: &mut Option<Rect>,
     last_scrolled_frame: &mut Option<usize>,
     audio_ui: &mut AudioUiState<'_>,
+    cam_ui: &mut crate::panels::timeline_camera::CameraUiState<'_>,
     out: &mut StripActions,
 ) {
     let len = v.map_or(tl.duration, VideoData::len).max(1);
@@ -2667,16 +2761,23 @@ fn unified_frame_strip(
         let first_vis = (((cam_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
         let last_vis = (((cam_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
         let mut cam_res = crate::panels::timeline_camera::CameraMenuResult::default();
-        crate::panels::timeline_camera::paint_camera_track_row(ui, t, cam, cam_rect, content_x0, p, first_vis, last_vis, len, cur, "single", &mut cam_res);
-        if cam_res.stop {
-            out.stop = true;
-        }
-        if let Some(cf) = cam_res.scrubbed_frame {
-            out.scrubbed_frame = Some(cf);
-            let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            selection.select_camera_frame(cf, additive);
-        }
-        out.actions.extend(cam_res.actions);
+        crate::panels::timeline_camera::paint_camera_track_row(
+            ui,
+            t,
+            cam,
+            cam_rect,
+            content_x0,
+            p,
+            first_vis,
+            last_vis,
+            len,
+            cur,
+            "single",
+            selection,
+            cam_ui,
+            &mut cam_res,
+        );
+        out.merge_camera(cam_res);
     }
 
     if filter_tab != TimelineFilterTab::Layers
@@ -2731,6 +2832,7 @@ fn animation_panel(
     stack_scroll: &mut egui::Vec2,
     stack_col: &mut StackColumnState,
     audio_ui: &mut AudioUiState<'_>,
+    cam_ui: &mut crate::panels::timeline_camera::CameraUiState<'_>,
     out: &mut StripActions,
 ) {
     let Some(st) = app.session.active() else { return };
@@ -2799,6 +2901,7 @@ fn animation_panel(
                 last_strip_rect,
                 last_scrolled_frame,
                 audio_ui,
+                cam_ui,
                 out,
             );
         } else {
@@ -2818,6 +2921,7 @@ fn animation_panel(
                 stack_scroll,
                 stack_col,
                 audio_ui,
+                cam_ui,
                 out,
             );
         }
@@ -3037,6 +3141,7 @@ fn animation_panel(
             last_strip_rect,
             last_scrolled_frame,
             audio_ui,
+            cam_ui,
             out,
         );
     } else {
@@ -3056,6 +3161,7 @@ fn animation_panel(
             stack_scroll,
             stack_col,
             audio_ui,
+            cam_ui,
             out,
         );
     }
@@ -3114,6 +3220,8 @@ struct TimelineFrameCollect {
     reset_camera_pivot: bool,
     fit_camera_to_view: bool,
     set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
+    discard_camera_free_preview: bool,
+    camera_fit_range: Option<(usize, usize)>,
     playblast_format: Option<&'static str>,
     playblast_scale_set: Option<f32>,
     playblast_transparent_bg_set: Option<bool>,
@@ -3183,6 +3291,15 @@ impl TimelineFrameCollect {
         }
         if c.set_free_preview.is_some() {
             self.set_camera_free_preview = c.set_free_preview;
+        }
+        if c.discard_free_preview {
+            self.discard_camera_free_preview = true;
+        }
+        if c.fit_frame_range.is_some() {
+            self.camera_fit_range = c.fit_frame_range;
+        }
+        if let Some(cf) = c.scrubbed_frame {
+            self.scrubbed_frame = Some(cf);
         }
     }
 }
@@ -3444,6 +3561,7 @@ fn render_timeline_contents(
     stack_scroll: &mut egui::Vec2,
     stack_col: &mut StackColumnState,
     audio_ui: &mut AudioUiState<'_>,
+    cam_ui: &mut crate::panels::timeline_camera::CameraUiState<'_>,
     collected: &mut TimelineFrameCollect,
 ) {
     let playing = app.ui.timeline.playing;
@@ -3708,7 +3826,7 @@ fn render_timeline_contents(
                     camera_auto_key: app.ui.timeline.camera_auto_key,
                     free_preview: app.ui.timeline.camera_free_preview,
                 };
-                crate::panels::timeline_camera::camera_toolbar_dropdown(ui, t, &cam_state, &mut cam_out);
+                crate::panels::timeline_camera::camera_toolbar_dropdown(ui, t, &cam_state, cam_ui.rename_buf, &mut cam_out);
                 collected.merge_camera(cam_out);
                 let mut anim_out = crate::panels::timeline_anim_tools::AnimToolsCollect::default();
                 let doc_ref = app.session.active().map(|st| &*st.doc);
@@ -3760,6 +3878,7 @@ fn render_timeline_contents(
                 stack_scroll,
                 stack_col,
                 audio_ui,
+                cam_ui,
                 &mut strip_out,
             );
             if strip_out.stop {
@@ -3776,6 +3895,18 @@ fn render_timeline_contents(
                 collected.open_marker_editor = strip_out.open_marker_editor;
             }
             collected.actions.extend(strip_out.actions);
+            if strip_out.set_camera_auto_key.is_some() {
+                collected.set_camera_auto_key = strip_out.set_camera_auto_key;
+            }
+            if strip_out.set_camera_free_preview.is_some() {
+                collected.set_camera_free_preview = strip_out.set_camera_free_preview;
+            }
+            if strip_out.discard_camera_free_preview {
+                collected.discard_camera_free_preview = true;
+            }
+            if strip_out.camera_fit_range.is_some() {
+                collected.camera_fit_range = strip_out.camera_fit_range;
+            }
             if let Some(target) = strip_out.open_seq_import {
                 collected.open_seq_import = Some(target);
             }
@@ -4102,6 +4233,16 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if let Some(fp) = c.set_camera_free_preview {
         app.ui.timeline.camera_free_preview = Some(fp);
     }
+    if c.discard_camera_free_preview {
+        app.ui.timeline.camera_free_preview = None;
+    }
+    if let Some((a, b)) = c.camera_fit_range {
+        let span = (b.saturating_sub(a) + 2).max(4) as f32;
+        let strip_w = app.ui.timeline.last_strip_rect.map_or(420.0, |r| (r.width() - 160.0).max(160.0));
+        let fitted = clamp_pitch(strip_w / span);
+        app.ui.timeline.cell_pitch = fitted;
+        app.ui.timeline.stack_scroll.x = (a as f32 * fitted).max(0.0);
+    }
     if c.toggle_names_collapsed {
         app.ui.timeline.stack_names_collapsed = !app.ui.timeline.stack_names_collapsed;
     }
@@ -4150,8 +4291,21 @@ fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play
     }
 }
 
-/// Auto-updates `TimelineSelection::Audio` with created/joined clip IDs returned by audio commands.
+/// Auto-updates `TimelineSelection::Audio` / `TimelineSelection::Camera` from engine command replies.
 pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, reply: &Value) {
+    if cmd == "animation.camera.setKey" {
+        app.ui.timeline.camera_free_preview = None;
+        return;
+    }
+    if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
+        if let Some(arr) = reply.get("frames").and_then(Value::as_array) {
+            let frames: Vec<usize> = arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect();
+            if !frames.is_empty() {
+                app.ui.timeline.selection.set_camera_frames(frames);
+            }
+        }
+        return;
+    }
     if !matches!(
         cmd,
         "animation.audio.importBatch"
@@ -4283,7 +4437,15 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, c.anim_tools);
     crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, ctx, c.anim_3b);
     let (doc_opt, active_layer) = match app.session.active() {
-        Some(st) => (Some(&*st.doc), st.active_layer),
+        Some(st) => {
+            if let Some((_, fp_frame, _)) = app.ui.timeline.camera_free_preview
+                && let Some(t) = st.doc.timeline.as_ref()
+                && t.current != fp_frame
+            {
+                app.ui.timeline.camera_free_preview = None;
+            }
+            (Some(&*st.doc), st.active_layer)
+        }
         None => (None, None),
     };
     app.ui.timeline.sanitize_and_sync_selection(doc_opt, active_layer);
@@ -4521,6 +4683,20 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         track_rects: &mut audio_track_rects,
         has_clipboard: has_audio_cb,
     };
+    let mut cam_key_anchor = app.ui.timeline.camera_key_anchor;
+    let mut cam_key_drag = app.ui.timeline.camera_key_drag.clone();
+    let mut cam_graph = app.ui.timeline.camera_graph.clone();
+    let mut cam_rename_buf = app.ui.timeline.camera_rename_buf.clone();
+    let mut cam_stretch_factor = app.ui.timeline.camera_stretch_factor;
+    let has_cam_cb = app.session.camera_clipboard.as_ref().is_some_and(|c| !c.is_empty());
+    let mut cam_ui = crate::panels::timeline_camera::CameraUiState {
+        key_anchor: &mut cam_key_anchor,
+        key_drag: &mut cam_key_drag,
+        graph: &mut cam_graph,
+        rename_buf: &mut cam_rename_buf,
+        stretch_factor: &mut cam_stretch_factor,
+        has_clipboard: has_cam_cb,
+    };
     let mut collected = TimelineFrameCollect::default();
 
     let mut panel = egui::Panel::bottom("timeline_dock_bottom")
@@ -4553,6 +4729,7 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             &mut stack_scroll,
             &mut stack_col,
             &mut audio_ui,
+            &mut cam_ui,
             &mut collected,
         );
     });
@@ -4588,6 +4765,11 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.audio_rename = audio_rename;
     app.ui.timeline.audio_waveform_gain = audio_wf_gain.clamp(0.25, 4.0);
     app.ui.timeline.audio_track_rects = audio_track_rects;
+    app.ui.timeline.camera_key_anchor = cam_key_anchor;
+    app.ui.timeline.camera_key_drag = cam_key_drag;
+    app.ui.timeline.camera_graph = cam_graph;
+    app.ui.timeline.camera_rename_buf = cam_rename_buf;
+    app.ui.timeline.camera_stretch_factor = cam_stretch_factor.clamp(0.1, 10.0);
 
     let ctx = ui.ctx().clone();
     apply_collected(app, &ctx, &tl, collected);
@@ -4657,6 +4839,20 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
             track_rects: &mut audio_track_rects,
             has_clipboard: has_audio_cb,
         };
+        let mut cam_key_anchor = app.ui.timeline.camera_key_anchor;
+        let mut cam_key_drag = app.ui.timeline.camera_key_drag.clone();
+        let mut cam_graph = app.ui.timeline.camera_graph.clone();
+        let mut cam_rename_buf = app.ui.timeline.camera_rename_buf.clone();
+        let mut cam_stretch_factor = app.ui.timeline.camera_stretch_factor;
+        let has_cam_cb = app.session.camera_clipboard.as_ref().is_some_and(|c| !c.is_empty());
+        let mut cam_ui = crate::panels::timeline_camera::CameraUiState {
+            key_anchor: &mut cam_key_anchor,
+            key_drag: &mut cam_key_drag,
+            graph: &mut cam_graph,
+            rename_buf: &mut cam_rename_buf,
+            stretch_factor: &mut cam_stretch_factor,
+            has_clipboard: has_cam_cb,
+        };
         let mut collected = TimelineFrameCollect::default();
 
         let frame = egui::Frame::NONE
@@ -4699,6 +4895,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     &mut stack_scroll,
                     &mut stack_col,
                     &mut audio_ui,
+                    &mut cam_ui,
                     &mut collected,
                 );
             });
@@ -4740,6 +4937,11 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.timeline.audio_rename = audio_rename;
         app.ui.timeline.audio_waveform_gain = audio_wf_gain.clamp(0.25, 4.0);
         app.ui.timeline.audio_track_rects = audio_track_rects;
+        app.ui.timeline.camera_key_anchor = cam_key_anchor;
+        app.ui.timeline.camera_key_drag = cam_key_drag;
+        app.ui.timeline.camera_graph = cam_graph;
+        app.ui.timeline.camera_rename_buf = cam_rename_buf;
+        app.ui.timeline.camera_stretch_factor = cam_stretch_factor.clamp(0.1, 10.0);
 
         apply_collected(app, ctx, &tl, collected);
     }

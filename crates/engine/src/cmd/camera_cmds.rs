@@ -1,5 +1,8 @@
 //! 2D animation camera rig, cut track, shake, motion blur, and HUD layer pinning commands.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use photocraft_doc::LabelColor;
 use photocraft_doc::camera::{
     CameraAspectPreset, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraPose, CameraRig, CameraTrack, HandheldPreset, ImpactShake,
@@ -312,6 +315,7 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
     let iy_opt = opt_interp(cmd, p, "interpY", false)?;
     let iz_opt = opt_interp(cmd, p, "interpZoom", false)?;
     let ir_opt = opt_interp(cmd, p, "interpRot", false)?;
+    let clear_ch_interps = opt_bool(cmd, p, "clearChannelInterps")?.unwrap_or(false);
     let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
     s.edit("Set Camera Keyframe", move |doc, _| {
@@ -335,6 +339,21 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
             interp_zoom: iz_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_zoom)),
             interp_rot: ir_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_rot)),
         };
+        if clear_ch_interps && let Some(i) = interp_opt {
+            if ix_opt.is_none() {
+                key.interp_x = None;
+            }
+            if iy_opt.is_none() {
+                key.interp_y = None;
+            }
+            if iz_opt.is_none() {
+                key.interp_zoom = None;
+            }
+            if ir_opt.is_none() {
+                key.interp_rot = None;
+            }
+            key.interp = i;
+        }
         key.sanitize();
         track.set_key(key.clone());
         let key_count = track.keys.len();
@@ -697,8 +716,8 @@ fn parse_handheld_preset(cmd: &str, v: &Value) -> Result<HandheldPreset> {
     let s = v.as_str().ok_or_else(|| bad(cmd, "`preset` must be a string"))?;
     match s {
         "subtle" => Ok(HandheldPreset::Subtle),
-        "documentary" => Ok(HandheldPreset::Documentary),
-        "action" => Ok(HandheldPreset::Action),
+        "medium" | "documentary" => Ok(HandheldPreset::Documentary),
+        "strong" | "action" => Ok(HandheldPreset::Action),
         "custom" => Ok(HandheldPreset::Custom),
         _ => Err(bad(cmd, format!("unknown handheld `preset` `{s}`"))),
     }
@@ -823,6 +842,66 @@ fn remove_impact_shake(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn update_impact_shake(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.shake.updateImpact";
+    let obj = req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let id = obj.get("id").and_then(Value::as_u64).filter(|n| *n > 0).ok_or_else(|| bad(cmd, "`id` must be a positive integer"))?;
+    let start_opt = if p.get("startFrame").is_some_and(|v| !v.is_null()) {
+        Some(req_u32_frame(cmd, p, "startFrame", duration)?)
+    } else {
+        None
+    };
+    let dur_opt = match p.get("durationFrames").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=10_000).contains(n))
+                .ok_or_else(|| bad(cmd, "`durationFrames` must be 1..=10000"))?,
+        ),
+        None => None,
+    };
+    let intensity_opt = opt_f32(cmd, p, "intensity", 0.0, 5_000.0)?;
+    let decay_opt = opt_f32(cmd, p, "decay", 0.0, 20.0)?;
+    let seed_opt = match p.get("seed").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(cmd, "`seed` must be an unsigned integer"))?),
+        None => None,
+    };
+
+    s.edit("Update Impact Camera Shake", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        let imp = track
+            .impact_shakes
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| bad(cmd, format!("no impact shake with id {id}")))?;
+        if let Some(sf) = start_opt {
+            imp.start_frame = sf;
+        }
+        if let Some(df) = dur_opt {
+            imp.duration_frames = df;
+        }
+        if let Some(int) = intensity_opt {
+            imp.intensity = int;
+        }
+        if let Some(dc) = decay_opt {
+            imp.decay = dc;
+        }
+        if let Some(sd) = seed_opt {
+            imp.seed = sd;
+        }
+        imp.sanitize();
+        let out = *imp;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "impact": out }))
+    })
+}
+
 fn set_motion_blur(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.setMotionBlur";
     req_object(cmd, p)?;
@@ -886,6 +965,89 @@ fn reverse_keys(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn parse_frame_list(cmd: &str, p: &Value, key: &str, duration: usize) -> Result<Vec<u32>> {
+    let arr = p.get(key).and_then(Value::as_array).ok_or_else(|| bad(cmd, format!("`{key}` must be a JSON array")))?;
+    if arr.is_empty() {
+        return Err(bad(cmd, format!("`{key}` cannot be empty")));
+    }
+    if arr.len() > MAX_REPORTED_KEYS {
+        return Err(bad(cmd, format!("cannot process more than {MAX_REPORTED_KEYS} keys at once")));
+    }
+    let mut set = BTreeSet::new();
+    for v in arr {
+        let f = v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (*n as usize) < duration && (*n as usize) <= crate::timeline_cmds::MAX_DURATION)
+            .ok_or_else(|| bad(cmd, format!("`{key}` entries must be integers in 0..{}", duration.max(1))))?;
+        set.insert(f);
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn stretch_push_forward(track: &mut CameraTrack, start_f: u32, end_f: u32, factor: f64, max_frame: u32) -> usize {
+    let mut before: Vec<CameraKey> = Vec::new();
+    let mut inside: Vec<CameraKey> = Vec::new();
+    let mut after: Vec<CameraKey> = Vec::new();
+    for k in track.keys.drain(..) {
+        if k.frame < start_f {
+            before.push(k);
+        } else if k.frame <= end_f {
+            inside.push(k);
+        } else {
+            after.push(k);
+        }
+    }
+    if inside.is_empty() {
+        track.keys = before;
+        track.keys.extend(after);
+        return 0;
+    }
+    let stretched = inside.len();
+    let mut prev_frame: Option<u32> = None;
+    for k in &mut inside {
+        let rel = f64::from(k.frame - start_f) * factor;
+        let raw = (f64::from(start_f) + rel).round().clamp(0.0, f64::from(max_frame)) as u32;
+        k.frame = match prev_frame {
+            Some(prev) => raw.max(prev.saturating_add(1)),
+            None => raw,
+        };
+        prev_frame = Some(k.frame);
+    }
+    if inside.last().is_some_and(|k| k.frame > max_frame) {
+        let mut limit = max_frame;
+        for k in inside.iter_mut().rev() {
+            k.frame = k.frame.min(limit);
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+    // Protect keys after `end_f` from being overwritten when stretching expands past `end_f`.
+    if let Some(last_in) = inside.last().map(|k| k.frame) {
+        let mut prev = last_in;
+        for k in &mut after {
+            if k.frame <= prev {
+                k.frame = prev.saturating_add(1).min(max_frame);
+            }
+            prev = k.frame;
+        }
+    }
+    let mut combined = before;
+    combined.extend(inside);
+    combined.extend(after);
+    if combined.windows(2).any(|w| w[0].frame >= w[1].frame) && combined.last().is_some_and(|k| k.frame >= max_frame) {
+        let mut limit = max_frame;
+        for k in combined.iter_mut().rev() {
+            if k.frame > limit {
+                k.frame = limit;
+            }
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+    track.keys = combined;
+    track.normalize();
+    stretched
+}
+
 fn stretch_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.stretchKeys";
     let obj = req_object(cmd, p)?;
@@ -912,32 +1074,116 @@ fn stretch_keys(s: &mut Session, p: &Value) -> Result<Value> {
         if track.locked {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
-        let stretched = track.stretch_range(start_f, end_f, factor, max_frame);
+        let stretched = stretch_push_forward(track, start_f, end_f, factor, max_frame);
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
         Ok(json!({ "stretched": stretched, "keyCount": key_count }))
     })
 }
 
-fn copy_keys(s: &Session, p: &Value) -> Result<Value> {
+enum CopyTarget {
+    Frames(Vec<u32>),
+    Range(u32, u32),
+}
+
+fn collect_relative_keys(track: &CameraTrack, target: &CopyTarget) -> Vec<CameraKey> {
+    match target {
+        CopyTarget::Frames(list) => {
+            let wanted: BTreeSet<u32> = list.iter().copied().collect();
+            let mut keys: Vec<CameraKey> = track.keys.iter().filter(|k| wanted.contains(&k.frame)).cloned().collect();
+            if let Some(first_f) = keys.first().map(|k| k.frame) {
+                for k in &mut keys {
+                    k.frame -= first_f;
+                }
+            }
+            keys
+        }
+        CopyTarget::Range(s, e) => track.copy_range(*s, *e),
+    }
+}
+
+fn parse_copy_target(cmd: &str, p: &Value, duration: usize) -> Result<CopyTarget> {
+    if p.get("frames").is_some_and(|v| !v.is_null()) {
+        Ok(CopyTarget::Frames(parse_frame_list(cmd, p, "frames", duration)?))
+    } else {
+        let start_f = req_u32_frame(cmd, p, "startFrame", duration)?;
+        let end_f = req_u32_frame(cmd, p, "endFrame", duration)?;
+        if end_f < start_f {
+            return Err(bad(cmd, "`endFrame` must be >= `startFrame`"));
+        }
+        Ok(CopyTarget::Range(start_f, end_f))
+    }
+}
+
+fn copy_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.copyKeys";
     req_object(cmd, p)?;
-    let st = s.active().ok_or(EngineError::NoDocument)?;
-    let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
-    let duration = tl.duration.max(1);
-    let cam_id = opt_camera_id(cmd, p)?;
-    let start_f = req_u32_frame(cmd, p, "startFrame", duration)?;
-    let end_f = req_u32_frame(cmd, p, "endFrame", duration)?;
-    if end_f < start_f {
-        return Err(bad(cmd, "`endFrame` must be >= `startFrame`"));
-    }
-    let track = match (cam_id, &st.doc.cameras) {
-        (Some(id), Some(rig)) => rig.camera(id),
-        (Some(_), None) => None,
-        (None, _) => st.doc.active_camera(),
+    let (duration, cam_id) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        if st.doc.timeline.is_none() {
+            return Err(bad(cmd, "no timeline (create one first)"));
+        }
+        (st.doc.timeline.as_ref().map_or(1, |t| t.duration.max(1)), opt_camera_id(cmd, p)?)
     };
-    let copied: Vec<Value> = track.map(|t| t.copy_range(start_f, end_f).iter().map(key_json).collect()).unwrap_or_default();
+    let target = parse_copy_target(cmd, p, duration)?;
+    let rel_keys = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let track = match (cam_id, &st.doc.cameras) {
+            (Some(id), Some(rig)) => rig.camera(id),
+            (Some(_), None) => None,
+            (None, _) => st.doc.active_camera(),
+        };
+        track.map(|t| collect_relative_keys(t, &target)).unwrap_or_default()
+    };
+    if !rel_keys.is_empty() {
+        s.camera_clipboard = Some(rel_keys.clone());
+    }
+    let copied: Vec<Value> = rel_keys.iter().map(key_json).collect();
     Ok(json!({ "count": copied.len(), "keys": copied }))
+}
+
+fn cut_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.cutKeys";
+    req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let target = parse_copy_target(cmd, p, duration)?;
+    let copied = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let track = match (cam_id, &st.doc.cameras) {
+            (Some(id), Some(rig)) => rig.camera(id),
+            (Some(_), None) => None,
+            (None, _) => st.doc.active_camera(),
+        };
+        track.map(|t| collect_relative_keys(t, &target)).unwrap_or_default()
+    };
+    if !copied.is_empty() {
+        s.camera_clipboard = Some(copied.clone());
+    }
+    s.edit("Cut Camera Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let before = track.keys.len();
+        match &target {
+            CopyTarget::Frames(list) => {
+                let wanted: BTreeSet<u32> = list.iter().copied().collect();
+                track.keys.retain(|k| !wanted.contains(&k.frame));
+            }
+            CopyTarget::Range(sf, ef) => {
+                track.keys.retain(|k| !(*sf..=*ef).contains(&k.frame));
+            }
+        }
+        let deleted = before.saturating_sub(track.keys.len());
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cut": deleted, "copied": copied.len(), "keyCount": key_count }))
+    })
 }
 
 fn parse_key_object(cmd: &str, v: &Value, max_rel_frame: u32) -> Result<CameraKey> {
@@ -962,6 +1208,35 @@ fn parse_key_object(cmd: &str, v: &Value, max_rel_frame: u32) -> Result<CameraKe
     Ok(k)
 }
 
+fn apply_locks_for_paste(track: &CameraTrack, at_frame: u32, keys: &[CameraKey], max_frame: u32, fps: f32, locks: CameraChannelLocks) -> Vec<CameraKey> {
+    if !locks.any() {
+        return keys.to_vec();
+    }
+    let mut filtered = Vec::with_capacity(keys.len());
+    for src in keys {
+        let target = at_frame.saturating_add(src.frame);
+        if target > max_frame {
+            continue;
+        }
+        let base = track.eval_base_at(target as usize, fps);
+        let mut k = src.clone();
+        if locks.x {
+            k.x = base.x;
+        }
+        if locks.y {
+            k.y = base.y;
+        }
+        if locks.zoom {
+            k.zoom = base.zoom;
+        }
+        if locks.rotation {
+            k.rotation = base.rotation;
+        }
+        filtered.push(k);
+    }
+    filtered
+}
+
 fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.pasteKeys";
     let obj = req_object(cmd, p)?;
@@ -972,15 +1247,21 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let cam_id = opt_camera_id(cmd, p)?;
     let at_frame = frame_param(cmd, p, "atFrame", duration, cur_playhead)? as u32;
-    let arr = obj.get("keys").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`keys` must be a JSON array"))?;
-    if arr.len() > MAX_REPORTED_KEYS {
-        return Err(bad(cmd, format!("cannot paste more than {MAX_REPORTED_KEYS} keys at once")));
-    }
     let max_frame = (duration - 1) as u32;
-    let mut parsed = Vec::with_capacity(arr.len());
-    for item in arr {
-        parsed.push(parse_key_object(cmd, item, max_frame)?);
-    }
+    let parsed = match obj.get("keys").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| bad(cmd, "`keys` must be a JSON array"))?;
+            if arr.len() > MAX_REPORTED_KEYS {
+                return Err(bad(cmd, format!("cannot paste more than {MAX_REPORTED_KEYS} keys at once")));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(parse_key_object(cmd, item, max_frame)?);
+            }
+            out
+        }
+        None => s.camera_clipboard.clone().filter(|c| !c.is_empty()).ok_or_else(|| bad(cmd, "camera clipboard is empty"))?,
+    };
     let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
     s.edit("Paste Camera Keyframes", move |doc, _| {
@@ -989,39 +1270,209 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
         if track.locked {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
-        let effective_keys = if locks.any() {
-            let before_track = track.clone();
-            let mut filtered = Vec::with_capacity(parsed.len());
-            for src in &parsed {
-                let target = at_frame.saturating_add(src.frame);
-                if target > max_frame {
-                    continue;
-                }
-                let base = before_track.eval_base_at(target as usize, fps);
-                let mut k = src.clone();
-                if locks.x {
-                    k.x = base.x;
-                }
-                if locks.y {
-                    k.y = base.y;
-                }
-                if locks.zoom {
-                    k.zoom = base.zoom;
-                }
-                if locks.rotation {
-                    k.rotation = base.rotation;
-                }
-                filtered.push(k);
-            }
-            filtered
-        } else {
-            parsed.clone()
-        };
+        let effective_keys = apply_locks_for_paste(track, at_frame, &parsed, max_frame, fps, locks);
+        let pasted_frames: Vec<u32> = effective_keys
+            .iter()
+            .filter_map(|k| {
+                let f = at_frame.saturating_add(k.frame);
+                (f <= max_frame).then_some(f)
+            })
+            .collect();
         let pasted = track.paste_keys(at_frame, &effective_keys, max_frame);
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "pasted": pasted, "keyCount": key_count }))
+        Ok(json!({ "pasted": pasted, "frames": pasted_frames, "keyCount": key_count }))
     })
+}
+
+fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.moveKeys";
+    let obj = req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let frames = parse_frame_list(cmd, p, "frames", duration)?;
+    let delta = obj
+        .get("delta")
+        .and_then(Value::as_i64)
+        .and_then(|d| i32::try_from(d).ok())
+        .ok_or_else(|| bad(cmd, "`delta` must be an integer"))?;
+    if delta == 0 {
+        let count = s.active().and_then(|st| st.doc.active_camera()).map_or(0, |c| c.keys.len());
+        return Ok(json!({ "moved": 0, "frames": frames, "keyCount": count }));
+    }
+    let max_frame = (duration - 1) as i64;
+    let wanted: BTreeSet<u32> = frames.iter().copied().collect();
+
+    s.edit("Move Camera Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let mut moving: Vec<CameraKey> = Vec::new();
+        track.keys.retain(|k| {
+            if wanted.contains(&k.frame) {
+                moving.push(k.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let moved = moving.len();
+        let mut prev_frame: Option<u32> = None;
+        for k in &mut moving {
+            let shifted = (i64::from(k.frame) + i64::from(delta)).clamp(0, max_frame) as u32;
+            k.frame = match prev_frame {
+                Some(prev) => shifted.max(prev.saturating_add(1)),
+                None => shifted,
+            };
+            prev_frame = Some(k.frame);
+        }
+        if moving.last().is_some_and(|k| i64::from(k.frame) > max_frame) {
+            let mut limit = max_frame as u32;
+            for k in moving.iter_mut().rev() {
+                k.frame = k.frame.min(limit);
+                limit = k.frame.saturating_sub(1);
+            }
+        }
+        let out_frames: Vec<u32> = moving.iter().map(|k| k.frame).collect();
+        for k in moving {
+            track.set_key(k);
+        }
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "moved": moved, "frames": out_frames, "keyCount": key_count }))
+    })
+}
+
+fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.deleteKeys";
+    req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let frames = parse_frame_list(cmd, p, "frames", duration)?;
+    let wanted: BTreeSet<u32> = frames.into_iter().collect();
+
+    s.edit("Delete Camera Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let before = track.keys.len();
+        track.keys.retain(|k| !wanted.contains(&k.frame));
+        let deleted = before.saturating_sub(track.keys.len());
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "deleted": deleted, "keyCount": key_count }))
+    })
+}
+
+fn duplicate_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.duplicateKeys";
+    req_object(cmd, p)?;
+    let (duration, fps) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.fps)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let frames = parse_frame_list(cmd, p, "frames", duration)?;
+    let offset = match p.get("offset").filter(|v| !v.is_null()) {
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1).ok_or_else(|| bad(cmd, "`offset` must be >= 1"))?,
+        None => 1,
+    };
+    let max_frame = (duration - 1) as u32;
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+    let wanted: BTreeSet<u32> = frames.into_iter().collect();
+
+    s.edit("Duplicate Camera Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let src: Vec<CameraKey> = track.keys.iter().filter(|k| wanted.contains(&k.frame)).cloned().collect();
+        let (Some(first), Some(last)) = (src.first().map(|k| k.frame), src.last().map(|k| k.frame)) else {
+            return Ok(json!({ "duplicated": 0, "frames": [], "keyCount": track.keys.len() }));
+        };
+        let at_frame = last.saturating_add(offset);
+        let rel: Vec<CameraKey> = src
+            .into_iter()
+            .map(|mut k| {
+                k.frame -= first;
+                k
+            })
+            .collect();
+        let effective = apply_locks_for_paste(track, at_frame, &rel, max_frame, fps, locks);
+        let out_frames: Vec<u32> = effective
+            .iter()
+            .filter_map(|k| {
+                let f = at_frame.saturating_add(k.frame);
+                (f <= max_frame).then_some(f)
+            })
+            .collect();
+        let duplicated = track.paste_keys(at_frame, &effective, max_frame);
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "duplicated": duplicated, "frames": out_frames, "keyCount": key_count }))
+    })
+}
+
+fn navigate_to_frame(s: &mut Session, target: usize) -> Result<usize> {
+    let st = s.active_mut().ok_or(EngineError::NoDocument)?;
+    let generation = photocraft_raster::spill::read_error_generation();
+    let mut doc = (*st.doc).clone();
+    crate::video_cmds::store(&mut doc);
+    if let Some(t) = &mut doc.timeline {
+        t.current = target;
+        t.clamp();
+    }
+    crate::video_cmds::sync(&mut doc);
+    photocraft_raster::spill::check_since(generation).and_then(|()| doc.scratch_health()).map_err(EngineError::Other)?;
+    let before = st.doc.clone();
+    st.doc = Arc::new(doc);
+    st.revision += 1;
+    st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
+    let actual = st.doc.timeline.as_ref().map_or(target, |t| t.current);
+    Ok(actual)
+}
+
+fn jump_camera_key(s: &mut Session, p: &Value, forward: bool) -> Result<Value> {
+    let cmd = if forward { "animation.camera.nextKey" } else { "animation.camera.prevKey" };
+    object_param(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let (cur, target_opt) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let max_f = tl.duration.saturating_sub(1);
+        let cur = tl.current.min(max_f);
+        let track = match (cam_id, &st.doc.cameras) {
+            (Some(id), Some(rig)) => rig.camera(id),
+            (Some(_), None) => None,
+            (None, _) => st.doc.active_camera().or(tl.camera.as_ref()),
+        };
+        let found = track.and_then(|tr| {
+            if forward {
+                tr.keys.iter().map(|k| (k.frame as usize).min(max_f)).find(|&f| f > cur)
+            } else {
+                tr.keys.iter().rev().map(|k| (k.frame as usize).min(max_f)).find(|&f| f < cur)
+            }
+        });
+        (cur, found)
+    };
+    if let Some(target) = target_opt {
+        let actual = navigate_to_frame(s, target)?;
+        Ok(json!({ "frame": actual, "moved": true }))
+    } else {
+        Ok(json!({ "frame": cur, "moved": false }))
+    }
 }
 
 fn set_locks(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1101,7 +1552,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Camera Keyframe",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, frame?:current, x?:f32, y?:f32, zoom?:0.05..20, rotation?:-3600..3600, interp?, interpX?, interpY?, interpZoom?, interpRot?} → {cameraId, frame, x, y, zoom, rotation, interp, keyCount}"#,
+            params: r#"{cameraId?:u64, frame?:current, x?:f32, y?:f32, zoom?:0.05..20, rotation?:-3600..3600, interp?, interpX?, interpY?, interpZoom?, interpRot?, clearChannelInterps?:bool} → {cameraId, frame, x, y, zoom, rotation, interp, keyCount}"#,
             enabled: has_timeline,
             journal: true,
             run: set_key,
@@ -1247,6 +1698,16 @@ pub fn specs() -> Vec<CommandSpec> {
             run: remove_impact_shake,
         },
         CommandSpec {
+            id: "animation.camera.shake.updateImpact",
+            label: "Update Impact Camera Shake",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, id:u64, startFrame?:u32, durationFrames?:1..10000, intensity?:f32, decay?:f32, seed?:u64} → {impact}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: update_impact_shake,
+        },
+        CommandSpec {
             id: "animation.camera.setMotionBlur",
             label: "Configure Camera Motion Blur",
             menu: &[],
@@ -1281,20 +1742,80 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Copy Camera Keyframes",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32} → {count, keys}"#,
+            params: r#"{cameraId?:u64, frames?:[u32], startFrame?:u32, endFrame?:u32} → {count, keys}"#,
             enabled: has_timeline,
             journal: false,
-            run: |s, p| copy_keys(s, p),
+            run: copy_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.cutKeys",
+            label: "Cut Camera Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frames?:[u32], startFrame?:u32, endFrame?:u32} → {cut, copied, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: cut_keys,
         },
         CommandSpec {
             id: "animation.camera.pasteKeys",
             label: "Paste Camera Keyframes",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, atFrame?:current, keys:[...]} → {pasted, keyCount}"#,
+            params: r#"{cameraId?:u64, atFrame?:current, keys?:[...]} → {pasted, frames, keyCount}"#,
             enabled: has_timeline,
             journal: true,
             run: paste_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.moveKeys",
+            label: "Move Camera Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frames:[u32], delta:i32} → {moved, frames, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: move_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.deleteKeys",
+            label: "Delete Camera Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frames:[u32]} → {deleted, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: delete_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.duplicateKeys",
+            label: "Duplicate Camera Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frames:[u32], offset?:u32} → {duplicated, frames, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: duplicate_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.prevKey",
+            label: "Previous Camera Keyframe",
+            menu: &[],
+            shortcut: Some("Ctrl+Alt+ArrowLeft"),
+            params: r#"{cameraId?:u64} → {frame, moved}"#,
+            enabled: has_timeline,
+            journal: false,
+            run: |s, p| jump_camera_key(s, p, false),
+        },
+        CommandSpec {
+            id: "animation.camera.nextKey",
+            label: "Next Camera Keyframe",
+            menu: &[],
+            shortcut: Some("Ctrl+Alt+ArrowRight"),
+            params: r#"{cameraId?:u64} → {frame, moved}"#,
+            enabled: has_timeline,
+            journal: false,
+            run: |s, p| jump_camera_key(s, p, true),
         },
         CommandSpec {
             id: "layer.setIgnoreCamera",
@@ -1449,5 +1970,70 @@ mod tests {
         assert!((info10["pose"]["zoom"].as_f64().unwrap() - 1.5).abs() < 1e-4, "unlocked Zoom pastes 1.5");
         assert!((info10["pose"]["rotation"].as_f64().unwrap() - 30.0).abs() < 1e-4, "locked Rot stays 30.0");
         assert_eq!(info8["channelLocks"]["y"], true);
+    }
+
+    #[test]
+    fn batch_4c_move_delete_duplicate_stretch_nav_and_shake_commands() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+        s.execute("timeline.create", json!({"duration": 25, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 0, "x": 0.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 2, "x": 20.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 4, "x": 40.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 6, "x": 60.0})).unwrap();
+
+        // Stretch 0..=4 by 0.5 -> push-forward prevents collision on 0, 1, 2; key at 6 stays safe.
+        // Stretch 0..=4 by 2.0 -> 0, 4, 8 collides with key at 6 -> key at 6 pushes to 9.
+        let st = s.execute("animation.camera.stretchKeys", json!({"startFrame": 0, "endFrame": 4, "factor": 2.0})).unwrap();
+        assert_eq!(st["stretched"], 3);
+        assert_eq!(st["keyCount"], 4);
+        let frames: Vec<u64> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["frame"].as_u64().unwrap())
+            .collect();
+        assert_eq!(frames, vec![0, 4, 8, 9]);
+
+        // Move [4, 8] by +2 -> [6, 10] in 1 Undo step (0 stays at 0, 9 stays at 9).
+        s.execute("animation.camera.moveKeys", json!({"frames": [4, 8], "delta": 2})).unwrap();
+        let moved_frames: Vec<u64> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["frame"].as_u64().unwrap())
+            .collect();
+        assert_eq!(moved_frames, vec![0, 6, 9, 10]);
+        assert!(s.undo());
+
+        // Duplicate [0, 4] -> pasted after 4 (frames 5, 9 — wait: 9 already exists, updates cleanly)
+        s.execute("animation.camera.duplicateKeys", json!({"frames": [0, 4], "offset": 1})).unwrap();
+        assert!(s.undo());
+
+        // Clipboard copyKeys + pasteKeys without explicit `keys`, and cutKeys + deleteKeys.
+        s.execute("animation.camera.copyKeys", json!({"frames": [0, 8]})).unwrap();
+        let pasted = s.execute("animation.camera.pasteKeys", json!({"atFrame": 12})).unwrap();
+        assert_eq!(pasted["pasted"], 2);
+        let cut = s.execute("animation.camera.cutKeys", json!({"frames": [12, 20]})).unwrap();
+        assert_eq!(cut["cut"], 2);
+        let del = s.execute("animation.camera.deleteKeys", json!({"frames": [4, 8]})).unwrap();
+        assert_eq!(del["deleted"], 2);
+
+        // Prev / Next Key navigation.
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        let nk = s.execute("animation.camera.nextKey", json!({})).unwrap();
+        assert_eq!(nk["frame"], 9);
+        assert_eq!(nk["moved"], true);
+        let pk = s.execute("animation.camera.prevKey", json!({})).unwrap();
+        assert_eq!(pk["frame"], 0);
+
+        // Handheld "medium" / "strong" aliases + updateImpact.
+        let hh = s.execute("animation.camera.shake.setHandheld", json!({"enabled": true, "preset": "medium"})).unwrap();
+        assert_eq!(hh["handheld"]["preset"], "documentary");
+        let imp = s.execute("animation.camera.shake.addImpact", json!({"startFrame": 2, "durationFrames": 6})).unwrap();
+        let imp_id = imp["impact"]["id"].as_u64().unwrap();
+        let upd = s.execute("animation.camera.shake.updateImpact", json!({"id": imp_id, "durationFrames": 12, "intensity": 40.0})).unwrap();
+        assert_eq!(upd["impact"]["durationFrames"], 12);
     }
 }
