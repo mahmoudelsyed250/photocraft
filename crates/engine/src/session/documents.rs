@@ -93,6 +93,20 @@ impl Session {
         self.note_layer_change(before);
     }
 
+    /// Returns session-scoped per-channel locks (`x`, `y`, `zoom`, `rotation`) for a camera.
+    pub fn camera_channel_locks(&self, doc_id: photocraft_doc::DocId, cam_id: photocraft_doc::CameraId) -> crate::CameraChannelLocks {
+        self.camera_locks.get(&(doc_id, cam_id)).copied().unwrap_or_default()
+    }
+
+    /// Stores session-scoped per-channel locks for a camera without mutating `crates/doc`.
+    pub fn set_camera_channel_locks(&mut self, doc_id: photocraft_doc::DocId, cam_id: photocraft_doc::CameraId, locks: crate::CameraChannelLocks) {
+        if locks.any() {
+            self.camera_locks.insert((doc_id, cam_id), locks);
+        } else {
+            self.camera_locks.remove(&(doc_id, cam_id));
+        }
+    }
+
     pub fn set_active(&mut self, index: usize) -> bool {
         if index < self.docs.len() {
             self.active = Some(index);

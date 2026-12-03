@@ -17,6 +17,7 @@ pub(super) mod ants;
 pub mod artboard_ui;
 pub(crate) mod background_redraw;
 pub(crate) mod cam_preview;
+pub(crate) mod camera_gizmo;
 pub(crate) mod camera_overlay;
 pub mod canvas_autoscroll;
 pub(super) mod canvas_popup;
@@ -1090,7 +1091,7 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
             && !input.space_hand
             && !input.menu_dismiss_press
             && !under_dialog
-            && crate::canvas::camera_overlay::handle_camera_canvas_drag(app, ctx, response, xf);
+            && crate::canvas::camera_overlay::handle_camera_canvas_drag(app, ctx, response, xf, mods);
         let shift_trace_owns = !camera_drag_owns
             && !input.hand_pan
             && !input.space_hand
@@ -1828,7 +1829,7 @@ fn paint_primary_overlays(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut
     // Snap lines last: over the transform preview's pixels and the other overlays, which would
     // otherwise hide where the moving content lines up.
     crate::snap_ui::draw(app, painter, xf);
-    crate::canvas::camera_overlay::paint_viewfinder_overlay(app, painter, xf, doc, &crate::theme::Tokens::get(ctx));
+    crate::canvas::camera_overlay::paint_viewfinder_overlay(app, ui, painter, xf, doc, xf.rect, &crate::theme::Tokens::get(ctx));
     crate::canvas::anim_inspect_overlay::paint_motion_guides(app, painter, xf, doc, &crate::theme::Tokens::get(ctx));
     crate::panels::timeline_anim_3b::paint_canvas_pose_bank_drop_preview(ctx, painter, *xf);
 
@@ -1865,6 +1866,8 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
     });
     if panning {
         // The fist set with the pan above stays (#2196).
+    } else if !input.lent && app.ui.timeline.camera_edit_on_canvas && !app.ui.timeline.camera_view_active {
+        // Camera Edit Mode gizmos manage their own cursor and hide brush outlines.
     } else if !input.lent
         && let Some(icon) = crate::canvas::anim_inspect_overlay::arc_handle_owns_cursor(app, xf, response)
     {
@@ -2469,6 +2472,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let size = [doc.size.width, doc.size.height];
     let aspect = sync_view_to_document(app, &ctx, &mut view, &doc, rect, ppp);
     update_polygon_camera(app, &ctx, (idx, primary), rect, &mut view, ppp, aspect);
+    crate::canvas::camera_overlay::apply_fit_camera_to_view(app, &doc, rect, ppp, aspect, primary, &mut view);
     let (camera_aperture, stored_view) = crate::canvas::camera_overlay::begin_camera_view(app, &doc, rect, ppp, aspect, &mut view);
 
     let flip = app.ui.view.flip_horizontal;
@@ -2784,7 +2788,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         camera,
     };
     finish_canvas_view(app, ui, &mut view, &tail);
-    crate::canvas::camera_overlay::finish_camera_view(app, &painter, rect, &ctx, idx, primary, camera_aperture, stored_view, view)
+    crate::canvas::camera_overlay::finish_camera_view(app, &painter, rect, &ctx, idx, primary, ppp, aspect, camera_aperture, stored_view, view)
 }
 
 #[cfg(test)]

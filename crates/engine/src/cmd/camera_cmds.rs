@@ -13,6 +13,28 @@ use crate::{EngineError, Result, Session};
 
 const MAX_REPORTED_KEYS: usize = 2_000;
 
+/// Session-scoped per-channel locks blocking gizmo, numeric, paste, and auto-key edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraChannelLocks {
+    pub x: bool,
+    pub y: bool,
+    pub zoom: bool,
+    pub rotation: bool,
+}
+
+impl CameraChannelLocks {
+    pub fn any(self) -> bool {
+        self.x || self.y || self.zoom || self.rotation
+    }
+}
+
+fn resolve_target_doc_cam(s: &Session, cam_id: Option<CameraId>) -> Option<(photocraft_doc::DocId, CameraId)> {
+    let st = s.active()?;
+    let id = cam_id.or_else(|| st.doc.active_camera().map(|c| c.id)).unwrap_or_default();
+    Some((st.doc.id, id))
+}
+
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
@@ -290,6 +312,7 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
     let iy_opt = opt_interp(cmd, p, "interpY", false)?;
     let iz_opt = opt_interp(cmd, p, "interpZoom", false)?;
     let ir_opt = opt_interp(cmd, p, "interpRot", false)?;
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
     s.edit("Set Camera Keyframe", move |doc, _| {
         doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
@@ -302,10 +325,10 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
         let existing = track.key_at(frame as u32).cloned();
         let mut key = CameraKey {
             frame: frame as u32,
-            x: x_opt.unwrap_or(cur_pose.x),
-            y: y_opt.unwrap_or(cur_pose.y),
-            zoom: zoom_opt.unwrap_or(cur_pose.zoom),
-            rotation: rot_opt.unwrap_or(cur_pose.rotation),
+            x: if locks.x { cur_pose.x } else { x_opt.unwrap_or(cur_pose.x) },
+            y: if locks.y { cur_pose.y } else { y_opt.unwrap_or(cur_pose.y) },
+            zoom: if locks.zoom { cur_pose.zoom } else { zoom_opt.unwrap_or(cur_pose.zoom) },
+            rotation: if locks.rotation { cur_pose.rotation } else { rot_opt.unwrap_or(cur_pose.rotation) },
             interp: interp_opt.unwrap_or_else(|| existing.as_ref().map_or(CameraInterp::Linear, |k| k.interp)),
             interp_x: ix_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_x)),
             interp_y: iy_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_y)),
@@ -412,6 +435,7 @@ fn camera_info(s: &Session, p: &Value) -> Result<Value> {
     };
     let base_pose = track.eval_base_at(frame, tl.fps);
     let final_pose = track.eval_final_at(frame, tl.fps);
+    let channel_locks = s.camera_channel_locks(st.doc.id, track.id);
     let keys: Vec<Value> = track.keys.iter().take(MAX_REPORTED_KEYS).map(key_json).collect();
     let cameras: Vec<Value> = st
         .doc
@@ -437,6 +461,7 @@ fn camera_info(s: &Session, p: &Value) -> Result<Value> {
         "name": track.name,
         "enabled": track.enabled,
         "locked": track.locked,
+        "channelLocks": channel_locks,
         "color": track.color.id(),
         "aspectPreset": track.aspect_preset,
         "safeGuides": track.safe_guides,
@@ -940,10 +965,10 @@ fn parse_key_object(cmd: &str, v: &Value, max_rel_frame: u32) -> Result<CameraKe
 fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.pasteKeys";
     let obj = req_object(cmd, p)?;
-    let (duration, cur_playhead) = {
+    let (duration, cur_playhead, fps) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
-        (tl.duration.max(1), tl.current)
+        (tl.duration.max(1), tl.current, tl.fps)
     };
     let cam_id = opt_camera_id(cmd, p)?;
     let at_frame = frame_param(cmd, p, "atFrame", duration, cur_playhead)? as u32;
@@ -956,6 +981,7 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     for item in arr {
         parsed.push(parse_key_object(cmd, item, max_frame)?);
     }
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
     s.edit("Paste Camera Keyframes", move |doc, _| {
         doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
@@ -963,11 +989,71 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
         if track.locked {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
-        let pasted = track.paste_keys(at_frame, &parsed, max_frame);
+        let effective_keys = if locks.any() {
+            let before_track = track.clone();
+            let mut filtered = Vec::with_capacity(parsed.len());
+            for src in &parsed {
+                let target = at_frame.saturating_add(src.frame);
+                if target > max_frame {
+                    continue;
+                }
+                let base = before_track.eval_base_at(target as usize, fps);
+                let mut k = src.clone();
+                if locks.x {
+                    k.x = base.x;
+                }
+                if locks.y {
+                    k.y = base.y;
+                }
+                if locks.zoom {
+                    k.zoom = base.zoom;
+                }
+                if locks.rotation {
+                    k.rotation = base.rotation;
+                }
+                filtered.push(k);
+            }
+            filtered
+        } else {
+            parsed.clone()
+        };
+        let pasted = track.paste_keys(at_frame, &effective_keys, max_frame);
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
         Ok(json!({ "pasted": pasted, "keyCount": key_count }))
     })
+}
+
+fn set_locks(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.setLocks";
+    req_object(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let lock_x = opt_bool(cmd, p, "lockX")?;
+    let lock_y = opt_bool(cmd, p, "lockY")?;
+    let lock_zoom = opt_bool(cmd, p, "lockZoom")?;
+    let lock_rot = opt_bool(cmd, p, "lockRot")?;
+    {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        if st.doc.timeline.is_none() {
+            return Err(bad(cmd, "no timeline (create one first)"));
+        }
+    }
+    let (doc_id, resolved_cam_id) = resolve_target_doc_cam(s, cam_id).ok_or(EngineError::NoDocument)?;
+    let mut locks = s.camera_channel_locks(doc_id, resolved_cam_id);
+    if let Some(b) = lock_x {
+        locks.x = b;
+    }
+    if let Some(b) = lock_y {
+        locks.y = b;
+    }
+    if let Some(b) = lock_zoom {
+        locks.zoom = b;
+    }
+    if let Some(b) = lock_rot {
+        locks.rotation = b;
+    }
+    s.set_camera_channel_locks(doc_id, resolved_cam_id, locks);
+    Ok(json!({ "cameraId": resolved_cam_id.0, "locks": locks }))
 }
 
 fn set_ignore_camera(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1089,6 +1175,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_timeline,
             journal: true,
             run: set_camera_settings,
+        },
+        CommandSpec {
+            id: "animation.camera.setLocks",
+            label: "Set 2D Camera Channel Locks",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, lockX?:bool, lockY?:bool, lockZoom?:bool, lockRot?:bool} → {cameraId, locks}"#,
+            enabled: has_timeline,
+            journal: false,
+            run: set_locks,
         },
         CommandSpec {
             id: "animation.camera.cut.add",
@@ -1317,5 +1413,41 @@ mod tests {
         assert!(s.execute("animation.camera.setMotionBlur", json!({"samples": 2})).is_err());
         assert!(s.execute("animation.camera.setMotionBlur", json!({"shutterAngle": 999.0})).is_err());
         assert!(s.execute("layer.setIgnoreCamera", json!({})).is_err());
+    }
+
+    #[test]
+    fn camera_channel_locks_block_set_key_and_paste() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+        s.execute("timeline.create", json!({"duration": 15, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 0, "x": 10.0, "y": 20.0, "zoom": 1.5, "rotation": 5.0})).unwrap();
+
+        let lock_res = s.execute("animation.camera.setLocks", json!({"lockX": true, "lockZoom": true})).unwrap();
+        assert_eq!(lock_res["locks"]["x"], true);
+        assert_eq!(lock_res["locks"]["y"], false);
+        assert_eq!(lock_res["locks"]["zoom"], true);
+
+        s.execute("animation.camera.setKey", json!({"frame": 4, "x": 99.0, "y": 42.0, "zoom": 3.0, "rotation": 30.0})).unwrap();
+        let info4 = s.execute("animation.camera.info", json!({"frame": 4})).unwrap();
+        assert_eq!(info4["channelLocks"]["x"], true);
+        assert!((info4["pose"]["x"].as_f64().unwrap() - 10.0).abs() < 1e-4, "locked X must stay 10.0");
+        assert!((info4["pose"]["y"].as_f64().unwrap() - 42.0).abs() < 1e-4, "unlocked Y must update to 42.0");
+        assert!((info4["pose"]["zoom"].as_f64().unwrap() - 1.5).abs() < 1e-4, "locked Zoom must stay 1.5");
+        assert!((info4["pose"]["rotation"].as_f64().unwrap() - 30.0).abs() < 1e-4, "unlocked Rot must update to 30.0");
+
+        let copied = s.execute("animation.camera.copyKeys", json!({"startFrame": 4, "endFrame": 4})).unwrap();
+        s.execute("animation.camera.setLocks", json!({"lockX": false, "lockY": true, "lockZoom": false, "lockRot": true})).unwrap();
+        s.execute("animation.camera.pasteKeys", json!({"atFrame": 8, "keys": copied["keys"]})).unwrap();
+        let info8 = s.execute("animation.camera.info", json!({"frame": 8})).unwrap();
+        // Frame 8 had interpolated/held y=42.0 and rot=30.0; let's test pasting a different key at frame 0's values onto frame 10 with y/rot locked.
+        let copied0 = s.execute("animation.camera.copyKeys", json!({"startFrame": 0, "endFrame": 0})).unwrap();
+        s.execute("animation.camera.pasteKeys", json!({"atFrame": 10, "keys": copied0["keys"]})).unwrap();
+        let info10 = s.execute("animation.camera.info", json!({"frame": 10})).unwrap();
+        assert!((info10["pose"]["x"].as_f64().unwrap() - 10.0).abs() < 1e-4, "unlocked X pastes 10.0");
+        assert!((info10["pose"]["y"].as_f64().unwrap() - 42.0).abs() < 1e-4, "locked Y stays 42.0");
+        assert!((info10["pose"]["zoom"].as_f64().unwrap() - 1.5).abs() < 1e-4, "unlocked Zoom pastes 1.5");
+        assert!((info10["pose"]["rotation"].as_f64().unwrap() - 30.0).abs() < 1e-4, "locked Rot stays 30.0");
+        assert_eq!(info8["channelLocks"]["y"], true);
     }
 }

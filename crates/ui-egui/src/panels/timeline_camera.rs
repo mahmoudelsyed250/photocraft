@@ -1,7 +1,9 @@
 //! On-demand 2D animation camera toolbar controls and pinned camera keyframe row.
 
 use egui::{Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{CameraInterp, CameraTrack, Timeline};
+use photocraft_doc::camera::{MAX_SHUTTER_ANGLE, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+use photocraft_doc::{CameraAspectPreset, CameraInterp, CameraPose, CameraTrack, Document, Timeline};
+use photocraft_engine::CameraChannelLocks;
 use serde_json::{Value, json};
 
 use crate::theme::Tokens;
@@ -16,7 +18,22 @@ pub(crate) struct CameraMenuResult {
     pub toggle_camera_view: bool,
     pub set_overlay_visible: Option<bool>,
     pub toggle_edit_on_canvas: bool,
+    pub set_auto_key: Option<bool>,
+    pub reset_pivot: bool,
+    pub fit_camera_to_view: bool,
+    pub set_free_preview: Option<(u64, usize, CameraPose)>,
     pub scrubbed_frame: Option<usize>,
+}
+
+pub(crate) struct CameraDropdownState<'a> {
+    pub doc: Option<&'a Document>,
+    pub tl: &'a Timeline,
+    pub locks: CameraChannelLocks,
+    pub camera_view_active: bool,
+    pub camera_overlay_visible: bool,
+    pub camera_edit_on_canvas: bool,
+    pub camera_auto_key: bool,
+    pub free_preview: Option<(u64, usize, CameraPose)>,
 }
 
 fn interp_key_str(interp: CameraInterp) -> &'static str {
@@ -30,39 +47,200 @@ fn interp_key_str(interp: CameraInterp) -> &'static str {
     }
 }
 
-fn camera_pose_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: usize, res: &mut CameraMenuResult) {
-    let pose = cam.eval_at(cur);
-    let existing = cam.key_at(cur as u32);
-    let mut x = pose.x;
-    let mut y = pose.y;
-    let mut zoom = pose.zoom;
-    let mut rot = pose.rotation;
+fn lock_icon_button(ui: &mut egui::Ui, t: &Tokens, label: &str, locked: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    let (fill, stroke, tint) = if locked {
+        (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text)
+    } else if resp.hovered() {
+        (t.hover, Stroke::new(1.0, t.field_border), t.text)
+    } else {
+        (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+    crate::icons::paint(ui, rect, if locked { "lock" } else { "lock-open" }, 11.0, tint);
+    let resp = resp.on_hover_text(label);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, locked, label));
+    resp.clicked()
+}
 
-    let mut changed = false;
+fn push_pose_update(
+    cam: &CameraTrack,
+    cur: usize,
+    auto_key: bool,
+    pose: CameraPose,
+    res: &mut CameraMenuResult,
+) {
+    res.stop = true;
+    if auto_key {
+        res.actions.push((
+            "animation.camera.setKey",
+            json!({
+                "cameraId": cam.id.0,
+                "frame": cur,
+                "x": pose.x,
+                "y": pose.y,
+                "zoom": pose.zoom,
+                "rotation": pose.rotation,
+            }),
+        ));
+    } else {
+        res.set_free_preview = Some((cam.id.0, cur, pose));
+    }
+}
+
+fn camera_mode_toggles(ui: &mut egui::Ui, cam: &CameraTrack, state: &CameraDropdownState<'_>, res: &mut CameraMenuResult) {
+    let mut enabled = cam.enabled;
+    if ui.checkbox(&mut enabled, tl!("Enable 2D Camera")).clicked() {
+        res.actions.push(("animation.camera.enable", json!({ "cameraId": cam.id.0, "enabled": enabled })));
+    }
+    let mut view_on = state.camera_view_active;
+    if ui.checkbox(&mut view_on, tl!("Look Through Camera")).clicked() {
+        res.toggle_camera_view = true;
+    }
+    let mut edit_on = state.camera_edit_on_canvas;
+    if ui.checkbox(&mut edit_on, tl!("Camera Edit Mode")).clicked() {
+        res.toggle_edit_on_canvas = true;
+    }
+    let mut show_ov = state.camera_overlay_visible;
+    if ui.checkbox(&mut show_ov, tl!("Show Viewfinder Frame")).clicked() {
+        res.set_overlay_visible = Some(show_ov);
+    }
     ui.horizontal(|ui| {
+        let mut auto_key = state.camera_auto_key;
+        if ui.checkbox(&mut auto_key, tl!("Auto-Key")).clicked() {
+            res.set_auto_key = Some(auto_key);
+        }
+        if ui.button(tl!("Fit Camera to View")).clicked() {
+            res.fit_camera_to_view = true;
+        }
+    });
+}
+
+fn camera_reset_buttons(
+    ui: &mut egui::Ui,
+    cam: &CameraTrack,
+    cur: usize,
+    pose: CameraPose,
+    locks: CameraChannelLocks,
+    auto_key: bool,
+    res: &mut CameraMenuResult,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(!(locks.x && locks.y), egui::Button::new(tl!("Reset Pos"))).clicked() {
+            let mut next = pose;
+            if !locks.x {
+                next.x = 0.0;
+            }
+            if !locks.y {
+                next.y = 0.0;
+            }
+            push_pose_update(cam, cur, auto_key, next, res);
+        }
+        if ui.add_enabled(!locks.zoom, egui::Button::new(tl!("Reset Zoom"))).clicked() {
+            let next = CameraPose { zoom: 1.0, ..pose };
+            push_pose_update(cam, cur, auto_key, next, res);
+        }
+        if ui.add_enabled(!locks.rotation, egui::Button::new(tl!("Reset Rot"))).clicked() {
+            let next = CameraPose { rotation: 0.0, ..pose };
+            push_pose_update(cam, cur, auto_key, next, res);
+        }
+        if ui.button(tl!("Reset Pivot")).clicked() {
+            res.reset_pivot = true;
+        }
+        if ui.button(tl!("Reset All")).clicked() {
+            let mut next = pose;
+            if !locks.x {
+                next.x = 0.0;
+            }
+            if !locks.y {
+                next.y = 0.0;
+            }
+            if !locks.zoom {
+                next.zoom = 1.0;
+            }
+            if !locks.rotation {
+                next.rotation = 0.0;
+            }
+            res.reset_pivot = true;
+            push_pose_update(cam, cur, auto_key, next, res);
+        }
+    });
+}
+
+fn camera_pose_controls(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    cur: usize,
+    state: &CameraDropdownState<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let base_pose = if let Some((cid, f, p)) = state.free_preview
+        && cid == cam.id.0
+        && f == cur
+    {
+        p
+    } else {
+        cam.eval_base_at(cur, state.tl.fps)
+    };
+    let locks = state.locks;
+    let mut x = base_pose.x;
+    let mut y = base_pose.y;
+    let mut zoom = base_pose.zoom;
+    let mut rot = base_pose.rotation;
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        if lock_icon_button(ui, t, tl!("Lock X"), locks.x) {
+            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockX": !locks.x })));
+        }
         ui.label(RichText::new("X").color(t.text_dim));
-        changed |= ui.add(egui::DragValue::new(&mut x).speed(1.0).range(-100_000.0..=100_000.0).suffix(" px")).changed();
+        changed |= ui.add_enabled(!locks.x, egui::DragValue::new(&mut x).speed(1.0).range(-100_000.0..=100_000.0).suffix(" px")).changed();
+        if lock_icon_button(ui, t, tl!("Lock Y"), locks.y) {
+            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockY": !locks.y })));
+        }
         ui.label(RichText::new("Y").color(t.text_dim));
-        changed |= ui.add(egui::DragValue::new(&mut y).speed(1.0).range(-100_000.0..=100_000.0).suffix(" px")).changed();
+        changed |= ui.add_enabled(!locks.y, egui::DragValue::new(&mut y).speed(1.0).range(-100_000.0..=100_000.0).suffix(" px")).changed();
     });
     ui.horizontal(|ui| {
+        if lock_icon_button(ui, t, tl!("Lock Zoom"), locks.zoom) {
+            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockZoom": !locks.zoom })));
+        }
         ui.label(RichText::new("Zoom").color(t.text_dim));
-        changed |= ui.add(egui::DragValue::new(&mut zoom).speed(0.02).range(0.05..=20.0).suffix("x")).changed();
+        changed |= ui.add_enabled(!locks.zoom, egui::DragValue::new(&mut zoom).speed(0.02).range(0.05..=20.0).suffix("x")).changed();
+        if lock_icon_button(ui, t, tl!("Lock Rotation"), locks.rotation) {
+            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockRot": !locks.rotation })));
+        }
         ui.label(RichText::new("Rot").color(t.text_dim));
-        changed |= ui.add(egui::DragValue::new(&mut rot).speed(0.5).range(-3600.0..=3600.0).suffix(" deg")).changed();
+        changed |= ui.add_enabled(!locks.rotation, egui::DragValue::new(&mut rot).speed(0.5).range(-3600.0..=3600.0).suffix(" deg")).changed();
     });
     if changed {
-        res.stop = true;
-        res.actions.push(("animation.camera.setKey", json!({ "frame": cur, "x": x, "y": y, "zoom": zoom, "rotation": rot })));
+        let next = CameraPose {
+            x: if locks.x { base_pose.x } else { x },
+            y: if locks.y { base_pose.y } else { y },
+            zoom: if locks.zoom { base_pose.zoom } else { zoom },
+            rotation: if locks.rotation { base_pose.rotation } else { rot },
+        };
+        push_pose_update(cam, cur, state.camera_auto_key, next, res);
     }
 
+    camera_reset_buttons(ui, cam, cur, base_pose, locks, state.camera_auto_key, res);
+
+    let existing = cam.key_at(cur as u32);
     let active_interp = existing.map(|k| k.interp).unwrap_or(CameraInterp::Linear);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Interp").color(t.text_dim));
-        for (val, label) in [(CameraInterp::Hold, "Hold"), (CameraInterp::Linear, "Linear"), (CameraInterp::EaseInOut, "Ease")] {
+        for (val, label) in [
+            (CameraInterp::Hold, "Hold"),
+            (CameraInterp::Linear, "Linear"),
+            (CameraInterp::EaseIn, "Ease In"),
+            (CameraInterp::EaseOut, "Ease Out"),
+            (CameraInterp::EaseInOut, "Ease In/Out"),
+        ] {
             if ui.selectable_label(active_interp == val, label).clicked() {
                 res.stop = true;
-                res.actions.push(("animation.camera.setKey", json!({ "frame": cur, "interp": interp_key_str(val) })));
+                res.actions.push(("animation.camera.setKey", json!({ "cameraId": cam.id.0, "frame": cur, "interp": interp_key_str(val) })));
             }
         }
     });
@@ -70,31 +248,107 @@ fn camera_pose_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: u
     ui.horizontal(|ui| {
         if ui.button(tl!("Set Key")).clicked() {
             res.stop = true;
-            res.actions.push(("animation.camera.setKey", json!({ "frame": cur })));
+            res.actions.push((
+                "animation.camera.setKey",
+                json!({
+                    "cameraId": cam.id.0,
+                    "frame": cur,
+                    "x": base_pose.x,
+                    "y": base_pose.y,
+                    "zoom": base_pose.zoom,
+                    "rotation": base_pose.rotation,
+                }),
+            ));
         }
         if ui.add_enabled(existing.is_some(), egui::Button::new(tl!("Delete Key"))).clicked() {
             res.stop = true;
-            res.actions.push(("animation.camera.deleteKey", json!({ "frame": cur })));
-        }
-        if ui.button(tl!("Reset")).clicked() {
-            res.stop = true;
-            res.actions.push(("animation.camera.setKey", json!({ "frame": cur, "x": 0.0, "y": 0.0, "zoom": 1.0, "rotation": 0.0 })));
+            res.actions.push(("animation.camera.deleteKey", json!({ "cameraId": cam.id.0, "frame": cur })));
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn camera_toolbar_dropdown(
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    tl: &Timeline,
-    camera_view_active: bool,
-    camera_overlay_visible: bool,
-    camera_edit_on_canvas: bool,
-    res: &mut CameraMenuResult,
-) {
-    let active = tl.camera.as_ref().is_some_and(|c| c.enabled) || camera_view_active;
-    let tip = tl!("2D Animation Camera: Pan, zoom, and rotate keyframes + Camera View");
+fn camera_aspect_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
+    ui.label(RichText::new(tl!("Aspect Ratio")).small().color(t.text_dim));
+    let presets = [
+        (CameraAspectPreset::MatchCanvas, "matchCanvas", tl!("Doc Native")),
+        (CameraAspectPreset::Widescreen16x9, "16:9", "16:9"),
+        (CameraAspectPreset::Vertical9x16, "9:16", "9:16"),
+        (CameraAspectPreset::Square1x1, "1:1", "1:1"),
+        (CameraAspectPreset::Classic4x3, "4:3", "4:3"),
+        (CameraAspectPreset::Cinema239, "2.39:1", "2.39:1"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (preset, key, label) in presets {
+            if ui.selectable_label(cam.aspect_preset == preset, label).clicked() {
+                res.actions.push(("animation.camera.setSettings", json!({ "cameraId": cam.id.0, "aspectPreset": key })));
+            }
+        }
+    });
+}
+
+fn camera_guides_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
+    ui.label(RichText::new(tl!("Safe Areas & Guides")).small().color(t.text_dim));
+    let mut g = cam.safe_guides;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut g.action_safe, tl!("Safe Action Area")).changed();
+        changed |= ui.checkbox(&mut g.title_safe, tl!("Safe Title Area")).changed();
+    });
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut g.rule_of_thirds, tl!("Rule of Thirds")).changed();
+        changed |= ui.checkbox(&mut g.center_cross, tl!("Center Cross")).changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tl!("Matte")).color(t.text_dim));
+        changed |= ui.add(egui::DragValue::new(&mut g.matte_opacity).speed(1).range(0..=100).suffix("%")).changed();
+    });
+    if changed {
+        res.actions.push((
+            "animation.camera.setSettings",
+            json!({
+                "cameraId": cam.id.0,
+                "safeGuides": {
+                    "actionSafe": g.action_safe,
+                    "titleSafe": g.title_safe,
+                    "ruleOfThirds": g.rule_of_thirds,
+                    "centerCross": g.center_cross,
+                    "matteOpacity": g.matte_opacity,
+                }
+            }),
+        ));
+    }
+}
+
+fn camera_motion_blur_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
+    let mut mb = cam.motion_blur;
+    let mut changed = ui.checkbox(&mut mb.enabled, tl!("Motion Blur (Live Preview)")).changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tl!("Samples")).color(t.text_dim));
+        changed |= ui
+            .add_enabled(mb.enabled, egui::DragValue::new(&mut mb.samples).speed(0.2).range(MIN_MOTION_BLUR_SAMPLES..=MAX_MOTION_BLUR_SAMPLES))
+            .changed();
+        ui.label(RichText::new(tl!("Shutter")).color(t.text_dim));
+        changed |= ui
+            .add_enabled(mb.enabled, egui::DragValue::new(&mut mb.shutter_angle).speed(2.0).range(0.0..=MAX_SHUTTER_ANGLE).suffix(" deg"))
+            .changed();
+    });
+    if changed {
+        res.actions.push((
+            "animation.camera.setMotionBlur",
+            json!({
+                "cameraId": cam.id.0,
+                "enabled": mb.enabled,
+                "samples": mb.samples.clamp(MIN_MOTION_BLUR_SAMPLES, MAX_MOTION_BLUR_SAMPLES),
+                "shutterAngle": mb.shutter_angle.clamp(0.0, MAX_SHUTTER_ANGLE),
+            }),
+        ));
+    }
+}
+
+pub(crate) fn camera_toolbar_dropdown(ui: &mut egui::Ui, t: &Tokens, state: &CameraDropdownState<'_>, res: &mut CameraMenuResult) {
+    let cam_opt = state.doc.and_then(crate::canvas::camera_overlay::active_camera_for_edit).or(state.tl.camera.as_ref());
+    let active = cam_opt.is_some_and(|c| c.enabled) || state.camera_view_active || state.camera_edit_on_canvas;
+    let tip = tl!("2D Animation Camera: Pan, zoom, rotate, safe guides, motion blur, and Look Through Camera");
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let (fill, stroke, tint) = if active || open {
@@ -114,8 +368,8 @@ pub(crate) fn camera_toolbar_dropdown(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Timeline camera")));
 
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(235.0);
-        let Some(cam) = &tl.camera else {
+        ui.set_min_width(275.0);
+        let Some(cam) = cam_opt else {
             if ui.button(tl!("Add 2D Camera Track")).clicked() {
                 res.stop = true;
                 res.actions.push(("animation.camera.enable", json!({ "enabled": true })));
@@ -124,29 +378,20 @@ pub(crate) fn camera_toolbar_dropdown(
             ui.weak(tl!("Animate camera pan, zoom, and rotation."));
             return;
         };
-        let cur = tl.current.min(tl.duration.saturating_sub(1));
-        let mut enabled = cam.enabled;
-        if ui.checkbox(&mut enabled, tl!("Enable 2D Camera")).clicked() {
-            res.actions.push(("animation.camera.enable", json!({ "enabled": enabled })));
-        }
-        let mut view_on = camera_view_active;
-        if ui.checkbox(&mut view_on, tl!("Camera View (Live Preview)")).clicked() {
-            res.toggle_camera_view = true;
-        }
-        let mut show_ov = camera_overlay_visible;
-        if ui.checkbox(&mut show_ov, tl!("Show Viewfinder Frame")).clicked() {
-            res.set_overlay_visible = Some(show_ov);
-        }
-        let mut drag_on = camera_edit_on_canvas;
-        if ui.checkbox(&mut drag_on, tl!("Drag Camera on Canvas")).clicked() {
-            res.toggle_edit_on_canvas = true;
-        }
+        let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
+        camera_mode_toggles(ui, cam, state, res);
         ui.separator();
-        camera_pose_controls(ui, t, cam, cur, res);
+        camera_pose_controls(ui, t, cam, cur, state, res);
+        ui.separator();
+        camera_aspect_controls(ui, t, cam, res);
+        ui.separator();
+        camera_guides_controls(ui, t, cam, res);
+        ui.separator();
+        camera_motion_blur_controls(ui, t, cam, res);
         ui.separator();
         if ui.button(tl!("Remove Camera Track")).clicked() {
             res.stop = true;
-            res.actions.push(("animation.camera.remove", json!({})));
+            res.actions.push(("animation.camera.remove", json!({ "cameraId": cam.id.0 })));
             ui.close();
         }
     });
@@ -168,7 +413,7 @@ pub(crate) fn paint_camera_stack_header(
     let dot_resp = dot_resp.on_hover_text(if cam.enabled { tl!("Disable 2D Camera") } else { tl!("Enable 2D Camera") });
     dot_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Toggle 2D Camera")));
     if dot_resp.clicked() {
-        res.actions.push(("animation.camera.enable", json!({ "enabled": !cam.enabled })));
+        res.actions.push(("animation.camera.enable", json!({ "cameraId": cam.id.0, "enabled": !cam.enabled })));
     }
     if !names_collapsed {
         ui.painter().text(
@@ -249,19 +494,19 @@ pub(crate) fn paint_camera_track_row(
         ui.separator();
         if ui.button(tl!("Set / Update Camera Keyframe")).clicked() {
             res.stop = true;
-            res.actions.push(("animation.camera.setKey", json!({ "frame": ctx_frame })));
+            res.actions.push(("animation.camera.setKey", json!({ "cameraId": cam.id.0, "frame": ctx_frame })));
             ui.close();
         }
         for (val, label) in [(CameraInterp::Hold, "Hold"), (CameraInterp::Linear, "Linear"), (CameraInterp::EaseInOut, "Ease In/Out")] {
             if ui.button(format!("Interp: {label}")).clicked() {
                 res.stop = true;
-                res.actions.push(("animation.camera.setKey", json!({ "frame": ctx_frame, "interp": interp_key_str(val) })));
+                res.actions.push(("animation.camera.setKey", json!({ "cameraId": cam.id.0, "frame": ctx_frame, "interp": interp_key_str(val) })));
                 ui.close();
             }
         }
         if ui.add_enabled(has_here, egui::Button::new(tl!("Delete Camera Keyframe"))).clicked() {
             res.stop = true;
-            res.actions.push(("animation.camera.deleteKey", json!({ "frame": ctx_frame })));
+            res.actions.push(("animation.camera.deleteKey", json!({ "cameraId": cam.id.0, "frame": ctx_frame })));
             ui.close();
         }
     });

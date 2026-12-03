@@ -1,41 +1,172 @@
-//! Canvas 2D Camera Viewfinder overlay, live Camera View projection, and canvas pan drag.
+//! Canvas 2D Camera Viewfinder overlay, live Camera View projection (with Motion Blur + HUD-pinned
+//! layers), workspace navigation separation, and interactive gizmo hosting.
 
-use egui::{Color32, CornerRadius, PointerButton, Pos2, Rect, Stroke, pos2, vec2};
-use photocraft_doc::Document;
-use serde_json::json;
+use std::hash::{Hash, Hasher};
+
+use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, pos2, vec2};
+use photocraft_doc::{CameraPose, CameraTrack, Document};
 
 use crate::PhotocraftApp;
 use crate::canvas::{ViewXform, fit_view};
 use crate::state::View;
 use crate::theme::Tokens;
 
+pub(crate) use super::camera_gizmo::{CameraDragSnapshot, handle_camera_canvas_drag, paint_viewfinder_overlay};
+
+const MAX_LIVE_PREVIEW_SIDE_PLAYING: u32 = 960;
+const MAX_LIVE_PREVIEW_SIDE_PAUSED: u32 = 1600;
+
+/// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keyframes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraViewWorkspaceNav {
+    pub zoom_mul: f32,
+    pub pan_pts: [f32; 2],
+}
+
+impl Default for CameraViewWorkspaceNav {
+    fn default() -> Self {
+        Self { zoom_mul: 1.0, pan_pts: [0.0, 0.0] }
+    }
+}
+
+/// Cached GPU texture for live `render_camera_frame` preview (Motion Blur and/or Ignore Camera layers).
+#[derive(Clone)]
+pub(crate) struct CameraPreviewTexCache {
+    fingerprint: u64,
+    texture: egui::TextureHandle,
+}
+
+impl std::fmt::Debug for CameraPreviewTexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CameraPreviewTexCache").field("fingerprint", &self.fingerprint).finish()
+    }
+}
+
+impl PartialEq for CameraPreviewTexCache {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+
+/// Per-frame `Look Through Camera` state passed between `begin_camera_view` and `finish_camera_view`.
+#[derive(Clone, Debug)]
+pub(crate) struct CameraViewFrameState {
+    pub aperture: Rect,
+    pub pre_view: View,
+    pub camera_center_doc: [f32; 2],
+    pub base_fit_zoom: f32,
+    pub pose_zoom: f32,
+    pub camera_id: photocraft_doc::CameraId,
+    pub frame: usize,
+}
+
+/// Resolves the active 2D camera track for editing keyframes/settings (multi-camera rig + legacy fallback).
+pub(crate) fn active_camera_for_edit(doc: &Document) -> Option<&CameraTrack> {
+    doc.active_camera()
+        .or_else(|| doc.timeline.as_ref().and_then(|tl| tl.camera.as_ref()))
+}
+
+/// Resolves the active 2D camera track at `frame` for preview/playback (respecting CameraCutTrack).
+pub(crate) fn active_camera_for_preview(doc: &Document, frame: usize) -> Option<&CameraTrack> {
+    doc.active_camera_at(frame)
+        .or_else(|| doc.timeline.as_ref().and_then(|tl| tl.camera.as_ref()))
+}
+
+/// Effective base camera pose at `frame` for editing/UI (never bakes Shake into keyframes).
+pub(crate) fn effective_edit_pose(app: &PhotocraftApp, cam: &CameraTrack, frame: usize, fps: f32) -> CameraPose {
+    if let Some(drag) = &app.ui.timeline.camera_drag
+        && drag.camera_id == cam.id.0
+        && drag.frame == frame
+    {
+        return drag.current_pose;
+    }
+    if let Some((cid, f, pose)) = app.ui.timeline.camera_free_preview
+        && cid == cam.id.0
+        && f == frame
+    {
+        return pose;
+    }
+    cam.eval_base_at(frame, fps)
+}
+
+fn aperture_base_doc_size(doc: &Document, cam: &CameraTrack) -> (f64, f64) {
+    let out_size = cam.output_size(doc.size);
+    let dw = f64::from(doc.size.width.max(1));
+    let dh = f64::from(doc.size.height.max(1));
+    let ow = f64::from(out_size.width.max(1));
+    let oh = f64::from(out_size.height.max(1));
+    let iso = (dw / ow).min(dh / oh);
+    (ow * iso, oh * iso)
+}
+
+fn fit_zoom_for_aperture(ap_doc_w: f64, ap_doc_h: f64, rect: Rect, ppp: f32, aspect: f32) -> f32 {
+    let area_w = (rect.width() * 0.92).max(32.0);
+    let area_h = (rect.height() * 0.92).max(32.0);
+    let sx = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let zw = area_w * ppp / (ap_doc_w as f32 * sx).max(1.0);
+    let zh = area_h * ppp / (ap_doc_h as f32).max(1.0);
+    zw.min(zh).clamp(0.01, 256.0)
+}
+
 /// Computes the temporary Camera View viewport and aperture rect when `camera_view_active` is on.
-pub(crate) fn effective_camera_view(app: &PhotocraftApp, doc: &Document, rect: Rect, ppp: f32, aspect: f32) -> Option<(View, Rect)> {
+pub(crate) fn effective_camera_view(
+    app: &PhotocraftApp,
+    doc: &Document,
+    rect: Rect,
+    ppp: f32,
+    aspect: f32,
+) -> Option<(View, CameraViewFrameState)> {
     if !app.ui.timeline.camera_view_active {
         return None;
     }
     let tl = doc.timeline.as_ref()?;
-    let cam = tl.camera.as_ref().filter(|c| c.enabled)?;
-    let mut pose = cam.eval_at(tl.current);
-    if let Some((dx, dy)) = app.ui.timeline.camera_drag_preview {
-        pose.x += dx;
-        pose.y += dy;
-    }
-    let mut fit = View::default();
-    let area = vec2((rect.width() * 0.92).max(32.0), (rect.height() * 0.92).max(32.0));
-    fit_view(&mut fit, doc, area, ppp, aspect);
-    let aperture_w = (doc.size.width.max(1) as f32) * (fit.zoom * if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 }) / ppp;
-    let aperture_h = (doc.size.height.max(1) as f32) * fit.zoom / ppp;
-    let aperture = Rect::from_center_size(rect.center(), vec2(aperture_w, aperture_h));
+    let cam = active_camera_for_preview(doc, tl.current).filter(|c| c.enabled)?;
+    let pose = cam.eval_final_at(tl.current, tl.fps);
+    let (ap_doc_w, ap_doc_h) = aperture_base_doc_size(doc, cam);
+    let base_fit_zoom = fit_zoom_for_aperture(ap_doc_w, ap_doc_h, rect, ppp, aspect);
+    let sx = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let ap_base_size = vec2((ap_doc_w as f32) * sx * base_fit_zoom / ppp, (ap_doc_h as f32) * base_fit_zoom / ppp);
 
-    let mut cam_view = fit;
-    cam_view.zoom = (cam_view.zoom * pose.zoom).clamp(0.01, 256.0);
-    cam_view.center = [doc.size.width as f32 * 0.5 + pose.x, doc.size.height as f32 * 0.5 + pose.y];
-    cam_view.rotation = -pose.rotation;
-    Some((cam_view, aperture))
+    let nav = app.ui.timeline.camera_view_nav;
+    let zoom_mul = nav.zoom_mul.clamp(0.1, 16.0);
+    let aperture = Rect::from_center_size(rect.center() + vec2(nav.pan_pts[0], nav.pan_pts[1]), ap_base_size * zoom_mul);
+
+    let mut cam_view = View {
+        zoom: (base_fit_zoom * pose.zoom * zoom_mul).clamp(0.01, 256.0),
+        rotation: -pose.rotation,
+        ..View::default()
+    };
+    let camera_center_doc = [doc.size.width as f32 * 0.5 + pose.x, doc.size.height as f32 * 0.5 + pose.y];
+
+    // Offset `center` so `camera_center_doc` lands at `aperture.center()`.
+    let xf_tmp = ViewXform {
+        rect,
+        zoom: cam_view.zoom / ppp,
+        center: camera_center_doc,
+        flip: app.ui.view.flip_horizontal,
+        rotation: cam_view.rotation,
+        aspect,
+    };
+    let doc_shift = xf_tmp.unmap_vec(vec2(nav.pan_pts[0], nav.pan_pts[1])) / (cam_view.zoom / ppp);
+    cam_view.center = if doc_shift.is_finite() {
+        [camera_center_doc[0] - doc_shift.x, camera_center_doc[1] - doc_shift.y]
+    } else {
+        camera_center_doc
+    };
+
+    let state = CameraViewFrameState {
+        aperture,
+        pre_view: cam_view.clone(),
+        camera_center_doc,
+        base_fit_zoom,
+        pose_zoom: pose.zoom,
+        camera_id: cam.id,
+        frame: tl.current,
+    };
+    Some((cam_view, state))
 }
 
-/// Applies temporary Camera View override for this frame and returns `(preview_aperture, saved_view)`.
+/// Applies temporary Camera View override for this frame and returns `(preview_state, saved_view)`.
 pub(crate) fn begin_camera_view(
     app: &PhotocraftApp,
     doc: &Document,
@@ -43,16 +174,208 @@ pub(crate) fn begin_camera_view(
     ppp: f32,
     aspect: f32,
     view: &mut View,
-) -> (Option<Rect>, View) {
+) -> (Option<CameraViewFrameState>, View) {
     let saved = view.clone();
-    let Some((cam_v, aperture)) = effective_camera_view(app, doc, rect, ppp, aspect) else {
+    let Some((cam_v, state)) = effective_camera_view(app, doc, rect, ppp, aspect) else {
         return (None, saved);
     };
     *view = cam_v;
-    (Some(aperture), saved)
+    (Some(state), saved)
 }
 
-/// Paints studio matte over Canvas View aperture and restores user viewport without clobbering it.
+/// Applies one-shot `Fit Camera to View` to workspace `View` (never modifies camera keyframes).
+pub(crate) fn apply_fit_camera_to_view(
+    app: &mut PhotocraftApp,
+    doc: &Document,
+    rect: Rect,
+    ppp: f32,
+    aspect: f32,
+    primary: bool,
+    view: &mut View,
+) {
+    if !primary || !app.ui.timeline.camera_fit_requested {
+        return;
+    }
+    app.ui.timeline.camera_fit_requested = false;
+    if app.ui.timeline.camera_view_active {
+        app.ui.timeline.camera_view_nav = CameraViewWorkspaceNav::default();
+        return;
+    }
+    let Some(tl) = doc.timeline.as_ref() else {
+        return;
+    };
+    let Some(cam) = active_camera_for_edit(doc) else {
+        fit_view(view, doc, rect.size(), ppp, aspect);
+        return;
+    };
+    let pose = effective_edit_pose(app, cam, tl.current, tl.fps);
+    let corners = pose.viewport_corners_for_output(doc.size, cam.output_size(doc.size));
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for [x, y] in corners {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        fit_view(view, doc, rect.size(), ppp, aspect);
+        return;
+    }
+    let sx = if aspect.is_finite() && aspect > 0.0 { f64::from(aspect) } else { 1.0 };
+    let span_w = ((max_x - min_x) * sx).max(16.0);
+    let span_h = (max_y - min_y).max(16.0);
+    let area_w = f64::from((rect.width() * 0.85).max(32.0)) * f64::from(ppp);
+    let area_h = f64::from((rect.height() * 0.85).max(32.0)) * f64::from(ppp);
+    view.zoom = (area_w / span_w).min(area_h / span_h).clamp(0.01, 256.0) as f32;
+    view.center = [((min_x + max_x) * 0.5) as f32, ((min_y + max_y) * 0.5) as f32];
+    view.rotation = 0.0;
+    view.zoom_animating = false;
+    view.zoom_anchor = None;
+}
+
+fn update_camera_view_workspace_nav(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    rect: Rect,
+    ppp: f32,
+    aspect: f32,
+    state: &CameraViewFrameState,
+    post_view: &View,
+) {
+    let zoom_changed = (post_view.zoom - state.pre_view.zoom).abs() > 1e-5;
+    let center_changed = (post_view.center[0] - state.pre_view.center[0]).abs() > 1e-4
+        || (post_view.center[1] - state.pre_view.center[1]).abs() > 1e-4;
+    if !zoom_changed && !center_changed {
+        return;
+    }
+    let base_zoom = (state.base_fit_zoom * state.pose_zoom).max(1e-5);
+    let new_zoom_mul = (post_view.zoom / base_zoom).clamp(0.1, 16.0);
+    let post_xf = ViewXform {
+        rect,
+        zoom: post_view.zoom / ppp,
+        center: post_view.center,
+        flip: app.ui.view.flip_horizontal,
+        rotation: post_view.rotation,
+        aspect,
+    };
+    let screen_center = post_xf.to_screen(state.camera_center_doc[0], state.camera_center_doc[1]);
+    let pan = screen_center - rect.center();
+    if pan.is_finite() && new_zoom_mul.is_finite() {
+        app.ui.timeline.camera_view_nav = CameraViewWorkspaceNav { zoom_mul: new_zoom_mul, pan_pts: [pan.x, pan.y] };
+        ctx.request_repaint();
+    }
+}
+
+fn live_preview_fingerprint(
+    doc: &Document,
+    revision: u64,
+    frame: usize,
+    cam: &CameraTrack,
+    pose: CameraPose,
+    out_w: u32,
+    out_h: u32,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.id.0.hash(&mut h);
+    revision.hash(&mut h);
+    frame.hash(&mut h);
+    cam.id.0.hash(&mut h);
+    pose.hash_into(&mut h);
+    cam.motion_blur.hash_into(&mut h);
+    cam.aspect_preset.hash(&mut h);
+    out_w.hash(&mut h);
+    out_h.hash(&mut h);
+    doc.has_camera_ignored_layers().hash(&mut h);
+    h.finish()
+}
+
+fn buffer_to_color_image(buf: &photocraft_compose::Buffer) -> egui::ColorImage {
+    let w = buf.rect.width() as usize;
+    let h = buf.rect.height() as usize;
+    let mut bytes = Vec::with_capacity(w * h * 4);
+    for px in &buf.px {
+        bytes.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+        bytes.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+        bytes.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        bytes.push((px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes)
+}
+
+fn paint_live_camera_frame_preview(
+    app: &mut PhotocraftApp,
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    rect: Rect,
+    idx: usize,
+    st_cam: &CameraViewFrameState,
+) {
+    let aperture = st_cam.aperture;
+    let cam_id = st_cam.camera_id;
+    let frame = st_cam.frame;
+    let Some(st) = app.session.documents().get(idx) else {
+        return;
+    };
+    let doc = &st.doc;
+    let Some(tl) = doc.timeline.as_ref() else {
+        return;
+    };
+    let Some(cam) = doc.cameras.as_ref().and_then(|r| r.camera(cam_id)).or_else(|| active_camera_for_preview(doc, frame)) else {
+        return;
+    };
+    if !cam.motion_blur.enabled && !doc.has_camera_ignored_layers() {
+        return;
+    }
+
+    let frame_doc = doc.frame_at(frame);
+    let resolved = frame_doc.doc();
+    let out_spec = cam.output_size(doc.size);
+    let max_side = if app.ui.timeline.playing { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let target_px_w = (aperture.width() * ppp).round().max(16.0) as u32;
+    let target_px_h = (aperture.height() * ppp).round().max(16.0) as u32;
+    let scale = (f64::from(target_px_w) / f64::from(out_spec.width.max(1)))
+        .min(f64::from(target_px_h) / f64::from(out_spec.height.max(1)))
+        .min(1.0);
+    let mut out_w = ((f64::from(out_spec.width) * scale).round() as u32).clamp(16, max_side);
+    let mut out_h = ((f64::from(out_spec.height) * scale).round() as u32).clamp(16, max_side);
+    let longest = out_w.max(out_h);
+    if longest > max_side {
+        let down = f64::from(max_side) / f64::from(longest);
+        out_w = ((f64::from(out_w) * down).round() as u32).max(16);
+        out_h = ((f64::from(out_h) * down).round() as u32).max(16);
+    }
+
+    let pose = cam.eval_final_at(frame, tl.fps);
+    let fp = live_preview_fingerprint(resolved, st.revision, frame, cam, pose, out_w, out_h);
+    let needs_render = app.ui.timeline.camera_preview_cache.as_ref().is_none_or(|c| c.fingerprint != fp);
+    if needs_render {
+        let buf = photocraft_compose::camera::render_camera_frame(resolved, cam, frame, tl.fps, out_w, out_h);
+        let img = buffer_to_color_image(&buf);
+        if let Some(cache) = &mut app.ui.timeline.camera_preview_cache {
+            cache.fingerprint = fp;
+            cache.texture.set(img, egui::TextureOptions::LINEAR);
+        } else {
+            let texture = ctx.load_texture("camera-live-preview", img, egui::TextureOptions::LINEAR);
+            app.ui.timeline.camera_preview_cache = Some(CameraPreviewTexCache { fingerprint: fp, texture });
+        }
+    }
+
+    let ap_clip = aperture.intersect(rect);
+    if ap_clip.is_positive()
+        && let Some(cache) = &app.ui.timeline.camera_preview_cache
+    {
+        let p = painter.with_clip_rect(ap_clip);
+        p.rect_filled(ap_clip, CornerRadius::ZERO, Color32::from_gray(24));
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        p.image(cache.texture.id(), aperture, uv, Color32::WHITE);
+    }
+}
+
+/// Paints live preview (if MB/HUD active), studio matte + safe guides, and restores user workspace view.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_camera_view(
     app: &mut PhotocraftApp,
@@ -61,24 +384,68 @@ pub(crate) fn finish_camera_view(
     ctx: &egui::Context,
     idx: usize,
     primary: bool,
-    aperture: Option<Rect>,
+    ppp: f32,
+    aspect: f32,
+    state: Option<CameraViewFrameState>,
     saved: View,
     view: View,
 ) -> View {
-    let Some(ap) = aperture else {
+    let Some(st_cam) = state else {
         return view;
     };
-    paint_camera_aperture_matte(painter, rect, ap, &crate::theme::Tokens::get(ctx));
+    if primary {
+        update_camera_view_workspace_nav(app, ctx, rect, ppp, aspect, &st_cam, &view);
+    }
+    paint_live_camera_frame_preview(app, painter, ctx, rect, idx, &st_cam);
+    let cam_meta = app.session.documents().get(idx).and_then(|st| {
+        let cam = st.doc.cameras.as_ref().and_then(|r| r.camera(st_cam.camera_id)).or_else(|| active_camera_for_preview(&st.doc, st_cam.frame))?;
+        Some((cam.safe_guides, cam.motion_blur))
+    });
+    paint_camera_aperture_matte(painter, rect, st_cam.aperture, cam_meta, &Tokens::get(ctx));
     if primary && let Some(slot) = app.ui.views.get_mut(idx) {
         *slot = saved.clone();
     }
     saved
 }
 
-/// Paints the dark studio matte surrounding the Camera View aperture.
-pub(crate) fn paint_camera_aperture_matte(painter: &egui::Painter, canvas_rect: Rect, aperture: Rect, t: &Tokens) {
+fn paint_axis_aligned_safe_guides(painter: &egui::Painter, ap: Rect, guides: photocraft_doc::CameraSafeGuides, t: &Tokens) {
+    let guide_stroke = Stroke::new(1.0, t.accent_text.gamma_multiply(0.55));
+    let sub_stroke = Stroke::new(1.0, Color32::from_white_alpha(110));
+    if guides.action_safe {
+        let r = Rect::from_center_size(ap.center(), ap.size() * 0.90);
+        painter.rect_stroke(r, CornerRadius::ZERO, guide_stroke, egui::StrokeKind::Inside);
+    }
+    if guides.title_safe {
+        let r = Rect::from_center_size(ap.center(), ap.size() * 0.80);
+        painter.rect_stroke(r, CornerRadius::ZERO, sub_stroke, egui::StrokeKind::Inside);
+    }
+    if guides.rule_of_thirds {
+        for frac in [1.0 / 3.0, 2.0 / 3.0] {
+            let x = ap.left() + ap.width() * frac;
+            let y = ap.top() + ap.height() * frac;
+            painter.line_segment([pos2(x, ap.top()), pos2(x, ap.bottom())], sub_stroke);
+            painter.line_segment([pos2(ap.left(), y), pos2(ap.right(), y)], sub_stroke);
+        }
+    }
+    if guides.center_cross {
+        let c = ap.center();
+        painter.line_segment([c - vec2(8.0, 0.0), c + vec2(8.0, 0.0)], guide_stroke);
+        painter.line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], guide_stroke);
+    }
+}
+
+/// Paints the dark studio matte surrounding the Camera View aperture and active safe guides.
+pub(crate) fn paint_camera_aperture_matte(
+    painter: &egui::Painter,
+    canvas_rect: Rect,
+    aperture: Rect,
+    cam_meta: Option<(photocraft_doc::CameraSafeGuides, photocraft_doc::CameraMotionBlur)>,
+    t: &Tokens,
+) {
     let ap = aperture.intersect(canvas_rect);
-    let matte = Color32::from_black_alpha(155);
+    let (guides, mb) = cam_meta.unwrap_or_default();
+    let matte_alpha = ((u16::from(guides.matte_opacity.min(100)) * 235) / 100) as u8;
+    let matte = Color32::from_black_alpha(matte_alpha);
     if ap.top() > canvas_rect.top() {
         painter.rect_filled(Rect::from_min_max(canvas_rect.min, pos2(canvas_rect.right(), ap.top())), CornerRadius::ZERO, matte);
     }
@@ -91,80 +458,25 @@ pub(crate) fn paint_camera_aperture_matte(painter: &egui::Painter, canvas_rect: 
     if ap.right() < canvas_rect.right() {
         painter.rect_filled(Rect::from_min_max(pos2(ap.right(), ap.top()), pos2(canvas_rect.right(), ap.bottom())), CornerRadius::ZERO, matte);
     }
-    painter.rect_stroke(ap, CornerRadius::ZERO, Stroke::new(1.5, t.accent), egui::StrokeKind::Outside);
-    let tag_rect = Rect::from_min_size(ap.left_top() + vec2(6.0, 6.0), vec2(74.0, 16.0));
-    painter.rect_filled(tag_rect, CornerRadius::from(3.0), t.accent_soft);
-    painter.text(tag_rect.center(), egui::Align2::CENTER_CENTER, "CAM VIEW", egui::FontId::monospace(9.5), t.accent_text);
-}
+    let clipped = painter.with_clip_rect(canvas_rect);
+    paint_axis_aligned_safe_guides(&clipped, aperture, guides, t);
+    clipped.rect_stroke(aperture, CornerRadius::ZERO, Stroke::new(1.5, t.accent), egui::StrokeKind::Outside);
 
-/// Paints the 2D Camera Viewfinder rectangle, center crosshair, and zoom readout on the canvas.
-pub(crate) fn paint_viewfinder_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, doc: &Document, t: &Tokens) {
-    if app.ui.timeline.camera_view_active || !app.ui.timeline.camera_overlay_visible {
-        return;
-    }
-    let Some(tl) = &doc.timeline else { return };
-    let Some(cam) = tl.camera.as_ref().filter(|c| c.enabled) else { return };
-    let mut pose = cam.eval_at(tl.current);
-    if let Some((dx, dy)) = app.ui.timeline.camera_drag_preview {
-        pose.x += dx;
-        pose.y += dy;
-    }
-    let pts: [Pos2; 4] = pose.viewport_corners(doc.size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
-    let stroke_col = if app.ui.timeline.camera_edit_on_canvas { t.accent_text } else { t.accent };
-    let stroke = Stroke::new(1.5, stroke_col);
-    for i in 0..4 {
-        painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
-    }
-    let center = pos2((pts[0].x + pts[2].x) * 0.5, (pts[0].y + pts[2].y) * 0.5);
-    painter.line_segment([center - vec2(6.0, 0.0), center + vec2(6.0, 0.0)], stroke);
-    painter.line_segment([center - vec2(0.0, 6.0), center + vec2(0.0, 6.0)], stroke);
+    let tag_origin = pos2(ap.left().max(canvas_rect.left()) + 6.0, ap.top().max(canvas_rect.top()) + 6.0);
+    let tag_rect = Rect::from_min_size(tag_origin, vec2(74.0, 16.0));
+    clipped.rect_filled(tag_rect, CornerRadius::from(3.0), t.accent_soft);
+    clipped.text(tag_rect.center(), egui::Align2::CENTER_CENTER, "CAM VIEW", egui::FontId::monospace(9.5), t.accent_text);
 
-    let badge = Rect::from_min_size(pts[0] + vec2(4.0, 4.0), vec2(66.0, 15.0));
-    painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
-    painter.rect_stroke(badge, CornerRadius::from(3.0), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
-    painter.text(
-        badge.center(),
-        egui::Align2::CENTER_CENTER,
-        format!("CAM {:.2}x", pose.zoom),
-        egui::FontId::monospace(9.0),
-        t.accent_text,
-    );
-}
-
-/// Captures primary canvas drag to pan the active 2D camera and commit a keyframe on release.
-pub(crate) fn handle_camera_canvas_drag(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform) -> bool {
-    if !app.ui.timeline.camera_edit_on_canvas || app.ui.timeline.camera_view_active {
-        app.ui.timeline.camera_drag_preview = None;
-        return false;
+    if mb.enabled {
+        let mb_rect = Rect::from_min_size(pos2(tag_rect.right() + 4.0, tag_rect.top()), vec2(52.0, 16.0));
+        clipped.rect_filled(mb_rect, CornerRadius::from(3.0), t.card);
+        clipped.rect_stroke(mb_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        clipped.text(
+            mb_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("MB {}x", mb.samples),
+            egui::FontId::monospace(9.0),
+            t.accent_text,
+        );
     }
-    let Some((cur, base_pose)) = app.session.active().and_then(|st| {
-        let tl = st.doc.timeline.as_ref()?;
-        let cam = tl.camera.as_ref().filter(|c| c.enabled)?;
-        Some((tl.current, cam.eval_at(tl.current)))
-    }) else {
-        app.ui.timeline.camera_drag_preview = None;
-        return false;
-    };
-
-    if response.dragged_by(PointerButton::Primary) {
-        let delta = xf.unmap_vec(response.drag_delta()) / xf.zoom.max(1e-4);
-        if delta.is_finite() {
-            let prev = app.ui.timeline.camera_drag_preview.unwrap_or((0.0, 0.0));
-            app.ui.timeline.camera_drag_preview = Some((prev.0 - delta.x, prev.1 - delta.y));
-        }
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        return true;
-    }
-    if response.drag_stopped()
-        && let Some((dx, dy)) = app.ui.timeline.camera_drag_preview.take()
-    {
-        let nx = base_pose.x + dx;
-        let ny = base_pose.y + dy;
-        let _ = app.run("animation.camera.setKey", json!({ "frame": cur, "x": nx, "y": ny }));
-        return true;
-    }
-    if response.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::Move);
-    }
-    app.ui.timeline.camera_drag_preview.is_some()
 }

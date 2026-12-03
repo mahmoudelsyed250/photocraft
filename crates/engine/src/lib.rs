@@ -78,6 +78,7 @@ pub use cmd::animation_clipboard_cmds;
 pub use cmd::animation_fill_cmds;
 pub use cmd::animation_sequence_cmds;
 pub use cmd::camera_cmds;
+pub use cmd::camera_cmds::CameraChannelLocks;
 pub use cmd::playblast_cmds;
 pub use cmd::artboard_cmds;
 pub use cmd::atn_cmds;
@@ -366,6 +367,8 @@ pub struct Session {
     /// Commands that left the whole document to redraw (`last_damage` None) while changing under
     /// 25 % of it ([`Session::dispatch`]). Counted in debug and test builds only; tests read it.
     pub whole_redraws: usize,
+    /// Session-scoped per-camera channel locks (`Lock X / Y / Zoom / Rot`).
+    camera_locks: std::collections::HashMap<(photocraft_doc::DocId, photocraft_doc::CameraId), CameraChannelLocks>,
 }
 
 #[cfg(test)]

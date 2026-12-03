@@ -157,12 +157,9 @@ pub fn show(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bo
         let mut rename = false;
         let has_selection = app.session.active().is_some_and(|s| s.doc.selection.is_some());
         items(app, ui, l, on_set, entries(l, on_set, has_selection), actions);
-        if !on_set
-            && let Some(st) = app.session.active()
-            && st.doc.timeline.is_some()
-            && matches!(l.content, LayerContent::Raster(_))
-            && l.frame.is_none()
-        {
+        let has_timeline = app.session.active().is_some_and(|st| st.doc.timeline.is_some());
+        let is_anim_raster = !on_set && has_timeline && matches!(l.content, LayerContent::Raster(_)) && l.frame.is_none();
+        if is_anim_raster && let Some(st) = app.session.active() {
             ui.separator();
             let multi_drawn = l.video.as_ref().is_some_and(|v| photocraft_engine::animation_bake_cmds::drawn_cel_ids(v).len() > 1);
             let locks = st.doc.effective_locks(l.id);
@@ -181,6 +178,17 @@ pub fn show(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bo
             if ui.button(ref_label).clicked() {
                 let val = if is_ref { Value::Null } else { json!(l.id.0) };
                 actions.push(("ui.animRefLayer".into(), val));
+                ui.close();
+            }
+        }
+        if has_timeline {
+            if !is_anim_raster {
+                ui.separator();
+            }
+            let mut pinned = l.ignore_camera;
+            if crate::widgets::checkbox(ui, &mut pinned, tl!("Ignore Camera (Pin to Screen)")).changed() {
+                let params = if on_set { json!({"ignoreCamera": pinned}) } else { json!({"layer": l.id.0, "ignoreCamera": pinned}) };
+                actions.push(("layer.setIgnoreCamera".into(), params));
                 ui.close();
             }
         }

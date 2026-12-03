@@ -39,6 +39,7 @@ pub enum Indicator {
     Fx,
     SmartFilters,
     Link,
+    IgnoreCamera,
     RefLayer,
     AnimBadge,
     Blend,
@@ -92,6 +93,11 @@ pub fn shows_anim_badge(l: &Layer, has_timeline: bool) -> bool {
     has_timeline && matches!(l.content, LayerContent::Raster(_)) && l.frame.is_none()
 }
 
+/// Whether `l` shows the `Ignore Camera` screen-pin icon (timeline documents with `ignore_camera`).
+pub fn shows_ignore_camera_badge(l: &Layer, has_timeline: bool) -> bool {
+    has_timeline && l.ignore_camera
+}
+
 /// Width the always-shown indicators of `l` take at the row's right (blend label excluded).
 pub fn reserved_width(l: &Layer) -> f32 {
     reserved_width_in(l, false)
@@ -125,6 +131,9 @@ pub fn reserved_width_with_ref(l: &Layer, has_timeline: bool, is_ref_layer: bool
         w += ICON_W + GAP;
     }
     if is_ref_layer {
+        w += ICON_W + GAP;
+    }
+    if shows_ignore_camera_badge(l, has_timeline) {
         w += ICON_W + GAP;
     }
     if shows_anim_badge(l, has_timeline) {
@@ -224,6 +233,9 @@ pub fn indicators_with_ref(
     if is_ref_layer {
         items.push((Indicator::RefLayer, ICON_W));
     }
+    if shows_ignore_camera_badge(l, has_timeline) {
+        items.push((Indicator::IgnoreCamera, ICON_W));
+    }
     if shows_anim_badge(l, has_timeline) {
         items.push((Indicator::AnimBadge, ANIM_BADGE_W));
     }
@@ -243,6 +255,11 @@ pub fn indicators_with_ref(
             }
             Indicator::Lock => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "lock", 12.0, t.text_faint),
             Indicator::Link => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "link-2", 12.0, t.text_faint),
+            Indicator::IgnoreCamera => {
+                icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "monitor", 12.0, t.accent);
+                ui.interact(r, ui.scope_id().with(("row-ignore-camera", l.id.0)), Sense::hover())
+                    .on_hover_text(tl!("Pinned to Screen (Ignore Camera)"));
+            }
             Indicator::RefLayer => {
                 icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "pin", 12.0, t.accent_text);
                 ui.interact(r, ui.scope_id().with(("row-ref-layer", l.id.0)), Sense::hover())

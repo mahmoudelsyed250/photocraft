@@ -1443,6 +1443,7 @@ fn render_pinned_active_layer_strip(
 fn render_camera_section(
     ui: &mut egui::Ui,
     t: &Tokens,
+    doc: &Document,
     tl: &Timeline,
     left_rect: Rect,
     track_rect: Rect,
@@ -1455,7 +1456,7 @@ fn render_camera_section(
     selection: &mut TimelineSelection,
     out: &mut StripActions,
 ) {
-    if let Some(cam) = tl.camera.as_ref() {
+    if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref()) {
         let mut cam_res = CameraMenuResult::default();
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
             paint_camera_stack_header(ui, t, left_rect, cam, names_collapsed, &mut cam_res);
@@ -1694,7 +1695,7 @@ pub(crate) fn multi_track_stack_view(
     let pinned_h = if pinned_layer.is_some() { ROW_H } else { 0.0 };
 
     let show_camera = match filter_tab {
-        TimelineFilterTab::All => tl.camera.is_some(),
+        TimelineFilterTab::All => crate::canvas::camera_overlay::active_camera_for_edit(doc).is_some() || tl.camera.is_some(),
         TimelineFilterTab::CameraGraph => true,
         TimelineFilterTab::Layers | TimelineFilterTab::Audio => false,
     };
@@ -1863,7 +1864,7 @@ pub(crate) fn multi_track_stack_view(
         );
     }
     if show_camera {
-        render_camera_section(ui, t, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, out);
+        render_camera_section(ui, t, doc, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, out);
     }
     if show_audio_empty || !visible_audio_tracks.is_empty() {
         render_audio_tracks_section(

@@ -762,12 +762,33 @@ pub struct TimelineUi {
     /// Show the 2D Camera Viewfinder frame overlay on canvas when Camera View is off.
     #[serde(default = "default_true")]
     pub camera_overlay_visible: bool,
-    /// Interactive canvas drag to pan the active 2D Camera keyframe.
+    /// Interactive Camera Edit Mode on canvas (gizmos + pivot anchor).
     #[serde(default, skip)]
     pub camera_edit_on_canvas: bool,
-    /// Live drag offset `[dx, dy]` while panning the 2D Camera on canvas.
+    /// When true (default), gizmo/numeric edits in Camera Edit Mode create/update keyframes.
+    #[serde(default = "default_true")]
+    pub camera_auto_key: bool,
+    /// Optional document-space pivot anchor for 2D Camera zoom/rotate (`None` = camera center).
     #[serde(default, skip)]
-    pub camera_drag_preview: Option<(f32, f32)>,
+    pub camera_pivot_doc: Option<[f64; 2]>,
+    /// Active drag snapshot on 2D Camera canvas gizmo (recomputed purely from drag start).
+    #[serde(default, skip)]
+    pub(crate) camera_drag: Option<crate::canvas::camera_overlay::CameraDragSnapshot>,
+    /// Unkeyed live preview pose when `camera_auto_key` is false `(camera_id, frame, pose)`.
+    #[serde(default, skip)]
+    pub camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
+    /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
+    #[serde(default, skip)]
+    pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
+    /// One-shot request to fit workspace view to the active camera aperture.
+    #[serde(default, skip)]
+    pub camera_fit_requested: bool,
+    /// Cached TextureHandle for live `render_camera_frame` (Motion Blur / Ignore Camera layers).
+    #[serde(default, skip)]
+    pub(crate) camera_preview_cache: Option<crate::canvas::camera_overlay::CameraPreviewTexCache>,
+    /// Screen rect of the top-center `CAMERA EDIT MODE` banner (blocks canvas drags on its buttons).
+    #[serde(default, skip)]
+    pub camera_banner_rect: Option<egui::Rect>,
     /// Stage 3A Animator Coloring Suite UI state (mode, gap closing, area scaling, swatches).
     #[serde(default)]
     pub anim_color: crate::panels::timeline_anim_tools::AnimColorUiState,
@@ -868,7 +889,14 @@ impl Default for TimelineUi {
             camera_view_active: false,
             camera_overlay_visible: true,
             camera_edit_on_canvas: false,
-            camera_drag_preview: None,
+            camera_auto_key: true,
+            camera_pivot_doc: None,
+            camera_drag: None,
+            camera_free_preview: None,
+            camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
+            camera_fit_requested: false,
+            camera_preview_cache: None,
+            camera_banner_rect: None,
             anim_color: crate::panels::timeline_anim_tools::AnimColorUiState::default(),
             guides: crate::panels::timeline_anim_tools::AnimGuidesUiState::default(),
             anim_3b: crate::panels::timeline_anim_3b::Anim3bUiState::default(),
@@ -2629,8 +2657,9 @@ fn unified_frame_strip(
         }
     });
 
+    let doc_opt_cam = app.session.active().map(|s| &s.doc);
     if filter_tab != TimelineFilterTab::Layers
-        && let Some(cam) = tl.camera.as_ref()
+        && let Some(cam) = doc_opt_cam.and_then(|d| crate::canvas::camera_overlay::active_camera_for_edit(d)).or(tl.camera.as_ref())
     {
         let cam_avail = ui.available_width().max(64.0);
         let (cam_rect, _) = ui.allocate_exact_size(vec2(cam_avail, crate::panels::timeline_camera::CAMERA_ROW_H), Sense::hover());
@@ -3081,6 +3110,10 @@ struct TimelineFrameCollect {
     toggle_camera_view: bool,
     set_camera_overlay_visible: Option<bool>,
     toggle_camera_edit_on_canvas: bool,
+    set_camera_auto_key: Option<bool>,
+    reset_camera_pivot: bool,
+    fit_camera_to_view: bool,
+    set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     playblast_format: Option<&'static str>,
     playblast_scale_set: Option<f32>,
     playblast_transparent_bg_set: Option<bool>,
@@ -3138,6 +3171,18 @@ impl TimelineFrameCollect {
         }
         if c.toggle_edit_on_canvas {
             self.toggle_camera_edit_on_canvas = true;
+        }
+        if c.set_auto_key.is_some() {
+            self.set_camera_auto_key = c.set_auto_key;
+        }
+        if c.reset_pivot {
+            self.reset_camera_pivot = true;
+        }
+        if c.fit_camera_to_view {
+            self.fit_camera_to_view = true;
+        }
+        if c.set_free_preview.is_some() {
+            self.set_camera_free_preview = c.set_free_preview;
         }
     }
 }
@@ -3644,15 +3689,26 @@ fn render_timeline_contents(
                 );
                 collected.merge_audio(audio_out);
                 let mut cam_out = crate::panels::timeline_camera::CameraMenuResult::default();
-                crate::panels::timeline_camera::camera_toolbar_dropdown(
-                    ui,
-                    t,
+                let doc_ref_cam = app.session.active().map(|st| &*st.doc);
+                let cam_locks = app
+                    .session
+                    .active()
+                    .and_then(|st| {
+                        let cam = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc)?;
+                        Some(app.session.camera_channel_locks(st.doc.id, cam.id))
+                    })
+                    .unwrap_or_default();
+                let cam_state = crate::panels::timeline_camera::CameraDropdownState {
+                    doc: doc_ref_cam,
                     tl,
-                    app.ui.timeline.camera_view_active,
-                    app.ui.timeline.camera_overlay_visible,
-                    app.ui.timeline.camera_edit_on_canvas,
-                    &mut cam_out,
-                );
+                    locks: cam_locks,
+                    camera_view_active: app.ui.timeline.camera_view_active,
+                    camera_overlay_visible: app.ui.timeline.camera_overlay_visible,
+                    camera_edit_on_canvas: app.ui.timeline.camera_edit_on_canvas,
+                    camera_auto_key: app.ui.timeline.camera_auto_key,
+                    free_preview: app.ui.timeline.camera_free_preview,
+                };
+                crate::panels::timeline_camera::camera_toolbar_dropdown(ui, t, &cam_state, &mut cam_out);
                 collected.merge_camera(cam_out);
                 let mut anim_out = crate::panels::timeline_anim_tools::AnimToolsCollect::default();
                 let doc_ref = app.session.active().map(|st| &*st.doc);
@@ -4004,7 +4060,8 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.onion.popup_open = false;
         app.ui.timeline.onion.shift_trace_editing = false;
         app.ui.timeline.camera_edit_on_canvas = false;
-        app.ui.timeline.camera_drag_preview = None;
+        app.ui.timeline.camera_drag = None;
+        app.ui.timeline.camera_free_preview = None;
         app.ui.timeline.popover_frame = None;
     }
     apply_onion_and_stack_toggles(app, ctx, c);
@@ -4012,6 +4069,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_view_active = !app.ui.timeline.camera_view_active;
         if app.ui.timeline.camera_view_active {
             app.ui.timeline.camera_edit_on_canvas = false;
+            app.ui.timeline.camera_drag = None;
+            app.ui.timeline.camera_free_preview = None;
+            app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
         }
     }
     if let Some(ov) = c.set_camera_overlay_visible {
@@ -4021,7 +4081,26 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_edit_on_canvas = !app.ui.timeline.camera_edit_on_canvas;
         if app.ui.timeline.camera_edit_on_canvas {
             app.ui.timeline.camera_view_active = false;
+            app.ui.timeline.camera_overlay_visible = true;
+        } else {
+            app.ui.timeline.camera_drag = None;
+            app.ui.timeline.camera_free_preview = None;
         }
+    }
+    if let Some(ak) = c.set_camera_auto_key {
+        app.ui.timeline.camera_auto_key = ak;
+        if ak {
+            app.ui.timeline.camera_free_preview = None;
+        }
+    }
+    if c.reset_camera_pivot {
+        app.ui.timeline.camera_pivot_doc = None;
+    }
+    if c.fit_camera_to_view {
+        app.ui.timeline.camera_fit_requested = true;
+    }
+    if let Some(fp) = c.set_camera_free_preview {
+        app.ui.timeline.camera_free_preview = Some(fp);
     }
     if c.toggle_names_collapsed {
         app.ui.timeline.stack_names_collapsed = !app.ui.timeline.stack_names_collapsed;
@@ -4326,7 +4405,8 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.drag_base_selection = None;
     tl_ui.audio_clip_drag = None;
     tl_ui.audio_rename = None;
-    tl_ui.camera_drag_preview = None;
+    tl_ui.camera_drag = None;
+    tl_ui.camera_free_preview = None;
     tl_ui.float_resize = None;
     tl_ui.stack_layer_drag = None;
     tl_ui.stack_rename = None;
@@ -4357,7 +4437,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
     let has_drag = tl_ui.strip_drag.is_some()
         || tl_ui.audio_clip_drag.is_some()
         || tl_ui.audio_rename.is_some()
-        || tl_ui.camera_drag_preview.is_some()
+        || tl_ui.camera_drag.is_some()
         || tl_ui.float_resize.is_some()
         || tl_ui.stack_layer_drag.is_some()
         || tl_ui.stack_rename.is_some()
@@ -5678,7 +5758,7 @@ mod tests {
 
         h.get_by_label("Timeline camera").click();
         h.run_steps(2);
-        h.get_by_label("Camera View (Live Preview)").click();
+        h.get_by_label("Look Through Camera").click();
         h.run_steps(2);
         assert!(h.state().ui.timeline.camera_view_active);
         h.get_by_label("Remove Camera Track").click();
