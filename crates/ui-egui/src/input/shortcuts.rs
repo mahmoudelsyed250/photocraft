@@ -814,6 +814,16 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) ->
             return true;
         }
     }
+    if crate::shortcut_dispatch::has_selected_audio_clips(app) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete) || i.consume_key(Modifiers::SHIFT, Key::Backspace)) {
+            crate::shortcut_dispatch::dispatch_timeline_delete_slots(app, ctx);
+            return true;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
+            crate::shortcut_dispatch::dispatch_audio_split_hook(app, ctx);
+            return true;
+        }
+    }
     if !crate::shortcut_dispatch::timeline_has_focus(app, ctx) {
         return false;
     }

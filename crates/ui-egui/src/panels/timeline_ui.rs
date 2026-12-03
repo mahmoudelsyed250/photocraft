@@ -1883,6 +1883,7 @@ pub(crate) struct StripActions {
     pub(crate) open_audio_import: bool,
     pub(crate) open_audio_add_track: bool,
     pub(crate) open_audio_import_on_track: Option<AudioTrackId>,
+    pub(crate) move_clips_to_new_track: Option<Vec<(u64, f64)>>,
     pub(crate) strip_content_x0: Option<f32>,
     pub(crate) hovered_frame: Option<usize>,
     pub(crate) set_camera_auto_key: Option<bool>,
@@ -1915,12 +1916,39 @@ impl StripActions {
     }
 }
 
+/// Returns the smallest frame-label stride (`1, 2, 5, ...`) whose spacing `stride * p` fits `max_frame_num`'s digits.
+pub(crate) fn ruler_label_stride(p: f32, max_frame_num: usize) -> usize {
+    const STRIDES: [usize; 10] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000];
+    let digits = max_frame_num.max(1).ilog10() as usize + 1;
+    let label_w = digits as f32 * 6.2 + 8.0;
+    STRIDES.iter().copied().find(|&s| (s as f32) * p >= label_w).unwrap_or(1000)
+}
+
+/// Returns true when frame `f` should paint its 1-based ruler number without overlapping `cur` or neighbors.
+pub(crate) fn should_paint_ruler_label(f: usize, cur: usize, p: f32, max_frame_num: usize) -> bool {
+    if f == cur {
+        return true;
+    }
+    let digits = max_frame_num.max(1).ilog10() as usize + 1;
+    let label_w = digits as f32 * 6.2 + 8.0;
+    let stride = ruler_label_stride(p, max_frame_num);
+    let is_tick = if stride == 1 {
+        true
+    } else if f == 0 {
+        ((stride - 1) as f32) * p >= label_w
+    } else {
+        (f + 1).is_multiple_of(stride)
+    };
+    is_tick && (f.abs_diff(cur) as f32) * p >= label_w
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_empty_slot(
     painter: &egui::Painter,
     t: &Tokens,
     strip_rect: Rect,
     p: f32,
+    len: usize,
     i: usize,
     cur: usize,
     work_start: usize,
@@ -1948,7 +1976,7 @@ fn paint_empty_slot(
     if hidden_override {
         paint_hidden_frame_badge(painter, t, body_rect);
     }
-    if p >= 16.0 || i == 0 || (i + 1).is_multiple_of(5) || i == cur {
+    if should_paint_ruler_label(i, cur, p, len) {
         let num_color = if i == cur { t.accent_text } else { t.text_dim };
         painter.text(top_rect.center(), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::monospace(9.5), num_color);
     }
@@ -1960,6 +1988,7 @@ fn paint_drawn_block(
     t: &Tokens,
     strip_rect: Rect,
     p: f32,
+    len: usize,
     video: Option<&VideoData>,
     cid: CelId,
     head: usize,
@@ -2000,7 +2029,7 @@ fn paint_drawn_block(
             t.chrome
         };
         painter.rect_filled(slot_top, egui::CornerRadius::ZERO, top_fill);
-        if p >= 16.0 || f == head || f == cur || (f + 1).is_multiple_of(5) {
+        if should_paint_ruler_label(f, cur, p, len) {
             let num_color = if f == cur { t.accent_text } else { t.text_dim };
             painter.text(slot_top.center(), egui::Align2::CENTER_CENTER, (f + 1).to_string(), egui::FontId::monospace(9.5), num_color);
         }
@@ -2083,7 +2112,7 @@ fn paint_strip_visuals(
         if cid.is_empty() {
             let sel = selected_frames.contains(&i);
             let hidden = v.is_some_and(|video| video.overrides.at(i).and_then(|o| o.visible) == Some(false));
-            paint_empty_slot(painter, t, strip_rect, p, i, cur, work_start, work_end, sel, hidden);
+            paint_empty_slot(painter, t, strip_rect, p, len, i, cur, work_start, work_end, sel, hidden);
             if sel {
                 visual_sel.insert(i);
             }
@@ -2096,7 +2125,7 @@ fn paint_strip_visuals(
                     tail += 1;
                 }
             }
-            paint_drawn_block(painter, t, strip_rect, p, v, cid, head, tail, cur, work_start, work_end, selected_frames, active_stretch, &mut visual_sel);
+            paint_drawn_block(painter, t, strip_rect, p, len, v, cid, head, tail, cur, work_start, work_end, selected_frames, active_stretch, &mut visual_sel);
             i = tail + 1;
         }
     }
@@ -2232,6 +2261,9 @@ pub(crate) fn update_cell_drag(
 pub(crate) fn finish_or_click_cell(
     ui: &egui::Ui,
     resp: &egui::Response,
+    strip_rect: Rect,
+    p: f32,
+    len: usize,
     layer_id: LayerId,
     at: usize,
     cur: usize,
@@ -2249,9 +2281,15 @@ pub(crate) fn finish_or_click_cell(
         if let Some(finished) = strip_drag.take() {
             match finished {
                 StripDrag::Scrub => {
-                    out.stop = true;
-                    out.scrubbed_frame = Some(cur);
+                    let target = resp
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+                        .map_or(cur, |pos| (((pos.x - strip_rect.left()) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize);
+                    out.scrubbed_frame = Some(target);
                     out.scrub_is_drag = false;
+                    if target != cur {
+                        out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+                    }
                 }
                 StripDrag::Stretch { head, delta, .. } if delta != 0 => {
                     let clear_only = ui.input(|i| i.modifiers.alt);
@@ -2537,12 +2575,17 @@ fn unified_frame_strip(
     let has_clip = app.session.frame_clipboard.is_some();
     let filter_tab = app.ui.timeline.filter_tab;
     let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref()).filter(|a| !a.is_empty());
+    let audio_scroll_len = if filter_tab != TimelineFilterTab::Layers && app.ui.timeline.audio_slip_open {
+        crate::panels::timeline_audio::audio_scroll_frames(tl.duration.max(len), audio_opt, tl.fps)
+    } else {
+        len
+    };
 
     let scroll_out = egui::ScrollArea::horizontal().id_salt("timeline-strip-scroll").auto_shrink([false, true]).max_height(CELL_H + 14.0).show(ui, |ui| {
         let vis = ui.clip_rect();
         *last_strip_rect = Some(vis);
 
-        let total_w = (len as f32 * p).max(ui.available_width().max(1.0));
+        let total_w = (audio_scroll_len as f32 * p).max(ui.available_width().max(1.0));
         let (strip_rect, _) = ui.allocate_exact_size(vec2(total_w, CELL_H), Sense::hover());
         out.strip_content_x0 = Some(strip_rect.left());
         if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
@@ -2683,12 +2726,29 @@ fn unified_frame_strip(
                 );
             }
             if resp.dragged() {
-                if matches!(*strip_drag, Some(StripDrag::Scrub)) {
+                if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
                     out.stop = true;
                 }
                 update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, &mut scrub_target);
             }
-            finish_or_click_cell(ui, &resp, layer_id, at, cur, selection, selection_anchor, drag_base, strip_drag, context_frame, true, link_tracks, out);
+            finish_or_click_cell(
+                ui,
+                &resp,
+                strip_rect,
+                p,
+                len,
+                layer_id,
+                at,
+                cur,
+                selection,
+                selection_anchor,
+                drag_base,
+                strip_drag,
+                context_frame,
+                true,
+                link_tracks,
+                out,
+            );
 
             if v.is_some() {
                 let ctx_at = context_frame.unwrap_or(at);
@@ -2761,7 +2821,9 @@ fn unified_frame_strip(
             && target != cur
             && out.actions.is_empty()
         {
-            out.stop = true;
+            if app.ui.timeline.playing {
+                out.stop = true;
+            }
             out.scrubbed_frame = Some(target);
             out.scrub_is_drag = true;
             out.actions.push(("timeline.setFrame", json!({ "frame": target })));
@@ -2808,7 +2870,7 @@ fn unified_frame_strip(
             tl,
             audio,
             p,
-            len,
+            audio_scroll_len,
             scroll_out.state.clamped_offset().x,
             audio_ui,
             selection,
@@ -2825,6 +2887,9 @@ fn unified_frame_strip(
         }
         if slip_res.open_import_on_track.is_some() {
             out.open_audio_import_on_track = slip_res.open_import_on_track;
+        }
+        if slip_res.move_clips_to_new_track.is_some() {
+            out.move_clips_to_new_track = slip_res.move_clips_to_new_track;
         }
         out.actions.extend(slip_res.actions);
     } else {
@@ -3226,6 +3291,7 @@ struct TimelineFrameCollect {
     open_audio_import: bool,
     open_audio_add_track: bool,
     open_audio_import_on_track: Option<AudioTrackId>,
+    move_clips_to_new_track: Option<Vec<(u64, f64)>>,
     set_filter_tab: Option<TimelineFilterTab>,
     set_audio_in_frames: Option<bool>,
     set_audio_slip_open: Option<bool>,
@@ -3285,6 +3351,9 @@ impl TimelineFrameCollect {
         if let Some(jf) = a.jump_to_frame {
             self.scrubbed_frame = Some(jf);
             self.scrub_is_drag = false;
+        }
+        if a.move_clips_to_new_track.is_some() {
+            self.move_clips_to_new_track = a.move_clips_to_new_track;
         }
     }
 
@@ -3941,6 +4010,9 @@ fn render_timeline_contents(
             if strip_out.open_audio_import_on_track.is_some() {
                 collected.open_audio_import_on_track = strip_out.open_audio_import_on_track;
             }
+            if strip_out.move_clips_to_new_track.is_some() {
+                collected.move_clips_to_new_track = strip_out.move_clips_to_new_track;
+            }
             collected.strip_content_x0 = strip_out.strip_content_x0;
             collected.hovered_frame = strip_out.hovered_frame;
         }
@@ -4254,7 +4326,8 @@ fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play
     if stop_play {
         let was_playing = app.ui.timeline.playing;
         app.ui.timeline.playing = false;
-        if was_playing || !scrubbing {
+        let in_scrub_drag = matches!(app.ui.timeline.strip_drag, Some(StripDrag::Scrub));
+        if was_playing || (!scrubbing && !in_scrub_drag) {
             app.audio_player.stop();
         }
         return;
@@ -4330,6 +4403,30 @@ pub(crate) fn toggle_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
     apply_playback_toggle(app, ctx, false, true, false);
 }
 
+fn apply_move_clips_to_new_track(app: &mut PhotocraftApp, items: Vec<(u64, f64)>) {
+    match app.run("animation.audio.addTrack", json!({})) {
+        Ok(reply) => {
+            let Some(tid) = reply.get("trackId").and_then(Value::as_u64) else {
+                app.ui.status = tl!("Failed to resolve newly created audio track.").into();
+                app.ui.status_error = true;
+                return;
+            };
+            let payload: Vec<Value> = items
+                .into_iter()
+                .map(|(cid, start_sec)| json!({ "clipId": cid, "targetTrackId": tid, "startSec": start_sec }))
+                .collect();
+            if let Err(e) = app.run("animation.audio.moveClips", json!({ "clips": payload })) {
+                app.ui.status = e;
+                app.ui.status_error = true;
+            }
+        }
+        Err(e) => {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+    }
+}
+
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
     apply_timeline_toggles(app, ctx, tl, &c);
     apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play, c.scrubbed_frame.is_some());
@@ -4343,8 +4440,12 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     for (cmd, p) in c.actions {
         let chain_layer = c.scene && cmd == "timeline.create";
         let result = app.run(cmd, p);
-        if let Ok(reply) = &result {
-            select_audio_clips_from_reply(app, cmd, reply);
+        match &result {
+            Ok(reply) => select_audio_clips_from_reply(app, cmd, reply),
+            Err(e) => {
+                app.ui.status = e.clone();
+                app.ui.status_error = true;
+            }
         }
         if cmd == "animation.cel.paste"
             && let Ok(reply) = &result
@@ -4363,6 +4464,9 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
         if chain_layer && result.is_ok() {
             let _ = app.run("layer.new.layer", json!({}));
         }
+    }
+    if let Some(items) = c.move_clips_to_new_track {
+        apply_move_clips_to_new_track(app, items);
     }
     if let Some(marker_id_opt) = c.open_marker_editor
         && let Some(st) = app.session.active()
@@ -4388,20 +4492,18 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
         if !app.ui.timeline.playing
             && app.ui.timeline.audio_scrub_enabled
             && (!is_drag || app.ui.timeline.last_scrub_audio_frame != Some(target))
+            && let Some(st) = app.session.active()
+            && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
+            && app.audio_player.play_scrub_frame(
+                audio,
+                t,
+                target,
+                app.ui.timeline.audio_scrub_window_ms,
+                app.ui.timeline.audio_scrub_volume,
+                is_drag,
+            )
         {
             app.ui.timeline.last_scrub_audio_frame = Some(target);
-            if let Some(st) = app.session.active()
-                && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
-            {
-                app.audio_player.play_scrub_frame(
-                    audio,
-                    t,
-                    target,
-                    app.ui.timeline.audio_scrub_window_ms,
-                    app.ui.timeline.audio_scrub_volume,
-                    is_drag,
-                );
-            }
         }
     } else if !ctx.input(|i| i.pointer.any_down()) {
         app.ui.timeline.last_scrub_audio_frame = None;
@@ -4664,6 +4766,7 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         rename: &mut audio_rename,
         waveform_gain: &mut audio_wf_gain,
         track_rects: &mut audio_track_rects,
+        new_track_drop_rect: None,
         has_clipboard: has_audio_cb,
     };
     let mut cam_key_anchor = app.ui.timeline.camera_key_anchor;
@@ -4820,6 +4923,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
             rename: &mut audio_rename,
             waveform_gain: &mut audio_wf_gain,
             track_rects: &mut audio_track_rects,
+            new_track_drop_rect: None,
             has_clipboard: has_audio_cb,
         };
         let mut cam_key_anchor = app.ui.timeline.camera_key_anchor;

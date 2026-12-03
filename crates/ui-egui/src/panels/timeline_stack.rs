@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 use crate::panels::timeline_audio::{
-    AUDIO_ROW_H, AudioMenuResult, AudioUiState, paint_audio_drag_overlay, paint_audio_stack_header, paint_audio_track_row,
+    AUDIO_DROP_ZONE_H, AUDIO_ROW_H, AudioClipDrag, AudioMenuResult, AudioUiState, audio_scroll_frames, paint_audio_drag_overlay,
+    paint_audio_stack_header, paint_audio_track_row, paint_new_track_drop_zone,
 };
 use crate::panels::timeline_camera::{
     CAMERA_ROW_H, CUTS_ROW_H, CameraMenuResult, CameraUiState, paint_camera_cuts_stack_header, paint_camera_cuts_track_row,
@@ -22,7 +23,7 @@ use crate::timeline_ui::{
     CELL_H, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection, TimelineViewMode,
     clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill, paint_hidden_frame_badge,
     paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range, selection_targets_value, shift_selection_frames,
-    show_cell_context_menu, start_cell_drag, update_cell_drag,
+    should_paint_ruler_label, show_cell_context_menu, start_cell_drag, update_cell_drag,
 };
 
 const RULER_H: f32 = 18.0;
@@ -523,15 +524,18 @@ fn paint_sticky_top_ruler(
     scroll_x: f32,
     p: f32,
     len: usize,
+    vis_len: usize,
     cur: usize,
+    playing: bool,
     strip_drag: &mut Option<StripDrag>,
     out: &mut StripActions,
 ) {
     ui.painter().rect_filled(ruler_rect, egui::CornerRadius::ZERO, t.chrome);
     let clipped = ui.painter().with_clip_rect(ruler_rect);
     let content_x0 = ruler_rect.left() - scroll_x;
-    let first = (((ruler_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
-    let last = (((ruler_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
+    let vis_len = vis_len.max(len).max(1);
+    let first = (((ruler_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(vis_len - 1);
+    let last = (((ruler_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(vis_len - 1);
     let work_start = tl.work_start.min(len - 1);
     let work_end = tl.work_end.clamp(work_start + 1, len);
 
@@ -540,7 +544,7 @@ fn paint_sticky_top_ruler(
         let in_work = (work_start..work_end).contains(&f);
         let fill = if f == cur { t.accent_soft } else if in_work { t.card } else { t.chrome };
         clipped.rect_filled(cell, egui::CornerRadius::ZERO, fill);
-        if p >= 16.0 || f == 0 || (f + 1).is_multiple_of(5) || f == cur {
+        if should_paint_ruler_label(f, cur, p, vis_len) {
             let fg = if f == cur { t.accent_text } else { t.text_dim };
             clipped.text(cell.center(), egui::Align2::CENTER_CENTER, (f + 1).to_string(), egui::FontId::monospace(9.5), fg);
         }
@@ -585,7 +589,9 @@ fn paint_sticky_top_ruler(
         *strip_drag = Some(StripDrag::Scrub);
     }
     if resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged() {
-        out.stop = true;
+        if playing {
+            out.stop = true;
+        }
         if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
             let target = frame_at_pos(pos);
             if target != cur {
@@ -606,7 +612,9 @@ fn paint_sticky_top_ruler(
             .interact_pointer_pos()
             .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
             .map_or(cur, frame_at_pos);
-        out.stop = true;
+        if playing {
+            out.stop = true;
+        }
         out.scrubbed_frame = Some(target);
         out.scrub_is_drag = false;
         if target != cur {
@@ -1113,6 +1121,17 @@ fn handle_stack_cell_drag(
         *drag_base = None;
         if let Some(finished) = strip_drag.take() {
             match finished {
+                StripDrag::Scrub => {
+                    let target = resp
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+                        .map_or(cur, |pos| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize);
+                    out.scrubbed_frame = Some(target);
+                    out.scrub_is_drag = false;
+                    if target != cur {
+                        out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+                    }
+                }
                 StripDrag::Stretch { head, delta, .. } if delta != 0 => {
                     let clear_only = ui.input(|i| i.modifiers.alt);
                     out.stop = true;
@@ -1464,7 +1483,9 @@ fn render_pinned_active_layer_strip(
         if (resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
         {
-            out.stop = true;
+            if app.ui.timeline.playing {
+                out.stop = true;
+            }
             let target = frame_at_pos(pos);
             if target != cur {
                 out.scrubbed_frame = Some(target);
@@ -1483,7 +1504,9 @@ fn render_pinned_active_layer_strip(
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
                 .map_or(cur, frame_at_pos);
-            out.stop = true;
+            if app.ui.timeline.playing {
+                out.stop = true;
+            }
             out.scrubbed_frame = Some(target);
             out.scrub_is_drag = false;
             if target != cur {
@@ -1575,6 +1598,7 @@ fn render_audio_tracks_section(
     out: &mut StripActions,
 ) {
     audio_ui.track_rects.clear();
+    audio_ui.new_track_drop_rect = None;
     let Some(audio) = audio_opt.filter(|_| !tracks.is_empty()) else {
         let row_rect = Rect::from_min_size(pos2(outer_rect.left(), top_y), vec2(outer_rect.width(), AUDIO_ROW_H));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
@@ -1604,6 +1628,20 @@ fn render_audio_tracks_section(
         });
         lane_rects.push((idx, left_rect, track_rect));
     }
+    let show_drop_zone = matches!(audio_ui.clip_drag.as_ref(), Some(AudioClipDrag::Move { .. }));
+    let drop_left_rect = if show_drop_zone {
+        let drop_y = top_y + tracks.len() as f32 * AUDIO_ROW_H;
+        let dl = Rect::from_min_size(pos2(outer_rect.left(), drop_y), vec2(header_w, AUDIO_DROP_ZONE_H));
+        let dr = Rect::from_min_size(pos2(outer_rect.left() + header_w, drop_y), vec2((outer_rect.width() - header_w).max(1.0), AUDIO_DROP_ZONE_H));
+        audio_ui.new_track_drop_rect = Some(dr);
+        tracks_union = Some(match tracks_union {
+            Some(r) => r.union(dr),
+            None => dr,
+        });
+        Some((dl, dr))
+    } else {
+        None
+    };
     for (idx, left_rect, track_rect) in lane_rects {
         let track = tracks[idx];
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
@@ -1617,6 +1655,12 @@ fn render_audio_tracks_section(
                 ui.painter().with_clip_rect(track_rect).line_segment([pos2(ph_x, track_rect.top()), pos2(ph_x, track_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
             }
         });
+    }
+    if let Some((dl, dr)) = drop_left_rect {
+        let active = matches!(audio_ui.clip_drag.as_ref(), Some(AudioClipDrag::Move { create_new_track: true, .. }));
+        ui.painter().rect_filled(dl, egui::CornerRadius::ZERO, t.chrome.gamma_multiply(0.85));
+        ui.painter().line_segment([dl.left_bottom(), dl.right_bottom()], Stroke::new(1.0, t.card_border));
+        paint_new_track_drop_zone(ui.painter(), t, dr, active);
     }
     if let Some(bounds) = tracks_union {
         let content_x0 = outer_rect.left() + header_w - scroll_x;
@@ -1634,6 +1678,9 @@ fn render_audio_tracks_section(
     }
     if aud_res.open_import_on_track.is_some() {
         out.open_audio_import_on_track = aud_res.open_import_on_track;
+    }
+    if aud_res.move_clips_to_new_track.is_some() {
+        out.move_clips_to_new_track = aud_res.move_clips_to_new_track;
     }
     out.actions.extend(aud_res.actions);
 }
@@ -1783,10 +1830,16 @@ pub(crate) fn multi_track_stack_view(
         _ => Vec::new(),
     };
     let show_audio_empty = filter_tab == TimelineFilterTab::Audio && visible_audio_tracks.is_empty();
+    let show_new_audio_drop = !visible_audio_tracks.is_empty() && matches!(audio_ui.clip_drag.as_ref(), Some(AudioClipDrag::Move { .. }));
     let audio_h = if show_audio_empty {
         AUDIO_ROW_H
     } else {
-        visible_audio_tracks.len() as f32 * AUDIO_ROW_H
+        visible_audio_tracks.len() as f32 * AUDIO_ROW_H + if show_new_audio_drop { AUDIO_DROP_ZONE_H } else { 0.0 }
+    };
+    let scroll_len = if !visible_audio_tracks.is_empty() {
+        audio_scroll_frames(len, doc.audio.as_ref(), tl.fps)
+    } else {
+        len
     };
 
     let row_count = rows.len().max(1);
@@ -1826,7 +1879,7 @@ pub(crate) fn multi_track_stack_view(
     let grid_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, body_top), outer_rect.max);
     *last_strip_rect = Some(outer_rect);
 
-    let horiz_override = handle_stack_wheel(ui, outer_rect, ruler_rect, grid_rect.width(), len, pitch, *stack_scroll, filter_tab == TimelineFilterTab::Audio);
+    let horiz_override = handle_stack_wheel(ui, outer_rect, ruler_rect, grid_rect.width(), scroll_len, pitch, *stack_scroll, filter_tab == TimelineFilterTab::Audio);
     let p = *pitch;
     let mut visible_rows = (0usize, row_count - 1);
     let mut visible_frames = (0usize, (len - 1).min(64));
@@ -1844,7 +1897,7 @@ pub(crate) fn multi_track_stack_view(
         }
         let scroll_out = area.show(ui, |ui| {
             let vis = ui.clip_rect();
-            let content_w = (len as f32 * p).max(grid_rect.width().max(1.0));
+            let content_w = (scroll_len as f32 * p).max(grid_rect.width().max(1.0));
             let content_h = if show_layer_rows {
                 (row_count as f32 * ROW_H).max(grid_rect.height().max(ROW_H))
             } else {
@@ -1926,7 +1979,7 @@ pub(crate) fn multi_track_stack_view(
         render_stack_corner(ui, t, corner_rect, names_collapsed, rows.len(), out);
     });
     ui.scope_builder(egui::UiBuilder::new().max_rect(ruler_rect), |ui| {
-        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, scroll_now.x, p, len, cur, strip_drag, out);
+        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, scroll_now.x, p, len, scroll_len, cur, app.ui.timeline.playing, strip_drag, out);
     });
     if let Some(p_row) = pinned_layer.as_ref() {
         render_pinned_active_layer_strip(
@@ -1998,7 +2051,7 @@ pub(crate) fn multi_track_stack_view(
             aud_top,
             scroll_now.x,
             p,
-            len,
+            scroll_len,
             cur,
             visible_frames,
             names_collapsed,
@@ -2008,6 +2061,7 @@ pub(crate) fn multi_track_stack_view(
         );
     } else {
         audio_ui.track_rects.clear();
+        audio_ui.new_track_drop_rect = None;
     }
     if show_layer_rows {
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
@@ -2034,7 +2088,9 @@ pub(crate) fn multi_track_stack_view(
         && target != cur
         && out.actions.is_empty()
     {
-        out.stop = true;
+        if app.ui.timeline.playing {
+            out.stop = true;
+        }
         out.scrubbed_frame = Some(target);
         out.scrub_is_drag = true;
         out.actions.push(("timeline.setFrame", json!({ "frame": target })));

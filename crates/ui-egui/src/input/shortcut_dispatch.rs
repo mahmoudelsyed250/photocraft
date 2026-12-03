@@ -523,10 +523,22 @@ pub(crate) fn dispatch_timeline_delete_slots(app: &mut PhotocraftApp, ctx: &egui
     run_timeline_cmd(app, ctx, "animation.frame.delete", json!({ "targets": targets, "linked": linked }), true);
 }
 
+/// True when Timeline is open and at least one audio clip is currently selected.
+pub(crate) fn has_selected_audio_clips(app: &PhotocraftApp) -> bool {
+    app.ui.timeline.open
+        && matches!(
+            app.ui.timeline.selection,
+            crate::timeline_ui::TimelineSelection::Audio { ref clips, .. } if !clips.is_empty()
+        )
+}
+
 /// PR #13: Routes Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+Shift+V / Delete contextually from TimelineSelection.
 fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, shift: bool) -> bool {
     if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear") {
         return false;
+    }
+    if has_selected_audio_clips(app) && Focus::of(ctx) != Focus::Text {
+        return dispatch_audio_timeline_shortcut(app, ctx, id, shift);
     }
     if !timeline_has_focus(app, ctx) {
         return false;
@@ -539,7 +551,8 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
             dispatch_camera_timeline_shortcut(app, ctx, id, &list)
         }
         TimelineSelection::None
-            if app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+            if (app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+                || (app.ui.timeline.audio_slip_open && app.session.frame_clipboard.is_none()))
                 && matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace")
                 && app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty()) =>
         {
@@ -719,7 +732,7 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, last: boo
                         && let Some(st) = app.session.active()
                         && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
                     {
-                        app.audio_player.play_scrub_frame(
+                        let _ = app.audio_player.play_scrub_frame(
                             audio,
                             t,
                             t.current,
