@@ -408,13 +408,69 @@ fn dispatch_audio_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context
     }
 }
 
-/// Audio Split (`S` key when an Audio clip selection is active on Timeline).
-pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let clip_ids: Vec<u64> = app.ui.timeline.selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
-    if clip_ids.is_empty() {
-        return;
+/// Resolves unlocked audio clip IDs and playhead seconds eligible for `S` (Split at Playhead).
+pub(crate) fn resolve_audio_split_targets(app: &PhotocraftApp, ctx: &egui::Context) -> Option<(Vec<u64>, f64)> {
+    let st = app.session.active()?;
+    let tl = st.doc.timeline.as_ref()?;
+    let audio = st.doc.audio.as_ref().filter(|a| !a.is_empty())?;
+    let at_sec = f64::from(tl.current as u32) / f64::from(tl.fps.max(1e-3));
+    let can_split = |c: &photocraft_doc::AudioClip| at_sec > c.timeline_start_sec + 0.005 && at_sec < c.timeline_end_sec() - 0.005;
+
+    let sel_ids = app.ui.timeline.selection.selected_audio_clips();
+    if !sel_ids.is_empty() {
+        let mut from_sel = Vec::new();
+        for tr in &audio.tracks {
+            if tr.locked {
+                continue;
+            }
+            for c in &tr.clips {
+                if sel_ids.contains(&c.id) && can_split(c) {
+                    from_sel.push(c.id.0);
+                }
+            }
+        }
+        if !from_sel.is_empty() {
+            return Some((from_sel, at_sec));
+        }
     }
-    let at_sec = playhead_seconds(app);
+
+    if let Some(tid) = ctx.input(|i| i.pointer.hover_pos()).and_then(|p| app.ui.timeline.audio_track_at(p))
+        && let Some(tr) = audio.track_by_id(tid)
+        && !tr.locked
+    {
+        let on_hovered: Vec<u64> = tr.clips.iter().filter(|c| can_split(c)).map(|c| c.id.0).collect();
+        if !on_hovered.is_empty() {
+            return Some((on_hovered, at_sec));
+        }
+    }
+
+    let in_audio_ctx = app.ui.timeline.filter_tab == crate::timeline_ui::TimelineFilterTab::Audio
+        || app.ui.timeline.audio_slip_open
+        || matches!(app.ui.timeline.selection, crate::timeline_ui::TimelineSelection::Audio { .. });
+    if in_audio_ctx {
+        for tr in &audio.tracks {
+            if tr.locked {
+                continue;
+            }
+            if let Some(c) = tr.clips.iter().find(|c| can_split(c)) {
+                return Some((vec![c.id.0], at_sec));
+            }
+        }
+    }
+    None
+}
+
+/// Audio Split (`S` key when an audio clip is selected or under the playhead in audio context).
+pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let (clip_ids, at_sec) = if let Some((ids, sec)) = resolve_audio_split_targets(app, ctx) {
+        (ids, sec)
+    } else {
+        let ids: Vec<u64> = app.ui.timeline.selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
+        if ids.is_empty() {
+            return;
+        }
+        (ids, playhead_seconds(app))
+    };
     run_timeline_cmd(app, ctx, "animation.audio.split", json!({ "clipIds": clip_ids, "atSec": at_sec }), true);
 }
 

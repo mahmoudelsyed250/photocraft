@@ -1882,6 +1882,7 @@ pub(crate) struct StripActions {
     pub(crate) toggle_link_tracks: bool,
     pub(crate) open_audio_import: bool,
     pub(crate) open_audio_add_track: bool,
+    pub(crate) open_audio_import_on_track: Option<AudioTrackId>,
     pub(crate) strip_content_x0: Option<f32>,
     pub(crate) hovered_frame: Option<usize>,
     pub(crate) set_camera_auto_key: Option<bool>,
@@ -2247,6 +2248,11 @@ pub(crate) fn finish_or_click_cell(
         *drag_base = None;
         if let Some(finished) = strip_drag.take() {
             match finished {
+                StripDrag::Scrub => {
+                    out.stop = true;
+                    out.scrubbed_frame = Some(cur);
+                    out.scrub_is_drag = false;
+                }
                 StripDrag::Stretch { head, delta, .. } if delta != 0 => {
                     let clear_only = ui.input(|i| i.modifiers.alt);
                     out.stop = true;
@@ -2677,6 +2683,9 @@ fn unified_frame_strip(
                 );
             }
             if resp.dragged() {
+                if matches!(*strip_drag, Some(StripDrag::Scrub)) {
+                    out.stop = true;
+                }
                 update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, &mut scrub_target);
             }
             finish_or_click_cell(ui, &resp, layer_id, at, cur, selection, selection_anchor, drag_base, strip_drag, context_frame, true, link_tracks, out);
@@ -2813,6 +2822,9 @@ fn unified_frame_strip(
         }
         if slip_res.open_add_track_dialog {
             out.open_audio_add_track = true;
+        }
+        if slip_res.open_import_on_track.is_some() {
+            out.open_audio_import_on_track = slip_res.open_import_on_track;
         }
         out.actions.extend(slip_res.actions);
     } else {
@@ -3213,6 +3225,7 @@ struct TimelineFrameCollect {
     auto_classify_toggle: Option<bool>,
     open_audio_import: bool,
     open_audio_add_track: bool,
+    open_audio_import_on_track: Option<AudioTrackId>,
     set_filter_tab: Option<TimelineFilterTab>,
     set_audio_in_frames: Option<bool>,
     set_audio_slip_open: Option<bool>,
@@ -3247,6 +3260,9 @@ impl TimelineFrameCollect {
         }
         if a.open_add_track_dialog {
             self.open_audio_add_track = true;
+        }
+        if a.open_import_on_track.is_some() {
+            self.open_audio_import_on_track = a.open_import_on_track;
         }
         if a.set_in_frames.is_some() {
             self.set_audio_in_frames = a.set_in_frames;
@@ -3922,6 +3938,9 @@ fn render_timeline_contents(
             if strip_out.open_audio_add_track {
                 collected.open_audio_add_track = true;
             }
+            if strip_out.open_audio_import_on_track.is_some() {
+                collected.open_audio_import_on_track = strip_out.open_audio_import_on_track;
+            }
             collected.strip_content_x0 = strip_out.strip_content_x0;
             collected.hovered_frame = strip_out.hovered_frame;
         }
@@ -3997,7 +4016,14 @@ fn start_sequence_import_dialog(app: &mut PhotocraftApp, target: SequenceImportT
     }
 }
 
-fn start_audio_import_dialog(app: &mut PhotocraftApp, add_track: bool) {
+#[derive(Clone, Copy, Debug)]
+enum AudioImportMode {
+    Replace,
+    AddTrack,
+    OnTrack(AudioTrackId),
+}
+
+fn start_audio_import_dialog(app: &mut PhotocraftApp, mode: AudioImportMode) {
     let initial_dir = crate::file_dialog::last_used_dir(&app.ui.recent_files);
     let extensions = Some(vec![
         "wav".into(),
@@ -4012,7 +4038,16 @@ fn start_audio_import_dialog(app: &mut PhotocraftApp, add_track: bool) {
     let res = app.ask_file(FileDialogRequest::Open { multiple: false, initial_dir, extensions }, move |app, answer| match answer {
         FileDialogAnswer::Paths(paths) => {
             let Some(path) = paths.into_iter().next() else { return Ok(Value::Null) };
-            app.run("animation.audio.import", json!({ "path": path, "addTrack": add_track }))
+            let params = match mode {
+                AudioImportMode::Replace => json!({ "path": path, "addTrack": false }),
+                AudioImportMode::AddTrack => json!({ "path": path, "addTrack": true }),
+                AudioImportMode::OnTrack(tid) => json!({ "path": path, "targetTrackId": tid.0 }),
+            };
+            let reply = app.run("animation.audio.import", params)?;
+            app.ui.timeline.audio_slip_open = true;
+            select_audio_clips_from_reply(app, "animation.audio.import", &reply);
+            sync_timeline_selection_from_app(app);
+            Ok(reply)
         }
         _ => Err("audio import requires a local audio file path".into()),
     });
@@ -4215,10 +4250,13 @@ fn start_playback_audio_at_current(app: &mut PhotocraftApp, now: f64) {
     }
 }
 
-fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play: bool, toggle_play: bool) {
+fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context, stop_play: bool, toggle_play: bool, scrubbing: bool) {
     if stop_play {
+        let was_playing = app.ui.timeline.playing;
         app.ui.timeline.playing = false;
-        app.audio_player.stop();
+        if was_playing || !scrubbing {
+            app.audio_player.stop();
+        }
         return;
     }
     if !toggle_play {
@@ -4251,7 +4289,9 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
     }
     if !matches!(
         cmd,
-        "animation.audio.importBatch"
+        "animation.audio.import"
+            | "animation.audio.importBatch"
+            | "animation.audio.duplicateTrack"
             | "animation.audio.split"
             | "animation.audio.paste"
             | "animation.audio.duplicate"
@@ -4287,12 +4327,12 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
 
 /// Public entry point for contextual Spacebar Play/Pause playback toggle.
 pub(crate) fn toggle_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    apply_playback_toggle(app, ctx, false, true);
+    apply_playback_toggle(app, ctx, false, true, false);
 }
 
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
     apply_timeline_toggles(app, ctx, tl, &c);
-    apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play);
+    apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play, c.scrubbed_frame.is_some());
     if let Some(spd) = c.set_playback_speed {
         app.ui.timeline.playback_speed = spd.clamp(0.25, 2.0);
         if app.ui.timeline.playing {
@@ -4369,10 +4409,12 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     if let Some(target) = c.open_seq_import {
         start_sequence_import_dialog(app, target);
     }
-    if c.open_audio_add_track {
-        start_audio_import_dialog(app, true);
+    if let Some(tid) = c.open_audio_import_on_track {
+        start_audio_import_dialog(app, AudioImportMode::OnTrack(tid));
+    } else if c.open_audio_add_track {
+        start_audio_import_dialog(app, AudioImportMode::AddTrack);
     } else if c.open_audio_import {
-        start_audio_import_dialog(app, false);
+        start_audio_import_dialog(app, AudioImportMode::Replace);
     }
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, c.anim_tools);
     crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, ctx, c.anim_3b);
@@ -4454,7 +4496,7 @@ fn apply_resize_delta(start: Rect, edges: u8, dx: f32, dy: f32) -> ([f32; 2], [f
 }
 
 fn update_float_resize(ctx: &egui::Context, app: &mut PhotocraftApp, locked: bool) {
-    if locked || app.ui.timeline.strip_drag.is_some() {
+    if locked || app.ui.timeline.strip_drag.is_some() || app.ui.timeline.audio_clip_drag.is_some() {
         app.ui.timeline.float_resize = None;
         return;
     }
@@ -4585,7 +4627,8 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let have_doc = app.session.active().is_some();
     let t = Tokens::get(ui.ctx());
     let locked = app.session.prefs().workspace_locked;
-    let is_single_row = app.ui.timeline.view_mode == TimelineViewMode::SingleRow;
+    let is_single_row = app.ui.timeline.view_mode == TimelineViewMode::SingleRow
+        && matches!(app.ui.timeline.filter_tab, TimelineFilterTab::All | TimelineFilterTab::Layers);
 
     let mut hide_sources = app.ui.timeline.hide_sources;
     let mut seq_opts = SeqImportUiOpts {
@@ -5114,7 +5157,7 @@ fn maybe_prefetch_upcoming_frames(app: &mut PhotocraftApp) {
     slot.1.notify_one();
 }
 
-fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timeline, audio: &photocraft_doc::AudioTimeline, now: f64) -> bool {
+fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timeline, now: f64) -> bool {
     use crate::panels::timeline_audio::PlaybackClockSample;
 
     let fps = f64::from(t.fps.max(1.0));
@@ -5130,7 +5173,9 @@ fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timel
                 app.ui.timeline.play_anchor_time = now;
                 app.ui.timeline.play_anchor_frame = start;
                 app.ui.timeline.play_last_steps = 0;
-                app.audio_player.play_loop(audio, t, start, end, speed);
+                if let Some(audio) = app.session.active().and_then(|d| d.doc.audio.clone()).filter(|a| !a.is_empty()) {
+                    app.audio_player.play_loop(&audio, t, start, end, speed);
+                }
                 if start != t.current {
                     let _ = app.run("timeline.setFrame", json!({ "frame": start as u64 }));
                 }
@@ -5149,15 +5194,17 @@ fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timel
 }
 
 fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let Some((t, audio_opt)) = app.session.active().and_then(|d| d.doc.timeline.clone().map(|t| (t, d.doc.audio.clone()))) else {
+    let Some((t, has_audio)) = app
+        .session
+        .active()
+        .and_then(|d| d.doc.timeline.clone().map(|t| (t, d.doc.audio.as_ref().is_some_and(|a| !a.is_empty()))))
+    else {
         app.ui.timeline.playing = false;
         app.audio_player.stop();
         return;
     };
     let now = ctx.input(|i| i.time);
-    if let Some(audio) = audio_opt.as_ref().filter(|a| !a.is_empty())
-        && tick_audio_master_playback(app, &t, audio, now)
-    {
+    if has_audio && tick_audio_master_playback(app, &t, now) {
         ctx.request_repaint();
         return;
     }
@@ -5180,8 +5227,8 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.ui.timeline.play_anchor_time = now;
             app.ui.timeline.play_anchor_frame = next;
             app.ui.timeline.play_last_steps = 0;
-            if let Some(audio) = audio_opt.as_ref() {
-                app.audio_player.play_loop(audio, &t, start, end, speed as f32);
+            if has_audio && let Some(audio) = app.session.active().and_then(|d| d.doc.audio.clone()).filter(|a| !a.is_empty()) {
+                app.audio_player.play_loop(&audio, &t, start, end, speed as f32);
             }
         }
         if next != t.current {

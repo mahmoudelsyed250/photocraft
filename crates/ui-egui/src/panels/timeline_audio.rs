@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use web_time::{Duration, Instant};
 
 use crate::theme::Tokens;
-use crate::timeline_ui::{TimelineSelection, playhead_color, selection_stroke};
+use crate::timeline_ui::{TimelineSelection, playhead_color};
 
 /// Height of a frame-aligned Audio Waveform Track row.
 pub(crate) const AUDIO_ROW_H: f32 = 48.0;
@@ -27,14 +27,16 @@ pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 const SCRUB_HANN_FADE_MS: f32 = 6.0;
 const PLAY_HANN_FADE_MS: f32 = 4.0;
 const LOOP_HANN_FADE_MS: f32 = 2.0;
-const DRAG_SCRUB_MIN_INTERVAL_MS: u64 = 32;
+const DRAG_SCRUB_CADENCE_MS: u64 = 55;
+const DRAG_SCRUB_MIN_WIN_MS: f32 = 60.0;
+const DRAG_SCRUB_MAX_WIN_MS: f32 = 75.0;
 const AUDIO_STARTUP_LATENCY_COMP_SEC: f64 = 0.020;
 const MAX_MIX_OUT_FRAMES: usize = 48_000 * 180;
 const SNAP_THRESHOLD_PX: f32 = 6.0;
 const MIN_CLIP_DUR_SEC: f64 = 0.01;
-const EDGE_HIT_PX: f32 = 6.0;
-const CORNER_HIT_W: f32 = 12.0;
-const CORNER_HIT_H: f32 = 12.0;
+const EDGE_HIT_PX: f32 = 7.0;
+const CORNER_HIT_W: f32 = 8.0;
+const CORNER_HIT_H: f32 = 8.0;
 
 const AUDIO_COLOR_PRESETS: [[u8; 4]; 8] = [
     [76, 154, 248, 255],
@@ -76,12 +78,11 @@ struct AudioClockState {
 
 enum AudioCommand {
     Scrub {
-        req_gen: u64,
+        stop_gen: u64,
         audio: AudioTimeline,
         start_sec: f64,
         window_sec: f64,
         scrub_volume: f32,
-        is_drag: bool,
     },
     PlayFrom {
         req_gen: u64,
@@ -108,6 +109,7 @@ struct AudioWorkerShared {
     slot: Mutex<Option<AudioCommand>>,
     cv: Condvar,
     generation: AtomicU64,
+    stop_or_play_gen: AtomicU64,
     clock: Mutex<AudioClockState>,
     instance_id: u64,
 }
@@ -118,6 +120,7 @@ impl AudioWorkerShared {
             slot: Mutex::new(None),
             cv: Condvar::new(),
             generation: AtomicU64::new(0),
+            stop_or_play_gen: AtomicU64::new(0),
             clock: Mutex::new(AudioClockState::default()),
             instance_id,
         }
@@ -129,6 +132,14 @@ impl AudioWorkerShared {
 
     fn current_gen(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    fn next_stop_or_play_gen(&self) -> u64 {
+        self.stop_or_play_gen.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    fn current_stop_or_play_gen(&self) -> u64 {
+        self.stop_or_play_gen.load(Ordering::Acquire)
     }
 
     fn push(&self, cmd: AudioCommand) {
@@ -393,7 +404,6 @@ struct AudioWorkerDiskState {
     ping_paths: [PathBuf; 2],
     play_path: Option<PathBuf>,
     cached_loop: Option<(AudioCacheKey, PathBuf)>,
-    last_scrub_at: Option<Instant>,
     seq: u64,
 }
 
@@ -411,7 +421,6 @@ impl AudioWorkerDiskState {
             ],
             play_path: None,
             cached_loop: None,
-            last_scrub_at: None,
             seq: 0,
         }
     }
@@ -453,53 +462,29 @@ fn winmm_play_file(path: &std::path::Path, loops: bool) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn wait_scrub_debounce(shared: &AudioWorkerShared, last_scrub_at: Option<Instant>, req_gen: u64) -> bool {
-    let Some(prev) = last_scrub_at else {
-        return shared.current_gen() == req_gen;
-    };
-    let min_gap = Duration::from_millis(DRAG_SCRUB_MIN_INTERVAL_MS);
-    let elapsed = prev.elapsed();
-    if elapsed >= min_gap {
-        return shared.current_gen() == req_gen;
-    }
-    let mut rem = min_gap.saturating_sub(elapsed);
-    let mut guard = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
-    while guard.is_none() && shared.current_gen() == req_gen && !rem.is_zero() {
-        let (next_guard, res) = shared.cv.wait_timeout(guard, rem).unwrap_or_else(PoisonError::into_inner);
-        guard = next_guard;
-        if res.timed_out() {
-            break;
-        }
-        rem = min_gap.saturating_sub(prev.elapsed());
-    }
-    guard.is_none() && shared.current_gen() == req_gen
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn handle_worker_scrub(
     shared: &AudioWorkerShared,
     disk: &mut AudioWorkerDiskState,
-    req_gen: u64,
+    stop_gen: u64,
     audio: AudioTimeline,
     start_sec: f64,
     window_sec: f64,
     scrub_volume: f32,
-    is_drag: bool,
 ) {
-    if is_drag && !wait_scrub_debounce(shared, disk.last_scrub_at, req_gen) {
+    if shared.current_stop_or_play_gen() != stop_gen {
         return;
     }
-    if shared.current_gen() != req_gen {
+    if shared.slot.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
         return;
     }
     let Some(wav) = mix_stereo_wav_slice(&audio, start_sec, window_sec, 1.0, scrub_volume, SCRUB_HANN_FADE_MS) else {
-        if shared.current_gen() == req_gen {
+        if shared.current_stop_or_play_gen() == stop_gen {
             winmm_stop();
         }
         return;
     };
-    if shared.current_gen() != req_gen {
+    if shared.current_stop_or_play_gen() != stop_gen {
         return;
     }
     #[cfg(target_os = "windows")]
@@ -507,15 +492,13 @@ fn handle_worker_scrub(
         let slot_idx = disk.ping_idx;
         disk.ping_idx ^= 1;
         let path = &disk.ping_paths[slot_idx];
-        if std::fs::write(path, &wav).is_ok() && shared.current_gen() == req_gen {
+        if std::fs::write(path, &wav).is_ok() && shared.current_stop_or_play_gen() == stop_gen {
             winmm_play_file(path, false);
-            disk.last_scrub_at = Some(Instant::now());
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = wav;
-        disk.last_scrub_at = Some(Instant::now());
+        let _ = (disk, wav);
     }
 }
 
@@ -628,8 +611,8 @@ fn spawn_audio_worker(shared: Arc<AudioWorkerShared>) {
                         winmm_stop();
                     }
                 }
-                Some(AudioCommand::Scrub { req_gen, audio, start_sec, window_sec, scrub_volume, is_drag }) => {
-                    handle_worker_scrub(&shared, &mut disk, req_gen, audio, start_sec, window_sec, scrub_volume, is_drag);
+                Some(AudioCommand::Scrub { stop_gen, audio, start_sec, window_sec, scrub_volume }) => {
+                    handle_worker_scrub(&shared, &mut disk, stop_gen, audio, start_sec, window_sec, scrub_volume);
                 }
                 Some(AudioCommand::PlayFrom { req_gen, audio, start_sec, dur_sec, speed }) => {
                     handle_worker_play_from(&shared, &mut disk, req_gen, audio, start_sec, dur_sec, speed);
@@ -650,6 +633,7 @@ fn spawn_audio_worker(shared: Arc<AudioWorkerShared>) {
 pub struct AudioPlayer {
     worker: Option<Arc<AudioWorkerShared>>,
     is_looping_key: Option<AudioCacheKey>,
+    last_drag_scrub_at: Option<Instant>,
     has_played: bool,
 }
 
@@ -657,8 +641,11 @@ impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
         if let Some(shared) = self.worker.take() {
+            shared.next_stop_or_play_gen();
             shared.next_gen();
             shared.push(AudioCommand::Shutdown);
+        } else if self.has_played {
+            winmm_stop();
         }
     }
 }
@@ -679,6 +666,7 @@ impl AudioPlayer {
     /// Plays `audio` aligned to `from_frame..end_frame` at review `speed` (`0.25..=2.0`).
     pub fn play_from(&mut self, audio: &AudioTimeline, tl: &Timeline, from_frame: usize, end_frame: usize, speed: f32) {
         self.is_looping_key = None;
+        self.last_drag_scrub_at = None;
         self.has_played = true;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = from_frame as f64 / fps;
@@ -687,6 +675,7 @@ impl AudioPlayer {
         let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
 
         let shared = self.ensure_worker();
+        shared.next_stop_or_play_gen();
         let req_gen = shared.next_gen();
         {
             let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -719,6 +708,7 @@ impl AudioPlayer {
             return;
         }
         self.is_looping_key = Some(key);
+        self.last_drag_scrub_at = None;
         self.has_played = true;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = start_frame as f64 / fps;
@@ -726,6 +716,7 @@ impl AudioPlayer {
         let dur_sec = frames as f64 / fps;
 
         let shared = self.ensure_worker();
+        shared.next_stop_or_play_gen();
         let req_gen = shared.next_gen();
         {
             let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -751,7 +742,7 @@ impl AudioPlayer {
         });
     }
 
-    /// Enqueues a latest-position-wins click-free Hann-windowed scrub slice for `frame`.
+    /// Enqueues a periodic click-free Hann-windowed scrub slice for `frame` without UI-thread stalls.
     pub fn play_scrub_frame(
         &mut self,
         audio: &AudioTimeline,
@@ -761,20 +752,30 @@ impl AudioPlayer {
         scrub_volume: f32,
         is_drag: bool,
     ) {
+        if is_drag
+            && self
+                .last_drag_scrub_at
+                .is_some_and(|prev| prev.elapsed() < Duration::from_millis(DRAG_SCRUB_CADENCE_MS))
+        {
+            return;
+        }
+        self.last_drag_scrub_at = if is_drag { Some(Instant::now()) } else { None };
         self.is_looping_key = None;
         self.has_played = true;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = frame as f64 / fps;
-        let win_ms = if window_ms.is_finite() {
-            window_ms.clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS)
+        let base_ms = if window_ms.is_finite() { window_ms } else { DEFAULT_SCRUB_WINDOW_MS };
+        let win_ms = if is_drag {
+            base_ms.clamp(DRAG_SCRUB_MIN_WIN_MS, DRAG_SCRUB_MAX_WIN_MS)
         } else {
-            DEFAULT_SCRUB_WINDOW_MS
+            base_ms.clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS)
         };
         let window_sec = f64::from(win_ms) / 1000.0;
         let vol = if scrub_volume.is_finite() { scrub_volume.clamp(0.0, 2.0) } else { 1.0 };
 
         let shared = self.ensure_worker();
-        let req_gen = shared.next_gen();
+        let stop_gen = shared.current_stop_or_play_gen();
+        let _ = shared.next_gen();
         {
             let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
             clk.active_gen = 0;
@@ -782,12 +783,11 @@ impl AudioPlayer {
             clk.started_at = None;
         }
         shared.push(AudioCommand::Scrub {
-            req_gen,
+            stop_gen,
             audio: audio.clone(),
             start_sec,
             window_sec,
             scrub_volume: vol,
-            is_drag,
         });
     }
 
@@ -824,10 +824,12 @@ impl AudioPlayer {
         }
     }
 
-    /// Stops any active asynchronous audio playback immediately.
+    /// Stops any active asynchronous audio playback without blocking the UI thread.
     pub fn stop(&mut self) {
         self.is_looping_key = None;
+        self.last_drag_scrub_at = None;
         if let Some(shared) = &self.worker {
+            shared.next_stop_or_play_gen();
             let req_gen = shared.next_gen();
             {
                 let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -836,9 +838,6 @@ impl AudioPlayer {
                 clk.started_at = None;
             }
             shared.push(AudioCommand::Stop { req_gen });
-        }
-        if self.has_played {
-            winmm_stop();
         }
     }
 }
@@ -849,6 +848,7 @@ pub(crate) struct AudioMenuResult {
     pub stop: bool,
     pub open_import_dialog: bool,
     pub open_add_track_dialog: bool,
+    pub open_import_on_track: Option<AudioTrackId>,
     pub set_in_frames: Option<bool>,
     pub set_slip_open: Option<bool>,
     pub set_scrub_enabled: Option<bool>,
@@ -1113,7 +1113,7 @@ fn paint_header_bottom_row(
     paint_db_drag_pill(ui, t, vol_rect, track, out);
     paint_pan_drag_pill(ui, t, pan_rect, track, out);
     paint_wf_gain_pill(ui, t, wf_rect, track.id, audio_ui.waveform_gain);
-    paint_track_add_button(ui, t, add_rect, track.id, out);
+    paint_track_add_button(ui, t, add_rect, track, out);
     paint_track_menu_button(ui, t, menu_rect, track, audio_ui.rename, out);
 }
 
@@ -1217,21 +1217,26 @@ fn paint_wf_gain_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: Audio
     let _ = resp.on_hover_text(tl!("Visual Waveform Gain Display (visual only) — Drag or double-click to reset 1.0x"));
 }
 
-fn paint_track_add_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: AudioTrackId, out: &mut AudioMenuResult) {
-    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-add", track_id.0)), Sense::click());
+fn paint_track_add_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-add", track.id.0)), Sense::click());
     let fill = if resp.hovered() { t.hover } else { t.field };
     ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::monospace(10.0), t.text);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Add Audio Track {}", track_id.0)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Add Audio Track {}", track.id.0)));
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        if ui.button(tl!("Add Empty Track")).clicked() {
-            out.actions.push(("animation.audio.addTrack", json!({})));
+        if ui.add_enabled(!track.locked, egui::Button::new(tl!("Import Clip onto This Track..."))).clicked() {
+            out.stop = true;
+            out.open_import_on_track = Some(track.id);
             ui.close();
         }
         if ui.button(tl!("Import Audio Track...")).clicked() {
             out.stop = true;
             out.open_add_track_dialog = true;
+            ui.close();
+        }
+        if ui.button(tl!("Add Empty Track")).clicked() {
+            out.actions.push(("animation.audio.addTrack", json!({})));
             ui.close();
         }
     });
@@ -1253,6 +1258,17 @@ fn paint_track_menu_button(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Track Options {}", track.name)));
     let ctx = ui.ctx().clone();
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if ui.add_enabled(!track.locked, egui::Button::new(tl!("Import Clip onto This Track..."))).clicked() {
+            out.stop = true;
+            out.open_import_on_track = Some(track.id);
+            ui.close();
+        }
+        if ui.button(tl!("Duplicate Track")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.duplicateTrack", json!({ "trackId": track.id.0 })));
+            ui.close();
+        }
+        ui.separator();
         if ui.button(tl!("Rename Track")).clicked() {
             *rename = Some((track.id, track.name.clone()));
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", track.id.0))));
@@ -1370,14 +1386,14 @@ fn hit_test_clip_zone(clip_rect: Rect, pv: &ClipPreview, px_per_sec: f64, pos: e
     let fi_x = clip_rect.left() + (pv.fade_in_sec * px_per_sec) as f32;
     let fo_x = clip_rect.right() - (pv.fade_out_sec * px_per_sec) as f32;
     if pos.y <= clip_rect.top() + CORNER_HIT_H {
-        if (pos.x - fi_x).abs() <= CORNER_HIT_W * 0.7 || pos.x <= clip_rect.left() + CORNER_HIT_W {
+        if (pos.x - fi_x).abs() <= CORNER_HIT_W || pos.x <= clip_rect.left() + CORNER_HIT_W {
             return ClipZone::FadeIn;
         }
-        if (pos.x - fo_x).abs() <= CORNER_HIT_W * 0.7 || pos.x >= clip_rect.right() - CORNER_HIT_W {
+        if (pos.x - fo_x).abs() <= CORNER_HIT_W || pos.x >= clip_rect.right() - CORNER_HIT_W {
             return ClipZone::FadeOut;
         }
     }
-    if clip_rect.width() >= EDGE_HIT_PX * 2.5 {
+    if clip_rect.width() >= EDGE_HIT_PX * 2.2 {
         if pos.x <= clip_rect.left() + EDGE_HIT_PX {
             return ClipZone::TrimLeft;
         }
@@ -1455,7 +1471,9 @@ pub(crate) fn paint_audio_track_row(
     show_inline_badge: bool,
     out: &mut AudioMenuResult,
 ) {
-    audio_ui.track_rects.push((track.id, track_rect));
+    if !audio_ui.track_rects.iter().any(|(id, _)| *id == track.id) {
+        audio_ui.track_rects.push((track.id, track_rect));
+    }
     let resp = ui.interact(track_rect, ui.make_persistent_id(("tl-aud-track", id_salt, track.id.0)), Sense::click_and_drag());
     let access_name = if id_salt == "single" {
         tl!("Audio slip ribbon").to_string()
@@ -1483,9 +1501,8 @@ pub(crate) fn paint_audio_track_row(
     let fps_f = f64::from(tl.fps.max(1e-3));
     let px_per_sec = fps_f * f64::from(p);
     let audible = audio.track_is_audible(track);
-    let track_col = egui::Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 230);
+    let track_col = egui::Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 235);
     let wave_col = if audible { track_col } else { t.text_dim };
-    let clip_bg = if audible { track_col.gamma_multiply(0.14) } else { t.card.gamma_multiply(0.4) };
 
     for clip in &track.clips {
         let Some(asset) = audio.assets.get(&clip.asset_id) else {
@@ -1499,9 +1516,18 @@ pub(crate) fn paint_audio_track_row(
         }
         let vis_x0 = x0.max(track_rect.left());
         let vis_x1 = x1.min(track_rect.right());
-        let clip_rect = Rect::from_min_max(pos2(vis_x0, track_rect.top() + 2.0), pos2(vis_x1.max(vis_x0 + 2.0), track_rect.bottom() - 2.0));
+        let clip_rect = Rect::from_min_max(pos2(vis_x0, track_rect.top() + 2.0), pos2(vis_x1.max(vis_x0 + 3.0), track_rect.bottom() - 2.0));
         let selected = selection.contains_audio_clip(clip.id);
+        let clip_bg = if selected {
+            track_col.gamma_multiply(0.32)
+        } else if audible {
+            track_col.gamma_multiply(0.19)
+        } else {
+            t.card.gamma_multiply(0.55)
+        };
         clipped.rect_filled(clip_rect, egui::CornerRadius::from(3.0), clip_bg);
+        let title_bar = Rect::from_min_max(clip_rect.min, pos2(clip_rect.right(), (clip_rect.top() + 13.0).min(clip_rect.bottom())));
+        clipped.rect_filled(title_bar, egui::CornerRadius::from(2.0), wave_col.gamma_multiply(if selected { 0.30 } else { 0.16 }));
 
         if track.waveform_visible {
             paint_bipolar_clip_waveform(
@@ -1524,18 +1550,25 @@ pub(crate) fn paint_audio_track_row(
         paint_clip_fades(&clipped, clip_rect, x0, x1, px_per_sec, &pv, t, wave_col, selected);
 
         let stroke = if selected {
-            selection_stroke(t)
+            Stroke::new(2.0, t.accent_text)
         } else {
-            Stroke::new(1.0, wave_col.gamma_multiply(0.6))
+            Stroke::new(1.0, wave_col.gamma_multiply(0.8))
         };
         clipped.rect_stroke(clip_rect, egui::CornerRadius::from(3.0), stroke, StrokeKind::Inside);
+        if selected && clip_rect.width() >= 18.0 {
+            let grip_col = t.accent_text.gamma_multiply(0.85);
+            let gy0 = clip_rect.center().y - 6.0;
+            let gy1 = clip_rect.center().y + 6.0;
+            clipped.line_segment([pos2(clip_rect.left() + 3.0, gy0), pos2(clip_rect.left() + 3.0, gy1)], Stroke::new(1.5, grip_col));
+            clipped.line_segment([pos2(clip_rect.right() - 3.0, gy0), pos2(clip_rect.right() - 3.0, gy1)], Stroke::new(1.5, grip_col));
+        }
         if clip_rect.width() >= 48.0 {
-            clipped.text(
-                pos2(clip_rect.left() + 5.0, clip_rect.top() + 3.0),
+            clipped.with_clip_rect(title_bar.shrink2(vec2(4.0, 0.0))).text(
+                pos2(clip_rect.left() + 5.0, clip_rect.top() + 2.0),
                 egui::Align2::LEFT_TOP,
                 &asset.name,
                 egui::FontId::proportional(9.0),
-                t.text.gamma_multiply(0.85),
+                if selected { t.primary_text } else { t.text.gamma_multiply(0.92) },
             );
         }
     }
@@ -1702,10 +1735,11 @@ fn find_clip_at_pos<'a>(
         let pv = preview_for_clip(clip, drag);
         let x0 = content_x0 + (pv.start_sec * px_per_sec) as f32;
         let x1 = content_x0 + ((pv.start_sec + pv.duration_sec) * px_per_sec) as f32;
-        let clip_rect = Rect::from_min_max(pos2(x0, track_rect.top() + 2.0), pos2(x1.max(x0 + 4.0), track_rect.bottom() - 2.0));
-        if clip_rect.contains(pos) {
-            let zone = hit_test_clip_zone(clip_rect, &pv, px_per_sec, pos);
-            return Some((clip, zone, clip_rect, pv));
+        let full_rect = Rect::from_min_max(pos2(x0, track_rect.top() + 2.0), pos2(x1.max(x0 + 4.0), track_rect.bottom() - 2.0));
+        let vis_rect = full_rect.intersect(track_rect);
+        if vis_rect.width() > 0.0 && vis_rect.height() > 0.0 && vis_rect.contains(pos) {
+            let zone = hit_test_clip_zone(full_rect, &pv, px_per_sec, pos);
+            return Some((clip, zone, full_rect, pv));
         }
     }
     None
@@ -1757,6 +1791,9 @@ fn start_clip_drag(
     let Some((clip, zone, clip_rect, pv)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) else {
         return;
     };
+    if !selection.contains_audio_clip(clip.id) {
+        selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
+    }
     let alt = ui.input(|i| i.modifiers.alt);
     *audio_ui.clip_drag = Some(match zone {
         ClipZone::FadeIn => AudioClipDrag::FadeIn {
@@ -1806,9 +1843,6 @@ fn start_clip_drag(
             new_offset: pv.source_offset_sec,
         },
         ClipZone::Body => {
-            if !selection.contains_audio_clip(clip.id) {
-                selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
-            }
             let sel_ids = selection.selected_audio_clips();
             let mut moved = Vec::new();
             for tr in &audio.tracks {
@@ -2006,6 +2040,34 @@ fn commit_clip_drag(drag: AudioClipDrag, audio_ui: &AudioUiState<'_>, out: &mut 
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_clip_pointer_press(
+    ui: &egui::Ui,
+    track: &AudioTrack,
+    track_rect: Rect,
+    audio: &AudioTimeline,
+    content_x0: f32,
+    px_per_sec: f64,
+    len: usize,
+    pos: egui::Pos2,
+    selection: &mut TimelineSelection,
+) {
+    let max_f = len.saturating_sub(1);
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+    if let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
+        if shift {
+            let ordered = ordered_clip_ids(audio);
+            selection.select_audio_clip_range(&ordered, clip.id, 0, max_f, ctrl);
+        } else if ctrl {
+            selection.toggle_audio_clip(clip.id, 0, max_f);
+        } else if !selection.contains_audio_clip(clip.id) {
+            selection.select_audio_clip(clip.id, 0, max_f);
+        }
+    } else if !ctrl && !shift {
+        selection.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_audio_track_interaction(
     ui: &egui::Ui,
     t: &Tokens,
@@ -2024,14 +2086,21 @@ fn handle_audio_track_interaction(
 ) {
     update_hover_cursor(ui, track, track_rect, content_x0, px_per_sec, audio_ui.clip_drag.as_ref());
 
+    if ui.input(|i| i.pointer.primary_pressed())
+        && resp.is_pointer_button_down_on()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())))
+    {
+        handle_clip_pointer_press(ui, track, track_rect, audio, content_x0, px_per_sec, len, pos, selection);
+    }
+
     if !track.locked {
         if resp.drag_started()
-            && let Some(pos) = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())).or_else(|| resp.interact_pointer_pos())
         {
             start_clip_drag(ui, track, track_rect, audio, content_x0, px_per_sec, len, pos, audio_ui, selection);
         }
         if resp.dragged()
-            && let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+            && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
         {
             update_active_clip_drag(ui, audio, content_x0, p, cur, px_per_sec, pos, audio_ui);
         }
@@ -2043,39 +2112,56 @@ fn handle_audio_track_interaction(
     }
 
     if resp.clicked()
-        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
         if let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
-            let max_f = len.saturating_sub(1);
-            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
-            if shift {
-                let ordered = ordered_clip_ids(audio);
-                selection.select_audio_clip_range(&ordered, clip.id, 0, max_f, ctrl);
-            } else if ctrl {
-                selection.toggle_audio_clip(clip.id, 0, max_f);
-            } else {
-                selection.select_audio_clip(clip.id, 0, max_f);
+            if !ctrl && !shift {
+                selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
             }
-        } else if !ui.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift) {
+        } else if !ctrl && !shift {
             selection.clear();
         }
     }
 
     if resp.secondary_clicked()
-        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
         && let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)
         && !selection.contains_audio_clip(clip.id)
     {
         selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
     }
 
-    show_audio_track_context_menu(resp, t, track, cur, px_per_sec / f64::from(p), audio_ui.has_clipboard, selection, out);
+    show_audio_track_context_menu(resp, t, audio, track, cur, px_per_sec / f64::from(p), audio_ui.has_clipboard, selection, out);
+}
+
+fn resolve_split_clips_for_menu(audio: &AudioTimeline, track: &AudioTrack, sel_clips: &[u64], playhead_sec: f64) -> Vec<u64> {
+    let can_split = |c: &AudioClip| playhead_sec > c.timeline_start_sec + 0.005 && playhead_sec < c.timeline_end_sec() - 0.005;
+    let mut from_sel: Vec<u64> = Vec::new();
+    for tr in &audio.tracks {
+        if tr.locked {
+            continue;
+        }
+        for c in &tr.clips {
+            if sel_clips.contains(&c.id.0) && can_split(c) {
+                from_sel.push(c.id.0);
+            }
+        }
+    }
+    if !from_sel.is_empty() {
+        return from_sel;
+    }
+    if track.locked {
+        return Vec::new();
+    }
+    track.clips.iter().filter(|c| can_split(c)).map(|c| c.id.0).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn show_audio_track_context_menu(
     resp: &egui::Response,
     t: &Tokens,
+    audio: &AudioTimeline,
     track: &AudioTrack,
     cur: usize,
     fps_f: f64,
@@ -2087,14 +2173,16 @@ fn show_audio_track_context_menu(
     let sel_clips: Vec<u64> = selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
     let has_sel = !sel_clips.is_empty();
     let can_join = sel_clips.len() >= 2;
-    let first_clip = track.clips.first();
+    let split_clips = resolve_split_clips_for_menu(audio, track, &sel_clips, playhead_sec);
+    let can_split = !split_clips.is_empty() && !track.locked;
+    let target_clip = track.clips.iter().find(|c| sel_clips.contains(&c.id.0)).or_else(|| track.clips.first());
 
     resp.context_menu(|ui| {
         ui.label(RichText::new(&track.name).strong().color(t.text));
         ui.separator();
-        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Split at Playhead (S)")).clicked() {
+        if ui.add_enabled(can_split, egui::Button::new("Split at Playhead (S)")).clicked() {
             out.stop = true;
-            out.actions.push(("animation.audio.split", json!({ "clipIds": sel_clips, "atSec": playhead_sec })));
+            out.actions.push(("animation.audio.split", json!({ "clipIds": split_clips, "atSec": playhead_sec })));
             ui.close();
         }
         if ui.add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)")).clicked() {
@@ -2111,7 +2199,7 @@ fn show_audio_track_context_menu(
             out.actions.push(("animation.audio.paste", json!({ "atSec": playhead_sec, "targetTrackId": track.id.0 })));
             ui.close();
         }
-        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Duplicate")).clicked() {
+        if ui.add_enabled(has_sel && !track.locked, egui::Button::new("Duplicate Clip(s)")).clicked() {
             out.stop = true;
             out.actions.push(("animation.audio.duplicate", json!({ "clipIds": sel_clips })));
             ui.close();
@@ -2132,7 +2220,7 @@ fn show_audio_track_context_menu(
             out.actions.push(("animation.audio.deleteClips", json!({ "clipIds": sel_clips, "ripple": true })));
             ui.close();
         }
-        if let Some(clip) = first_clip {
+        if let Some(clip) = target_clip {
             if (clip.fade_in_sec > 1e-4 || clip.fade_out_sec > 1e-4) && !track.locked && ui.button("Reset Fades").clicked() {
                 out.stop = true;
                 out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "fadeInSec": 0.0, "fadeOutSec": 0.0 })));
@@ -2143,6 +2231,17 @@ fn show_audio_track_context_menu(
                 out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "startSec": 0.0 })));
                 ui.close();
             }
+        }
+        ui.separator();
+        if ui.add_enabled(!track.locked, egui::Button::new("Import Clip onto This Track...")).clicked() {
+            out.stop = true;
+            out.open_import_on_track = Some(track.id);
+            ui.close();
+        }
+        if ui.button("Duplicate Track").clicked() {
+            out.stop = true;
+            out.actions.push(("animation.audio.duplicateTrack", json!({ "trackId": track.id.0 })));
+            ui.close();
         }
         ui.separator();
         if ui.button(if track.mute { "Unmute Track" } else { "Mute Track" }).clicked() {
@@ -2193,6 +2292,7 @@ pub(crate) fn audio_slip_ribbon(
     let width = ui.available_width().max(60.0);
     let cur = tl.current.min(len.saturating_sub(1));
     audio_ui.track_rects.clear();
+    let mut lanes: Vec<(&AudioTrack, Rect)> = Vec::new();
     let mut union_rect: Option<Rect> = None;
     let mut first_x0 = 0.0f32;
     for track in &audio.tracks {
@@ -2200,14 +2300,18 @@ pub(crate) fn audio_slip_ribbon(
             continue;
         }
         let (track_rect, _) = ui.allocate_exact_size(vec2(width, AUDIO_ROW_H), Sense::hover());
-        let content_x0 = track_rect.left() - scroll_x;
+        audio_ui.track_rects.push((track.id, track_rect));
+        lanes.push((track, track_rect));
         if union_rect.is_none() {
-            first_x0 = content_x0;
+            first_x0 = track_rect.left() - scroll_x;
         }
         union_rect = Some(match union_rect {
             Some(r) => r.union(track_rect),
             None => track_rect,
         });
+    }
+    for (track, track_rect) in lanes {
+        let content_x0 = track_rect.left() - scroll_x;
         paint_audio_track_row(ui, t, tl, audio, track, track_rect, content_x0, p, len, cur, "single", audio_ui, selection, true, out);
         if track_rect.contains(pos2(content_x0 + (cur as f32 + 0.5) * p, track_rect.center().y)) {
             let ph_x = content_x0 + (cur as f32 + 0.5) * p;

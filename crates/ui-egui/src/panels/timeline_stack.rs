@@ -524,6 +524,7 @@ fn paint_sticky_top_ruler(
     p: f32,
     len: usize,
     cur: usize,
+    strip_drag: &mut Option<StripDrag>,
     out: &mut StripActions,
 ) {
     ui.painter().rect_filled(ruler_rect, egui::CornerRadius::ZERO, t.chrome);
@@ -561,6 +562,7 @@ fn paint_sticky_top_ruler(
     }
     ui.painter().line_segment([ruler_rect.left_bottom(), ruler_rect.right_bottom()], Stroke::new(1.0, t.card_border));
 
+    let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
     let mut marker_out = AudioMenuResult::default();
     let hit_marker = crate::panels::timeline_audio::paint_ruler_markers(ui, t, audio, ruler_rect, content_x0, p, first, last, "stack", &mut marker_out);
     if marker_out.stop {
@@ -575,16 +577,39 @@ fn paint_sticky_top_ruler(
     }
     out.actions.extend(marker_out.actions);
 
-    let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
-    if !hit_marker
-        && (resp.clicked() || resp.dragged())
-        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-    {
-        let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+    if hit_marker {
+        return;
+    }
+    let frame_at_pos = |pos: egui::Pos2| (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+    if resp.drag_started() || resp.dragged() {
+        *strip_drag = Some(StripDrag::Scrub);
+    }
+    if resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged() {
+        out.stop = true;
+        if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
+            let target = frame_at_pos(pos);
+            if target != cur {
+                out.scrubbed_frame = Some(target);
+                out.scrub_is_drag = resp.dragged() || !resp.clicked();
+                out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+            } else if resp.clicked() {
+                out.scrubbed_frame = Some(target);
+                out.scrub_is_drag = false;
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        if matches!(*strip_drag, Some(StripDrag::Scrub)) {
+            *strip_drag = None;
+        }
+        let target = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+            .map_or(cur, frame_at_pos);
+        out.stop = true;
+        out.scrubbed_frame = Some(target);
+        out.scrub_is_drag = false;
         if target != cur {
-            out.stop = true;
-            out.scrubbed_frame = Some(target);
-            out.scrub_is_drag = resp.dragged();
             out.actions.push(("timeline.setFrame", json!({ "frame": target })));
         }
     }
@@ -1268,6 +1293,7 @@ fn interact_stack_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_stack_wheel(
     ui: &mut egui::Ui,
     outer_rect: Rect,
@@ -1276,6 +1302,7 @@ fn handle_stack_wheel(
     len: usize,
     pitch: &mut f32,
     stack_scroll: egui::Vec2,
+    scroll_horiz_default: bool,
 ) -> Option<f32> {
     if consume_ctrl_wheel_zoom(ui, outer_rect, pitch) {
         return None;
@@ -1285,7 +1312,7 @@ fn handle_stack_wheel(
     }
     let shift = ui.input(|i| i.modifiers.shift);
     let over_ruler = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| ruler_rect.contains(pos)));
-    if !shift && !over_ruler {
+    if !shift && !over_ruler && !scroll_horiz_default {
         return None;
     }
     let wheel = ui.input_mut(|i| {
@@ -1300,7 +1327,7 @@ fn handle_stack_wheel(
         }
         total
     });
-    if (shift || over_ruler) && wheel.abs() > 0.0 {
+    if (shift || over_ruler || scroll_horiz_default) && wheel.abs() > 0.0 {
         let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
         return Some((stack_scroll.x - wheel).clamp(0.0, max_sx));
     }
@@ -1393,6 +1420,7 @@ fn render_pinned_active_layer_strip(
     last_vis: usize,
     names_collapsed: bool,
     selection: &TimelineSelection,
+    strip_drag: &mut Option<StripDrag>,
     out: &mut StripActions,
 ) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
@@ -1429,13 +1457,36 @@ fn render_pinned_active_layer_strip(
             clipped.line_segment([pos2(ph_x, track_rect.top()), pos2(ph_x, track_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
         }
         let resp = ui.interact(track_rect, ui.make_persistent_id(("tl-pinned-active", row.id.0)), Sense::click_and_drag());
-        if (resp.clicked() || resp.dragged())
-            && let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+        let frame_at_pos = |pos: egui::Pos2| (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+        if resp.drag_started() || resp.dragged() {
+            *strip_drag = Some(StripDrag::Scrub);
+        }
+        if (resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
         {
-            let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+            out.stop = true;
+            let target = frame_at_pos(pos);
             if target != cur {
-                out.stop = true;
                 out.scrubbed_frame = Some(target);
+                out.scrub_is_drag = resp.dragged() || !resp.clicked();
+                out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+            } else if resp.clicked() {
+                out.scrubbed_frame = Some(target);
+                out.scrub_is_drag = false;
+            }
+        }
+        if resp.drag_stopped() {
+            if matches!(*strip_drag, Some(StripDrag::Scrub)) {
+                *strip_drag = None;
+            }
+            let target = resp
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+                .map_or(cur, frame_at_pos);
+            out.stop = true;
+            out.scrubbed_frame = Some(target);
+            out.scrub_is_drag = false;
+            if target != cur {
                 out.actions.push(("timeline.setFrame", json!({ "frame": target })));
             }
         }
@@ -1541,14 +1592,20 @@ fn render_audio_tracks_section(
 
     let mut aud_res = AudioMenuResult::default();
     let mut tracks_union: Option<Rect> = None;
+    let mut lane_rects: Vec<(usize, Rect, Rect)> = Vec::with_capacity(tracks.len());
     for (idx, track) in tracks.iter().enumerate() {
         let y = top_y + idx as f32 * AUDIO_ROW_H;
         let left_rect = Rect::from_min_size(pos2(outer_rect.left(), y), vec2(header_w, AUDIO_ROW_H));
         let track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, y), vec2((outer_rect.width() - header_w).max(1.0), AUDIO_ROW_H));
+        audio_ui.track_rects.push((track.id, track_rect));
         tracks_union = Some(match tracks_union {
             Some(r) => r.union(track_rect),
             None => track_rect,
         });
+        lane_rects.push((idx, left_rect, track_rect));
+    }
+    for (idx, left_rect, track_rect) in lane_rects {
+        let track = tracks[idx];
         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
             paint_audio_stack_header(ui, t, left_rect, track, audio, names_collapsed, audio_ui, &mut aud_res);
         });
@@ -1574,6 +1631,9 @@ fn render_audio_tracks_section(
     }
     if aud_res.open_add_track_dialog {
         out.open_audio_add_track = true;
+    }
+    if aud_res.open_import_on_track.is_some() {
+        out.open_audio_import_on_track = aud_res.open_import_on_track;
     }
     out.actions.extend(aud_res.actions);
 }
@@ -1766,7 +1826,7 @@ pub(crate) fn multi_track_stack_view(
     let grid_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, body_top), outer_rect.max);
     *last_strip_rect = Some(outer_rect);
 
-    let horiz_override = handle_stack_wheel(ui, outer_rect, ruler_rect, grid_rect.width(), len, pitch, *stack_scroll);
+    let horiz_override = handle_stack_wheel(ui, outer_rect, ruler_rect, grid_rect.width(), len, pitch, *stack_scroll, filter_tab == TimelineFilterTab::Audio);
     let p = *pitch;
     let mut visible_rows = (0usize, row_count - 1);
     let mut visible_frames = (0usize, (len - 1).min(64));
@@ -1866,7 +1926,7 @@ pub(crate) fn multi_track_stack_view(
         render_stack_corner(ui, t, corner_rect, names_collapsed, rows.len(), out);
     });
     ui.scope_builder(egui::UiBuilder::new().max_rect(ruler_rect), |ui| {
-        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, scroll_now.x, p, len, cur, out);
+        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, scroll_now.x, p, len, cur, strip_drag, out);
     });
     if let Some(p_row) = pinned_layer.as_ref() {
         render_pinned_active_layer_strip(
@@ -1885,6 +1945,7 @@ pub(crate) fn multi_track_stack_view(
             visible_frames.1,
             names_collapsed,
             selection,
+            strip_drag,
             out,
         );
     }
@@ -1975,6 +2036,7 @@ pub(crate) fn multi_track_stack_view(
     {
         out.stop = true;
         out.scrubbed_frame = Some(target);
+        out.scrub_is_drag = true;
         out.actions.push(("timeline.setFrame", json!({ "frame": target })));
     }
 }
