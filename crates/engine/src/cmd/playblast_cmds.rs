@@ -1,13 +1,36 @@
-//! Fast animation preview export (`file.export.playblast`): composites frames across a requested
-//! range at configurable scale (`0.1..=1.0`), streaming GIF frames one at a time directly to disk
-//! and reusing the previous frame's encoded result across consecutive held cels.
+//! Production animation preview export (`file.export.playblast`):
+//! - Bounded-memory render -> encode streaming pipeline (`sync_channel(3)`)
+//! - Full 2D camera composition (`CameraCutTrack`, `eval_final_at` + Shake, Motion Blur, `ignore_camera`)
+//!   with Bilinear (`Draft 720p`) and Bicubic (`Full Resolution`) resampling
+//! - Streaming `f32` stereo audio mixdown with headroom, soft limiter, constant-power pan, and
+//!   zero-drift cumulative sample timing for fractional FPS (`23.976`, `29.97`, `59.94`)
+//! - Windows-hardened `ffmpeg` muxing (`CREATE_NO_WINDOW`, even dimensions for `yuv420p`) with
+//!   clean `PNG Sequence + WAV` fallback when `ffmpeg` is absent, and partial-file cleanup on Cancel.
 
+mod audio_mix;
+mod ffmpeg;
+
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
+use photocraft_compose::camera::CameraResampleQuality;
+use photocraft_doc::{CameraAspectPreset, Document};
+use photocraft_geom::Size;
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
+use crate::jobs::JobCtx;
 use crate::{EngineError, Result, Session};
 
+pub use audio_mix::{cumulative_sample_at_frame, rational_fps, soft_limit_sample, stereo_pan_gains};
+pub use ffmpeg::{build_ffmpeg_fallback_command, resolve_ffmpeg_path};
+
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
+#[cfg(not(target_arch = "wasm32"))]
+const STREAM_CHANNEL_CAPACITY: usize = 3;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -18,7 +41,9 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PlayblastFormat {
+pub enum PlayblastFormat {
+    Mp4,
+    Mov,
     Gif,
     Png,
     Jpg,
@@ -28,6 +53,8 @@ enum PlayblastFormat {
 impl PlayblastFormat {
     fn parse(raw: &str) -> Option<Self> {
         match raw.to_ascii_lowercase().as_str() {
+            "mp4" => Some(Self::Mp4),
+            "mov" => Some(Self::Mov),
             "gif" => Some(Self::Gif),
             "png" => Some(Self::Png),
             "jpg" | "jpeg" => Some(Self::Jpg),
@@ -36,13 +63,95 @@ impl PlayblastFormat {
         }
     }
 
-    fn ext(self) -> &'static str {
+    pub fn ext(self) -> &'static str {
         match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
             Self::Gif => "gif",
             Self::Png => "png",
             Self::Jpg => "jpg",
             Self::Webp => "webp",
         }
+    }
+
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Mov)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PlayblastQuality {
+    Draft720p,
+    Full,
+    Scale(f32),
+}
+
+impl PlayblastQuality {
+    fn resample_quality(self) -> CameraResampleQuality {
+        match self {
+            Self::Draft720p => CameraResampleQuality::Bilinear,
+            Self::Full => CameraResampleQuality::Bicubic,
+            Self::Scale(s) => {
+                if s >= 0.999 {
+                    CameraResampleQuality::Bicubic
+                } else {
+                    CameraResampleQuality::Bilinear
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ffmpeg_preset_and_crf(self) -> (&'static str, u8) {
+        match self {
+            Self::Draft720p => ("veryfast", 23),
+            Self::Full => ("medium", 18),
+            Self::Scale(_) => ("veryfast", 20),
+        }
+    }
+}
+
+/// Rounds a pixel dimension up to the nearest even integer `>= 2` for `yuv420p` compatibility.
+pub fn even_dimension(v: u32) -> u32 {
+    ((v.max(2).saturating_add(1)) & !1).max(2)
+}
+
+/// Computes playblast `(width, height)` for `doc` at frame `from`, respecting active camera aspect
+/// presets (`2.39:1`, `9:16`, etc.), quality scaling, and optional even-dimension alignment.
+pub fn playblast_output_dimensions(
+    doc: &Document,
+    from: usize,
+    use_camera: bool,
+    quality: PlayblastQuality,
+    needs_even: bool,
+) -> (u32, u32) {
+    let base_size: Size = if use_camera
+        && let Some(cam) = doc.active_camera_at(from).filter(|c| c.enabled)
+    {
+        cam.aspect_preset.output_size(doc.size)
+    } else {
+        doc.size
+    };
+    let bw = base_size.width.max(1);
+    let bh = base_size.height.max(1);
+    let (raw_w, raw_h) = match quality {
+        PlayblastQuality::Full => (bw, bh),
+        PlayblastQuality::Draft720p => {
+            let s = (1280.0 / f64::from(bw)).min(720.0 / f64::from(bh)).min(1.0);
+            (
+                ((f64::from(bw) * s).round() as u32).clamp(1, bw),
+                ((f64::from(bh) * s).round() as u32).clamp(1, bh),
+            )
+        }
+        PlayblastQuality::Scale(scale) => (
+            ((f64::from(bw) * f64::from(scale)).round() as u32).clamp(1, bw),
+            ((f64::from(bh) * f64::from(scale)).round() as u32).clamp(1, bh),
+        ),
+    };
+    if needs_even {
+        (even_dimension(raw_w), even_dimension(raw_h))
+    } else {
+        (raw_w, raw_h)
     }
 }
 
@@ -64,24 +173,36 @@ fn scale_param(cmd: &str, p: &Value) -> Result<f32> {
         .ok_or_else(|| bad(cmd, format!("`scale` must be a number in 0.1..=1.0, got {v}")))
 }
 
-fn use_camera_param(cmd: &str, p: &Value) -> Result<bool> {
-    match p.get("useCamera") {
-        None | Some(Value::Null) => Ok(true),
+fn quality_param(cmd: &str, p: &Value) -> Result<PlayblastQuality> {
+    if let Some(v) = p.get("quality").filter(|v| !v.is_null()) {
+        let raw = v.as_str().ok_or_else(|| bad(cmd, format!("`quality` must be a string, got {v}")))?;
+        return match raw.to_ascii_lowercase().as_str() {
+            "draft720p" | "draft" | "720p" => Ok(PlayblastQuality::Draft720p),
+            "full" | "fullresolution" | "full_resolution" => Ok(PlayblastQuality::Full),
+            _ => Err(bad(cmd, format!("unsupported playblast `quality`: `{raw}`"))),
+        };
+    }
+    Ok(PlayblastQuality::Scale(scale_param(cmd, p)?))
+}
+
+fn bool_param(cmd: &str, p: &Value, key: &str, default: bool) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(v) => Err(bad(cmd, format!("`useCamera` must be a boolean, got {v}"))),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a boolean, got {v}"))),
     }
 }
 
-fn transparent_bg_param(cmd: &str, p: &Value) -> Result<bool> {
-    match p.get("transparentBackground") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(v) => Err(bad(cmd, format!("`transparentBackground` must be a boolean, got {v}"))),
+fn opt_string_param(cmd: &str, p: &Value, key: &str) -> Result<Option<String>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a string, got {v}"))),
     }
 }
 
 /// Hides a locked white/opaque Background layer on an export snapshot when transparent output is requested.
-fn hide_background_layer(doc: &mut photocraft_doc::Document) {
+fn hide_background_layer(doc: &mut Document) {
     if let Some(id) = doc.layers.first().map(|l| l.id)
         && doc.is_background(id)
         && let Some(bottom) = doc.layers.first_mut()
@@ -90,7 +211,14 @@ fn hide_background_layer(doc: &mut photocraft_doc::Document) {
     }
 }
 
-fn render_playblast_frame(base: &photocraft_doc::Document, frame: usize, out_w: u32, out_h: u32, use_camera: bool) -> photocraft_compose::Buffer {
+fn render_playblast_frame(
+    base: &Document,
+    frame: usize,
+    out_w: u32,
+    out_h: u32,
+    use_camera: bool,
+    quality: CameraResampleQuality,
+) -> photocraft_compose::Buffer {
     let resolved = base.frame_at(frame);
     let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
     let cam = if use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
@@ -99,12 +227,21 @@ fn render_playblast_frame(base: &photocraft_doc::Document, frame: usize, out_w: 
     };
     let is_trivial = !track.has_shake()
         && !track.motion_blur.enabled
-        && track.aspect_preset == photocraft_doc::CameraAspectPreset::MatchCanvas
+        && track.aspect_preset == CameraAspectPreset::MatchCanvas
         && track.eval_base_at(frame, fps).is_identity();
-    if is_trivial {
+    if is_trivial && (quality == CameraResampleQuality::Bilinear || (out_w == base.size.width && out_h == base.size.height)) {
         return photocraft_compose::render_reduced(resolved.doc(), out_w, out_h);
     }
-    photocraft_compose::camera::render_camera_frame(resolved.doc(), track, frame, fps, out_w, out_h)
+    photocraft_compose::camera::render_camera_frame_with_quality(resolved.doc(), track, frame, fps, out_w, out_h, quality)
+}
+
+fn buffer_to_rgb24(buf: &photocraft_compose::Buffer) -> Vec<u8> {
+    let opaque = buf.over_background([1.0, 1.0, 1.0]).to_rgba8();
+    let mut rgb = Vec::with_capacity(opaque.pixels.len() / 4 * 3);
+    for &[r, g, b, _] in opaque.pixels.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    rgb
 }
 
 fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: PlayblastFormat, transparent_bg: bool) -> Result<Vec<u8>> {
@@ -122,22 +259,21 @@ fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: Pla
             photocraft_codecs::encode(&img, Format::WebP, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
         }
         PlayblastFormat::Jpg => {
-            let opaque = buf.over_background([1.0, 1.0, 1.0]).to_rgba8();
-            let mut rgb = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(3));
-            for &[r, g, b, _] in opaque.pixels.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&[r, g, b]);
-            }
+            let rgb = buffer_to_rgb24(buf);
             let img = Image::from_u8(w, h, ChannelLayout::Rgb, rgb).map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_codecs::encode(&img, Format::Jpeg, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
         }
-        PlayblastFormat::Gif => Err(EngineError::Other("internal GIF dispatch error".into())),
+        PlayblastFormat::Gif | PlayblastFormat::Mp4 | PlayblastFormat::Mov => {
+            Err(EngineError::Other("internal frame dispatch error".into()))
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export_playblast_gif(
-    base: &photocraft_doc::Document,
-    path: &str,
+struct PlayblastJobConfig {
+    base: Document,
+    path: String,
+    fmt: PlayblastFormat,
+    quality: PlayblastQuality,
     from: usize,
     to: usize,
     out_w: u32,
@@ -145,67 +281,360 @@ fn export_playblast_gif(
     fps: f32,
     use_camera: bool,
     transparent_bg: bool,
-) -> Result<usize> {
-    crate::video_cmds::check_gif_frame_limits(u64::from(out_w), u64::from(out_h)).map_err(EngineError::Other)?;
-    let delay = (100.0 / fps).round().clamp(1.0, 65535.0) as u16;
+    include_audio: bool,
+    configured_ffmpeg: String,
+}
+
+fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
+    crate::video_cmds::check_gif_frame_limits(u64::from(cfg.out_w), u64::from(cfg.out_h)).map_err(EngineError::Other)?;
+    let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
+    let total = cfg.to - cfg.from + 1;
+    let resample = cfg.quality.resample_quality();
     let mut unique_rendered = 0usize;
-    crate::video_cmds::stream_gif_to_file(path, out_w, out_h, true, |enc| {
+    let res = crate::video_cmds::stream_gif_to_file(&cfg.path, cfg.out_w, cfg.out_h, true, |enc| {
         let mut last: Option<(u64, crate::video_cmds::EncodedGifFrame)> = None;
-        for f in from..=to {
-            let stamp = base.content_stamp(f);
+        for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+            ctx.check()?;
+            let stamp = cfg.base.content_stamp(f);
             if let Some((prev_stamp, prev)) = &last
                 && *prev_stamp == stamp
             {
                 enc.write_encoded_frame(prev, delay)?;
-                continue;
+            } else {
+                let buf = render_playblast_frame(&cfg.base, f, cfg.out_w, cfg.out_h, cfg.use_camera, resample);
+                unique_rendered += 1;
+                let px = if cfg.transparent_bg { buf.into_px() } else { buf.over_background([1.0, 1.0, 1.0]).into_px() };
+                let gf = crate::video_cmds::gif_frame(px, cfg.out_w as usize, delay)?;
+                let encoded = crate::video_cmds::encode_gif_frame_lzw(gf, cfg.out_w as usize, cfg.out_h as usize)?;
+                enc.write_encoded_frame(&encoded, delay)?;
+                last = Some((stamp, encoded));
             }
-            let buf = render_playblast_frame(base, f, out_w, out_h, use_camera);
-            unique_rendered += 1;
-            let px = if transparent_bg { buf.into_px() } else { buf.over_background([1.0, 1.0, 1.0]).into_px() };
-            let gf = crate::video_cmds::gif_frame(px, out_w as usize, delay)?;
-            let encoded = crate::video_cmds::encode_gif_frame_lzw(gf, out_w as usize, out_h as usize)?;
-            enc.write_encoded_frame(&encoded, delay)?;
-            last = Some((stamp, encoded));
+            let done = idx + 1;
+            ctx.progress(done as f32 / total.max(1) as f32, &format!("Encoding GIF frame {done} / {total}..."));
         }
         Ok(())
-    })?;
-    Ok(unique_rendered)
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&cfg.path);
+    }
+    res.map(|()| unique_rendered)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export_playblast_sequence(
-    base: &photocraft_doc::Document,
-    path: &str,
-    fmt: PlayblastFormat,
-    from: usize,
-    to: usize,
-    out_w: u32,
-    out_h: u32,
-    use_camera: bool,
-    transparent_bg: bool,
-) -> Result<usize> {
-    std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("mkdir `{path}`: {e}")))?;
-    let stem = crate::video_cmds::safe_stem(&base.name);
-    let ext = fmt.ext();
+#[cfg(not(target_arch = "wasm32"))]
+struct RenderProducer {
+    rx: std::sync::mpsc::Receiver<Result<Arc<Vec<u8>>>>,
+    unique_count: Arc<std::sync::atomic::AtomicUsize>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_render_producer(
+    cfg: &PlayblastJobConfig,
+    as_rgb24: bool,
+    seq_fmt: PlayblastFormat,
+    ctx: &JobCtx,
+) -> Result<RenderProducer> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Arc<Vec<u8>>>>(STREAM_CHANNEL_CAPACITY);
+    let unique_count = Arc::new(AtomicUsize::new(0));
+    let unique_ref = Arc::clone(&unique_count);
+    let base = cfg.base.clone();
+    let from = cfg.from;
+    let to = cfg.to;
+    let out_w = cfg.out_w;
+    let out_h = cfg.out_h;
+    let use_camera = cfg.use_camera;
+    let transparent_bg = cfg.transparent_bg;
+    let quality = cfg.quality.resample_quality();
+    let rctx = ctx.clone();
+
+    let handle = std::thread::Builder::new()
+        .name("pc-playblast-render".into())
+        .spawn(move || {
+            let mut last: Option<(u64, Arc<Vec<u8>>)> = None;
+            for f in from..=to {
+                if rctx.cancelled() {
+                    let _ = tx.send(Err(EngineError::Cancelled));
+                    return;
+                }
+                let stamp = base.content_stamp(f);
+                let payload = if let Some((prev_stamp, prev_bytes)) = &last
+                    && *prev_stamp == stamp
+                {
+                    Arc::clone(prev_bytes)
+                } else {
+                    let buf = render_playblast_frame(&base, f, out_w, out_h, use_camera, quality);
+                    let encoded = if as_rgb24 {
+                        Ok(buffer_to_rgb24(&buf))
+                    } else {
+                        encode_frame_bytes(&buf, out_w, out_h, seq_fmt, transparent_bg)
+                    };
+                    drop(buf);
+                    match encoded {
+                        Ok(bytes) => {
+                            unique_ref.fetch_add(1, Ordering::Relaxed);
+                            let arc = Arc::new(bytes);
+                            last = Some((stamp, Arc::clone(&arc)));
+                            arc
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            return;
+                        }
+                    }
+                };
+                if tx.send(Ok(payload)).is_err() {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| EngineError::Other(format!("failed to start playblast render thread: {e}")))?;
+    Ok(RenderProducer { rx, unique_count, handle })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cleanup_files(files: &[PathBuf]) {
+    for p in files {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_sequence_streaming(
+    cfg: &PlayblastJobConfig,
+    dir: &Path,
+    seq_fmt: PlayblastFormat,
+    with_wav: bool,
+    ctx: &JobCtx,
+) -> Result<(usize, Option<PathBuf>)> {
+    use std::sync::atomic::Ordering;
+
+    std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", dir.display())))?;
+    let stem = crate::video_cmds::safe_stem(&cfg.base.name);
+    let ext = seq_fmt.ext();
+    let total = cfg.to - cfg.from + 1;
+    let mut created_files: Vec<PathBuf> = Vec::with_capacity(total + 1);
+
+    let RenderProducer { rx, unique_count, handle: render_handle } = spawn_render_producer(cfg, false, seq_fmt, ctx)?;
+    for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+        if ctx.cancelled() {
+            drop(rx);
+            let _ = render_handle.join();
+            cleanup_files(&created_files);
+            return Err(EngineError::Cancelled);
+        }
+        let bytes = match rx.recv() {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                drop(rx);
+                let _ = render_handle.join();
+                cleanup_files(&created_files);
+                return Err(err);
+            }
+            Err(_) => break,
+        };
+        let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
+        if let Err(err) = crate::file_cmds::write_file(&file_path.to_string_lossy(), &bytes) {
+            drop(rx);
+            let _ = render_handle.join();
+            cleanup_files(&created_files);
+            return Err(err);
+        }
+        created_files.push(file_path);
+        let done = idx + 1;
+        let base_frac = if with_wav { 0.90 } else { 1.0 };
+        ctx.progress(base_frac * (done as f32 / total.max(1) as f32), &format!("Exporting frame {done} / {total}..."));
+    }
+    let _ = render_handle.join();
+
+    let mut audio_out = None;
+    if with_wav && let Some(audio) = cfg.base.audio.as_ref() {
+        let (fps_num, fps_den) = rational_fps(cfg.fps);
+        let wav_path = dir.join(format!("{stem}_audio.wav"));
+        match audio_mix::write_mixed_wav_to_path(audio, cfg.from, cfg.to, fps_num, fps_den, &wav_path, ctx) {
+            Ok(true) => {
+                created_files.push(wav_path.clone());
+                audio_out = Some(wav_path);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                cleanup_files(&created_files);
+                return Err(err);
+            }
+        }
+    }
+    if ctx.cancelled() {
+        cleanup_files(&created_files);
+        return Err(EngineError::Cancelled);
+    }
+    ctx.progress(1.0, "Export complete");
+    Ok((unique_count.load(Ordering::Relaxed), audio_out))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn export_playblast_sequence_inline(cfg: &PlayblastJobConfig, dir: &Path, seq_fmt: PlayblastFormat, ctx: &JobCtx) -> Result<(usize, Option<std::path::PathBuf>)> {
+    std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", dir.display())))?;
+    let stem = crate::video_cmds::safe_stem(&cfg.base.name);
+    let ext = seq_fmt.ext();
+    let resample = cfg.quality.resample_quality();
     let mut unique_rendered = 0usize;
     let mut last: Option<(u64, Vec<u8>)> = None;
-    for f in from..=to {
-        let stamp = base.content_stamp(f);
-        let file_path = format!("{path}/{stem}_{f:04}.{ext}");
+    let total = cfg.to - cfg.from + 1;
+    for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+        ctx.check()?;
+        let stamp = cfg.base.content_stamp(f);
+        let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
         if let Some((prev_stamp, prev_bytes)) = &last
             && *prev_stamp == stamp
         {
-            crate::file_cmds::write_file(&file_path, prev_bytes)?;
-            continue;
+            crate::file_cmds::write_file(&file_path.to_string_lossy(), prev_bytes)?;
+        } else {
+            let buf = render_playblast_frame(&cfg.base, f, cfg.out_w, cfg.out_h, cfg.use_camera, resample);
+            let bytes = encode_frame_bytes(&buf, cfg.out_w, cfg.out_h, seq_fmt, cfg.transparent_bg)?;
+            drop(buf);
+            unique_rendered += 1;
+            crate::file_cmds::write_file(&file_path.to_string_lossy(), &bytes)?;
+            last = Some((stamp, bytes));
         }
-        let buf = render_playblast_frame(base, f, out_w, out_h, use_camera);
-        let bytes = encode_frame_bytes(&buf, out_w, out_h, fmt, transparent_bg)?;
-        drop(buf);
-        unique_rendered += 1;
-        crate::file_cmds::write_file(&file_path, &bytes)?;
-        last = Some((stamp, bytes));
+        ctx.progress((idx + 1) as f32 / total.max(1) as f32, "Exporting frames...");
     }
-    Ok(unique_rendered)
+    Ok((unique_rendered, None))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_dir_for_video_path(raw_path: &str, doc_name: &str) -> PathBuf {
+    let p = Path::new(raw_path);
+    let is_video_file = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov"));
+    if is_video_file {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::video_cmds::safe_stem(doc_name));
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        parent.join(format!("{stem}_playblast_frames"))
+    } else {
+        p.to_path_buf()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+    use std::sync::atomic::Ordering;
+
+    let count = cfg.to - cfg.from + 1;
+    let (fps_num, fps_den) = rational_fps(cfg.fps);
+    let Some(ffmpeg_exe) = resolve_ffmpeg_path(&cfg.configured_ffmpeg) else {
+        let dir = fallback_dir_for_video_path(&cfg.path, &cfg.base.name);
+        let (unique_rendered, audio_path) = export_playblast_sequence_streaming(cfg, &dir, PlayblastFormat::Png, cfg.include_audio, ctx)?;
+        let stem = crate::video_cmds::safe_stem(&cfg.base.name);
+        let audio_str = audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let out_name = format!("{stem}_playblast.{}", cfg.fmt.ext());
+        let ffmpeg_cmd = build_ffmpeg_fallback_command(&dir, &stem, cfg.from, fps_num, fps_den, audio_str.as_deref(), &out_name);
+        return Ok(json!({
+            "frames": count,
+            "uniqueRendered": unique_rendered,
+            "width": cfg.out_w,
+            "height": cfg.out_h,
+            "format": "png+wav",
+            "path": dir.to_string_lossy(),
+            "audioPath": audio_str,
+            "fallback": true,
+            "ffmpegCommand": ffmpeg_cmd,
+            "notice": "FFmpeg was not found. Exported PNG Sequence + WAV instead.",
+        }));
+    };
+
+    ctx.check()?;
+    let temp_wav = if cfg.include_audio && let Some(audio) = cfg.base.audio.as_ref() {
+        let tmp = tempfile::Builder::new()
+            .prefix("pc-playblast-")
+            .suffix(".wav")
+            .tempfile()
+            .map_err(|e| EngineError::Other(format!("create temp WAV: {e}")))?;
+        let has_audio = audio_mix::write_mixed_wav_to_path(audio, cfg.from, cfg.to, fps_num, fps_den, tmp.path(), ctx)?;
+        if has_audio { Some(tmp) } else { None }
+    } else {
+        None
+    };
+
+    let RenderProducer { rx, unique_count, handle: render_handle } = spawn_render_producer(cfg, true, PlayblastFormat::Png, ctx)?;
+    let (preset, crf) = cfg.quality.ffmpeg_preset_and_crf();
+    let out_path = Path::new(&cfg.path);
+    let spec = ffmpeg::native::VideoEncodeSpec {
+        ffmpeg_exe: &ffmpeg_exe,
+        out_path,
+        wav_path: temp_wav.as_ref().map(|t| t.path()),
+        width: cfg.out_w,
+        height: cfg.out_h,
+        fps_num,
+        fps_den,
+        preset,
+        crf,
+        total_frames: count,
+    };
+    ffmpeg::native::stream_frames_to_ffmpeg(&spec, rx, render_handle, ctx)?;
+    drop(temp_wav);
+    ctx.progress(1.0, "Export complete");
+
+    Ok(json!({
+        "frames": count,
+        "uniqueRendered": unique_count.load(Ordering::Relaxed),
+        "width": cfg.out_w,
+        "height": cfg.out_h,
+        "format": cfg.fmt.ext(),
+        "path": cfg.path,
+        "fallback": false,
+        "audioIncluded": cfg.include_audio && cfg.base.audio.is_some(),
+        "ffmpegPath": ffmpeg_exe.to_string_lossy(),
+    }))
+}
+
+fn execute_playblast(cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+    let count = cfg.to - cfg.from + 1;
+    if cfg.fmt == PlayblastFormat::Gif {
+        let unique_rendered = export_playblast_gif(&cfg, ctx)?;
+        return Ok(json!({
+            "frames": count,
+            "uniqueRendered": unique_rendered,
+            "width": cfg.out_w,
+            "height": cfg.out_h,
+            "format": cfg.fmt.ext(),
+            "path": cfg.path,
+            "fallback": false,
+        }));
+    }
+    if cfg.fmt.is_video() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return export_playblast_video_or_fallback(&cfg, ctx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(EngineError::Other("video playblast muxing requires desktop PhotoCraft; export GIF or PNG Sequence on web".into()));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (unique_rendered, audio_path) =
+        export_playblast_sequence_streaming(&cfg, Path::new(&cfg.path), cfg.fmt, cfg.include_audio && cfg.fmt == PlayblastFormat::Png, ctx)?;
+    #[cfg(target_arch = "wasm32")]
+    let (unique_rendered, audio_path) = export_playblast_sequence_inline(&cfg, Path::new(&cfg.path), cfg.fmt, ctx)?;
+
+    Ok(json!({
+        "frames": count,
+        "uniqueRendered": unique_rendered,
+        "width": cfg.out_w,
+        "height": cfg.out_h,
+        "format": cfg.fmt.ext(),
+        "path": cfg.path,
+        "audioPath": audio_path.map(|p| p.to_string_lossy().into_owned()),
+        "fallback": false,
+    }))
 }
 
 fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
@@ -219,13 +648,15 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         .to_string();
     let fmt_str = p.get("format").and_then(Value::as_str).unwrap_or("gif");
     let fmt = PlayblastFormat::parse(fmt_str).ok_or_else(|| bad(CMD, format!("unsupported playblast `format`: `{fmt_str}`")))?;
-    let scale = scale_param(CMD, p)?;
-    let use_camera = use_camera_param(CMD, p)?;
-    let transparent_bg = transparent_bg_param(CMD, p)?;
+    let quality = quality_param(CMD, p)?;
+    let use_camera = bool_param(CMD, p, "useCamera", true)?;
+    let transparent_bg = bool_param(CMD, p, "transparentBackground", false)?;
+    let include_audio = bool_param(CMD, p, "includeAudio", fmt.is_video())?;
+    let configured_ffmpeg = opt_string_param(CMD, p, "ffmpegPath")?.unwrap_or_else(|| s.prefs().export.ffmpeg_path.clone());
 
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let mut base = crate::video_cmds::snapshot_for_write(&st.doc);
-    if transparent_bg {
+    if transparent_bg && !fmt.is_video() {
         hide_background_layer(&mut base);
     }
     let duration = base.timeline.as_ref().map_or(1, |t| t.duration).max(1);
@@ -242,24 +673,25 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("playblast range {count} frames exceeds limit {MAX_PLAYBLAST_FRAMES}")));
     }
 
-    let out_w = ((base.size.width as f64 * f64::from(scale)).round() as u32).clamp(1, base.size.width.max(1));
-    let out_h = ((base.size.height as f64 * f64::from(scale)).round() as u32).clamp(1, base.size.height.max(1));
+    let (out_w, out_h) = playblast_output_dimensions(&base, from, use_camera, quality, fmt.is_video());
     let fps = base.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(12.0);
-
-    let unique_rendered = if fmt == PlayblastFormat::Gif {
-        export_playblast_gif(&base, &path, from, to, out_w, out_h, fps, use_camera, transparent_bg)?
-    } else {
-        export_playblast_sequence(&base, &path, fmt, from, to, out_w, out_h, use_camera, transparent_bg)?
+    let cfg = PlayblastJobConfig {
+        base,
+        path,
+        fmt,
+        quality,
+        from,
+        to,
+        out_w,
+        out_h,
+        fps,
+        use_camera,
+        transparent_bg,
+        include_audio,
+        configured_ffmpeg,
     };
 
-    Ok(json!({
-        "frames": count,
-        "uniqueRendered": unique_rendered,
-        "width": out_w,
-        "height": out_h,
-        "format": fmt.ext(),
-        "path": path,
-    }))
+    crate::jobs::run(s, "Export Playblast", true, move |ctx| execute_playblast(cfg, ctx), |_s, val| Ok(val))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -268,7 +700,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"gif"|"png"|"jpg"|"webp", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false} → {frames, uniqueRendered, width, height, format, path}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"full", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -278,6 +710,7 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use photocraft_doc::{AudioAsset, AudioAssetId, AudioTimeline};
 
     #[test]
     fn playblast_deduplicates_held_frames_and_scales_output() {
@@ -286,7 +719,6 @@ mod tests {
         s.execute("file.new", json!({"width": 32, "height": 16})).unwrap();
         s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
         s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
-        // Hold frame 0 for 4 frames, then insert cel on frame 4..=5.
         s.execute("animation.hold", json!({"frame": 0, "by": 3})).unwrap();
         s.execute("animation.insertCel", json!({"frame": 4})).unwrap();
 
@@ -325,6 +757,7 @@ mod tests {
         assert!(s.execute("file.export.playblast", json!({"path": "out.gif", "from": 3, "to": 1})).is_err());
         assert!(s.execute("file.export.playblast", json!({"path": "out.gif", "to": 999999})).is_err());
         assert!(s.execute("file.export.playblast", json!({"path": "out.avi", "format": "avi"})).is_err());
+        assert!(s.execute("file.export.playblast", json!({"path": "out.mp4", "format": "mp4", "quality": "4k"})).is_err());
     }
 
     #[test]
@@ -378,5 +811,131 @@ mod tests {
 
         let live_bg = &s.active().unwrap().doc.layers[0];
         assert!(live_bg.visible, "live document Background layer must remain visible");
+    }
+
+    #[test]
+    fn rational_fps_and_cumulative_samples_stay_drift_free() {
+        assert_eq!(rational_fps(23.976), (24_000, 1001));
+        assert_eq!(rational_fps(29.97), (30_000, 1001));
+        assert_eq!(rational_fps(59.94), (60_000, 1001));
+        assert_eq!(rational_fps(24.0), (24, 1));
+
+        // 1001 frames at 24000/1001 fps and 48,000 Hz = 1001 * 48000 * 1001 / 24000 = 2,004,002 samples exact.
+        let s = cumulative_sample_at_frame(1001, 48_000, 24_000, 1001);
+        assert_eq!(s, 2_004_002);
+    }
+
+    #[test]
+    fn even_dimension_and_camera_aspect_output_prevent_odd_yuv420p() {
+        assert_eq!(even_dimension(1), 2);
+        assert_eq!(even_dimension(803), 804);
+        assert_eq!(even_dimension(1920), 1920);
+
+        let mut doc = Document::new("cinema", Size::new(1920, 1080), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        let track = photocraft_doc::CameraTrack { aspect_preset: CameraAspectPreset::Cinema239, ..Default::default() };
+        doc.cameras = Some(photocraft_doc::CameraRig::from_single(track));
+
+        let (w, h) = playblast_output_dimensions(&doc, 0, true, PlayblastQuality::Full, true);
+        assert!(w.is_multiple_of(2));
+        assert!(h.is_multiple_of(2));
+        assert_eq!((w, h), (1920, 804));
+    }
+
+    #[test]
+    fn soft_limiter_and_wav_mixdown_respect_headroom_mute_solo_and_pan() {
+        assert!(soft_limit_sample(10.0) <= 0.995);
+        assert!(soft_limit_sample(-10.0) >= -0.995);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pcm = Arc::new(vec![32_000i16; 48_000]);
+        let a1 = Arc::new(AudioAsset::from_pcm_i16(AudioAssetId(1), "lead.wav", 48_000, 1, Arc::clone(&pcm)).unwrap());
+        let a2 = Arc::new(AudioAsset::from_pcm_i16(AudioAssetId(2), "bg.wav", 48_000, 1, pcm).unwrap());
+        let mut tl = AudioTimeline::new();
+        let (_t1, _) = tl.add_asset_as_track(a1, 0.0);
+        let (_t2, _) = tl.add_asset_as_track(a2, 0.0);
+        tl.tracks[0].pan = -1.0; // hard left
+        tl.tracks[1].mute = true;
+
+        let wav_path = dir.path().join("mix.wav");
+        let wrote = audio_mix::write_mixed_wav_to_path(&tl, 0, 23, 24, 1, &wav_path, &JobCtx::new()).unwrap();
+        assert!(wrote);
+        let bytes = std::fs::read(&wav_path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(bytes.len(), 44 + 48_000 * 4);
+        let l0 = i16::from_le_bytes([bytes[44], bytes[45]]);
+        let r0 = i16::from_le_bytes([bytes[46], bytes[47]]);
+        assert!(l0 > 20_000, "left channel should carry panned mono signal: {l0}");
+        assert!(r0.abs() < 100, "right channel should be silent when hard-panned left and track 2 muted: {r0}");
+    }
+
+    #[test]
+    fn missing_ffmpeg_exports_clean_png_wav_fallback_with_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 12})).unwrap();
+        s.execute("timeline.create", json!({"duration": 3, "fps": 23.976})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let samples = vec![0.4f32; 4800];
+        let tl = AudioTimeline::from_f32_samples("voice.wav", &samples, 48_000, 1).unwrap();
+        s.edit("attach audio", |doc, _| {
+            doc.audio = Some(tl);
+            Ok(())
+        })
+        .unwrap();
+
+        let fake_mp4 = dir.path().join("shot.mp4");
+        if resolve_ffmpeg_path("").is_none() {
+            let r = s
+                .execute(
+                    "file.export.playblast",
+                    json!({
+                        "path": fake_mp4.to_string_lossy(),
+                        "format": "mp4",
+                        "quality": "draft720p",
+                        "from": 0,
+                        "to": 2,
+                        "includeAudio": true,
+                    }),
+                )
+                .expect("fallback export");
+            assert_eq!(r["fallback"], true);
+            assert_eq!(r["format"], "png+wav");
+            assert!(r["ffmpegCommand"].as_str().unwrap().contains("24000/1001"));
+            let out_dir = PathBuf::from(r["path"].as_str().unwrap());
+            assert!(out_dir.join("Untitled_0000.png").is_file());
+            assert!(out_dir.join("Untitled_audio.wav").is_file());
+        } else {
+            let cmd = build_ffmpeg_fallback_command(dir.path(), "shot", 0, 24_000, 1001, Some("shot_audio.wav"), "shot.mp4");
+            assert!(cmd.contains("24000/1001") && cmd.contains("yuv420p") && cmd.contains("shot_audio.wav"));
+        }
+    }
+
+    #[test]
+    fn cancelled_playblast_cleans_up_partial_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut doc = Document::new("cancel-test", Size::new(16, 16), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(5, 24.0));
+        let out_dir = dir.path().join("partial_seq");
+        let cfg = PlayblastJobConfig {
+            base: doc,
+            path: out_dir.to_string_lossy().into_owned(),
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            from: 0,
+            to: 4,
+            out_w: 16,
+            out_h: 16,
+            fps: 24.0,
+            use_camera: false,
+            transparent_bg: false,
+            include_audio: false,
+            configured_ffmpeg: String::new(),
+        };
+        let ctx = JobCtx::new();
+        ctx.cancel();
+        let res = execute_playblast(cfg, &ctx);
+        assert!(matches!(res, Err(EngineError::Cancelled)));
+        let entries = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(entries, 0, "partial files must be cleaned up on Cancel");
     }
 }

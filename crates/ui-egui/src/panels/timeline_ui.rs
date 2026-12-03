@@ -876,6 +876,12 @@ pub struct TimelineUi {
     /// Active vertical drag & drop layer reorder in Stack View.
     #[serde(default, skip)]
     pub(crate) stack_layer_drag: Option<StackLayerDrag>,
+    /// Production Playblast export dialog state.
+    #[serde(default, skip)]
+    pub playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState,
+    /// Fallback PNG Sequence + WAV notice when `ffmpeg` is unavailable.
+    #[serde(default, skip)]
+    pub playblast_fallback: Option<crate::panels::timeline_playblast::PlayblastFallbackNotice>,
 }
 
 impl Default for TimelineUi {
@@ -971,6 +977,8 @@ impl Default for TimelineUi {
             stack_layer_anchor: None,
             stack_rename: None,
             stack_layer_drag: None,
+            playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState::default(),
+            playblast_fallback: None,
         }
     }
 }
@@ -3222,9 +3230,7 @@ struct TimelineFrameCollect {
     set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     discard_camera_free_preview: bool,
     camera_fit_range: Option<(usize, usize)>,
-    playblast_format: Option<&'static str>,
-    playblast_scale_set: Option<f32>,
-    playblast_transparent_bg_set: Option<bool>,
+    open_playblast_dialog: bool,
     clear_playback_cache: bool,
     anim_tools: crate::panels::timeline_anim_tools::AnimToolsCollect,
     anim_3b: crate::panels::timeline_anim_3b::Anim3bCollect,
@@ -3376,27 +3382,9 @@ fn timeline_settings_menu(
             ui.close();
         }
         ui.separator();
-        ui.label(RichText::new(tl!("Export Playblast")).color(t.text_dim));
-        ui.horizontal(|ui| {
-            for s in [1.0f32, 0.5, 0.25] {
-                let pct = format!("{}%", (s * 100.0).round() as u32);
-                if ui.selectable_label((app.ui.timeline.playblast_scale - s).abs() < 0.05, pct).clicked() {
-                    collected.playblast_scale_set = Some(s);
-                }
-            }
-        });
-        let mut transparent_bg = app.ui.timeline.playblast_transparent_bg;
-        if ui.checkbox(&mut transparent_bg, tl!("Transparent Background")).changed() {
-            collected.playblast_transparent_bg_set = Some(transparent_bg);
-        }
-        if ui.button(tl!("Export Playblast (Animated GIF)...")).clicked() {
+        if ui.button(tl!("Export Playblast...")).clicked() {
             collected.stop_play = true;
-            collected.playblast_format = Some("gif");
-            ui.close();
-        }
-        if ui.button(tl!("Export Playblast (PNG Sequence)...")).clicked() {
-            collected.stop_play = true;
-            collected.playblast_format = Some("png");
+            collected.open_playblast_dialog = true;
             ui.close();
         }
     });
@@ -4035,49 +4023,6 @@ fn start_audio_import_dialog(app: &mut PhotocraftApp, add_track: bool) {
     }
 }
 
-fn run_playblast_export(
-    app: &mut PhotocraftApp,
-    doc_id: Option<photocraft_doc::DocId>,
-    target: &str,
-    fmt: &'static str,
-    scale: f32,
-    transparent_bg: bool,
-) -> Result<Value, String> {
-    let params = json!({
-        "path": target,
-        "format": fmt,
-        "scale": scale,
-        "transparentBackground": transparent_bg,
-    });
-    let r = match doc_id {
-        Some(id) => app.with_document(id, |app| app.run("file.export.playblast", params)),
-        None => app.run("file.export.playblast", params),
-    }?;
-    let frames = r["frames"].as_u64().unwrap_or(0);
-    let out_path = r["path"].as_str().unwrap_or(target);
-    app.ui.status = format!("Exported playblast ({frames} frames) to {out_path}");
-    app.ui.status_error = false;
-    Ok(r)
-}
-
-fn start_playblast_dialog(app: &mut PhotocraftApp, fmt: &'static str) {
-    let scale = app.ui.timeline.playblast_scale.clamp(0.25, 1.0);
-    let transparent_bg = app.ui.timeline.playblast_transparent_bg;
-    let doc_id = app.session.active().map(|st| st.doc.id);
-    let raw_name = app.session.active().map_or("playblast", |st| st.doc.name.as_str());
-    let stem = std::path::Path::new(raw_name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("playblast").to_string();
-    let res = if fmt == "gif" {
-        app.pick_export(&format!("{stem}_playblast.gif"), move |app, path| run_playblast_export(app, doc_id, &path, fmt, scale, transparent_bg))
-    } else {
-        app.ask_folder(move |app, dir| run_playblast_export(app, doc_id, &dir, fmt, scale, transparent_bg))
-    };
-    if let Err(e) = res
-        && e != crate::file_dialog::CANCELLED
-    {
-        crate::notices::error(app, e);
-    }
-}
-
 fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) {
     if c.toggle_onion_enabled {
         app.ui.timeline.onion.enabled = !app.ui.timeline.onion.enabled;
@@ -4134,11 +4079,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if c.clear_playback_cache {
         app.playback_cache.clear();
     }
-    if let Some(s) = c.playblast_scale_set {
-        app.ui.timeline.playblast_scale = s.clamp(0.1, 1.0);
-    }
-    if let Some(tr) = c.playblast_transparent_bg_set {
-        app.ui.timeline.playblast_transparent_bg = tr;
+    if c.open_playblast_dialog {
+        let cfg_ffmpeg = app.session.prefs().export.ffmpeg_path.clone();
+        app.ui.timeline.playblast_dialog.open_and_sync(&cfg_ffmpeg);
     }
     if let Some(tab) = c.set_filter_tab {
         app.ui.timeline.filter_tab = tab;
@@ -4430,9 +4373,6 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
         start_audio_import_dialog(app, true);
     } else if c.open_audio_import {
         start_audio_import_dialog(app, false);
-    }
-    if let Some(fmt) = c.playblast_format {
-        start_playblast_dialog(app, fmt);
     }
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, c.anim_tools);
     crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, ctx, c.anim_3b);
@@ -5076,6 +5016,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     crate::panels::timeline_anim_tools::tick_hold_to_flip(app, ctx);
     crate::panels::timeline_anim_3b::blueprint_window(app, ctx);
     crate::panels::timeline_anim_3b::paint_pose_bank_drag_ghost(ctx);
+    crate::panels::timeline_playblast::show_dialogs(app, ctx);
 }
 
 #[cfg(target_arch = "wasm32")]

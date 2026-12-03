@@ -648,6 +648,8 @@ pub struct Export {
     /// Export, Save for Web, ...). The next export dialog starts there; empty until the first
     /// export, and ignored while the folder no longer exists (#10192).
     pub last_folder: String,
+    /// Optional user-configured path to the `ffmpeg` executable for video Playblast export.
+    pub ffmpeg_path: String,
 }
 
 impl Default for Export {
@@ -661,6 +663,7 @@ impl Default for Export {
             metadata: ExportMetadata::Copyright,
             convert_to_srgb: true,
             last_folder: String::new(),
+            ffmpeg_path: String::new(),
         }
     }
 }

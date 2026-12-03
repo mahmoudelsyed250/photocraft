@@ -1,4 +1,4 @@
-//! Bilinear resampling, motion blur, crop-first rendering, and HUD-pinned compositing for 2D cameras.
+//! Bilinear and bicubic resampling, motion blur, crop-first rendering, and HUD-pinned compositing for 2D cameras.
 
 use photocraft_doc::{CameraPose, CameraTrack, Document, Layer, LayerContent};
 use photocraft_geom::{Point, Rect, Size};
@@ -7,17 +7,99 @@ use crate::Buffer;
 
 const CROP_RENDER_MAX_PIXELS: u64 = 4_194_304;
 
+/// Resampling filter quality for 2D camera rendering and playblast export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CameraResampleQuality {
+    #[default]
+    Bilinear,
+    Bicubic,
+}
+
 fn clamp_px(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+#[inline]
+fn px_to_premul(p: [f32; 4]) -> [f32; 4] {
+    let a = clamp_px(p[3]);
+    [clamp_px(p[0]) * a, clamp_px(p[1]) * a, clamp_px(p[2]) * a, a]
 }
 
 fn read_premul(src: &Buffer, x: i32, y: i32) -> [f32; 4] {
     if x < src.rect.x0 || x >= src.rect.x1 || y < src.rect.y0 || y >= src.rect.y1 {
         return [0.0; 4];
     }
-    let p = src.get(x, y);
-    let a = clamp_px(p[3]);
-    [clamp_px(p[0]) * a, clamp_px(p[1]) * a, clamp_px(p[2]) * a, a]
+    px_to_premul(src.get(x, y))
+}
+
+#[inline]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+fn sample_bicubic_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
+    if !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let x0 = sx.floor();
+    let y0 = sy.floor();
+    let fx = (sx - x0) as f32;
+    let fy = (sy - y0) as f32;
+    let ix = x0.clamp(f64::from(i32::MIN + 4), f64::from(i32::MAX - 4)) as i32;
+    let iy = y0.clamp(f64::from(i32::MIN + 4), f64::from(i32::MAX - 4)) as i32;
+    let wx = catmull_rom_weights(fx);
+    let wy = catmull_rom_weights(fy);
+
+    let mut acc = [0.0f32; 4];
+    let interior = ix > src.rect.x0 && ix + 2 < src.rect.x1 && iy > src.rect.y0 && iy + 2 < src.rect.y1;
+    if interior {
+        let stride = src.rect.width() as usize;
+        let x_start = (ix - 1 - src.rect.x0) as usize;
+        let y_start = (iy - 1 - src.rect.y0) as usize;
+        for (ry, &wy_val) in wy.iter().enumerate() {
+            let row_off = (y_start + ry) * stride + x_start;
+            let Some(row_slice) = src.px.get(row_off..row_off + 4) else {
+                continue;
+            };
+            let mut row_acc = [0.0f32; 4];
+            for (&px, &wx_val) in row_slice.iter().zip(&wx) {
+                let p = px_to_premul(px);
+                row_acc[0] += p[0] * wx_val;
+                row_acc[1] += p[1] * wx_val;
+                row_acc[2] += p[2] * wx_val;
+                row_acc[3] += p[3] * wx_val;
+            }
+            acc[0] += row_acc[0] * wy_val;
+            acc[1] += row_acc[1] * wy_val;
+            acc[2] += row_acc[2] * wy_val;
+            acc[3] += row_acc[3] * wy_val;
+        }
+    } else {
+        for (ry, &wy_val) in wy.iter().enumerate() {
+            let sy_i = iy - 1 + ry as i32;
+            let mut row_acc = [0.0f32; 4];
+            for (rx, &wx_val) in wx.iter().enumerate() {
+                let p = read_premul(src, ix - 1 + rx as i32, sy_i);
+                row_acc[0] += p[0] * wx_val;
+                row_acc[1] += p[1] * wx_val;
+                row_acc[2] += p[2] * wx_val;
+                row_acc[3] += p[3] * wx_val;
+            }
+            acc[0] += row_acc[0] * wy_val;
+            acc[1] += row_acc[1] * wy_val;
+            acc[2] += row_acc[2] * wy_val;
+            acc[3] += row_acc[3] * wy_val;
+        }
+    }
+    let a = acc[3].clamp(0.0, 1.0);
+    [acc[0].clamp(0.0, a), acc[1].clamp(0.0, a), acc[2].clamp(0.0, a), a]
 }
 
 fn sample_bilinear_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
@@ -58,7 +140,7 @@ fn unpremultiply(premul: [f32; 4]) -> [f32; 4] {
     [(premul[0] * inv_a).clamp(0.0, 1.0), (premul[1] * inv_a).clamp(0.0, 1.0), (premul[2] * inv_a).clamp(0.0, 1.0), a.clamp(0.0, 1.0)]
 }
 
-fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32, out_h: u32, is_doc_crop: bool) -> Buffer {
+fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32, out_h: u32, is_doc_crop: bool, quality: CameraResampleQuality) -> Buffer {
     if out_w == 0 || out_h == 0 || src.rect.is_empty() || doc_size.is_empty() || poses.is_empty() {
         return Buffer::transparent(Rect::EMPTY);
     }
@@ -91,7 +173,10 @@ fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32
                 let doc_pt = aff.apply(vp_pt);
                 let sx = src_x0 + doc_pt.x * scale_x - 0.5;
                 let sy = src_y0 + doc_pt.y * scale_y - 0.5;
-                let s = sample_bilinear_premul(src, sx, sy);
+                let s = match quality {
+                    CameraResampleQuality::Bilinear => sample_bilinear_premul(src, sx, sy),
+                    CameraResampleQuality::Bicubic => sample_bicubic_premul(src, sx, sy),
+                };
                 acc[0] += s[0];
                 acc[1] += s[1];
                 acc[2] += s[2];
@@ -117,12 +202,36 @@ fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32
 
 /// Resamples `src` (representing `doc_size`) through `pose` into an `out_w × out_h` buffer.
 pub fn apply_camera_to_buffer(src: &Buffer, doc_size: Size, pose: CameraPose, out_w: u32, out_h: u32) -> Buffer {
-    resample_poses(src, doc_size, &[pose], out_w, out_h, false)
+    apply_camera_to_buffer_with_quality(src, doc_size, pose, out_w, out_h, CameraResampleQuality::Bilinear)
+}
+
+/// Resamples `src` (representing `doc_size`) through `pose` using `quality`.
+pub fn apply_camera_to_buffer_with_quality(
+    src: &Buffer,
+    doc_size: Size,
+    pose: CameraPose,
+    out_w: u32,
+    out_h: u32,
+    quality: CameraResampleQuality,
+) -> Buffer {
+    resample_poses(src, doc_size, &[pose], out_w, out_h, false, quality)
 }
 
 /// Resamples `src` across multiple sub-frame `poses` and averages them in premultiplied alpha.
 pub fn apply_camera_motion_blur_to_buffer(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32, out_h: u32) -> Buffer {
-    resample_poses(src, doc_size, poses, out_w, out_h, false)
+    apply_camera_motion_blur_to_buffer_with_quality(src, doc_size, poses, out_w, out_h, CameraResampleQuality::Bilinear)
+}
+
+/// Resamples `src` across multiple sub-frame `poses` using `quality` and averages them in premultiplied alpha.
+pub fn apply_camera_motion_blur_to_buffer_with_quality(
+    src: &Buffer,
+    doc_size: Size,
+    poses: &[CameraPose],
+    out_w: u32,
+    out_h: u32,
+    quality: CameraResampleQuality,
+) -> Buffer {
+    resample_poses(src, doc_size, poses, out_w, out_h, false, quality)
 }
 
 fn hide_ignored_layers(layers: &mut [Layer]) {
@@ -208,11 +317,15 @@ fn collect_shutter_poses(track: &CameraTrack, frame: usize, fps: f32) -> Vec<Cam
         .collect()
 }
 
-fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], out_w: u32, out_h: u32) -> Buffer {
+fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], out_w: u32, out_h: u32, quality: CameraResampleQuality) -> Buffer {
     let out_size = Size::new(out_w, out_h);
+    let pad = match quality {
+        CameraResampleQuality::Bilinear => 2,
+        CameraResampleQuality::Bicubic => 3,
+    };
     let mut crop_rect = Rect::EMPTY;
     for pose in poses {
-        crop_rect = crop_rect.union(&pose.viewport_doc_bounds(scene_doc.size, out_size, 2));
+        crop_rect = crop_rect.union(&pose.viewport_doc_bounds(scene_doc.size, out_size, pad));
     }
     if crop_rect.is_empty() {
         return Buffer::transparent(Rect::from_xywh(0, 0, out_w, out_h));
@@ -220,16 +333,16 @@ fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], out_w:
     let crop_pixels = u64::from(crop_rect.width()).saturating_mul(u64::from(crop_rect.height()));
     if crop_pixels <= CROP_RENDER_MAX_PIXELS {
         let src = crate::render(scene_doc, crop_rect);
-        resample_poses(&src, scene_doc.size, poses, out_w, out_h, true)
+        resample_poses(&src, scene_doc.size, poses, out_w, out_h, true, quality)
     } else {
         let src_w = out_w.saturating_mul(2).clamp(1, scene_doc.size.width.max(1));
         let src_h = out_h.saturating_mul(2).clamp(1, scene_doc.size.height.max(1));
         let src = crate::render_reduced(scene_doc, src_w, src_h);
-        resample_poses(&src, scene_doc.size, poses, out_w, out_h, false)
+        resample_poses(&src, scene_doc.size, poses, out_w, out_h, false, quality)
     }
 }
 
-fn render_hud_screen_space(hud_doc: &Document, out_w: u32, out_h: u32) -> Buffer {
+fn render_hud_screen_space(hud_doc: &Document, out_w: u32, out_h: u32, quality: CameraResampleQuality) -> Buffer {
     if out_w == hud_doc.size.width && out_h == hud_doc.size.height && hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
         return crate::render(hud_doc, hud_doc.bounds());
     }
@@ -240,21 +353,34 @@ fn render_hud_screen_space(hud_doc: &Document, out_w: u32, out_h: u32) -> Buffer
         let sh = out_h.clamp(1, hud_doc.size.height.max(1));
         crate::render_reduced(hud_doc, sw, sh)
     };
-    apply_camera_to_buffer(&hud_src, hud_doc.size, CameraPose::default(), out_w, out_h)
+    apply_camera_to_buffer_with_quality(&hud_src, hud_doc.size, CameraPose::default(), out_w, out_h, quality)
 }
 
 /// Renders a frame-resolved [`Document`] through `track` (crop-first scene + motion blur + pinned HUD layers).
 pub fn render_camera_frame(doc: &Document, track: &CameraTrack, frame: usize, fps: f32, out_w: u32, out_h: u32) -> Buffer {
+    render_camera_frame_with_quality(doc, track, frame, fps, out_w, out_h, CameraResampleQuality::Bilinear)
+}
+
+/// Renders a frame-resolved [`Document`] through `track` with the requested [`CameraResampleQuality`].
+pub fn render_camera_frame_with_quality(
+    doc: &Document,
+    track: &CameraTrack,
+    frame: usize,
+    fps: f32,
+    out_w: u32,
+    out_h: u32,
+    quality: CameraResampleQuality,
+) -> Buffer {
     if out_w == 0 || out_h == 0 || doc.size.is_empty() {
         return Buffer::transparent(Rect::EMPTY);
     }
     let poses = collect_shutter_poses(track, frame, fps);
     if !doc.has_camera_ignored_layers() {
-        return render_scene_through_poses(doc, &poses, out_w, out_h);
+        return render_scene_through_poses(doc, &poses, out_w, out_h, quality);
     }
     let (scene_doc, hud_doc) = split_scene_and_hud(doc);
-    let mut out = render_scene_through_poses(&scene_doc, &poses, out_w, out_h);
-    let hud_buf = render_hud_screen_space(&hud_doc, out_w, out_h);
+    let mut out = render_scene_through_poses(&scene_doc, &poses, out_w, out_h, quality);
+    let hud_buf = render_hud_screen_space(&hud_doc, out_w, out_h, quality);
     composite_straight_over(&mut out, &hud_buf);
     out
 }
@@ -329,6 +455,35 @@ mod tests {
         for (a, b) in crop_res.px.iter().zip(full_res.px.iter()) {
             for c in 0..4 {
                 assert!((a[c] - b[c]).abs() < 1e-4, "crop-first diverged from full render: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bicubic_resampling_clamps_ringing_and_matches_crop_first() {
+        let mut doc = Document::new("bicubic-parity", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::from_xywh(24, 24, 16, 16), &[0.9, 0.25, 0.1, 1.0]);
+        doc.layers.push(Layer::new("Art", LayerContent::Raster(surf)));
+
+        let mut cam = CameraTrack::default();
+        cam.set_key(CameraKey { frame: 0, x: 3.3, y: -1.7, zoom: 2.25, rotation: 8.5, ..Default::default() });
+
+        let crop_res = render_camera_frame_with_quality(&doc, &cam, 0, 24.0, 64, 64, CameraResampleQuality::Bicubic);
+        let full_src = crate::render(&doc, doc.bounds());
+        let full_res = apply_camera_to_buffer_with_quality(
+            &full_src,
+            doc.size,
+            cam.eval_final_at(0, 24.0),
+            64,
+            64,
+            CameraResampleQuality::Bicubic,
+        );
+
+        for (a, b) in crop_res.px.iter().zip(full_res.px.iter()) {
+            for c in 0..4 {
+                assert!(a[c].is_finite() && (0.0..=1.0).contains(&a[c]), "bicubic channel out of range: {a:?}");
+                assert!((a[c] - b[c]).abs() < 1e-4, "bicubic crop-first diverged: {a:?} vs {b:?}");
             }
         }
     }
