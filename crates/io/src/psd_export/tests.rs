@@ -854,9 +854,9 @@ fn psd_round_trips_animation_timeline_cels_camera_and_audio() {
     tl.current = 2;
     tl.work_start = 1;
     tl.work_end = 5;
-    let mut cam = CameraTrack { enabled: true, keys: Vec::new() };
-    cam.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear });
-    cam.set_key(CameraKey { frame: 4, x: 12.0, y: -4.0, zoom: 1.5, rotation: 5.0, interp: CameraInterp::EaseInOut });
+    let mut cam = CameraTrack::default();
+    cam.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear, ..Default::default() });
+    cam.set_key(CameraKey { frame: 4, x: 12.0, y: -4.0, zoom: 1.5, rotation: 5.0, interp: CameraInterp::EaseInOut, ..Default::default() });
     tl.camera = Some(cam);
     doc.timeline = Some(tl);
     doc.audio = Some(AudioTimeline::from_f32_samples("voice.wav", &[0.0, 0.5, -0.5, 0.25], 8000, 1).unwrap());

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use photocraft_color::{ColorMode, PixelFormat, SampleType};
-use photocraft_doc::camera::{CameraInterp, CameraKey, CameraTrack};
+use photocraft_doc::camera::{CameraInterp, CameraKey};
 use photocraft_doc::{Cel, CelId, CelKind, Document, Layer, LayerId, Size};
 use photocraft_geom::Rect;
 use photocraft_raster::{Surface, from_rgba, to_rgba};
@@ -1186,14 +1186,23 @@ fn parse_impact_preset(cmd: &str, p: &Value) -> Result<ImpactPreset> {
     }
 }
 
-fn apply_impact_camera_shake(tl: &mut photocraft_doc::Timeline, cur: usize, impact_f: usize, shake_px: f32, shake_frames: usize, intensity: f32) -> usize {
+fn apply_impact_camera_shake(doc: &mut Document, cur: usize, impact_f: usize, shake_px: f32, shake_frames: usize, intensity: f32) -> usize {
+    let Some((duration, fps)) = doc.timeline.as_ref().map(|tl| (tl.duration, tl.fps)) else {
+        return 0;
+    };
     if shake_px <= 0.0 || shake_frames == 0 {
         return 0;
     }
+    let rig = doc.cameras.get_or_insert_with(photocraft_doc::CameraRig::default);
+    if rig.tracks.is_empty() {
+        rig.add_camera(None, photocraft_doc::CameraAspectPreset::MatchCanvas);
+    }
+    let Some(cam) = rig.active_camera_mut() else {
+        return 0;
+    };
     let mut shake_keys = 0usize;
-    let cam = tl.camera.get_or_insert_with(CameraTrack::default);
     cam.enabled = true;
-    let base_pose = cam.eval_at(cur);
+    let base_pose = cam.eval_base_at(cur, fps);
     cam.set_key(CameraKey {
         frame: cur as u32,
         x: base_pose.x,
@@ -1201,10 +1210,11 @@ fn apply_impact_camera_shake(tl: &mut photocraft_doc::Timeline, cur: usize, impa
         zoom: base_pose.zoom,
         rotation: base_pose.rotation,
         interp: CameraInterp::Linear,
+        ..Default::default()
     });
     for i in 1..=shake_frames {
         let target_f = impact_f + i - 1;
-        if target_f >= tl.duration {
+        if target_f >= duration {
             break;
         }
         let sign = if !i.is_multiple_of(2) { 1.0 } else { -1.0 };
@@ -1218,10 +1228,11 @@ fn apply_impact_camera_shake(tl: &mut photocraft_doc::Timeline, cur: usize, impa
             zoom: base_pose.zoom + 0.06 * intensity * decay,
             rotation: base_pose.rotation,
             interp: CameraInterp::Linear,
+            ..Default::default()
         });
         shake_keys += 1;
     }
-    let settle = (impact_f + shake_frames).min(tl.duration.saturating_sub(1));
+    let settle = (impact_f + shake_frames).min(duration.saturating_sub(1));
     cam.set_key(CameraKey {
         frame: settle as u32,
         x: base_pose.x,
@@ -1229,7 +1240,9 @@ fn apply_impact_camera_shake(tl: &mut photocraft_doc::Timeline, cur: usize, impa
         zoom: base_pose.zoom,
         rotation: base_pose.rotation,
         interp: CameraInterp::Linear,
+        ..Default::default()
     });
+    doc.sync_legacy_timeline_camera();
     shake_keys + 1
 }
 
@@ -1296,10 +1309,7 @@ fn impact_frame_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         let dur_after = doc.timeline.as_ref().map_or(1, |t| t.duration);
         crate::video_cmds::resize_layers(doc, dur_after, fmt);
 
-        let shake_keys = doc
-            .timeline
-            .as_mut()
-            .map_or(0, |tl| apply_impact_camera_shake(tl, cur, impact_f, shake_px, shake_frames, intensity));
+        let shake_keys = apply_impact_camera_shake(doc, cur, impact_f, shake_px, shake_frames, intensity);
         crate::video_cmds::sync(doc);
         Ok(json!({
             "frame": cur,

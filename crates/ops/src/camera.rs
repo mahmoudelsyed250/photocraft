@@ -1,6 +1,9 @@
 //! 2D animation camera evaluation helpers re-exported at the operations layer.
 
-pub use photocraft_doc::{CameraInterp, CameraKey, CameraPose, CameraTrack};
+pub use photocraft_doc::{
+    CameraAspectPreset, CameraCut, CameraCutTrack, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraPose, CameraRig, CameraSafeGuides,
+    CameraTrack, HandheldPreset, HandheldShake, ImpactShake, pivot_zoom_rotate_offset,
+};
 use photocraft_doc::{Affine, Size};
 
 /// Evaluates the interpolated camera pose at `frame`.
@@ -25,12 +28,12 @@ mod tests {
     #[test]
     fn camera_helpers_delegate_cleanly() {
         let mut track = CameraTrack::default();
-        track.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear });
-        track.set_key(CameraKey { frame: 2, x: 20.0, y: 10.0, zoom: 2.0, rotation: 0.0, interp: CameraInterp::Linear });
+        track.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear, ..Default::default() });
+        track.set_key(CameraKey { frame: 2, x: 20.0, y: 10.0, zoom: 2.0, rotation: 0.0, interp: CameraInterp::Linear, ..Default::default() });
 
         let pose = camera_at(&track, 1);
         assert!((pose.x - 10.0).abs() < 1e-4);
-        assert!((pose.zoom - 1.5).abs() < 1e-4);
+        assert!((pose.zoom - 2.0_f32.sqrt()).abs() < 1e-4);
 
         let corners = camera_viewport_corners(pose, Size::new(120, 90));
         assert!(corners[0][0] > 0.0 && corners[2][0] < 120.0);

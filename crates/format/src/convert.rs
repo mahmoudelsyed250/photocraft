@@ -243,6 +243,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         blend_if: l.blend_if.clone(),
         advanced: l.advanced,
         video: l.video.as_ref().map(|v| video_m(v, sink)),
+        ignore_camera: l.ignore_camera,
         xmp: l.xmp.as_deref().map(str::to_string),
     }
 }
@@ -293,6 +294,7 @@ pub(crate) fn doc_m(d: &Document, sink: &mut dyn Sink) -> Result<DocM> {
         duotone: d.duotone.clone(),
         variables: d.variables.clone(),
         timeline: d.timeline.clone(),
+        cameras: d.cameras.clone(),
         audio: None,
         audio_timeline: d.audio.as_ref().map(|at| AudioTimelineM {
             assets: at
@@ -680,6 +682,7 @@ impl Loader<'_> {
             blend_if: m.blend_if.clone(),
             advanced: m.advanced,
             video: m.video.as_ref().map(|v| self.video(v)).transpose()?,
+            ignore_camera: m.ignore_camera,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -807,8 +810,22 @@ impl Loader<'_> {
         } else {
             None
         };
+        let mut timeline = m.timeline.clone();
+        if let Some(tl) = &mut timeline {
+            tl.clamp();
+        }
+        let cameras = if let Some(mut rig) = m.cameras.clone() {
+            rig.normalize();
+            Some(rig)
+        } else if let Some(legacy_cam) = timeline.as_ref().and_then(|t| t.camera.as_ref()) {
+            let mut rig = photocraft_doc::CameraRig::from_single(legacy_cam.clone());
+            rig.normalize();
+            Some(rig)
+        } else {
+            None
+        };
         let id = if self.preserve_ids { DocId(m.id) } else { DocId::fresh() };
-        Ok(Document {
+        let mut doc = Document {
             id,
             name: m.name.clone(),
             size: m.size,
@@ -832,7 +849,8 @@ impl Loader<'_> {
             color_table: m.color_table.clone(),
             duotone: m.duotone.clone(),
             variables,
-            timeline: m.timeline.clone(),
+            timeline,
+            cameras,
             audio,
             file_encoding: m.file_encoding,
             layer_comps,
@@ -842,7 +860,9 @@ impl Loader<'_> {
             notes: m.notes.clone(),
             text_styles: m.text_styles.clone(),
             slices,
-        })
+        };
+        doc.sync_legacy_timeline_camera();
+        Ok(doc)
     }
 
     fn channel(&mut self, c: &ChannelM) -> Result<AlphaChannel> {
@@ -919,14 +939,58 @@ mod tests {
     fn pcraft_round_trips_timeline_camera_track() {
         let mut doc = Document::new("with-camera", photocraft_geom::Size::new(64, 48), photocraft_color::ColorMode::Rgb, SampleType::U8);
         let mut tl = photocraft_doc::Timeline::new(24, 24.0);
-        let mut cam = photocraft_doc::CameraTrack { enabled: true, keys: Vec::new() };
-        cam.set_key(photocraft_doc::CameraKey { frame: 0, x: -12.5, y: 8.0, zoom: 1.0, rotation: 0.0, interp: photocraft_doc::CameraInterp::Linear });
-        cam.set_key(photocraft_doc::CameraKey { frame: 10, x: 24.0, y: -6.0, zoom: 1.75, rotation: 15.0, interp: photocraft_doc::CameraInterp::EaseInOut });
+        let mut cam = photocraft_doc::CameraTrack::default();
+        cam.set_key(photocraft_doc::CameraKey { frame: 0, x: -12.5, y: 8.0, zoom: 1.0, rotation: 0.0, interp: photocraft_doc::CameraInterp::Linear, ..Default::default() });
+        cam.set_key(photocraft_doc::CameraKey { frame: 10, x: 24.0, y: -6.0, zoom: 1.75, rotation: 15.0, interp: photocraft_doc::CameraInterp::EaseInOut, ..Default::default() });
         tl.camera = Some(cam);
         doc.timeline = Some(tl);
 
         let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save pcraft");
         let loaded = crate::load_from_bytes(&bytes).expect("load pcraft");
         assert_eq!(loaded.timeline, doc.timeline);
+        assert!(loaded.cameras.is_some(), "legacy single camera migrates to Document.cameras");
+    }
+
+    #[test]
+    fn pcraft_round_trips_multi_camera_rig_cuts_shake_blur_and_ignore_camera() {
+        use photocraft_doc::{
+            CameraAspectPreset, CameraInterp, CameraKey, CameraMotionBlur, CameraRig, HandheldPreset, HandheldShake, ImpactShake, Layer,
+        };
+        let mut doc = Document::new("multi-cam", photocraft_geom::Size::new(128, 72), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        let mut hud = Layer::raster("HUD", doc.pixel_format());
+        hud.ignore_camera = true;
+        doc.layers.push(hud);
+
+        let tl = photocraft_doc::Timeline::new(30, 24.0);
+        let mut rig = CameraRig::default();
+        let cam_a = rig.add_camera(Some("Wide"), CameraAspectPreset::Widescreen16x9).unwrap().id;
+        let cam_b = rig.add_camera(Some("Close"), CameraAspectPreset::Square1x1).unwrap().id;
+        if let Some(a) = rig.camera_mut(cam_a) {
+            a.set_key(CameraKey {
+                frame: 0,
+                x: 5.0,
+                y: -3.0,
+                zoom: 1.2,
+                rotation: 10.0,
+                interp: CameraInterp::Bezier { cp1: [0.2, 0.9], cp2: [0.8, 0.1] },
+                ..Default::default()
+            });
+            a.handheld = HandheldShake { enabled: true, preset: HandheldPreset::Documentary, ..Default::default() };
+            a.motion_blur = CameraMotionBlur { enabled: true, samples: 8, shutter_angle: 180.0 };
+        }
+        if let Some(b) = rig.camera_mut(cam_b) {
+            b.impact_shakes.push(ImpactShake { id: 3, start_frame: 12, duration_frames: 6, intensity: 20.0, decay: 3.0, seed: 99 });
+        }
+        rig.cuts.add_cut(12, cam_b);
+        rig.active_camera_id = Some(cam_a);
+        doc.cameras = Some(rig);
+        doc.timeline = Some(tl);
+        doc.sync_legacy_timeline_camera();
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save multi-cam");
+        let loaded = crate::load_from_bytes(&bytes).expect("load multi-cam");
+        assert_eq!(loaded.cameras, doc.cameras);
+        assert!(loaded.layers[0].ignore_camera);
+        assert_eq!(loaded.active_camera_at(12).unwrap().id, cam_b);
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use photocraft_doc::camera::{
-    CameraInterp, CameraKey, CameraTrack, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MIN_CAMERA_ZOOM,
+    CameraInterp, CameraKey, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MIN_CAMERA_ZOOM,
 };
 use photocraft_doc::{Cel, CelKind, Document, LabelColor, Layer, Marker, MarkerKind, Timeline, VideoData};
 use photocraft_geom::Rect;
@@ -421,6 +421,7 @@ fn parse_camera_keys(root: &Value, dur: usize) -> Result<Vec<CameraKey>> {
             zoom: zoom.clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
             rotation: rot.clamp(-MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
             interp,
+            ..Default::default()
         });
     }
     Ok(out)
@@ -651,13 +652,19 @@ fn build_blueprint(s: &mut Session, p: &Value) -> Result<Value> {
             tl.markers.push(m.clone());
         }
         if !parsed.camera_keys.is_empty() {
-            let cam = tl.camera.get_or_insert_with(CameraTrack::default);
-            cam.enabled = true;
-            for ck in &parsed.camera_keys {
-                cam.set_key(ck.clone());
+            let rig = doc.cameras.get_or_insert_with(photocraft_doc::CameraRig::default);
+            if rig.tracks.is_empty() {
+                rig.add_camera(None, photocraft_doc::CameraAspectPreset::MatchCanvas);
+            }
+            if let Some(cam) = rig.active_camera_mut() {
+                cam.enabled = true;
+                for ck in &parsed.camera_keys {
+                    cam.set_key(ck.clone());
+                }
             }
         }
         tl.clamp();
+        doc.sync_legacy_timeline_camera();
         crate::video_cmds::resize_layers(doc, dur, fmt);
 
         let mut layer = Layer::raster(&layer_name, fmt);

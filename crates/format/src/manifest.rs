@@ -76,6 +76,9 @@ pub struct DocM {
     /// Window › Timeline.
     #[serde(default)]
     pub timeline: Option<photocraft_doc::Timeline>,
+    /// Multi-camera rig and timeline cut track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cameras: Option<photocraft_doc::CameraRig>,
     /// Legacy single-track audio field (read-only migration for older `.pcraft` files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioTrackM>,
@@ -295,6 +298,9 @@ pub struct LayerM {
     pub advanced: photocraft_doc::AdvancedBlending,
     #[serde(default)]
     pub video: Option<VideoDataM>,
+    /// Pin layer to screen/output space, bypassing 2D camera transforms.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_camera: bool,
     /// The layer's own XMP packet (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<String>,

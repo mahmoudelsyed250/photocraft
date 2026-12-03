@@ -40,7 +40,10 @@ pub use audio::{
     PeakPyramid,
 };
 pub use blend_if::{BlendIf, BlendRange};
-pub use camera::{CameraInterp, CameraKey, CameraPose, CameraTrack};
+pub use camera::{
+    CameraAspectPreset, CameraCut, CameraCutTrack, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraPose, CameraRig, CameraSafeGuides,
+    CameraTrack, HandheldPreset, HandheldShake, ImpactShake, pivot_zoom_rotate_offset,
+};
 pub use comps::{Artboard, ArtboardBackground, CompAppearance, CompLayerState, LayerComp};
 pub use effects::{
     Bevel, BevelContour, BevelStyle, BevelTechnique, BevelTexture, Contour, Effect, FxCommon, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Gradient,
@@ -698,6 +701,8 @@ pub struct Layer {
     pub advanced: AdvancedBlending,
     /// Layer › Video Layers frame stack (None for a normal layer).
     pub video: Option<VideoData>,
+    /// Pin layer to screen/output space, bypassing 2D camera Pan/Zoom/Rotate/Shake (HUD, logo, subtitles).
+    pub ignore_camera: bool,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -736,6 +741,7 @@ impl Layer {
             blend_if: BlendIf::default(),
             advanced: AdvancedBlending::default(),
             video: None,
+            ignore_camera: false,
             xmp: None,
         }
     }
@@ -963,6 +969,8 @@ pub struct Document {
     pub variables: Variables,
     /// Window › Timeline (None until a video timeline is created).
     pub timeline: Option<Timeline>,
+    /// Multi-camera rig and timeline cut track (None until cameras are configured).
+    pub cameras: Option<CameraRig>,
     /// Embedded multi-track animation audio workspace (None until audio is imported).
     pub audio: Option<AudioTimeline>,
     /// How the document's lossy file was encoded (its JPEG quality, WebP lossy or lossless,
@@ -1042,6 +1050,7 @@ impl Document {
             slices: Slices::default(),
             variables: Variables::default(),
             timeline: None,
+            cameras: None,
             audio: None,
             file_encoding: FileEncoding::default(),
         }
@@ -1079,6 +1088,50 @@ impl Document {
 
     pub fn bounds(&self) -> Rect {
         Rect::from_size(self.size)
+    }
+
+    /// True when at least one layer (at any nesting depth) is pinned to screen space (`ignore_camera`).
+    pub fn has_camera_ignored_layers(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.ignore_camera {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// Deterministic camera active at `frame` (cut track override -> active camera -> legacy timeline mirror).
+    pub fn active_camera_at(&self, frame: usize) -> Option<&CameraTrack> {
+        if let Some(rig) = &self.cameras
+            && let Some(cam) = rig.camera_at_frame(frame)
+        {
+            return Some(cam);
+        }
+        self.timeline.as_ref().and_then(|t| t.camera.as_ref())
+    }
+
+    /// Currently selected camera track (active camera -> legacy timeline mirror).
+    pub fn active_camera(&self) -> Option<&CameraTrack> {
+        if let Some(rig) = &self.cameras
+            && let Some(cam) = rig.active_camera()
+        {
+            return Some(cam);
+        }
+        self.timeline.as_ref().and_then(|t| t.camera.as_ref())
+    }
+
+    /// Mirrors the active camera into `timeline.camera` so legacy single-camera UI readers stay in sync.
+    pub fn sync_legacy_timeline_camera(&mut self) {
+        let Some(tl) = self.timeline.as_mut() else {
+            return;
+        };
+        if let Some(rig) = &self.cameras {
+            tl.camera = rig.active_camera().cloned();
+        }
     }
 
     /// Nesting depth of the deepest layer: 0 for a root-level layer, 1 inside one group, and so

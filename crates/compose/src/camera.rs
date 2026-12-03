@@ -1,9 +1,11 @@
-//! Bilinear resampling of a composited frame [`Buffer`] through a 2D [`CameraPose`].
+//! Bilinear resampling, motion blur, crop-first rendering, and HUD-pinned compositing for 2D cameras.
 
-use photocraft_doc::CameraPose;
+use photocraft_doc::{CameraPose, CameraTrack, Document, Layer, LayerContent};
 use photocraft_geom::{Point, Rect, Size};
 
 use crate::Buffer;
+
+const CROP_RENDER_MAX_PIXELS: u64 = 4_194_304;
 
 fn clamp_px(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
@@ -18,7 +20,7 @@ fn read_premul(src: &Buffer, x: i32, y: i32) -> [f32; 4] {
     [clamp_px(p[0]) * a, clamp_px(p[1]) * a, clamp_px(p[2]) * a, a]
 }
 
-fn sample_bilinear_straight(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
+fn sample_bilinear_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
     if !sx.is_finite() || !sy.is_finite() {
         return [0.0; 4];
     }
@@ -39,20 +41,25 @@ fn sample_bilinear_straight(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
     let w01 = (1.0 - fx) * fy;
     let w11 = fx * fy;
 
-    let r = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
-    let g = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
-    let b = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
-    let a = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+    [
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+        p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+    ]
+}
+
+fn unpremultiply(premul: [f32; 4]) -> [f32; 4] {
+    let a = premul[3];
     if a <= 1e-6 {
         return [0.0; 4];
     }
     let inv_a = 1.0 / a;
-    [(r * inv_a).clamp(0.0, 1.0), (g * inv_a).clamp(0.0, 1.0), (b * inv_a).clamp(0.0, 1.0), a.clamp(0.0, 1.0)]
+    [(premul[0] * inv_a).clamp(0.0, 1.0), (premul[1] * inv_a).clamp(0.0, 1.0), (premul[2] * inv_a).clamp(0.0, 1.0), a.clamp(0.0, 1.0)]
 }
 
-/// Resamples `src` (representing `doc_size`) through `pose` into an `out_w × out_h` buffer.
-pub fn apply_camera_to_buffer(src: &Buffer, doc_size: Size, pose: CameraPose, out_w: u32, out_h: u32) -> Buffer {
-    if out_w == 0 || out_h == 0 || src.rect.is_empty() || doc_size.is_empty() {
+fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32, out_h: u32, is_doc_crop: bool) -> Buffer {
+    if out_w == 0 || out_h == 0 || src.rect.is_empty() || doc_size.is_empty() || poses.is_empty() {
         return Buffer::transparent(Rect::EMPTY);
     }
     let pixels = u64::from(out_w).saturating_mul(u64::from(out_h));
@@ -60,29 +67,204 @@ pub fn apply_camera_to_buffer(src: &Buffer, doc_size: Size, pose: CameraPose, ou
         return Buffer::transparent(Rect::EMPTY);
     }
     let mut out = Buffer::transparent(Rect::from_xywh(0, 0, out_w, out_h));
-    let aff = pose.doc_from_viewport_affine(doc_size, Size::new(out_w, out_h));
-    let scale_x = f64::from(src.rect.width()) / f64::from(doc_size.width);
-    let scale_y = f64::from(src.rect.height()) / f64::from(doc_size.height);
-    let src_x0 = f64::from(src.rect.x0);
-    let src_y0 = f64::from(src.rect.y0);
+    let out_size = Size::new(out_w, out_h);
+    let affines: Vec<_> = poses.iter().map(|p| p.doc_from_viewport_affine(doc_size, out_size)).collect();
+    let (scale_x, scale_y, src_x0, src_y0) = if is_doc_crop {
+        (1.0, 1.0, 0.0, 0.0)
+    } else {
+        (
+            f64::from(src.rect.width()) / f64::from(doc_size.width),
+            f64::from(src.rect.height()) / f64::from(doc_size.height),
+            f64::from(src.rect.x0),
+            f64::from(src.rect.y0),
+        )
+    };
+    let inv_samples = 1.0 / affines.len() as f32;
     let ow = out_w as usize;
 
-    for oy in 0..out_h {
-        let row_start = (oy as usize) * ow;
-        for ox in 0..out_w {
-            let doc_pt = aff.apply(Point::new(f64::from(ox) + 0.5, f64::from(oy) + 0.5));
-            let sx = src_x0 + doc_pt.x * scale_x - 0.5;
-            let sy = src_y0 + doc_pt.y * scale_y - 0.5;
-            if let Some(dst) = out.px.get_mut(row_start + ox as usize) {
-                *dst = sample_bilinear_straight(src, sx, sy);
+    let render_row = |oy: usize, row: &mut [[f32; 4]]| {
+        let py = oy as f64 + 0.5;
+        for (ox, dst) in row.iter_mut().enumerate() {
+            let vp_pt = Point::new(ox as f64 + 0.5, py);
+            let mut acc = [0.0f32; 4];
+            for aff in &affines {
+                let doc_pt = aff.apply(vp_pt);
+                let sx = src_x0 + doc_pt.x * scale_x - 0.5;
+                let sy = src_y0 + doc_pt.y * scale_y - 0.5;
+                let s = sample_bilinear_premul(src, sx, sy);
+                acc[0] += s[0];
+                acc[1] += s[1];
+                acc[2] += s[2];
+                acc[3] += s[3];
             }
+            *dst = unpremultiply([acc[0] * inv_samples, acc[1] * inv_samples, acc[2] * inv_samples, acc[3] * inv_samples]);
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        out.px.par_chunks_mut(ow).enumerate().for_each(|(oy, row)| render_row(oy, row));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (oy, row) in out.px.chunks_mut(ow).enumerate() {
+            render_row(oy, row);
         }
     }
     out
 }
 
+/// Resamples `src` (representing `doc_size`) through `pose` into an `out_w × out_h` buffer.
+pub fn apply_camera_to_buffer(src: &Buffer, doc_size: Size, pose: CameraPose, out_w: u32, out_h: u32) -> Buffer {
+    resample_poses(src, doc_size, &[pose], out_w, out_h, false)
+}
+
+/// Resamples `src` across multiple sub-frame `poses` and averages them in premultiplied alpha.
+pub fn apply_camera_motion_blur_to_buffer(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32, out_h: u32) -> Buffer {
+    resample_poses(src, doc_size, poses, out_w, out_h, false)
+}
+
+fn hide_ignored_layers(layers: &mut [Layer]) {
+    for l in layers {
+        if l.ignore_camera {
+            l.visible = false;
+            continue;
+        }
+        if let LayerContent::Group(g) = &mut l.content {
+            hide_ignored_layers(&mut g.children);
+        }
+    }
+}
+
+fn keep_only_ignored_layers(layers: &mut [Layer], ancestor_ignored: bool) -> bool {
+    let mut any_visible = false;
+    for l in layers {
+        if !l.visible {
+            continue;
+        }
+        let own_ignored = ancestor_ignored || l.ignore_camera;
+        if own_ignored {
+            any_visible = true;
+            continue;
+        }
+        if let LayerContent::Group(g) = &mut l.content {
+            let child_visible = keep_only_ignored_layers(&mut g.children, false);
+            l.visible = child_visible;
+            any_visible |= child_visible;
+        } else {
+            l.visible = false;
+        }
+    }
+    any_visible
+}
+
+fn split_scene_and_hud(doc: &Document) -> (Document, Document) {
+    let mut scene = doc.clone();
+    hide_ignored_layers(&mut scene.layers);
+    let mut hud = doc.clone();
+    keep_only_ignored_layers(&mut hud.layers, false);
+    (scene, hud)
+}
+
+fn composite_straight_over(dst: &mut Buffer, over: &Buffer) {
+    for (d, s) in dst.px.iter_mut().zip(over.px.iter()) {
+        let sa = clamp_px(s[3]);
+        if sa <= 1e-6 {
+            continue;
+        }
+        let da = clamp_px(d[3]);
+        let inv_sa = 1.0 - sa;
+        let out_a = sa + da * inv_sa;
+        if out_a <= 1e-6 {
+            *d = [0.0; 4];
+            continue;
+        }
+        let inv_out = 1.0 / out_a;
+        for c in 0..3 {
+            let premul = clamp_px(s[c]) * sa + clamp_px(d[c]) * da * inv_sa;
+            d[c] = (premul * inv_out).clamp(0.0, 1.0);
+        }
+        d[3] = out_a.clamp(0.0, 1.0);
+    }
+}
+
+fn collect_shutter_poses(track: &CameraTrack, frame: usize, fps: f32) -> Vec<CameraPose> {
+    if !track.enabled {
+        return vec![CameraPose::default()];
+    }
+    if !track.motion_blur.enabled || track.motion_blur.shutter_angle <= 0.0 {
+        return vec![track.eval_final_at(frame, fps)];
+    }
+    let samples = track.motion_blur.samples.clamp(photocraft_doc::camera::MIN_MOTION_BLUR_SAMPLES, photocraft_doc::camera::MAX_MOTION_BLUR_SAMPLES);
+    let half = 0.5 * f64::from(track.motion_blur.shutter_angle.clamp(0.0, 360.0)) / 360.0;
+    let center = frame as f64;
+    let denom = f64::from(samples.saturating_sub(1).max(1));
+    (0..samples)
+        .map(|i| {
+            let t = -half + (2.0 * half) * (f64::from(i) / denom);
+            track.eval_final_at_f64((center + t).max(0.0), fps)
+        })
+        .collect()
+}
+
+fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], out_w: u32, out_h: u32) -> Buffer {
+    let out_size = Size::new(out_w, out_h);
+    let mut crop_rect = Rect::EMPTY;
+    for pose in poses {
+        crop_rect = crop_rect.union(&pose.viewport_doc_bounds(scene_doc.size, out_size, 2));
+    }
+    if crop_rect.is_empty() {
+        return Buffer::transparent(Rect::from_xywh(0, 0, out_w, out_h));
+    }
+    let crop_pixels = u64::from(crop_rect.width()).saturating_mul(u64::from(crop_rect.height()));
+    if crop_pixels <= CROP_RENDER_MAX_PIXELS {
+        let src = crate::render(scene_doc, crop_rect);
+        resample_poses(&src, scene_doc.size, poses, out_w, out_h, true)
+    } else {
+        let src_w = out_w.saturating_mul(2).clamp(1, scene_doc.size.width.max(1));
+        let src_h = out_h.saturating_mul(2).clamp(1, scene_doc.size.height.max(1));
+        let src = crate::render_reduced(scene_doc, src_w, src_h);
+        resample_poses(&src, scene_doc.size, poses, out_w, out_h, false)
+    }
+}
+
+fn render_hud_screen_space(hud_doc: &Document, out_w: u32, out_h: u32) -> Buffer {
+    if out_w == hud_doc.size.width && out_h == hud_doc.size.height && hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
+        return crate::render(hud_doc, hud_doc.bounds());
+    }
+    let hud_src = if hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
+        crate::render(hud_doc, hud_doc.bounds())
+    } else {
+        let sw = out_w.clamp(1, hud_doc.size.width.max(1));
+        let sh = out_h.clamp(1, hud_doc.size.height.max(1));
+        crate::render_reduced(hud_doc, sw, sh)
+    };
+    apply_camera_to_buffer(&hud_src, hud_doc.size, CameraPose::default(), out_w, out_h)
+}
+
+/// Renders a frame-resolved [`Document`] through `track` (crop-first scene + motion blur + pinned HUD layers).
+pub fn render_camera_frame(doc: &Document, track: &CameraTrack, frame: usize, fps: f32, out_w: u32, out_h: u32) -> Buffer {
+    if out_w == 0 || out_h == 0 || doc.size.is_empty() {
+        return Buffer::transparent(Rect::EMPTY);
+    }
+    let poses = collect_shutter_poses(track, frame, fps);
+    if !doc.has_camera_ignored_layers() {
+        return render_scene_through_poses(doc, &poses, out_w, out_h);
+    }
+    let (scene_doc, hud_doc) = split_scene_and_hud(doc);
+    let mut out = render_scene_through_poses(&scene_doc, &poses, out_w, out_h);
+    let hud_buf = render_hud_screen_space(&hud_doc, out_w, out_h);
+    composite_straight_over(&mut out, &hud_buf);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::{CameraKey, CameraMotionBlur};
+    use photocraft_raster::Surface;
+
     use super::*;
 
     #[test]
@@ -97,5 +279,57 @@ mod tests {
         let shifted = res.get(6, 8);
         assert!(shifted[0] > 0.9 && shifted[3] > 0.9, "expected red pixel at (6, 8), got {shifted:?}");
         assert!(res.get(10, 8)[3] < 0.05, "old location (10, 8) should be empty");
+    }
+
+    #[test]
+    fn ignore_camera_pins_hud_layer_while_scene_pans_and_blurs() {
+        let mut doc = Document::new("hud-test", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+
+        // Scene layer: red square at (16, 16).
+        let mut scene_surf = Surface::new(PixelFormat::RGBA8);
+        scene_surf.fill_rect(Rect::from_xywh(14, 14, 4, 4), &[1.0, 0.0, 0.0, 1.0]);
+        let scene_layer = Layer::new("Scene", LayerContent::Raster(scene_surf));
+
+        // HUD layer: green pixel pinned at (2, 2) with ignore_camera = true.
+        let mut hud_surf = Surface::new(PixelFormat::RGBA8);
+        hud_surf.fill_rect(Rect::from_xywh(2, 2, 2, 2), &[0.0, 1.0, 0.0, 1.0]);
+        let mut hud_layer = Layer::new("HUD", LayerContent::Raster(hud_surf));
+        hud_layer.ignore_camera = true;
+
+        doc.layers.push(scene_layer);
+        doc.layers.push(hud_layer);
+
+        let mut cam = CameraTrack::default();
+        cam.set_key(CameraKey { frame: 0, x: 8.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..Default::default() });
+        cam.motion_blur = CameraMotionBlur { enabled: true, samples: 4, shutter_angle: 180.0 };
+
+        let out = render_camera_frame(&doc, &cam, 0, 24.0, 32, 32);
+        // HUD green pixel remains pinned at (2, 2).
+        let hud_px = out.get(2, 2);
+        assert!(hud_px[1] > 0.9 && hud_px[3] > 0.9, "HUD pixel must stay pinned at (2, 2), got {hud_px:?}");
+        // Scene red square panned left by 8 px: (16, 16) -> (8, 16).
+        let scene_px = out.get(8, 16);
+        assert!(scene_px[0] > 0.9 && scene_px[3] > 0.9, "Scene pixel should pan to (8, 16), got {scene_px:?}");
+    }
+
+    #[test]
+    fn crop_first_matches_full_render_when_zoomed_in() {
+        let mut doc = Document::new("crop-parity", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::from_xywh(28, 28, 8, 8), &[0.2, 0.6, 0.9, 1.0]);
+        doc.layers.push(Layer::new("Art", LayerContent::Raster(surf)));
+
+        let mut cam = CameraTrack::default();
+        cam.set_key(CameraKey { frame: 0, x: 4.0, y: -2.0, zoom: 2.5, rotation: 12.0, ..Default::default() });
+
+        let crop_res = render_camera_frame(&doc, &cam, 0, 24.0, 64, 64);
+        let full_src = crate::render(&doc, doc.bounds());
+        let full_res = apply_camera_to_buffer(&full_src, doc.size, cam.eval_final_at(0, 24.0), 64, 64);
+
+        for (a, b) in crop_res.px.iter().zip(full_res.px.iter()) {
+            for c in 0..4 {
+                assert!((a[c] - b[c]).abs() < 1e-4, "crop-first diverged from full render: {a:?} vs {b:?}");
+            }
+        }
     }
 }

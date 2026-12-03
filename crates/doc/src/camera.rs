@@ -1,33 +1,290 @@
-//! 2D animation camera keyframes and pose interpolation.
+//! 2D animation camera tracks, multi-camera cut track, easing curves, deterministic shake,
+//! and motion blur data/math.
 //!
 //! Poses are stored relative to the canvas center: `(x, y)` shifts the camera center in document
 //! pixels, `zoom` scales magnification (`1.0` = full canvas, `2.0` = 2× zoom-in), and `rotation`
-//! turns the camera frame in degrees clockwise.
+//! turns the camera frame in degrees clockwise (unwrapped).
 
 use std::hash::{Hash, Hasher};
 
-use photocraft_geom::{Affine, Point, Size};
+use photocraft_geom::{Affine, Point, Rect, Size};
 use serde::{Deserialize, Serialize};
+
+use crate::LabelColor;
 
 /// Upper bound on keyframes a single camera track can hold.
 pub const MAX_CAMERA_KEYS: usize = 50_000;
+/// Upper bound on cameras a single document rig can hold.
+pub const MAX_CAMERAS: usize = 32;
+/// Upper bound on cuts in a timeline camera cut track.
+pub const MAX_CAMERA_CUTS: usize = 10_000;
+/// Upper bound on impact shakes on a single camera track.
+pub const MAX_IMPACT_SHAKES: usize = 256;
 /// Minimum allowed camera zoom factor.
 pub const MIN_CAMERA_ZOOM: f32 = 0.05;
 /// Maximum allowed camera zoom factor.
 pub const MAX_CAMERA_ZOOM: f32 = 20.0;
 /// Maximum absolute pan offset in document pixels along each axis.
 pub const MAX_CAMERA_OFFSET: f32 = 100_000.0;
-/// Maximum absolute camera rotation angle in degrees.
+/// Maximum absolute unwrapped camera rotation angle in degrees.
 pub const MAX_CAMERA_ROTATION: f32 = 3_600.0;
+/// Minimum motion blur sub-frame samples.
+pub const MIN_MOTION_BLUR_SAMPLES: u8 = 4;
+/// Maximum motion blur sub-frame samples.
+pub const MAX_MOTION_BLUR_SAMPLES: u8 = 8;
+/// Maximum shutter angle in degrees.
+pub const MAX_SHUTTER_ANGLE: f32 = 360.0;
+/// Maximum absolute Y overshoot permitted on cubic Bezier handles.
+pub const MAX_BEZIER_Y: f32 = 5.0;
+
+/// Stable identifier for a [`CameraTrack`] inside a [`CameraRig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CameraId(pub u64);
+
+impl Default for CameraId {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+/// Output aspect ratio preset stored on a [`CameraTrack`] (never on keyframes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CameraAspectPreset {
+    #[default]
+    MatchCanvas,
+    Widescreen16x9,
+    Cinema239,
+    Classic4x3,
+    Square1x1,
+    Vertical9x16,
+    Custom {
+        width: u32,
+        height: u32,
+    },
+}
+
+impl CameraAspectPreset {
+    /// Aspect ratio (`width / height`) for this preset given the document canvas size.
+    pub fn aspect_ratio(self, doc_size: Size) -> f64 {
+        let dw = f64::from(doc_size.width.max(1));
+        let dh = f64::from(doc_size.height.max(1));
+        match self {
+            Self::MatchCanvas => dw / dh,
+            Self::Widescreen16x9 => 16.0 / 9.0,
+            Self::Cinema239 => 2.39,
+            Self::Classic4x3 => 4.0 / 3.0,
+            Self::Square1x1 => 1.0,
+            Self::Vertical9x16 => 9.0 / 16.0,
+            Self::Custom { width, height } => f64::from(width.max(1)) / f64::from(height.max(1)),
+        }
+    }
+
+    /// Output pixel dimensions for rendering/exporting through a camera with this preset.
+    pub fn output_size(self, doc_size: Size) -> Size {
+        let dw = doc_size.width.clamp(1, 32_768);
+        let dh = doc_size.height.clamp(1, 32_768);
+        match self {
+            Self::MatchCanvas => Size::new(dw, dh),
+            Self::Custom { width, height } => Size::new(width.clamp(1, 32_768), height.clamp(1, 32_768)),
+            _ => {
+                let (aw, ah) = self.aperture_size_in_doc(Size::new(dw, dh));
+                Size::new((aw.round() as u32).clamp(1, 32_768), (ah.round() as u32).clamp(1, 32_768))
+            }
+        }
+    }
+
+    /// Largest unzoomed camera aperture `(width, height)` in document pixels fitting `doc_size`.
+    pub fn aperture_size_in_doc(self, doc_size: Size) -> (f64, f64) {
+        let dw = f64::from(doc_size.width.max(1));
+        let dh = f64::from(doc_size.height.max(1));
+        let r = self.aspect_ratio(doc_size).clamp(0.05, 20.0);
+        if dw / dh >= r { (dh * r, dh) } else { (dw, dw / r) }
+    }
+}
+
+/// Safe-frame & composition overlay guide toggles stored per camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraSafeGuides {
+    pub action_safe: bool,
+    pub title_safe: bool,
+    pub rule_of_thirds: bool,
+    pub center_cross: bool,
+    /// Studio matte opacity outside the camera aperture (`0..=100`).
+    pub matte_opacity: u8,
+}
+
+impl Default for CameraSafeGuides {
+    fn default() -> Self {
+        Self { action_safe: true, title_safe: true, rule_of_thirds: false, center_cross: true, matte_opacity: 60 }
+    }
+}
+
+impl CameraSafeGuides {
+    pub fn sanitize(&mut self) {
+        self.matte_opacity = self.matte_opacity.min(100);
+    }
+}
 
 /// Interpolation curve from one camera keyframe to the next.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CameraInterp {
     Hold,
     #[default]
     Linear,
+    EaseIn,
+    EaseOut,
     EaseInOut,
+    Bezier {
+        cp1: [f32; 2],
+        cp2: [f32; 2],
+    },
+}
+
+impl PartialEq for CameraInterp {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Hold, Self::Hold)
+            | (Self::Linear, Self::Linear)
+            | (Self::EaseIn, Self::EaseIn)
+            | (Self::EaseOut, Self::EaseOut)
+            | (Self::EaseInOut, Self::EaseInOut) => true,
+            (Self::Bezier { cp1: a1, cp2: a2 }, Self::Bezier { cp1: b1, cp2: b2 }) => {
+                canon_bits(a1[0]) == canon_bits(b1[0])
+                    && canon_bits(a1[1]) == canon_bits(b1[1])
+                    && canon_bits(a2[0]) == canon_bits(b2[0])
+                    && canon_bits(a2[1]) == canon_bits(b2[1])
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CameraInterp {}
+
+impl Hash for CameraInterp {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Hold => 0u8.hash(state),
+            Self::Linear => 1u8.hash(state),
+            Self::EaseIn => 2u8.hash(state),
+            Self::EaseOut => 3u8.hash(state),
+            Self::EaseInOut => 4u8.hash(state),
+            Self::Bezier { cp1, cp2 } => {
+                5u8.hash(state);
+                canon_bits(cp1[0]).hash(state);
+                canon_bits(cp1[1]).hash(state);
+                canon_bits(cp2[0]).hash(state);
+                canon_bits(cp2[1]).hash(state);
+            }
+        }
+    }
+}
+
+impl CameraInterp {
+    /// Clamps Bezier `x` handles to `[0.0, 1.0]` while allowing `y` overshoot.
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Bezier { cp1, cp2 } => Self::Bezier {
+                cp1: [finite_clamp(cp1[0], 0.25, 0.0, 1.0), finite_clamp(cp1[1], 0.0, -MAX_BEZIER_Y, MAX_BEZIER_Y)],
+                cp2: [finite_clamp(cp2[0], 0.75, 0.0, 1.0), finite_clamp(cp2[1], 1.0, -MAX_BEZIER_Y, MAX_BEZIER_Y)],
+            },
+            other => other,
+        }
+    }
+
+    /// Time-reversed curve used when reversing a keyframe range.
+    pub fn reversed(self) -> Self {
+        match self {
+            Self::EaseIn => Self::EaseOut,
+            Self::EaseOut => Self::EaseIn,
+            Self::Bezier { cp1, cp2 } => Self::Bezier {
+                cp1: [1.0 - cp2[0], 1.0 - cp2[1]],
+                cp2: [1.0 - cp1[0], 1.0 - cp1[1]],
+            }
+            .sanitized(),
+            other => other,
+        }
+    }
+
+    /// Evaluates the easing factor `u` in `f64` for normalized time `raw_t` in `[0.0, 1.0]`.
+    pub fn eval_f64(self, raw_t: f64) -> f64 {
+        let x = if raw_t.is_finite() { raw_t.clamp(0.0, 1.0) } else { 0.0 };
+        match self {
+            Self::Hold => 0.0,
+            Self::Linear => x,
+            Self::EaseIn => cubic_bezier_eval(0.42, 0.0, 1.0, 1.0, x),
+            Self::EaseOut => cubic_bezier_eval(0.0, 0.0, 0.58, 1.0, x),
+            Self::EaseInOut => x * x * (3.0 - 2.0 * x),
+            Self::Bezier { .. } => {
+                let Self::Bezier { cp1, cp2 } = self.sanitized() else {
+                    return x;
+                };
+                cubic_bezier_eval(f64::from(cp1[0]), f64::from(cp1[1]), f64::from(cp2[0]), f64::from(cp2[1]), x)
+            }
+        }
+    }
+}
+
+/// Evaluates `Y(t)` of a `[0, 1]` cubic Bezier curve at horizontal coordinate `target_x`.
+pub fn cubic_bezier_eval(x1: f64, y1: f64, x2: f64, y2: f64, target_x: f64) -> f64 {
+    if target_x <= 0.0 {
+        return 0.0;
+    }
+    if target_x >= 1.0 {
+        return 1.0;
+    }
+    let ax = 3.0 * x1 - 3.0 * x2 + 1.0;
+    let bx = 3.0 * x2 - 6.0 * x1;
+    let cx = 3.0 * x1;
+
+    let sample_x = |t: f64| ((ax * t + bx) * t + cx) * t;
+    let sample_dx = |t: f64| (3.0 * ax * t + 2.0 * bx) * t + cx;
+
+    let mut t = target_x;
+    let mut converged = false;
+    for _ in 0..8 {
+        let err = sample_x(t) - target_x;
+        if err.abs() < 1e-12 {
+            converged = true;
+            break;
+        }
+        let dx = sample_dx(t);
+        if dx.abs() < 1e-9 {
+            break;
+        }
+        let next = (t - err / dx).clamp(0.0, 1.0);
+        if (next - t).abs() < 1e-12 {
+            t = next;
+            converged = (sample_x(t) - target_x).abs() < 1e-9;
+            break;
+        }
+        t = next;
+    }
+    if !converged {
+        let mut lo = 0.0;
+        let mut hi = 1.0;
+        t = target_x;
+        for _ in 0..60 {
+            let x = sample_x(t);
+            if (x - target_x).abs() < 1e-12 {
+                break;
+            }
+            if x < target_x {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = 0.5 * (lo + hi);
+        }
+    }
+    let ay = 3.0 * y1 - 3.0 * y2 + 1.0;
+    let by = 3.0 * y2 - 6.0 * y1;
+    let cy = 3.0 * y1;
+    ((ay * t + by) * t + cy) * t
 }
 
 /// One animated 2D camera keyframe at 0-based `frame`.
@@ -38,8 +295,18 @@ pub struct CameraKey {
     pub x: f32,
     pub y: f32,
     pub zoom: f32,
+    /// Unwrapped degrees clockwise (never modulo-wrapped on storage).
     pub rotation: f32,
+    /// Shared fallback interpolation curve when per-channel overrides are unset.
     pub interp: CameraInterp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp_x: Option<CameraInterp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp_y: Option<CameraInterp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp_zoom: Option<CameraInterp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp_rot: Option<CameraInterp>,
 }
 
 impl Default for CameraKey {
@@ -51,6 +318,10 @@ impl Default for CameraKey {
             zoom: 1.0,
             rotation: 0.0,
             interp: CameraInterp::Linear,
+            interp_x: None,
+            interp_y: None,
+            interp_zoom: None,
+            interp_rot: None,
         }
     }
 }
@@ -62,6 +333,37 @@ impl CameraKey {
         self.y = finite_clamp(self.y, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
         self.zoom = finite_clamp(self.zoom, 1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM);
         self.rotation = finite_clamp(self.rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION);
+        self.interp = self.interp.sanitized();
+        self.interp_x = self.interp_x.map(CameraInterp::sanitized);
+        self.interp_y = self.interp_y.map(CameraInterp::sanitized);
+        self.interp_zoom = self.interp_zoom.map(CameraInterp::sanitized);
+        self.interp_rot = self.interp_rot.map(CameraInterp::sanitized);
+    }
+
+    pub fn effective_interp_x(&self) -> CameraInterp {
+        self.interp_x.unwrap_or(self.interp).sanitized()
+    }
+
+    pub fn effective_interp_y(&self) -> CameraInterp {
+        self.interp_y.unwrap_or(self.interp).sanitized()
+    }
+
+    pub fn effective_interp_zoom(&self) -> CameraInterp {
+        self.interp_zoom.unwrap_or(self.interp).sanitized()
+    }
+
+    pub fn effective_interp_rot(&self) -> CameraInterp {
+        self.interp_rot.unwrap_or(self.interp).sanitized()
+    }
+
+    /// Sets the shared curve and clears per-channel overrides.
+    pub fn set_all_interp(&mut self, interp: CameraInterp) {
+        let clean = interp.sanitized();
+        self.interp = clean;
+        self.interp_x = None;
+        self.interp_y = None;
+        self.interp_zoom = None;
+        self.interp_rot = None;
     }
 
     /// Extracts the plain spatial pose of this keyframe.
@@ -71,6 +373,181 @@ impl CameraKey {
             y: finite_clamp(self.y, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
             zoom: finite_clamp(self.zoom, 1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
             rotation: finite_clamp(self.rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+        }
+    }
+}
+
+/// Preset profiles for procedural handheld camera drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HandheldPreset {
+    #[default]
+    Subtle,
+    Documentary,
+    Action,
+    Custom,
+}
+
+impl HandheldPreset {
+    /// Default `(x_amp, y_amp, rot_amp, freq_hz, smoothing)` parameters for this preset.
+    pub fn params(self) -> (f32, f32, f32, f32, f32) {
+        match self {
+            Self::Subtle => (2.5, 2.0, 0.35, 1.4, 0.75),
+            Self::Documentary => (6.0, 5.0, 0.9, 2.4, 0.55),
+            Self::Action => (14.0, 11.0, 2.2, 5.0, 0.25),
+            Self::Custom => (4.0, 4.0, 0.5, 2.0, 0.5),
+        }
+    }
+}
+
+/// Deterministic continuous handheld camera shake evaluated purely from real time `t = frame / fps`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HandheldShake {
+    pub enabled: bool,
+    pub preset: HandheldPreset,
+    pub x_amp: f32,
+    pub y_amp: f32,
+    pub rot_amp: f32,
+    pub freq: f32,
+    pub smoothing: f32,
+    pub seed: u64,
+}
+
+impl Default for HandheldShake {
+    fn default() -> Self {
+        let (x_amp, y_amp, rot_amp, freq, smoothing) = HandheldPreset::Subtle.params();
+        Self { enabled: false, preset: HandheldPreset::Subtle, x_amp, y_amp, rot_amp, freq, smoothing, seed: 1 }
+    }
+}
+
+impl HandheldShake {
+    pub fn sanitize(&mut self) {
+        self.x_amp = finite_clamp(self.x_amp, 0.0, 0.0, 2_000.0);
+        self.y_amp = finite_clamp(self.y_amp, 0.0, 0.0, 2_000.0);
+        self.rot_amp = finite_clamp(self.rot_amp, 0.0, 0.0, 90.0);
+        self.freq = finite_clamp(self.freq, 1.0, 0.05, 60.0);
+        self.smoothing = finite_clamp(self.smoothing, 0.5, 0.0, 1.0);
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            (self.preset as u8).hash(h);
+            canon_bits(self.x_amp).hash(h);
+            canon_bits(self.y_amp).hash(h);
+            canon_bits(self.rot_amp).hash(h);
+            canon_bits(self.freq).hash(h);
+            canon_bits(self.smoothing).hash(h);
+            self.seed.hash(h);
+        }
+    }
+
+    /// Evaluates `(dx, dy, drot_deg)` at `time_sec` with zero stateful RNG.
+    pub fn eval_offset(self, time_sec: f64) -> (f64, f64, f64) {
+        if !self.enabled || !time_sec.is_finite() {
+            return (0.0, 0.0, 0.0);
+        }
+        let freq = f64::from(finite_clamp(self.freq, 1.0, 0.05, 60.0));
+        let smoothing = f64::from(finite_clamp(self.smoothing, 0.5, 0.0, 1.0));
+        let phase = time_sec * freq;
+        let nx = smooth_noise_1d(self.seed, 1, phase, smoothing);
+        let ny = smooth_noise_1d(self.seed, 2, phase + 17.3, smoothing);
+        let nr = smooth_noise_1d(self.seed, 3, phase + 53.7, smoothing);
+        (
+            nx * f64::from(finite_clamp(self.x_amp, 0.0, 0.0, 2_000.0)),
+            ny * f64::from(finite_clamp(self.y_amp, 0.0, 0.0, 2_000.0)),
+            nr * f64::from(finite_clamp(self.rot_amp, 0.0, 0.0, 90.0)),
+        )
+    }
+}
+
+/// Deterministic decaying impact shake event at `start_frame` for `duration_frames`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImpactShake {
+    pub id: u64,
+    pub start_frame: u32,
+    pub duration_frames: u32,
+    pub intensity: f32,
+    pub decay: f32,
+    pub seed: u64,
+}
+
+impl Default for ImpactShake {
+    fn default() -> Self {
+        Self { id: 1, start_frame: 0, duration_frames: 8, intensity: 16.0, decay: 3.5, seed: 7 }
+    }
+}
+
+impl ImpactShake {
+    pub fn sanitize(&mut self) {
+        self.duration_frames = self.duration_frames.clamp(1, 10_000);
+        self.intensity = finite_clamp(self.intensity, 0.0, 0.0, 5_000.0);
+        self.decay = finite_clamp(self.decay, 3.0, 0.0, 20.0);
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.id.hash(h);
+        self.start_frame.hash(h);
+        self.duration_frames.hash(h);
+        canon_bits(self.intensity).hash(h);
+        canon_bits(self.decay).hash(h);
+        self.seed.hash(h);
+    }
+
+    /// Evaluates `(dx, dy, drot_deg)` at fractional `frame_f64` and `fps` (pure function of time).
+    pub fn eval_offset(self, frame_f64: f64, fps: f64) -> (f64, f64, f64) {
+        if self.duration_frames == 0 || !frame_f64.is_finite() || !fps.is_finite() || fps <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let start = f64::from(self.start_frame);
+        let dur = f64::from(self.duration_frames);
+        if frame_f64 < start || frame_f64 > start + dur {
+            return (0.0, 0.0, 0.0);
+        }
+        let progress = ((frame_f64 - start) / dur).clamp(0.0, 1.0);
+        let decay = f64::from(finite_clamp(self.decay, 3.0, 0.0, 20.0));
+        let env = (-decay * progress).exp() * (1.0 - progress);
+        let amp = f64::from(finite_clamp(self.intensity, 0.0, 0.0, 5_000.0)) * env;
+        if amp <= 1e-9 {
+            return (0.0, 0.0, 0.0);
+        }
+        let t_sec = (frame_f64 - start) / fps;
+        let phase = t_sec * 18.0;
+        let nx = smooth_noise_1d(self.seed ^ self.id, 11, phase, 0.15);
+        let ny = smooth_noise_1d(self.seed ^ self.id, 12, phase + 9.1, 0.15);
+        let nr = smooth_noise_1d(self.seed ^ self.id, 13, phase + 21.7, 0.25);
+        (nx * amp, ny * amp * 0.75, nr * (amp * 0.08).clamp(0.0, 25.0))
+    }
+}
+
+/// Shutter motion blur settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraMotionBlur {
+    pub enabled: bool,
+    pub samples: u8,
+    pub shutter_angle: f32,
+}
+
+impl Default for CameraMotionBlur {
+    fn default() -> Self {
+        Self { enabled: false, samples: 6, shutter_angle: 180.0 }
+    }
+}
+
+impl CameraMotionBlur {
+    pub fn sanitize(&mut self) {
+        self.samples = self.samples.clamp(MIN_MOTION_BLUR_SAMPLES, MAX_MOTION_BLUR_SAMPLES);
+        self.shutter_angle = finite_clamp(self.shutter_angle, 180.0, 0.0, MAX_SHUTTER_ANGLE);
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            self.samples.clamp(MIN_MOTION_BLUR_SAMPLES, MAX_MOTION_BLUR_SAMPLES).hash(h);
+            canon_bits(self.shutter_angle).hash(h);
         }
     }
 }
@@ -93,10 +570,7 @@ impl Default for CameraPose {
 impl CameraPose {
     /// True when the pose matches the unmodified full-canvas camera within numerical tolerance.
     pub fn is_identity(self) -> bool {
-        self.x.abs() < 1e-4
-            && self.y.abs() < 1e-4
-            && (self.zoom - 1.0).abs() < 1e-4
-            && self.rotation.abs() < 1e-4
+        self.x.abs() < 1e-4 && self.y.abs() < 1e-4 && (self.zoom - 1.0).abs() < 1e-4 && self.rotation.abs() < 1e-4
     }
 
     /// Feeds canonicalized bit representations into a frame content stamp hasher.
@@ -107,7 +581,9 @@ impl CameraPose {
         canon_bits(self.rotation).hash(h);
     }
 
-    /// Affine mapping output viewport pixels `[0..out_w, 0..out_h]` into document pixel space.
+    /// Shared affine mapping output viewport pixels `[0..out_w, 0..out_h]` into document space.
+    ///
+    /// Uses isotropic scaling `min(dw/ow, dh/oh) / zoom` so mismatched aspect ratios never stretch.
     pub fn doc_from_viewport_affine(self, doc_size: Size, out_size: Size) -> Affine {
         let dw = f64::from(doc_size.width.max(1));
         let dh = f64::from(doc_size.height.max(1));
@@ -118,48 +594,154 @@ impl CameraPose {
         let oy = f64::from(finite_clamp(self.y, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET));
         let rot = f64::from(finite_clamp(self.rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION)).to_radians();
 
+        let iso = (dw / ow).min(dh / oh) / zoom;
         let to_center = Affine::translate(-(ow * 0.5), -(oh * 0.5));
-        let scale = Affine { m: [(dw / ow) / zoom, 0.0, 0.0, (dh / oh) / zoom, 0.0, 0.0] };
+        let scale = Affine { m: [iso, 0.0, 0.0, iso, 0.0, 0.0] };
         let rotate = Affine::rotate(rot);
         let to_doc = Affine::translate(dw * 0.5 + ox, dh * 0.5 + oy);
         to_center.then(&scale).then(&rotate).then(&to_doc)
     }
 
-    /// Four corners `(TL, TR, BR, BL)` of the camera aperture in document pixel space.
-    pub fn viewport_corners(self, doc_size: Size) -> [[f64; 2]; 4] {
-        let w = f64::from(doc_size.width.max(1));
-        let h = f64::from(doc_size.height.max(1));
-        let aff = self.doc_from_viewport_affine(doc_size, doc_size);
+    /// Four corners `(TL, TR, BR, BL)` of the camera aperture in document space for `out_size`.
+    pub fn viewport_corners_for_output(self, doc_size: Size, out_size: Size) -> [[f64; 2]; 4] {
+        let w = f64::from(out_size.width.max(1));
+        let h = f64::from(out_size.height.max(1));
+        let aff = self.doc_from_viewport_affine(doc_size, out_size);
         let pts = [Point::new(0.0, 0.0), Point::new(w, 0.0), Point::new(w, h), Point::new(0.0, h)];
         pts.map(|p| {
             let mapped = aff.apply(p);
             [mapped.x, mapped.y]
         })
     }
+
+    /// Four corners `(TL, TR, BR, BL)` of the camera aperture assuming canvas-matched output size.
+    pub fn viewport_corners(self, doc_size: Size) -> [[f64; 2]; 4] {
+        self.viewport_corners_for_output(doc_size, doc_size)
+    }
+
+    /// Integer document bounding box covering this camera viewport (clamped to `doc_size`).
+    pub fn viewport_doc_bounds(self, doc_size: Size, out_size: Size, margin_px: i32) -> Rect {
+        let corners = self.viewport_corners_for_output(doc_size, out_size);
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for [x, y] in corners {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return Rect::from_size(doc_size);
+        }
+        let m = margin_px.max(0);
+        let x0 = (min_x.floor() as i64).saturating_sub(i64::from(m)).clamp(0, i64::from(doc_size.width)) as i32;
+        let y0 = (min_y.floor() as i64).saturating_sub(i64::from(m)).clamp(0, i64::from(doc_size.height)) as i32;
+        let x1 = (max_x.ceil() as i64).saturating_add(i64::from(m)).clamp(0, i64::from(doc_size.width)) as i32;
+        let y1 = (max_y.ceil() as i64).saturating_add(i64::from(m)).clamp(0, i64::from(doc_size.height)) as i32;
+        Rect::new(x0, y0, x1, y1).intersect(&Rect::from_size(doc_size))
+    }
+}
+
+/// Computes new `(x, y)` camera center offsets so `pivot_doc` remains fixed under zoom/rotation.
+pub fn pivot_zoom_rotate_offset(base: CameraPose, doc_size: Size, pivot_doc: [f64; 2], new_zoom: f32, new_rotation: f32) -> (f32, f32) {
+    let dw = f64::from(doc_size.width.max(1));
+    let dh = f64::from(doc_size.height.max(1));
+    let old_zoom = f64::from(finite_clamp(base.zoom, 1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM));
+    let next_zoom = f64::from(finite_clamp(new_zoom, 1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM));
+    let old_rot = f64::from(finite_clamp(base.rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION)).to_radians();
+    let next_rot = f64::from(finite_clamp(new_rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION)).to_radians();
+
+    let old_cx = dw * 0.5 + f64::from(finite_clamp(base.x, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET));
+    let old_cy = dh * 0.5 + f64::from(finite_clamp(base.y, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET));
+    let dx = pivot_doc[0] - old_cx;
+    let dy = pivot_doc[1] - old_cy;
+
+    // Convert document delta into old unrotated viewport fraction, then project through new pose.
+    let (os, oc) = old_rot.sin_cos();
+    let local_x = (dx * oc + dy * os) * old_zoom;
+    let local_y = (-dx * os + dy * oc) * old_zoom;
+
+    let (ns, nc) = next_rot.sin_cos();
+    let new_dx = (local_x * nc - local_y * ns) / next_zoom;
+    let new_dy = (local_x * ns + local_y * nc) / next_zoom;
+
+    let nx = finite_clamp((pivot_doc[0] - new_dx - dw * 0.5) as f32, base.x, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
+    let ny = finite_clamp((pivot_doc[1] - new_dy - dh * 0.5) as f32, base.y, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
+    (nx, ny)
 }
 
 /// Optional document-level 2D animation camera track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CameraTrack {
+    pub id: CameraId,
+    pub name: String,
     pub enabled: bool,
+    pub locked: bool,
+    pub color: LabelColor,
+    pub aspect_preset: CameraAspectPreset,
+    pub safe_guides: CameraSafeGuides,
     pub keys: Vec<CameraKey>,
+    pub handheld: HandheldShake,
+    pub impact_shakes: Vec<ImpactShake>,
+    pub motion_blur: CameraMotionBlur,
 }
 
 impl Default for CameraTrack {
     fn default() -> Self {
-        Self { enabled: true, keys: Vec::new() }
+        Self {
+            id: CameraId::default(),
+            name: "Camera 1".into(),
+            enabled: true,
+            locked: false,
+            color: LabelColor::Blue,
+            aspect_preset: CameraAspectPreset::MatchCanvas,
+            safe_guides: CameraSafeGuides::default(),
+            keys: Vec::new(),
+            handheld: HandheldShake::default(),
+            impact_shakes: Vec::new(),
+            motion_blur: CameraMotionBlur::default(),
+        }
     }
 }
 
 impl CameraTrack {
+    /// Creates a new named camera track with explicit [`CameraId`].
+    pub fn new(id: CameraId, name: impl Into<String>) -> Self {
+        Self { id, name: name.into(), ..Self::default() }
+    }
+
+    /// Output pixel size for this camera given the document canvas size.
+    pub fn output_size(&self, doc_size: Size) -> Size {
+        self.aspect_preset.output_size(doc_size)
+    }
+
+    /// True if either handheld shake or at least one impact shake is configured.
+    pub fn has_shake(&self) -> bool {
+        self.handheld.enabled || !self.impact_shakes.is_empty()
+    }
+
     /// Sanitizes values, sorts keyframes chronologically, removes duplicate frames, and caps count.
     pub fn normalize(&mut self) {
+        if self.id.0 == 0 {
+            self.id = CameraId::default();
+        }
+        if self.name.trim().is_empty() {
+            self.name = format!("Camera {}", self.id.0);
+        }
+        self.safe_guides.sanitize();
+        self.handheld.sanitize();
+        self.motion_blur.sanitize();
+        self.impact_shakes.truncate(MAX_IMPACT_SHAKES);
+        for imp in &mut self.impact_shakes {
+            imp.sanitize();
+        }
         for key in &mut self.keys {
             key.sanitize();
         }
         self.keys.sort_by_key(|k| k.frame);
-        // Walk backwards so later duplicate entries replace earlier ones cleanly.
         let mut deduped: Vec<CameraKey> = Vec::with_capacity(self.keys.len().min(MAX_CAMERA_KEYS));
         for key in self.keys.drain(..) {
             if let Some(last) = deduped.last_mut()
@@ -173,12 +755,13 @@ impl CameraTrack {
         self.keys = deduped;
     }
 
-    /// Evaluates the interpolated camera pose at `frame`.
-    pub fn eval_at(&self, frame: usize) -> CameraPose {
+    /// Evaluates the interpolated base camera pose at fractional `frame` WITHOUT shake.
+    pub fn eval_base_at_f64(&self, frame: f64, _fps: f32) -> CameraPose {
         if !self.enabled || self.keys.is_empty() {
             return CameraPose::default();
         }
-        let idx = self.keys.partition_point(|k| (k.frame as usize) <= frame);
+        let f = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
+        let idx = self.keys.partition_point(|k| f64::from(k.frame) <= f);
         if idx == 0 {
             return self.keys[0].pose();
         }
@@ -188,23 +771,88 @@ impl CameraTrack {
         let a = &self.keys[idx - 1];
         let b = &self.keys[idx];
         let span = b.frame.saturating_sub(a.frame);
-        if span == 0 || a.interp == CameraInterp::Hold {
+        if span == 0 {
             return a.pose();
         }
-        let raw_t = ((frame.saturating_sub(a.frame as usize)) as f32 / span as f32).clamp(0.0, 1.0);
-        let u = match a.interp {
-            CameraInterp::Hold => 0.0,
-            CameraInterp::Linear => raw_t,
-            CameraInterp::EaseInOut => raw_t * raw_t * (3.0 - 2.0 * raw_t),
-        };
+        let raw_t = ((f - f64::from(a.frame)) / f64::from(span)).clamp(0.0, 1.0);
+        let ux = a.effective_interp_x().eval_f64(raw_t);
+        let uy = a.effective_interp_y().eval_f64(raw_t);
+        let uz = a.effective_interp_zoom().eval_f64(raw_t);
+        let ur = a.effective_interp_rot().eval_f64(raw_t);
+
         let pa = a.pose();
         let pb = b.pose();
+        let x = f64::from(pa.x) + (f64::from(pb.x) - f64::from(pa.x)) * ux;
+        let y = f64::from(pa.y) + (f64::from(pb.y) - f64::from(pa.y)) * uy;
+        let ln_za = f64::from(pa.zoom.clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM)).ln();
+        let ln_zb = f64::from(pb.zoom.clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM)).ln();
+        let zoom = (ln_za + (ln_zb - ln_za) * uz).exp();
+        let rot = f64::from(pa.rotation) + (f64::from(pb.rotation) - f64::from(pa.rotation)) * ur;
+
         CameraPose {
-            x: finite_clamp(pa.x + (pb.x - pa.x) * u, pa.x, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
-            y: finite_clamp(pa.y + (pb.y - pa.y) * u, pa.y, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
-            zoom: finite_clamp(pa.zoom + (pb.zoom - pa.zoom) * u, pa.zoom, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
-            rotation: finite_clamp(pa.rotation + (pb.rotation - pa.rotation) * u, pa.rotation, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+            x: finite_clamp(x as f32, pa.x, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            y: finite_clamp(y as f32, pa.y, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            zoom: finite_clamp(zoom as f32, pa.zoom, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
+            rotation: finite_clamp(rot as f32, pa.rotation, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
         }
+    }
+
+    /// Evaluates the interpolated base camera pose at `frame` WITHOUT shake.
+    pub fn eval_base_at(&self, frame: usize, fps: f32) -> CameraPose {
+        self.eval_base_at_f64(frame as f64, fps)
+    }
+
+    /// Evaluates the final render/export pose at fractional `frame` (base pose + deterministic shake).
+    pub fn eval_final_at_f64(&self, frame: f64, fps: f32) -> CameraPose {
+        if !self.enabled {
+            return CameraPose::default();
+        }
+        let base = self.eval_base_at_f64(frame, fps);
+        if !self.has_shake() {
+            return base;
+        }
+        let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
+        let f = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
+        let t_sec = f / safe_fps;
+
+        let (mut dx, mut dy, mut drot) = self.handheld.eval_offset(t_sec);
+        for imp in &self.impact_shakes {
+            let (ix, iy, ir) = imp.eval_offset(f, safe_fps);
+            dx += ix;
+            dy += iy;
+            drot += ir;
+        }
+        CameraPose {
+            x: finite_clamp((f64::from(base.x) + dx) as f32, base.x, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            y: finite_clamp((f64::from(base.y) + dy) as f32, base.y, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            zoom: base.zoom,
+            rotation: finite_clamp((f64::from(base.rotation) + drot) as f32, base.rotation, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+        }
+    }
+
+    /// Evaluates the final render/export pose at `frame` (base pose + deterministic shake).
+    pub fn eval_final_at(&self, frame: usize, fps: f32) -> CameraPose {
+        self.eval_final_at_f64(frame as f64, fps)
+    }
+
+    /// Evaluates the base camera pose at `frame` (kept for compatibility with callers without `fps`).
+    pub fn eval_at(&self, frame: usize) -> CameraPose {
+        self.eval_base_at(frame, 24.0)
+    }
+
+    /// Samples the base camera `(x, y)` trajectory across `[start_frame..=end_frame]`.
+    pub fn sample_motion_path(&self, start_frame: usize, end_frame: usize, fps: f32) -> Vec<(usize, [f32; 2])> {
+        if end_frame < start_frame {
+            return Vec::new();
+        }
+        let count = end_frame - start_frame + 1;
+        let capped = count.min(MAX_CAMERA_KEYS);
+        let mut out = Vec::with_capacity(capped);
+        for f in start_frame..start_frame + capped {
+            let pose = self.eval_base_at(f, fps);
+            out.push((f, [pose.x, pose.y]));
+        }
+        out
     }
 
     /// Inserts or replaces the keyframe at `key.frame`, maintaining sorted invariant.
@@ -229,6 +877,322 @@ impl CameraTrack {
     pub fn key_at(&self, frame: u32) -> Option<&CameraKey> {
         self.keys.binary_search_by_key(&frame, |k| k.frame).ok().and_then(|i| self.keys.get(i))
     }
+
+    /// Reverses keyframes inside `[start_frame..=end_frame]` while inverting easing curves cleanly.
+    pub fn reverse_range(&mut self, start_frame: u32, end_frame: u32) -> usize {
+        if end_frame <= start_frame {
+            return 0;
+        }
+        let mut inside: Vec<CameraKey> = self.keys.iter().filter(|k| (start_frame..=end_frame).contains(&k.frame)).cloned().collect();
+        if inside.len() < 2 {
+            return 0;
+        }
+        let n = inside.len();
+        let orig_frames: Vec<u32> = inside.iter().map(|k| k.frame).collect();
+        let mut new_keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let src = &inside[n - 1 - i];
+            let mut k = src.clone();
+            k.frame = start_frame + (end_frame - orig_frames[n - 1 - i]);
+            if i + 1 < n {
+                let seg_src = &inside[n - 2 - i];
+                k.interp = seg_src.interp.reversed();
+                k.interp_x = seg_src.interp_x.map(CameraInterp::reversed);
+                k.interp_y = seg_src.interp_y.map(CameraInterp::reversed);
+                k.interp_zoom = seg_src.interp_zoom.map(CameraInterp::reversed);
+                k.interp_rot = seg_src.interp_rot.map(CameraInterp::reversed);
+            } else {
+                k.interp = inside[n - 1].interp;
+                k.interp_x = inside[n - 1].interp_x;
+                k.interp_y = inside[n - 1].interp_y;
+                k.interp_zoom = inside[n - 1].interp_zoom;
+                k.interp_rot = inside[n - 1].interp_rot;
+            }
+            new_keys.push(k);
+        }
+        inside.clear();
+        self.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
+        let count = new_keys.len();
+        for k in new_keys {
+            self.set_key(k);
+        }
+        count
+    }
+
+    /// Time-stretches keyframes inside `[start_frame..=end_frame]` relative to `start_frame`.
+    pub fn stretch_range(&mut self, start_frame: u32, end_frame: u32, factor: f64, max_frame: u32) -> usize {
+        if end_frame <= start_frame || !factor.is_finite() || factor <= 0.0 {
+            return 0;
+        }
+        let mut inside: Vec<CameraKey> = self.keys.iter().filter(|k| (start_frame..=end_frame).contains(&k.frame)).cloned().collect();
+        if inside.is_empty() {
+            return 0;
+        }
+        self.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
+        let count = inside.len();
+        for k in &mut inside {
+            let rel = f64::from(k.frame - start_frame) * factor;
+            let mapped = (f64::from(start_frame) + rel).round().clamp(0.0, f64::from(max_frame)) as u32;
+            k.frame = mapped;
+            self.set_key(k.clone());
+        }
+        count
+    }
+
+    /// Copies keyframes inside `[start_frame..=end_frame]` with `frame` shifted relative to `start_frame`.
+    pub fn copy_range(&self, start_frame: u32, end_frame: u32) -> Vec<CameraKey> {
+        if end_frame < start_frame {
+            return Vec::new();
+        }
+        self.keys
+            .iter()
+            .filter(|k| (start_frame..=end_frame).contains(&k.frame))
+            .map(|k| {
+                let mut c = k.clone();
+                c.frame -= start_frame;
+                c
+            })
+            .collect()
+    }
+
+    /// Pastes relative keyframes starting at `at_frame`, clamped to `max_frame`.
+    pub fn paste_keys(&mut self, at_frame: u32, keys: &[CameraKey], max_frame: u32) -> usize {
+        let mut count = 0;
+        for src in keys {
+            let target = at_frame.saturating_add(src.frame);
+            if target > max_frame {
+                continue;
+            }
+            let mut k = src.clone();
+            k.frame = target;
+            self.set_key(k);
+            count += 1;
+        }
+        count
+    }
+}
+
+/// One deterministic camera switch marker on the timeline cut track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraCut {
+    pub frame: u32,
+    pub camera_id: CameraId,
+}
+
+/// Timeline track switching deterministically between cameras at cut frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraCutTrack {
+    pub cuts: Vec<CameraCut>,
+}
+
+impl CameraCutTrack {
+    pub fn normalize(&mut self, valid_ids: &[CameraId]) {
+        if !valid_ids.is_empty() {
+            self.cuts.retain(|c| valid_ids.contains(&c.camera_id));
+        }
+        self.cuts.sort_by_key(|c| c.frame);
+        let mut deduped: Vec<CameraCut> = Vec::with_capacity(self.cuts.len().min(MAX_CAMERA_CUTS));
+        for cut in self.cuts.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.frame == cut.frame
+            {
+                *last = cut;
+            } else if deduped.len() < MAX_CAMERA_CUTS {
+                deduped.push(cut);
+            }
+        }
+        self.cuts = deduped;
+    }
+
+    pub fn add_cut(&mut self, frame: u32, camera_id: CameraId) {
+        if let Some(existing) = self.cuts.iter_mut().find(|c| c.frame == frame) {
+            existing.camera_id = camera_id;
+        } else if self.cuts.len() < MAX_CAMERA_CUTS {
+            let pos = self.cuts.partition_point(|c| c.frame < frame);
+            self.cuts.insert(pos, CameraCut { frame, camera_id });
+        }
+    }
+
+    pub fn remove_cut(&mut self, frame: u32) -> bool {
+        let before = self.cuts.len();
+        self.cuts.retain(|c| c.frame != frame);
+        self.cuts.len() != before
+    }
+
+    /// Returns the active [`CameraId`] at `frame` according to cut markers, if any.
+    pub fn camera_at(&self, frame: usize) -> Option<CameraId> {
+        let idx = self.cuts.partition_point(|c| (c.frame as usize) <= frame);
+        if idx == 0 { None } else { self.cuts.get(idx - 1).map(|c| c.camera_id) }
+    }
+}
+
+/// Multi-camera container stored on a [`crate::Document`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraRig {
+    pub tracks: Vec<CameraTrack>,
+    pub active_camera_id: Option<CameraId>,
+    pub cuts: CameraCutTrack,
+    pub next_id: u64,
+}
+
+impl Default for CameraRig {
+    fn default() -> Self {
+        Self { tracks: Vec::new(), active_camera_id: None, cuts: CameraCutTrack::default(), next_id: 2 }
+    }
+}
+
+impl CameraRig {
+    /// Migrates a legacy single [`CameraTrack`] into a multi-camera rig.
+    pub fn from_single(mut track: CameraTrack) -> Self {
+        let id = if track.id.0 == 0 { CameraId::default() } else { track.id };
+        track.id = id;
+        if track.name.trim().is_empty() {
+            track.name = "Camera 1".into();
+        }
+        track.normalize();
+        Self { tracks: vec![track], active_camera_id: Some(id), cuts: CameraCutTrack::default(), next_id: id.0.saturating_add(1).max(2) }
+    }
+
+    pub fn alloc_id(&mut self) -> CameraId {
+        let mut id = self.next_id.max(1);
+        while self.tracks.iter().any(|t| t.id.0 == id) {
+            id = id.saturating_add(1);
+        }
+        self.next_id = id.saturating_add(1);
+        CameraId(id)
+    }
+
+    pub fn normalize(&mut self) {
+        self.tracks.truncate(MAX_CAMERAS);
+        let mut seen_ids = Vec::with_capacity(self.tracks.len());
+        let mut max_id = 1u64;
+        for track in &mut self.tracks {
+            if track.id.0 == 0 || seen_ids.contains(&track.id) {
+                let mut candidate = max_id.saturating_add(1);
+                while seen_ids.contains(&CameraId(candidate)) {
+                    candidate = candidate.saturating_add(1);
+                }
+                track.id = CameraId(candidate);
+            }
+            seen_ids.push(track.id);
+            max_id = max_id.max(track.id.0);
+            track.normalize();
+        }
+        self.next_id = self.next_id.max(max_id.saturating_add(1));
+        if let Some(active) = self.active_camera_id
+            && !seen_ids.contains(&active)
+        {
+            self.active_camera_id = self.tracks.first().map(|t| t.id);
+        }
+        if self.active_camera_id.is_none() {
+            self.active_camera_id = self.tracks.first().map(|t| t.id);
+        }
+        self.cuts.normalize(&seen_ids);
+    }
+
+    pub fn add_camera(&mut self, name: Option<&str>, preset: CameraAspectPreset) -> Option<&mut CameraTrack> {
+        if self.tracks.len() >= MAX_CAMERAS {
+            return None;
+        }
+        let id = self.alloc_id();
+        let label = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Camera {}", self.tracks.len() + 1));
+        let mut track = CameraTrack::new(id, label);
+        track.aspect_preset = preset;
+        self.tracks.push(track);
+        if self.active_camera_id.is_none() {
+            self.active_camera_id = Some(id);
+        }
+        self.tracks.last_mut()
+    }
+
+    pub fn remove_camera(&mut self, id: CameraId) -> bool {
+        let before = self.tracks.len();
+        self.tracks.retain(|t| t.id != id);
+        if self.tracks.len() == before {
+            return false;
+        }
+        self.cuts.cuts.retain(|c| c.camera_id != id);
+        if self.active_camera_id == Some(id) {
+            self.active_camera_id = self.tracks.first().map(|t| t.id);
+        }
+        true
+    }
+
+    pub fn camera(&self, id: CameraId) -> Option<&CameraTrack> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn camera_mut(&mut self, id: CameraId) -> Option<&mut CameraTrack> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn active_camera(&self) -> Option<&CameraTrack> {
+        self.active_camera_id.and_then(|id| self.camera(id)).or_else(|| self.tracks.first())
+    }
+
+    pub fn active_camera_mut(&mut self) -> Option<&mut CameraTrack> {
+        let id = self.active_camera_id;
+        if let Some(id) = id
+            && let Some(pos) = self.tracks.iter().position(|t| t.id == id)
+        {
+            return self.tracks.get_mut(pos);
+        }
+        self.tracks.first_mut()
+    }
+
+    /// Resolves the deterministic camera at `frame`, checking the cut track before falling back to `active_camera_id`.
+    pub fn camera_at_frame(&self, frame: usize) -> Option<&CameraTrack> {
+        if let Some(cut_id) = self.cuts.camera_at(frame)
+            && let Some(cam) = self.camera(cut_id)
+        {
+            return Some(cam);
+        }
+        self.active_camera()
+    }
+
+    pub fn eval_base_at(&self, frame: usize, fps: f32) -> CameraPose {
+        self.camera_at_frame(frame).map_or_else(CameraPose::default, |c| c.eval_base_at(frame, fps))
+    }
+
+    pub fn eval_final_at(&self, frame: usize, fps: f32) -> CameraPose {
+        self.camera_at_frame(frame).map_or_else(CameraPose::default, |c| c.eval_final_at(frame, fps))
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_unit_f64(seed: u64, channel: u64, lattice_idx: i64) -> f64 {
+    let h = splitmix64(seed ^ channel.wrapping_mul(0x517c_c1b7_2722_0a95));
+    let h = splitmix64(h ^ (lattice_idx as u64));
+    let u = ((h >> 11) as f64) / ((1u64 << 53) as f64);
+    u * 2.0 - 1.0
+}
+
+fn value_noise_1d(seed: u64, channel: u64, phase: f64) -> f64 {
+    let i0 = phase.floor() as i64;
+    let f = phase - (i0 as f64);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = hash_unit_f64(seed, channel, i0);
+    let b = hash_unit_f64(seed, channel, i0.saturating_add(1));
+    a + (b - a) * u
+}
+
+fn smooth_noise_1d(seed: u64, channel: u64, phase: f64, smoothing: f64) -> f64 {
+    let primary = value_noise_1d(seed, channel, phase);
+    let detail_weight = (1.0 - smoothing.clamp(0.0, 1.0)) * 0.35;
+    if detail_weight <= 1e-6 {
+        return primary;
+    }
+    let detail = value_noise_1d(seed.wrapping_add(313), channel.wrapping_add(100), phase * 2.35 + 4.1);
+    (primary + detail * detail_weight) / (1.0 + detail_weight)
 }
 
 fn finite_clamp(v: f32, fallback: f32, min: f32, max: f32) -> f32 {
@@ -244,26 +1208,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interpolates_hold_linear_and_ease_in_out() {
-        let mut track = CameraTrack { enabled: true, keys: Vec::new() };
-        track.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear });
-        track.set_key(CameraKey { frame: 4, x: 40.0, y: 20.0, zoom: 2.0, rotation: 20.0, interp: CameraInterp::Hold });
-        track.set_key(CameraKey { frame: 8, x: 80.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::EaseInOut });
-        track.set_key(CameraKey { frame: 12, x: 160.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear });
+    fn interpolates_hold_linear_log_zoom_and_ease_in_out() {
+        let mut track = CameraTrack::default();
+        track.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Linear, ..Default::default() });
+        track.set_key(CameraKey { frame: 4, x: 40.0, y: 20.0, zoom: 2.0, rotation: 20.0, interp: CameraInterp::Hold, ..Default::default() });
+        track.set_key(CameraKey { frame: 8, x: 80.0, y: 0.0, zoom: 1.0, rotation: 350.0, interp: CameraInterp::EaseInOut, ..Default::default() });
+        track.set_key(CameraKey { frame: 12, x: 160.0, y: 0.0, zoom: 1.0, rotation: 370.0, interp: CameraInterp::Linear, ..Default::default() });
 
         let mid_lin = track.eval_at(2);
         assert!((mid_lin.x - 20.0).abs() < 1e-4);
-        assert!((mid_lin.zoom - 1.5).abs() < 1e-4);
+        // Log-space zoom midpoint between 1.0 and 2.0 is sqrt(2) ≈ 1.4142135.
+        assert!((mid_lin.zoom - 2.0_f32.sqrt()).abs() < 1e-4);
 
-        // 4..8 holds key at frame 4.
         let held = track.eval_at(7);
         assert!((held.x - 40.0).abs() < 1e-4);
         assert!((held.zoom - 2.0).abs() < 1e-4);
 
-        // 8..12 smoothsteps: t=0.25 -> u = 0.0625 * 2.5 = 0.15625, dx = 80 * 0.15625 = 12.5.
         let eased = track.eval_at(9);
         assert!((eased.x - 92.5).abs() < 1e-3);
-        assert!((track.eval_at(10).x - 120.0).abs() < 1e-4);
+        let mid_rot = track.eval_at(10);
+        assert!((mid_rot.x - 120.0).abs() < 1e-4);
+        // Unwrapped rotation crosses 360 cleanly instead of wrapping backwards.
+        assert!((mid_rot.rotation - 360.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn per_channel_bezier_and_overshoot_evaluate_cleanly() {
+        let mut track = CameraTrack::default();
+        track.set_key(CameraKey {
+            frame: 0,
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+            rotation: 0.0,
+            interp: CameraInterp::Linear,
+            interp_x: Some(CameraInterp::Bezier { cp1: [0.2, 1.5], cp2: [0.8, 1.5] }),
+            interp_zoom: Some(CameraInterp::Hold),
+            ..Default::default()
+        });
+        track.set_key(CameraKey { frame: 10, x: 100.0, y: 100.0, zoom: 4.0, rotation: 720.0, ..Default::default() });
+
+        let p = track.eval_base_at(5, 24.0);
+        assert!(p.x > 100.0, "expected Bezier Y overshoot on X channel, got {}", p.x);
+        assert!((p.y - 50.0).abs() < 1e-4, "Y channel remains linear");
+        assert!((p.zoom - 1.0).abs() < 1e-4, "Zoom channel remains Hold");
+        assert!((p.rotation - 360.0).abs() < 1e-4, "Unwrapped multi-turn rotation");
     }
 
     #[test]
@@ -274,20 +1263,139 @@ mod tests {
             y: f32::INFINITY,
             zoom: -5.0,
             rotation: f32::NEG_INFINITY,
-            interp: CameraInterp::Linear,
+            interp: CameraInterp::Bezier { cp1: [-2.0, f32::NAN], cp2: [3.0, 2.0] },
+            ..Default::default()
         };
         bad.sanitize();
         assert_eq!(bad.x, 0.0);
         assert_eq!(bad.y, 0.0);
         assert_eq!(bad.zoom, MIN_CAMERA_ZOOM);
         assert_eq!(bad.rotation, 0.0);
+        assert_eq!(bad.interp, CameraInterp::Bezier { cp1: [0.0, 0.0], cp2: [1.0, 2.0] });
 
         let pose = CameraPose { x: 10.0, y: 0.0, zoom: 2.0, rotation: 0.0 };
         let corners = pose.viewport_corners(Size::new(100, 80));
-        // Centered at (50+10, 40) = (60, 40) with half-size (25, 20) -> X in [35, 85], Y in [20, 60].
         assert!((corners[0][0] - 35.0).abs() < 1e-6);
         assert!((corners[0][1] - 20.0).abs() < 1e-6);
         assert!((corners[2][0] - 85.0).abs() < 1e-6);
         assert!((corners[2][1] - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_single_camera_roundtrip() {
+        let legacy_json = r#"{
+            "enabled": true,
+            "keys": [
+                {"frame": 0, "x": 0.0, "y": 0.0, "zoom": 1.0, "rotation": 0.0, "interp": "linear"},
+                {"frame": 6, "x": 30.0, "y": -15.0, "zoom": 2.0, "rotation": 45.0, "interp": "easeInOut"}
+            ]
+        }"#;
+        let legacy: CameraTrack = serde_json::from_str(legacy_json).expect("legacy CameraTrack loads");
+        assert_eq!(legacy.keys.len(), 2);
+        assert_eq!(legacy.keys[0].interp, CameraInterp::Linear);
+        assert_eq!(legacy.keys[1].interp, CameraInterp::EaseInOut);
+
+        let mut rig = CameraRig::from_single(legacy);
+        rig.normalize();
+        let encoded = serde_json::to_string(&rig).expect("rig serializes");
+        let back: CameraRig = serde_json::from_str(&encoded).expect("rig deserializes");
+        assert_eq!(back, rig);
+    }
+
+    #[test]
+    fn deterministic_forward_equals_backward_shake() {
+        let mut track = CameraTrack::default();
+        track.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..Default::default() });
+        track.set_key(CameraKey { frame: 24, x: 100.0, y: 50.0, zoom: 2.0, rotation: 30.0, ..Default::default() });
+        track.handheld = HandheldShake { enabled: true, preset: HandheldPreset::Action, ..HandheldShake::default() };
+        track.impact_shakes.push(ImpactShake { id: 1, start_frame: 8, duration_frames: 10, intensity: 24.0, decay: 3.0, seed: 42 });
+
+        let base_mid = track.eval_base_at(10, 24.0);
+        let mut forward = Vec::new();
+        for f in 0..=24 {
+            forward.push(track.eval_final_at(f, 24.0));
+        }
+        let mut backward = Vec::new();
+        for f in (0..=24).rev() {
+            backward.push(track.eval_final_at(f, 24.0));
+        }
+        backward.reverse();
+        assert_eq!(forward, backward, "forward and backward scrubbing must be bit-identical");
+        // Verify eval_base_at never bakes shake.
+        assert_ne!(base_mid, forward[10]);
+        assert!((base_mid.x - track.eval_at(10).x).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bezier_reverse_symmetry() {
+        let curve = CameraInterp::Bezier { cp1: [0.15, 0.85], cp2: [0.65, 0.2] };
+        let rev = curve.reversed();
+        assert_eq!(rev, CameraInterp::Bezier { cp1: [1.0 - 0.65, 1.0 - 0.2], cp2: [1.0 - 0.15, 1.0 - 0.85] }.sanitized());
+
+        for i in 0..=20 {
+            let t = i as f64 / 20.0;
+            let a = curve.eval_f64(t);
+            let b = 1.0 - rev.eval_f64(1.0 - t);
+            assert!((a - b).abs() < 1e-5, "symmetry mismatch at t={t}: {a} vs {b}");
+        }
+
+        let mut track = CameraTrack::default();
+        track.set_key(CameraKey { frame: 0, x: 0.0, interp: curve, ..Default::default() });
+        track.set_key(CameraKey { frame: 10, x: 100.0, interp: CameraInterp::Linear, ..Default::default() });
+        assert_eq!(track.reverse_range(0, 10), 2);
+        assert!((f64::from(track.eval_base_at(3, 24.0).x) - 100.0 * curve.eval_f64(0.7)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn viewport_vs_export_affine_parity() {
+        let doc_size = Size::new(1920, 1080);
+        let out_size = CameraAspectPreset::Square1x1.output_size(doc_size);
+        assert_eq!(out_size, Size::new(1080, 1080));
+
+        let pose = CameraPose { x: 120.0, y: -45.0, zoom: 1.5, rotation: 18.0 };
+        let aff = pose.doc_from_viewport_affine(doc_size, out_size);
+        let corners = pose.viewport_corners_for_output(doc_size, out_size);
+
+        // Center of output maps directly to (doc_center + (x, y)).
+        let center = aff.apply(Point::new(f64::from(out_size.width) * 0.5, f64::from(out_size.height) * 0.5));
+        assert!((center.x - (960.0 + 120.0)).abs() < 1e-6);
+        assert!((center.y - (540.0 - 45.0)).abs() < 1e-6);
+
+        // Isotropic scale check: width and height in document space match for 1:1 output aspect.
+        let top_len = ((corners[1][0] - corners[0][0]).powi(2) + (corners[1][1] - corners[0][1]).powi(2)).sqrt();
+        let left_len = ((corners[3][0] - corners[0][0]).powi(2) + (corners[3][1] - corners[0][1]).powi(2)).sqrt();
+        assert!((top_len - left_len).abs() < 1e-6, "isotropic affine must never stretch: {top_len} vs {left_len}");
+        assert!((top_len - 1080.0 / 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn multi_camera_cut_track_and_pivot_math() {
+        let mut rig = CameraRig::default();
+        let id_a = rig.add_camera(Some("Wide"), CameraAspectPreset::MatchCanvas).expect("cam a").id;
+        let id_b = rig.add_camera(Some("Close"), CameraAspectPreset::Widescreen16x9).expect("cam b").id;
+        rig.active_camera_id = Some(id_a);
+        rig.camera_mut(id_a).unwrap().set_key(CameraKey { frame: 0, x: 10.0, ..Default::default() });
+        rig.camera_mut(id_b).unwrap().set_key(CameraKey { frame: 0, x: 250.0, zoom: 2.0, ..Default::default() });
+        rig.cuts.add_cut(10, id_b);
+        rig.cuts.add_cut(20, id_a);
+
+        assert_eq!(rig.camera_at_frame(0).unwrap().id, id_a);
+        assert_eq!(rig.camera_at_frame(10).unwrap().id, id_b);
+        assert!((rig.eval_base_at(12, 24.0).x - 250.0).abs() < 1e-4);
+        assert_eq!(rig.camera_at_frame(20).unwrap().id, id_a);
+
+        // Pivot stability check: doc point at pivot maps to same viewport fractional position before & after zoom+rot.
+        let doc_size = Size::new(400, 300);
+        let base = CameraPose { x: 20.0, y: -10.0, zoom: 1.0, rotation: 0.0 };
+        let pivot = [250.0, 120.0];
+        let (nx, ny) = pivot_zoom_rotate_offset(base, doc_size, pivot, 2.0, 30.0);
+        let next = CameraPose { x: nx, y: ny, zoom: 2.0, rotation: 30.0 };
+        let aff_old = base.doc_from_viewport_affine(doc_size, doc_size);
+        let aff_new = next.doc_from_viewport_affine(doc_size, doc_size);
+        // Check a point mapped from viewport normalized coords matches pivot in both.
+        let vp_test = Point::new(230.0, 130.0);
+        assert!((aff_old.apply(vp_test).x - pivot[0]).abs() < 1e-4);
+        assert!((aff_new.apply(vp_test).x - pivot[0]).abs() < 1e-3);
+        assert!((aff_new.apply(vp_test).y - pivot[1]).abs() < 1e-3);
     }
 }

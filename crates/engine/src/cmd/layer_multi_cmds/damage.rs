@@ -169,6 +169,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         blend_if,
         advanced,
         video: _,
+        ignore_camera,
         xmp: _,
     } = a;
     *id == b.id
@@ -177,6 +178,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         && *opacity == b.opacity
         && *fill_opacity == b.fill_opacity
         && *clipped == b.clipped
+        && *ignore_camera == b.ignore_camera
         && *vector_mask == b.vector_mask
         && *frame == b.frame
         && *effects == b.effects
@@ -251,6 +253,7 @@ fn doc_pixels_equal(a: &Document, b: &Document) -> bool {
         slices: _,
         variables: _,
         timeline: _,
+        cameras: _,
         audio: _,
         file_encoding: _,
     } = a;
@@ -402,6 +405,7 @@ pub fn selection_only_change(a: &Document, b: &Document) -> bool {
         slices,
         variables,
         timeline,
+        cameras,
         audio,
         file_encoding,
     } = a;
@@ -426,6 +430,7 @@ pub fn selection_only_change(a: &Document, b: &Document) -> bool {
         && *slices == b.slices
         && *variables == b.variables
         && *timeline == b.timeline
+        && *cameras == b.cameras
         && *audio == b.audio
         && *file_encoding == b.file_encoding
 }

@@ -92,28 +92,19 @@ fn hide_background_layer(doc: &mut photocraft_doc::Document) {
 
 fn render_playblast_frame(base: &photocraft_doc::Document, frame: usize, out_w: u32, out_h: u32, use_camera: bool) -> photocraft_compose::Buffer {
     let resolved = base.frame_at(frame);
-    let cam_pose = if use_camera {
-        base.timeline
-            .as_ref()
-            .and_then(|t| t.camera.as_ref())
-            .filter(|c| c.enabled)
-            .map(|c| c.eval_at(frame))
-            .filter(|p| !p.is_identity())
-    } else {
-        None
-    };
-    let Some(pose) = cam_pose else {
+    let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
+    let cam = if use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
+    let Some(track) = cam else {
         return photocraft_compose::render_reduced(resolved.doc(), out_w, out_h);
     };
-    let doc = resolved.doc();
-    let src = if doc.size.area() <= 4_194_304 {
-        photocraft_compose::render(doc, doc.bounds())
-    } else {
-        let src_w = out_w.saturating_mul(2).clamp(1, doc.size.width.max(1));
-        let src_h = out_h.saturating_mul(2).clamp(1, doc.size.height.max(1));
-        photocraft_compose::render_reduced(doc, src_w, src_h)
-    };
-    photocraft_compose::camera::apply_camera_to_buffer(&src, doc.size, pose, out_w, out_h)
+    let is_trivial = !track.has_shake()
+        && !track.motion_blur.enabled
+        && track.aspect_preset == photocraft_doc::CameraAspectPreset::MatchCanvas
+        && track.eval_base_at(frame, fps).is_identity();
+    if is_trivial {
+        return photocraft_compose::render_reduced(resolved.doc(), out_w, out_h);
+    }
+    photocraft_compose::camera::render_camera_frame(resolved.doc(), track, frame, fps, out_w, out_h)
 }
 
 fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: PlayblastFormat, transparent_bg: bool) -> Result<Vec<u8>> {

@@ -112,9 +112,18 @@ impl Document {
         self.global_light.altitude.to_bits().hash(&mut h);
         self.color_table.is_some().hash(&mut h);
         self.duotone.is_some().hash(&mut h);
-        if let Some(cam) = self.timeline.as_ref().and_then(|t| t.camera.as_ref()).filter(|c| c.enabled) {
+        let fps = self.timeline.as_ref().map_or(24.0, |t| t.fps);
+        if let Some(cam) = self.active_camera_at(frame).filter(|c| c.enabled) {
             1u8.hash(&mut h);
-            cam.eval_at(frame).hash_into(&mut h);
+            cam.id.hash(&mut h);
+            cam.aspect_preset.hash(&mut h);
+            cam.eval_final_at(frame, fps).hash_into(&mut h);
+            cam.motion_blur.hash_into(&mut h);
+            if cam.motion_blur.enabled && cam.motion_blur.shutter_angle > 0.0 {
+                let half = 0.5 * f64::from(cam.motion_blur.shutter_angle) / 360.0;
+                cam.eval_final_at_f64((frame as f64) - half, fps).hash_into(&mut h);
+                cam.eval_final_at_f64((frame as f64) + half, fps).hash_into(&mut h);
+            }
         } else {
             0u8.hash(&mut h);
         }
@@ -127,6 +136,7 @@ impl Document {
             (props.blend as u8).hash(&mut h);
             l.fill_opacity.to_bits().hash(&mut h);
             l.clipped.hash(&mut h);
+            l.ignore_camera.hash(&mut h);
             l.excluded_channels.hash(&mut h);
             l.effects.enabled.hash(&mut h);
             l.effects.items.len().hash(&mut h);
@@ -511,9 +521,9 @@ mod tests {
     fn content_stamp_reflects_active_camera_pose_changes() {
         let mut doc = animated();
         let mut tl = crate::Timeline::new(6, 24.0);
-        let mut cam = crate::CameraTrack { enabled: true, keys: Vec::new() };
-        cam.set_key(crate::CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: crate::CameraInterp::Linear });
-        cam.set_key(crate::CameraKey { frame: 2, x: 20.0, y: 0.0, zoom: 1.5, rotation: 0.0, interp: crate::CameraInterp::Hold });
+        let mut cam = crate::CameraTrack::default();
+        cam.set_key(crate::CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: crate::CameraInterp::Linear, ..Default::default() });
+        cam.set_key(crate::CameraKey { frame: 2, x: 20.0, y: 0.0, zoom: 1.5, rotation: 0.0, interp: crate::CameraInterp::Hold, ..Default::default() });
         tl.camera = Some(cam);
         doc.timeline = Some(tl);
 

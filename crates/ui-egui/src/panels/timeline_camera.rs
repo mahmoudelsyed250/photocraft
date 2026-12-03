@@ -23,7 +23,10 @@ fn interp_key_str(interp: CameraInterp) -> &'static str {
     match interp {
         CameraInterp::Hold => "hold",
         CameraInterp::Linear => "linear",
+        CameraInterp::EaseIn => "easeIn",
+        CameraInterp::EaseOut => "easeOut",
         CameraInterp::EaseInOut => "easeInOut",
+        CameraInterp::Bezier { .. } => "bezier",
     }
 }
 
