@@ -1,18 +1,16 @@
-//! On-demand interactive audio engine (`AudioPlayer`) and multi-track Timeline audio UI:
+//! Real-time `tinyaudio` interactive audio engine (`AudioPlayer`) and multi-track Timeline audio UI:
 //! - In-Frame Waveform Overlay (renders peaks directly inside `exposure_strip` cells with 0 extra height)
 //! - Two-row multi-track audio headers (Color, Rename, Mute, Solo, Lock, Waveform Show/Hide, dB Vol, Pan, Visual WF Gain, Add/Remove)
 //! - Non-destructive clip gestures (Select, Move across tracks with 6px Snap & Ghosts, Trim L/R, Fade In/Out, Alt+Slip, Split, Join, Copy/Cut/Paste, Delete/Ripple Delete).
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::{
-    AudioAsset, AudioClip, AudioClipId, AudioMarker, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, Timeline,
+    AudioClip, AudioClipId, AudioMarker, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, Timeline,
 };
 use serde_json::{Value, json};
-use web_time::{Duration, Instant};
 
 use crate::theme::Tokens;
 use crate::timeline_ui::{TimelineSelection, playhead_color};
@@ -25,14 +23,21 @@ pub(crate) const MIN_SCRUB_WINDOW_MS: f32 = 30.0;
 pub(crate) const MAX_SCRUB_WINDOW_MS: f32 = 180.0;
 pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
-const SCRUB_HANN_FADE_MS: f32 = 6.0;
-const PLAY_HANN_FADE_MS: f32 = 4.0;
-const LOOP_HANN_FADE_MS: f32 = 2.0;
-const DRAG_SCRUB_CADENCE_MS: u64 = 55;
-const DRAG_SCRUB_MIN_WIN_MS: f32 = 60.0;
-const DRAG_SCRUB_MAX_WIN_MS: f32 = 75.0;
-const AUDIO_STARTUP_LATENCY_COMP_SEC: f64 = 0.020;
-const MAX_MIX_OUT_FRAMES: usize = 48_000 * 180;
+const OUTPUT_SAMPLE_RATE: usize = 44_100;
+const OUTPUT_SAMPLE_RATE_F64: f64 = 44_100.0;
+#[cfg(not(target_arch = "wasm32"))]
+const OUTPUT_CHANNELS: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const OUTPUT_CHANNEL_SAMPLES: usize = 512;
+const CROSSFADE_SAMPLES: usize = 220; // ~5.0 ms @ 44.1 kHz
+const SCRUB_TAIL_FADE_SAMPLES: usize = 353; // ~8.0 ms @ 44.1 kHz
+const FORWARD_SCRUB_EXTEND_MAX_SEC: f64 = 0.120;
+const FORWARD_SCRUB_BEHIND_TOL_SEC: f64 = 0.060;
+const DRAG_SCRUB_FLOOR_MS: f32 = 100.0;
+const HEADROOM_GAIN: f32 = 0.891_250_9; // -1.0 dB headroom
+const CLOCK_STATE_STOPPED: u8 = 0;
+const CLOCK_STATE_RUNNING: u8 = 1;
+const CLOCK_STATE_WRAPPED: u8 = 2;
 const SNAP_THRESHOLD_PX: f32 = 6.0;
 const MIN_CLIP_DUR_SEC: f64 = 0.01;
 const EDGE_HIT_PX: f32 = 7.0;
@@ -50,7 +55,7 @@ const AUDIO_COLOR_PRESETS: [[u8; 4]; 8] = [
     [244, 124, 72, 255],
 ];
 
-type AudioCacheKey = (u64, u32, u32, usize, usize);
+type AudioLoopKey = (u64, u32, u32, usize, usize);
 
 /// Returns horizontal frame count covering both `scene_len` and the farthest visible audio clip end.
 pub(crate) fn audio_scroll_frames(scene_len: usize, audio: Option<&AudioTimeline>, fps: f32) -> usize {
@@ -72,7 +77,8 @@ pub(crate) fn audio_scroll_frames(scene_len: usize, audio: Option<&AudioTimeline
 /// Authoritative audio clock snapshot sampled on the UI thread during playback.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PlaybackClockSample {
-    /// Background audio worker is preparing/opening the audio device for playback.
+    /// Kept for clock state compatibility; the persistent stream starts immediately.
+    #[allow(dead_code)]
     Pending,
     /// Audio playback is active at `timeline_sec`; `wrapped_end` is true once a non-looping
     /// `play_from` slice reaches the work-area end and needs to transition into loop playback.
@@ -81,230 +87,26 @@ pub enum PlaybackClockSample {
     Stopped,
 }
 
-#[derive(Clone, Debug, Default)]
-struct AudioClockState {
-    active_gen: u64,
-    pending: bool,
-    started_at: Option<Instant>,
-    anchor_sec: f64,
-    end_sec: f64,
-    loop_start_sec: f64,
-    loop_dur_sec: f64,
-    is_loop: bool,
-    speed: f64,
-}
-
-enum AudioCommand {
-    Scrub {
-        stop_gen: u64,
-        audio: AudioTimeline,
-        start_sec: f64,
-        window_sec: f64,
-        scrub_volume: f32,
-    },
-    PlayFrom {
-        req_gen: u64,
-        audio: AudioTimeline,
-        start_sec: f64,
-        dur_sec: f64,
-        speed: f32,
-    },
-    PlayLoop {
-        req_gen: u64,
-        key: AudioCacheKey,
-        audio: AudioTimeline,
-        start_sec: f64,
-        dur_sec: f64,
-        speed: f32,
-    },
-    Stop {
-        req_gen: u64,
-    },
-    Shutdown,
-}
-
-struct AudioWorkerShared {
-    slot: Mutex<Option<AudioCommand>>,
-    cv: Condvar,
-    generation: AtomicU64,
-    stop_or_play_gen: AtomicU64,
-    clock: Mutex<AudioClockState>,
-    instance_id: u64,
-}
-
-impl AudioWorkerShared {
-    fn new(instance_id: u64) -> Self {
-        Self {
-            slot: Mutex::new(None),
-            cv: Condvar::new(),
-            generation: AtomicU64::new(0),
-            stop_or_play_gen: AtomicU64::new(0),
-            clock: Mutex::new(AudioClockState::default()),
-            instance_id,
-        }
-    }
-
-    fn next_gen(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel).saturating_add(1)
-    }
-
-    fn current_gen(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn next_stop_or_play_gen(&self) -> u64 {
-        self.stop_or_play_gen.fetch_add(1, Ordering::AcqRel).saturating_add(1)
-    }
-
-    fn current_stop_or_play_gen(&self) -> u64 {
-        self.stop_or_play_gen.load(Ordering::Acquire)
-    }
-
-    fn push(&self, cmd: AudioCommand) {
-        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(cmd);
-        self.cv.notify_one();
-    }
-}
-
 fn stereo_pan_gains(pan: f32) -> (f32, f32) {
     let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
     let angle = (p + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
     (angle.cos(), angle.sin())
 }
 
-fn write_stereo_wav_header(out: &mut Vec<u8>, sample_rate: u32, data_bytes: u32) {
-    let byte_rate = sample_rate.saturating_mul(4);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&36u32.saturating_add(data_bytes).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
-}
-
-fn audio_has_audible_overlap(audio: &AudioTimeline, start_sec: f64, end_sec: f64) -> bool {
-    for track in &audio.tracks {
-        if !audio.track_is_audible(track) {
-            continue;
-        }
-        for clip in &track.clips {
-            if clip.timeline_end_sec() > start_sec && clip.timeline_start_sec < end_sec && audio.assets.contains_key(&clip.asset_id) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn accumulate_resampled_clip(
-    asset: &AudioAsset,
-    clip: &AudioClip,
-    track_vol: f32,
-    pan_l: f32,
-    pan_r: f32,
-    start_sec: f64,
-    timeline_dur_sec: f64,
-    speed: f64,
-    out_rate: f64,
-    out_frames: usize,
-    mix_l: &mut [f32],
-    mix_r: &mut [f32],
-) {
-    let asset_dur = asset.duration_seconds();
-    if asset_dur <= 0.0 || asset.frame_count() == 0 {
-        return;
-    }
-    let ov_start = start_sec.max(clip.timeline_start_sec);
-    let ov_end = (start_sec + timeline_dur_sec).min(clip.timeline_end_sec());
-    if ov_end <= ov_start {
-        return;
-    }
-    let i_start = (((ov_start - start_sec) / speed * out_rate).floor().max(0.0) as usize).min(out_frames);
-    let i_end = (((ov_end - start_sec) / speed * out_rate).ceil().max(0.0) as usize).min(out_frames);
-    let asset_rate = f64::from(asset.sample_rate.max(1));
-    let clip_rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
-    let clip_gain = clip.gain.clamp(0.0, 2.0) * track_vol;
-    let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
-
-    for i in i_start..i_end {
-        let t = start_sec + (i as f64 / out_rate) * speed;
-        let local_sec = t - clip.timeline_start_sec;
-        if local_sec < 0.0 || local_sec >= clip.duration_sec {
-            continue;
-        }
-        let src_sec = (src_off + local_sec * clip_rate).clamp(0.0, asset_dur);
-        let (sl, sr) = asset.sample_interpolated_stereo(src_sec * asset_rate);
-        let env = clip.fade_envelope(local_sec) as f32;
-        let g = clip_gain * env;
-        if let Some(slot_l) = mix_l.get_mut(i) {
-            *slot_l += sl * g * pan_l;
-        }
-        if let Some(slot_r) = mix_r.get_mut(i) {
-            *slot_r += sr * g * pan_r;
-        }
-    }
-}
-
-fn hann_micro_envelope(i: usize, out_frames: usize, fade_samples: usize) -> f32 {
-    if fade_samples == 0 || out_frames == 0 {
-        return 1.0;
-    }
-    let fi = if i < fade_samples {
-        let phase = std::f32::consts::PI * (i as f32 / fade_samples as f32);
-        0.5 * (1.0 - phase.cos())
+fn apply_headroom_limiter(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.tanh() * HEADROOM_GAIN
     } else {
-        1.0
-    };
-    let fo = if i >= out_frames - fade_samples {
-        let rem = out_frames - 1 - i;
-        let phase = std::f32::consts::PI * (rem as f32 / fade_samples as f32);
-        0.5 * (1.0 - phase.cos())
-    } else {
-        1.0
-    };
-    fi.min(fo)
+        0.0
+    }
 }
 
-/// Mixes all audible tracks (`!mute`, or `solo` when any track is soloed) across
-/// `[start_sec, start_sec + timeline_dur_sec)` at `speed` (`0.25..=2.0`) with clip gain, fades,
-/// track volume/pan, `gain_mul`, and a smooth Hann micro-envelope (`hann_fade_ms`).
-pub(crate) fn mix_stereo_wav_slice(
-    audio: &AudioTimeline,
-    start_sec: f64,
-    timeline_dur_sec: f64,
-    speed: f32,
-    gain_mul: f32,
-    hann_fade_ms: f32,
-) -> Option<Vec<u8>> {
-    if !start_sec.is_finite() || !timeline_dur_sec.is_finite() || timeline_dur_sec <= 0.0 {
-        return None;
+fn sample_timeline_stereo(audio: &AudioTimeline, timeline_sec: f64) -> (f32, f32) {
+    if !timeline_sec.is_finite() {
+        return (0.0, 0.0);
     }
-    if !audio_has_audible_overlap(audio, start_sec, start_sec + timeline_dur_sec) {
-        return None;
-    }
-    let out_sr = audio.output_sample_rate();
-    let out_rate = f64::from(out_sr.max(1));
-    let spd = if speed.is_finite() { f64::from(speed.clamp(0.25, 2.0)) } else { 1.0 };
-    let wall_dur = (timeline_dur_sec / spd).max(0.005);
-    let out_frames = ((wall_dur * out_rate).round() as usize).clamp(1, MAX_MIX_OUT_FRAMES);
-    let data_bytes = u32::try_from(out_frames.checked_mul(4)?).ok()?;
-    let fade_samples = if hann_fade_ms.is_finite() && hann_fade_ms > 0.0 {
-        ((hann_fade_ms.clamp(0.0, 50.0) / 1000.0) * out_sr as f32).round() as usize
-    } else {
-        0
-    }
-    .min(out_frames / 2);
-
-    let mut mix_l = vec![0.0f32; out_frames];
-    let mut mix_r = vec![0.0f32; out_frames];
+    let mut sum_l = 0.0f32;
+    let mut sum_r = 0.0f32;
     for track in &audio.tracks {
         if !audio.track_is_audible(track) {
             continue;
@@ -312,38 +114,274 @@ pub(crate) fn mix_stereo_wav_slice(
         let (pan_l, pan_r) = stereo_pan_gains(track.pan);
         let tr_vol = track.volume.clamp(0.0, 2.0);
         for clip in &track.clips {
-            if clip.timeline_end_sec() <= start_sec || clip.timeline_start_sec >= start_sec + timeline_dur_sec {
+            let local_sec = timeline_sec - clip.timeline_start_sec;
+            if !(0.0..clip.duration_sec).contains(&local_sec) {
                 continue;
             }
             let Some(asset) = audio.assets.get(&clip.asset_id) else { continue };
-            accumulate_resampled_clip(
-                asset,
-                clip,
-                tr_vol,
-                pan_l,
-                pan_r,
-                start_sec,
-                timeline_dur_sec,
-                spd,
-                out_rate,
-                out_frames,
-                &mut mix_l,
-                &mut mix_r,
-            );
+            let asset_dur = asset.duration_seconds();
+            if asset_dur <= 0.0 || asset.frame_count() == 0 {
+                continue;
+            }
+            let clip_rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
+            let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
+            let src_sec = (src_off + local_sec * clip_rate).clamp(0.0, asset_dur);
+            let (sl, sr) = asset.sample_interpolated_stereo(src_sec * f64::from(asset.sample_rate.max(1)));
+            let g = clip.gain.clamp(0.0, 2.0) * tr_vol * (clip.fade_envelope(local_sec) as f32);
+            sum_l += sl * g * pan_l;
+            sum_r += sr * g * pan_r;
+        }
+    }
+    (sum_l, sum_r)
+}
+
+#[derive(Clone, Debug)]
+struct FadeVoice {
+    pos_sec: f64,
+    rate: f64,
+    gain: f32,
+    remaining: usize,
+    total: usize,
+}
+
+impl FadeVoice {
+    fn next_sample(&mut self, audio: Option<&AudioTimeline>) -> (f32, f32) {
+        if self.remaining == 0 || self.total == 0 {
+            return (0.0, 0.0);
+        }
+        let env = (self.remaining as f32 / self.total as f32) * self.gain;
+        let (l, r) = audio.map_or((0.0, 0.0), |a| sample_timeline_stereo(a, self.pos_sec));
+        self.pos_sec += self.rate / OUTPUT_SAMPLE_RATE_F64;
+        self.remaining -= 1;
+        (l * env, r * env)
+    }
+}
+
+#[derive(Default)]
+enum StreamMode {
+    #[default]
+    Idle,
+    Play {
+        pos_sec: f64,
+        start_sec: f64,
+        end_sec: f64,
+        rate: f64,
+        is_loop: bool,
+        wrapped_end: bool,
+        cur_env: f32,
+    },
+    Scrub {
+        pos_sec: f64,
+        remaining_samples: usize,
+        gain: f32,
+        cur_env: f32,
+    },
+}
+
+#[derive(Default)]
+struct AudioStreamState {
+    audio: Option<Arc<AudioTimeline>>,
+    mode: StreamMode,
+    prev_voice: Option<FadeVoice>,
+}
+
+impl AudioStreamState {
+    fn snapshot_active_to_prev(&mut self) {
+        match self.mode {
+            StreamMode::Play {
+                pos_sec,
+                rate,
+                cur_env,
+                wrapped_end: false,
+                ..
+            } if cur_env > 1e-4 => {
+                self.prev_voice = Some(FadeVoice {
+                    pos_sec,
+                    rate,
+                    gain: cur_env,
+                    remaining: CROSSFADE_SAMPLES,
+                    total: CROSSFADE_SAMPLES,
+                });
+            }
+            StreamMode::Scrub {
+                pos_sec,
+                gain,
+                cur_env,
+                remaining_samples,
+            } if remaining_samples > 0 && cur_env > 1e-4 => {
+                self.prev_voice = Some(FadeVoice {
+                    pos_sec,
+                    rate: 1.0,
+                    gain: gain * cur_env,
+                    remaining: CROSSFADE_SAMPLES,
+                    total: CROSSFADE_SAMPLES,
+                });
+            }
+            _ => {}
         }
     }
 
-    let gain = if gain_mul.is_finite() { gain_mul.clamp(0.0, 2.0) } else { 1.0 };
-    let mut out = Vec::with_capacity(44usize.saturating_add(data_bytes as usize));
-    write_stereo_wav_header(&mut out, out_sr, data_bytes);
-    for i in 0..out_frames {
-        let env = hann_micro_envelope(i, out_frames, fade_samples) * gain;
-        let l_q = (mix_l.get(i).copied().unwrap_or(0.0) * env * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
-        let r_q = (mix_r.get(i).copied().unwrap_or(0.0) * env * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
-        out.extend_from_slice(&l_q.to_le_bytes());
-        out.extend_from_slice(&r_q.to_le_bytes());
+    fn mix_prev_voice(&mut self) -> (f32, f32) {
+        let Some(voice) = &mut self.prev_voice else {
+            return (0.0, 0.0);
+        };
+        let out = voice.next_sample(self.audio.as_deref());
+        if voice.remaining == 0 {
+            self.prev_voice = None;
+        }
+        out
     }
-    Some(out)
+
+    fn render_play_frame(&mut self) -> (f32, f32) {
+        let StreamMode::Play {
+            pos_sec,
+            start_sec,
+            end_sec,
+            rate,
+            is_loop,
+            wrapped_end,
+            cur_env,
+        } = &mut self.mode
+        else {
+            return (0.0, 0.0);
+        };
+        if *wrapped_end {
+            return (0.0, 0.0);
+        }
+        let env = *cur_env;
+        let (l, r) = self
+            .audio
+            .as_deref()
+            .map_or((0.0, 0.0), |audio| sample_timeline_stereo(audio, *pos_sec));
+        *cur_env = (*cur_env + 1.0 / CROSSFADE_SAMPLES as f32).min(1.0);
+        *pos_sec += *rate / OUTPUT_SAMPLE_RATE_F64;
+        if *pos_sec >= *end_sec {
+            let fade_gain = *cur_env;
+            let old_pos = *pos_sec;
+            let old_rate = *rate;
+            if *is_loop {
+                let dur = (*end_sec - *start_sec).max(1e-4);
+                *pos_sec = *start_sec + ((old_pos - *end_sec) % dur);
+                *cur_env = 0.0;
+            } else {
+                *pos_sec = *end_sec;
+                *cur_env = 0.0;
+                *wrapped_end = true;
+            }
+            if fade_gain > 1e-4 {
+                self.prev_voice = Some(FadeVoice {
+                    pos_sec: old_pos,
+                    rate: old_rate,
+                    gain: fade_gain,
+                    remaining: CROSSFADE_SAMPLES,
+                    total: CROSSFADE_SAMPLES,
+                });
+            }
+        }
+        (l * env, r * env)
+    }
+
+    fn render_scrub_frame(&mut self) -> (f32, f32) {
+        let StreamMode::Scrub {
+            pos_sec,
+            remaining_samples,
+            gain,
+            cur_env,
+        } = &mut self.mode
+        else {
+            return (0.0, 0.0);
+        };
+        if *remaining_samples == 0 {
+            self.mode = StreamMode::Idle;
+            return (0.0, 0.0);
+        }
+        let eff_env = if *remaining_samples <= SCRUB_TAIL_FADE_SAMPLES {
+            let tail = (*remaining_samples - 1) as f32 / SCRUB_TAIL_FADE_SAMPLES as f32;
+            cur_env.min(tail)
+        } else {
+            *cur_env
+        };
+        let (l, r) = self
+            .audio
+            .as_deref()
+            .map_or((0.0, 0.0), |audio| sample_timeline_stereo(audio, *pos_sec));
+        let out_gain = *gain * eff_env;
+        if *remaining_samples > SCRUB_TAIL_FADE_SAMPLES {
+            *cur_env = (*cur_env + 1.0 / CROSSFADE_SAMPLES as f32).min(1.0);
+        } else {
+            *cur_env = eff_env;
+        }
+        *pos_sec += 1.0 / OUTPUT_SAMPLE_RATE_F64;
+        *remaining_samples -= 1;
+        if *remaining_samples == 0 {
+            self.mode = StreamMode::Idle;
+        }
+        (l * out_gain, r * out_gain)
+    }
+
+    fn apply_scrub(&mut self, target_sec: f64, window_sec: f64, gain: f32, is_drag: bool, dragging_forward: bool) {
+        let clamped_target = if target_sec.is_finite() { target_sec.max(0.0) } else { 0.0 };
+        let base_samples = ((window_sec * OUTPUT_SAMPLE_RATE_F64).round() as usize)
+            .max(SCRUB_TAIL_FADE_SAMPLES + CROSSFADE_SAMPLES);
+        if is_drag
+            && dragging_forward
+            && let StreamMode::Scrub {
+                pos_sec,
+                remaining_samples,
+                gain: cur_gain,
+                ..
+            } = &mut self.mode
+            && *remaining_samples > 0
+        {
+            let delta = clamped_target - *pos_sec;
+            if (-FORWARD_SCRUB_BEHIND_TOL_SEC..=FORWARD_SCRUB_EXTEND_MAX_SEC).contains(&delta) {
+                let needed_sec = (clamped_target + window_sec - *pos_sec)
+                    .clamp(window_sec, window_sec + FORWARD_SCRUB_EXTEND_MAX_SEC);
+                let needed = ((needed_sec * OUTPUT_SAMPLE_RATE_F64).round() as usize).max(base_samples);
+                *remaining_samples = (*remaining_samples).max(needed);
+                *cur_gain = gain;
+                return;
+            }
+        }
+        self.snapshot_active_to_prev();
+        self.mode = StreamMode::Scrub {
+            pos_sec: clamped_target,
+            remaining_samples: base_samples,
+            gain,
+            cur_env: 0.0,
+        };
+    }
+}
+
+fn render_audio_block(st: &mut AudioStreamState, clock_pos_bits: &AtomicU64, clock_state: &AtomicU8, data: &mut [f32]) {
+    if matches!(st.mode, StreamMode::Idle) && st.prev_voice.is_none() {
+        data.fill(0.0);
+        return;
+    }
+    for pair in data.as_chunks_mut::<2>().0 {
+        let (pl, pr) = match st.mode {
+            StreamMode::Play { .. } => st.render_play_frame(),
+            StreamMode::Scrub { .. } => st.render_scrub_frame(),
+            StreamMode::Idle => (0.0, 0.0),
+        };
+        let (fl, fr) = st.mix_prev_voice();
+        pair[0] = apply_headroom_limiter(pl + fl);
+        pair[1] = apply_headroom_limiter(pr + fr);
+    }
+    if let StreamMode::Play { pos_sec, wrapped_end, .. } = st.mode {
+        clock_pos_bits.store(pos_sec.to_bits(), Ordering::Release);
+        clock_state.store(
+            if wrapped_end { CLOCK_STATE_WRAPPED } else { CLOCK_STATE_RUNNING },
+            Ordering::Release,
+        );
+    }
+}
+
+#[derive(Default)]
+struct AudioStreamShared {
+    state: Mutex<AudioStreamState>,
+    clock_pos_bits: AtomicU64,
+    clock_state: AtomicU8,
 }
 
 /// Active drag state on an audio clip.
@@ -417,353 +455,137 @@ pub(crate) struct AudioUiState<'a> {
     pub has_clipboard: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct AudioWorkerDiskState {
-    instance_id: u64,
-    ping_idx: usize,
-    ping_paths: [PathBuf; 2],
-    play_path: Option<PathBuf>,
-    cached_loop: Option<(AudioCacheKey, PathBuf)>,
-    seq: u64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl AudioWorkerDiskState {
-    fn new(instance_id: u64) -> Self {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        Self {
-            instance_id,
-            ping_idx: 0,
-            ping_paths: [
-                dir.join(format!("photocraft_scrub_{pid}_{instance_id}_0.wav")),
-                dir.join(format!("photocraft_scrub_{pid}_{instance_id}_1.wav")),
-            ],
-            play_path: None,
-            cached_loop: None,
-            seq: 0,
-        }
-    }
-
-    fn cleanup(&mut self) {
-        for p in &self.ping_paths {
-            let _ = std::fs::remove_file(p);
-        }
-        if let Some(p) = self.play_path.take() {
-            let _ = std::fs::remove_file(p);
-        }
-        if let Some((_, p)) = self.cached_loop.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
-fn winmm_stop() {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = winsafe::PlaySound(winsafe::Snd::Stop);
-    }
-}
-
-fn winmm_play_file(path: &std::path::Path, loops: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let path_str = path.to_string_lossy().into_owned();
-        let _ = winsafe::PlaySound(winsafe::Snd::FileAsync {
-            path: &path_str,
-            default: false,
-            stop: true,
-            sentry: false,
-            loops,
-        });
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (path, loops);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn handle_worker_scrub(
-    shared: &AudioWorkerShared,
-    disk: &mut AudioWorkerDiskState,
-    stop_gen: u64,
-    audio: AudioTimeline,
-    start_sec: f64,
-    window_sec: f64,
-    scrub_volume: f32,
-) {
-    if shared.current_stop_or_play_gen() != stop_gen {
-        return;
-    }
-    if shared.slot.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-        return;
-    }
-    let Some(wav) = mix_stereo_wav_slice(&audio, start_sec, window_sec, 1.0, scrub_volume, SCRUB_HANN_FADE_MS) else {
-        if shared.current_stop_or_play_gen() == stop_gen {
-            winmm_stop();
-        }
-        return;
-    };
-    if shared.current_stop_or_play_gen() != stop_gen {
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let slot_idx = disk.ping_idx;
-        disk.ping_idx ^= 1;
-        let path = &disk.ping_paths[slot_idx];
-        if std::fs::write(path, &wav).is_ok() && shared.current_stop_or_play_gen() == stop_gen {
-            winmm_play_file(path, false);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (disk, wav);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn mark_clock_started(shared: &AudioWorkerShared, req_gen: u64) {
-    let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
-    if clk.active_gen == req_gen {
-        clk.pending = false;
-        clk.started_at = Some(Instant::now());
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn handle_worker_play_from(
-    shared: &AudioWorkerShared,
-    disk: &mut AudioWorkerDiskState,
-    req_gen: u64,
-    audio: AudioTimeline,
-    start_sec: f64,
-    dur_sec: f64,
-    speed: f32,
-) {
-    let wav = mix_stereo_wav_slice(&audio, start_sec, dur_sec, speed, 1.0, PLAY_HANN_FADE_MS);
-    if shared.current_gen() != req_gen {
-        return;
-    }
-    if let Some(wav_bytes) = wav {
-        #[cfg(target_os = "windows")]
-        {
-            disk.seq = disk.seq.saturating_add(1);
-            let path = std::env::temp_dir().join(format!("photocraft_play_{}_{}_{}.wav", std::process::id(), disk.instance_id, disk.seq));
-            if std::fs::write(&path, &wav_bytes).is_ok() && shared.current_gen() == req_gen {
-                if let Some(old) = disk.play_path.replace(path.clone()) {
-                    let _ = std::fs::remove_file(old);
-                }
-                winmm_play_file(&path, false);
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = wav_bytes;
-    } else {
-        winmm_stop();
-    }
-    mark_clock_started(shared, req_gen);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn handle_worker_play_loop(
-    shared: &AudioWorkerShared,
-    disk: &mut AudioWorkerDiskState,
-    req_gen: u64,
-    key: AudioCacheKey,
-    audio: AudioTimeline,
-    start_sec: f64,
-    dur_sec: f64,
-    speed: f32,
-) {
-    if let Some((cached_key, cached_path)) = &disk.cached_loop
-        && *cached_key == key
-        && cached_path.exists()
-    {
-        if shared.current_gen() == req_gen {
-            winmm_play_file(cached_path, true);
-            mark_clock_started(shared, req_gen);
-        }
-        return;
-    }
-    let wav = mix_stereo_wav_slice(&audio, start_sec, dur_sec, speed, 1.0, LOOP_HANN_FADE_MS);
-    if shared.current_gen() != req_gen {
-        return;
-    }
-    if let Some(wav_bytes) = wav {
-        #[cfg(target_os = "windows")]
-        {
-            disk.seq = disk.seq.saturating_add(1);
-            let path = std::env::temp_dir().join(format!("photocraft_loop_{}_{}_{}.wav", std::process::id(), disk.instance_id, disk.seq));
-            if std::fs::write(&path, &wav_bytes).is_ok() && shared.current_gen() == req_gen {
-                if let Some((_, old)) = disk.cached_loop.replace((key, path.clone())) {
-                    let _ = std::fs::remove_file(old);
-                }
-                winmm_play_file(&path, true);
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = wav_bytes;
-    } else {
-        winmm_stop();
-    }
-    mark_clock_started(shared, req_gen);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_audio_worker(shared: Arc<AudioWorkerShared>) {
-    let instance_id = shared.instance_id;
-    let _ = std::thread::Builder::new().name("pc-audio-worker".into()).spawn(move || {
-        let mut disk = AudioWorkerDiskState::new(instance_id);
-        loop {
-            let cmd = {
-                let mut guard = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                while guard.is_none() {
-                    guard = shared.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
-                }
-                guard.take()
-            };
-            match cmd {
-                Some(AudioCommand::Shutdown) | None => break,
-                Some(AudioCommand::Stop { req_gen }) => {
-                    if shared.current_gen() == req_gen {
-                        winmm_stop();
-                    }
-                }
-                Some(AudioCommand::Scrub { stop_gen, audio, start_sec, window_sec, scrub_volume }) => {
-                    handle_worker_scrub(&shared, &mut disk, stop_gen, audio, start_sec, window_sec, scrub_volume);
-                }
-                Some(AudioCommand::PlayFrom { req_gen, audio, start_sec, dur_sec, speed }) => {
-                    handle_worker_play_from(&shared, &mut disk, req_gen, audio, start_sec, dur_sec, speed);
-                }
-                Some(AudioCommand::PlayLoop { req_gen, key, audio, start_sec, dur_sec, speed }) => {
-                    handle_worker_play_loop(&shared, &mut disk, req_gen, key, audio, start_sec, dur_sec, speed);
-                }
-            }
-        }
-        winmm_stop();
-        disk.cleanup();
-    });
-}
-
-/// Desktop audio playback & scrubbing controller with a non-blocking `pc-audio-worker`
-/// thread, ping-pong `FileAsync` scrubbing, review-speed resampling, and audio-master clock.
+/// Desktop audio playback & scrubbing controller backed by a single persistent
+/// low-latency `tinyaudio` output stream (`44.1 kHz`, stereo, `512` frames) with
+/// zero disk I/O, click-free crossfades, smart forward scrubbing, and hardware `AtomicU64` clock.
 #[derive(Default)]
 pub struct AudioPlayer {
-    worker: Option<Arc<AudioWorkerShared>>,
-    is_looping_key: Option<AudioCacheKey>,
-    last_drag_scrub_at: Option<Instant>,
-    has_played: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    device: Option<tinyaudio::OutputDevice>,
+    #[cfg(not(target_arch = "wasm32"))]
+    device_failed: bool,
+    shared: Option<Arc<AudioStreamShared>>,
+    cached_audio_hash: Option<u64>,
+    active_loop_key: Option<AudioLoopKey>,
+    last_scrub_target_sec: Option<f64>,
 }
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
-        if let Some(shared) = self.worker.take() {
-            shared.next_stop_or_play_gen();
-            shared.next_gen();
-            shared.push(AudioCommand::Shutdown);
-        } else if self.has_played {
-            winmm_stop();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut dev) = self.device.take() {
+            dev.close();
         }
     }
 }
 
 impl AudioPlayer {
-    fn ensure_worker(&mut self) -> Arc<AudioWorkerShared> {
-        if let Some(w) = &self.worker {
-            return Arc::clone(w);
-        }
-        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
-        let shared = Arc::new(AudioWorkerShared::new(NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)));
+    fn ensure_stream(&mut self) -> Option<Arc<AudioStreamShared>> {
         #[cfg(not(target_arch = "wasm32"))]
-        spawn_audio_worker(Arc::clone(&shared));
-        self.worker = Some(Arc::clone(&shared));
-        shared
+        {
+            if self.device_failed {
+                return None;
+            }
+            if let (Some(shared), Some(_)) = (&self.shared, &self.device) {
+                return Some(Arc::clone(shared));
+            }
+            let shared = Arc::new(AudioStreamShared::default());
+            let cb_shared = Arc::clone(&shared);
+            let params = tinyaudio::OutputDeviceParameters {
+                channels_count: OUTPUT_CHANNELS,
+                sample_rate: OUTPUT_SAMPLE_RATE,
+                channel_sample_count: OUTPUT_CHANNEL_SAMPLES,
+            };
+            match tinyaudio::run_output_device(params, move |data: &mut [f32]| {
+                let mut st = match cb_shared.state.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        data.fill(0.0);
+                        return;
+                    }
+                };
+                render_audio_block(&mut st, &cb_shared.clock_pos_bits, &cb_shared.clock_state, data);
+            }) {
+                Ok(dev) => {
+                    self.device = Some(dev);
+                    self.shared = Some(Arc::clone(&shared));
+                    Some(shared)
+                }
+                Err(err) => {
+                    log::warn!("Failed to open tinyaudio output device: {err}");
+                    self.device_failed = true;
+                    None
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    fn sync_audio_timeline(&mut self, st: &mut AudioStreamState, audio: &AudioTimeline) -> Option<Arc<AudioTimeline>> {
+        let hash = audio.identity_hash();
+        if self.cached_audio_hash == Some(hash) && st.audio.is_some() {
+            return None;
+        }
+        self.cached_audio_hash = Some(hash);
+        st.audio.replace(Arc::new(audio.clone()))
+    }
+
+    fn start_play(&mut self, audio: &AudioTimeline, start_sec: f64, end_sec: f64, speed: f32, is_loop: bool) {
+        let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
+        let Some(shared) = self.ensure_stream() else { return };
+        shared.clock_pos_bits.store(start_sec.to_bits(), Ordering::Release);
+        shared.clock_state.store(CLOCK_STATE_RUNNING, Ordering::Release);
+        let _old_audio = {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let old = self.sync_audio_timeline(&mut st, audio);
+            st.snapshot_active_to_prev();
+            st.mode = StreamMode::Play {
+                pos_sec: start_sec,
+                start_sec,
+                end_sec,
+                rate: f64::from(spd),
+                is_loop,
+                wrapped_end: false,
+                cur_env: 0.0,
+            };
+            old
+        };
     }
 
     /// Plays `audio` aligned to `from_frame..end_frame` at review `speed` (`0.25..=2.0`).
     pub fn play_from(&mut self, audio: &AudioTimeline, tl: &Timeline, from_frame: usize, end_frame: usize, speed: f32) {
-        self.is_looping_key = None;
-        self.last_drag_scrub_at = None;
-        self.has_played = true;
+        self.active_loop_key = None;
+        self.last_scrub_target_sec = None;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = from_frame as f64 / fps;
         let frames = end_frame.saturating_sub(from_frame).max(1);
-        let dur_sec = frames as f64 / fps;
-        let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
-
-        let shared = self.ensure_worker();
-        shared.next_stop_or_play_gen();
-        let req_gen = shared.next_gen();
-        {
-            let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
-            *clk = AudioClockState {
-                active_gen: req_gen,
-                pending: cfg!(not(target_arch = "wasm32")),
-                started_at: cfg!(target_arch = "wasm32").then(Instant::now),
-                anchor_sec: start_sec,
-                end_sec: start_sec + dur_sec,
-                loop_start_sec: start_sec,
-                loop_dur_sec: dur_sec,
-                is_loop: false,
-                speed: f64::from(spd),
-            };
-        }
-        shared.push(AudioCommand::PlayFrom {
-            req_gen,
-            audio: audio.clone(),
-            start_sec,
-            dur_sec,
-            speed: spd,
-        });
+        let end_sec = start_sec + (frames as f64 / fps);
+        self.start_play(audio, start_sec, end_sec, speed, false);
     }
 
     /// Plays and loops `audio` continuously across `start_frame..end_frame` at review `speed`.
     pub fn play_loop(&mut self, audio: &AudioTimeline, tl: &Timeline, start_frame: usize, end_frame: usize, speed: f32) {
         let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
-        let key: AudioCacheKey = (audio.identity_hash(), tl.fps.to_bits(), spd.to_bits(), start_frame, end_frame);
-        if self.is_looping_key == Some(key) {
+        let key: AudioLoopKey = (audio.identity_hash(), tl.fps.to_bits(), spd.to_bits(), start_frame, end_frame);
+        if self.active_loop_key == Some(key) {
             return;
         }
-        self.is_looping_key = Some(key);
-        self.last_drag_scrub_at = None;
-        self.has_played = true;
+        self.active_loop_key = Some(key);
+        self.last_scrub_target_sec = None;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = start_frame as f64 / fps;
         let frames = end_frame.saturating_sub(start_frame).max(1);
-        let dur_sec = frames as f64 / fps;
-
-        let shared = self.ensure_worker();
-        shared.next_stop_or_play_gen();
-        let req_gen = shared.next_gen();
-        {
-            let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
-            *clk = AudioClockState {
-                active_gen: req_gen,
-                pending: cfg!(not(target_arch = "wasm32")),
-                started_at: cfg!(target_arch = "wasm32").then(Instant::now),
-                anchor_sec: start_sec,
-                end_sec: start_sec + dur_sec,
-                loop_start_sec: start_sec,
-                loop_dur_sec: dur_sec,
-                is_loop: true,
-                speed: f64::from(spd),
-            };
-        }
-        shared.push(AudioCommand::PlayLoop {
-            req_gen,
-            key,
-            audio: audio.clone(),
-            start_sec,
-            dur_sec,
-            speed: spd,
-        });
+        let end_sec = start_sec + (frames as f64 / fps);
+        self.start_play(audio, start_sec, end_sec, spd, true);
     }
 
-    /// Enqueues a periodic click-free Hann-windowed scrub slice for `frame` without UI-thread stalls.
-    /// Returns `true` when a slice was dispatched, or `false` when dropped by the drag cadence limiter.
+    /// Enqueues a click-free Krita-style scrub slice for `frame` over the persistent real-time stream.
+    /// Returns `true` immediately without disk I/O or drop throttling.
     pub fn play_scrub_frame(
         &mut self,
         audio: &AudioTimeline,
@@ -773,93 +595,56 @@ impl AudioPlayer {
         scrub_volume: f32,
         is_drag: bool,
     ) -> bool {
-        if is_drag
-            && self
-                .last_drag_scrub_at
-                .is_some_and(|prev| prev.elapsed() < Duration::from_millis(DRAG_SCRUB_CADENCE_MS))
-        {
-            return false;
-        }
-        self.last_drag_scrub_at = if is_drag { Some(Instant::now()) } else { None };
-        self.is_looping_key = None;
-        self.has_played = true;
+        self.active_loop_key = None;
         let fps = f64::from(tl.fps.max(1e-3));
         let start_sec = frame as f64 / fps;
-        let base_ms = if window_ms.is_finite() { window_ms } else { DEFAULT_SCRUB_WINDOW_MS };
-        let win_ms = if is_drag {
-            base_ms.clamp(DRAG_SCRUB_MIN_WIN_MS, DRAG_SCRUB_MAX_WIN_MS)
-        } else {
-            base_ms.clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS)
-        };
+        let dragging_forward = is_drag && self.last_scrub_target_sec.is_some_and(|prev| start_sec > prev);
+        self.last_scrub_target_sec = Some(start_sec);
+
+        let user_ms = (if window_ms.is_finite() { window_ms } else { DEFAULT_SCRUB_WINDOW_MS })
+            .clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS);
+        let win_ms = if is_drag { user_ms.max(DRAG_SCRUB_FLOOR_MS) } else { user_ms };
         let window_sec = f64::from(win_ms) / 1000.0;
         let vol = if scrub_volume.is_finite() { scrub_volume.clamp(0.0, 2.0) } else { 1.0 };
 
-        let shared = self.ensure_worker();
-        let stop_gen = shared.current_stop_or_play_gen();
-        let _ = shared.next_gen();
-        {
-            let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
-            clk.active_gen = 0;
-            clk.pending = false;
-            clk.started_at = None;
-        }
-        shared.push(AudioCommand::Scrub {
-            stop_gen,
-            audio: audio.clone(),
-            start_sec,
-            window_sec,
-            scrub_volume: vol,
-        });
+        let Some(shared) = self.ensure_stream() else { return true };
+        shared.clock_state.store(CLOCK_STATE_STOPPED, Ordering::Release);
+        let _old_audio = {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let old = self.sync_audio_timeline(&mut st, audio);
+            st.apply_scrub(start_sec, window_sec, vol, is_drag, dragging_forward);
+            old
+        };
         true
     }
 
-    /// Samples the authoritative audio-master timeline position in seconds.
+    /// Samples the authoritative hardware-driven audio-master timeline position in seconds.
     pub fn sample_clock(&self) -> PlaybackClockSample {
-        let Some(shared) = &self.worker else {
+        let Some(shared) = &self.shared else {
             return PlaybackClockSample::Stopped;
         };
-        let clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
-        if clk.active_gen == 0 {
-            return PlaybackClockSample::Stopped;
-        }
-        if clk.pending {
-            return PlaybackClockSample::Pending;
-        }
-        let Some(started) = clk.started_at else {
-            return PlaybackClockSample::Stopped;
-        };
-        let wall_elapsed = (started.elapsed().as_secs_f64() - AUDIO_STARTUP_LATENCY_COMP_SEC).max(0.0);
-        let tl_elapsed = wall_elapsed * clk.speed;
-        if clk.is_loop {
-            let dur = clk.loop_dur_sec.max(1e-4);
-            PlaybackClockSample::Running {
-                timeline_sec: clk.loop_start_sec + (tl_elapsed % dur),
+        match shared.clock_state.load(Ordering::Acquire) {
+            CLOCK_STATE_RUNNING => PlaybackClockSample::Running {
+                timeline_sec: f64::from_bits(shared.clock_pos_bits.load(Ordering::Acquire)),
                 wrapped_end: false,
-            }
-        } else {
-            let t = clk.anchor_sec + tl_elapsed;
-            if t >= clk.end_sec {
-                PlaybackClockSample::Running { timeline_sec: clk.end_sec, wrapped_end: true }
-            } else {
-                PlaybackClockSample::Running { timeline_sec: t, wrapped_end: false }
-            }
+            },
+            CLOCK_STATE_WRAPPED => PlaybackClockSample::Running {
+                timeline_sec: f64::from_bits(shared.clock_pos_bits.load(Ordering::Acquire)),
+                wrapped_end: true,
+            },
+            _ => PlaybackClockSample::Stopped,
         }
     }
 
-    /// Stops any active asynchronous audio playback without blocking the UI thread.
+    /// Smoothly fades out and stops active playback or scrubbing without blocking or tearing down the device.
     pub fn stop(&mut self) {
-        self.is_looping_key = None;
-        self.last_drag_scrub_at = None;
-        if let Some(shared) = &self.worker {
-            shared.next_stop_or_play_gen();
-            let req_gen = shared.next_gen();
-            {
-                let mut clk = shared.clock.lock().unwrap_or_else(PoisonError::into_inner);
-                clk.active_gen = 0;
-                clk.pending = false;
-                clk.started_at = None;
-            }
-            shared.push(AudioCommand::Stop { req_gen });
+        self.active_loop_key = None;
+        self.last_scrub_target_sec = None;
+        if let Some(shared) = &self.shared {
+            shared.clock_state.store(CLOCK_STATE_STOPPED, Ordering::Release);
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.snapshot_active_to_prev();
+            st.mode = StreamMode::Idle;
         }
     }
 }
@@ -2863,28 +2648,171 @@ pub(crate) fn audio_toolbar_dropdown(
 
 #[cfg(test)]
 mod tests {
+    use photocraft_doc::AudioAsset;
+
     use super::*;
 
     #[test]
-    fn mix_stereo_wav_slice_respects_hann_envelope_speed_and_mute_solo() {
-        let samples = vec![0.8f32; 4800]; // 0.1s @ 48kHz
+    fn realtime_stream_respects_speed_mute_solo_loop_and_limiter() {
+        let samples = vec![0.8f32; 9600]; // 0.2s @ 48kHz
         let mut tl = AudioTimeline::from_f32_samples("t1.wav", &samples, 48_000, 1).unwrap();
-        let asset2 = Arc::new(AudioAsset::from_f32_mono(photocraft_doc::AudioAssetId::fresh(), "t2.wav", &vec![-0.4f32; 4800], 48_000).unwrap());
+        let asset2 = Arc::new(
+            AudioAsset::from_f32_mono(photocraft_doc::AudioAssetId::fresh(), "t2.wav", &vec![-0.4f32; 9600], 48_000)
+                .unwrap(),
+        );
         tl.add_asset_as_track(asset2, 0.0);
 
-        // Speed 0.5x doubles output frame count for same timeline slice.
-        let wav_half = mix_stereo_wav_slice(&tl, 0.0, 0.075, 0.5, 1.0, 6.0).expect("wav 0.5x");
-        let pcm_half = &wav_half[44..];
-        assert_eq!(pcm_half.len(), 7200 * 4);
-        assert_eq!(i16::from_le_bytes([pcm_half[0], pcm_half[1]]), 0);
-        assert_eq!(i16::from_le_bytes([pcm_half[pcm_half.len() - 4], pcm_half[pcm_half.len() - 3]]), 0);
+        let clock_pos = AtomicU64::new(0);
+        let clock_state = AtomicU8::new(CLOCK_STATE_STOPPED);
+        let mut st = AudioStreamState {
+            audio: Some(Arc::new(tl.clone())),
+            mode: StreamMode::Play {
+                pos_sec: 0.0,
+                start_sec: 0.0,
+                end_sec: 0.15,
+                rate: 0.5,
+                is_loop: false,
+                wrapped_end: false,
+                cur_env: 0.0,
+            },
+            prev_voice: None,
+        };
+        let mut buf = vec![0.0f32; 512 * 2];
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert_eq!(buf[0], 0.0);
+        assert_eq!(buf[1], 0.0);
+        assert!(buf[600].is_finite() && buf[600] > 0.05);
+        let hw_pos = f64::from_bits(clock_pos.load(Ordering::Acquire));
+        assert!((hw_pos - 512.0 * 0.5 / OUTPUT_SAMPLE_RATE_F64).abs() < 1e-5);
+        assert_eq!(clock_state.load(Ordering::Acquire), CLOCK_STATE_RUNNING);
 
-        // Solo track 2 isolates negative signal, mute silences it.
-        tl.tracks[1].solo = true;
-        let wav_solo = mix_stereo_wav_slice(&tl, 0.0, 0.05, 1.0, 1.0, 6.0).expect("solo");
-        let mid_l = i16::from_le_bytes([wav_solo[44 + 1200 * 4], wav_solo[44 + 1200 * 4 + 1]]);
-        assert!(mid_l < -10_000, "expected negative solo track sample, got {mid_l}");
-        tl.tracks[1].mute = true;
-        assert!(mix_stereo_wav_slice(&tl, 0.0, 0.05, 1.0, 1.0, 6.0).is_none());
+        // Solo track 2 isolates negative signal; muting it produces silence.
+        let mut tl_solo = tl.clone();
+        tl_solo.tracks[1].solo = true;
+        st.audio = Some(Arc::new(tl_solo.clone()));
+        st.mode = StreamMode::Play {
+            pos_sec: 0.0,
+            start_sec: 0.0,
+            end_sec: 0.15,
+            rate: 1.0,
+            is_loop: false,
+            wrapped_end: false,
+            cur_env: 1.0,
+        };
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert!(buf[600] < -0.1, "expected negative solo signal, got {}", buf[600]);
+
+        tl_solo.tracks[1].mute = true;
+        st.audio = Some(Arc::new(tl_solo));
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert!(buf.iter().all(|&s| s == 0.0));
+
+        // -1 dB headroom + tanh soft limiter caps loud signals under 0.90.
+        let mut tl_loud = AudioTimeline::from_f32_samples("loud.wav", &vec![1.0f32; 4800], 48_000, 1).unwrap();
+        tl_loud.tracks[0].volume = 2.0;
+        tl_loud.tracks[0].clips[0].gain = 2.0;
+        st.audio = Some(Arc::new(tl_loud));
+        st.mode = StreamMode::Play {
+            pos_sec: 0.0,
+            start_sec: 0.0,
+            end_sec: 0.1,
+            rate: 1.0,
+            is_loop: false,
+            wrapped_end: false,
+            cur_env: 1.0,
+        };
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert!(buf.iter().all(|&s| s.is_finite() && s.abs() < 0.90));
+
+        // Loop wrap crossfades seamlessly; non-loop transitions to CLOCK_STATE_WRAPPED.
+        st.audio = Some(Arc::new(tl));
+        st.mode = StreamMode::Play {
+            pos_sec: 0.095,
+            start_sec: 0.0,
+            end_sec: 0.10,
+            rate: 1.0,
+            is_loop: true,
+            wrapped_end: false,
+            cur_env: 1.0,
+        };
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert_eq!(clock_state.load(Ordering::Acquire), CLOCK_STATE_RUNNING);
+        assert!(st.prev_voice.is_some());
+        if let StreamMode::Play { pos_sec, .. } = st.mode {
+            assert!(pos_sec < 0.05);
+        } else {
+            panic!("expected Play mode after loop wrap");
+        }
+
+        st.mode = StreamMode::Play {
+            pos_sec: 0.095,
+            start_sec: 0.0,
+            end_sec: 0.10,
+            rate: 1.0,
+            is_loop: false,
+            wrapped_end: false,
+            cur_env: 1.0,
+        };
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert_eq!(clock_state.load(Ordering::Acquire), CLOCK_STATE_WRAPPED);
+    }
+
+    #[test]
+    fn smart_scrub_forward_extends_and_backward_crossfades_click_free() {
+        let samples = vec![0.6f32; 9600]; // 0.2s @ 48kHz
+        let tl = AudioTimeline::from_f32_samples("voice.wav", &samples, 48_000, 1).unwrap();
+        let clock_pos = AtomicU64::new(0);
+        let clock_state = AtomicU8::new(CLOCK_STATE_STOPPED);
+        let mut st = AudioStreamState {
+            audio: Some(Arc::new(tl)),
+            ..Default::default()
+        };
+
+        // Start scrub at 0.0s and advance 400 samples past the 5 ms fade-in.
+        st.apply_scrub(0.0, 0.10, 1.0, true, false);
+        let mut buf = vec![0.0f32; 400 * 2];
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        assert_eq!(buf[0], 0.0);
+        assert!(buf[700] > 0.1);
+        assert!(st.prev_voice.is_none());
+
+        // Forward drag within 120 ms extends remaining_samples without cutting pos_sec.
+        let expected_pos = 400.0 / OUTPUT_SAMPLE_RATE_F64;
+        st.apply_scrub(0.04, 0.10, 1.0, true, true);
+        assert!(st.prev_voice.is_none());
+        if let StreamMode::Scrub { pos_sec, .. } = st.mode {
+            assert!((pos_sec - expected_pos).abs() < 1e-6);
+        } else {
+            panic!("expected Scrub mode after forward extend");
+        }
+
+        // Backward scrub crossfades smoothly with prev_voice and resets cur_env to 0.0.
+        st.apply_scrub(0.01, 0.10, 1.0, true, false);
+        assert!(st.prev_voice.is_some());
+        if let StreamMode::Scrub { pos_sec, cur_env, .. } = st.mode {
+            assert!((pos_sec - 0.01).abs() < 1e-9);
+            assert_eq!(cur_env, 0.0);
+        } else {
+            panic!("expected Scrub mode after backward scrub");
+        }
+
+        // stop() followed immediately by apply_scrub() must preserve fading prev_voice.
+        render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
+        st.snapshot_active_to_prev();
+        st.mode = StreamMode::Idle;
+        st.apply_scrub(0.05, 0.10, 1.0, false, false);
+        assert!(st.prev_voice.is_some());
+
+        // Render through full window + 8 ms tail until Idle.
+        let mut tail_buf = vec![0.0f32; 512 * 2];
+        for _ in 0..20 {
+            render_audio_block(&mut st, &clock_pos, &clock_state, &mut tail_buf);
+            if matches!(st.mode, StreamMode::Idle) && st.prev_voice.is_none() {
+                break;
+            }
+        }
+        assert!(matches!(st.mode, StreamMode::Idle));
+        assert!(st.prev_voice.is_none());
+        assert_eq!(tail_buf[tail_buf.len() - 1], 0.0);
     }
 }
