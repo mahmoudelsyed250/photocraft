@@ -938,10 +938,15 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     p.history = history;
     p.properties = props;
     p.character = app.ui.workspace == "Graphic and Web";
-    // Timeline is a floating panel, not a dock group. Showing it does not create or edit
-    // a document timeline; changing away from Motion closes it just like its Close button.
-    app.ui.timeline.open = app.ui.workspace == "Motion";
-    if !app.ui.timeline.open {
+    let is_motion = app.ui.workspace == "Motion";
+    p.timeline = is_motion;
+    p.camera_studio = false;
+    p.camera_settings = false;
+    p.audio_studio = false;
+    app.ui.timeline.open = is_motion;
+    if is_motion {
+        let _ = crate::panel_docking::command(app, "window.panel.timeline", &json!({ "show": true }));
+    } else {
         app.ui.timeline.playing = false;
     }
 }

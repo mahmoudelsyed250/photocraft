@@ -1859,11 +1859,7 @@ pub(crate) fn multi_track_stack_view(
         .flatten();
     let pinned_h = if pinned_layer.is_some() { ROW_H } else { 0.0 };
 
-    let show_camera = match filter_tab {
-        TimelineFilterTab::All => crate::canvas::camera_overlay::active_camera_for_edit(doc).is_some() || tl.camera.is_some(),
-        TimelineFilterTab::CameraGraph => true,
-        TimelineFilterTab::Layers | TimelineFilterTab::Audio => false,
-    };
+    let show_camera = false;
     let cam_h = if show_camera { CAMERA_ROW_H } else { 0.0 };
     let show_cuts = show_camera
         && (filter_tab == TimelineFilterTab::CameraGraph

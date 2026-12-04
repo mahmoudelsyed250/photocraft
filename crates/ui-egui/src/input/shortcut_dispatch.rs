@@ -312,21 +312,41 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
     ran
 }
 
-/// True when the pointer is currently hovering the open Timeline panel.
+fn pointer_over_camera_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    crate::panel_docking::checked(app, "window.panel.cameraStudio").unwrap_or(false)
+        && app
+            .ui
+            .timeline
+            .last_camera_studio_rect
+            .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
+}
+
+fn pointer_over_audio_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    crate::panel_docking::checked(app, "window.panel.audioStudio").unwrap_or(false)
+        && app
+            .ui
+            .timeline
+            .last_audio_studio_rect
+            .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
+}
+
+/// True when the pointer is currently hovering the open Timeline, Camera & Graph, or Audio Studio panel.
 pub(crate) fn pointer_over_timeline(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
-    app.ui.timeline.open
+    let over_main = app.ui.timeline.open
         && app
             .ui
             .timeline
             .last_rect
-            .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
+            .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
+    over_main || pointer_over_camera_studio(app, ctx) || pointer_over_audio_studio(app, ctx)
 }
 
 /// True when Timeline shortcuts (clipboard/delete/play) should take precedence over Canvas.
 pub(crate) fn timeline_has_focus(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
-    app.ui.timeline.open
-        && app.session.active().is_some_and(|st| st.doc.timeline.is_some())
-        && (pointer_over_timeline(app, ctx) || app.ui.timeline.focused)
+    app.session.active().is_some_and(|st| st.doc.timeline.is_some())
+        && ((app.ui.timeline.open && (pointer_over_timeline(app, ctx) || app.ui.timeline.focused))
+            || pointer_over_camera_studio(app, ctx)
+            || pointer_over_audio_studio(app, ctx))
 }
 
 /// True when Timeline owns plain `Space` for Play/Pause instead of Canvas Hand/Pan.
@@ -566,17 +586,34 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
     if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear" | "select.all") {
         return false;
     }
-    if has_selected_audio_clips(app) && Focus::of(ctx) != Focus::Text {
+    if id != "select.all" && has_selected_audio_clips(app) && Focus::of(ctx) != Focus::Text {
         return dispatch_audio_timeline_shortcut(app, ctx, id, shift);
     }
     if !timeline_has_focus(app, ctx) {
         return false;
     }
     use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
+    let over_cam_studio = pointer_over_camera_studio(app, ctx);
+    let over_aud_studio = pointer_over_audio_studio(app, ctx);
+    let over_aud_track = ctx
+        .input(|i| i.pointer.hover_pos())
+        .and_then(|pos| app.ui.timeline.audio_track_at(pos))
+        .is_some();
+
     if id == "select.all" {
         let Some(st) = app.session.active() else { return false };
         let Some(tl) = st.doc.timeline.as_ref() else { return false };
-        if app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+        if over_cam_studio || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
+            if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref())
+                && !cam.keys.is_empty()
+            {
+                app.ui.timeline.selection = TimelineSelection::Camera(cam.keys.iter().map(|k| k.frame as usize).collect());
+            }
+            return true;
+        }
+        if over_aud_studio
+            || over_aud_track
+            || app.ui.timeline.filter_tab == TimelineFilterTab::Audio
             || matches!(app.ui.timeline.selection, TimelineSelection::Audio { .. })
         {
             if let Some(audio) = st.doc.audio.as_ref() {
@@ -605,7 +642,9 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
             dispatch_camera_timeline_shortcut(app, ctx, id, &list)
         }
         TimelineSelection::None
-            if (app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+            if (over_aud_studio
+                || over_aud_track
+                || app.ui.timeline.filter_tab == TimelineFilterTab::Audio
                 || (app.ui.timeline.audio_slip_open && app.session.frame_clipboard.is_none()))
                 && matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace")
                 && app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty()) =>
@@ -613,7 +652,7 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
             dispatch_audio_timeline_shortcut(app, ctx, id, shift)
         }
         TimelineSelection::None
-            if app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph
+            if (over_cam_studio || app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph)
                 && matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace")
                 && app.session.camera_clipboard.as_ref().is_some_and(|c| !c.is_empty()) =>
         {

@@ -843,6 +843,10 @@ pub struct TimelineUi {
     /// Interactive Graph Editor state in `Camera/Graph` tab.
     #[serde(default, skip)]
     pub(crate) camera_graph: crate::panels::timeline_camera_graph::CameraGraphState,
+    #[serde(default, skip)]
+    pub last_camera_studio_rect: Option<Rect>,
+    #[serde(default, skip)]
+    pub last_audio_studio_rect: Option<Rect>,
     /// Inline camera rename buffer `(camera_id, text)`.
     #[serde(default, skip)]
     pub camera_rename_buf: Option<(u64, String)>,
@@ -966,6 +970,8 @@ impl Default for TimelineUi {
             camera_key_anchor: None,
             camera_key_drag: None,
             camera_graph: crate::panels::timeline_camera_graph::CameraGraphState::default(),
+            last_camera_studio_rect: None,
+            last_audio_studio_rect: None,
             camera_rename_buf: None,
             camera_stretch_factor: default_stretch_factor(),
             anim_color: crate::panels::timeline_anim_tools::AnimColorUiState::default(),
@@ -1777,6 +1783,7 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, res: crate::panels::timel
 }
 
 pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    app.ui.timeline.last_camera_studio_rect = Some(ui.max_rect());
     let Some((doc, tl)) = app.session.active().and_then(|st| st.doc.timeline.clone().map(|t| (st.doc.clone(), t))) else {
         ui.weak(tl!("Create a timeline to use Camera & Graph Studio."));
         return;
@@ -1810,49 +1817,53 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     };
 
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        let win_w = ui.available_width();
+        let win_w = ui.available_width().max(180.0);
         let win_h = ui.available_height();
-        let settings_w = 295.0_f32.min((win_w * 0.45).max(180.0));
-        let graph_total_w = (win_w - settings_w - 28.0).max(160.0);
-        let graph_h = (win_h - 36.0).max(140.0);
+        let graph_h = (win_h - 32.0).max(140.0);
 
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(graph_total_w);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tl!("Frame")).small().color(t.text_dim));
-                    if ui.add(egui::Slider::new(&mut scrub_f, 1..=len).show_value(true)).changed() {
-                        res.stop = true;
-                        res.scrubbed_frame = Some(scrub_f.saturating_sub(1));
-                    }
-                    let max_sx = ((len as f32 * p) - (graph_total_w - 110.0)).max(0.0);
-                    if max_sx > 1.0 {
-                        ui.label(RichText::new(tl!("Pan")).small().color(t.text_dim));
-                        ui.add(egui::Slider::new(&mut scroll_x, 0.0..=max_sx).show_value(false));
-                    }
-                });
-                let (full_r, _) = ui.allocate_exact_size(vec2(graph_total_w, graph_h), Sense::hover());
-                let left_r = Rect::from_min_size(full_r.min, vec2(104.0_f32.min(graph_total_w * 0.35), graph_h));
-                let grid_r = Rect::from_min_max(pos2(left_r.right() + 4.0, full_r.top()), full_r.max);
-                let mut cam_ui = crate::panels::timeline_camera::CameraUiState {
-                    key_anchor: &mut cam_key_anchor,
-                    key_drag: &mut cam_key_drag,
-                    graph: &mut cam_graph,
-                    rename_buf: &mut cam_rename_buf,
-                    stretch_factor: &mut cam_stretch_factor,
-                    has_clipboard: has_cam_cb,
-                };
-                crate::panels::timeline_camera_graph::paint_camera_graph_editor(
-                    ui, &t, Some(&doc), cam_opt, left_r, grid_r, scroll_x, p, len, cur,
-                    cam_state.camera_auto_key, cam_state.free_preview, &mut selection, &mut cam_ui, &mut res,
+            ui.label(RichText::new(tl!("Frame")).small().color(t.text_dim));
+            if ui.add(egui::Slider::new(&mut scrub_f, 1..=len).show_value(true)).changed() {
+                res.stop = true;
+                res.scrubbed_frame = Some(scrub_f.saturating_sub(1));
+            }
+            let max_sx = ((len as f32 * p) - (win_w - 110.0)).max(0.0);
+            if max_sx > 1.0 {
+                ui.label(RichText::new(tl!("Pan")).small().color(t.text_dim));
+                ui.add(egui::Slider::new(&mut scroll_x, 0.0..=max_sx).show_value(false));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
+                let btn = crate::icons::button(
+                    ui,
+                    "sliders",
+                    20.0,
+                    settings_open,
+                    tl!("Camera Settings Panel (Left-click: Open/Focus | Right-click: Close)"),
                 );
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(settings_w);
-                crate::panels::timeline_camera::paint_camera_full_settings(ui, &t, &cam_state, &mut cam_rename_buf, false, &mut res);
+                if btn.clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(camera_settings_id(), Some(true)));
+                } else if btn.secondary_clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(camera_settings_id(), Some(false)));
+                }
             });
         });
+
+        let (full_r, _) = ui.allocate_exact_size(vec2(win_w, graph_h), Sense::hover());
+        let left_r = Rect::from_min_size(full_r.min, vec2(104.0_f32.min(win_w * 0.35), graph_h));
+        let grid_r = Rect::from_min_max(pos2(left_r.right() + 4.0, full_r.top()), full_r.max);
+        let mut cam_ui = crate::panels::timeline_camera::CameraUiState {
+            key_anchor: &mut cam_key_anchor,
+            key_drag: &mut cam_key_drag,
+            graph: &mut cam_graph,
+            rename_buf: &mut cam_rename_buf,
+            stretch_factor: &mut cam_stretch_factor,
+            has_clipboard: has_cam_cb,
+        };
+        crate::panels::timeline_camera_graph::paint_camera_graph_editor(
+            ui, &t, Some(&doc), cam_opt, left_r, grid_r, scroll_x, p, len, cur,
+            cam_state.camera_auto_key, cam_state.free_preview, &mut selection, &mut cam_ui, &mut res,
+        );
     });
 
     app.ui.timeline.stack_scroll.x = scroll_x;
@@ -1861,6 +1872,35 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.camera_graph = cam_graph;
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     app.ui.timeline.camera_stretch_factor = cam_stretch_factor;
+    apply_camera_studio_result(app, res);
+}
+
+fn camera_settings_id() -> egui::Id {
+    egui::Id::unique("pc-camera-settings-open")
+}
+
+pub fn camera_settings_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let Some((doc, tl)) = app.session.active().and_then(|st| st.doc.timeline.clone().map(|t| (st.doc.clone(), t))) else {
+        ui.weak(tl!("Create a timeline to use Camera Settings."));
+        return;
+    };
+    let t = Tokens::get(ui.ctx());
+    let mut cam_rename_buf = app.ui.timeline.camera_rename_buf.clone();
+    let mut res = crate::panels::timeline_camera::CameraMenuResult::default();
+    let cam_state = crate::panels::timeline_camera::CameraDropdownState {
+        doc: Some(&doc),
+        tl: &tl,
+        locks: Default::default(),
+        camera_view_active: app.ui.timeline.camera_view_active,
+        camera_overlay_visible: app.ui.timeline.camera_overlay_visible,
+        camera_edit_on_canvas: app.ui.timeline.camera_edit_on_canvas,
+        camera_auto_key: app.ui.timeline.camera_auto_key,
+        free_preview: app.ui.timeline.camera_free_preview,
+    };
+    egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        crate::panels::timeline_camera::paint_camera_full_settings(ui, &t, &cam_state, &mut cam_rename_buf, false, &mut res);
+    });
+    app.ui.timeline.camera_rename_buf = cam_rename_buf;
     apply_camera_studio_result(app, res);
 }
 
@@ -1900,6 +1940,7 @@ fn audio_studio_track_row(
 }
 
 pub fn audio_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    app.ui.timeline.last_audio_studio_rect = Some(ui.max_rect());
     let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
         ui.weak(tl!("Open a document to use Audio Studio."));
         return;
@@ -1936,16 +1977,23 @@ pub fn audio_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 }
 
 fn camera_studio_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if ctx.data(|d| d.get_temp::<bool>(camera_studio_id()).unwrap_or(false)) {
-        ctx.data_mut(|d| d.insert_temp(camera_studio_id(), false));
-        let _ = crate::panel_docking::command(app, "window.panel.cameraStudio", &json!({}));
+    if let Some(show) = ctx.data(|d| d.get_temp::<Option<bool>>(camera_studio_id()).flatten()) {
+        ctx.data_mut(|d| d.insert_temp::<Option<bool>>(camera_studio_id(), None));
+        let _ = crate::panel_docking::command(app, "window.panel.cameraStudio", &json!({ "show": show }));
+    }
+}
+
+fn camera_settings_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if let Some(show) = ctx.data(|d| d.get_temp::<Option<bool>>(camera_settings_id()).flatten()) {
+        ctx.data_mut(|d| d.insert_temp::<Option<bool>>(camera_settings_id(), None));
+        let _ = crate::panel_docking::command(app, "window.panel.cameraSettings", &json!({ "show": show }));
     }
 }
 
 fn audio_studio_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if ctx.data(|d| d.get_temp::<bool>(audio_studio_id()).unwrap_or(false)) {
-        ctx.data_mut(|d| d.insert_temp(audio_studio_id(), false));
-        let _ = crate::panel_docking::command(app, "window.panel.audioStudio", &json!({}));
+    if let Some(show) = ctx.data(|d| d.get_temp::<Option<bool>>(audio_studio_id()).flatten()) {
+        ctx.data_mut(|d| d.insert_temp::<Option<bool>>(audio_studio_id(), None));
+        let _ = crate::panel_docking::command(app, "window.panel.audioStudio", &json!({ "show": show }));
     }
 }
 fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -3784,29 +3832,6 @@ fn marker_toolbar_buttons(
     }
 }
 
-fn render_filter_tabs(ui: &mut egui::Ui, t: &Tokens, current: TimelineFilterTab, collected: &mut TimelineFrameCollect) {
-    let (icon, cur_name) = match current {
-        TimelineFilterTab::Layers => ("layers", tl!("Layers")),
-        TimelineFilterTab::Audio => ("audio-wave", tl!("Audio")),
-        TimelineFilterTab::CameraGraph => ("scan", tl!("Camera/Graph")),
-        TimelineFilterTab::All => ("panels-top-left", tl!("All")),
-    };
-    let tip = format!("Timeline View: {cur_name} (Click to switch)");
-    let btn = compact_dropdown_button(ui, t, icon, &tip, "Timeline view mode");
-    egui::Popup::menu(&btn).id(egui::Id::unique("tl-view-mode-menu")).show(|ui| {
-        ui.set_min_width(130.0);
-        for (tab, label) in [
-            (TimelineFilterTab::Layers, tl!("Layers")),
-            (TimelineFilterTab::Audio, tl!("Audio")),
-            (TimelineFilterTab::CameraGraph, tl!("Camera/Graph")),
-            (TimelineFilterTab::All, tl!("All")),
-        ] {
-            if ui.selectable_label(current == tab, label).clicked() {
-                collected.set_filter_tab = Some(tab);
-            }
-        }
-    });
-}
 
 fn render_fps_duration_readout(ui: &mut egui::Ui, app: &PhotocraftApp, t: &Tokens, tl: &photocraft_doc::Timeline) {
     let fps_f = f64::from(tl.fps.max(1e-3));
@@ -3889,12 +3914,18 @@ fn render_timeline_contents(
                 ui.label(RichText::new(format!("{:.0}px", *pitch)).small().color(t.text_dim).monospace());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let aud_open = crate::panel_docking::checked(app, "window.panel.audioStudio").unwrap_or(false);
-                    if crate::icons::button(ui, "audio-wave", 20.0, aud_open, tl!("Audio Studio Panel (Dockable)")).clicked() {
-                        ui.ctx().data_mut(|d| d.insert_temp(audio_studio_id(), true));
+                    let aud_resp = crate::icons::button(ui, "audio-wave", 20.0, aud_open, tl!("Audio Studio (Left-click: Open/Focus | Right-click: Close)"));
+                    if aud_resp.clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(audio_studio_id(), Some(true)));
+                    } else if aud_resp.secondary_clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(audio_studio_id(), Some(false)));
                     }
                     let cam_open = crate::panel_docking::checked(app, "window.panel.cameraStudio").unwrap_or(false);
-                    if crate::icons::button(ui, "scan", 20.0, cam_open, tl!("Camera & Graph Studio Panel (Dockable)")).clicked() {
-                        ui.ctx().data_mut(|d| d.insert_temp(camera_studio_id(), true));
+                    let cam_resp = crate::icons::button(ui, "scan", 20.0, cam_open, tl!("Camera & Graph Studio (Left-click: Open/Focus | Right-click: Close)"));
+                    if cam_resp.clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(camera_studio_id(), Some(true)));
+                    } else if cam_resp.secondary_clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(camera_studio_id(), Some(false)));
                     }
                 });
             });
@@ -4061,13 +4092,11 @@ fn render_timeline_contents(
                         if crate::widgets::secondary_button(ui, tl!("Scene Settings"), 0.0).clicked() {
                             collected.scene_open = true;
                         }
-                        render_filter_tabs(ui, t, app.ui.timeline.filter_tab, collected);
                         if ui.available_width() > 260.0 {
                             render_fps_duration_readout(ui, app, t, tl);
                         }
                     });
                 } else {
-                    render_filter_tabs(ui, t, app.ui.timeline.filter_tab, collected);
                     if crate::widgets::secondary_button(ui, tl!("Scene Settings"), 0.0).clicked() {
                         collected.scene_open = true;
                     }
@@ -5199,7 +5228,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
 
-    if !app.ui.timeline.docked_bottom && !drew_docked {
+    if app.ui.docking.is_none() && !app.ui.timeline.docked_bottom && !drew_docked {
         let locked = app.session.prefs().workspace_locked;
         update_float_resize(ctx, app, locked);
         let float_w = app.ui.timeline.float_size[0].clamp(FLOAT_MIN_W, FLOAT_MAX_W);
@@ -5466,6 +5495,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     light_table_window(app, ctx);
     camera_studio_window(app, ctx);
+    camera_settings_window(app, ctx);
     audio_studio_window(app, ctx);
     pending_audio_drop_window(app, ctx);
     let mut marker_out = crate::panels::timeline_audio::AudioMenuResult::default();
@@ -6675,28 +6705,16 @@ mod tests {
     }
 
     #[test]
-    fn filter_tabs_switch_and_pin_active_drawing_layer_in_audio_and_camera_tabs() {
+    fn timeline_defaults_to_all_and_shows_duration_readout() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.run("file.new", json!({"width": 24, "height": 24})).unwrap();
         app.run("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
         app.run("layer.new.layer", json!({"name": "Hero"})).unwrap();
 
-        let mut h = harness(app);
-        assert!(h.query_by_label("24f @ 24fps = 1.00s").is_some(), "shows frame count, fps, and seconds duration");
-
-        h.get_by_label("Timeline tab Audio").click();
-        h.run_steps(2);
-        assert_eq!(h.state().ui.timeline.filter_tab, TimelineFilterTab::Audio);
-        assert!(h.query_by_label("Toggle visibility Hero").is_some(), "active drawing layer stays pinned in Audio tab");
-
-        h.get_by_label("Timeline tab Camera/Graph").click();
-        h.run_steps(2);
-        assert_eq!(h.state().ui.timeline.filter_tab, TimelineFilterTab::CameraGraph);
-        assert!(h.query_by_label("Toggle visibility Hero").is_some(), "active drawing layer stays pinned in Camera/Graph tab");
-
-        h.get_by_label("Timeline tab All").click();
-        h.run_steps(2);
+        let h = harness(app);
         assert_eq!(h.state().ui.timeline.filter_tab, TimelineFilterTab::All);
+        assert!(h.query_by_label("24f @ 24fps = 1.00s").is_some(), "shows frame count, fps, and seconds duration");
+        assert!(h.query_by_label("Timeline view mode").is_some(), "shows stack/single-row view mode selector");
     }
 
     #[test]

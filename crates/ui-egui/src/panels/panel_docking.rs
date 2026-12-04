@@ -43,6 +43,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("brushes", "Brushes", Group::Brushes),
     ("timeline", "Timeline", Group::Timeline),
     ("cameraStudio", "Camera & Graph", Group::CameraStudio),
+    ("cameraSettings", "Camera Settings", Group::CameraSettings),
     ("audioStudio", "Audio Studio", Group::AudioStudio),
 ];
 
@@ -534,7 +535,7 @@ pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Opti
         return Some(group_command(app, params));
     }
     if let Some(panel) = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")).and_then(normalize) {
-        if app.ui.docking.is_none() && !matches!(panel, "brushes" | "timeline" | "cameraStudio" | "audioStudio") {
+        if app.ui.docking.is_none() && !matches!(panel, "brushes" | "timeline" | "cameraStudio" | "cameraSettings" | "audioStudio") {
             return None;
         }
         let layout = app.ui.docking.as_ref().map(|workspace| &workspace.layout);
@@ -1498,6 +1499,7 @@ pub(crate) fn prepare_legacy_update(
                 Group::Brushes => tabs.brushes,
                 Group::Timeline => tabs.timeline,
                 Group::CameraStudio => tabs.camera_studio,
+                Group::CameraSettings => tabs.camera_settings,
                 Group::AudioStudio => tabs.audio_studio,
             };
             let id = group.tabs(pro).get(index).and_then(|label| normalize(label)).ok_or("dockTabs index is outside the panel group")?;
