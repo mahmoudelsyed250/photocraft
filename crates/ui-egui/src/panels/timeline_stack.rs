@@ -1317,40 +1317,86 @@ fn handle_stack_wheel(
     ui: &mut egui::Ui,
     outer_rect: Rect,
     ruler_rect: Rect,
+    body_rect: Rect,
     grid_w: f32,
+    body_h: f32,
     len: usize,
+    total_tracks_h: f32,
     pitch: &mut f32,
     stack_scroll: egui::Vec2,
-    scroll_horiz_default: bool,
-) -> Option<f32> {
+    allow_vertical: bool,
+) -> (Option<f32>, Option<f32>) {
     if consume_ctrl_wheel_zoom(ui, outer_rect, pitch) {
-        return None;
+        return (None, None);
     }
-    if !ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| outer_rect.contains(pos))) {
-        return None;
+    let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
+        return (None, None);
+    };
+    if !outer_rect.contains(pos) {
+        return (None, None);
     }
-    let shift = ui.input(|i| i.modifiers.shift);
-    let over_ruler = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| ruler_rect.contains(pos)));
-    if !shift && !over_ruler && !scroll_horiz_default {
-        return None;
+    let shift_or_alt = ui.input(|i| i.modifiers.shift || i.modifiers.alt);
+    let over_ruler = ruler_rect.contains(pos);
+    let over_body = body_rect.contains(pos);
+
+    if shift_or_alt || over_ruler {
+        let wheel = ui.input_mut(|i| {
+            let mut total = 0.0f32;
+            for ev in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                    let scale = match unit {
+                        egui::MouseWheelUnit::Line => 120.0,
+                        egui::MouseWheelUnit::Page => 480.0,
+                        egui::MouseWheelUnit::Point => 2.5,
+                    };
+                    total += (delta.y + delta.x) * scale;
+                }
+            }
+            if total.abs() > 0.0 {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            }
+            total
+        });
+        if wheel.abs() > 0.0 {
+            let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
+            return (Some((stack_scroll.x - wheel).clamp(0.0, max_sx)), None);
+        }
+        return (None, None);
     }
-    let wheel = ui.input_mut(|i| {
-        let mut total = 0.0f32;
+
+    if !allow_vertical || !over_body {
+        return (None, None);
+    }
+
+    let (wx, wy) = ui.input_mut(|i| {
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
         for ev in &i.events {
-            if let egui::Event::MouseWheel { delta, .. } = ev {
-                total += delta.y + delta.x;
+            if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                let scale_x = match unit {
+                    egui::MouseWheelUnit::Line => 120.0,
+                    egui::MouseWheelUnit::Page => 480.0,
+                    egui::MouseWheelUnit::Point => 2.5,
+                };
+                let scale_y = match unit {
+                    egui::MouseWheelUnit::Line => 48.0,
+                    egui::MouseWheelUnit::Page => body_h.max(120.0),
+                    egui::MouseWheelUnit::Point => 1.5,
+                };
+                dx += delta.x * scale_x;
+                dy += delta.y * scale_y;
             }
         }
-        if total.abs() > 0.0 {
+        if dx.abs() > 0.0 || dy.abs() > 0.0 {
             i.smooth_scroll_delta = egui::Vec2::ZERO;
         }
-        total
+        (dx, dy)
     });
-    if (shift || over_ruler || scroll_horiz_default) && wheel.abs() > 0.0 {
-        let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
-        return Some((stack_scroll.x - wheel).clamp(0.0, max_sx));
-    }
-    None
+    let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
+    let max_sy = (total_tracks_h - body_h).max(0.0);
+    let hx = (wx.abs() > 0.0).then(|| (stack_scroll.x - wx).clamp(0.0, max_sx));
+    let vy = (wy.abs() > 0.0).then(|| (stack_scroll.y - wy).clamp(0.0, max_sy));
+    (hx, vy)
 }
 
 fn render_stack_corner(ui: &mut egui::Ui, t: &Tokens, corner_rect: Rect, names_collapsed: bool, count: usize, out: &mut StripActions) {
@@ -1836,22 +1882,23 @@ pub(crate) fn multi_track_stack_view(
     } else {
         visible_audio_tracks.len() as f32 * AUDIO_ROW_H + if show_new_audio_drop { AUDIO_DROP_ZONE_H } else { 0.0 }
     };
-    let scroll_len = if !visible_audio_tracks.is_empty() {
-        audio_scroll_frames(len, doc.audio.as_ref(), tl.fps)
-    } else {
-        len
-    };
+    let scroll_len = audio_scroll_frames(len, doc.audio.as_ref(), tl.fps);
 
     let row_count = rows.len().max(1);
     let avail = ui.available_size();
-    let body_min_h = if filter_tab == TimelineFilterTab::CameraGraph {
+    let is_cam_graph = filter_tab == TimelineFilterTab::CameraGraph;
+    let tracks_above_layers_h = if is_cam_graph { 0.0 } else { cam_h + cuts_h + audio_h };
+    let layers_h = if show_layer_rows { row_count as f32 * ROW_H } else { 0.0 };
+    let total_tracks_h = if is_cam_graph {
         168.0
-    } else if show_layer_rows {
-        ROW_H * 1.5
     } else {
-        14.0
+        (tracks_above_layers_h + layers_h).max(ROW_H)
     };
-    let min_h = RULER_H + pinned_h + cam_h + cuts_h + audio_h + body_min_h;
+    let min_h = if is_cam_graph {
+        RULER_H + pinned_h + cam_h + cuts_h + audio_h + 168.0
+    } else {
+        RULER_H + pinned_h + ROW_H
+    };
     let alloc_h = avail.y.max(min_h);
     let (outer_rect, _) = ui.allocate_exact_size(vec2(avail.x.max(220.0), alloc_h), Sense::hover());
 
@@ -1867,19 +1914,29 @@ pub(crate) fn multi_track_stack_view(
         pos2(outer_rect.left() + header_w, outer_rect.top() + RULER_H),
         vec2((outer_rect.width() - header_w).max(1.0), pinned_h),
     );
-    let cam_top = outer_rect.top() + RULER_H + pinned_h;
-    let cam_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cam_top), vec2(header_w, cam_h));
-    let cam_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cam_top), vec2((outer_rect.width() - header_w).max(1.0), cam_h));
-    let cuts_top = cam_top + cam_h;
-    let cuts_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cuts_top), vec2(header_w, cuts_h));
-    let cuts_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cuts_top), vec2((outer_rect.width() - header_w).max(1.0), cuts_h));
-    let aud_top = cuts_top + cuts_h;
-    let body_top = aud_top + audio_h;
+    let body_top = if is_cam_graph {
+        outer_rect.top() + RULER_H + pinned_h + cam_h + cuts_h + audio_h
+    } else {
+        outer_rect.top() + RULER_H + pinned_h
+    };
+    let body_rect = Rect::from_min_max(pos2(outer_rect.left(), body_top), outer_rect.max);
     let left_rect = Rect::from_min_max(pos2(outer_rect.left(), body_top), pos2(outer_rect.left() + header_w, outer_rect.bottom()));
     let grid_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, body_top), outer_rect.max);
     *last_strip_rect = Some(outer_rect);
 
-    let horiz_override = handle_stack_wheel(ui, outer_rect, ruler_rect, grid_rect.width(), scroll_len, pitch, *stack_scroll, filter_tab == TimelineFilterTab::Audio);
+    let (horiz_override, vert_override) = handle_stack_wheel(
+        ui,
+        outer_rect,
+        ruler_rect,
+        body_rect,
+        grid_rect.width(),
+        grid_rect.height(),
+        scroll_len,
+        total_tracks_h,
+        pitch,
+        *stack_scroll,
+        !is_cam_graph,
+    );
     let p = *pitch;
     let mut visible_rows = (0usize, row_count - 1);
     let mut visible_frames = (0usize, (len - 1).min(64));
@@ -1891,17 +1948,20 @@ pub(crate) fn multi_track_stack_view(
     };
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
-        let mut area = egui::ScrollArea::both().id_salt("timeline-stack-grid").auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::both().id_salt("timeline-stack-grid").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).auto_shrink([false, false]);
         if let Some(hx) = horiz_override {
             area = area.horizontal_scroll_offset(hx);
+        }
+        if let Some(vy) = vert_override {
+            area = area.vertical_scroll_offset(vy);
         }
         let scroll_out = area.show(ui, |ui| {
             let vis = ui.clip_rect();
             let content_w = (scroll_len as f32 * p).max(grid_rect.width().max(1.0));
-            let content_h = if show_layer_rows {
-                (row_count as f32 * ROW_H).max(grid_rect.height().max(ROW_H))
-            } else {
+            let content_h = if is_cam_graph {
                 grid_rect.height().max(12.0)
+            } else {
+                total_tracks_h.max(grid_rect.height().max(ROW_H))
             };
             let (canvas_rect, _) = ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
             out.strip_content_x0 = Some(canvas_rect.left());
@@ -1934,10 +1994,11 @@ pub(crate) fn multi_track_stack_view(
                 return;
             }
 
+            let layers_canvas_rect = Rect::from_min_max(pos2(canvas_rect.left(), canvas_rect.top() + tracks_above_layers_h), canvas_rect.max);
             let (first_row, last_row) = if clipped.height() > 0.0 {
                 (
-                    (((clipped.top() - canvas_rect.top()) / ROW_H).floor().max(0.0) as usize).min(row_count - 1),
-                    (((clipped.bottom() - canvas_rect.top()) / ROW_H).ceil().max(0.0) as usize).min(row_count - 1),
+                    (((clipped.top() - layers_canvas_rect.top()) / ROW_H).floor().max(0.0) as usize).min(row_count - 1),
+                    (((clipped.bottom() - layers_canvas_rect.top()) / ROW_H).ceil().max(0.0) as usize).min(row_count - 1),
                 )
             } else {
                 (0, (row_count - 1).min(16))
@@ -1949,7 +2010,7 @@ pub(crate) fn multi_track_stack_view(
                 doc,
                 tl,
                 &rows,
-                canvas_rect,
+                layers_canvas_rect,
                 content_w,
                 p,
                 len,
@@ -2002,22 +2063,85 @@ pub(crate) fn multi_track_stack_view(
             out,
         );
     }
-    if show_camera {
-        render_camera_section(ui, t, doc, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, cam_ui, out);
-    }
-    if show_cuts {
-        let mut cuts_res = CameraMenuResult::default();
-        let active_cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
-        ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_left_rect), |ui| {
-            paint_camera_cuts_stack_header(ui, t, cuts_left_rect, active_cam, cur, names_collapsed, &mut cuts_res);
+    if show_layer_rows {
+        let left_clip = left_rect.intersect(ui.clip_rect());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+            ui.set_clip_rect(left_clip);
+            render_sticky_left_headers(
+                ui,
+                app,
+                t,
+                left_rect,
+                scroll_now.y - tracks_above_layers_h,
+                &rows,
+                visible_rows.0,
+                visible_rows.1,
+                st.active_layer,
+                cur,
+                names_collapsed,
+                selection,
+                stack_col,
+                out,
+            );
         });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_track_rect), |ui| {
-            let content_x0 = cuts_track_rect.left() - scroll_now.x;
-            paint_camera_cuts_track_row(ui, t, doc, cuts_track_rect, content_x0, p, len, cur, &mut cuts_res);
-        });
-        out.merge_camera(cuts_res);
     }
-    if filter_tab == TimelineFilterTab::CameraGraph {
+
+    let cam_top = if is_cam_graph { outer_rect.top() + RULER_H + pinned_h } else { body_top - scroll_now.y };
+    let cam_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cam_top), vec2(header_w, cam_h));
+    let cam_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cam_top), vec2((outer_rect.width() - header_w).max(1.0), cam_h));
+    let cuts_top = cam_top + cam_h;
+    let cuts_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cuts_top), vec2(header_w, cuts_h));
+    let cuts_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cuts_top), vec2((outer_rect.width() - header_w).max(1.0), cuts_h));
+    let aud_top = cuts_top + cuts_h;
+    let tracks_clip = if is_cam_graph { outer_rect } else { body_rect };
+    let tracks_clip_rect = tracks_clip.intersect(ui.clip_rect());
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(tracks_clip), |ui| {
+        ui.set_clip_rect(tracks_clip_rect);
+        if show_camera {
+            render_camera_section(ui, t, doc, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, cam_ui, out);
+        }
+        if show_cuts {
+            let mut cuts_res = CameraMenuResult::default();
+            let active_cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_left_rect), |ui| {
+                ui.set_clip_rect(cuts_left_rect.intersect(tracks_clip_rect));
+                paint_camera_cuts_stack_header(ui, t, cuts_left_rect, active_cam, cur, names_collapsed, &mut cuts_res);
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_track_rect), |ui| {
+                ui.set_clip_rect(cuts_track_rect.intersect(tracks_clip_rect));
+                let content_x0 = cuts_track_rect.left() - scroll_now.x;
+                paint_camera_cuts_track_row(ui, t, doc, cuts_track_rect, content_x0, p, len, cur, &mut cuts_res);
+            });
+            out.merge_camera(cuts_res);
+        }
+        if show_audio_empty || !visible_audio_tracks.is_empty() {
+            render_audio_tracks_section(
+                ui,
+                t,
+                tl,
+                doc.audio.as_ref(),
+                &visible_audio_tracks,
+                header_w,
+                outer_rect,
+                aud_top,
+                scroll_now.x,
+                p,
+                scroll_len,
+                cur,
+                visible_frames,
+                names_collapsed,
+                audio_ui,
+                selection,
+                out,
+            );
+        } else {
+            audio_ui.track_rects.clear();
+            audio_ui.new_track_drop_rect = None;
+        }
+    });
+
+    if is_cam_graph {
         let cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
         let mut graph_res = CameraMenuResult::default();
         crate::panels::timeline_camera_graph::paint_camera_graph_editor(
@@ -2038,50 +2162,6 @@ pub(crate) fn multi_track_stack_view(
             &mut graph_res,
         );
         out.merge_camera(graph_res);
-    }
-    if show_audio_empty || !visible_audio_tracks.is_empty() {
-        render_audio_tracks_section(
-            ui,
-            t,
-            tl,
-            doc.audio.as_ref(),
-            &visible_audio_tracks,
-            header_w,
-            outer_rect,
-            aud_top,
-            scroll_now.x,
-            p,
-            scroll_len,
-            cur,
-            visible_frames,
-            names_collapsed,
-            audio_ui,
-            selection,
-            out,
-        );
-    } else {
-        audio_ui.track_rects.clear();
-        audio_ui.new_track_drop_rect = None;
-    }
-    if show_layer_rows {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-            render_sticky_left_headers(
-                ui,
-                app,
-                t,
-                left_rect,
-                scroll_now.y,
-                &rows,
-                visible_rows.0,
-                visible_rows.1,
-                st.active_layer,
-                cur,
-                names_collapsed,
-                selection,
-                stack_col,
-                out,
-            );
-        });
     }
 
     if let Some(target) = scrub_target

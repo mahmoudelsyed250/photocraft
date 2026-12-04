@@ -81,6 +81,10 @@ pub struct Panels {
     pub brushes: bool,
     #[serde(default)]
     pub timeline: bool,
+    #[serde(default)]
+    pub camera_studio: bool,
+    #[serde(default)]
+    pub audio_studio: bool,
     /// Window › Character / Paragraph: the Character | Paragraph dock group (#150).
     #[serde(default)]
     pub character: bool,
@@ -149,6 +153,8 @@ impl Default for Panels {
             brush_settings: false,
             brushes: false,
             timeline: false,
+            camera_studio: false,
+            audio_studio: false,
             character: false,
             toolbar_double: false,
             toolbar_side: ToolbarSide::Start,

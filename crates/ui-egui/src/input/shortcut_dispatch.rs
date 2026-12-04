@@ -240,6 +240,28 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
     if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
         return false;
     }
+    if !editing && focus != Focus::Text && timeline_has_focus(app, ctx) {
+        let dir = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Key { key: Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any() => Some(-1_isize),
+                egui::Event::Key { key: Key::ArrowDown, pressed: true, modifiers, .. } if !modifiers.any() => Some(1_isize),
+                _ => None,
+            })
+        });
+        if let Some(step) = dir {
+            let next_id = app.session.active().and_then(|st| {
+                let list: Vec<u64> = st.doc.walk().into_iter().filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id.0)).collect();
+                if list.is_empty() { return None; }
+                let cur_idx = st.active_layer.and_then(|al| list.iter().position(|&id| id == al.0)).unwrap_or(0);
+                let target = (cur_idx as isize + step).clamp(0, (list.len() - 1) as isize) as usize;
+                list.get(target).copied()
+            });
+            if let Some(lid) = next_id {
+                let _ = crate::menus::invoke(app, ctx, "layer.select", json!({ "layer": lid }));
+                return true;
+            }
+        }
+    }
     const TEXT_OWNED: [&str; 6] = ["edit.copy", "edit.cut", "edit.paste", "edit.copyMerged", "select.all", "edit.pasteSpecial.pasteInPlace"];
     let raw_table: Vec<(String, KeyboardShortcut)> =
         bindings(app).into_iter().filter(|(id, sc)| focus.allows(sc) && !(editing && TEXT_OWNED.contains(&id.as_str()))).collect();
@@ -541,7 +563,7 @@ pub(crate) fn has_selected_audio_clips(app: &PhotocraftApp) -> bool {
 
 /// PR #13: Routes Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+Shift+V / Delete contextually from TimelineSelection.
 fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, shift: bool) -> bool {
-    if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear") {
+    if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear" | "select.all") {
         return false;
     }
     if has_selected_audio_clips(app) && Focus::of(ctx) != Focus::Text {
@@ -551,6 +573,31 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
         return false;
     }
     use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
+    if id == "select.all" {
+        let Some(st) = app.session.active() else { return false };
+        let Some(tl) = st.doc.timeline.as_ref() else { return false };
+        if app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+            || matches!(app.ui.timeline.selection, TimelineSelection::Audio { .. })
+        {
+            if let Some(audio) = st.doc.audio.as_ref() {
+                let all_clips: Vec<_> = audio.tracks.iter().filter(|t| t.visible).flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+                if !all_clips.is_empty() {
+                    app.ui.timeline.selection.set_audio_clips(all_clips, 0, tl.duration.saturating_sub(1));
+                }
+            }
+            return true;
+        }
+        let max_f = tl.duration.saturating_sub(1);
+        let layers: Vec<_> = if app.ui.timeline.view_mode != crate::timeline_ui::TimelineViewMode::SingleRow {
+            st.doc.walk().into_iter().filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id)).collect()
+        } else {
+            st.active_layer.into_iter().collect()
+        };
+        if !layers.is_empty() {
+            app.ui.timeline.selection.set_drawing_range(&layers, 0, max_f);
+        }
+        return true;
+    }
     match app.ui.timeline.selection.clone() {
         TimelineSelection::Audio { .. } => dispatch_audio_timeline_shortcut(app, ctx, id, shift),
         TimelineSelection::Camera(frames) => {

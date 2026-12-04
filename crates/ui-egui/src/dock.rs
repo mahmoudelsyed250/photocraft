@@ -39,6 +39,8 @@ pub enum Group {
     Brushes,
     /// Animation Timeline (not in default Essentials dock).
     Timeline,
+    CameraStudio,
+    AudioStudio,
 }
 
 impl Group {
@@ -55,6 +57,8 @@ impl Group {
             Group::Layers => "layers",
             Group::Brushes => "brushes",
             Group::Timeline => "timeline",
+            Group::CameraStudio => "cameraStudio",
+            Group::AudioStudio => "audioStudio",
         }
     }
 
@@ -70,6 +74,8 @@ impl Group {
             Group::Layers => 320.0,
             Group::Brushes => 200.0,
             Group::Timeline => 240.0,
+            Group::CameraStudio => 340.0,
+            Group::AudioStudio => 220.0,
         }
     }
 
@@ -85,6 +91,8 @@ impl Group {
             Group::Layers => 200.0,
             Group::Brushes => 150.0,
             Group::Timeline => 160.0,
+            Group::CameraStudio => 220.0,
+            Group::AudioStudio => 160.0,
         }
     }
 
@@ -104,6 +112,8 @@ impl Group {
             Group::Layers => 140.0,
             Group::Brushes => 100.0,
             Group::Timeline => 120.0,
+            Group::CameraStudio => 180.0,
+            Group::AudioStudio => 140.0,
             _ => 80.0,
         }
     }
@@ -120,6 +130,8 @@ impl Group {
             Group::Layers => &["Layers", "Channels", "Paths"],
             Group::Brushes => &["Brushes"],
             Group::Timeline => &["Timeline"],
+            Group::CameraStudio => &["Camera & Graph"],
+            Group::AudioStudio => &["Audio Studio"],
         }
     }
 
@@ -129,7 +141,7 @@ impl Group {
     /// areas shared the wheel, and where the outer content overflowed by one physical pixel (at
     /// 125 % scaling for some window heights) the footer and list moved a pixel as you scrolled (#6238).
     pub fn scrolls_itself(self, tab: usize) -> bool {
-        matches!((self, tab), (Group::Layers, 0..=2) | (Group::History, 0) | (Group::History, 1) | (Group::Navigator, 0) | (Group::Timeline, _))
+        matches!((self, tab), (Group::Layers, 0..=2) | (Group::History, 0) | (Group::History, 1) | (Group::Navigator, 0) | (Group::Timeline, _) | (Group::CameraStudio, _) | (Group::AudioStudio, _))
     }
 
     pub(crate) fn tab_mut(self, tabs: &mut DockTabs) -> &mut usize {
@@ -142,11 +154,15 @@ impl Group {
             Group::Layers => &mut tabs.layers,
             Group::Brushes => &mut tabs.brushes,
             Group::Timeline => &mut tabs.timeline,
+            Group::CameraStudio => &mut tabs.camera_studio,
+            Group::AudioStudio => &mut tabs.audio_studio,
         }
     }
 
     /// The group for a `panels` / `dockTabs` key ("color", "properties", …).
     pub fn from_key(key: &str) -> Option<Group> {
+        if key == "cameraStudio" { return Some(Group::CameraStudio); }
+        if key == "audioStudio" { return Some(Group::AudioStudio); }
         if key == "timeline" {
             return Some(Group::Timeline);
         }
@@ -163,6 +179,8 @@ impl Group {
             Group::Layers => panels.layers,
             Group::Brushes => panels.brushes,
             Group::Timeline => panels.timeline,
+            Group::CameraStudio => panels.camera_studio,
+            Group::AudioStudio => panels.audio_studio,
         }
     }
 
@@ -176,6 +194,8 @@ impl Group {
             Group::Layers => &mut panels.layers,
             Group::Brushes => &mut panels.brushes,
             Group::Timeline => &mut panels.timeline,
+            Group::CameraStudio => &mut panels.camera_studio,
+            Group::AudioStudio => &mut panels.audio_studio,
         }
     }
 }

@@ -629,42 +629,58 @@ pub(crate) fn camera_toolbar_dropdown(
 
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(310.0);
-        let Some(cam) = cam_opt else {
-            if ui.button(tl!("Add 2D Camera Track")).clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.enable", json!({ "enabled": true })));
+        paint_camera_full_settings(ui, t, state, rename_buf, true, res);
+    });
+}
+
+pub(crate) fn paint_camera_full_settings(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    state: &CameraDropdownState<'_>,
+    rename_buf: &mut Option<(u64, String)>,
+    close_on_action: bool,
+    res: &mut CameraMenuResult,
+) {
+    let cam_opt = state.doc.and_then(crate::canvas::camera_overlay::active_camera_for_edit).or(state.tl.camera.as_ref());
+    let Some(cam) = cam_opt else {
+        if ui.button(tl!("Add 2D Camera Track")).clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.enable", json!({ "enabled": true })));
+            if close_on_action {
                 ui.close();
             }
-            ui.weak(tl!("Animate camera pan, zoom, and rotation."));
-            return;
-        };
-        let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
-        egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
-            paint_camera_rig_switcher(ui, t, state.doc, cam, cur, rename_buf, false, res);
-            paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
+        }
+        ui.weak(tl!("Animate camera pan, zoom, and rotation."));
+        return;
+    };
+    let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
+    egui::ScrollArea::vertical().id_salt(("cam-full-settings", close_on_action)).max_height(460.0).show(ui, |ui| {
+        paint_camera_rig_switcher(ui, t, state.doc, cam, cur, rename_buf, false, res);
+        paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
+        ui.separator();
+        camera_mode_toggles(ui, cam, state, res);
+        ui.separator();
+        camera_pose_controls(ui, t, cam, cur, state, res);
+        ui.separator();
+        ui.collapsing("Shake (Handheld & Impact)", |ui| {
+            camera_handheld_shake_controls(ui, t, cam, res);
             ui.separator();
-            camera_mode_toggles(ui, cam, state, res);
-            ui.separator();
-            camera_pose_controls(ui, t, cam, cur, state, res);
-            ui.separator();
-            ui.collapsing("Shake (Handheld & Impact)", |ui| {
-                camera_handheld_shake_controls(ui, t, cam, res);
-                ui.separator();
-                camera_impact_shake_controls(ui, t, cam, cur, res);
-            });
-            ui.separator();
-            camera_aspect_controls(ui, t, cam, res);
-            ui.separator();
-            camera_guides_controls(ui, t, cam, res);
-            ui.separator();
-            camera_motion_blur_controls(ui, t, cam, res);
-            ui.separator();
-            if ui.button(tl!("Remove Camera Track")).clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.remove", json!({ "cameraId": cam.id.0 })));
-                ui.close();
-            }
+            camera_impact_shake_controls(ui, t, cam, cur, res);
         });
+        ui.separator();
+        camera_aspect_controls(ui, t, cam, res);
+        ui.separator();
+        camera_guides_controls(ui, t, cam, res);
+        ui.separator();
+        camera_motion_blur_controls(ui, t, cam, res);
+        ui.separator();
+        if ui.button(tl!("Remove Camera Track")).clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.remove", json!({ "cameraId": cam.id.0 })));
+            if close_on_action {
+                ui.close();
+            }
+        }
     });
 }
 
