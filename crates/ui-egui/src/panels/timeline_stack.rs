@@ -1113,6 +1113,25 @@ fn handle_stack_cell_drag(
             } else {
                 selection.set_drawing_range(&layers, lo, hi);
             }
+        } else if let Some(StripDrag::MoveSelection { grab_layer, grab_frame, delta, target_layer }) = strip_drag {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())).unwrap_or(cell_rect.center());
+            let hovered_f = (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+            let min_f = selection.frame_bounds().map_or(*grab_frame, |(lo, _)| lo);
+            let raw = hovered_f as i32 - *grab_frame as i32;
+            *delta = raw.max(-(min_f as i32));
+            let hovered_r = (((pos.y - canvas_top) / ROW_H).floor() as isize).clamp(0, (rows.len().saturating_sub(1)) as isize) as usize;
+            let single_layer = match selection {
+                TimelineSelection::Drawing(m) => m.len() <= 1,
+                _ => true,
+            };
+            *target_layer = if single_layer {
+                rows.get(hovered_r)
+                    .filter(|r| r.is_video && !r.is_group && r.id != *grab_layer)
+                    .map(|r| r.id)
+            } else {
+                None
+            };
         } else {
             update_cell_drag(ui, cell_rect, row_rect, p, len, row.id, selection, drag_base.as_ref(), strip_drag, scrub_target);
         }
@@ -1137,11 +1156,29 @@ fn handle_stack_cell_drag(
                     out.stop = true;
                     out.actions.push(("animation.cel.stretch", json!({ "frame": head, "delta": delta, "clearOnly": clear_only, "linked": link_tracks })));
                 }
-                StripDrag::MoveSelection { delta, .. } if delta != 0 => {
+                StripDrag::MoveSelection { grab_layer, delta, target_layer, .. }
+                    if delta != 0 || target_layer.is_some_and(|tl_id| tl_id != grab_layer) =>
+                {
                     out.stop = true;
+                    let mode = if ui.input(|i| i.modifiers.alt) { "swap" } else { "insert" };
                     let targets = selection_targets_value(selection, Some(row.id), at);
-                    shift_selection_frames(selection, delta);
-                    out.actions.push(("animation.range.move", json!({ "targets": targets, "delta": delta })));
+                    let mut payload = json!({ "targets": targets, "delta": delta, "mode": mode });
+                    if let Some(dst_id) = target_layer.filter(|&id| id != grab_layer) {
+                        payload["targetLayer"] = json!(dst_id.0);
+                        let new_frames: Vec<usize> = selection
+                            .layer_frames(grab_layer)
+                            .map(|fs| fs.iter().map(|&f| (f as i32 + delta).max(0) as usize).collect())
+                            .unwrap_or_else(|| vec![(at as i32 + delta).max(0) as usize]);
+                        selection.clear();
+                        for nf in new_frames {
+                            selection.add_drawing_range(&[dst_id], nf, nf);
+                        }
+                        out.actions.push(("animation.range.move", payload));
+                        out.actions.push(("layer.select", json!({ "layer": dst_id.0 })));
+                    } else {
+                        shift_selection_frames(selection, delta);
+                        out.actions.push(("animation.range.move", payload));
+                    }
                 }
                 _ => {}
             }
@@ -1801,12 +1838,22 @@ fn render_stack_grid_rows(
         let rows_bottom = (canvas_rect.top() + row_count as f32 * ROW_H).min(canvas_rect.bottom());
         ui.painter().line_segment([pos2(ph_x, canvas_rect.top()), pos2(ph_x, rows_bottom)], Stroke::new(1.5, playhead_color(t)));
     }
-    if let Some(StripDrag::MoveSelection { delta, .. }) = *strip_drag {
-        for r_idx in first_row..=last_row {
-            let Some(row) = rows.get(r_idx) else { continue };
-            let Some(row_frames) = selection.layer_frames(row.id) else { continue };
-            let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + r_idx as f32 * ROW_H), vec2(content_w, ROW_H));
-            paint_move_ghosts(ui.painter(), t, canvas_rect.left(), [row_rect.top() + 1.5, row_rect.bottom() - 1.5], p, row_frames, delta);
+    if let Some(StripDrag::MoveSelection { grab_layer, delta, target_layer, .. }) = *strip_drag {
+        if let Some(dst_id) = target_layer.filter(|&id| id != grab_layer) {
+            if let Some(src_frames) = selection.layer_frames(grab_layer)
+                && let Some(dst_idx) = rows.iter().position(|r| r.id == dst_id)
+                && (first_row..=last_row).contains(&dst_idx)
+            {
+                let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + dst_idx as f32 * ROW_H), vec2(content_w, ROW_H));
+                paint_move_ghosts(ui.painter(), t, canvas_rect.left(), [row_rect.top() + 1.5, row_rect.bottom() - 1.5], p, src_frames, delta);
+            }
+        } else {
+            for r_idx in first_row..=last_row {
+                let Some(row) = rows.get(r_idx) else { continue };
+                let Some(row_frames) = selection.layer_frames(row.id) else { continue };
+                let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + r_idx as f32 * ROW_H), vec2(content_w, ROW_H));
+                paint_move_ghosts(ui.painter(), t, canvas_rect.left(), [row_rect.top() + 1.5, row_rect.bottom() - 1.5], p, row_frames, delta);
+            }
         }
     }
 }

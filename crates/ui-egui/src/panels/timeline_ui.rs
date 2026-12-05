@@ -191,7 +191,7 @@ pub enum StripDrag {
     Scrub,
     Stretch { head: usize, start_x: f32, delta: i32 },
     RangeSelect { anchor_layer: LayerId, anchor_frame: usize, additive: bool },
-    MoveSelection { grab_frame: usize, delta: i32 },
+    MoveSelection { grab_layer: LayerId, grab_frame: usize, delta: i32, target_layer: Option<LayerId> },
 }
 
 /// Anchor cell `(layer, frame)` for Shift+Click / Ctrl+Shift+Click range selection.
@@ -1783,7 +1783,7 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, res: crate::panels::timel
 }
 
 pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    app.ui.timeline.last_camera_studio_rect = Some(ui.max_rect());
+    app.ui.timeline.last_camera_studio_rect = Some(ui.clip_rect());
     let Some((doc, tl)) = app.session.active().and_then(|st| st.doc.timeline.clone().map(|t| (st.doc.clone(), t))) else {
         ui.weak(tl!("Create a timeline to use Camera & Graph Studio."));
         return;
@@ -1940,7 +1940,7 @@ fn audio_studio_track_row(
 }
 
 pub fn audio_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    app.ui.timeline.last_audio_studio_rect = Some(ui.max_rect());
+    app.ui.timeline.last_audio_studio_rect = Some(ui.clip_rect());
     let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
         ui.weak(tl!("Open a document to use Audio Studio."));
         return;
@@ -2480,7 +2480,7 @@ pub(crate) fn start_cell_drag(
             selection.set_single_drawing(layer_id, at);
             *selection_anchor = Some(SelectionAnchor { layer: layer_id, frame: at });
         }
-        *strip_drag = Some(StripDrag::MoveSelection { grab_frame: at, delta: 0 });
+        *strip_drag = Some(StripDrag::MoveSelection { grab_layer: layer_id, grab_frame: at, delta: 0, target_layer: None });
     } else {
         *strip_drag = Some(StripDrag::Scrub);
     }
@@ -2519,7 +2519,7 @@ pub(crate) fn update_cell_drag(
                 selection.set_drawing_range(&[layer_id], lo, hi);
             }
         }
-        Some(StripDrag::MoveSelection { grab_frame, delta }) => {
+        Some(StripDrag::MoveSelection { grab_frame, delta, .. }) => {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             let min_f = selection.frame_bounds().map_or(*grab_frame, |(lo, _)| lo);
             let raw = hovered as i32 - *grab_frame as i32;
@@ -2570,9 +2570,10 @@ pub(crate) fn finish_or_click_cell(
                 }
                 StripDrag::MoveSelection { delta, .. } if delta != 0 => {
                     out.stop = true;
+                    let mode = if ui.input(|i| i.modifiers.alt) { "swap" } else { "insert" };
                     let targets = selection_targets_value(selection, Some(layer_id), at);
                     shift_selection_frames(selection, delta);
-                    out.actions.push(("animation.range.move", json!({ "targets": targets, "delta": delta })));
+                    out.actions.push(("animation.range.move", json!({ "targets": targets, "delta": delta, "mode": mode })));
                 }
                 _ => {}
             }

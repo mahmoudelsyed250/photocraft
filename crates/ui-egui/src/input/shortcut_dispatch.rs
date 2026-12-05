@@ -241,6 +241,28 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
         return false;
     }
     if !editing && focus != Focus::Text && timeline_has_focus(app, ctx) {
+        let ctrl_shift_a = ctx.input_mut(|i| {
+            let hit = i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key { key: Key::A, pressed: true, modifiers, .. }
+                        if (modifiers.command || modifiers.ctrl) && modifiers.shift && !modifiers.alt
+                )
+            });
+            if hit {
+                i.events.retain(|ev| {
+                    !matches!(
+                        ev,
+                        egui::Event::Key { key: Key::A, pressed: true, modifiers, .. }
+                            if (modifiers.command || modifiers.ctrl) && modifiers.shift && !modifiers.alt
+                    )
+                });
+            }
+            hit
+        });
+        if ctrl_shift_a && dispatch_timeline_select_all(app, ctx, true) {
+            return true;
+        }
         let dir = ctx.input(|i| {
             i.events.iter().find_map(|ev| match ev {
                 egui::Event::Key { key: Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any() => Some(-1_isize),
@@ -581,6 +603,62 @@ pub(crate) fn has_selected_audio_clips(app: &PhotocraftApp) -> bool {
         )
 }
 
+fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, all_tracks: bool) -> bool {
+    use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
+    let Some(st) = app.session.active() else { return false };
+    let Some(tl) = st.doc.timeline.as_ref() else { return false };
+    let over_cam_studio = pointer_over_camera_studio(app, ctx);
+    let over_aud_studio = pointer_over_audio_studio(app, ctx);
+    let hover_aud_track = ctx.input(|i| i.pointer.hover_pos()).and_then(|pos| app.ui.timeline.audio_track_at(pos));
+
+    if over_cam_studio || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
+        if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref())
+            && !cam.keys.is_empty()
+        {
+            app.ui.timeline.selection = TimelineSelection::Camera(cam.keys.iter().map(|k| k.frame as usize).collect());
+        }
+        return true;
+    }
+    if over_aud_studio
+        || hover_aud_track.is_some()
+        || app.ui.timeline.filter_tab == TimelineFilterTab::Audio
+        || matches!(app.ui.timeline.selection, TimelineSelection::Audio { .. })
+    {
+        if let Some(audio) = st.doc.audio.as_ref() {
+            let clips: Vec<_> = if all_tracks {
+                audio.tracks.iter().filter(|t| t.visible).flat_map(|t| t.clips.iter().map(|c| c.id)).collect()
+            } else {
+                let target_tid = hover_aud_track.or_else(|| {
+                    let sel = app.ui.timeline.selection.selected_audio_clips();
+                    sel.first().and_then(|cid| audio.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == *cid)).map(|t| t.id))
+                }).or_else(|| audio.tracks.iter().find(|t| t.visible && !t.clips.is_empty()).map(|t| t.id));
+                target_tid
+                    .and_then(|tid| audio.tracks.iter().find(|t| t.id == tid && t.visible))
+                    .map(|t| t.clips.iter().map(|c| c.id).collect())
+                    .unwrap_or_default()
+            };
+            if !clips.is_empty() {
+                app.ui.timeline.selection.set_audio_clips(clips, 0, tl.duration.saturating_sub(1));
+            }
+        }
+        return true;
+    }
+    let max_f = tl.duration.saturating_sub(1);
+    let layers: Vec<_> = if all_tracks {
+        st.doc.walk().into_iter().filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id)).collect()
+    } else {
+        let preferred = match &app.ui.timeline.selection {
+            TimelineSelection::Drawing(map) if map.len() == 1 => map.keys().next().copied(),
+            _ => None,
+        };
+        preferred.or(st.active_layer).into_iter().collect()
+    };
+    if !layers.is_empty() {
+        app.ui.timeline.selection.set_drawing_range(&layers, 0, max_f);
+    }
+    true
+}
+
 /// PR #13: Routes Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+Shift+V / Delete contextually from TimelineSelection.
 fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, shift: bool) -> bool {
     if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear" | "select.all") {
@@ -601,39 +679,7 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
         .is_some();
 
     if id == "select.all" {
-        let Some(st) = app.session.active() else { return false };
-        let Some(tl) = st.doc.timeline.as_ref() else { return false };
-        if over_cam_studio || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
-            if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref())
-                && !cam.keys.is_empty()
-            {
-                app.ui.timeline.selection = TimelineSelection::Camera(cam.keys.iter().map(|k| k.frame as usize).collect());
-            }
-            return true;
-        }
-        if over_aud_studio
-            || over_aud_track
-            || app.ui.timeline.filter_tab == TimelineFilterTab::Audio
-            || matches!(app.ui.timeline.selection, TimelineSelection::Audio { .. })
-        {
-            if let Some(audio) = st.doc.audio.as_ref() {
-                let all_clips: Vec<_> = audio.tracks.iter().filter(|t| t.visible).flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
-                if !all_clips.is_empty() {
-                    app.ui.timeline.selection.set_audio_clips(all_clips, 0, tl.duration.saturating_sub(1));
-                }
-            }
-            return true;
-        }
-        let max_f = tl.duration.saturating_sub(1);
-        let layers: Vec<_> = if app.ui.timeline.view_mode != crate::timeline_ui::TimelineViewMode::SingleRow {
-            st.doc.walk().into_iter().filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id)).collect()
-        } else {
-            st.active_layer.into_iter().collect()
-        };
-        if !layers.is_empty() {
-            app.ui.timeline.selection.set_drawing_range(&layers, 0, max_f);
-        }
-        return true;
+        return dispatch_timeline_select_all(app, ctx, false);
     }
     match app.ui.timeline.selection.clone() {
         TimelineSelection::Audio { .. } => dispatch_audio_timeline_shortcut(app, ctx, id, shift),

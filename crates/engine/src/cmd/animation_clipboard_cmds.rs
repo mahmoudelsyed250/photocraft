@@ -548,11 +548,333 @@ fn paste_cels(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+struct CrossSlot {
+    old_f: usize,
+    dest_f: usize,
+    cel: Option<photocraft_doc::Cel>,
+    orig: Option<Surface>,
+    ov: Option<FrameOverride>,
+}
+
+struct MovedSlot {
+    old_f: usize,
+    dest_f: usize,
+    cid: CelId,
+    orig: Option<Surface>,
+    ov: Option<FrameOverride>,
+}
+
+fn check_layer_unlocked(doc: &photocraft_doc::Document, lid: LayerId) -> Result<()> {
+    let locks = doc.effective_locks(lid);
+    if locks.all || locks.position || locks.pixels {
+        let name = doc.layer(lid).map_or("layer", |l| l.name.as_str());
+        return Err(EngineError::Other(format!("Could not complete your request because the layer \"{name}\" is locked")));
+    }
+    Ok(())
+}
+
+fn ensure_video_cap(v: &mut VideoData, min_len: usize, format: photocraft_color::PixelFormat) {
+    if min_len > v.len() {
+        let extra = min_len - v.len();
+        v.resize(min_len, format);
+        if let Some(orig) = &mut v.original_frames {
+            orig.extend(std::iter::repeat_n(Surface::new(format), extra));
+        }
+    }
+}
+
+fn clear_video_frames(v: &mut VideoData, frames: &[usize], format: photocraft_color::PixelFormat) {
+    for &f in frames {
+        if let Some(slot) = v.exposure.get_mut(f) {
+            *slot = CelId::EMPTY;
+        }
+        v.overrides.clear(f);
+        if let Some(orig) = &mut v.original_frames
+            && f < orig.len()
+        {
+            orig[f] = Surface::new(format);
+        }
+    }
+}
+
+fn write_video_slot(v: &mut VideoData, idx: usize, cid: CelId, ov: Option<FrameOverride>, orig: Option<Surface>) {
+    if let Some(slot) = v.exposure.get_mut(idx) {
+        *slot = cid;
+    }
+    if let Some(o) = ov {
+        v.overrides.set(idx, o);
+    } else {
+        v.overrides.clear(idx);
+    }
+    if let (Some(s), Some(orig_vec)) = (orig, &mut v.original_frames)
+        && idx < orig_vec.len()
+    {
+        orig_vec[idx] = s;
+    }
+}
+
+fn swap_cross_layer(
+    doc: &mut photocraft_doc::Document,
+    src_lid: LayerId,
+    dst_lid: LayerId,
+    src_captured: &[CrossSlot],
+    max_dest: usize,
+) -> Result<Option<usize>> {
+    let format = doc.pixel_format();
+    let dst_captured: Vec<CrossSlot> = {
+        let v_dst = doc.layer_mut(dst_lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+        ensure_video_cap(v_dst, max_dest + 1, format);
+        src_captured
+            .iter()
+            .map(|s_item| {
+                let cid = v_dst.cel_at(s_item.dest_f).unwrap_or(CelId::EMPTY);
+                let cel = if cid.is_empty() { None } else { v_dst.cel(cid).cloned() };
+                CrossSlot {
+                    old_f: s_item.old_f,
+                    dest_f: s_item.dest_f,
+                    cel,
+                    orig: v_dst.original_frames.as_ref().and_then(|o| o.get(s_item.dest_f).cloned()),
+                    ov: v_dst.overrides.at(s_item.dest_f).cloned(),
+                }
+            })
+            .collect()
+    };
+    let mut last_dest = None;
+    {
+        let v_dst = doc.layer_mut(dst_lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+        for item in src_captured {
+            let new_cid = item.cel.clone().map_or(CelId::EMPTY, |c| v_dst.push_cel(c));
+            write_video_slot(v_dst, item.dest_f, new_cid, item.ov.clone(), item.orig.clone());
+            last_dest = Some(item.dest_f);
+        }
+        v_dst.compact();
+        v_dst.touch();
+    }
+    {
+        let v_src = doc.layer_mut(src_lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+        for item in dst_captured {
+            let new_cid = item.cel.map_or(CelId::EMPTY, |c| v_src.push_cel(c));
+            write_video_slot(v_src, item.old_f, new_cid, item.ov, item.orig);
+        }
+        v_src.compact();
+        v_src.touch();
+    }
+    Ok(last_dest)
+}
+
+fn place_cross_layer(
+    doc: &mut photocraft_doc::Document,
+    src_lid: LayerId,
+    dst_lid: LayerId,
+    frames: &[usize],
+    src_captured: Vec<CrossSlot>,
+    mode: &str,
+) -> Result<Option<usize>> {
+    let format = doc.pixel_format();
+    let max_dest = src_captured.iter().map(|x| x.dest_f).max().unwrap_or(0);
+    let min_dest = src_captured.iter().map(|x| x.dest_f).min().unwrap_or(0);
+    {
+        let v_src = doc.layer_mut(src_lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+        clear_video_frames(v_src, frames, format);
+        v_src.compact();
+        v_src.touch();
+    }
+    let mut last_dest = None;
+    let v_dst = doc.layer_mut(dst_lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+    let collision = mode == "insert"
+        && src_captured.iter().any(|item| !v_dst.cel_at(item.dest_f).unwrap_or(CelId::EMPTY).is_empty());
+    if collision {
+        let span = (max_dest - min_dest) + 1;
+        ensure_video_cap(v_dst, min_dest, format);
+        let mut new_cids = vec![CelId::EMPTY; span];
+        for item in &src_captured {
+            new_cids[item.dest_f - min_dest] = item.cel.clone().map_or(CelId::EMPTY, |c| v_dst.push_cel(c));
+            last_dest = Some(item.dest_f);
+        }
+        let pos = min_dest.min(v_dst.exposure.len());
+        v_dst.exposure.splice(pos..pos, new_cids);
+        if let Some(orig_vec) = &mut v_dst.original_frames {
+            let mut new_orig: Vec<Surface> = (0..span).map(|_| Surface::new(format)).collect();
+            for item in &src_captured {
+                if let Some(o) = item.orig.clone() {
+                    new_orig[item.dest_f - min_dest] = o;
+                }
+            }
+            let opos = pos.min(orig_vec.len());
+            orig_vec.splice(opos..opos, new_orig);
+        }
+    } else {
+        ensure_video_cap(v_dst, max_dest + 1, format);
+        for item in src_captured {
+            let new_cid = item.cel.map_or(CelId::EMPTY, |c| v_dst.push_cel(c));
+            write_video_slot(v_dst, item.dest_f, new_cid, item.ov, item.orig);
+            last_dest = Some(item.dest_f);
+        }
+    }
+    v_dst.compact();
+    v_dst.touch();
+    Ok(last_dest)
+}
+
+fn move_frames_cross_layer(
+    doc: &mut photocraft_doc::Document,
+    cmd: &str,
+    src_lid: LayerId,
+    dst_lid: LayerId,
+    frames: &[usize],
+    delta: i64,
+    mode: &str,
+) -> Result<Option<usize>> {
+    check_layer_unlocked(doc, src_lid)?;
+    check_layer_unlocked(doc, dst_lid)?;
+    let src_captured: Vec<CrossSlot> = {
+        let v_src = doc.layer(src_lid).and_then(|l| l.video.as_ref()).ok_or_else(no_cels)?;
+        let mut out = Vec::with_capacity(frames.len());
+        for &f in frames {
+            if f >= v_src.len() {
+                return Err(bad(cmd, format!("frame {f} is outside the layer's {} frames", v_src.len())));
+            }
+            let dest = i64::try_from(f).unwrap_or(i64::MAX).saturating_add(delta);
+            if dest < 0 || dest >= photocraft_doc::video::MAX_FRAMES as i64 {
+                return Err(bad(cmd, format!("moving frame {f} by {delta} leaves valid frame bounds")));
+            }
+            let cid = v_src.cel_at(f).unwrap_or(CelId::EMPTY);
+            let cel = if cid.is_empty() { None } else { v_src.cel(cid).cloned() };
+            out.push(CrossSlot {
+                old_f: f,
+                dest_f: dest as usize,
+                cel,
+                orig: v_src.original_frames.as_ref().and_then(|o| o.get(f).cloned()),
+                ov: v_src.overrides.at(f).cloned(),
+            });
+        }
+        out
+    };
+    let max_dest = src_captured.iter().map(|x| x.dest_f).max().unwrap_or(0);
+    if mode == "swap" {
+        swap_cross_layer(doc, src_lid, dst_lid, &src_captured, max_dest)
+    } else {
+        place_cross_layer(doc, src_lid, dst_lid, frames, src_captured, mode)
+    }
+}
+
+fn swap_in_layer(v: &mut VideoData, captured: Vec<MovedSlot>) -> Option<usize> {
+    let displaced: Vec<MovedSlot> = captured
+        .iter()
+        .map(|item| MovedSlot {
+            old_f: item.old_f,
+            dest_f: item.dest_f,
+            cid: v.cel_at(item.dest_f).unwrap_or(CelId::EMPTY),
+            orig: v.original_frames.as_ref().and_then(|o| o.get(item.dest_f).cloned()),
+            ov: v.overrides.at(item.dest_f).cloned(),
+        })
+        .collect();
+    for d in displaced {
+        write_video_slot(v, d.old_f, d.cid, d.ov, d.orig);
+    }
+    let mut last = None;
+    for item in captured {
+        write_video_slot(v, item.dest_f, item.cid, item.ov, item.orig);
+        last = Some(item.dest_f);
+    }
+    last
+}
+
+fn insert_in_layer(
+    v: &mut VideoData,
+    frames: &[usize],
+    captured: &[MovedSlot],
+    min_dest: usize,
+    max_dest: usize,
+    format: photocraft_color::PixelFormat,
+) -> Option<usize> {
+    clear_video_frames(v, frames, format);
+    let span = (max_dest - min_dest) + 1;
+    let mut ins_cids = vec![CelId::EMPTY; span];
+    let mut last = None;
+    for item in captured {
+        ins_cids[item.dest_f - min_dest] = item.cid;
+        last = Some(item.dest_f);
+    }
+    let pos = min_dest.min(v.exposure.len());
+    v.exposure.splice(pos..pos, ins_cids);
+    if let Some(orig_vec) = &mut v.original_frames {
+        let mut ins_orig: Vec<Surface> = (0..span).map(|_| Surface::new(format)).collect();
+        for item in captured {
+            if let Some(o) = item.orig.clone() {
+                ins_orig[item.dest_f - min_dest] = o;
+            }
+        }
+        let opos = pos.min(orig_vec.len());
+        orig_vec.splice(opos..opos, ins_orig);
+    }
+    last
+}
+
+fn move_frames_in_layer(
+    doc: &mut photocraft_doc::Document,
+    cmd: &str,
+    lid: LayerId,
+    frames: &[usize],
+    delta: i64,
+    mode: &str,
+) -> Result<Option<usize>> {
+    check_layer_unlocked(doc, lid)?;
+    let format = doc.pixel_format();
+    let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
+    let mut max_dest = 0usize;
+    let mut min_dest = usize::MAX;
+    for &f in frames {
+        if f >= v.len() {
+            return Err(bad(cmd, format!("frame {f} is outside the layer's {} frames", v.len())));
+        }
+        let dest = i64::try_from(f).unwrap_or(i64::MAX).saturating_add(delta);
+        if dest < 0 || dest >= photocraft_doc::video::MAX_FRAMES as i64 {
+            return Err(bad(cmd, format!("moving frame {f} by {delta} leaves valid frame bounds")));
+        }
+        max_dest = max_dest.max(dest as usize);
+        min_dest = min_dest.min(dest as usize);
+    }
+    let captured: Vec<MovedSlot> = frames
+        .iter()
+        .map(|&f| MovedSlot {
+            old_f: f,
+            dest_f: (f as i64 + delta) as usize,
+            cid: v.cel_at(f).unwrap_or(CelId::EMPTY),
+            orig: v.original_frames.as_ref().and_then(|o| o.get(f).cloned()),
+            ov: v.overrides.at(f).cloned(),
+        })
+        .collect();
+    ensure_video_cap(v, max_dest + 1, format);
+    let collision = mode == "insert"
+        && captured
+            .iter()
+            .any(|item| !frames.contains(&item.dest_f) && !v.cel_at(item.dest_f).unwrap_or(CelId::EMPTY).is_empty());
+    let last = if mode == "swap" {
+        swap_in_layer(v, captured)
+    } else if collision {
+        insert_in_layer(v, frames, &captured, min_dest, max_dest, format)
+    } else {
+        clear_video_frames(v, frames, format);
+        let mut last_d = None;
+        for item in captured {
+            write_video_slot(v, item.dest_f, item.cid, item.ov, item.orig);
+            last_d = Some(item.dest_f);
+        }
+        last_d
+    };
+    v.compact();
+    v.touch();
+    Ok(last)
+}
+
 fn move_selection_by_delta(s: &mut Session, cmd: &str, p: &Value, delta: i64) -> Result<Value> {
     if delta.unsigned_abs() > photocraft_doc::video::MAX_FRAMES as u64 {
         return Err(bad(cmd, "`delta` is out of range"));
     }
-    if delta == 0 {
+    let target_layer = p.get("targetLayer").and_then(Value::as_u64).map(LayerId);
+    let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_owned();
+    if delta == 0 && target_layer.is_none() {
         return Ok(json!({ "moved": false, "delta": 0 }));
     }
     let active_id = s.active().and_then(|st| st.active_layer).unwrap_or(LayerId(0));
@@ -561,78 +883,19 @@ fn move_selection_by_delta(s: &mut Session, cmd: &str, p: &Value, delta: i64) ->
 
     s.edit("Move Selected Frames", move |doc, _| {
         crate::video_cmds::store(doc);
-        let format = doc.pixel_format();
         let mut layers_updated = 0usize;
         let mut last_dest = None;
-        for (lid, frames) in targets {
-            let locks = doc.effective_locks(lid);
-            if locks.all || locks.position || locks.pixels {
-                let name = doc.layer(lid).map_or("layer", |l| l.name.as_str());
-                return Err(EngineError::Other(format!("Could not complete your request because the layer \"{name}\" is locked")));
+        if let Some(dst_lid) = target_layer
+            && targets.len() == 1
+            && targets[0].0 != dst_lid
+        {
+            last_dest = move_frames_cross_layer(doc, cmd, targets[0].0, dst_lid, &targets[0].1, delta, &mode)?;
+            layers_updated = 2;
+        } else {
+            for (lid, frames) in targets {
+                last_dest = move_frames_in_layer(doc, cmd, lid, &frames, delta, &mode)?;
+                layers_updated += 1;
             }
-            let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
-            let mut max_dest = 0usize;
-            for &f in &frames {
-                if f >= v.len() {
-                    return Err(bad(cmd, format!("frame {f} is outside the layer's {} frames", v.len())));
-                }
-                let dest = i64::try_from(f).unwrap_or(i64::MAX).saturating_add(delta);
-                if dest < 0 || dest >= photocraft_doc::video::MAX_FRAMES as i64 {
-                    return Err(bad(cmd, format!("moving frame {f} by {delta} leaves valid frame bounds")));
-                }
-                max_dest = max_dest.max(dest as usize);
-            }
-            struct MovedSlot {
-                old_f: usize,
-                cid: CelId,
-                orig: Option<Surface>,
-                ov: Option<FrameOverride>,
-            }
-            let captured: Vec<MovedSlot> = frames
-                .iter()
-                .map(|&f| MovedSlot {
-                    old_f: f,
-                    cid: v.cel_at(f).unwrap_or(CelId::EMPTY),
-                    orig: v.original_frames.as_ref().and_then(|o| o.get(f).cloned()),
-                    ov: v.overrides.at(f).cloned(),
-                })
-                .collect();
-            for &f in &frames {
-                if let Some(slot) = v.exposure.get_mut(f) {
-                    *slot = CelId::EMPTY;
-                }
-                v.overrides.clear(f);
-                if let Some(orig) = &mut v.original_frames
-                    && f < orig.len()
-                {
-                    orig[f] = Surface::new(format);
-                }
-            }
-            if max_dest >= v.len() {
-                let extra = max_dest + 1 - v.len();
-                v.resize(max_dest + 1, format);
-                if let Some(orig) = &mut v.original_frames {
-                    orig.extend(std::iter::repeat_n(Surface::new(format), extra));
-                }
-            }
-            for item in captured {
-                let dest = (item.old_f as i64 + delta) as usize;
-                if let Some(slot) = v.exposure.get_mut(dest) {
-                    *slot = item.cid;
-                }
-                if let Some(ov) = item.ov {
-                    v.overrides.set(dest, ov);
-                }
-                if let (Some(orig), Some(orig_vec)) = (item.orig, &mut v.original_frames)
-                    && dest < orig_vec.len()
-                {
-                    orig_vec[dest] = orig;
-                }
-                last_dest = Some(dest);
-            }
-            v.compact();
-            v.touch();
-            layers_updated += 1;
         }
         let max_len = crate::video_cmds::max_video_len(doc).max(1);
         if let Some(t) = &mut doc.timeline {
