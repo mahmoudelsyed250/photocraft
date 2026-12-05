@@ -2849,7 +2849,19 @@ fn unified_frame_strip(
     let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref()).filter(|a| !a.is_empty());
     let audio_scroll_len = crate::panels::timeline_audio::audio_scroll_frames(tl.duration.max(len), audio_opt, tl.fps);
 
-    let scroll_out = egui::ScrollArea::horizontal().id_salt("timeline-strip-scroll").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).auto_shrink([false, true]).max_height(CELL_H + 14.0).show(ui, |ui| {
+    let slip_reserve_h = if filter_tab != TimelineFilterTab::Layers && app.ui.timeline.audio_slip_open && audio_opt.is_some() {
+        36.0
+    } else {
+        0.0
+    };
+    let strip_area_h = (ui.available_height() - slip_reserve_h).max(CELL_H + 14.0);
+    let scroll_out = egui::ScrollArea::horizontal()
+        .id_salt("timeline-strip-scroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .auto_shrink([false, false])
+        .min_scrolled_height(strip_area_h)
+        .max_height(strip_area_h)
+        .show(ui, |ui| {
         let vis = ui.clip_rect();
         *last_strip_rect = Some(vis);
 
@@ -3098,34 +3110,7 @@ fn unified_frame_strip(
         }
     });
 
-    let doc_opt_cam = app.session.active().map(|s| &s.doc);
-    if filter_tab != TimelineFilterTab::Layers
-        && let Some(cam) = doc_opt_cam.and_then(|d| crate::canvas::camera_overlay::active_camera_for_edit(d)).or(tl.camera.as_ref())
-    {
-        let cam_avail = ui.available_width().max(64.0);
-        let (cam_rect, _) = ui.allocate_exact_size(vec2(cam_avail, crate::panels::timeline_camera::CAMERA_ROW_H), Sense::hover());
-        let content_x0 = cam_rect.left() - scroll_out.state.clamped_offset().x;
-        let first_vis = (((cam_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
-        let last_vis = (((cam_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
-        let mut cam_res = crate::panels::timeline_camera::CameraMenuResult::default();
-        crate::panels::timeline_camera::paint_camera_track_row(
-            ui,
-            t,
-            cam,
-            cam_rect,
-            content_x0,
-            p,
-            first_vis,
-            last_vis,
-            len,
-            cur,
-            "single",
-            selection,
-            cam_ui,
-            &mut cam_res,
-        );
-        out.merge_camera(cam_res);
-    }
+    let _ = cam_ui;
 
     if filter_tab != TimelineFilterTab::Layers
         && app.ui.timeline.audio_slip_open

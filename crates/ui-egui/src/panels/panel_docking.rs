@@ -831,7 +831,8 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     let mut dock = craft_ui::docking::DockArea::new(area)
         .locked(locked)
         .auto_collapse_iconic(app.session.prefs().workspace.auto_collapse_icon_panels)
-        .input_blocked(modal_open(app, ui.ctx()));
+        .input_blocked(modal_open(app, ui.ctx()))
+        .native_windows(false);
     if let Some(panel) = &reveal {
         dock = dock.raise_panel(panel.clone());
     }
