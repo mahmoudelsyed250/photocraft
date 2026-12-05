@@ -3126,9 +3126,28 @@ fn unified_frame_strip(
             total_w,
         };
         paint_single_row_audio_slip(ui, &slip_ctx, audio_ui, selection, out);
+        clear_selection_on_empty_bottom(ui, vis, selection, selection_anchor, drag_base);
     });
 
     let _ = cam_ui;
+}
+
+fn clear_selection_on_empty_bottom(
+    ui: &mut egui::Ui,
+    vis: Rect,
+    selection: &mut TimelineSelection,
+    selection_anchor: &mut Option<SelectionAnchor>,
+    drag_base: &mut Option<TimelineSelection>,
+) {
+    let top_y = ui.cursor().top();
+    if vis.bottom() > top_y + 1.0 {
+        let empty_bottom = Rect::from_min_max(pos2(vis.left(), top_y), vis.max);
+        if ui.interact(empty_bottom, ui.make_persistent_id("tl-strip-empty-bottom"), Sense::click()).clicked() {
+            selection.clear();
+            *selection_anchor = None;
+            *drag_base = None;
+        }
+    }
 }
 
 struct SingleRowSlipCtx<'a> {
