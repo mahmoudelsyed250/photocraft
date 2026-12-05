@@ -3,7 +3,7 @@
 //! - Two-row multi-track audio headers (Color, Rename, Mute, Solo, Lock, Waveform Show/Hide, dB Vol, Pan, Visual WF Gain, Add/Remove)
 //! - Non-destructive clip gestures (Select, Move across tracks with 6px Snap & Ghosts, Trim L/R, Fade In/Out, Alt+Slip, Split, Join, Copy/Cut/Paste, Delete/Ripple Delete).
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,7 +22,7 @@ use crate::timeline_ui::{TimelineSelection, playhead_color};
 pub(crate) const AUDIO_ROW_H: f32 = 48.0;
 pub(crate) const AUDIO_DROP_ZONE_H: f32 = 26.0;
 pub(crate) const DEFAULT_SCRUB_WINDOW_MS: f32 = 75.0;
-pub(crate) const MIN_SCRUB_WINDOW_MS: f32 = 30.0;
+pub(crate) const MIN_SCRUB_WINDOW_MS: f32 = 20.0;
 pub(crate) const MAX_SCRUB_WINDOW_MS: f32 = 180.0;
 pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
@@ -238,6 +238,7 @@ enum ScrubDir {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScrubOptions {
+    pub exact_frame: bool,
     pub window_ms: f32,
     pub volume: f32,
     pub is_drag: bool,
@@ -531,7 +532,11 @@ fn build_cpal_stream<T>(
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
-    let err_fn = |err| log::warn!("WASAPI audio stream error: {err}");
+    let err_shared = Arc::clone(&shared);
+    let err_fn = move |err| {
+        log::warn!("WASAPI audio stream error (will auto-reconnect): {err}");
+        err_shared.needs_reopen.store(true, Ordering::Release);
+    };
     device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -579,6 +584,7 @@ struct AudioStreamShared {
     state: Mutex<AudioStreamState>,
     clock_pos_bits: AtomicU64,
     clock_state: AtomicU8,
+    needs_reopen: AtomicBool,
 }
 
 /// Active drag state on an audio clip.
@@ -681,6 +687,13 @@ impl AudioPlayer {
     fn ensure_stream(&mut self) -> Option<Arc<AudioStreamShared>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some(shared) = &self.shared
+                && shared.needs_reopen.load(Ordering::Acquire)
+            {
+                let _ = self.stream.take();
+                self.shared = None;
+                self.device_failed = false;
+            }
             if self.device_failed {
                 return None;
             }
@@ -782,9 +795,13 @@ impl AudioPlayer {
         };
         self.last_scrub_target_sec = Some(start_sec);
 
-        let user_ms = (if opts.window_ms.is_finite() { opts.window_ms } else { DEFAULT_SCRUB_WINDOW_MS })
-            .clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS);
-        let window_sec = f64::from(user_ms) / 1000.0;
+        let window_sec = if opts.exact_frame {
+            (1.0 / fps).clamp(0.015, 0.250)
+        } else {
+            let user_ms = (if opts.window_ms.is_finite() { opts.window_ms } else { DEFAULT_SCRUB_WINDOW_MS })
+                .clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS);
+            f64::from(user_ms) / 1000.0
+        };
         let vol = if opts.volume.is_finite() { opts.volume.clamp(0.0, 2.0) } else { 1.0 };
 
         let Some(shared) = self.ensure_stream() else { return true };
@@ -839,6 +856,7 @@ pub(crate) struct AudioMenuResult {
     pub set_in_frames: Option<bool>,
     pub set_slip_open: Option<bool>,
     pub set_scrub_enabled: Option<bool>,
+    pub set_scrub_exact_frame: Option<bool>,
     pub set_scrub_mute_backward: Option<bool>,
     pub set_scrub_volume: Option<f32>,
     pub set_scrub_window_ms: Option<f32>,
@@ -2692,6 +2710,7 @@ pub(crate) struct AudioToolbarOpts {
     pub in_frames: bool,
     pub slip_open: bool,
     pub scrub_enabled: bool,
+    pub scrub_exact_frame: bool,
     pub scrub_mute_backward: bool,
     pub scrub_volume: f32,
     pub scrub_window_ms: f32,
@@ -2703,6 +2722,14 @@ fn audio_scrub_settings_ui(ui: &mut egui::Ui, t: &Tokens, opts: AudioToolbarOpts
         out.set_scrub_enabled = Some(scrub);
     }
     ui.add_enabled_ui(scrub, |ui| {
+        let mut exact = opts.scrub_exact_frame;
+        if ui
+            .checkbox(&mut exact, tl!("Exact 1-Frame Scrub"))
+            .on_hover_text(tl!("Match scrub length to 1 timeline frame so adjacent clips never bleed early."))
+            .changed()
+        {
+            out.set_scrub_exact_frame = Some(exact);
+        }
         let mut mute_back = opts.scrub_mute_backward;
         if ui
             .checkbox(&mut mute_back, tl!("Mute Backward Drag"))
@@ -2718,12 +2745,14 @@ fn audio_scrub_settings_ui(ui: &mut egui::Ui, t: &Tokens, opts: AudioToolbarOpts
                 out.set_scrub_volume = Some(s_vol.clamp(0, 200) as f32 / 100.0);
             }
         });
-        let mut s_win = opts.scrub_window_ms.round().clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS) as i32;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tl!("Scrub Window")).color(t.text_dim));
-            if ui.add(egui::Slider::new(&mut s_win, 30..=180).suffix(" ms")).changed() {
-                out.set_scrub_window_ms = Some(s_win.clamp(30, 180) as f32);
-            }
+        ui.add_enabled_ui(!exact, |ui| {
+            let mut s_win = opts.scrub_window_ms.round().clamp(MIN_SCRUB_WINDOW_MS, MAX_SCRUB_WINDOW_MS) as i32;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Scrub Window")).color(t.text_dim));
+                if ui.add(egui::Slider::new(&mut s_win, 20..=180).suffix(" ms")).changed() {
+                    out.set_scrub_window_ms = Some(s_win.clamp(20, 180) as f32);
+                }
+            });
         });
     });
 }

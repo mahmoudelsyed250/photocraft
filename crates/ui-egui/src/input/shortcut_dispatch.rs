@@ -876,6 +876,7 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, last: boo
                             t,
                             t.current,
                             crate::panels::timeline_audio::ScrubOptions {
+                                exact_frame: app.ui.timeline.audio_scrub_exact_frame,
                                 window_ms: app.ui.timeline.audio_scrub_window_ms,
                                 volume: app.ui.timeline.audio_scrub_volume,
                                 is_drag: false,

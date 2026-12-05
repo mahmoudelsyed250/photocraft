@@ -294,6 +294,17 @@ fn new_empty_track(audio: &mut AudioTimeline, name: Option<String>, color: Optio
     idx
 }
 
+fn ensure_unique_asset_id(audio: &AudioTimeline, mut asset: Arc<AudioAsset>) -> Arc<AudioAsset> {
+    if audio.assets.contains_key(&asset.id) {
+        let mut fresh = AudioAssetId::fresh();
+        while audio.assets.contains_key(&fresh) {
+            fresh = AudioAssetId::fresh();
+        }
+        Arc::make_mut(&mut asset).id = fresh;
+    }
+    asset
+}
+
 fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "animation.audio.import";
     let path_str = p
@@ -327,6 +338,7 @@ fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let desired = start_sec_param.unwrap_or_else(|| offset.map_or(cur_sec, |off| f64::from(off) / f64::from(fps)));
             let place_start = next_non_overlapping_start(&audio.tracks[tr_idx], desired, dur_sec);
+            let asset = ensure_unique_asset_id(audio, asset);
             let asset_id = asset.id;
             audio.assets.insert(asset_id, asset);
             let cid = AudioClipId(audio.alloc_id());
@@ -344,6 +356,7 @@ fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
             created_cid = Some(cid.0);
         } else if add_track && let Some(audio) = doc.audio.as_mut() {
             let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
+            let asset = ensure_unique_asset_id(audio, asset);
             let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
             if let Some(tr) = audio.track_by_id_mut(tid) {
                 tr.color = color;
@@ -390,6 +403,7 @@ fn place_clips_sequential_on_track(
     for asset in assets {
         let dur = asset.duration_seconds();
         let place_start = next_non_overlapping_start(&audio.tracks[tr_idx], cursor, dur);
+        let asset = ensure_unique_asset_id(audio, asset);
         let asset_id = asset.id;
         audio.assets.insert(asset_id, asset);
         let cid = AudioClipId(audio.alloc_id());
@@ -457,6 +471,7 @@ fn import_batch(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             for asset in assets {
                 let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
+                let asset = ensure_unique_asset_id(audio, asset);
                 let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
                 if let Some(tr) = audio.track_by_id_mut(tid) {
                     tr.color = color;

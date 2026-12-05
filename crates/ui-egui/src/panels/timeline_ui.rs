@@ -750,6 +750,9 @@ pub struct TimelineUi {
     /// Play a click-free short audio slice when scrubbing/clicking frames.
     #[serde(default = "default_true")]
     pub audio_scrub_enabled: bool,
+    /// Match scrub slice duration to exactly 1 timeline frame so adjacent clips never bleed early.
+    #[serde(default = "default_true")]
+    pub audio_scrub_exact_frame: bool,
     /// Mute audio while dragging the playhead backward; uncheck for throttled clean slices.
     #[serde(default = "default_true")]
     pub audio_scrub_mute_backward: bool,
@@ -942,6 +945,7 @@ impl Default for TimelineUi {
             audio_waveform_in_frames: true,
             audio_slip_open: false,
             audio_scrub_enabled: true,
+            audio_scrub_exact_frame: true,
             audio_scrub_mute_backward: true,
             audio_scrub_volume: 1.0,
             audio_scrub_window_ms: crate::panels::timeline_audio::DEFAULT_SCRUB_WINDOW_MS,
@@ -3584,6 +3588,7 @@ struct TimelineFrameCollect {
     set_audio_in_frames: Option<bool>,
     set_audio_slip_open: Option<bool>,
     set_audio_scrub_enabled: Option<bool>,
+    set_audio_scrub_exact_frame: Option<bool>,
     set_audio_scrub_mute_backward: Option<bool>,
     set_audio_scrub_volume: Option<f32>,
     set_audio_scrub_window_ms: Option<f32>,
@@ -3627,6 +3632,9 @@ impl TimelineFrameCollect {
         }
         if a.set_scrub_enabled.is_some() {
             self.set_audio_scrub_enabled = a.set_scrub_enabled;
+        }
+        if a.set_scrub_exact_frame.is_some() {
+            self.set_audio_scrub_exact_frame = a.set_scrub_exact_frame;
         }
         if a.set_scrub_mute_backward.is_some() {
             self.set_audio_scrub_mute_backward = a.set_scrub_mute_backward;
@@ -4205,6 +4213,7 @@ fn render_timeline_contents(
                         in_frames: app.ui.timeline.audio_waveform_in_frames,
                         slip_open: app.ui.timeline.audio_slip_open,
                         scrub_enabled: app.ui.timeline.audio_scrub_enabled,
+                        scrub_exact_frame: app.ui.timeline.audio_scrub_exact_frame,
                         scrub_mute_backward: app.ui.timeline.audio_scrub_mute_backward,
                         scrub_volume: app.ui.timeline.audio_scrub_volume,
                         scrub_window_ms: app.ui.timeline.audio_scrub_window_ms,
@@ -4509,6 +4518,33 @@ fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c
     }
 }
 
+fn apply_audio_ui_toggles(app: &mut PhotocraftApp, c: &TimelineFrameCollect) {
+    if let Some(in_frames) = c.set_audio_in_frames {
+        app.ui.timeline.audio_waveform_in_frames = in_frames;
+    }
+    if let Some(slip_open) = c.set_audio_slip_open {
+        app.ui.timeline.audio_slip_open = slip_open;
+    }
+    if let Some(scrub_en) = c.set_audio_scrub_enabled {
+        app.ui.timeline.audio_scrub_enabled = scrub_en;
+    }
+    if let Some(exact) = c.set_audio_scrub_exact_frame {
+        app.ui.timeline.audio_scrub_exact_frame = exact;
+    }
+    if let Some(mute_back) = c.set_audio_scrub_mute_backward {
+        app.ui.timeline.audio_scrub_mute_backward = mute_back;
+    }
+    if let Some(vol) = c.set_audio_scrub_volume {
+        app.ui.timeline.audio_scrub_volume = vol.clamp(0.0, 2.0);
+    }
+    if let Some(win_ms) = c.set_audio_scrub_window_ms {
+        app.ui.timeline.audio_scrub_window_ms = win_ms.clamp(
+            crate::panels::timeline_audio::MIN_SCRUB_WINDOW_MS,
+            crate::panels::timeline_audio::MAX_SCRUB_WINDOW_MS,
+        );
+    }
+}
+
 fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: &TimelineFrameCollect) {
     app.ui.timeline.light_table_btn_rect = c.light_table_btn_rect;
     app.ui.timeline.last_strip_content_x0 = c.strip_content_x0;
@@ -4526,27 +4562,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if let Some(tab) = c.set_filter_tab {
         app.ui.timeline.filter_tab = tab;
     }
-    if let Some(in_frames) = c.set_audio_in_frames {
-        app.ui.timeline.audio_waveform_in_frames = in_frames;
-    }
-    if let Some(slip_open) = c.set_audio_slip_open {
-        app.ui.timeline.audio_slip_open = slip_open;
-    }
-    if let Some(scrub_en) = c.set_audio_scrub_enabled {
-        app.ui.timeline.audio_scrub_enabled = scrub_en;
-    }
-    if let Some(mute_back) = c.set_audio_scrub_mute_backward {
-        app.ui.timeline.audio_scrub_mute_backward = mute_back;
-    }
-    if let Some(vol) = c.set_audio_scrub_volume {
-        app.ui.timeline.audio_scrub_volume = vol.clamp(0.0, 2.0);
-    }
-    if let Some(win_ms) = c.set_audio_scrub_window_ms {
-        app.ui.timeline.audio_scrub_window_ms = win_ms.clamp(
-            crate::panels::timeline_audio::MIN_SCRUB_WINDOW_MS,
-            crate::panels::timeline_audio::MAX_SCRUB_WINDOW_MS,
-        );
-    }
+    apply_audio_ui_toggles(app, c);
     if let Some(enabled) = c.auto_unlink_toggle {
         let _ = app.run("animation.setAutoUnlink", json!({ "enabled": enabled }));
     }
@@ -4835,6 +4851,7 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
                 t,
                 target,
                 crate::panels::timeline_audio::ScrubOptions {
+                    exact_frame: app.ui.timeline.audio_scrub_exact_frame,
                     window_ms: app.ui.timeline.audio_scrub_window_ms,
                     volume: app.ui.timeline.audio_scrub_volume,
                     is_drag,
