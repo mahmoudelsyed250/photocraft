@@ -875,9 +875,12 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, last: boo
                             audio,
                             t,
                             t.current,
-                            app.ui.timeline.audio_scrub_window_ms,
-                            app.ui.timeline.audio_scrub_volume,
-                            false,
+                            crate::panels::timeline_audio::ScrubOptions {
+                                window_ms: app.ui.timeline.audio_scrub_window_ms,
+                                volume: app.ui.timeline.audio_scrub_volume,
+                                is_drag: false,
+                                mute_backward_drag: app.ui.timeline.audio_scrub_mute_backward,
+                            },
                         );
                     }
                 } else if id == "animation.audio.addMarker" {
