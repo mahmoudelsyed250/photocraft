@@ -750,8 +750,8 @@ pub struct TimelineUi {
     /// Play a click-free short audio slice when scrubbing/clicking frames.
     #[serde(default = "default_true")]
     pub audio_scrub_enabled: bool,
-    /// Match scrub slice duration to exactly 1 timeline frame so adjacent clips never bleed early.
-    #[serde(default = "default_true")]
+    /// Match scrub slice duration to exactly 1 timeline frame instead of the custom Scrub Window.
+    #[serde(default)]
     pub audio_scrub_exact_frame: bool,
     /// Mute audio while dragging the playhead backward; uncheck for throttled clean slices.
     #[serde(default = "default_true")]
@@ -945,7 +945,7 @@ impl Default for TimelineUi {
             audio_waveform_in_frames: true,
             audio_slip_open: false,
             audio_scrub_enabled: true,
-            audio_scrub_exact_frame: true,
+            audio_scrub_exact_frame: false,
             audio_scrub_mute_backward: true,
             audio_scrub_volume: 1.0,
             audio_scrub_window_ms: crate::panels::timeline_audio::DEFAULT_SCRUB_WINDOW_MS,

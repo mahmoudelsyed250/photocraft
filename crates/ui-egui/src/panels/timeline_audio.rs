@@ -21,14 +21,16 @@ use crate::timeline_ui::{TimelineSelection, playhead_color};
 /// Height of a frame-aligned Audio Waveform Track row.
 pub(crate) const AUDIO_ROW_H: f32 = 48.0;
 pub(crate) const AUDIO_DROP_ZONE_H: f32 = 26.0;
-pub(crate) const DEFAULT_SCRUB_WINDOW_MS: f32 = 75.0;
+pub(crate) const DEFAULT_SCRUB_WINDOW_MS: f32 = 95.0;
 pub(crate) const MIN_SCRUB_WINDOW_MS: f32 = 20.0;
 pub(crate) const MAX_SCRUB_WINDOW_MS: f32 = 180.0;
 pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
 const OUTPUT_SAMPLE_RATE_F64: f64 = 48_000.0;
 const CROSSFADE_SAMPLES: usize = 240; // ~5.0 ms @ 48 kHz
-const SCRUB_TAIL_FADE_SAMPLES: usize = 384; // ~8.0 ms @ 48 kHz
+const SCRUB_FADE_IN_SAMPLES: usize = 96; // ~2.0 ms @ 48 kHz
+const SCRUB_TAIL_FADE_SAMPLES: usize = 192; // ~4.0 ms @ 48 kHz
+const MAX_FADE_VOICES: usize = 4;
 const FORWARD_SCRUB_EXTEND_MAX_SEC: f64 = 0.120;
 const FORWARD_SCRUB_BEHIND_TOL_SEC: f64 = 0.015;
 const BACKWARD_SCRUB_MIN_SLICE_SAMPLES: usize = 2160; // ~45.0 ms @ 48 kHz
@@ -248,7 +250,7 @@ pub struct ScrubOptions {
 struct AudioStreamState {
     audio: Option<Arc<AudioTimeline>>,
     mode: StreamMode,
-    prev_voice: Option<FadeVoice>,
+    prev_voices: Vec<FadeVoice>,
     sample_rate: f64,
 }
 
@@ -257,13 +259,22 @@ impl Default for AudioStreamState {
         Self {
             audio: None,
             mode: StreamMode::Idle,
-            prev_voice: None,
+            prev_voices: Vec::with_capacity(MAX_FADE_VOICES),
             sample_rate: OUTPUT_SAMPLE_RATE_F64,
         }
     }
 }
 
 impl AudioStreamState {
+    fn push_fade_voice(&mut self, voice: FadeVoice) {
+        if self.prev_voices.len() >= MAX_FADE_VOICES
+            && let Some((idx, _)) = self.prev_voices.iter().enumerate().min_by_key(|(_, v)| v.remaining)
+        {
+            self.prev_voices.swap_remove(idx);
+        }
+        self.prev_voices.push(voice);
+    }
+
     fn snapshot_active_to_prev(&mut self) {
         match self.mode {
             StreamMode::Play {
@@ -273,7 +284,7 @@ impl AudioStreamState {
                 wrapped_end: false,
                 ..
             } if cur_env > 1e-4 => {
-                self.prev_voice = Some(FadeVoice {
+                self.push_fade_voice(FadeVoice {
                     pos_sec,
                     rate,
                     gain: cur_env,
@@ -288,27 +299,32 @@ impl AudioStreamState {
                 remaining_samples,
                 ..
             } if remaining_samples > 0 && cur_env > 1e-4 => {
-                self.prev_voice = Some(FadeVoice {
+                self.push_fade_voice(FadeVoice {
                     pos_sec,
                     rate: 1.0,
                     gain: gain * cur_env,
-                    remaining: CROSSFADE_SAMPLES,
-                    total: CROSSFADE_SAMPLES,
+                    remaining: SCRUB_TAIL_FADE_SAMPLES,
+                    total: SCRUB_TAIL_FADE_SAMPLES,
                 });
             }
             _ => {}
         }
     }
 
-    fn mix_prev_voice(&mut self) -> (f32, f32) {
-        let Some(voice) = &mut self.prev_voice else {
+    fn mix_prev_voices(&mut self) -> (f32, f32) {
+        if self.prev_voices.is_empty() {
             return (0.0, 0.0);
-        };
-        let out = voice.next_sample(self.audio.as_deref(), self.sample_rate);
-        if voice.remaining == 0 {
-            self.prev_voice = None;
         }
-        out
+        let audio = self.audio.as_deref();
+        let sr = self.sample_rate;
+        let (mut sum_l, mut sum_r) = (0.0f32, 0.0f32);
+        for voice in &mut self.prev_voices {
+            let (l, r) = voice.next_sample(audio, sr);
+            sum_l += l;
+            sum_r += r;
+        }
+        self.prev_voices.retain(|v| v.remaining > 0);
+        (sum_l, sum_r)
     }
 
     fn render_play_frame(&mut self) -> (f32, f32) {
@@ -348,7 +364,7 @@ impl AudioStreamState {
                 *wrapped_end = true;
             }
             if fade_gain > 1e-4 {
-                self.prev_voice = Some(FadeVoice {
+                self.push_fade_voice(FadeVoice {
                     pos_sec: old_pos,
                     rate: old_rate,
                     gain: fade_gain,
@@ -387,7 +403,7 @@ impl AudioStreamState {
             .map_or((0.0, 0.0), |audio| sample_timeline_stereo(audio, *pos_sec));
         let out_gain = *gain * eff_env;
         if *remaining_samples > SCRUB_TAIL_FADE_SAMPLES {
-            *cur_env = (*cur_env + 1.0 / CROSSFADE_SAMPLES as f32).min(1.0);
+            *cur_env = (*cur_env + 1.0 / SCRUB_FADE_IN_SAMPLES as f32).min(1.0);
         } else {
             *cur_env = eff_env;
         }
@@ -400,7 +416,14 @@ impl AudioStreamState {
         (l * out_gain, r * out_gain)
     }
 
-    fn try_extend_forward_scrub(&mut self, clamped_target: f64, window_sec: f64, base_samples: usize, gain: f32) -> bool {
+    fn try_extend_forward_scrub(
+        &mut self,
+        clamped_target: f64,
+        window_sec: f64,
+        max_end_sec: Option<f64>,
+        base_samples: usize,
+        gain: f32,
+    ) -> bool {
         let StreamMode::Scrub {
             pos_sec,
             remaining_samples,
@@ -410,7 +433,7 @@ impl AudioStreamState {
         else {
             return false;
         };
-        if *remaining_samples == 0 {
+        if *remaining_samples <= SCRUB_TAIL_FADE_SAMPLES {
             return false;
         }
         let delta = clamped_target - *pos_sec;
@@ -418,7 +441,11 @@ impl AudioStreamState {
         if !(-FORWARD_SCRUB_BEHIND_TOL_SEC..=max_ext).contains(&delta) {
             return false;
         }
-        let needed_sec = (clamped_target + window_sec - *pos_sec).clamp(window_sec, window_sec + FORWARD_SCRUB_EXTEND_MAX_SEC);
+        let mut target_end = clamped_target + window_sec;
+        if let Some(bound) = max_end_sec {
+            target_end = target_end.min(bound);
+        }
+        let needed_sec = (target_end - *pos_sec).clamp(0.0, window_sec + FORWARD_SCRUB_EXTEND_MAX_SEC);
         let needed = ((needed_sec * self.sample_rate).round() as usize).max(base_samples);
         *remaining_samples = (*remaining_samples).max(needed);
         *cur_gain = gain;
@@ -437,10 +464,19 @@ impl AudioStreamState {
         )
     }
 
-    fn apply_scrub(&mut self, target_sec: f64, window_sec: f64, gain: f32, dir: ScrubDir, mute_backward_drag: bool) {
+    fn apply_scrub(
+        &mut self,
+        target_sec: f64,
+        window_sec: f64,
+        max_end_sec: Option<f64>,
+        gain: f32,
+        dir: ScrubDir,
+        mute_backward_drag: bool,
+    ) {
         let clamped_target = if target_sec.is_finite() { target_sec.max(0.0) } else { 0.0 };
-        let base_samples = ((window_sec * self.sample_rate).round() as usize)
-            .max(SCRUB_TAIL_FADE_SAMPLES + CROSSFADE_SAMPLES);
+        let eff_window = max_end_sec.map_or(window_sec, |b| window_sec.min((b - clamped_target).max(0.015)));
+        let base_samples = ((eff_window * self.sample_rate).round() as usize)
+            .max(SCRUB_TAIL_FADE_SAMPLES + SCRUB_FADE_IN_SAMPLES);
         if dir == ScrubDir::BackwardDrag {
             if mute_backward_drag {
                 self.snapshot_active_to_prev();
@@ -450,7 +486,9 @@ impl AudioStreamState {
             if self.should_hold_backward_slice() {
                 return;
             }
-        } else if dir == ScrubDir::ForwardDrag && self.try_extend_forward_scrub(clamped_target, window_sec, base_samples, gain) {
+        } else if dir == ScrubDir::ForwardDrag
+            && self.try_extend_forward_scrub(clamped_target, eff_window, max_end_sec, base_samples, gain)
+        {
             return;
         }
         self.snapshot_active_to_prev();
@@ -462,6 +500,67 @@ impl AudioStreamState {
             cur_env: 0.0,
         };
     }
+
+    fn apply_cmd(&mut self, cmd: AudioCmd) {
+        match cmd {
+            AudioCmd::SetTimeline(audio) => {
+                self.audio = Some(audio);
+            }
+            AudioCmd::Play { start_sec, end_sec, rate, is_loop } => {
+                self.snapshot_active_to_prev();
+                self.mode = StreamMode::Play {
+                    pos_sec: start_sec,
+                    start_sec,
+                    end_sec,
+                    rate,
+                    is_loop,
+                    wrapped_end: false,
+                    cur_env: 0.0,
+                };
+            }
+            AudioCmd::Scrub { target_sec, window_sec, max_end_sec, gain, dir, mute_backward_drag } => {
+                self.apply_scrub(target_sec, window_sec, max_end_sec, gain, dir, mute_backward_drag);
+            }
+            AudioCmd::Stop => {
+                self.snapshot_active_to_prev();
+                self.mode = StreamMode::Idle;
+            }
+        }
+    }
+}
+
+enum AudioCmd {
+    SetTimeline(Arc<AudioTimeline>),
+    Play {
+        start_sec: f64,
+        end_sec: f64,
+        rate: f64,
+        is_loop: bool,
+    },
+    Scrub {
+        target_sec: f64,
+        window_sec: f64,
+        max_end_sec: Option<f64>,
+        gain: f32,
+        dir: ScrubDir,
+        mute_backward_drag: bool,
+    },
+    Stop,
+}
+
+fn next_clip_start_after(audio: &AudioTimeline, start_sec: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for tr in &audio.tracks {
+        if !audio.track_is_audible(tr) {
+            continue;
+        }
+        for clip in &tr.clips {
+            if clip.timeline_start_sec > start_sec + 1e-4 {
+                best = Some(best.map_or(clip.timeline_start_sec, |b| b.min(clip.timeline_start_sec)));
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -476,7 +575,7 @@ fn next_mixed_stereo(st: &mut AudioStreamState) -> (f32, f32) {
         StreamMode::Scrub { .. } => st.render_scrub_frame(),
         StreamMode::Idle => (0.0, 0.0),
     };
-    let (fl, fr) = st.mix_prev_voice();
+    let (fl, fr) = st.mix_prev_voices();
     (apply_headroom_limiter(pl + fl), apply_headroom_limiter(pr + fr))
 }
 
@@ -490,7 +589,7 @@ fn render_audio_block_generic<T>(
 ) where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
-    if matches!(st.mode, StreamMode::Idle) && st.prev_voice.is_none() {
+    if matches!(st.mode, StreamMode::Idle) && st.prev_voices.is_empty() {
         data.fill(T::EQUILIBRIUM);
         return;
     }
@@ -523,9 +622,27 @@ fn render_audio_block_generic<T>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn drain_audio_cmds(cmds: &Mutex<Vec<AudioCmd>>, st: &mut AudioStreamState) {
+    let pending = match cmds.try_lock() {
+        Ok(mut guard) => {
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        }
+        Err(TryLockError::Poisoned(poison)) => std::mem::take(&mut *poison.into_inner()),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    for cmd in pending {
+        st.apply_cmd(cmd);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build_cpal_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
+    sample_rate: f64,
     channels: usize,
     shared: Arc<AudioStreamShared>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
@@ -537,17 +654,11 @@ where
         log::warn!("WASAPI audio stream error (will auto-reconnect): {err}");
         err_shared.needs_reopen.store(true, Ordering::Release);
     };
+    let mut st = AudioStreamState { sample_rate, ..Default::default() };
     device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let mut st = match shared.state.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
-                Err(TryLockError::WouldBlock) => {
-                    data.fill(T::EQUILIBRIUM);
-                    return;
-                }
-            };
+            drain_audio_cmds(&shared.cmds, &mut st);
             render_audio_block_generic(&mut st, &shared.clock_pos_bits, &shared.clock_state, channels, data);
         },
         err_fn,
@@ -564,14 +675,10 @@ fn open_cpal_stream(shared: &Arc<AudioStreamShared>) -> Result<cpal::Stream, Str
     let channels = usize::from(supported.channels().max(1));
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
-    {
-        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.sample_rate = sample_rate;
-    }
     let stream = match sample_format {
-        cpal::SampleFormat::F32 => build_cpal_stream::<f32>(&device, &config, channels, Arc::clone(shared)),
-        cpal::SampleFormat::I16 => build_cpal_stream::<i16>(&device, &config, channels, Arc::clone(shared)),
-        cpal::SampleFormat::U16 => build_cpal_stream::<u16>(&device, &config, channels, Arc::clone(shared)),
+        cpal::SampleFormat::F32 => build_cpal_stream::<f32>(&device, &config, sample_rate, channels, Arc::clone(shared)),
+        cpal::SampleFormat::I16 => build_cpal_stream::<i16>(&device, &config, sample_rate, channels, Arc::clone(shared)),
+        cpal::SampleFormat::U16 => build_cpal_stream::<u16>(&device, &config, sample_rate, channels, Arc::clone(shared)),
         other => return Err(format!("unsupported sample format: {other:?}")),
     }
     .map_err(|e| format!("build output stream: {e}"))?;
@@ -581,7 +688,7 @@ fn open_cpal_stream(shared: &Arc<AudioStreamShared>) -> Result<cpal::Stream, Str
 
 #[derive(Default)]
 struct AudioStreamShared {
-    state: Mutex<AudioStreamState>,
+    cmds: Mutex<Vec<AudioCmd>>,
     clock_pos_bits: AtomicU64,
     clock_state: AtomicU8,
     needs_reopen: AtomicBool,
@@ -692,6 +799,7 @@ impl AudioPlayer {
             {
                 let _ = self.stream.take();
                 self.shared = None;
+                self.cached_audio_hash = None;
                 self.device_failed = false;
             }
             if self.device_failed {
@@ -720,35 +828,34 @@ impl AudioPlayer {
         }
     }
 
-    fn sync_audio_timeline(&mut self, st: &mut AudioStreamState, audio: &AudioTimeline) -> Option<Arc<AudioTimeline>> {
+    fn take_timeline_update(&mut self, audio: &AudioTimeline) -> Option<AudioCmd> {
         let hash = audio.identity_hash();
-        if self.cached_audio_hash == Some(hash) && st.audio.is_some() {
+        if self.cached_audio_hash == Some(hash) {
             return None;
         }
         self.cached_audio_hash = Some(hash);
-        st.audio.replace(Arc::new(audio.clone()))
+        Some(AudioCmd::SetTimeline(Arc::new(audio.clone())))
+    }
+
+    fn enqueue_cmds(shared: &AudioStreamShared, timeline_cmd: Option<AudioCmd>, main_cmd: AudioCmd) {
+        let mut q = shared.cmds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tl_cmd) = timeline_cmd {
+            q.push(tl_cmd);
+        }
+        q.push(main_cmd);
     }
 
     fn start_play(&mut self, audio: &AudioTimeline, start_sec: f64, end_sec: f64, speed: f32, is_loop: bool) {
         let spd = if speed.is_finite() { speed.clamp(0.25, 2.0) } else { 1.0 };
         let Some(shared) = self.ensure_stream() else { return };
+        let tl_cmd = self.take_timeline_update(audio);
         shared.clock_pos_bits.store(start_sec.to_bits(), Ordering::Release);
         shared.clock_state.store(CLOCK_STATE_RUNNING, Ordering::Release);
-        let _old_audio = {
-            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let old = self.sync_audio_timeline(&mut st, audio);
-            st.snapshot_active_to_prev();
-            st.mode = StreamMode::Play {
-                pos_sec: start_sec,
-                start_sec,
-                end_sec,
-                rate: f64::from(spd),
-                is_loop,
-                wrapped_end: false,
-                cur_env: 0.0,
-            };
-            old
-        };
+        Self::enqueue_cmds(
+            &shared,
+            tl_cmd,
+            AudioCmd::Play { start_sec, end_sec, rate: f64::from(spd), is_loop },
+        );
     }
 
     /// Plays `audio` aligned to `from_frame..end_frame` at review `speed` (`0.25..=2.0`).
@@ -804,14 +911,22 @@ impl AudioPlayer {
         };
         let vol = if opts.volume.is_finite() { opts.volume.clamp(0.0, 2.0) } else { 1.0 };
 
+        let max_end_sec = next_clip_start_after(audio, start_sec);
         let Some(shared) = self.ensure_stream() else { return true };
+        let tl_cmd = self.take_timeline_update(audio);
         shared.clock_state.store(CLOCK_STATE_STOPPED, Ordering::Release);
-        let _old_audio = {
-            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let old = self.sync_audio_timeline(&mut st, audio);
-            st.apply_scrub(start_sec, window_sec, vol, dir, opts.mute_backward_drag);
-            old
-        };
+        Self::enqueue_cmds(
+            &shared,
+            tl_cmd,
+            AudioCmd::Scrub {
+                target_sec: start_sec,
+                window_sec,
+                max_end_sec,
+                gain: vol,
+                dir,
+                mute_backward_drag: opts.mute_backward_drag,
+            },
+        );
         true
     }
 
@@ -839,9 +954,7 @@ impl AudioPlayer {
         self.last_scrub_target_sec = None;
         if let Some(shared) = &self.shared {
             shared.clock_state.store(CLOCK_STATE_STOPPED, Ordering::Release);
-            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.snapshot_active_to_prev();
-            st.mode = StreamMode::Idle;
+            Self::enqueue_cmds(shared, None, AudioCmd::Stop);
         }
     }
 }
@@ -2867,7 +2980,7 @@ mod tests {
                 wrapped_end: false,
                 cur_env: 0.0,
             },
-            prev_voice: None,
+            prev_voices: Vec::new(),
             sample_rate: OUTPUT_SAMPLE_RATE_F64,
         };
         let mut buf = vec![0.0f32; 512 * 2];
@@ -2930,7 +3043,7 @@ mod tests {
         };
         render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
         assert_eq!(clock_state.load(Ordering::Acquire), CLOCK_STATE_RUNNING);
-        assert!(st.prev_voice.is_some());
+        assert!(!st.prev_voices.is_empty());
         if let StreamMode::Play { pos_sec, .. } = st.mode {
             assert!(pos_sec < 0.05);
         } else {
@@ -2961,18 +3074,18 @@ mod tests {
             ..Default::default()
         };
 
-        // Start scrub at 0.0s and advance 400 samples past the 5 ms fade-in.
-        st.apply_scrub(0.0, 0.10, 1.0, ScrubDir::Step, true);
+        // Start scrub at 0.0s and advance 400 samples past the 2 ms fade-in.
+        st.apply_scrub(0.0, 0.10, None, 1.0, ScrubDir::Step, true);
         let mut buf = vec![0.0f32; 400 * 2];
         render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
         assert_eq!(buf[0], 0.0);
         assert!(buf[700] > 0.1);
-        assert!(st.prev_voice.is_none());
+        assert!(st.prev_voices.is_empty());
 
         // Forward drag within 120 ms extends remaining_samples without cutting pos_sec.
         let expected_pos = 400.0 / OUTPUT_SAMPLE_RATE_F64;
-        st.apply_scrub(0.04, 0.10, 1.0, ScrubDir::ForwardDrag, true);
-        assert!(st.prev_voice.is_none());
+        st.apply_scrub(0.04, 0.10, None, 1.0, ScrubDir::ForwardDrag, true);
+        assert!(st.prev_voices.is_empty());
         if let StreamMode::Scrub { pos_sec, .. } = st.mode {
             assert!((pos_sec - expected_pos).abs() < 1e-6);
         } else {
@@ -2980,17 +3093,17 @@ mod tests {
         }
 
         // Backward drag with mute_backward_drag=false holds current slice while under min clean slice.
-        st.apply_scrub(0.01, 0.10, 1.0, ScrubDir::BackwardDrag, false);
-        assert!(st.prev_voice.is_none());
+        st.apply_scrub(0.01, 0.10, None, 1.0, ScrubDir::BackwardDrag, false);
+        assert!(st.prev_voices.is_empty());
 
         // Backward drag with mute_backward_drag=true fades smoothly to Idle.
-        st.apply_scrub(0.01, 0.10, 1.0, ScrubDir::BackwardDrag, true);
-        assert!(st.prev_voice.is_some());
+        st.apply_scrub(0.01, 0.10, None, 1.0, ScrubDir::BackwardDrag, true);
+        assert!(!st.prev_voices.is_empty());
         assert!(matches!(st.mode, StreamMode::Idle));
 
-        // Step scrub immediately after backward fade-out starts cleanly and preserves prev_voice.
-        st.apply_scrub(0.05, 0.10, 1.0, ScrubDir::Step, true);
-        assert!(st.prev_voice.is_some());
+        // Step scrub immediately after backward fade-out starts cleanly and preserves prev_voices.
+        st.apply_scrub(0.05, 0.10, None, 1.0, ScrubDir::Step, true);
+        assert!(!st.prev_voices.is_empty());
         if let StreamMode::Scrub { pos_sec, cur_env, .. } = st.mode {
             assert!((pos_sec - 0.05).abs() < 1e-9);
             assert_eq!(cur_env, 0.0);
@@ -2998,16 +3111,16 @@ mod tests {
             panic!("expected Scrub mode after step scrub");
         }
 
-        // Render through full window + 8 ms tail until Idle.
+        // Render through full window + tail until Idle.
         let mut tail_buf = vec![0.0f32; 512 * 2];
         for _ in 0..20 {
             render_audio_block(&mut st, &clock_pos, &clock_state, &mut tail_buf);
-            if matches!(st.mode, StreamMode::Idle) && st.prev_voice.is_none() {
+            if matches!(st.mode, StreamMode::Idle) && st.prev_voices.is_empty() {
                 break;
             }
         }
         assert!(matches!(st.mode, StreamMode::Idle));
-        assert!(st.prev_voice.is_none());
+        assert!(st.prev_voices.is_empty());
         assert_eq!(tail_buf[tail_buf.len() - 1], 0.0);
     }
 }
