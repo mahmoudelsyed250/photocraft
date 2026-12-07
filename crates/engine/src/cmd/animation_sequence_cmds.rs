@@ -209,21 +209,76 @@ fn img_to_rgba8(img: &photocraft_codecs::Image) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn sample_box_rgba8(src: &[u8], sw: usize, sh: usize, fx0: f64, fx1: f64, fy0: f64, fy1: f64) -> [u8; 4] {
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    let sy0 = (fy0.floor().max(0.0) as usize).min(max_y);
+    let sy1 = ((fy1.ceil().max(1.0) as usize).saturating_sub(1)).min(max_y);
+    let sx0 = (fx0.floor().max(0.0) as usize).min(max_x);
+    let sx1 = ((fx1.ceil().max(1.0) as usize).saturating_sub(1)).min(max_x);
+
+    let mut total_w = 0.0f64;
+    let mut sum_a = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut sum_g = 0.0f64;
+    let mut sum_b = 0.0f64;
+
+    for sy in sy0..=sy1 {
+        let wy = ((sy as f64 + 1.0).min(fy1) - (sy as f64).max(fy0)).max(0.0);
+        if wy <= 0.0 {
+            continue;
+        }
+        for sx in sx0..=sx1 {
+            let wx = ((sx as f64 + 1.0).min(fx1) - (sx as f64).max(fx0)).max(0.0);
+            let area_w = wx * wy;
+            if area_w <= 0.0 {
+                continue;
+            }
+            let idx = (sy * sw + sx) * 4;
+            let Some(&[r, g, b, a_u8]) = src.get(idx..idx + 4) else {
+                continue;
+            };
+            let color_w = area_w * (f64::from(a_u8) / 255.0);
+            total_w += area_w;
+            sum_a += color_w;
+            sum_r += f64::from(r) * color_w;
+            sum_g += f64::from(g) * color_w;
+            sum_b += f64::from(b) * color_w;
+        }
+    }
+
+    if total_w <= 1e-12 {
+        return [0, 0, 0, 0];
+    }
+    let out_a = ((sum_a / total_w) * 255.0).round().clamp(0.0, 255.0) as u8;
+    if sum_a > 1e-9 {
+        let out_r = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+        let out_g = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+        let out_b = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+        [out_r, out_g, out_b, out_a]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn downscale_rgba8(w: u32, h: u32, src: &[u8], scale: f64) -> (u32, u32, Vec<u8>) {
-    if scale >= 0.999 {
+    if w == 0 || h == 0 || scale >= 0.999 {
         return (w, h, src.to_vec());
     }
     let nw = ((f64::from(w) * scale).round() as u32).max(1);
     let nh = ((f64::from(h) * scale).round() as u32).max(1);
     let mut out = Vec::with_capacity((nw as usize) * (nh as usize) * 4);
     let (sw, sh) = (w as usize, h as usize);
+    let scale_x = f64::from(w) / f64::from(nw);
+    let scale_y = f64::from(h) / f64::from(nh);
     for dy in 0..nh {
-        let sy = ((f64::from(dy) + 0.5) * f64::from(h) / f64::from(nh)).floor() as usize;
-        let sy = sy.min(sh - 1);
+        let fy0 = f64::from(dy) * scale_y;
+        let fy1 = f64::from(dy + 1) * scale_y;
         for dx in 0..nw {
-            let sx = ((f64::from(dx) + 0.5) * f64::from(w) / f64::from(nw)).floor() as usize;
-            let idx = (sy * sw + sx.min(sw - 1)) * 4;
-            out.extend_from_slice(&src[idx..idx + 4]);
+            let fx0 = f64::from(dx) * scale_x;
+            let fx1 = f64::from(dx + 1) * scale_x;
+            out.extend_from_slice(&sample_box_rgba8(src, sw, sh, fx0, fx1, fy0, fy1));
         }
     }
     (nw, nh, out)
@@ -862,5 +917,32 @@ mod tests {
         assert_eq!(b, Rect::new(0, 0, 2, 2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn downscale_rgba8_box_filter_averages_checkerboard_without_alpha_fringe() {
+        // 4x4 black/white checkerboard downscaled by 0.5 -> 2x2 uniform ~128 gray.
+        let mut checker = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let v = if (x + y).is_multiple_of(2) { 255u8 } else { 0u8 };
+                checker.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (nw, nh, out_checker) = downscale_rgba8(4, 4, &checker, 0.5);
+        assert_eq!((nw, nh), (2, 2));
+        for px in out_checker.as_chunks::<4>().0 {
+            assert!((127..=129).contains(&px[0]) && px[0] == px[1] && px[1] == px[2] && px[3] == 255, "expected ~128 gray, got {px:?}");
+        }
+
+        // Opaque red next to fully transparent [0, 0, 0, 0]: premultiplied box filter keeps pure red [255, 0, 0, ~128].
+        let edge = [255u8, 0, 0, 255, 0, 0, 0, 0];
+        let (ew, eh, out_edge) = downscale_rgba8(2, 1, &edge, 0.5);
+        assert_eq!((ew, eh), (1, 1));
+        assert_eq!(out_edge[0], 255, "must keep pure red without dark fringe: {out_edge:?}");
+        assert_eq!(out_edge[1], 0);
+        assert_eq!(out_edge[2], 0);
+        assert!((127..=129).contains(&out_edge[3]), "expected ~50% alpha, got {out_edge:?}");
     }
 }

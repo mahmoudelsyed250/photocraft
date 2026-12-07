@@ -455,6 +455,18 @@ fn default_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str) -> A
     {
         return Action::OpenAt { panel: panel.to_owned(), anchor: "canvas".to_owned(), placement };
     }
+    if matches!(panel, "audioStudio" | "cameraStudio") {
+        if layout.contains(&"timeline".to_owned()) {
+            return Action::OpenAt {
+                panel: panel.to_owned(),
+                anchor: "timeline".to_owned(),
+                placement: Placement::Tab { before: None },
+            };
+        }
+        if let Ok(placement) = Placement::for_zone(layout, &"canvas".to_owned(), Zone::Bottom, crate::direction::is_rtl()) {
+            return Action::OpenAt { panel: panel.to_owned(), anchor: "canvas".to_owned(), placement };
+        }
+    }
     let open = Action::Open { panel: panel.to_owned(), anchor: None };
     let Some(group) = PANELS.iter().find(|p| p.0 == panel).map(|p| p.2) else { return open };
     let pro = app.ui.theme.is_pro();
@@ -466,17 +478,22 @@ fn default_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str) -> A
         return Action::OpenAt { panel: panel.to_owned(), anchor: mate.to_string(), placement: Placement::Tab { before } };
     }
     let order = app.ui.dock.order();
-    let Some(at) = order.iter().position(|g| *g == group) else { return open };
     let docked = |g: &Group| PANELS.iter().filter(|p| p.2 == *g).map(|p| p.0).find(|id| in_dock_column(layout, id));
     let new_group =
         |anchor: &str, below: bool| Action::OpenAt { panel: panel.to_owned(), anchor: anchor.to_owned(), placement: Placement::Group { below, height: None } };
-    if let Some(anchor) = order[at + 1..].iter().find_map(docked) {
-        new_group(anchor, false)
-    } else if let Some(anchor) = order[..at].iter().rev().find_map(docked) {
-        new_group(anchor, true)
-    } else {
-        open
+    if let Some(at) = order.iter().position(|g| *g == group) {
+        if let Some(anchor) = order[at + 1..].iter().find_map(docked) {
+            return new_group(anchor, false);
+        }
+        if let Some(anchor) = order[..at].iter().rev().find_map(docked) {
+            return new_group(anchor, true);
+        }
+    } else if panel == "cameraSettings"
+        && let Some(anchor) = order.iter().rev().find_map(docked)
+    {
+        return new_group(anchor, true);
     }
+    open
 }
 
 /// The panel a command names, if any.
@@ -564,6 +581,18 @@ pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     let workspace = app.ui.docking.as_ref()?;
     let panel = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")).and_then(normalize)?;
     Some(workspace.layout.contains(&panel.to_string()))
+}
+
+/// True when `id` is currently present, the active tab in its group, and not collapsed.
+pub(crate) fn is_visible(app: &PhotocraftApp, id: &str) -> bool {
+    let Some(panel) = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")).and_then(normalize) else {
+        return false;
+    };
+    let Some(workspace) = app.ui.docking.as_ref() else {
+        return panel == "timeline" && app.ui.timeline.open;
+    };
+    let layout = &workspace.layout;
+    layout.contains(&panel.to_string()) && panel_active(layout, panel) && !collapsed_members(app, layout).contains(panel)
 }
 
 /// Parse a docking command id and its params as craft-ui's [`DockCommand`] and run it. Panels
@@ -1660,7 +1689,8 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             return;
         }
         let pro = app.ui.theme.is_pro();
-        for group in Group::ALL {
+        const AUX_GROUPS: [Group; 4] = [Group::Timeline, Group::CameraStudio, Group::CameraSettings, Group::AudioStudio];
+        for group in Group::ALL.into_iter().chain(AUX_GROUPS) {
             *group.shown_mut(&mut app.ui.panels) = PANELS.iter().filter(|p| p.2 == group).any(|p| layout.contains(&p.0.to_owned()));
             for (index, label) in group.tabs(pro).iter().enumerate() {
                 if let Some(id) = normalize(label) {

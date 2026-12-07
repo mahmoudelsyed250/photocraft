@@ -646,7 +646,7 @@ fn handle_modal_canvas_keys(app: &mut PhotocraftApp, ctx: &egui::Context, focus:
         return true;
     }
     // Move tool / Free Transform: arrows nudge (⇧ ×10, ⌥ duplicates first).
-    if focus == Focus::None && crate::move_mods::arrow_keys(app, ctx) {
+    if focus == Focus::None && !crate::shortcut_dispatch::timeline_has_focus(app, ctx) && crate::move_mods::arrow_keys(app, ctx) {
         return true;
     }
     // Moved pixels still floating: ↩ drops them.
@@ -784,6 +784,19 @@ fn handle_pen_and_work_path_keys(app: &mut PhotocraftApp, ctx: &egui::Context, f
     false
 }
 
+fn consume_plain_key(ctx: &egui::Context, target_key: Key) -> bool {
+    ctx.input_mut(|i| {
+        if let Some(idx) = i.events.iter().position(|ev| {
+            matches!(ev, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == target_key && modifiers.is_none())
+        }) {
+            i.events.remove(idx);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Handles Timeline-specific keys that are contextually gated from Canvas:
 /// - Plain Space (non-repeat) toggles Play/Pause when Timeline owns Space, consuming the key so Hand/Pan never activates.
 /// - Shift+Delete / Shift+Backspace deletes selected frame slots when Timeline has focus.
@@ -814,16 +827,6 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) ->
             return true;
         }
     }
-    if crate::shortcut_dispatch::has_selected_audio_clips(app) {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete) || i.consume_key(Modifiers::SHIFT, Key::Backspace)) {
-            crate::shortcut_dispatch::dispatch_timeline_delete_slots(app, ctx);
-            return true;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
-            crate::shortcut_dispatch::dispatch_audio_split_hook(app, ctx);
-            return true;
-        }
-    }
     if !crate::shortcut_dispatch::timeline_has_focus(app, ctx) {
         return false;
     }
@@ -835,7 +838,7 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) ->
         app.ui.timeline.selection,
         crate::timeline_ui::TimelineSelection::Audio { ref clips, .. } if !clips.is_empty()
     ) || crate::shortcut_dispatch::resolve_audio_split_targets(app, ctx).is_some();
-    if has_audio_split && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
+    if has_audio_split && consume_plain_key(ctx, Key::S) {
         crate::shortcut_dispatch::dispatch_audio_split_hook(app, ctx);
         return true;
     }

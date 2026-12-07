@@ -684,6 +684,9 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
             app.sync_views();
             crate::panels::timeline_playblast::handle_playblast_result(app, result);
         }
+        JobOutcome::Done(ref result) if matches!(e.command.as_str(), "animation.audio.import" | "animation.audio.importBatch") => {
+            finish_audio_import(app, &e.command, result, e.label);
+        }
         JobOutcome::Done(_) if cancelled_batch => {
             app.ui.status = crate::i18n::fmt(tl!("Canceled {label}"), &[("label", &e.label)]);
             app.ui.status_error = false;
@@ -705,6 +708,15 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
             app.ui.status_error = false;
         }
     }
+}
+
+fn finish_audio_import(app: &mut PhotocraftApp, cmd: &str, result: &Value, label: String) {
+    app.sync_views();
+    app.ui.timeline.audio_slip_open = true;
+    crate::timeline_ui::select_audio_clips_from_reply(app, cmd, result);
+    crate::timeline_ui::sync_timeline_selection_from_app(app);
+    app.ui.status = label;
+    app.ui.status_error = false;
 }
 
 /// What [`crate::PhotocraftApp::open_bytes`] does after decoding, for a background open's result

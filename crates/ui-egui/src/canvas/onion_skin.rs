@@ -200,10 +200,11 @@ fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egu
         return None;
     }
 
-    let mut sample = vec![0.0_f32; ch];
+    let region = cel.surface.read_region(bounds);
     let mut pixels = Vec::with_capacity(pixel_count);
     let scale_x = w as f32 / tex_w as f32;
     let scale_y = h as f32 / tex_h as f32;
+    let w_usize = w as usize;
 
     for ty in 0..tex_h {
         let dy = if tex_h == h as usize {
@@ -212,7 +213,7 @@ fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egu
             ((ty as f32 + 0.5) * scale_y).floor() as i32
         }
         .clamp(0, max_y);
-        let sy = bounds.y0.saturating_add(dy);
+        let row_base = (dy as usize) * w_usize;
         for tx in 0..tex_w {
             let dx = if tex_w == w as usize {
                 i32::try_from(tx).unwrap_or(max_x)
@@ -220,9 +221,8 @@ fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egu
                 ((tx as f32 + 0.5) * scale_x).floor() as i32
             }
             .clamp(0, max_x);
-            let sx = bounds.x0.saturating_add(dx);
-            cel.surface.read_pixel(sx, sy, &mut sample);
-            let alpha_f = if fmt.alpha { sample.get(ch - 1).copied().unwrap_or(0.0) } else { 1.0 };
+            let base = (row_base + dx as usize) * ch;
+            let alpha_f = if fmt.alpha { region.get(base + ch - 1).copied().unwrap_or(0.0) } else { 1.0 };
             let alpha = if alpha_f.is_finite() { (alpha_f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 } else { 0 };
             pixels.push(Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], alpha));
         }

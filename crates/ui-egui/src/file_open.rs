@@ -531,13 +531,15 @@ impl PhotocraftApp {
             );
             match res {
                 Ok(reply) => {
-                    self.ui.timeline.audio_slip_open = true;
-                    crate::timeline_ui::select_audio_clips_from_reply(self, "animation.audio.importBatch", &reply);
-                    let (doc_cloned, active_layer) = match self.session.active() {
-                        Some(st) => (Some(st.doc.clone()), st.active_layer),
-                        None => (None, None),
-                    };
-                    self.ui.timeline.sanitize_and_sync_selection(doc_cloned.as_deref(), active_layer);
+                    if reply.get("pending") != Some(&serde_json::Value::Bool(true)) {
+                        self.ui.timeline.audio_slip_open = true;
+                        crate::timeline_ui::select_audio_clips_from_reply(self, "animation.audio.importBatch", &reply);
+                        let (doc_cloned, active_layer) = match self.session.active() {
+                            Some(st) => (Some(st.doc.clone()), st.active_layer),
+                            None => (None, None),
+                        };
+                        self.ui.timeline.sanitize_and_sync_selection(doc_cloned.as_deref(), active_layer);
+                    }
                 }
                 Err(e) => self.failed(e),
             }

@@ -140,9 +140,14 @@ pub fn claim_delete_keys(ctx: &egui::Context, id: egui::Id) {
 
 impl Focus {
     pub fn of(ctx: &egui::Context) -> Focus {
-        // A layer rename and a zoom field keep their keys even in the frame egui drops their
-        // focus (Esc, Tab).
-        if ctx.text_edit_focused() || crate::layer_row_ui::rename_active(ctx) || crate::zoom_field::editing(ctx) {
+        // A layer rename, timeline/audio rename, and zoom field keep their keys even in the frame
+        // egui drops their focus (Esc, Tab).
+        if ctx.text_edit_focused()
+            || crate::layer_row_ui::rename_active(ctx)
+            || crate::panels::timeline_audio::audio_rename_active(ctx)
+            || crate::panels::timeline_stack::stack_rename_active(ctx)
+            || crate::zoom_field::editing(ctx)
+        {
             Focus::Text
         } else if ctx.egui_wants_keyboard_input() {
             let owner = ctx.data(|d| d.get_temp::<egui::Id>(delete_owner_id()));
@@ -235,54 +240,82 @@ const POSITIONAL: [Key; 2] = [Key::Period, Key::Comma];
 /// someone else (opens a dialog, a prompt, a menu or inline type), leaving the later presses to
 /// it. While typing (inline type), clipboard and select-all shortcuts belong to the text.
 /// Returns true when a shortcut was dispatched.
-pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Focus, editing: bool) -> bool {
-    // Building the table walks the registry: only do it when a key went down.
-    if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
-        return false;
-    }
-    if !editing && focus != Focus::Text && timeline_has_focus(app, ctx) {
-        let ctrl_shift_a = ctx.input_mut(|i| {
-            let hit = i.events.iter().any(|ev| {
-                matches!(
+fn consume_timeline_arrow_key(ctx: &egui::Context, target_key: Key) {
+    ctx.input_mut(|i| {
+        if let Some(idx) = i.events.iter().position(|ev| {
+            matches!(ev, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == target_key && !modifiers.any())
+        }) {
+            i.events.remove(idx);
+        }
+    });
+}
+
+fn try_dispatch_timeline_pre_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
+    let ctrl_shift_a = ctx.input_mut(|i| {
+        let hit = i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key { key: Key::A, pressed: true, modifiers, .. }
+                    if (modifiers.command || modifiers.ctrl) && modifiers.shift && !modifiers.alt
+            )
+        });
+        if hit {
+            i.events.retain(|ev| {
+                !matches!(
                     ev,
                     egui::Event::Key { key: Key::A, pressed: true, modifiers, .. }
                         if (modifiers.command || modifiers.ctrl) && modifiers.shift && !modifiers.alt
                 )
             });
-            if hit {
-                i.events.retain(|ev| {
-                    !matches!(
-                        ev,
-                        egui::Event::Key { key: Key::A, pressed: true, modifiers, .. }
-                            if (modifiers.command || modifiers.ctrl) && modifiers.shift && !modifiers.alt
-                    )
-                });
+        }
+        hit
+    });
+    if ctrl_shift_a && dispatch_timeline_select_all(app, ctx, true) {
+        return true;
+    }
+    let dir = ctx.input(|i| {
+        i.events.iter().find_map(|ev| match ev {
+            egui::Event::Key { key: Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any() => {
+                Some((Key::ArrowUp, -1_isize))
             }
-            hit
+            egui::Event::Key { key: Key::ArrowDown, pressed: true, modifiers, .. } if !modifiers.any() => {
+                Some((Key::ArrowDown, 1_isize))
+            }
+            _ => None,
+        })
+    });
+    if let Some((key, step)) = dir {
+        let next_id = app.session.active().and_then(|st| {
+            let list: Vec<u64> = st
+                .doc
+                .walk()
+                .into_iter()
+                .rev()
+                .filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id.0))
+                .collect();
+            if list.is_empty() {
+                return None;
+            }
+            let cur_idx = st.active_layer.and_then(|al| list.iter().position(|&id| id == al.0)).unwrap_or(0);
+            let target = (cur_idx as isize + step).clamp(0, (list.len() - 1) as isize) as usize;
+            list.get(target).copied()
         });
-        if ctrl_shift_a && dispatch_timeline_select_all(app, ctx, true) {
+        if let Some(lid) = next_id {
+            consume_timeline_arrow_key(ctx, key);
+            let _ = crate::menus::invoke(app, ctx, "layer.select", json!({ "layer": lid }));
             return true;
         }
-        let dir = ctx.input(|i| {
-            i.events.iter().find_map(|ev| match ev {
-                egui::Event::Key { key: Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any() => Some(-1_isize),
-                egui::Event::Key { key: Key::ArrowDown, pressed: true, modifiers, .. } if !modifiers.any() => Some(1_isize),
-                _ => None,
-            })
-        });
-        if let Some(step) = dir {
-            let next_id = app.session.active().and_then(|st| {
-                let list: Vec<u64> = st.doc.walk().into_iter().filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id.0)).collect();
-                if list.is_empty() { return None; }
-                let cur_idx = st.active_layer.and_then(|al| list.iter().position(|&id| id == al.0)).unwrap_or(0);
-                let target = (cur_idx as isize + step).clamp(0, (list.len() - 1) as isize) as usize;
-                list.get(target).copied()
-            });
-            if let Some(lid) = next_id {
-                let _ = crate::menus::invoke(app, ctx, "layer.select", json!({ "layer": lid }));
-                return true;
-            }
-        }
+    }
+    false
+}
+
+pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Focus, editing: bool) -> bool {
+    // Building the table walks the registry: only do it when a key went down.
+    if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+        return false;
+    }
+    if !editing && focus != Focus::Text && timeline_has_focus(app, ctx) && try_dispatch_timeline_pre_keys(app, ctx) {
+        return true;
     }
     const TEXT_OWNED: [&str; 6] = ["edit.copy", "edit.cut", "edit.paste", "edit.copyMerged", "select.all", "edit.pasteSpecial.pasteInPlace"];
     let raw_table: Vec<(String, KeyboardShortcut)> =
@@ -335,20 +368,20 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
 }
 
 fn pointer_over_camera_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
-    crate::panel_docking::checked(app, "window.panel.cameraStudio").unwrap_or(false)
+    crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
         && app
             .ui
             .timeline
-            .last_camera_studio_rect
+            .fresh_camera_studio_rect(ctx.cumulative_frame_nr())
             .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
 }
 
 fn pointer_over_audio_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
-    crate::panel_docking::checked(app, "window.panel.audioStudio").unwrap_or(false)
+    crate::panel_docking::is_visible(app, "window.panel.audioStudio")
         && app
             .ui
             .timeline
-            .last_audio_studio_rect
+            .fresh_audio_studio_rect(ctx.cumulative_frame_nr())
             .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
 }
 
@@ -365,10 +398,11 @@ pub(crate) fn pointer_over_timeline(app: &PhotocraftApp, ctx: &egui::Context) ->
 
 /// True when Timeline shortcuts (clipboard/delete/play) should take precedence over Canvas.
 pub(crate) fn timeline_has_focus(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    let any_panel_vis = app.ui.timeline.open
+        || crate::panel_docking::is_visible(app, "window.panel.audioStudio")
+        || crate::panel_docking::is_visible(app, "window.panel.cameraStudio");
     app.session.active().is_some_and(|st| st.doc.timeline.is_some())
-        && ((app.ui.timeline.open && (pointer_over_timeline(app, ctx) || app.ui.timeline.focused))
-            || pointer_over_camera_studio(app, ctx)
-            || pointer_over_audio_studio(app, ctx))
+        && (pointer_over_timeline(app, ctx) || (any_panel_vis && app.ui.timeline.focused))
 }
 
 /// True when Timeline owns plain `Space` for Play/Pause instead of Canvas Hand/Pan.
@@ -416,6 +450,7 @@ fn record_shortcut_outcome(ctx: &egui::Context, id: &str, outcome: Outcome) {
 fn run_timeline_cmd(app: &mut PhotocraftApp, ctx: &egui::Context, cmd: &str, params: serde_json::Value, mutating: bool) {
     if mutating {
         app.ui.timeline.playing = false;
+        app.audio_player.stop();
     }
     let outcome = match crate::menus::invoke(app, ctx, cmd, params) {
         Ok(reply) => {
@@ -517,6 +552,7 @@ pub(crate) fn resolve_audio_split_targets(app: &PhotocraftApp, ctx: &egui::Conte
 
     let in_audio_ctx = app.ui.timeline.filter_tab == crate::timeline_ui::TimelineFilterTab::Audio
         || app.ui.timeline.audio_slip_open
+        || pointer_over_audio_studio(app, ctx)
         || matches!(app.ui.timeline.selection, crate::timeline_ui::TimelineSelection::Audio { .. });
     if in_audio_ctx {
         for tr in &audio.tracks {
@@ -594,15 +630,6 @@ pub(crate) fn dispatch_timeline_delete_slots(app: &mut PhotocraftApp, ctx: &egui
     run_timeline_cmd(app, ctx, "animation.frame.delete", json!({ "targets": targets, "linked": linked }), true);
 }
 
-/// True when Timeline is open and at least one audio clip is currently selected.
-pub(crate) fn has_selected_audio_clips(app: &PhotocraftApp) -> bool {
-    app.ui.timeline.open
-        && matches!(
-            app.ui.timeline.selection,
-            crate::timeline_ui::TimelineSelection::Audio { ref clips, .. } if !clips.is_empty()
-        )
-}
-
 fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, all_tracks: bool) -> bool {
     use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
     let Some(st) = app.session.active() else { return false };
@@ -663,9 +690,6 @@ fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, al
 fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, shift: bool) -> bool {
     if !matches!(id, "edit.copy" | "edit.cut" | "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "edit.clear" | "select.all") {
         return false;
-    }
-    if id != "select.all" && has_selected_audio_clips(app) && Focus::of(ctx) != Focus::Text {
-        return dispatch_audio_timeline_shortcut(app, ctx, id, shift);
     }
     if !timeline_has_focus(app, ctx) {
         return false;

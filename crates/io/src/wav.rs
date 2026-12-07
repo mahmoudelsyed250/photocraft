@@ -29,6 +29,7 @@ pub enum AudioDecodeError {
     NoAudioTrack,
     TooLong,
     InvalidStream(String),
+    Cancelled,
 }
 
 impl fmt::Display for AudioDecodeError {
@@ -39,6 +40,7 @@ impl fmt::Display for AudioDecodeError {
             Self::NoAudioTrack => write!(f, "no decodable audio stream found in file"),
             Self::TooLong => write!(f, "decoded audio exceeds the 512 MiB PCM memory limit"),
             Self::InvalidStream(why) => write!(f, "invalid audio stream parameters: {why}"),
+            Self::Cancelled => write!(f, "audio decoding was cancelled"),
         }
     }
 }
@@ -96,28 +98,27 @@ fn append_decoded_packet(
     Ok(())
 }
 
-/// Decodes MP3, FLAC, WAV, AIFF, OGG, or M4A/AAC bytes into interleaved `i16` PCM while
-/// preserving the source's true `sample_rate` and `channels` and enforcing strict memory bounds.
-pub fn decode_audio(bytes: &[u8], hint_ext: Option<&str>) -> Result<DecodedAudioPcm, AudioDecodeError> {
+type ProbedAudioStream = (
+    Box<dyn symphonia::core::formats::FormatReader>,
+    u32,
+    Box<dyn symphonia::core::codecs::Decoder>,
+);
+
+fn probe_audio_stream(bytes: Vec<u8>, hint_ext: Option<&str>) -> Result<ProbedAudioStream, AudioDecodeError> {
     use std::io::Cursor;
     use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
-    use symphonia::core::errors::Error as SymphoniaError;
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
-
-    if bytes.is_empty() {
-        return Err(AudioDecodeError::EmptyInput);
-    }
 
     let mut hint = Hint::new();
     if let Some(ext) = hint_ext.map(str::trim).filter(|s| !s.is_empty()) {
         hint.with_extension(ext.trim_start_matches('.'));
     }
 
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
-    let mut format = symphonia::default::get_probe()
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    let format = symphonia::default::get_probe()
         .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| AudioDecodeError::UnsupportedOrCorrupt(e.to_string()))?
         .format;
@@ -128,9 +129,30 @@ pub fn decode_audio(bytes: &[u8], hint_ext: Option<&str>) -> Result<DecodedAudio
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or(AudioDecodeError::NoAudioTrack)?;
     let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
+    let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioDecodeError::UnsupportedOrCorrupt(e.to_string()))?;
+
+    Ok((format, track_id, decoder))
+}
+
+/// Decodes owned MP3, FLAC, WAV, AIFF, OGG, or M4A/AAC bytes into interleaved `i16` PCM while
+/// checking `is_cancelled` periodically to abort long decodes cleanly.
+pub fn decode_audio_owned_with_cancel(
+    bytes: Vec<u8>,
+    hint_ext: Option<&str>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<DecodedAudioPcm, AudioDecodeError> {
+    use symphonia::core::errors::Error as SymphoniaError;
+
+    if bytes.is_empty() {
+        return Err(AudioDecodeError::EmptyInput);
+    }
+    if is_cancelled() {
+        return Err(AudioDecodeError::Cancelled);
+    }
+
+    let (mut format, track_id, mut decoder) = probe_audio_stream(bytes, hint_ext)?;
 
     let mut out_samples: Vec<i16> = Vec::new();
     let mut out_rate: Option<u32> = None;
@@ -138,8 +160,14 @@ pub fn decode_audio(bytes: &[u8], hint_ext: Option<&str>) -> Result<DecodedAudio
     let mut sample_buf = None;
     let mut consecutive_errors = 0usize;
     let mut resets = 0usize;
+    let mut packet_count = 0usize;
 
     loop {
+        if packet_count.is_multiple_of(64) && is_cancelled() {
+            return Err(AudioDecodeError::Cancelled);
+        }
+        packet_count = packet_count.wrapping_add(1);
+
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -177,6 +205,18 @@ pub fn decode_audio(bytes: &[u8], hint_ext: Option<&str>) -> Result<DecodedAudio
         return Err(AudioDecodeError::NoAudioTrack);
     }
     Ok(DecodedAudioPcm { samples: out_samples, sample_rate, channels })
+}
+
+/// Decodes owned MP3, FLAC, WAV, AIFF, OGG, or M4A/AAC bytes into interleaved `i16` PCM without
+/// copying the input buffer.
+pub fn decode_audio_owned(bytes: Vec<u8>, hint_ext: Option<&str>) -> Result<DecodedAudioPcm, AudioDecodeError> {
+    decode_audio_owned_with_cancel(bytes, hint_ext, || false)
+}
+
+/// Decodes MP3, FLAC, WAV, AIFF, OGG, or M4A/AAC bytes into interleaved `i16` PCM while
+/// preserving the source's true `sample_rate` and `channels` and enforcing strict memory bounds.
+pub fn decode_audio(bytes: &[u8], hint_ext: Option<&str>) -> Result<DecodedAudioPcm, AudioDecodeError> {
+    decode_audio_owned(bytes.to_vec(), hint_ext)
 }
 
 /// A decoded mono track: samples in `-1.0..=1.0`, plus the source's own rate and channel count.
@@ -543,5 +583,22 @@ mod tests {
         assert_eq!(decoded.samples, vec![10_000, -10_000, 20_000, -20_000]);
         assert!(decode_audio(&[], Some("wav")).is_err());
         assert!(decode_audio(b"not valid audio", Some("mp3")).is_err());
+    }
+
+    #[test]
+    fn decode_audio_owned_avoids_copy_and_respects_cancellation() {
+        let mut pcm = Vec::new();
+        for (l, r) in [(10_000i16, -10_000i16), (20_000, -20_000)] {
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let file = wav(1, 2, 48_000, 16, &pcm);
+        let decoded = decode_audio_owned(file.clone(), Some("wav")).expect("owned decode succeeds");
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.samples, vec![10_000, -10_000, 20_000, -20_000]);
+        assert_eq!(decode_audio_owned(Vec::new(), Some("wav")), Err(AudioDecodeError::EmptyInput));
+        assert!(decode_audio_owned(b"not valid audio".to_vec(), Some("mp3")).is_err());
+        assert_eq!(decode_audio_owned_with_cancel(file, Some("wav"), || true), Err(AudioDecodeError::Cancelled));
     }
 }

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 use crate::panels::timeline_audio::{
-    AUDIO_DROP_ZONE_H, AUDIO_ROW_H, AudioClipDrag, AudioMenuResult, AudioUiState, audio_scroll_frames, paint_audio_drag_overlay,
-    paint_audio_stack_header, paint_audio_track_row, paint_new_track_drop_zone,
+    AUDIO_DROP_ZONE_H, AUDIO_ROW_H, AudioClipDrag, AudioMenuResult, AudioUiState, audio_scroll_frames,
+    paint_audio_drag_overlay, paint_audio_stack_header, paint_audio_track_row, paint_new_track_drop_zone,
 };
 use crate::panels::timeline_camera::{
     CAMERA_ROW_H, CUTS_ROW_H, CameraMenuResult, CameraUiState, paint_camera_cuts_stack_header, paint_camera_cuts_track_row,
@@ -623,11 +623,22 @@ fn paint_sticky_top_ruler(
     }
 }
 
+fn stack_rename_pass_id() -> egui::Id {
+    egui::Id::unique("pc-tl-stack-rename-pass")
+}
+
+pub(crate) fn stack_rename_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(stack_rename_pass_id()))
+        .is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+}
+
 fn render_inline_rename(ui: &mut egui::Ui, row: &StackRowInfo, body_rect: Rect, stack_col: &mut StackColumnState, out: &mut StripActions) -> bool {
     let Some((rename_id, buf)) = &mut stack_col.rename else { return false };
     if *rename_id != row.id {
         return false;
     }
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(stack_rename_pass_id(), pass));
     let edit_id = egui::Id::unique(("tl-row-rename", row.id.0));
     let mut should_clear = false;
     let resp = ui
@@ -1326,20 +1337,16 @@ fn interact_stack_row(
 
         if v.is_some() {
             let ctx_at = context_frame.unwrap_or(at);
-            let menu_frames = if sel_sorted.is_empty() { vec![ctx_at] } else { sel_sorted.clone() };
-            let targets_json = selection_targets_value(selection, Some(row.id), ctx_at);
-            let multi_layer_merge = selection_multi_layer_range(selection);
             show_cell_context_menu(
                 &resp,
                 len,
                 ctx_at,
                 work_cropped,
-                &menu_frames,
-                &targets_json,
-                multi_layer_merge,
+                selection,
+                Some(row.id),
+                &sel_sorted,
                 has_clip,
                 sel_contiguous && sel_len >= 2,
-                !menu_frames.is_empty(),
                 range_from.unwrap_or(ctx_at),
                 range_to.unwrap_or(ctx_at),
                 link_tracks,
@@ -1711,7 +1718,10 @@ fn render_audio_tracks_section(
         });
         lane_rects.push((idx, left_rect, track_rect));
     }
-    let show_drop_zone = matches!(audio_ui.clip_drag.as_ref(), Some(AudioClipDrag::Move { .. }));
+    let show_drop_zone = audio_ui
+        .clip_drag
+        .as_ref()
+        .is_some_and(|d| d.source() == audio_ui.source && matches!(d, AudioClipDrag::Move { .. }));
     let drop_left_rect = if show_drop_zone {
         let drop_y = top_y + tracks.len() as f32 * AUDIO_ROW_H;
         let dl = Rect::from_min_size(pos2(outer_rect.left(), drop_y), vec2(header_w, AUDIO_DROP_ZONE_H));
@@ -1740,7 +1750,10 @@ fn render_audio_tracks_section(
         });
     }
     if let Some((dl, dr)) = drop_left_rect {
-        let active = matches!(audio_ui.clip_drag.as_ref(), Some(AudioClipDrag::Move { create_new_track: true, .. }));
+        let active = audio_ui
+            .clip_drag
+            .as_ref()
+            .is_some_and(|d| d.source() == audio_ui.source && matches!(d, AudioClipDrag::Move { create_new_track: true, .. }));
         ui.painter().rect_filled(dl, egui::CornerRadius::ZERO, t.chrome.gamma_multiply(0.85));
         ui.painter().line_segment([dl.left_bottom(), dl.right_bottom()], Stroke::new(1.0, t.card_border));
         paint_new_track_drop_zone(ui.painter(), t, dr, active);
@@ -1919,7 +1932,11 @@ pub(crate) fn multi_track_stack_view(
         _ => Vec::new(),
     };
     let show_audio_empty = filter_tab == TimelineFilterTab::Audio && visible_audio_tracks.is_empty();
-    let show_new_audio_drop = !visible_audio_tracks.is_empty() && matches!(audio_ui.clip_drag.as_ref(), Some(AudioClipDrag::Move { .. }));
+    let show_new_audio_drop = !visible_audio_tracks.is_empty()
+        && audio_ui
+            .clip_drag
+            .as_ref()
+            .is_some_and(|d| d.source() == audio_ui.source && matches!(d, AudioClipDrag::Move { .. }));
     let audio_h = if show_audio_empty {
         AUDIO_ROW_H
     } else {

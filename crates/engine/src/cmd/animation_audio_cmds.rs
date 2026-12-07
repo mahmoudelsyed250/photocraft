@@ -265,14 +265,21 @@ fn ensure_timeline_for_audio(doc: &mut Document, min_dur_sec: f64, offset: Optio
     fps
 }
 
-fn decode_audio_asset_from_path(path_str: &str) -> Result<Arc<AudioAsset>> {
-    let resolved = crate::doc_path::resolve(path_str).map_err(|why| crate::doc_path::refusal("the audio file", path_str, why))?;
-    let bytes = crate::allocation::read_file_within(&resolved, MAX_AUDIO_FILE_BYTES)
+fn decode_audio_asset_from_resolved(
+    path_str: &str,
+    resolved: &std::path::Path,
+    ctx: &crate::jobs::JobCtx,
+) -> Result<Arc<AudioAsset>> {
+    ctx.check()?;
+    let bytes = crate::allocation::read_file_within(resolved, MAX_AUDIO_FILE_BYTES)
         .map_err(|e| EngineError::Other(format!("could not read `{}`: {e}", resolved.display())))?;
+    ctx.check()?;
     let path_obj = std::path::Path::new(path_str);
     let hint_ext = path_obj.extension().and_then(|e| e.to_str());
-    let decoded = photocraft_io::wav::decode_audio(&bytes, hint_ext)
-        .map_err(|e| EngineError::Other(format!("could not decode audio `{path_str}`: {e}")))?;
+    let decoded = photocraft_io::wav::decode_audio_owned_with_cancel(bytes, hint_ext, || ctx.cancelled()).map_err(|e| match e {
+        photocraft_io::wav::AudioDecodeError::Cancelled => EngineError::Cancelled,
+        other => EngineError::Other(format!("could not decode audio `{path_str}`: {other}")),
+    })?;
     let display_name = path_obj.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav").to_string();
     Ok(Arc::new(
         AudioAsset::from_pcm_i16(AudioAssetId::fresh(), display_name, decoded.sample_rate, decoded.channels, Arc::new(decoded.samples))
@@ -305,6 +312,99 @@ fn ensure_unique_asset_id(audio: &AudioTimeline, mut asset: Arc<AudioAsset>) -> 
     asset
 }
 
+fn assets_match_content(a: &AudioAsset, b: &AudioAsset) -> bool {
+    a.sample_rate == b.sample_rate
+        && a.channels == b.channels
+        && (Arc::ptr_eq(&a.pcm_i16, &b.pcm_i16) || a.pcm_i16 == b.pcm_i16)
+}
+
+fn resolve_pasted_asset_id(
+    audio: &mut AudioTimeline,
+    entry_asset: &Arc<AudioAsset>,
+    asset_remap: &mut std::collections::BTreeMap<AudioAssetId, AudioAssetId>,
+) -> AudioAssetId {
+    if let Some(&mapped) = asset_remap.get(&entry_asset.id) {
+        return mapped;
+    }
+    let resolved = match audio.assets.get(&entry_asset.id) {
+        None => {
+            audio.assets.insert(entry_asset.id, Arc::clone(entry_asset));
+            entry_asset.id
+        }
+        Some(existing) if assets_match_content(existing, entry_asset) => entry_asset.id,
+        Some(_) => {
+            let unique = ensure_unique_asset_id(audio, Arc::clone(entry_asset));
+            let new_id = unique.id;
+            audio.assets.insert(new_id, unique);
+            new_id
+        }
+    };
+    asset_remap.insert(entry_asset.id, resolved);
+    resolved
+}
+
+fn apply_imported_audio(
+    cmd: &str,
+    doc: &mut Document,
+    asset: Arc<AudioAsset>,
+    offset: Option<i32>,
+    start_sec_param: Option<f64>,
+    add_track: bool,
+    target_track: Option<AudioTrackId>,
+) -> Result<Option<u64>> {
+    let dur_sec = asset.duration_seconds();
+    let fps = ensure_timeline_for_audio(doc, dur_sec, offset);
+    let cur_sec = doc.timeline.as_ref().map_or(0.0, |t| t.current as f64 / f64::from(fps));
+    let start_sec = start_sec_param.unwrap_or_else(|| offset.map_or(0.0, |off| f64::from(off) / f64::from(fps)));
+
+    if let Some(tid) = target_track
+        && let Some(audio) = doc.audio.as_mut()
+    {
+        let Some(tr_idx) = audio.tracks.iter().position(|t| t.id == tid) else {
+            return Err(bad(cmd, format!("audio track {} not found", tid.0)));
+        };
+        if audio.tracks.get(tr_idx).is_some_and(|t| t.locked) {
+            return Err(bad(cmd, "target audio track is locked"));
+        }
+        let desired = start_sec_param.unwrap_or_else(|| offset.map_or(cur_sec, |off| f64::from(off) / f64::from(fps)));
+        let place_start = audio
+            .tracks
+            .get(tr_idx)
+            .map_or(desired, |t| next_non_overlapping_start(t, desired, dur_sec));
+        let asset = ensure_unique_asset_id(audio, asset);
+        let asset_id = asset.id;
+        audio.assets.insert(asset_id, asset);
+        let cid = AudioClipId(audio.alloc_id());
+        let mut clip = AudioClip {
+            id: cid,
+            asset_id,
+            timeline_start_sec: place_start,
+            source_offset_sec: 0.0,
+            duration_sec: dur_sec,
+            ..AudioClip::default()
+        };
+        clamp_clip_non_destructive(&mut clip, dur_sec, false);
+        if let Some(track) = audio.tracks.get_mut(tr_idx) {
+            track.clips.push(clip);
+            sort_track_clips(track);
+        }
+        return Ok(Some(cid.0));
+    }
+    if add_track && let Some(audio) = doc.audio.as_mut() {
+        let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
+        let asset = ensure_unique_asset_id(audio, asset);
+        let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
+        if let Some(tr) = audio.track_by_id_mut(tid) {
+            tr.color = color;
+        }
+        return Ok(Some(cid.0));
+    }
+    let tl_audio = AudioTimeline::from_single_asset(asset, start_sec);
+    let created = tl_audio.primary_clip().map(|c| c.id.0);
+    doc.audio = Some(tl_audio);
+    Ok(created)
+}
+
 fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "animation.audio.import";
     let path_str = p
@@ -318,62 +418,40 @@ fn import_audio(s: &mut Session, p: &Value) -> Result<Value> {
     let start_sec_param = opt_f64_range(CMD, p, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
     let add_track = opt_bool(CMD, p, "addTrack")?.unwrap_or(false);
     let target_track = opt_u64(CMD, p, "targetTrackId")?.map(AudioTrackId);
-    let asset = decode_audio_asset_from_path(&path_str)?;
-    let mut created_cid: Option<u64> = None;
+    let resolved = crate::doc_path::resolve(&path_str).map_err(|why| crate::doc_path::refusal("the audio file", &path_str, why))?;
 
-    s.edit("Import Audio", |doc, _| {
-        let dur_sec = asset.duration_seconds();
-        let fps = ensure_timeline_for_audio(doc, dur_sec, offset);
-        let cur_sec = doc.timeline.as_ref().map_or(0.0, |t| t.current as f64 / f64::from(fps));
-        let start_sec = start_sec_param.unwrap_or_else(|| offset.map_or(0.0, |off| f64::from(off) / f64::from(fps)));
-
-        if let Some(tid) = target_track
-            && let Some(audio) = doc.audio.as_mut()
-        {
-            let Some(tr_idx) = audio.tracks.iter().position(|t| t.id == tid) else {
-                return Err(bad(CMD, format!("audio track {} not found", tid.0)));
-            };
-            if audio.tracks[tr_idx].locked {
-                return Err(bad(CMD, "target audio track is locked"));
-            }
-            let desired = start_sec_param.unwrap_or_else(|| offset.map_or(cur_sec, |off| f64::from(off) / f64::from(fps)));
-            let place_start = next_non_overlapping_start(&audio.tracks[tr_idx], desired, dur_sec);
-            let asset = ensure_unique_asset_id(audio, asset);
-            let asset_id = asset.id;
-            audio.assets.insert(asset_id, asset);
-            let cid = AudioClipId(audio.alloc_id());
-            let mut clip = AudioClip {
-                id: cid,
-                asset_id,
-                timeline_start_sec: place_start,
-                source_offset_sec: 0.0,
-                duration_sec: dur_sec,
-                ..AudioClip::default()
-            };
-            clamp_clip_non_destructive(&mut clip, dur_sec, false);
-            audio.tracks[tr_idx].clips.push(clip);
-            sort_track_clips(&mut audio.tracks[tr_idx]);
-            created_cid = Some(cid.0);
-        } else if add_track && let Some(audio) = doc.audio.as_mut() {
-            let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
-            let asset = ensure_unique_asset_id(audio, asset);
-            let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
-            if let Some(tr) = audio.track_by_id_mut(tid) {
-                tr.color = color;
-            }
-            created_cid = Some(cid.0);
-        } else {
-            let tl_audio = AudioTimeline::from_single_asset(asset, start_sec);
-            created_cid = tl_audio.primary_clip().map(|c| c.id.0);
-            doc.audio = Some(tl_audio);
+    if let Some(tid) = target_track
+        && let Some(audio) = s.active().and_then(|st| st.doc.audio.as_ref())
+    {
+        let Some(tr) = audio.track_by_id(tid) else {
+            return Err(bad(CMD, format!("audio track {} not found", tid.0)));
+        };
+        if tr.locked {
+            return Err(bad(CMD, "target audio track is locked"));
         }
-        Ok(())
-    })?;
-    let mut reply = info(s)?;
-    if let (Some(cid), Some(obj)) = (created_cid, reply.as_object_mut()) {
-        obj.insert("createdClipIds".into(), json!([cid]));
     }
-    Ok(reply)
+
+    let work = move |ctx: &crate::jobs::JobCtx| -> Result<Arc<AudioAsset>> {
+        ctx.check()?;
+        ctx.progress(0.1, "Decoding audio...");
+        let asset = decode_audio_asset_from_resolved(&path_str, &resolved, ctx)?;
+        ctx.progress(0.95, "Applying audio...");
+        ctx.check()?;
+        Ok(asset)
+    };
+    let apply = move |s: &mut Session, asset: Arc<AudioAsset>| -> Result<Value> {
+        let mut created_cid: Option<u64> = None;
+        s.edit("Import Audio", |doc, _| {
+            created_cid = apply_imported_audio(CMD, doc, asset, offset, start_sec_param, add_track, target_track)?;
+            Ok(())
+        })?;
+        let mut reply = info(s)?;
+        if let (Some(cid), Some(obj)) = (created_cid, reply.as_object_mut()) {
+            obj.insert("createdClipIds".into(), json!([cid]));
+        }
+        Ok(reply)
+    };
+    crate::jobs::run(s, "Import Audio", true, work, apply)
 }
 
 fn resolve_batch_seq_track(audio: &mut AudioTimeline, target_track: Option<AudioTrackId>, start_sec: f64, total_dur: f64, fallback_name: &str, single: bool) -> usize {
@@ -402,7 +480,10 @@ fn place_clips_sequential_on_track(
     let mut cursor = start_sec;
     for asset in assets {
         let dur = asset.duration_seconds();
-        let place_start = next_non_overlapping_start(&audio.tracks[tr_idx], cursor, dur);
+        let place_start = audio
+            .tracks
+            .get(tr_idx)
+            .map_or(cursor, |t| next_non_overlapping_start(t, cursor, dur));
         let asset = ensure_unique_asset_id(audio, asset);
         let asset_id = asset.id;
         audio.assets.insert(asset_id, asset);
@@ -416,11 +497,57 @@ fn place_clips_sequential_on_track(
             ..AudioClip::default()
         };
         clamp_clip_non_destructive(&mut clip, dur, false);
-        audio.tracks[tr_idx].clips.push(clip);
+        if let Some(track) = audio.tracks.get_mut(tr_idx) {
+            track.clips.push(clip);
+        }
         created_ids.push(cid.0);
         cursor = (place_start + dur).clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
     }
-    sort_track_clips(&mut audio.tracks[tr_idx]);
+    if let Some(track) = audio.tracks.get_mut(tr_idx) {
+        sort_track_clips(track);
+    }
+}
+
+fn apply_imported_batch(
+    cmd: &str,
+    doc: &mut Document,
+    assets: Vec<Arc<AudioAsset>>,
+    is_sequential: bool,
+    start_sec_param: Option<f64>,
+    at_frame: Option<usize>,
+    target_track: Option<AudioTrackId>,
+) -> Result<Vec<u64>> {
+    let mut created_ids: Vec<u64> = Vec::with_capacity(assets.len());
+    let total_dur: f64 = assets.iter().map(|a| a.duration_seconds()).sum();
+    let fps = ensure_timeline_for_audio(doc, total_dur, None);
+    let start_sec = start_sec_param
+        .unwrap_or_else(|| at_frame.map_or(0.0, |f| f as f64 / f64::from(fps)))
+        .clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+    let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
+
+    if let Some(tid) = target_track
+        && let Some(tr_idx) = audio.tracks.iter().position(|t| t.id == tid)
+    {
+        if audio.tracks.get(tr_idx).is_some_and(|t| t.locked) {
+            return Err(bad(cmd, "target audio track is locked"));
+        }
+        place_clips_sequential_on_track(audio, tr_idx, assets, start_sec, &mut created_ids);
+    } else if is_sequential {
+        let first_name = assets.first().map_or_else(|| "Audio".to_string(), |a| a.name.clone());
+        let tr_idx = resolve_batch_seq_track(audio, target_track, start_sec, total_dur, &first_name, assets.len() == 1);
+        place_clips_sequential_on_track(audio, tr_idx, assets, start_sec, &mut created_ids);
+    } else {
+        for asset in assets {
+            let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
+            let asset = ensure_unique_asset_id(audio, asset);
+            let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
+            if let Some(tr) = audio.track_by_id_mut(tid) {
+                tr.color = color;
+            }
+            created_ids.push(cid.0);
+        }
+    }
+    Ok(created_ids)
 }
 
 fn import_batch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -430,63 +557,55 @@ fn import_batch(s: &mut Session, p: &Value) -> Result<Value> {
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| bad(CMD, "need non-empty `paths` array"))?;
-    let mut paths = Vec::with_capacity(arr.len());
+    let mut resolved_paths = Vec::with_capacity(arr.len());
     for v in arr {
         let s_path = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(CMD, "each path must be non-empty"))?;
-        paths.push(s_path.to_string());
+        let resolved = crate::doc_path::resolve(s_path).map_err(|why| crate::doc_path::refusal("the audio file", s_path, why))?;
+        resolved_paths.push((s_path.to_string(), resolved));
     }
     let mode = p.get("mode").and_then(Value::as_str).unwrap_or("parallel");
     if !matches!(mode, "parallel" | "sequential") {
         return Err(bad(CMD, "`mode` must be `parallel` or `sequential`"));
     }
+    let is_sequential = mode == "sequential";
     let start_sec_param = opt_f64_range(CMD, p, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
     let at_frame = opt_usize(CMD, p, "at")?;
     let target_track = opt_u64(CMD, p, "targetTrackId")?.map(AudioTrackId);
 
-    let mut assets = Vec::with_capacity(paths.len());
-    for path in &paths {
-        assets.push(decode_audio_asset_from_path(path)?);
+    if let Some(tid) = target_track
+        && let Some(audio) = s.active().and_then(|st| st.doc.audio.as_ref())
+        && let Some(tr) = audio.track_by_id(tid)
+        && tr.locked
+    {
+        return Err(bad(CMD, "target audio track is locked"));
     }
 
-    let mut created_ids: Vec<u64> = Vec::with_capacity(assets.len());
-    s.edit("Import Audio", |doc, _| {
-        let total_dur: f64 = assets.iter().map(|a| a.duration_seconds()).sum();
-        let fps = ensure_timeline_for_audio(doc, total_dur, None);
-        let start_sec = start_sec_param
-            .unwrap_or_else(|| at_frame.map_or(0.0, |f| f as f64 / f64::from(fps)))
-            .clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
-        let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
-
-        if let Some(tid) = target_track
-            && let Some(tr_idx) = audio.tracks.iter().position(|t| t.id == tid)
-        {
-            if audio.tracks[tr_idx].locked {
-                return Err(bad(CMD, "target audio track is locked"));
-            }
-            place_clips_sequential_on_track(audio, tr_idx, assets, start_sec, &mut created_ids);
-        } else if mode == "sequential" {
-            let first_name = assets.first().map_or_else(|| "Audio".to_string(), |a| a.name.clone());
-            let tr_idx = resolve_batch_seq_track(audio, target_track, start_sec, total_dur, &first_name, assets.len() == 1);
-            place_clips_sequential_on_track(audio, tr_idx, assets, start_sec, &mut created_ids);
-        } else {
-            for asset in assets {
-                let color = DEFAULT_TRACK_PALETTE[audio.tracks.len() % DEFAULT_TRACK_PALETTE.len()];
-                let asset = ensure_unique_asset_id(audio, asset);
-                let (tid, cid) = audio.add_asset_as_track(asset, start_sec);
-                if let Some(tr) = audio.track_by_id_mut(tid) {
-                    tr.color = color;
-                }
-                created_ids.push(cid.0);
-            }
+    let total = resolved_paths.len().max(1);
+    let work = move |ctx: &crate::jobs::JobCtx| -> Result<Vec<Arc<AudioAsset>>> {
+        let mut assets = Vec::with_capacity(resolved_paths.len());
+        for (idx, (path_str, resolved)) in resolved_paths.iter().enumerate() {
+            ctx.check()?;
+            let frac = 0.05 + 0.85 * (idx as f32 / total as f32);
+            ctx.progress(frac, "Decoding audio...");
+            assets.push(decode_audio_asset_from_resolved(path_str, resolved, ctx)?);
         }
-        Ok(())
-    })?;
-
-    let mut reply = info(s)?;
-    if let Some(obj) = reply.as_object_mut() {
-        obj.insert("createdClipIds".into(), json!(created_ids));
-    }
-    Ok(reply)
+        ctx.progress(0.95, "Applying audio...");
+        ctx.check()?;
+        Ok(assets)
+    };
+    let apply = move |s: &mut Session, assets: Vec<Arc<AudioAsset>>| -> Result<Value> {
+        let mut created_ids: Vec<u64> = Vec::with_capacity(assets.len());
+        s.edit("Import Audio", |doc, _| {
+            created_ids = apply_imported_batch(CMD, doc, assets, is_sequential, start_sec_param, at_frame, target_track)?;
+            Ok(())
+        })?;
+        let mut reply = info(s)?;
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("createdClipIds".into(), json!(created_ids));
+        }
+        Ok(reply)
+    };
+    crate::jobs::run(s, "Import Audio", true, work, apply)
 }
 
 fn add_track(s: &mut Session, p: &Value) -> Result<Value> {
@@ -803,59 +922,126 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     info(s)
 }
 
-fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "animation.audio.moveClips";
+struct MoveClipSpec {
+    clip_id: AudioClipId,
+    target_track_id: Option<AudioTrackId>,
+    start_sec: f64,
+}
+
+fn parse_move_clips(cmd: &str, p: &Value, create_new_track: bool) -> Result<Vec<MoveClipSpec>> {
     let arr = p
         .get("clips")
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| bad(CMD, "need non-empty `clips` array"))?;
-    let mut moves: Vec<(AudioClipId, AudioTrackId, f64)> = Vec::with_capacity(arr.len());
+        .ok_or_else(|| bad(cmd, "need non-empty `clips` array"))?;
+    let mut moves = Vec::with_capacity(arr.len());
+    let mut seen = std::collections::BTreeSet::new();
     for item in arr {
-        let cid = item.get("clipId").and_then(Value::as_u64).map(AudioClipId).ok_or_else(|| bad(CMD, "each entry needs `clipId`"))?;
-        let tid = item
-            .get("targetTrackId")
+        let cid = item
+            .get("clipId")
             .and_then(Value::as_u64)
-            .map(AudioTrackId)
-            .ok_or_else(|| bad(CMD, "each entry needs `targetTrackId`"))?;
-        let start = req_f64_range(CMD, item, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
-        moves.push((cid, tid, start));
+            .map(AudioClipId)
+            .ok_or_else(|| bad(cmd, "each entry needs `clipId`"))?;
+        if !seen.insert(cid) {
+            return Err(bad(cmd, "duplicate clipId in moveClips"));
+        }
+        let target_track_id = opt_u64(cmd, item, "targetTrackId")?.map(AudioTrackId);
+        if !create_new_track && target_track_id.is_none() {
+            return Err(bad(cmd, "each entry needs `targetTrackId`"));
+        }
+        let start_sec = req_f64_range(cmd, item, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+        moves.push(MoveClipSpec { clip_id: cid, target_track_id, start_sec });
     }
+    Ok(moves)
+}
+
+fn validate_move_clips(cmd: &str, audio: &AudioTimeline, moves: &[MoveClipSpec], create_new_track: bool) -> Result<()> {
+    for m in moves {
+        let src = audio
+            .tracks
+            .iter()
+            .find(|t| t.clips.iter().any(|c| c.id == m.clip_id))
+            .ok_or_else(|| bad(cmd, "audio clip not found"))?;
+        if src.locked {
+            return Err(bad(cmd, "source audio track is locked"));
+        }
+        if !create_new_track {
+            let tid = m.target_track_id.ok_or_else(|| bad(cmd, "each entry needs `targetTrackId`"))?;
+            let dst = audio.track_by_id(tid).ok_or_else(|| bad(cmd, "target audio track not found"))?;
+            if dst.locked {
+                return Err(bad(cmd, "target audio track is locked"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_move_clips(
+    cmd: &str,
+    audio: &mut AudioTimeline,
+    moves: Vec<MoveClipSpec>,
+    create_new_track: bool,
+    track_name: Option<String>,
+) -> Result<Option<u64>> {
+    validate_move_clips(cmd, audio, &moves, create_new_track)?;
+    let created_tid = if create_new_track {
+        let idx = new_empty_track(audio, track_name, None);
+        let tid = audio
+            .tracks
+            .get(idx)
+            .map(|t| t.id)
+            .ok_or_else(|| bad(cmd, "failed to create target audio track"))?;
+        Some(tid)
+    } else {
+        None
+    };
+
+    let mut extracted: Vec<(AudioTrackId, f64, AudioClip)> = Vec::with_capacity(moves.len());
+    for m in moves {
+        let dst_tid = match created_tid {
+            Some(tid) => tid,
+            None => m.target_track_id.ok_or_else(|| bad(cmd, "each entry needs `targetTrackId`"))?,
+        };
+        for track in &mut audio.tracks {
+            if let Some(pos) = track.clips.iter().position(|c| c.id == m.clip_id) {
+                let clip = track.clips.remove(pos);
+                extracted.push((dst_tid, m.start_sec, clip));
+                break;
+            }
+        }
+    }
+    extracted.sort_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.id.0.cmp(&b.2.id.0)));
+
+    for (dst_tid, desired_start, mut clip) in extracted {
+        if let Some(dst) = audio.track_by_id_mut(dst_tid) {
+            let placed = next_non_overlapping_start(dst, desired_start, clip.duration_sec);
+            clip.timeline_start_sec = placed;
+            dst.clips.push(clip);
+        }
+    }
+    for track in &mut audio.tracks {
+        sort_track_clips(track);
+    }
+    Ok(created_tid.map(|id| id.0))
+}
+
+fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.moveClips";
+    let create_new_track = opt_bool(CMD, p, "createNewTrack")?.unwrap_or(false);
+    let track_name = opt_name(CMD, p)?;
+    let moves = parse_move_clips(CMD, p, create_new_track)?;
+    let mut created_tid: Option<u64> = None;
 
     s.edit("Move Audio Clips", |doc, _| {
         let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
-        for &(cid, tid, _) in &moves {
-            let src = audio.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == cid)).ok_or_else(|| bad(CMD, "audio clip not found"))?;
-            if src.locked {
-                return Err(bad(CMD, "source audio track is locked"));
-            }
-            let dst = audio.track_by_id(tid).ok_or_else(|| bad(CMD, "target audio track not found"))?;
-            if dst.locked {
-                return Err(bad(CMD, "target audio track is locked"));
-            }
-        }
-        let mut extracted: Vec<(AudioTrackId, f64, AudioClip)> = Vec::with_capacity(moves.len());
-        for (cid, tid, start) in moves {
-            for track in &mut audio.tracks {
-                if let Some(pos) = track.clips.iter().position(|c| c.id == cid) {
-                    let mut clip = track.clips.remove(pos);
-                    clip.timeline_start_sec = start;
-                    extracted.push((tid, start, clip));
-                    break;
-                }
-            }
-        }
-        for (tid, _, clip) in extracted {
-            if let Some(dst) = audio.track_by_id_mut(tid) {
-                dst.clips.push(clip);
-            }
-        }
-        for track in &mut audio.tracks {
-            sort_track_clips(track);
-        }
+        created_tid = apply_move_clips(CMD, audio, moves, create_new_track, track_name)?;
         Ok(())
     })?;
-    info(s)
+    let mut reply = info(s)?;
+    if let (Some(tid), Some(obj)) = (created_tid, reply.as_object_mut()) {
+        obj.insert("trackId".into(), json!(tid));
+    }
+    Ok(reply)
 }
 
 fn split_clips(s: &mut Session, p: &Value) -> Result<Value> {
@@ -996,6 +1182,7 @@ fn paste_clips(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = ensure_timeline_for_audio(doc, 1.0, None);
         let audio = doc.audio.get_or_insert_with(AudioTimeline::new);
         let base_idx = target_track.and_then(|tid| audio.tracks.iter().position(|t| t.id == tid)).unwrap_or(0);
+        let mut asset_remap: std::collections::BTreeMap<AudioAssetId, AudioAssetId> = std::collections::BTreeMap::new();
 
         for entry in &cb.entries {
             let start = (at_sec + (entry.clip.timeline_start_sec - cb.base_sec)).clamp(-MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
@@ -1009,14 +1196,17 @@ fn paste_clips(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 new_empty_track(audio, Some(entry.asset.name.clone()), None)
             };
-            audio.assets.entry(entry.asset.id).or_insert_with(|| Arc::clone(&entry.asset));
+            let resolved_asset_id = resolve_pasted_asset_id(audio, &entry.asset, &mut asset_remap);
             let new_id = AudioClipId(audio.alloc_id());
             let mut new_clip = entry.clip.clone();
             new_clip.id = new_id;
+            new_clip.asset_id = resolved_asset_id;
             new_clip.timeline_start_sec = start;
             clamp_clip_non_destructive(&mut new_clip, entry.asset.duration_seconds(), false);
-            audio.tracks[dst_idx].clips.push(new_clip);
-            sort_track_clips(&mut audio.tracks[dst_idx]);
+            if let Some(dst) = audio.tracks.get_mut(dst_idx) {
+                dst.clips.push(new_clip);
+                sort_track_clips(dst);
+            }
             created_ids.push(new_id.0);
         }
         Ok(())
@@ -1515,7 +1705,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.audio.moveClips",
             "Move Audio Clips",
-            r#"{clips:[{clipId:u64, targetTrackId:u64, startSec:f64}]} → {audio}"#,
+            r#"{clips:[{clipId:u64, targetTrackId?:u64, startSec:f64}], createNewTrack?:bool, name?:str} → {audio, trackId?}"#,
             has_audio,
             |s, p| move_clips(s, p)
         ),
@@ -1858,5 +2048,178 @@ mod tests {
         assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().tracks.len(), 1);
         assert!(s.redo());
         assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().tracks.len(), 2);
+    }
+
+    #[test]
+    fn paste_clips_remaps_colliding_asset_id_shares_remapped_asset_and_reuses_matching_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_src = dir.path().join("src.wav");
+        let wav_dst = dir.path().join("dst.wav");
+        std::fs::write(&wav_src, test_wav(&vec![9_000i16; 16_000], 8_000)).expect("write src"); // 2.0s
+        std::fs::write(&wav_dst, test_wav(&vec![2_000i16; 8_000], 8_000)).expect("write dst"); // 1.0s
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 48, "fps": 12.0})).unwrap();
+        let src_r = s.execute("animation.audio.import", json!({"path": wav_src.to_string_lossy()})).unwrap();
+        let src_c = src_r["createdClipIds"][0].as_u64().unwrap();
+        let split_r = s.execute("animation.audio.split", json!({"clipIds": [src_c], "atSec": 1.0})).unwrap();
+        let src_c2 = split_r["createdClipIds"][0].as_u64().unwrap();
+        s.execute("animation.audio.copy", json!({"clipIds": [src_c, src_c2]})).unwrap();
+
+        // Target document with a different asset, then force an AudioAssetId collision in clipboard.
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 48, "fps": 12.0})).unwrap();
+        s.execute("animation.audio.import", json!({"path": wav_dst.to_string_lossy()})).unwrap();
+        let orig_asset_id = s.active().unwrap().doc.audio.as_ref().unwrap().primary_asset().unwrap().id;
+        let orig_pcm = Arc::clone(&s.active().unwrap().doc.audio.as_ref().unwrap().assets[&orig_asset_id].pcm_i16);
+
+        if let Some(cb) = s.audio_clipboard.as_mut() {
+            let mut colliding_asset = (*cb.entries[0].asset).clone();
+            colliding_asset.id = orig_asset_id;
+            let shared = Arc::new(colliding_asset);
+            for entry in &mut cb.entries {
+                entry.asset = Arc::clone(&shared);
+                entry.clip.asset_id = orig_asset_id;
+            }
+        }
+
+        let pasted = s.execute("animation.audio.paste", json!({"atSec": 2.0})).unwrap();
+        let pasted_ids: Vec<u64> = pasted["createdClipIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(pasted_ids.len(), 2);
+
+        let audio = s.active().unwrap().doc.audio.as_ref().unwrap();
+        assert_eq!(audio.assets.len(), 2);
+        assert_eq!(audio.assets[&orig_asset_id].pcm_i16, orig_pcm, "existing asset must not be overwritten");
+        let p1 = audio.tracks[0].clips.iter().find(|c| c.id.0 == pasted_ids[0]).unwrap();
+        let p2 = audio.tracks[0].clips.iter().find(|c| c.id.0 == pasted_ids[1]).unwrap();
+        assert_ne!(p1.asset_id, orig_asset_id);
+        assert_eq!(p1.asset_id, p2.asset_id, "batch-pasted clips must share the remapped AudioAssetId");
+
+        // Because both pasted clips share the remapped asset, joining them succeeds.
+        s.execute("animation.audio.join", json!({"clipIds": pasted_ids})).unwrap();
+
+        // Pasting a clip whose content matches an existing asset with the same ID reuses it without allocating a new asset.
+        let matching_asset = Arc::new(
+            AudioAsset::from_pcm_i16(orig_asset_id, "dst.wav", 8_000, 1, Arc::new((*orig_pcm).clone())).unwrap(),
+        );
+        let matching_clip = AudioClip {
+            id: AudioClipId(999),
+            asset_id: orig_asset_id,
+            timeline_start_sec: 0.0,
+            source_offset_sec: 0.0,
+            duration_sec: 1.0,
+            ..AudioClip::default()
+        };
+        s.audio_clipboard = Some(AudioClipboard {
+            entries: vec![AudioClipboardEntry { clip: matching_clip, asset: matching_asset, track_offset: 0 }],
+            base_sec: 0.0,
+        });
+        let assets_before = s.active().unwrap().doc.audio.as_ref().unwrap().assets.len();
+        let reused = s.execute("animation.audio.paste", json!({"atSec": 5.0})).unwrap();
+        let reused_cid = reused["createdClipIds"][0].as_u64().unwrap();
+        let audio_after = s.active().unwrap().doc.audio.as_ref().unwrap();
+        assert_eq!(audio_after.assets.len(), assets_before);
+        let reused_clip = audio_after
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id.0 == reused_cid)
+            .unwrap();
+        assert_eq!(reused_clip.asset_id, orig_asset_id);
+    }
+
+    #[test]
+    fn move_clips_create_new_track_single_undo_and_prevents_overlap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_1s = dir.path().join("one.wav");
+        std::fs::write(&wav_1s, test_wav(&vec![4_000i16; 8_000], 8_000)).expect("write 1s");
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 60, "fps": 12.0})).unwrap();
+
+        let r1 = s.execute("animation.audio.import", json!({"path": wav_1s.to_string_lossy(), "startSec": 0.0})).unwrap();
+        let t1 = r1["audio"]["tracks"][0]["id"].as_u64().unwrap();
+        let a = r1["createdClipIds"][0].as_u64().unwrap();
+        let r2 = s
+            .execute(
+                "animation.audio.import",
+                json!({"path": wav_1s.to_string_lossy(), "startSec": 1.0, "targetTrackId": t1}),
+            )
+            .unwrap();
+        let b = r2["createdClipIds"][0].as_u64().unwrap();
+        let r3 = s
+            .execute(
+                "animation.audio.import",
+                json!({"path": wav_1s.to_string_lossy(), "startSec": 3.0, "targetTrackId": t1}),
+            )
+            .unwrap();
+        let c = r3["createdClipIds"][0].as_u64().unwrap();
+
+        // Duplicate clipId in moveClips is rejected cleanly.
+        assert!(
+            s.execute(
+                "animation.audio.moveClips",
+                json!({"clips": [{"clipId": a, "targetTrackId": t1, "startSec": 0.2}, {"clipId": a, "targetTrackId": t1, "startSec": 0.4}]}),
+            )
+            .is_err()
+        );
+
+        // Moving two adjacent clips together preserves their relative spacing without self-overlap.
+        s.execute(
+            "animation.audio.moveClips",
+            json!({"clips": [{"clipId": a, "targetTrackId": t1, "startSec": 0.5}, {"clipId": b, "targetTrackId": t1, "startSec": 1.5}]}),
+        )
+        .unwrap();
+        let t1_clips = &s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips;
+        let clip_a = t1_clips.iter().find(|cl| cl.id.0 == a).unwrap();
+        let clip_b = t1_clips.iter().find(|cl| cl.id.0 == b).unwrap();
+        assert!((clip_a.timeline_start_sec - 0.5).abs() < 1e-6);
+        assert!((clip_b.timeline_start_sec - 1.5).abs() < 1e-6);
+
+        // Moving C onto A's range pushes C past B so clips on the track never overlap.
+        s.execute(
+            "animation.audio.moveClips",
+            json!({"clips": [{"clipId": c, "targetTrackId": t1, "startSec": 0.6}]}),
+        )
+        .unwrap();
+        let clip_c = s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0]
+            .clips
+            .iter()
+            .find(|cl| cl.id.0 == c)
+            .unwrap();
+        assert!(clip_c.timeline_start_sec >= 2.5 - 1e-4, "expected non-overlapping placement >= 2.5, got {}", clip_c.timeline_start_sec);
+
+        // Moving [A, B] with createNewTrack: true creates a new track and moves both in 1 Undo step.
+        let moved = s
+            .execute(
+                "animation.audio.moveClips",
+                json!({
+                    "createNewTrack": true,
+                    "name": "Moved",
+                    "clips": [{"clipId": a, "startSec": 0.25}, {"clipId": b, "startSec": 1.25}]
+                }),
+            )
+            .unwrap();
+        let new_tid = moved["trackId"].as_u64().unwrap();
+        let audio_moved = s.active().unwrap().doc.audio.as_ref().unwrap();
+        assert_eq!(audio_moved.tracks.len(), 2);
+        let new_track = audio_moved.track_by_id(AudioTrackId(new_tid)).unwrap();
+        assert_eq!(new_track.name, "Moved");
+        assert_eq!(new_track.clips.len(), 2);
+        assert_eq!(audio_moved.tracks[0].clips.len(), 1);
+        assert_eq!(audio_moved.tracks[0].clips[0].id.0, c);
+
+        // One single Undo removes the new track and restores A & B onto track 1.
+        assert!(s.undo());
+        let audio_undone = s.active().unwrap().doc.audio.as_ref().unwrap();
+        assert_eq!(audio_undone.tracks.len(), 1);
+        assert_eq!(audio_undone.tracks[0].clips.len(), 3);
     }
 }

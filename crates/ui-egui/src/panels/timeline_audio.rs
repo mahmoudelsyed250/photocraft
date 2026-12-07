@@ -11,7 +11,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::{
-    AudioClip, AudioClipId, AudioMarker, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, Timeline,
+    AudioAsset, AudioClip, AudioClipId, AudioMarker, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId,
+    FadeCurve, Timeline,
 };
 use serde_json::{Value, json};
 
@@ -27,6 +28,11 @@ pub(crate) const MAX_SCRUB_WINDOW_MS: f32 = 180.0;
 pub(crate) const PLAYBACK_SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
 const OUTPUT_SAMPLE_RATE_F64: f64 = 48_000.0;
+const MIX_HEADROOM_GAIN: f32 = 0.891_250_9; // -1 dB headroom (matches audio_mix.rs)
+const LIMITER_THRESHOLD: f32 = 0.85;
+const LIMITER_KNEE: f32 = 0.045; // ceiling 0.895 (< 0.90)
+#[cfg(not(target_arch = "wasm32"))]
+const DEVICE_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
 const CROSSFADE_SAMPLES: usize = 240; // ~5.0 ms @ 48 kHz
 const SCRUB_FADE_IN_SAMPLES: usize = 96; // ~2.0 ms @ 48 kHz
 const SCRUB_TAIL_FADE_SAMPLES: usize = 192; // ~4.0 ms @ 48 kHz
@@ -43,7 +49,7 @@ const EDGE_HIT_PX: f32 = 7.0;
 const CORNER_HIT_W: f32 = 8.0;
 const CORNER_HIT_H: f32 = 8.0;
 
-const AUDIO_COLOR_PRESETS: [[u8; 4]; 8] = [
+pub(crate) const AUDIO_COLOR_PRESETS: [[u8; 4]; 8] = [
     [76, 154, 248, 255],
     [68, 198, 134, 255],
     [240, 168, 64, 255],
@@ -88,24 +94,114 @@ pub enum PlaybackClockSample {
 
 fn stereo_pan_gains(pan: f32) -> (f32, f32) {
     let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
-    if p <= 0.0 {
-        (1.0, ((p + 1.0) * std::f32::consts::FRAC_PI_2).sin())
-    } else {
-        (((1.0 - p) * std::f32::consts::FRAC_PI_2).sin(), 1.0)
-    }
+    let angle = (p + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
 }
 
 fn apply_headroom_limiter(sample: f32) -> f32 {
     if !sample.is_finite() {
         return 0.0;
     }
-    let abs = sample.abs();
-    if abs <= 0.98 {
-        sample
+    let v = sample * MIX_HEADROOM_GAIN;
+    let abs = v.abs();
+    if abs <= LIMITER_THRESHOLD {
+        v
     } else {
-        let excess = abs - 0.98;
-        let limited = 0.98 + 0.02 * (excess / 0.02).tanh();
-        sample.signum() * limited
+        v.signum() * (LIMITER_THRESHOLD + LIMITER_KNEE * ((abs - LIMITER_THRESHOLD) / LIMITER_KNEE).tanh())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PreparedClip {
+    timeline_start_sec: f64,
+    duration_sec: f64,
+    source_offset_sec: f64,
+    playback_rate: f64,
+    gain: f32,
+    fade_in_sec: f64,
+    fade_out_sec: f64,
+    fade_curve: FadeCurve,
+    pan_l: f32,
+    pan_r: f32,
+    track_vol: f32,
+    asset_dur: f64,
+    asset_sr: f64,
+    asset: Arc<AudioAsset>,
+}
+
+impl PreparedClip {
+    fn fade_envelope(&self, local_sec: f64) -> f32 {
+        let dur = self.duration_sec.max(1e-6);
+        let mut env = 1.0_f64;
+        if self.fade_in_sec > 1e-6 && local_sec < self.fade_in_sec {
+            env *= self.fade_curve.eval(local_sec / self.fade_in_sec);
+        }
+        if self.fade_out_sec > 1e-6 && local_sec > dur - self.fade_out_sec {
+            env *= self.fade_curve.eval((dur - local_sec) / self.fade_out_sec);
+        }
+        env.clamp(0.0, 1.0) as f32
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PreparedAudioMix {
+    clips: Vec<PreparedClip>,
+}
+
+impl PreparedAudioMix {
+    fn from_timeline(audio: &AudioTimeline) -> Self {
+        let mut clips = Vec::new();
+        for track in &audio.tracks {
+            if !audio.track_is_audible(track) {
+                continue;
+            }
+            let (pan_l, pan_r) = stereo_pan_gains(track.pan);
+            let track_vol = track.volume.clamp(0.0, 2.0);
+            for clip in &track.clips {
+                let Some(asset) = audio.assets.get(&clip.asset_id) else { continue };
+                let asset_dur = asset.duration_seconds();
+                if asset_dur <= 0.0 || asset.frame_count() == 0 {
+                    continue;
+                }
+                clips.push(PreparedClip {
+                    timeline_start_sec: clip.timeline_start_sec,
+                    duration_sec: clip.duration_sec,
+                    source_offset_sec: clip.source_offset_sec.clamp(0.0, asset_dur),
+                    playback_rate: f64::from(clip.playback_rate.clamp(0.25, 4.0)),
+                    gain: clip.gain.clamp(0.0, 2.0),
+                    fade_in_sec: clip.fade_in_sec,
+                    fade_out_sec: clip.fade_out_sec,
+                    fade_curve: clip.fade_curve,
+                    pan_l,
+                    pan_r,
+                    track_vol,
+                    asset_dur,
+                    asset_sr: f64::from(asset.sample_rate.max(1)),
+                    asset: Arc::clone(asset),
+                });
+            }
+        }
+        Self { clips }
+    }
+
+    fn sample_stereo(&self, timeline_sec: f64) -> (f32, f32) {
+        if !timeline_sec.is_finite() {
+            return (0.0, 0.0);
+        }
+        let mut sum_l = 0.0f32;
+        let mut sum_r = 0.0f32;
+        for clip in &self.clips {
+            let local_sec = timeline_sec - clip.timeline_start_sec;
+            if !(0.0..clip.duration_sec).contains(&local_sec) {
+                continue;
+            }
+            let src_sec = (clip.source_offset_sec + local_sec * clip.playback_rate).clamp(0.0, clip.asset_dur);
+            let (sl, sr) = sample_cubic_stereo(&clip.asset, src_sec * clip.asset_sr);
+            let g = clip.gain * clip.track_vol * clip.fade_envelope(local_sec);
+            sum_l += sl * g * clip.pan_l;
+            sum_r += sr * g * clip.pan_r;
+        }
+        (sum_l, sum_r)
     }
 }
 
@@ -153,40 +249,6 @@ fn sample_cubic_stereo(asset: &photocraft_doc::AudioAsset, frame_pos: f64) -> (f
     (catmull_rom(l0, l1, l2, l3, frac), catmull_rom(r0, r1, r2, r3, frac))
 }
 
-fn sample_timeline_stereo(audio: &AudioTimeline, timeline_sec: f64) -> (f32, f32) {
-    if !timeline_sec.is_finite() {
-        return (0.0, 0.0);
-    }
-    let mut sum_l = 0.0f32;
-    let mut sum_r = 0.0f32;
-    for track in &audio.tracks {
-        if !audio.track_is_audible(track) {
-            continue;
-        }
-        let (pan_l, pan_r) = stereo_pan_gains(track.pan);
-        let tr_vol = track.volume.clamp(0.0, 2.0);
-        for clip in &track.clips {
-            let local_sec = timeline_sec - clip.timeline_start_sec;
-            if !(0.0..clip.duration_sec).contains(&local_sec) {
-                continue;
-            }
-            let Some(asset) = audio.assets.get(&clip.asset_id) else { continue };
-            let asset_dur = asset.duration_seconds();
-            if asset_dur <= 0.0 || asset.frame_count() == 0 {
-                continue;
-            }
-            let clip_rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
-            let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
-            let src_sec = (src_off + local_sec * clip_rate).clamp(0.0, asset_dur);
-            let (sl, sr) = sample_cubic_stereo(asset, src_sec * f64::from(asset.sample_rate.max(1)));
-            let g = clip.gain.clamp(0.0, 2.0) * tr_vol * (clip.fade_envelope(local_sec) as f32);
-            sum_l += sl * g * pan_l;
-            sum_r += sr * g * pan_r;
-        }
-    }
-    (sum_l, sum_r)
-}
-
 #[derive(Clone, Debug)]
 struct FadeVoice {
     pos_sec: f64,
@@ -197,12 +259,12 @@ struct FadeVoice {
 }
 
 impl FadeVoice {
-    fn next_sample(&mut self, audio: Option<&AudioTimeline>, sample_rate: f64) -> (f32, f32) {
+    fn next_sample(&mut self, audio: Option<&PreparedAudioMix>, sample_rate: f64) -> (f32, f32) {
         if self.remaining == 0 || self.total == 0 {
             return (0.0, 0.0);
         }
         let env = (self.remaining as f32 / self.total as f32) * self.gain;
-        let (l, r) = audio.map_or((0.0, 0.0), |a| sample_timeline_stereo(a, self.pos_sec));
+        let (l, r) = audio.map_or((0.0, 0.0), |a| a.sample_stereo(self.pos_sec));
         self.pos_sec += self.rate / sample_rate;
         self.remaining -= 1;
         (l * env, r * env)
@@ -248,7 +310,8 @@ pub struct ScrubOptions {
 }
 
 struct AudioStreamState {
-    audio: Option<Arc<AudioTimeline>>,
+    audio: Option<Arc<PreparedAudioMix>>,
+    pending_retire: Vec<Arc<PreparedAudioMix>>,
     mode: StreamMode,
     prev_voices: Vec<FadeVoice>,
     sample_rate: f64,
@@ -258,6 +321,7 @@ impl Default for AudioStreamState {
     fn default() -> Self {
         Self {
             audio: None,
+            pending_retire: Vec::new(),
             mode: StreamMode::Idle,
             prev_voices: Vec::with_capacity(MAX_FADE_VOICES),
             sample_rate: OUTPUT_SAMPLE_RATE_F64,
@@ -347,7 +411,7 @@ impl AudioStreamState {
         let (l, r) = self
             .audio
             .as_deref()
-            .map_or((0.0, 0.0), |audio| sample_timeline_stereo(audio, *pos_sec));
+            .map_or((0.0, 0.0), |audio| audio.sample_stereo(*pos_sec));
         *cur_env = (*cur_env + 1.0 / CROSSFADE_SAMPLES as f32).min(1.0);
         *pos_sec += *rate / self.sample_rate;
         if *pos_sec >= *end_sec {
@@ -400,7 +464,7 @@ impl AudioStreamState {
         let (l, r) = self
             .audio
             .as_deref()
-            .map_or((0.0, 0.0), |audio| sample_timeline_stereo(audio, *pos_sec));
+            .map_or((0.0, 0.0), |audio| audio.sample_stereo(*pos_sec));
         let out_gain = *gain * eff_env;
         if *remaining_samples > SCRUB_TAIL_FADE_SAMPLES {
             *cur_env = (*cur_env + 1.0 / SCRUB_FADE_IN_SAMPLES as f32).min(1.0);
@@ -504,7 +568,9 @@ impl AudioStreamState {
     fn apply_cmd(&mut self, cmd: AudioCmd) {
         match cmd {
             AudioCmd::SetTimeline(audio) => {
-                self.audio = Some(audio);
+                if let Some(old) = self.audio.replace(audio) {
+                    self.pending_retire.push(old);
+                }
             }
             AudioCmd::Play { start_sec, end_sec, rate, is_loop } => {
                 self.snapshot_active_to_prev();
@@ -530,7 +596,7 @@ impl AudioStreamState {
 }
 
 enum AudioCmd {
-    SetTimeline(Arc<AudioTimeline>),
+    SetTimeline(Arc<PreparedAudioMix>),
     Play {
         start_sec: f64,
         end_sec: f64,
@@ -622,7 +688,22 @@ fn render_audio_block_generic<T>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn drain_audio_cmds(cmds: &Mutex<Vec<AudioCmd>>, st: &mut AudioStreamState) {
+fn flush_retired_mixes(retired: &Mutex<Vec<Arc<PreparedAudioMix>>>, pending: &mut Vec<Arc<PreparedAudioMix>>) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = retired.try_lock() {
+        guard.append(pending);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_audio_cmds(
+    cmds: &Mutex<Vec<AudioCmd>>,
+    retired: &Mutex<Vec<Arc<PreparedAudioMix>>>,
+    st: &mut AudioStreamState,
+) {
+    flush_retired_mixes(retired, &mut st.pending_retire);
     let pending = match cmds.try_lock() {
         Ok(mut guard) => {
             if guard.is_empty() {
@@ -636,6 +717,7 @@ fn drain_audio_cmds(cmds: &Mutex<Vec<AudioCmd>>, st: &mut AudioStreamState) {
     for cmd in pending {
         st.apply_cmd(cmd);
     }
+    flush_retired_mixes(retired, &mut st.pending_retire);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -658,7 +740,7 @@ where
     device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            drain_audio_cmds(&shared.cmds, &mut st);
+            drain_audio_cmds(&shared.cmds, &shared.retired, &mut st);
             render_audio_block_generic(&mut st, &shared.clock_pos_bits, &shared.clock_state, channels, data);
         },
         err_fn,
@@ -689,15 +771,34 @@ fn open_cpal_stream(shared: &Arc<AudioStreamShared>) -> Result<cpal::Stream, Str
 #[derive(Default)]
 struct AudioStreamShared {
     cmds: Mutex<Vec<AudioCmd>>,
+    retired: Mutex<Vec<Arc<PreparedAudioMix>>>,
     clock_pos_bits: AtomicU64,
     clock_state: AtomicU8,
     needs_reopen: AtomicBool,
+}
+
+/// Identifies which panel owns an audio drag or inline rename operation so Timeline and Audio Studio
+/// never draw overlapping ghosts or steal each other's text fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioPanelSource {
+    Timeline,
+    AudioStudio,
+}
+
+impl AudioPanelSource {
+    pub(crate) const fn salt(self) -> &'static str {
+        match self {
+            Self::Timeline => "tl",
+            Self::AudioStudio => "as",
+        }
+    }
 }
 
 /// Active drag state on an audio clip.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioClipDrag {
     Move {
+        source: AudioPanelSource,
         anchor_clip: AudioClipId,
         origin_track: AudioTrackId,
         start_x: f32,
@@ -708,6 +809,7 @@ pub enum AudioClipDrag {
         snap_x: Option<f32>,
     },
     TrimLeft {
+        source: AudioPanelSource,
         track_id: AudioTrackId,
         clip_id: AudioClipId,
         start_x: f32,
@@ -722,6 +824,7 @@ pub enum AudioClipDrag {
         snap_x: Option<f32>,
     },
     TrimRight {
+        source: AudioPanelSource,
         track_id: AudioTrackId,
         clip_id: AudioClipId,
         start_x: f32,
@@ -731,6 +834,7 @@ pub enum AudioClipDrag {
         snap_x: Option<f32>,
     },
     FadeIn {
+        source: AudioPanelSource,
         track_id: AudioTrackId,
         clip_id: AudioClipId,
         clip_x0: f32,
@@ -739,6 +843,7 @@ pub enum AudioClipDrag {
         new_fade_in: f64,
     },
     FadeOut {
+        source: AudioPanelSource,
         track_id: AudioTrackId,
         clip_id: AudioClipId,
         clip_x1: f32,
@@ -747,6 +852,7 @@ pub enum AudioClipDrag {
         new_fade_out: f64,
     },
     Slip {
+        source: AudioPanelSource,
         track_id: AudioTrackId,
         clip_id: AudioClipId,
         start_x: f32,
@@ -755,10 +861,24 @@ pub enum AudioClipDrag {
     },
 }
 
+impl AudioClipDrag {
+    pub(crate) fn source(&self) -> AudioPanelSource {
+        match *self {
+            Self::Move { source, .. }
+            | Self::TrimLeft { source, .. }
+            | Self::TrimRight { source, .. }
+            | Self::FadeIn { source, .. }
+            | Self::FadeOut { source, .. }
+            | Self::Slip { source, .. } => source,
+        }
+    }
+}
+
 /// Ephemeral mutable UI bundle passed through timeline audio rows/headers.
 pub(crate) struct AudioUiState<'a> {
+    pub source: AudioPanelSource,
     pub clip_drag: &'a mut Option<AudioClipDrag>,
-    pub rename: &'a mut Option<(AudioTrackId, String)>,
+    pub rename: &'a mut Option<(AudioTrackId, String, AudioPanelSource)>,
     pub waveform_gain: &'a mut f32,
     pub track_rects: &'a mut Vec<(AudioTrackId, Rect)>,
     pub new_track_drop_rect: Option<Rect>,
@@ -773,7 +893,7 @@ pub struct AudioPlayer {
     #[cfg(not(target_arch = "wasm32"))]
     stream: Option<cpal::Stream>,
     #[cfg(not(target_arch = "wasm32"))]
-    device_failed: bool,
+    device_retry_after: Option<std::time::Instant>,
     shared: Option<Arc<AudioStreamShared>>,
     cached_audio_hash: Option<u64>,
     active_loop_key: Option<AudioLoopKey>,
@@ -787,11 +907,25 @@ impl Drop for AudioPlayer {
         {
             let _ = self.stream.take();
         }
+        self.drain_retired();
     }
 }
 
 impl AudioPlayer {
+    fn drain_retired(&self) {
+        let Some(shared) = &self.shared else { return };
+        let drained = {
+            let mut guard = shared.retired.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        drop(drained);
+    }
+
     fn ensure_stream(&mut self) -> Option<Arc<AudioStreamShared>> {
+        self.drain_retired();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(shared) = &self.shared
@@ -800,9 +934,9 @@ impl AudioPlayer {
                 let _ = self.stream.take();
                 self.shared = None;
                 self.cached_audio_hash = None;
-                self.device_failed = false;
+                self.device_retry_after = None;
             }
-            if self.device_failed {
+            if self.device_retry_after.is_some_and(|until| std::time::Instant::now() < until) {
                 return None;
             }
             if let (Some(shared), Some(_)) = (&self.shared, &self.stream) {
@@ -813,11 +947,12 @@ impl AudioPlayer {
                 Ok(stream) => {
                     self.stream = Some(stream);
                     self.shared = Some(Arc::clone(&shared));
+                    self.device_retry_after = None;
                     Some(shared)
                 }
                 Err(err) => {
                     log::warn!("Failed to open WASAPI audio output device: {err}");
-                    self.device_failed = true;
+                    self.device_retry_after = Some(std::time::Instant::now() + DEVICE_RETRY_COOLDOWN);
                     None
                 }
             }
@@ -834,7 +969,7 @@ impl AudioPlayer {
             return None;
         }
         self.cached_audio_hash = Some(hash);
-        Some(AudioCmd::SetTimeline(Arc::new(audio.clone())))
+        Some(AudioCmd::SetTimeline(Arc::new(PreparedAudioMix::from_timeline(audio))))
     }
 
     fn enqueue_cmds(shared: &AudioStreamShared, timeline_cmd: Option<AudioCmd>, main_cmd: AudioCmd) {
@@ -956,6 +1091,7 @@ impl AudioPlayer {
             shared.clock_state.store(CLOCK_STATE_STOPPED, Ordering::Release);
             Self::enqueue_cmds(shared, None, AudioCmd::Stop);
         }
+        self.drain_retired();
     }
 }
 
@@ -978,7 +1114,7 @@ pub(crate) struct AudioMenuResult {
     pub move_clips_to_new_track: Option<Vec<(u64, f64)>>,
 }
 
-fn volume_to_db(vol: f32) -> f32 {
+pub(crate) fn volume_to_db(vol: f32) -> f32 {
     if !vol.is_finite() || vol <= 0.001 {
         -60.0
     } else {
@@ -986,7 +1122,7 @@ fn volume_to_db(vol: f32) -> f32 {
     }
 }
 
-fn db_to_volume(db: f32) -> f32 {
+pub(crate) fn db_to_volume(db: f32) -> f32 {
     if !db.is_finite() || db <= -59.5 {
         0.0
     } else {
@@ -994,7 +1130,7 @@ fn db_to_volume(db: f32) -> f32 {
     }
 }
 
-fn format_db(vol: f32) -> String {
+pub(crate) fn format_db(vol: f32) -> String {
     if !vol.is_finite() || vol <= 0.001 {
         "-inf".into()
     } else {
@@ -1071,7 +1207,7 @@ pub(crate) fn paint_audio_stack_header(
         let icon_rect = Rect::from_min_size(pos2(row_rect.left() + 4.0, row_rect.top() + 8.0), vec2(20.0, row_rect.height() - 16.0));
         crate::icons::paint(ui, icon_rect, "audio-wave", 13.0, if audible { t.accent } else { t.text_dim });
         let m_resp = ui.interact(icon_rect, ui.make_persistent_id(("tl-aud-mute", track.id.0)), Sense::click());
-        let tip = format!("{} — Click to {}", track.name, if track.mute { "Unmute" } else { "Mute" });
+        let tip = format!("{} - Click to {}", track.name, if track.mute { "Unmute" } else { "Mute" });
         let m_resp = m_resp.on_hover_text(tip);
         m_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Mute {}", track.name)));
         if m_resp.clicked() {
@@ -1093,7 +1229,7 @@ fn paint_header_top_row(
     top_row: Rect,
     track: &AudioTrack,
     audible: bool,
-    rename: &mut Option<(AudioTrackId, String)>,
+    rename: &mut Option<(AudioTrackId, String, AudioPanelSource)>,
     out: &mut AudioMenuResult,
 ) {
     let col_rect = Rect::from_min_size(pos2(top_row.left() + 3.0, top_row.center().y - 7.0), vec2(8.0, 14.0));
@@ -1153,7 +1289,7 @@ fn paint_header_top_row(
     );
 
     let name_rect = Rect::from_min_max(pos2(col_rect.right() + 4.0, top_row.top() + 2.0), pos2((m_rect.left() - 3.0).max(col_rect.right() + 12.0), top_row.bottom() - 2.0));
-    if render_audio_inline_rename(ui, track, name_rect, rename, out) {
+    if render_audio_inline_rename(ui, track, name_rect, AudioPanelSource::Timeline, rename, out) {
         return;
     }
     let name_resp = ui.interact(name_rect, ui.make_persistent_id(("tl-aud-name", track.id.0)), Sense::click());
@@ -1165,25 +1301,38 @@ fn paint_header_top_row(
         egui::FontId::proportional(10.5),
         if audible { t.text } else { t.text_dim },
     );
-    let _ = name_resp.clone().on_hover_text(format!("{} — Double-click to rename", track.name));
+    let _ = name_resp.clone().on_hover_text(format!("{} - Double-click to rename", track.name));
     if name_resp.double_clicked() {
-        *rename = Some((track.id, track.name.clone()));
-        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", track.id.0))));
+        *rename = Some((track.id, track.name.clone(), AudioPanelSource::Timeline));
+        ui.ctx()
+            .memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", AudioPanelSource::Timeline.salt(), track.id.0))));
     }
 }
 
-fn render_audio_inline_rename(
+fn audio_rename_pass_id() -> egui::Id {
+    egui::Id::unique("pc-tl-audio-rename-pass")
+}
+
+pub(crate) fn audio_rename_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(audio_rename_pass_id()))
+        .is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+}
+
+pub(crate) fn render_audio_inline_rename(
     ui: &mut egui::Ui,
     track: &AudioTrack,
     name_rect: Rect,
-    rename: &mut Option<(AudioTrackId, String)>,
+    source: AudioPanelSource,
+    rename: &mut Option<(AudioTrackId, String, AudioPanelSource)>,
     out: &mut AudioMenuResult,
 ) -> bool {
-    let Some((rid, buf)) = rename else { return false };
-    if *rid != track.id {
+    let Some((rid, buf, rsrc)) = rename else { return false };
+    if *rid != track.id || *rsrc != source {
         return false;
     }
-    let edit_id = egui::Id::unique(("tl-aud-rename", track.id.0));
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(audio_rename_pass_id(), pass));
+    let edit_id = egui::Id::unique(("tl-aud-rename", source.salt(), track.id.0));
     let mut clear = false;
     let resp = ui
         .scope_builder(egui::UiBuilder::new().max_rect(name_rect), |ui| {
@@ -1234,7 +1383,7 @@ fn paint_header_bottom_row(
     paint_pan_drag_pill(ui, t, pan_rect, track, out);
     paint_wf_gain_pill(ui, t, wf_rect, track.id, audio_ui.waveform_gain);
     paint_track_add_button(ui, t, add_rect, track, out);
-    paint_track_menu_button(ui, t, menu_rect, track, audio_ui.rename, out);
+    paint_track_menu_button(ui, t, menu_rect, track, AudioPanelSource::Timeline, audio_ui.rename, out);
 }
 
 fn paint_db_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
@@ -1269,10 +1418,10 @@ fn paint_db_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTr
     ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format_db(live_vol), egui::FontId::monospace(8.5), t.text);
-    let _ = resp.on_hover_text(tl!("Track Volume (dB) — Drag horizontally, double-click for 0dB"));
+    let _ = resp.on_hover_text(tl!("Track Volume (dB) - Drag horizontally, double-click for 0dB"));
 }
 
-fn paint_pan_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
+pub(crate) fn paint_pan_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
     let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-pan", track.id.0)), Sense::click_and_drag());
     let temp_id = egui::Id::unique(("tl-aud-pan-live", track.id.0));
     let mut live_pan = ui.ctx().data(|d| d.get_temp::<f32>(temp_id)).unwrap_or(track.pan);
@@ -1303,10 +1452,10 @@ fn paint_pan_drag_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioT
     ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format_pan(live_pan), egui::FontId::monospace(8.5), t.text_dim);
-    let _ = resp.on_hover_text(tl!("Stereo Pan — Drag L/R, double-click for Center"));
+    let _ = resp.on_hover_text(tl!("Stereo Pan - Drag L/R, double-click for Center"));
 }
 
-fn paint_wf_gain_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: AudioTrackId, waveform_gain: &mut f32) {
+pub(crate) fn paint_wf_gain_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: AudioTrackId, waveform_gain: &mut f32) {
     let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-wfg", track_id.0)), Sense::click_and_drag());
     if resp.dragged() {
         *waveform_gain = (*waveform_gain + resp.drag_delta().x * 0.03).clamp(0.25, 4.0);
@@ -1334,10 +1483,10 @@ fn paint_wf_gain_pill(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track_id: Audio
         egui::FontId::monospace(8.5),
         if active { t.accent_text } else { t.text_dim },
     );
-    let _ = resp.on_hover_text(tl!("Visual Waveform Gain Display (visual only) — Drag or double-click to reset 1.0x"));
+    let _ = resp.on_hover_text(tl!("Visual Waveform Gain Display (visual only) - Drag or double-click to reset 1.0x"));
 }
 
-fn paint_track_add_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
+pub(crate) fn paint_track_add_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &AudioTrack, out: &mut AudioMenuResult) {
     let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-add", track.id.0)), Sense::click());
     let fill = if resp.hovered() { t.hover } else { t.field };
     ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
@@ -1362,15 +1511,17 @@ fn paint_track_add_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, track: &Aud
     });
 }
 
-fn paint_track_menu_button(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_track_menu_button(
     ui: &mut egui::Ui,
     t: &Tokens,
     rect: Rect,
     track: &AudioTrack,
-    rename: &mut Option<(AudioTrackId, String)>,
+    source: AudioPanelSource,
+    rename: &mut Option<(AudioTrackId, String, AudioPanelSource)>,
     out: &mut AudioMenuResult,
 ) {
-    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-menu", track.id.0)), Sense::click());
+    let resp = ui.interact(rect, ui.make_persistent_id(("tl-aud-menu", source.salt(), track.id.0)), Sense::click());
     let fill = if resp.hovered() { t.hover } else { t.field };
     ui.painter().rect_filled(rect, egui::CornerRadius::from(2.0), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
@@ -1390,8 +1541,8 @@ fn paint_track_menu_button(
         }
         ui.separator();
         if ui.button(tl!("Rename Track")).clicked() {
-            *rename = Some((track.id, track.name.clone()));
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", track.id.0))));
+            *rename = Some((track.id, track.name.clone(), source));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("tl-aud-rename", source.salt(), track.id.0))));
             ui.close();
         }
         if ui.button(tl!("Add Empty Track")).clicked() {
@@ -1413,7 +1564,7 @@ fn paint_track_menu_button(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_ms_toggle(
+pub(crate) fn paint_ms_toggle(
     ui: &mut egui::Ui,
     t: &Tokens,
     rect: Rect,
@@ -1624,11 +1775,12 @@ pub(crate) fn paint_audio_track_row(
     let track_col = egui::Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 235);
     let wave_col = if audible { track_col } else { t.text_dim };
 
+    let own_drag = audio_ui.clip_drag.as_ref().filter(|d| d.source() == audio_ui.source);
     for clip in &track.clips {
         let Some(asset) = audio.assets.get(&clip.asset_id) else {
             continue;
         };
-        let pv = preview_for_clip(clip, audio_ui.clip_drag.as_ref());
+        let pv = preview_for_clip(clip, own_drag);
         let x0 = content_x0 + (pv.start_sec * px_per_sec) as f32;
         let x1 = content_x0 + ((pv.start_sec + pv.duration_sec) * px_per_sec) as f32;
         if x1 < track_rect.left() || x0 > track_rect.right() {
@@ -1856,7 +2008,7 @@ pub(crate) fn paint_audio_drag_overlay(
     px_per_sec: f64,
     bounds_rect: Rect,
 ) {
-    let Some(drag) = audio_ui.clip_drag.as_ref() else { return };
+    let Some(drag) = audio_ui.clip_drag.as_ref().filter(|d| d.source() == audio_ui.source) else { return };
     let clipped = painter.with_clip_rect(bounds_rect);
     let snap_x = match drag {
         AudioClipDrag::Move { origin_track, delta_sec, target_track, create_new_track, moved_clips, snap_x, .. } => {
@@ -1965,6 +2117,7 @@ fn start_clip_drag(
     let alt = ui.input(|i| i.modifiers.alt);
     *audio_ui.clip_drag = Some(match zone {
         ClipZone::FadeIn => AudioClipDrag::FadeIn {
+            source: audio_ui.source,
             track_id: track.id,
             clip_id: clip.id,
             clip_x0: clip_rect.left(),
@@ -1973,6 +2126,7 @@ fn start_clip_drag(
             new_fade_in: clip.fade_in_sec,
         },
         ClipZone::FadeOut => AudioClipDrag::FadeOut {
+            source: audio_ui.source,
             track_id: track.id,
             clip_id: clip.id,
             clip_x1: clip_rect.right(),
@@ -1981,6 +2135,7 @@ fn start_clip_drag(
             new_fade_out: clip.fade_out_sec,
         },
         ClipZone::TrimLeft => AudioClipDrag::TrimLeft {
+            source: audio_ui.source,
             track_id: track.id,
             clip_id: clip.id,
             start_x: pos.x,
@@ -1995,6 +2150,7 @@ fn start_clip_drag(
             snap_x: None,
         },
         ClipZone::TrimRight => AudioClipDrag::TrimRight {
+            source: audio_ui.source,
             track_id: track.id,
             clip_id: clip.id,
             start_x: pos.x,
@@ -2004,6 +2160,7 @@ fn start_clip_drag(
             snap_x: None,
         },
         ClipZone::Body if alt => AudioClipDrag::Slip {
+            source: audio_ui.source,
             track_id: track.id,
             clip_id: clip.id,
             start_x: pos.x,
@@ -2027,6 +2184,7 @@ fn start_clip_drag(
                 moved.push((clip.id, track.id, clip.timeline_start_sec, clip.duration_sec));
             }
             AudioClipDrag::Move {
+                source: audio_ui.source,
                 anchor_clip: clip.id,
                 origin_track: track.id,
                 start_x: pos.x,
@@ -2054,7 +2212,7 @@ fn update_active_clip_drag(
     let shift_bypass_snap = ui.input(|i| i.modifiers.shift);
     let track_rects = &*audio_ui.track_rects;
     let new_drop_rect = audio_ui.new_track_drop_rect;
-    let Some(drag) = audio_ui.clip_drag.as_mut() else { return };
+    let Some(drag) = audio_ui.clip_drag.as_mut().filter(|d| d.source() == audio_ui.source) else { return };
     match drag {
         AudioClipDrag::Move { anchor_clip, start_x, delta_sec, target_track, create_new_track, moved_clips, snap_x, .. } => {
             let mut d_sec = ((pos.x - *start_x) as f64) / px_per_sec;
@@ -2109,7 +2267,7 @@ fn update_active_clip_drag(
             *new_offset = *orig_offset + clamped * rate;
             *new_dur = (*orig_dur - clamped).max(MIN_CLIP_DUR_SEC);
         }
-        AudioClipDrag::TrimRight { track_id, clip_id, start_x, orig_start, orig_dur, new_dur, snap_x } => {
+        AudioClipDrag::TrimRight { track_id, clip_id, start_x, orig_start, orig_dur, new_dur, snap_x, .. } => {
             let Some(clip) = audio.track_by_id(*track_id).and_then(|tr| tr.clips.iter().find(|c| c.id == *clip_id)) else {
                 return;
             };
@@ -2136,7 +2294,7 @@ fn update_active_clip_drag(
             let sec = (f64::from(*clip_x1 - pos.x) / px_per_sec).clamp(0.0, (*clip_dur).min(*max_fade));
             *new_fade_out = if sec < 0.015 { 0.0 } else { sec };
         }
-        AudioClipDrag::Slip { track_id, clip_id, start_x, orig_offset, new_offset } => {
+        AudioClipDrag::Slip { track_id, clip_id, start_x, orig_offset, new_offset, .. } => {
             let Some(clip) = audio.track_by_id(*track_id).and_then(|tr| tr.clips.iter().find(|c| c.id == *clip_id)) else {
                 return;
             };
@@ -2274,7 +2432,14 @@ fn handle_audio_track_interaction(
     selection: &mut TimelineSelection,
     out: &mut AudioMenuResult,
 ) {
-    update_hover_cursor(ui, track, track_rect, content_x0, px_per_sec, audio_ui.clip_drag.as_ref());
+    update_hover_cursor(
+        ui,
+        track,
+        track_rect,
+        content_x0,
+        px_per_sec,
+        audio_ui.clip_drag.as_ref().filter(|d| d.source() == audio_ui.source),
+    );
 
     if ui.input(|i| i.pointer.primary_pressed())
         && resp.is_pointer_button_down_on()
@@ -2290,11 +2455,12 @@ fn handle_audio_track_interaction(
             start_clip_drag(ui, track, track_rect, audio, content_x0, px_per_sec, len, pos, audio_ui, selection);
         }
         if resp.dragged()
+            && audio_ui.clip_drag.as_ref().is_some_and(|d| d.source() == audio_ui.source)
             && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
         {
             update_active_clip_drag(ui, audio, content_x0, p, cur, px_per_sec, pos, audio_ui);
         }
-        if resp.drag_stopped() {
+        if resp.drag_stopped() && audio_ui.clip_drag.as_ref().is_some_and(|d| d.source() == audio_ui.source) {
             if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
                 update_active_clip_drag(ui, audio, content_x0, p, cur, px_per_sec, pos, audio_ui);
             }
@@ -2829,7 +2995,7 @@ pub(crate) struct AudioToolbarOpts {
     pub scrub_window_ms: f32,
 }
 
-fn audio_scrub_settings_ui(ui: &mut egui::Ui, t: &Tokens, opts: AudioToolbarOpts, out: &mut AudioMenuResult) {
+pub(crate) fn audio_scrub_settings_ui(ui: &mut egui::Ui, t: &Tokens, opts: AudioToolbarOpts, out: &mut AudioMenuResult) {
     let mut scrub = opts.scrub_enabled;
     if ui.checkbox(&mut scrub, tl!("Scrub Audio")).changed() {
         out.set_scrub_enabled = Some(scrub);
@@ -2970,7 +3136,8 @@ mod tests {
         let clock_pos = AtomicU64::new(0);
         let clock_state = AtomicU8::new(CLOCK_STATE_STOPPED);
         let mut st = AudioStreamState {
-            audio: Some(Arc::new(tl.clone())),
+            audio: Some(Arc::new(PreparedAudioMix::from_timeline(&tl))),
+            pending_retire: Vec::new(),
             mode: StreamMode::Play {
                 pos_sec: 0.0,
                 start_sec: 0.0,
@@ -2995,7 +3162,7 @@ mod tests {
         // Solo track 2 isolates negative signal; muting it produces silence.
         let mut tl_solo = tl.clone();
         tl_solo.tracks[1].solo = true;
-        st.audio = Some(Arc::new(tl_solo.clone()));
+        st.audio = Some(Arc::new(PreparedAudioMix::from_timeline(&tl_solo)));
         st.mode = StreamMode::Play {
             pos_sec: 0.0,
             start_sec: 0.0,
@@ -3009,7 +3176,7 @@ mod tests {
         assert!(buf[600] < -0.1, "expected negative solo signal, got {}", buf[600]);
 
         tl_solo.tracks[1].mute = true;
-        st.audio = Some(Arc::new(tl_solo));
+        st.audio = Some(Arc::new(PreparedAudioMix::from_timeline(&tl_solo)));
         render_audio_block(&mut st, &clock_pos, &clock_state, &mut buf);
         assert!(buf.iter().all(|&s| s == 0.0));
 
@@ -3017,7 +3184,7 @@ mod tests {
         let mut tl_loud = AudioTimeline::from_f32_samples("loud.wav", &vec![1.0f32; 4800], 48_000, 1).unwrap();
         tl_loud.tracks[0].volume = 2.0;
         tl_loud.tracks[0].clips[0].gain = 2.0;
-        st.audio = Some(Arc::new(tl_loud));
+        st.audio = Some(Arc::new(PreparedAudioMix::from_timeline(&tl_loud)));
         st.mode = StreamMode::Play {
             pos_sec: 0.0,
             start_sec: 0.0,
@@ -3031,7 +3198,7 @@ mod tests {
         assert!(buf.iter().all(|&s| s.is_finite() && s.abs() < 0.90));
 
         // Loop wrap crossfades seamlessly; non-loop transitions to CLOCK_STATE_WRAPPED.
-        st.audio = Some(Arc::new(tl));
+        st.audio = Some(Arc::new(PreparedAudioMix::from_timeline(&tl)));
         st.mode = StreamMode::Play {
             pos_sec: 0.095,
             start_sec: 0.0,
@@ -3070,7 +3237,7 @@ mod tests {
         let clock_pos = AtomicU64::new(0);
         let clock_state = AtomicU8::new(CLOCK_STATE_STOPPED);
         let mut st = AudioStreamState {
-            audio: Some(Arc::new(tl)),
+            audio: Some(Arc::new(PreparedAudioMix::from_timeline(&tl))),
             ..Default::default()
         };
 
