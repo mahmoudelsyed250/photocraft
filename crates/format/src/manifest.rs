@@ -225,6 +225,9 @@ pub struct VideoDataM {
     /// Per-frame visible/opacity/blend overrides (2D animation).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub overrides: std::collections::BTreeMap<u32, photocraft_doc::FrameOverride>,
+    /// Non-destructive external image sequence backing linked cels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<photocraft_doc::LinkedSequence>,
 }
 
 /// One drawing of a 2D animation track.
@@ -235,6 +238,8 @@ pub struct CelM {
     pub label: LabelColor,
     #[serde(default)]
     pub kind: photocraft_doc::CelKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

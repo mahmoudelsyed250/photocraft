@@ -1896,19 +1896,25 @@ fn paint_bipolar_clip_waveform(
         fade_out_sec: pv.fade_out_sec,
         ..clip.clone()
     };
-    let mut x = (clip_rect.left() / step_px).floor() * step_px;
-    while x < clip_rect.right() {
-        let t0 = (x - content_x0) as f64 / px_per_sec;
-        let t1 = (x + step_px - content_x0) as f64 / px_per_sec;
-        let local_mid = ((t0 + t1) * 0.5 - pv.start_sec).clamp(0.0, pv.duration_sec.max(1e-6));
+    let start_x = (clip_rect.left() / step_px).floor() * step_px;
+    if !px_per_sec.is_finite() || px_per_sec <= 0.0 || start_x >= clip_rect.right() {
+        return;
+    }
+    let count = (((clip_rect.right() - start_x) / step_px).ceil() as usize).min(16_384);
+    let start_t = f64::from(start_x - content_x0) / px_per_sec;
+    let step_t = f64::from(step_px) / px_per_sec;
+    let start_s = pv.source_offset_sec + (start_t - pv.start_sec) * rate;
+    let step_s = step_t * rate;
+    let mut peaks = Vec::with_capacity(count);
+    asset.query_min_max_uniform(start_s, step_s, count, &mut peaks);
+    for (i, &(lo, hi)) in peaks.iter().enumerate() {
+        let x = start_x + (i as f32) * step_px;
+        let t_mid = start_t + ((i as f64) + 0.5) * step_t;
+        let local_mid = (t_mid - pv.start_sec).clamp(0.0, pv.duration_sec.max(1e-6));
         let env = preview_clip.fade_envelope(local_mid) as f32;
-        let s0 = pv.source_offset_sec + (t0 - pv.start_sec) * rate;
-        let s1 = pv.source_offset_sec + (t1 - pv.start_sec) * rate;
-        let (lo, hi) = asset.min_max_for_time_range(s0, s1);
         let y_top = (mid_y - (hi * scale * env).clamp(-1.0, 1.0) * max_half).min(mid_y - 0.6);
         let y_bot = (mid_y - (lo * scale * env).clamp(-1.0, 1.0) * max_half).max(mid_y + 0.6);
         clipped.rect_filled(Rect::from_min_max(pos2(x, y_top), pos2(x + bar_w, y_bot)), egui::CornerRadius::ZERO, col);
-        x += step_px;
     }
 }
 

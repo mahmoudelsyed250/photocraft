@@ -15,7 +15,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::{BlendMode, Document, Layer, LayerContent, MAX_GROUP_DEPTH};
+use crate::adjust::{Adjustment, CurvePoint, GradientSource, HueRange, LevelsChannel, LutSource};
+use crate::effects::{Bevel, BevelContour, BevelTexture, Contour, Effect, FxCommon, FxPaint, Glow, Gradient, GradientInterpolation, Shadow};
+use crate::{BlendMode, Document, Effects, Fill, Layer, LayerContent, LayerMask, MAX_GROUP_DEPTH, Path, VectorMask, VideoData};
 
 /// A layer's properties on one frame: its own values unless a frame override replaces them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,49 +131,7 @@ impl Document {
         }
         let mut stack: Vec<(&Layer, usize)> = self.layers.iter().map(|l| (l, 0usize)).collect();
         while let Some((l, depth)) = stack.pop() {
-            l.id.hash(&mut h);
-            let props = self.props_at(l, frame);
-            props.visible.hash(&mut h);
-            props.opacity.to_bits().hash(&mut h);
-            (props.blend as u8).hash(&mut h);
-            l.fill_opacity.to_bits().hash(&mut h);
-            l.clipped.hash(&mut h);
-            l.ignore_camera.hash(&mut h);
-            l.excluded_channels.hash(&mut h);
-            l.effects.enabled.hash(&mut h);
-            l.effects.items.len().hash(&mut h);
-            if let Some(m) = &l.mask {
-                true.hash(&mut h);
-                m.enabled.hash(&mut h);
-                m.linked.hash(&mut h);
-                m.density.to_bits().hash(&mut h);
-                m.feather.to_bits().hash(&mut h);
-                hash_surface_ptrs(&m.surface, &mut h);
-            } else {
-                false.hash(&mut h);
-            }
-            l.vector_mask.is_some().hash(&mut h);
-            if let Some(fc) = &l.fill_cache {
-                true.hash(&mut h);
-                hash_surface_ptrs(&fc.surface, &mut h);
-            }
-            if let Some(v) = &l.video {
-                true.hash(&mut h);
-                v.show_altered.hash(&mut h);
-                let at = frame.min(v.len().saturating_sub(1));
-                v.cel_at(at).hash(&mut h);
-                let shown = if v.show_altered || v.original_frames.is_none() {
-                    v.frame(at)
-                } else {
-                    v.original_frames.as_ref().and_then(|f| f.get(at))
-                };
-                if let Some(surface) = shown {
-                    hash_surface_ptrs(surface, &mut h);
-                }
-            } else {
-                false.hash(&mut h);
-                hash_layer_content(&l.content, &mut h);
-            }
+            self.hash_layer_into_stamp(l, frame, &mut h);
             if depth < MAX_GROUP_DEPTH
                 && let LayerContent::Group(g) = &l.content
             {
@@ -181,6 +141,36 @@ impl Document {
             }
         }
         h.finish()
+    }
+
+    fn hash_layer_into_stamp(&self, l: &Layer, frame: usize, h: &mut impl Hasher) {
+        l.id.hash(h);
+        let props = self.props_at(l, frame);
+        props.visible.hash(h);
+        canon_f32_bits(props.opacity).hash(h);
+        (props.blend as u8).hash(h);
+        canon_f32_bits(l.fill_opacity).hash(h);
+        l.clipped.hash(h);
+        l.ignore_camera.hash(h);
+        l.excluded_channels.hash(h);
+        l.advanced.hash(h);
+        l.blend_if.hash(h);
+        hash_effects(&l.effects, h);
+        hash_layer_mask(&l.mask, h);
+        hash_vector_mask(&l.vector_mask, h);
+        if let Some(fc) = &l.fill_cache {
+            true.hash(h);
+            hash_surface_ptrs(&fc.surface, h);
+        } else {
+            false.hash(h);
+        }
+        if let Some(v) = &l.video {
+            true.hash(h);
+            hash_video_at(v, frame, h);
+        } else {
+            false.hash(h);
+            hash_layer_content(&l.content, h);
+        }
     }
 
     /// A hash of everything the frame shows: layer identity, static content, properties, and for
@@ -221,6 +211,547 @@ fn hash_surface_ptrs(s: &crate::Surface, h: &mut impl Hasher) {
     }
 }
 
+fn canon_f32_bits(v: f32) -> u32 {
+    if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn canon_f64_bits(v: f64) -> u64 {
+    if v.is_nan() || v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+}
+
+fn hash_f32_slice(vals: &[f32], h: &mut impl Hasher) {
+    for &v in vals {
+        canon_f32_bits(v).hash(h);
+    }
+}
+
+fn hash_color(c: &photocraft_color::Color, h: &mut impl Hasher) {
+    (c.mode as u8).hash(h);
+    hash_f32_slice(&c.c, h);
+    canon_f32_bits(c.alpha).hash(h);
+}
+
+fn hash_point(p: photocraft_geom::Point, h: &mut impl Hasher) {
+    canon_f64_bits(p.x).hash(h);
+    canon_f64_bits(p.y).hash(h);
+}
+
+fn hash_path(path: &Path, h: &mut impl Hasher) {
+    (path.fill_rule as u8).hash(h);
+    path.inverted.hash(h);
+    path.subpaths.len().hash(h);
+    for sp in &path.subpaths {
+        sp.closed.hash(h);
+        (sp.op as u8).hash(h);
+        sp.knots.len().hash(h);
+        for k in &sp.knots {
+            hash_point(k.anchor, h);
+            hash_point(k.in_ctrl, h);
+            hash_point(k.out_ctrl, h);
+            k.smooth.hash(h);
+        }
+    }
+}
+
+fn hash_layer_mask(mask: &Option<LayerMask>, h: &mut impl Hasher) {
+    if let Some(m) = mask {
+        true.hash(h);
+        m.enabled.hash(h);
+        m.linked.hash(h);
+        canon_f32_bits(m.density).hash(h);
+        canon_f32_bits(m.feather).hash(h);
+        hash_surface_ptrs(&m.surface, h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_vector_mask(mask: &Option<VectorMask>, h: &mut impl Hasher) {
+    if let Some(vm) = mask {
+        true.hash(h);
+        vm.enabled.hash(h);
+        vm.linked.hash(h);
+        canon_f32_bits(vm.density).hash(h);
+        canon_f32_bits(vm.feather).hash(h);
+        hash_path(&vm.path, h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_video_at(v: &VideoData, frame: usize, h: &mut impl Hasher) {
+    v.show_altered.hash(h);
+    let at = frame.min(v.len().saturating_sub(1));
+    let cel_id = v.cel_at(at);
+    cel_id.hash(h);
+    cel_id.and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index).hash(h);
+    if let Some(seq) = &v.linked {
+        true.hash(h);
+        (Arc::as_ptr(seq) as usize).hash(h);
+        seq.files.len().hash(h);
+        seq.center_align.hash(h);
+        canon_f64_bits(seq.scale).hash(h);
+        for m in seq.transform {
+            canon_f64_bits(m).hash(h);
+        }
+    } else {
+        false.hash(h);
+    }
+    let shown = if v.show_altered || v.original_frames.is_none() {
+        v.frame(at)
+    } else {
+        v.original_frames.as_ref().and_then(|f| f.get(at))
+    };
+    if let Some(surface) = shown {
+        hash_surface_ptrs(surface, h);
+    }
+}
+
+fn hash_fx_common(c: &FxCommon, h: &mut impl Hasher) {
+    c.enabled.hash(h);
+    (c.blend as u8).hash(h);
+    canon_f32_bits(c.opacity).hash(h);
+}
+
+fn hash_curve_points(pts: &[CurvePoint], h: &mut impl Hasher) {
+    pts.len().hash(h);
+    for p in pts {
+        canon_f32_bits(p.input).hash(h);
+        canon_f32_bits(p.output).hash(h);
+    }
+}
+
+fn hash_contour(c: &Contour, h: &mut impl Hasher) {
+    match c {
+        Contour::Linear => 0u8.hash(h),
+        Contour::Custom { name, points, corners } => {
+            1u8.hash(h);
+            name.hash(h);
+            hash_curve_points(points, h);
+            corners.hash(h);
+        }
+    }
+}
+
+fn hash_gradient(g: &Gradient, h: &mut impl Hasher) {
+    g.stops.len().hash(h);
+    for (loc, col) in &g.stops {
+        canon_f32_bits(*loc).hash(h);
+        hash_color(col, h);
+    }
+    g.opacity_stops.len().hash(h);
+    for (loc, op) in &g.opacity_stops {
+        canon_f32_bits(*loc).hash(h);
+        canon_f32_bits(*op).hash(h);
+    }
+    (g.style as u8).hash(h);
+    canon_f32_bits(g.angle).hash(h);
+    canon_f32_bits(g.scale).hash(h);
+    g.reverse.hash(h);
+    g.align.hash(h);
+    canon_f32_bits(g.offset.0).hash(h);
+    canon_f32_bits(g.offset.1).hash(h);
+}
+
+fn hash_opt_gradient_interp(interp: &Option<GradientInterpolation>, h: &mut impl Hasher) {
+    if let Some(gi) = interp {
+        true.hash(h);
+        gi.method.hash(h);
+        canon_f32_bits(gi.smoothness).hash(h);
+        gi.stops.len().hash(h);
+        for (loc, col) in &gi.stops {
+            canon_f32_bits(*loc).hash(h);
+            hash_color(col, h);
+        }
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_fx_paint(p: &FxPaint, h: &mut impl Hasher) {
+    match p {
+        FxPaint::Color(c) => {
+            0u8.hash(h);
+            hash_color(c, h);
+        }
+        FxPaint::Gradient(g) => {
+            1u8.hash(h);
+            hash_gradient(g, h);
+        }
+        FxPaint::Pattern { name, id, scale } => {
+            2u8.hash(h);
+            name.hash(h);
+            id.hash(h);
+            canon_f32_bits(*scale).hash(h);
+        }
+    }
+}
+
+fn hash_shadow(s: &Shadow, h: &mut impl Hasher) {
+    hash_fx_common(&s.common, h);
+    hash_color(&s.color, h);
+    canon_f32_bits(s.angle).hash(h);
+    s.use_global_light.hash(h);
+    canon_f32_bits(s.distance).hash(h);
+    canon_f32_bits(s.spread).hash(h);
+    canon_f32_bits(s.size).hash(h);
+    hash_contour(&s.contour, h);
+    s.anti_alias.hash(h);
+    canon_f32_bits(s.noise).hash(h);
+    s.knocks_out.hash(h);
+}
+
+fn hash_glow(g: &Glow, h: &mut impl Hasher) {
+    hash_fx_common(&g.common, h);
+    hash_fx_paint(&g.paint, h);
+    (g.technique as u8).hash(h);
+    canon_f32_bits(g.spread).hash(h);
+    canon_f32_bits(g.size).hash(h);
+    hash_contour(&g.contour, h);
+    g.anti_alias.hash(h);
+    canon_f32_bits(g.range).hash(h);
+    canon_f32_bits(g.jitter).hash(h);
+    canon_f32_bits(g.noise).hash(h);
+    (g.source as u8).hash(h);
+}
+
+fn hash_bevel_contour(bc: &Option<BevelContour>, h: &mut impl Hasher) {
+    if let Some(c) = bc {
+        true.hash(h);
+        hash_contour(&c.contour, h);
+        canon_f32_bits(c.range).hash(h);
+        c.anti_alias.hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_bevel_texture(bt: &Option<BevelTexture>, h: &mut impl Hasher) {
+    if let Some(t) = bt {
+        true.hash(h);
+        t.name.hash(h);
+        t.id.hash(h);
+        canon_f32_bits(t.scale).hash(h);
+        canon_f32_bits(t.depth).hash(h);
+        t.invert.hash(h);
+        t.link.hash(h);
+        canon_f32_bits(t.phase.0).hash(h);
+        canon_f32_bits(t.phase.1).hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_bevel(b: &Bevel, h: &mut impl Hasher) {
+    b.enabled.hash(h);
+    (b.style as u8).hash(h);
+    (b.technique as u8).hash(h);
+    canon_f32_bits(b.depth).hash(h);
+    b.up.hash(h);
+    canon_f32_bits(b.size).hash(h);
+    canon_f32_bits(b.soften).hash(h);
+    canon_f32_bits(b.angle).hash(h);
+    canon_f32_bits(b.altitude).hash(h);
+    b.use_global_light.hash(h);
+    hash_contour(&b.gloss_contour, h);
+    b.gloss_anti_alias.hash(h);
+    hash_fx_common(&b.highlight, h);
+    hash_color(&b.highlight_color, h);
+    hash_fx_common(&b.shadow, h);
+    hash_color(&b.shadow_color, h);
+    hash_bevel_contour(&b.contour, h);
+    hash_bevel_texture(&b.texture, h);
+}
+
+fn hash_effect(effect: &Effect, h: &mut impl Hasher) {
+    match effect {
+        Effect::DropShadow(s) => {
+            0u8.hash(h);
+            hash_shadow(s, h);
+        }
+        Effect::InnerShadow(s) => {
+            1u8.hash(h);
+            hash_shadow(s, h);
+        }
+        Effect::OuterGlow(g) => {
+            2u8.hash(h);
+            hash_glow(g, h);
+        }
+        Effect::InnerGlow(g) => {
+            3u8.hash(h);
+            hash_glow(g, h);
+        }
+        Effect::Stroke(st) => {
+            4u8.hash(h);
+            hash_fx_common(&st.common, h);
+            canon_f32_bits(st.size).hash(h);
+            (st.position as u8).hash(h);
+            hash_fx_paint(&st.paint, h);
+            st.overprint.hash(h);
+        }
+        Effect::ColorOverlay { common, color } => {
+            5u8.hash(h);
+            hash_fx_common(common, h);
+            hash_color(color, h);
+        }
+        Effect::GradientOverlay { common, gradient, dither, interpolation } => {
+            6u8.hash(h);
+            hash_fx_common(common, h);
+            hash_gradient(gradient, h);
+            dither.hash(h);
+            hash_opt_gradient_interp(interpolation, h);
+        }
+        Effect::PatternOverlay { common, name, id, scale, angle, link, phase } => {
+            7u8.hash(h);
+            hash_fx_common(common, h);
+            name.hash(h);
+            id.hash(h);
+            canon_f32_bits(*scale).hash(h);
+            canon_f32_bits(*angle).hash(h);
+            link.hash(h);
+            canon_f32_bits(phase.0).hash(h);
+            canon_f32_bits(phase.1).hash(h);
+        }
+        Effect::Satin(sa) => {
+            8u8.hash(h);
+            hash_fx_common(&sa.common, h);
+            hash_color(&sa.color, h);
+            canon_f32_bits(sa.angle).hash(h);
+            canon_f32_bits(sa.distance).hash(h);
+            canon_f32_bits(sa.size).hash(h);
+            hash_contour(&sa.contour, h);
+            sa.anti_alias.hash(h);
+            sa.invert.hash(h);
+        }
+        Effect::BevelEmboss(b) => {
+            9u8.hash(h);
+            hash_bevel(b, h);
+        }
+    }
+}
+
+fn hash_effects(effects: &Effects, h: &mut impl Hasher) {
+    effects.enabled.hash(h);
+    if let Some((rx, ry)) = effects.reference {
+        true.hash(h);
+        canon_f64_bits(rx).hash(h);
+        canon_f64_bits(ry).hash(h);
+    } else {
+        false.hash(h);
+    }
+    effects.items.len().hash(h);
+    for item in &effects.items {
+        hash_effect(item, h);
+    }
+}
+
+fn hash_fill(fill: &Fill, h: &mut impl Hasher) {
+    match fill {
+        Fill::Solid(c) => {
+            0u8.hash(h);
+            hash_color(c, h);
+        }
+        Fill::Gradient { stops, angle, scale, style, reverse, opacity_stops, midpoints, offset, dither, align } => {
+            1u8.hash(h);
+            stops.len().hash(h);
+            for (loc, col) in stops {
+                canon_f32_bits(*loc).hash(h);
+                hash_color(col, h);
+            }
+            canon_f32_bits(*angle).hash(h);
+            canon_f32_bits(*scale).hash(h);
+            (*style as u8).hash(h);
+            reverse.hash(h);
+            opacity_stops.len().hash(h);
+            for (loc, op) in opacity_stops {
+                canon_f32_bits(*loc).hash(h);
+                canon_f32_bits(*op).hash(h);
+            }
+            midpoints.len().hash(h);
+            hash_f32_slice(midpoints, h);
+            canon_f32_bits(offset.0).hash(h);
+            canon_f32_bits(offset.1).hash(h);
+            dither.hash(h);
+            align.hash(h);
+        }
+        Fill::Pattern { name, scale, id, angle, link, phase } => {
+            2u8.hash(h);
+            name.hash(h);
+            canon_f32_bits(*scale).hash(h);
+            id.hash(h);
+            canon_f32_bits(*angle).hash(h);
+            link.hash(h);
+            canon_f32_bits(phase.0).hash(h);
+            canon_f32_bits(phase.1).hash(h);
+        }
+    }
+}
+
+fn hash_levels_channel(ch: &LevelsChannel, h: &mut impl Hasher) {
+    canon_f32_bits(ch.in_black).hash(h);
+    canon_f32_bits(ch.in_white).hash(h);
+    canon_f32_bits(ch.gamma).hash(h);
+    canon_f32_bits(ch.out_black).hash(h);
+    canon_f32_bits(ch.out_white).hash(h);
+}
+
+fn hash_hue_range(r: &HueRange, h: &mut impl Hasher) {
+    canon_f32_bits(r.hue).hash(h);
+    canon_f32_bits(r.saturation).hash(h);
+    canon_f32_bits(r.lightness).hash(h);
+    hash_f32_slice(&r.bounds, h);
+}
+
+fn hash_f32_rgb_stops(stops: &[(f32, [f32; 3])], h: &mut impl Hasher) {
+    stops.len().hash(h);
+    for (loc, rgb) in stops {
+        canon_f32_bits(*loc).hash(h);
+        hash_f32_slice(rgb, h);
+    }
+}
+
+fn hash_gradient_source(src: &Option<GradientSource>, h: &mut impl Hasher) {
+    if let Some(s) = src {
+        true.hash(h);
+        hash_f32_rgb_stops(&s.stops, h);
+        s.midpoints.len().hash(h);
+        hash_f32_slice(&s.midpoints, h);
+        canon_f32_bits(s.smoothness).hash(h);
+        s.method.hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_lut_source(src: &Option<LutSource>, h: &mut impl Hasher) {
+    if let Some(s) = src {
+        true.hash(h);
+        (s.format as u8).hash(h);
+        (Arc::as_ptr(&s.bytes) as usize).hash(h);
+        s.bytes.len().hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_adjustment(adj: &Adjustment, h: &mut impl Hasher) {
+    match adj {
+        Adjustment::BrightnessContrast { brightness, contrast, legacy } => {
+            0u8.hash(h);
+            canon_f32_bits(*brightness).hash(h);
+            canon_f32_bits(*contrast).hash(h);
+            legacy.hash(h);
+        }
+        Adjustment::Levels { master, per_channel, space, black } => {
+            1u8.hash(h);
+            hash_levels_channel(master, h);
+            for ch in per_channel {
+                hash_levels_channel(ch, h);
+            }
+            (*space as u8).hash(h);
+            hash_levels_channel(black, h);
+        }
+        Adjustment::Curves { master, per_channel, space, black, pencil } => {
+            2u8.hash(h);
+            hash_curve_points(master, h);
+            for ch in per_channel {
+                hash_curve_points(ch, h);
+            }
+            (*space as u8).hash(h);
+            hash_curve_points(black, h);
+            pencil.hash(h);
+        }
+        Adjustment::Exposure { exposure, offset, gamma } => {
+            3u8.hash(h);
+            canon_f32_bits(*exposure).hash(h);
+            canon_f32_bits(*offset).hash(h);
+            canon_f32_bits(*gamma).hash(h);
+        }
+        Adjustment::Vibrance { vibrance, saturation } => {
+            4u8.hash(h);
+            canon_f32_bits(*vibrance).hash(h);
+            canon_f32_bits(*saturation).hash(h);
+        }
+        Adjustment::HueSaturation { hue, saturation, lightness, colorize, ranges } => {
+            5u8.hash(h);
+            canon_f32_bits(*hue).hash(h);
+            canon_f32_bits(*saturation).hash(h);
+            canon_f32_bits(*lightness).hash(h);
+            colorize.hash(h);
+            for r in ranges {
+                hash_hue_range(r, h);
+            }
+        }
+        Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+            6u8.hash(h);
+            hash_f32_slice(shadows, h);
+            hash_f32_slice(midtones, h);
+            hash_f32_slice(highlights, h);
+            preserve_luminosity.hash(h);
+        }
+        Adjustment::BlackWhite { weights, tint } => {
+            7u8.hash(h);
+            hash_f32_slice(weights, h);
+            if let Some(t) = tint {
+                true.hash(h);
+                hash_f32_slice(t, h);
+            } else {
+                false.hash(h);
+            }
+        }
+        Adjustment::PhotoFilter { color, density, preserve_luminosity } => {
+            8u8.hash(h);
+            hash_f32_slice(color, h);
+            canon_f32_bits(*density).hash(h);
+            preserve_luminosity.hash(h);
+        }
+        Adjustment::ChannelMixer { matrix, monochrome } => {
+            9u8.hash(h);
+            for row in matrix {
+                hash_f32_slice(row, h);
+            }
+            monochrome.hash(h);
+        }
+        Adjustment::ColorLookup { name, lut, size, tetrahedral, dither, source } => {
+            10u8.hash(h);
+            name.hash(h);
+            lut.as_ref().map(|arc| (Arc::as_ptr(arc) as usize, arc.len())).hash(h);
+            size.hash(h);
+            tetrahedral.hash(h);
+            dither.hash(h);
+            hash_lut_source(source, h);
+        }
+        Adjustment::Invert => 11u8.hash(h),
+        Adjustment::Posterize { levels } => {
+            12u8.hash(h);
+            levels.hash(h);
+        }
+        Adjustment::Threshold { level } => {
+            13u8.hash(h);
+            canon_f32_bits(*level).hash(h);
+        }
+        Adjustment::GradientMap { stops, reverse, dither, source } => {
+            14u8.hash(h);
+            hash_f32_rgb_stops(stops, h);
+            reverse.hash(h);
+            dither.hash(h);
+            hash_gradient_source(source, h);
+        }
+        Adjustment::SelectiveColor { relative, adjustments } => {
+            15u8.hash(h);
+            relative.hash(h);
+            for row in adjustments {
+                hash_f32_slice(row, h);
+            }
+        }
+        Adjustment::Unsupported { psd_key, raw } => {
+            16u8.hash(h);
+            psd_key.hash(h);
+            (raw.as_ptr() as usize, raw.len()).hash(h);
+        }
+    }
+}
+
 fn hash_layer_content(content: &LayerContent, h: &mut impl Hasher) {
     match content {
         LayerContent::Raster(s) => {
@@ -234,26 +765,18 @@ fn hash_layer_content(content: &LayerContent, h: &mut impl Hasher) {
         }
         LayerContent::Adjustment(a) => {
             2u8.hash(h);
-            if let Ok(bytes) = serde_json::to_vec(a) {
-                bytes.hash(h);
-            }
+            hash_adjustment(a, h);
         }
         LayerContent::Fill(f) => {
             3u8.hash(h);
-            if let Ok(bytes) = serde_json::to_vec(f) {
-                bytes.hash(h);
-            }
+            hash_fill(f, h);
         }
         LayerContent::Text(t) => {
             4u8.hash(h);
             t.text.hash(h);
             t.font_family.hash(h);
-            t.size_pt.to_bits().hash(h);
-            (t.color.mode as u8).hash(h);
-            for ch in t.color.c {
-                ch.to_bits().hash(h);
-            }
-            t.color.alpha.to_bits().hash(h);
+            canon_f32_bits(t.size_pt).hash(h);
+            hash_color(&t.color, h);
             if let Some(c) = &t.cache {
                 hash_surface_ptrs(c, h);
             }
@@ -261,8 +784,8 @@ fn hash_layer_content(content: &LayerContent, h: &mut impl Hasher) {
         LayerContent::Shape(s) => {
             5u8.hash(h);
             s.path.subpaths.len().hash(h);
-            s.density.to_bits().hash(h);
-            s.feather.to_bits().hash(h);
+            canon_f32_bits(s.density).hash(h);
+            canon_f32_bits(s.feather).hash(h);
             if let Some(c) = &s.cache {
                 hash_surface_ptrs(c, h);
             }
@@ -533,5 +1056,81 @@ mod tests {
         doc.layers[0].video.as_mut().expect("video").exposure = vec![CelId(1); 6];
         assert_eq!(doc.content_stamp(2), doc.content_stamp(3));
         assert_ne!(doc.content_stamp(0), doc.content_stamp(1));
+    }
+
+    #[test]
+    fn content_stamp_tracks_effects_vector_mask_advanced_blend_if_adjustment_fill_and_linked() {
+        let mut doc = animated();
+        doc.layers[0].effects.items.push(Effect::default_drop_shadow());
+        let s0 = doc.content_stamp(0);
+
+        if let Effect::DropShadow(sh) = &mut doc.layers[0].effects.items[0] {
+            sh.distance += 4.0;
+        }
+        let s_fx = doc.content_stamp(0);
+        assert_ne!(s0, s_fx, "editing an effect parameter must change content_stamp");
+
+        doc.layers[0].effects.reference = Some((12.0, 8.0));
+        let s_ref = doc.content_stamp(0);
+        assert_ne!(s_fx, s_ref, "editing effects.reference must change content_stamp");
+
+        doc.layers[0].vector_mask = Some(VectorMask::new(Path::new(vec![crate::Subpath::polygon(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)])])));
+        let s_vm = doc.content_stamp(0);
+        assert_ne!(s_ref, s_vm);
+
+        doc.layers[0].vector_mask.as_mut().expect("vm").path.subpaths[0].knots[1].anchor.x = 10.0;
+        let s_vm_knot = doc.content_stamp(0);
+        assert_ne!(s_vm, s_vm_knot, "editing a vector_mask knot must change content_stamp");
+
+        doc.layers[0].vector_mask.as_mut().expect("vm").path.inverted = true;
+        let s_vm_inv = doc.content_stamp(0);
+        assert_ne!(s_vm_knot, s_vm_inv, "inverting vector_mask path must change content_stamp");
+
+        doc.layers[0].advanced.blend_interior = true;
+        let s_adv = doc.content_stamp(0);
+        assert_ne!(s_vm_inv, s_adv, "advanced blending change must change content_stamp");
+
+        doc.layers[0].blend_if.set(0, [crate::BlendRange { black: [10, 20], white: [240, 255] }, crate::BlendRange::FULL]);
+        let s_bif = doc.content_stamp(0);
+        assert_ne!(s_adv, s_bif, "blend_if change must change content_stamp");
+
+        let mut adj = Layer::new("BC", LayerContent::Adjustment(Adjustment::BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: false }));
+        doc.layers.push(adj.clone());
+        let s_adj0 = doc.content_stamp(0);
+        if let LayerContent::Adjustment(Adjustment::BrightnessContrast { brightness, .. }) = &mut doc.layers.last_mut().expect("adj").content {
+            *brightness = 0.25;
+        }
+        assert_ne!(s_adj0, doc.content_stamp(0), "adjustment edit must change content_stamp");
+
+        adj.content = LayerContent::Adjustment(Adjustment::ColorLookup {
+            name: "Look".into(),
+            lut: Some(Arc::new(vec![0.0; 24])),
+            size: 2,
+            tetrahedral: false,
+            dither: false,
+            source: None,
+        });
+        doc.layers.push(adj);
+        let s_lut0 = doc.content_stamp(0);
+        if let LayerContent::Adjustment(Adjustment::ColorLookup { lut, .. }) = &mut doc.layers.last_mut().expect("lut").content {
+            *lut = Some(Arc::new(vec![0.0; 24]));
+        }
+        assert_ne!(s_lut0, doc.content_stamp(0), "swapping ColorLookup lut Arc must change content_stamp");
+
+        let fill_layer = Layer::new("Fill", LayerContent::Fill(Fill::Solid(photocraft_color::Color::rgb(1.0, 0.0, 0.0))));
+        doc.layers.push(fill_layer);
+        let s_fill0 = doc.content_stamp(0);
+        doc.layers.last_mut().expect("fill").content = LayerContent::Fill(Fill::Solid(photocraft_color::Color::rgb(0.0, 1.0, 0.0)));
+        assert_ne!(s_fill0, doc.content_stamp(0), "fill edit must change content_stamp");
+
+        let mut seq = crate::LinkedSequence { base_dir: "seq".into(), files: vec!["a.png".into(), "b.png".into()], ..Default::default() };
+        doc.layers[0].video.as_mut().expect("video").linked = Some(Arc::new(seq.clone()));
+        doc.layers[0].video.as_mut().expect("video").cels[1].linked_index = Some(0);
+        let s_link0 = doc.content_stamp(0);
+        seq.transform[4] = 15.0;
+        doc.layers[0].video.as_mut().expect("video").linked = Some(Arc::new(seq));
+        assert_ne!(s_link0, doc.content_stamp(0), "linked transform edit must change content_stamp");
+        doc.layers[0].video.as_mut().expect("video").cels[1].linked_index = Some(1);
+        assert_ne!(s_link0, doc.content_stamp(0), "cel linked_index edit must change content_stamp");
     }
 }

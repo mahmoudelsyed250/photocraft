@@ -14,6 +14,7 @@
 //! cel for that slot (`store_cel` in the engine) rather than paint the shared one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -56,17 +57,56 @@ pub enum CelKind {
     InBetween,
 }
 
+/// External image sequence metadata with non-destructive placement transform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LinkedSequence {
+    pub base_dir: String,
+    pub files: Vec<String>,
+    pub center_align: bool,
+    pub scale: f64,
+    /// 2D affine matrix `[a, b, c, d, e, f]` (default identity `[1, 0, 0, 1, 0, 0]`).
+    pub transform: [f64; 6],
+}
+
+impl Default for LinkedSequence {
+    fn default() -> Self {
+        Self {
+            base_dir: String::new(),
+            files: Vec::new(),
+            center_align: false,
+            scale: 1.0,
+            transform: Self::IDENTITY_TRANSFORM,
+        }
+    }
+}
+
+impl LinkedSequence {
+    pub const IDENTITY_TRANSFORM: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    /// Clamps `scale` to `0.05..=1.0` and replaces non-finite transform elements with identity entries.
+    pub fn sanitize(&mut self) {
+        self.scale = if self.scale.is_finite() { self.scale.clamp(0.05, 1.0) } else { 1.0 };
+        for (i, v) in self.transform.iter_mut().enumerate() {
+            if !v.is_finite() {
+                *v = Self::IDENTITY_TRANSFORM[i];
+            }
+        }
+    }
+}
+
 /// One drawing: pixels plus how the x-sheet shows it.
 #[derive(Clone, Debug)]
 pub struct Cel {
     pub surface: Surface,
     pub label: LabelColor,
     pub kind: CelKind,
+    pub linked_index: Option<u32>,
 }
 
 impl Cel {
     pub fn from_surface(surface: Surface) -> Self {
-        Cel { surface, label: LabelColor::None, kind: CelKind::Key }
+        Cel { surface, label: LabelColor::None, kind: CelKind::Key, linked_index: None }
     }
 
     pub fn blank(format: PixelFormat) -> Self {
@@ -74,7 +114,7 @@ impl Cel {
     }
 
     pub fn is_blank(&self) -> bool {
-        self.surface.content_bounds().is_empty()
+        self.linked_index.is_none() && self.surface.content_bounds().is_empty()
     }
 }
 
@@ -191,6 +231,8 @@ pub struct VideoData {
     /// Per-frame visible/opacity/blend overrides (2D animation), applied once in
     /// `Document::frame_at`.
     pub overrides: FrameOverrides,
+    /// Optional non-destructive external image sequence backing linked cels.
+    pub linked: Option<Arc<LinkedSequence>>,
     /// Bumped by every cel/exposure/override mutation. Not serialised and not part of `PartialEq`;
     /// it feeds damage detection and the playback cache key.
     #[doc(hidden)]
@@ -219,6 +261,7 @@ impl VideoData {
             fps,
             show_altered: true,
             overrides: FrameOverrides::default(),
+            linked: None,
             epoch: 0,
         }
     }
@@ -233,6 +276,7 @@ impl VideoData {
             fps,
             show_altered: true,
             overrides: FrameOverrides::default(),
+            linked: None,
             epoch: 0,
         }
     }
@@ -591,6 +635,18 @@ impl VideoData {
                 self.cels.len()
             ));
         }
+        if let Some(linked) = &self.linked {
+            for (cel_idx, cel) in self.cels.iter().enumerate() {
+                if let Some(idx) = cel.linked_index
+                    && !usize::try_from(idx).is_ok_and(|n| n < linked.files.len())
+                {
+                    return Err(format!(
+                        "cel {cel_idx} references linked frame {idx} but sequence holds {} files",
+                        linked.files.len()
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -628,12 +684,14 @@ const MAX_HOLD: usize = 10_000;
 impl PartialEq for VideoData {
     fn eq(&self, o: &Self) -> bool {
         self.cels.len() == o.cels.len()
+            && self.cels.iter().zip(&o.cels).all(|(a, b)| a.linked_index == b.linked_index)
             && self.exposure == o.exposure
             && self.original_frames.as_ref().map(Vec::len) == o.original_frames.as_ref().map(Vec::len)
             && self.source == o.source
             && self.fps == o.fps
             && self.show_altered == o.show_altered
             && self.overrides == o.overrides
+            && self.linked == o.linked
     }
 }
 
@@ -962,5 +1020,42 @@ mod tests {
         let forked = h.split_hold_at(2).expect("split hold at 2");
         assert_ne!(forked, orig);
         assert_eq!(h.exposure, vec![orig, orig, forked, forked]);
+    }
+
+    #[test]
+    fn linked_sequence_serde_sanitize_and_validation() {
+        let mut seq: LinkedSequence = serde_json::from_str(r#"{"baseDir":"frames","files":["a.png","b.png"]}"#).expect("deserialize");
+        assert_eq!(seq.scale, 1.0);
+        assert_eq!(seq.transform, LinkedSequence::IDENTITY_TRANSFORM);
+        assert!(!seq.center_align);
+
+        seq.scale = 5.0;
+        seq.transform[0] = f64::NAN;
+        seq.sanitize();
+        assert_eq!(seq.scale, 1.0);
+        assert_eq!(seq.transform[0], 1.0);
+
+        seq.scale = 0.001;
+        seq.sanitize();
+        assert_eq!(seq.scale, 0.05);
+
+        let mut linked_cel = Cel::blank(PixelFormat::RGBA8);
+        assert!(linked_cel.is_blank());
+        linked_cel.linked_index = Some(1);
+        assert!(!linked_cel.is_blank(), "a linked cel is not blank even before rasterizing");
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(PixelFormat::RGBA8), linked_cel], vec![CelId(1)], 24.0);
+        v.linked = Some(Arc::new(seq.clone()));
+        assert!(v.validate().is_ok());
+
+        let v2 = v.clone();
+        assert_eq!(v, v2);
+        let mut modified_seq = seq;
+        modified_seq.center_align = true;
+        v.linked = Some(Arc::new(modified_seq));
+        assert_ne!(v, v2);
+
+        v.cels[1].linked_index = Some(99);
+        assert!(v.validate().is_err());
     }
 }

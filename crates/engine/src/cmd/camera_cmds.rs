@@ -338,6 +338,7 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
             interp_y: iy_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_y)),
             interp_zoom: iz_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_zoom)),
             interp_rot: ir_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_rot)),
+            breakdown: existing.as_ref().is_some_and(|k| k.breakdown),
         };
         if clear_ch_interps && let Some(i) = interp_opt {
             if ix_opt.is_none() {
@@ -1203,7 +1204,8 @@ fn parse_key_object(cmd: &str, v: &Value, max_rel_frame: u32) -> Result<CameraKe
     let interp_y = opt_interp(cmd, v, "interpY", false)?;
     let interp_zoom = opt_interp(cmd, v, "interpZoom", false)?;
     let interp_rot = opt_interp(cmd, v, "interpRot", false)?;
-    let mut k = CameraKey { frame: rel_frame, x, y, zoom, rotation, interp, interp_x, interp_y, interp_zoom, interp_rot };
+    let breakdown = opt_bool(cmd, v, "breakdown")?.unwrap_or(false);
+    let mut k = CameraKey { frame: rel_frame, x, y, zoom, rotation, interp, interp_x, interp_y, interp_zoom, interp_rot, breakdown };
     k.sanitize();
     Ok(k)
 }

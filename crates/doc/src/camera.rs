@@ -307,6 +307,8 @@ pub struct CameraKey {
     pub interp_zoom: Option<CameraInterp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interp_rot: Option<CameraInterp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub breakdown: bool,
 }
 
 impl Default for CameraKey {
@@ -322,6 +324,7 @@ impl Default for CameraKey {
             interp_y: None,
             interp_zoom: None,
             interp_rot: None,
+            breakdown: false,
         }
     }
 }
@@ -1397,5 +1400,21 @@ mod tests {
         assert!((aff_old.apply(vp_test).x - pivot[0]).abs() < 1e-4);
         assert!((aff_new.apply(vp_test).x - pivot[0]).abs() < 1e-3);
         assert!((aff_new.apply(vp_test).y - pivot[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn camera_key_breakdown_defaults_false_and_roundtrips() {
+        let legacy_json = r#"{"frame":4,"x":10.0,"y":-5.0,"zoom":1.5,"rotation":0.0,"interp":"linear"}"#;
+        let legacy: CameraKey = serde_json::from_str(legacy_json).expect("legacy CameraKey loads");
+        assert!(!legacy.breakdown);
+
+        let default_json = serde_json::to_string(&legacy).expect("serialize default key");
+        assert!(!default_json.contains("breakdown"), "false breakdown must be skipped: {default_json}");
+
+        let bd_key = CameraKey { frame: 8, breakdown: true, ..Default::default() };
+        let bd_json = serde_json::to_string(&bd_key).expect("serialize breakdown key");
+        assert!(bd_json.contains("\"breakdown\":true"), "true breakdown must serialize: {bd_json}");
+        let back: CameraKey = serde_json::from_str(&bd_json).expect("deserialize breakdown key");
+        assert!(back.breakdown);
     }
 }

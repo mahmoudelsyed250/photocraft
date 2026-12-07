@@ -215,43 +215,104 @@ impl PeakPyramid {
         }
         let ch = usize::from(channels.max(1));
         let total = pcm_i16.len() / ch;
-        let dur = total as f64 / f64::from(sample_rate);
+        let rate = f64::from(sample_rate);
+        let dur = total as f64 / rate;
         if t1 <= 0.0 || t0 >= dur {
             return (0.0, 0.0);
         }
-        let rate = f64::from(sample_rate);
         let f0 = ((t0.max(0.0) * rate).floor() as usize).min(total);
         let f1 = ((t1.min(dur) * rate).ceil() as usize).max(f0 + 1).min(total);
         let span = f1.saturating_sub(f0);
 
-        let level_idx = if span >= PEAK_PYRAMID_BIN_SIZES[2] * 2 {
-            2
-        } else if span >= PEAK_PYRAMID_BIN_SIZES[1] * 2 {
-            1
-        } else {
-            0
-        };
+        let level_idx = select_pyramid_level(span);
         let bin_size = PEAK_PYRAMID_BIN_SIZES[level_idx];
         let done = self.completed_frames.load(Ordering::Acquire);
         if f1 <= done && span >= bin_size {
             let guard = self.levels.read().unwrap_or_else(PoisonError::into_inner);
-            let bins = &guard[level_idx];
-            let b0 = f0 / bin_size;
-            let b1 = f1.div_ceil(bin_size).min(bins.len());
-            if let Some(slice) = bins.get(b0..b1)
-                && !slice.is_empty()
-            {
-                let mut min_v = 127i8;
-                let mut max_v = -127i8;
-                for bin in slice {
-                    min_v = min_v.min(bin.min);
-                    max_v = max_v.max(bin.max);
-                }
-                return PeakBin { min: min_v, max: max_v }.range_f32();
+            if let Some(res) = query_level_bins(&guard[level_idx], bin_size, f0, f1) {
+                return res;
             }
         }
         bounded_strided_min_max(pcm_i16, ch, f0, f1)
     }
+
+    /// Queries `count` consecutive uniform `[start_sec + i * step_sec, start_sec + (i + 1) * step_sec)`
+    /// intervals into `out` while holding the pyramid read lock at most once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_min_max_uniform(
+        &self,
+        pcm_i16: &[i16],
+        channels: u16,
+        sample_rate: u32,
+        start_sec: f64,
+        step_sec: f64,
+        count: usize,
+        out: &mut Vec<(f32, f32)>,
+    ) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        out.reserve(count);
+        if !start_sec.is_finite() || !step_sec.is_finite() || step_sec <= 0.0 || sample_rate == 0 || self.total_frames == 0 {
+            out.resize(count, (0.0, 0.0));
+            return;
+        }
+        let ch = usize::from(channels.max(1));
+        let total = pcm_i16.len() / ch;
+        let rate = f64::from(sample_rate);
+        let dur = total as f64 / rate;
+        let done = self.completed_frames.load(Ordering::Acquire);
+        let guard = self.levels.read().unwrap_or_else(PoisonError::into_inner);
+
+        for i in 0..count {
+            let t0 = start_sec + (i as f64) * step_sec;
+            let t1 = start_sec + ((i + 1) as f64) * step_sec;
+            if !t0.is_finite() || !t1.is_finite() || t1 <= t0 || t1 <= 0.0 || t0 >= dur {
+                out.push((0.0, 0.0));
+                continue;
+            }
+            let f0 = ((t0.max(0.0) * rate).floor() as usize).min(total);
+            let f1 = ((t1.min(dur) * rate).ceil() as usize).max(f0 + 1).min(total);
+            let span = f1.saturating_sub(f0);
+            let level_idx = select_pyramid_level(span);
+            let bin_size = PEAK_PYRAMID_BIN_SIZES[level_idx];
+            if f1 <= done
+                && span >= bin_size
+                && let Some(res) = query_level_bins(&guard[level_idx], bin_size, f0, f1)
+            {
+                out.push(res);
+                continue;
+            }
+            out.push(bounded_strided_min_max(pcm_i16, ch, f0, f1));
+        }
+    }
+}
+
+fn select_pyramid_level(span: usize) -> usize {
+    if span >= PEAK_PYRAMID_BIN_SIZES[2] * 2 {
+        2
+    } else if span >= PEAK_PYRAMID_BIN_SIZES[1] * 2 {
+        1
+    } else {
+        0
+    }
+}
+
+fn query_level_bins(bins: &[PeakBin], bin_size: usize, f0: usize, f1: usize) -> Option<(f32, f32)> {
+    let b0 = f0 / bin_size;
+    let b1 = f1.div_ceil(bin_size).min(bins.len());
+    let slice = bins.get(b0..b1)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let mut min_v = 127i8;
+    let mut max_v = -127i8;
+    for bin in slice {
+        min_v = min_v.min(bin.min);
+        max_v = max_v.max(bin.max);
+    }
+    Some(PeakBin { min: min_v, max: max_v }.range_f32())
 }
 
 fn quantize_i16_to_i8(v: i16) -> i8 {
@@ -470,6 +531,12 @@ impl AudioAsset {
         self.peaks.query_min_max(&self.pcm_i16, self.channels, self.sample_rate, t0, t1)
     }
 
+    /// Queries `count` consecutive uniform `[start_sec + i * step_sec, start_sec + (i + 1) * step_sec)`
+    /// waveform ranges into `out` under a single pyramid read lock.
+    pub fn query_min_max_uniform(&self, start_sec: f64, step_sec: f64, count: usize, out: &mut Vec<(f32, f32)>) {
+        self.peaks.query_min_max_uniform(&self.pcm_i16, self.channels, self.sample_rate, start_sec, step_sec, count, out);
+    }
+
     /// Maximum normalized amplitude (`0.0..=1.0`) across `[t0, t1)` seconds.
     pub fn peak_for_time_range(&self, t0: f64, t1: f64) -> f32 {
         let (lo, hi) = self.min_max_for_time_range(t0, t1);
@@ -574,7 +641,7 @@ impl AudioClip {
         if !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
             self.duration_sec = max_clip_dur;
         } else {
-            self.duration_sec = self.duration_sec.clamp(0.0, max_clip_dur.max(self.duration_sec.min(36_000.0)));
+            self.duration_sec = self.duration_sec.clamp(0.0, max_clip_dur);
         }
         self.gain = if self.gain.is_finite() { self.gain.clamp(0.0, 2.0) } else { 1.0 };
         self.fade_in_sec = if self.fade_in_sec.is_finite() {
@@ -587,6 +654,9 @@ impl AudioClip {
         } else {
             0.0
         };
+        if self.fade_in_sec + self.fade_out_sec > self.duration_sec {
+            self.fade_out_sec = (self.duration_sec - self.fade_in_sec).max(0.0);
+        }
     }
 
     pub fn timeline_end_sec(&self) -> f64 {
@@ -1176,5 +1246,54 @@ mod tests {
         clip.sanitize(10.0);
         assert!((clip.source_offset_sec - 10.0).abs() < 1e-6);
         assert!((clip.timeline_start_sec - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clip_sanitize_clamps_duration_and_overlapping_fades() {
+        let mut clip = AudioClip {
+            id: AudioClipId(2),
+            asset_id: AudioAssetId(1),
+            timeline_start_sec: 0.0,
+            source_offset_sec: 4.0,
+            duration_sec: 20.0,
+            playback_rate: 2.0,
+            fade_in_sec: 2.5,
+            fade_out_sec: 2.0,
+            ..AudioClip::default()
+        };
+        clip.sanitize(10.0);
+        // max_clip_dur = (10.0 - 4.0) / 2.0 = 3.0
+        assert!((clip.duration_sec - 3.0).abs() < 1e-9);
+        assert!((clip.fade_in_sec - 2.5).abs() < 1e-9);
+        assert!((clip.fade_out_sec - 0.5).abs() < 1e-9);
+        assert!(clip.fade_in_sec + clip.fade_out_sec <= clip.duration_sec + 1e-9);
+    }
+
+    #[test]
+    fn query_min_max_uniform_matches_single_queries() {
+        let n = 20_000usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let s = ((i as f32) * 0.037).sin() * 0.8;
+                if i.is_multiple_of(5) { -s.abs() } else { s }
+            })
+            .collect();
+        let asset = AudioAsset::from_f32_mono(AudioAssetId(99), "sweep.wav", &samples, 8_000).expect("asset");
+
+        for (start, step, count) in [
+            (-0.1, 0.05, 60),   // includes pre-zero, fine/level-0 bins, and post-duration tail
+            (0.0, 0.25, 12),    // hits level-1 (512) and level-2 (4096) bins
+            (0.1, 0.002, 40),   // sub-bin strided fallback
+        ] {
+            let mut batch = Vec::new();
+            asset.query_min_max_uniform(start, step, count, &mut batch);
+            assert_eq!(batch.len(), count);
+            for (i, &got) in batch.iter().enumerate() {
+                let t0 = start + (i as f64) * step;
+                let t1 = start + ((i + 1) as f64) * step;
+                let expected = asset.min_max_for_time_range(t0, t1);
+                assert_eq!(got, expected, "mismatch at step={step} i={i} [{t0}, {t1})");
+            }
+        }
     }
 }

@@ -114,14 +114,23 @@ fn opt_blob(b: &Option<Arc<Vec<u8>>>, sink: &mut dyn Sink) -> Option<Hash> {
 }
 
 fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifest::VideoDataM {
-    // Decision D5: keep writing the expanded stack for older readers. A hold shares tiles (tiles
-    // are content-addressed), so this costs references rather than pixels.
+    // Decision D5: keep writing the expanded stack for older readers unless the track is backed by
+    // a linked sequence, where expanding every unedited linked frame would bloat the manifest.
     let blank = v.cels.first().map(|c| &c.surface);
-    let frames = (0..v.exposure.len()).filter_map(|f| v.frame(f).or(blank)).map(|s| surface_m(s, sink)).collect();
+    let frames = if v.linked.is_some() {
+        Vec::new()
+    } else {
+        (0..v.exposure.len()).filter_map(|f| v.frame(f).or(blank)).map(|s| surface_m(s, sink)).collect()
+    };
     let cels = v
         .cels
         .iter()
-        .map(|c| crate::manifest::CelM { surface: surface_m(&c.surface, sink), label: c.label, kind: c.kind })
+        .map(|c| crate::manifest::CelM {
+            surface: surface_m(&c.surface, sink),
+            label: c.label,
+            kind: c.kind,
+            linked_index: c.linked_index,
+        })
         .collect();
     crate::manifest::VideoDataM {
         frames,
@@ -132,6 +141,7 @@ fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifes
         fps: v.fps,
         show_altered: v.show_altered,
         overrides: v.overrides.frames.clone(),
+        linked: v.linked.as_deref().cloned(),
     }
 }
 
@@ -399,11 +409,15 @@ impl Loader<'_> {
         } else {
             let mut cels = Vec::with_capacity(m.cels.len());
             for cel in &m.cels {
-                cels.push(Cel { surface: self.surface(&cel.surface)?, label: cel.label, kind: cel.kind });
+                cels.push(Cel { surface: self.surface(&cel.surface)?, label: cel.label, kind: cel.kind, linked_index: cel.linked_index });
             }
             (cels, m.exposure.iter().copied().map(CelId).collect())
         };
 
+        let linked = m.linked.clone().map(|mut seq| {
+            seq.sanitize();
+            Arc::new(seq)
+        });
         let video = VideoData {
             cels,
             exposure,
@@ -412,6 +426,7 @@ impl Loader<'_> {
             fps: m.fps,
             show_altered: m.show_altered,
             overrides: FrameOverrides { frames: m.overrides.clone() },
+            linked,
             epoch: 0,
         };
 
@@ -992,5 +1007,44 @@ mod tests {
         assert_eq!(loaded.cameras, doc.cameras);
         assert!(loaded.layers[0].ignore_camera);
         assert_eq!(loaded.active_camera_at(12).unwrap().id, cam_b);
+    }
+
+    #[test]
+    fn pcraft_round_trips_linked_sequence_without_expanding_frames() {
+        use photocraft_doc::{Cel, CelId, Layer, LinkedSequence, VideoData};
+
+        let mut doc = Document::new("linked-seq", photocraft_geom::Size::new(32, 32), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        let fmt = doc.pixel_format();
+        let mut c0 = Cel::blank(fmt);
+        let mut c1 = Cel::blank(fmt);
+        c1.linked_index = Some(0);
+        let mut c2 = Cel::blank(fmt);
+        c2.linked_index = Some(1);
+        c0.linked_index = None;
+
+        let mut video = VideoData::from_cels(vec![c0, c1, c2], vec![CelId(1), CelId(2)], 24.0);
+        video.linked = Some(Arc::new(LinkedSequence {
+            base_dir: "D:/seq".into(),
+            files: vec!["f001.png".into(), "f002.png".into()],
+            center_align: true,
+            scale: 0.5,
+            transform: [1.0, 0.0, 0.0, 1.0, 12.0, -4.0],
+        }));
+
+        let mut layer = Layer::raster("Anim", fmt);
+        layer.video = Some(video.clone());
+        doc.layers.push(layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save linked sequence");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let vm = manifest.document.layers[0].video.as_ref().expect("video manifest");
+        assert!(vm.frames.is_empty(), "linked video must not expand frames in manifest");
+        assert!(vm.linked.is_some());
+
+        let loaded = crate::load_from_bytes(&bytes).expect("load linked sequence");
+        let loaded_v = loaded.layers[0].video.as_ref().expect("loaded video");
+        assert_eq!(loaded_v, &video);
+        assert_eq!(loaded_v.cels[1].linked_index, Some(0));
+        assert_eq!(loaded_v.cels[2].linked_index, Some(1));
     }
 }

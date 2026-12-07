@@ -426,6 +426,38 @@ pub(crate) fn parse_frame_targets(cmd: &str, p: &Value) -> Result<Option<FrameTa
     Ok((!out.is_empty()).then_some(out))
 }
 
+fn collect_outside_shared_cels(
+    v: &VideoData,
+    selected_frames: &std::collections::BTreeSet<usize>,
+    unique_in: &std::collections::HashSet<photocraft_doc::CelId>,
+) -> Vec<photocraft_doc::CelId> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (f, &cid) in v.exposure.iter().enumerate() {
+        if !selected_frames.contains(&f) && !cid.is_empty() && unique_in.contains(&cid) && seen.insert(cid) {
+            out.push(cid);
+        }
+    }
+    out
+}
+
+fn fork_shared_cels_in_selection(v: &mut VideoData, in_sel: &[usize], shared: Vec<photocraft_doc::CelId>) {
+    if shared.is_empty() {
+        return;
+    }
+    let mut remap = std::collections::HashMap::with_capacity(shared.len());
+    for old_cid in shared {
+        if let Some(cloned) = v.cel(old_cid).cloned() {
+            remap.insert(old_cid, v.push_cel(cloned));
+        }
+    }
+    for &f in in_sel {
+        if let Some(&new_cid) = remap.get(&v.exposure[f]) {
+            v.exposure[f] = new_cid;
+        }
+    }
+}
+
 /// Auto-unlinks any `CelId` referenced both inside `selected_frames` and outside it, optionally
 /// creating blank cels for empty selected slots, and returns the deduplicated `CelId`s in
 /// `selected_frames`.
@@ -450,39 +482,25 @@ pub(crate) fn unlink_selected_cels(
         }
     }
 
-    let mut unique_in = Vec::new();
+    let mut unique_in = std::collections::HashSet::with_capacity(in_sel.len());
     for &f in &in_sel {
         let cid = v.exposure[f];
-        if !cid.is_empty() && !unique_in.contains(&cid) {
-            unique_in.push(cid);
+        if !cid.is_empty() {
+            unique_in.insert(cid);
         }
     }
     if unique_in.is_empty() {
         return Vec::new();
     }
 
-    let outside_shared: std::collections::HashSet<photocraft_doc::CelId> = (0..v.len())
-        .filter(|f| !selected_frames.contains(f))
-        .filter_map(|f| {
-            let cid = v.exposure[f];
-            (!cid.is_empty() && unique_in.contains(&cid)).then_some(cid)
-        })
-        .collect();
+    let outside_shared = collect_outside_shared_cels(v, selected_frames, &unique_in);
+    fork_shared_cels_in_selection(v, &in_sel, outside_shared);
 
-    for old_cid in outside_shared {
-        let Some(cloned) = v.cel(old_cid).cloned() else { continue };
-        let new_cid = v.push_cel(cloned);
-        for &f in &in_sel {
-            if v.exposure[f] == old_cid {
-                v.exposure[f] = new_cid;
-            }
-        }
-    }
-
-    let mut final_cels = Vec::new();
+    let mut final_seen = std::collections::HashSet::with_capacity(unique_in.len());
+    let mut final_cels = Vec::with_capacity(unique_in.len());
     for &f in &in_sel {
         let cid = v.exposure[f];
-        if !cid.is_empty() && !final_cels.contains(&cid) {
+        if !cid.is_empty() && final_seen.insert(cid) {
             final_cels.push(cid);
         }
     }
