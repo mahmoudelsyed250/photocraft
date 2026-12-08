@@ -391,6 +391,7 @@ fn paint_graph_grid_and_axes(
     ch: GraphChannel,
     content_x0: f32,
     p: f32,
+    fps: f32,
     first_vis: usize,
     last_vis: usize,
     cur: usize,
@@ -410,14 +411,7 @@ fn paint_graph_grid_and_axes(
         painter.text(pos2(plot_rect.left() + 4.0, y - 2.0), egui::Align2::LEFT_BOTTOM, txt, egui::FontId::monospace(9.0), t.text_dim);
     }
 
-    let frame_step = if p < 8.0 { 10 } else if p < 14.0 { 5 } else { 1 };
-    for f in first_vis..=last_vis {
-        if !f.is_multiple_of(frame_step) {
-            continue;
-        }
-        let x = content_x0 + (f as f32 + 0.5) * p;
-        painter.line_segment([pos2(x, plot_rect.top()), pos2(x, plot_rect.bottom())], Stroke::new(1.0, t.card_border.gamma_multiply(0.35)));
-    }
+    crate::panels::timeline_ruler::paint_adaptive_grid(painter, t, plot_rect, content_x0, p, fps, first_vis..=last_vis);
     let ph_x = content_x0 + (cur as f32 + 0.5) * p;
     if (plot_rect.left()..=plot_rect.right()).contains(&ph_x) {
         painter.line_segment([pos2(ph_x, plot_rect.top()), pos2(ph_x, plot_rect.bottom())], Stroke::new(1.5, t.accent));
@@ -769,8 +763,9 @@ pub(crate) fn paint_camera_graph_editor(
     ];
 
     let active_ch = cam_ui.graph.active_channel;
+    let fps = doc.and_then(|d| d.timeline.as_ref()).map_or(24.0, |tl| tl.fps);
     let painter = ui.painter().with_clip_rect(plot_rect);
-    paint_graph_grid_and_axes(&painter, t, plot_rect, scales[active_ch as usize], active_ch, content_x0, p, first_vis, last_vis, cur);
+    paint_graph_grid_and_axes(&painter, t, plot_rect, scales[active_ch as usize], active_ch, content_x0, p, fps, first_vis, last_vis, cur);
 
     let Some(c) = cam else { return };
     for ch in GraphChannel::ALL {

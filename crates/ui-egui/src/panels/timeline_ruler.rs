@@ -1,0 +1,424 @@
+//! Shared logarithmic zoom, `zoom_around_x` anchoring, and adaptive timecode LOD ruler/grid
+//! used across SingleRow Timeline, Multi-Track Stack, Audio Studio, and Camera & Graph.
+
+use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2, pos2, vec2};
+
+use crate::theme::Tokens;
+use crate::timeline_ui::playhead_color;
+
+pub(crate) const MIN_TIMELINE_PITCH: f32 = 0.02;
+pub(crate) const MAX_TIMELINE_PITCH: f32 = 96.0;
+pub(crate) const MAX_STRIP_PITCH: f32 = 48.0;
+pub(crate) const DEFAULT_MIN_LABEL_PX: f32 = 84.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RulerUnit {
+    Frames,
+    Seconds,
+    Minutes,
+    Hours,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RulerLod {
+    pub major_step_frames: usize,
+    pub minor_step_frames: usize,
+    pub unit: RulerUnit,
+}
+
+pub(crate) struct RulerPaintParams {
+    pub ruler_rect: Rect,
+    pub content_x0: f32,
+    pub p: f32,
+    pub fps: f32,
+    pub len: usize,
+    pub vis_len: usize,
+    pub cur: usize,
+    pub work_start: usize,
+    pub work_end: usize,
+    pub draw_playhead_head: bool,
+}
+
+pub(crate) fn clamp_pitch_range(pitch: f32, min_p: f32, max_p: f32, fallback: f32) -> f32 {
+    let lo = min_p.max(1e-4);
+    let hi = max_p.max(lo);
+    if pitch.is_finite() {
+        pitch.clamp(lo, hi)
+    } else {
+        fallback.clamp(lo, hi)
+    }
+}
+
+pub(crate) fn pitch_to_slider(pitch: f32, min_p: f32, max_p: f32) -> f32 {
+    let lo = min_p.max(1e-4);
+    let hi = max_p.max(lo + 1e-4);
+    let p = clamp_pitch_range(pitch, lo, hi, lo);
+    ((p / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0)
+}
+
+pub(crate) fn slider_to_pitch(t: f32, min_p: f32, max_p: f32) -> f32 {
+    let lo = min_p.max(1e-4);
+    let hi = max_p.max(lo + 1e-4);
+    let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.5 };
+    (lo * (hi / lo).powf(u)).clamp(lo, hi)
+}
+
+pub(crate) fn zoom_around_x(old_pitch: f32, new_pitch: f32, scroll_x: f32, anchor_local_x: f32) -> f32 {
+    let old_p = if old_pitch.is_finite() { old_pitch.max(1e-4) } else { 1.0 };
+    let new_p = if new_pitch.is_finite() { new_pitch.max(1e-4) } else { old_p };
+    let sx = if scroll_x.is_finite() { scroll_x.max(0.0) } else { 0.0 };
+    let ax = if anchor_local_x.is_finite() { anchor_local_x.max(0.0) } else { 0.0 };
+    let frame_under = (sx + ax) / old_p;
+    (frame_under * new_p - ax).max(0.0)
+}
+
+pub(crate) fn format_pitch(p: f32) -> String {
+    if !p.is_finite() {
+        "18px".to_string()
+    } else if p < 0.1 {
+        format!("{p:.2}px")
+    } else if p < 1.0 {
+        format!("{p:.1}px")
+    } else {
+        format!("{p:.0}px")
+    }
+}
+
+pub(crate) fn consume_ctrl_zoom_factor(ui: &egui::Ui, target_rect: Rect) -> Option<(f32, Pos2)> {
+    let hover = ui.input(|i| i.pointer.hover_pos())?;
+    if !target_rect.contains(hover) {
+        return None;
+    }
+    let ctrl_or_zoom = ui.input(|i| {
+        i.modifiers.command
+            || i.modifiers.ctrl
+            || i.events.iter().any(|ev| matches!(ev, egui::Event::Zoom(_)))
+    });
+    if !ctrl_or_zoom {
+        return None;
+    }
+    let (zd, fallback_dy) = ui.input_mut(|i| {
+        let zd = i.zoom_delta();
+        let mut dy = 0.0_f32;
+        i.events.retain(|ev| match ev {
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                let scale = match unit {
+                    egui::MouseWheelUnit::Line => 1.0,
+                    egui::MouseWheelUnit::Page => 4.0,
+                    egui::MouseWheelUnit::Point => 0.04,
+                };
+                dy += (delta.y + delta.x) * scale;
+                false
+            }
+            egui::Event::Zoom(z) => {
+                if z.is_finite() && *z > 0.0 {
+                    dy += (*z - 1.0) * 8.0;
+                }
+                false
+            }
+            _ => true,
+        });
+        i.smooth_scroll_delta = Vec2::ZERO;
+        (zd, dy)
+    });
+    let factor = if zd.is_finite() && (zd - 1.0).abs() > 1e-4 {
+        zd.clamp(0.4, 2.5)
+    } else if fallback_dy.abs() > 1e-3 {
+        1.15_f32.powf(fallback_dy.clamp(-6.0, 6.0))
+    } else {
+        1.0
+    };
+    Some((factor, hover))
+}
+
+pub(crate) fn paint_log_zoom_slider(
+    ui: &mut egui::Ui,
+    pitch: &mut f32,
+    min_p: f32,
+    max_p: f32,
+    width: Option<f32>,
+) -> egui::Response {
+    let mut t_val = pitch_to_slider(*pitch, min_p, max_p);
+    let mut slider = egui::Slider::new(&mut t_val, 0.0..=1.0)
+        .show_value(false)
+        .clamping(egui::SliderClamping::Always)
+        .custom_formatter(|v, _| format_pitch(slider_to_pitch(v as f32, min_p, max_p)));
+    if let Some(w) = width {
+        ui.spacing_mut().slider_width = w;
+    } else {
+        slider = slider.trailing_fill(true);
+    }
+    let resp = ui.add(slider);
+    if resp.changed() {
+        *pitch = slider_to_pitch(t_val, min_p, max_p);
+    }
+    resp
+}
+
+pub(crate) fn compute_ruler_lod(p: f32, fps: f32, min_label_px: f32) -> RulerLod {
+    let safe_p = if p.is_finite() { p.max(1e-4) } else { 1.0 };
+    let safe_min_px = if min_label_px.is_finite() { min_label_px.max(24.0) } else { DEFAULT_MIN_LABEL_PX };
+    let fps_i = if fps.is_finite() { fps.clamp(1.0, 1000.0).round() as usize } else { 24 };
+    let min_frames = fps_i.saturating_mul(60);
+    let hour_frames = min_frames.saturating_mul(60);
+
+    let candidates: [(usize, usize, RulerUnit); 14] = [
+        (1, 1, RulerUnit::Frames),
+        (2, 1, RulerUnit::Frames),
+        (5, 1, RulerUnit::Frames),
+        (10, 2, RulerUnit::Frames),
+        (fps_i, (fps_i / 4).max(1), RulerUnit::Seconds),
+        (fps_i.saturating_mul(2), (fps_i / 2).max(1), RulerUnit::Seconds),
+        (fps_i.saturating_mul(5), fps_i, RulerUnit::Seconds),
+        (fps_i.saturating_mul(10), fps_i.saturating_mul(2), RulerUnit::Seconds),
+        (fps_i.saturating_mul(30), fps_i.saturating_mul(5), RulerUnit::Seconds),
+        (min_frames, fps_i.saturating_mul(10), RulerUnit::Minutes),
+        (min_frames.saturating_mul(5), min_frames, RulerUnit::Minutes),
+        (min_frames.saturating_mul(15), min_frames.saturating_mul(5), RulerUnit::Minutes),
+        (min_frames.saturating_mul(30), min_frames.saturating_mul(5), RulerUnit::Minutes),
+        (hour_frames, min_frames.saturating_mul(15), RulerUnit::Hours),
+    ];
+
+    for (major, minor, unit) in candidates {
+        if unit != RulerUnit::Frames && major <= 10 {
+            continue;
+        }
+        if (major as f32) * safe_p >= safe_min_px {
+            return RulerLod {
+                major_step_frames: major.max(1),
+                minor_step_frames: minor.clamp(1, major.max(1)),
+                unit,
+            };
+        }
+    }
+    RulerLod {
+        major_step_frames: hour_frames.max(1),
+        minor_step_frames: min_frames.saturating_mul(15).max(1),
+        unit: RulerUnit::Hours,
+    }
+}
+
+pub(crate) fn format_ruler_tick(frame: usize, fps: f32, lod: RulerLod) -> String {
+    if lod.unit == RulerUnit::Frames {
+        return (frame + 1).to_string();
+    }
+    let safe_fps = if fps.is_finite() { f64::from(fps.max(1e-3)) } else { 24.0 };
+    let total_sec = (frame as f64 / safe_fps).round().max(0.0) as u64;
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 || lod.unit == RulerUnit::Hours {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+pub(crate) fn visible_tick_frames(first_vis: usize, last_vis: usize, step: usize) -> impl Iterator<Item = usize> {
+    let s = step.max(1);
+    let rem = first_vis % s;
+    let start = if rem == 0 {
+        first_vis
+    } else {
+        first_vis.saturating_add(s - rem)
+    };
+    (start..=last_vis).step_by(s)
+}
+
+fn paint_ruler_work_area(clipped: &egui::Painter, t: &Tokens, params: &RulerPaintParams) {
+    let len = params.len.max(1);
+    let ws = params.work_start.min(len - 1);
+    let we = params.work_end.clamp(ws + 1, len);
+    let wx0 = (params.content_x0 + ws as f32 * params.p).max(params.ruler_rect.left());
+    let wx1 = (params.content_x0 + we as f32 * params.p).min(params.ruler_rect.right());
+    if wx1 > wx0 {
+        let work_rect = Rect::from_min_max(pos2(wx0, params.ruler_rect.top()), pos2(wx1, params.ruler_rect.bottom()));
+        clipped.rect_filled(work_rect, CornerRadius::ZERO, t.card);
+        if ws > 0 || we < len {
+            let bar = Rect::from_min_max(pos2(wx0, params.ruler_rect.top()), pos2(wx1, params.ruler_rect.top() + 2.0));
+            clipped.rect_filled(bar, CornerRadius::ZERO, t.accent_border);
+        }
+    }
+}
+
+fn paint_ruler_ticks_and_labels(
+    clipped: &egui::Painter,
+    t: &Tokens,
+    params: &RulerPaintParams,
+    first: usize,
+    last: usize,
+    cur_x_center: f32,
+) {
+    let lod = compute_ruler_lod(params.p, params.fps, DEFAULT_MIN_LABEL_PX);
+    let rect = params.ruler_rect;
+    let font = FontId::monospace(9.5);
+
+    if lod.minor_step_frames < lod.major_step_frames && (lod.minor_step_frames as f32) * params.p >= 10.0 {
+        let minor_stroke = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
+        for f in visible_tick_frames(first, last, lod.minor_step_frames) {
+            let x = params.content_x0 + (f as f32 + 0.5) * params.p;
+            clipped.line_segment([pos2(x, rect.bottom() - 4.0), pos2(x, rect.bottom())], minor_stroke);
+        }
+    }
+
+    let major_stroke = Stroke::new(1.0, t.card_border);
+    let mut last_label_right = f32::NEG_INFINITY;
+    for f in visible_tick_frames(first, last, lod.major_step_frames) {
+        let x = params.content_x0 + (f as f32 + 0.5) * params.p;
+        clipped.line_segment([pos2(x, rect.bottom() - 7.0), pos2(x, rect.bottom())], major_stroke);
+        if (x - cur_x_center).abs() < 34.0 || x < last_label_right + 12.0 {
+            continue;
+        }
+        let text = format_ruler_tick(f, params.fps, lod);
+        let align = if x - rect.left() < 18.0 { Align2::LEFT_CENTER } else { Align2::CENTER_CENTER };
+        let tx = if align == Align2::LEFT_CENTER { rect.left() + 3.0 } else { x };
+        let ty = rect.top() + (rect.height() - 4.0) * 0.5;
+        clipped.text(pos2(tx, ty), align, &text, font.clone(), t.text_dim);
+        last_label_right = tx + (text.len() as f32 * 5.6);
+    }
+}
+
+pub(crate) fn paint_adaptive_ruler(painter: &egui::Painter, t: &Tokens, params: &RulerPaintParams) {
+    let rect = params.ruler_rect;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || !params.p.is_finite() || params.p <= 0.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, CornerRadius::ZERO, t.chrome);
+    paint_ruler_work_area(&clipped, t, params);
+
+    let max_idx = params.vis_len.max(params.len).max(1) - 1;
+    let first = (((rect.left() - params.content_x0) / params.p).floor().max(0.0) as usize).min(max_idx);
+    let last = (((rect.right() - params.content_x0) / params.p).ceil().max(0.0) as usize).min(max_idx);
+    let cur_x = params.content_x0 + (params.cur as f32 + 0.5) * params.p;
+
+    paint_ruler_ticks_and_labels(&clipped, t, params, first, last, cur_x);
+
+    if (first..=last).contains(&params.cur) {
+        let cur_txt = (params.cur + 1).to_string();
+        let pill_w = (cur_txt.len() as f32 * 6.0 + 8.0).max(params.p.min(28.0)).min(44.0);
+        let pill = Rect::from_center_size(pos2(cur_x, rect.center().y), vec2(pill_w, (rect.height() - 2.0).max(8.0)));
+        clipped.rect_filled(pill, CornerRadius::from(2.0), t.accent_soft);
+        clipped.text(pos2(cur_x, rect.center().y - 1.0), Align2::CENTER_CENTER, cur_txt, FontId::monospace(9.5), t.accent_text);
+        if params.draw_playhead_head {
+            let half_w = 5.0_f32.min(params.p.max(8.0) * 0.45).max(3.0);
+            let top_y = (rect.bottom() - 6.0).max(rect.top() + 2.0);
+            clipped.add(egui::Shape::convex_polygon(
+                vec![pos2(cur_x - half_w, top_y), pos2(cur_x + half_w, top_y), pos2(cur_x, rect.bottom())],
+                playhead_color(t),
+                Stroke::NONE,
+            ));
+        }
+    }
+    painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.card_border));
+}
+
+pub(crate) fn paint_adaptive_grid(
+    painter: &egui::Painter,
+    t: &Tokens,
+    rect: Rect,
+    content_x0: f32,
+    p: f32,
+    fps: f32,
+    vis_range: std::ops::RangeInclusive<usize>,
+) {
+    let (first_vis, last_vis) = (*vis_range.start(), *vis_range.end());
+    if !p.is_finite() || p <= 0.0 || first_vis > last_vis {
+        return;
+    }
+    let lod = compute_ruler_lod(p, fps, DEFAULT_MIN_LABEL_PX);
+    if lod.minor_step_frames < lod.major_step_frames && (lod.minor_step_frames as f32) * p >= 14.0 {
+        let minor_col = t.card_border.gamma_multiply(0.24);
+        for f in visible_tick_frames(first_vis, last_vis, lod.minor_step_frames) {
+            let x = content_x0 + f as f32 * p;
+            if (rect.left()..=rect.right()).contains(&x) {
+                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, minor_col));
+            }
+        }
+    }
+    let major_col = t.card_border.gamma_multiply(0.48);
+    for f in visible_tick_frames(first_vis, last_vis, lod.major_step_frames) {
+        let x = content_x0 + f as f32 * p;
+        if (rect.left()..=rect.right()).contains(&x) {
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, major_col));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_zoom_slider_roundtrip_and_bounds() {
+        for (min_p, max_p) in [(MIN_TIMELINE_PITCH, MAX_STRIP_PITCH), (MIN_TIMELINE_PITCH, MAX_TIMELINE_PITCH)] {
+            assert!((pitch_to_slider(min_p, min_p, max_p) - 0.0).abs() < 1e-5);
+            assert!((pitch_to_slider(max_p, min_p, max_p) - 1.0).abs() < 1e-5);
+            for sample in [0.02_f32, 0.1, 0.5, 1.0, 4.0, 18.0, 48.0, max_p] {
+                let s = pitch_to_slider(sample, min_p, max_p);
+                let back = slider_to_pitch(s, min_p, max_p);
+                assert!((back - sample).abs() / sample < 1e-4, "roundtrip {sample} -> {s} -> {back}");
+            }
+            assert!(slider_to_pitch(f32::NAN, min_p, max_p).is_finite());
+        }
+    }
+
+    #[test]
+    fn zoom_around_x_keeps_anchor_frame_fixed() {
+        let old_p = 12.0_f32;
+        let new_p = 24.0_f32;
+        let scroll_x = 120.0_f32;
+        let anchor_x = 180.0_f32;
+        let frame_before = (scroll_x + anchor_x) / old_p;
+        let new_scroll = zoom_around_x(old_p, new_p, scroll_x, anchor_x);
+        let frame_after = (new_scroll + anchor_x) / new_p;
+        assert!((frame_before - frame_after).abs() < 1e-4);
+        assert_eq!(zoom_around_x(18.0, 0.02, 5.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn adaptive_ruler_lod_progresses_from_frames_to_hours() {
+        let near = compute_ruler_lod(32.0, 24.0, 84.0);
+        assert_eq!((near.unit, near.major_step_frames), (RulerUnit::Frames, 5));
+
+        let mid = compute_ruler_lod(4.0, 24.0, 84.0);
+        assert_eq!((mid.unit, mid.major_step_frames), (RulerUnit::Seconds, 24));
+
+        let far = compute_ruler_lod(0.25, 24.0, 84.0);
+        assert_eq!(far.unit, RulerUnit::Seconds);
+        assert_eq!(far.major_step_frames, 720);
+
+        let very_far = compute_ruler_lod(0.02, 24.0, 84.0);
+        assert_eq!(very_far.unit, RulerUnit::Minutes);
+        assert_eq!(very_far.major_step_frames, 7200);
+
+        let extreme = compute_ruler_lod(0.02, 1.0, 84.0);
+        assert_eq!(extreme.unit, RulerUnit::Hours);
+        assert_eq!(extreme.major_step_frames, 3600);
+    }
+
+    #[test]
+    fn format_ruler_tick_formats_frames_seconds_minutes_hours() {
+        let frame_lod = RulerLod { major_step_frames: 1, minor_step_frames: 1, unit: RulerUnit::Frames };
+        assert_eq!(format_ruler_tick(0, 24.0, frame_lod), "1");
+        assert_eq!(format_ruler_tick(23, 24.0, frame_lod), "24");
+
+        let sec_lod = RulerLod { major_step_frames: 120, minor_step_frames: 24, unit: RulerUnit::Seconds };
+        assert_eq!(format_ruler_tick(0, 24.0, sec_lod), "0:00");
+        assert_eq!(format_ruler_tick(120, 24.0, sec_lod), "0:05");
+        assert_eq!(format_ruler_tick(1440, 24.0, sec_lod), "1:00");
+        assert_eq!(format_ruler_tick(86_400, 24.0, sec_lod), "1:00:00");
+
+        let hr_lod = RulerLod { major_step_frames: 86_400, minor_step_frames: 21_600, unit: RulerUnit::Hours };
+        assert_eq!(format_ruler_tick(86_400, 24.0, hr_lod), "1:00:00");
+    }
+
+    #[test]
+    fn visible_tick_frames_is_bounded_on_100k_frames() {
+        let lod = compute_ruler_lod(0.02, 24.0, 84.0);
+        let ticks: Vec<usize> = visible_tick_frames(0, 99_999, lod.major_step_frames).collect();
+        assert!(!ticks.is_empty() && ticks.len() <= 30, "got {} ticks", ticks.len());
+        assert_eq!(ticks[0], 0);
+        assert!(ticks.iter().all(|t| t.is_multiple_of(lod.major_step_frames)));
+    }
+}

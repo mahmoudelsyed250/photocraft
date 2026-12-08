@@ -17,8 +17,8 @@ use crate::theme::Tokens;
 /// Unified frame block height and split zones, in points.
 pub(crate) const CELL_H: f32 = 38.0;
 pub(crate) const SUBHEADER_H: f32 = 14.0;
-pub(crate) const MIN_CELL_PITCH: f32 = 4.0;
-pub(crate) const MAX_CELL_PITCH: f32 = 64.0;
+pub(crate) const MIN_CELL_PITCH: f32 = crate::panels::timeline_ruler::MIN_TIMELINE_PITCH;
+pub(crate) const MAX_CELL_PITCH: f32 = crate::panels::timeline_ruler::MAX_STRIP_PITCH;
 const DEFAULT_CELL_PITCH: f32 = 18.0;
 const DEFAULT_DOCKED_HEIGHT: f32 = 172.0;
 const DEFAULT_FLOAT_SIZE: [f32; 2] = [740.0, 195.0];
@@ -1288,40 +1288,27 @@ pub(crate) fn selection_stroke(t: &Tokens) -> Stroke {
 }
 
 /// Consumes `Ctrl/Cmd + Wheel` strictly as timeline cell-width zoom (`MIN_CELL_PITCH..=MAX_CELL_PITCH`),
-/// even when already clamped at `10px` or `48px`, so it never leaks into frame scrolling or canvas zoom.
-pub(crate) fn consume_ctrl_wheel_zoom(ui: &egui::Ui, target_rect: Rect, pitch: &mut f32) -> bool {
-    let hovered = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| target_rect.contains(p)));
-    let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-    if !hovered || !ctrl {
-        return false;
+/// anchoring the frame under the pointer via `zoom_around_x`.
+pub(crate) fn consume_ctrl_wheel_zoom(
+    ui: &egui::Ui,
+    target_rect: Rect,
+    pitch: &mut f32,
+    scroll_x: f32,
+    anchor_origin_x: f32,
+) -> (bool, Option<f32>) {
+    let Some((factor, hover)) = crate::panels::timeline_ruler::consume_ctrl_zoom_factor(ui, target_rect) else {
+        return (false, None);
+    };
+    if (factor - 1.0).abs() > 1e-4 {
+        let old_p = *pitch;
+        let new_p = clamp_pitch(old_p * factor);
+        if (new_p - old_p).abs() > 1e-4 {
+            *pitch = new_p;
+            let new_sx = crate::panels::timeline_ruler::zoom_around_x(old_p, new_p, scroll_x, hover.x - anchor_origin_x);
+            return (true, Some(new_sx));
+        }
     }
-    let zoom_delta = ui.input_mut(|i| {
-        let mut dy = 0.0f32;
-        i.events.retain(|ev| match ev {
-            egui::Event::MouseWheel { unit, delta, .. } => {
-                let scale = match unit {
-                    egui::MouseWheelUnit::Line => 5.0,
-                    egui::MouseWheelUnit::Page => 18.0,
-                    egui::MouseWheelUnit::Point => 0.25,
-                };
-                dy += (delta.y + delta.x) * scale;
-                false
-            }
-            egui::Event::Zoom(z) => {
-                if z.is_finite() && *z > 0.0 {
-                    dy += (*z - 1.0) * 200.0;
-                }
-                false
-            }
-            _ => true,
-        });
-        i.smooth_scroll_delta = egui::Vec2::ZERO;
-        dy
-    });
-    if zoom_delta.abs() > 0.0 {
-        *pitch = clamp_pitch(*pitch + zoom_delta);
-    }
-    true
+    (true, None)
 }
 
 /// Paints full-span contiguous selection highlights across `[first_vis..=last_vis]` for one track row.
@@ -1340,25 +1327,84 @@ pub(crate) fn paint_selection_runs(
     if row_selected.is_empty() || first_vis > last_vis {
         return;
     }
-    let mut f = first_vis;
-    while f <= last_vis {
-        if !row_selected.contains(&f) {
-            f += 1;
+    let paint_run = |run_start: usize, run_end: usize| {
+        let x0 = origin_x + run_start as f32 * p + 1.0;
+        let x1 = (origin_x + (run_end + 1) as f32 * p - 1.0).max(x0 + 1.0);
+        let run_rect = Rect::from_min_max(pos2(x0, body_top), pos2(x1, body_bottom));
+        painter.rect_filled(run_rect, egui::CornerRadius::from(t.radius_sm), selection_fill(t));
+        painter.rect_stroke(run_rect, egui::CornerRadius::from(t.radius_sm), selection_stroke(t), StrokeKind::Inside);
+    };
+    let mut prev_end: Option<usize> = None;
+    let mut run_start = 0usize;
+    for &f in row_selected.range(first_vis..=last_vis) {
+        match prev_end {
+            Some(pe) if f == pe + 1 => prev_end = Some(f),
+            Some(pe) => {
+                paint_run(run_start, pe);
+                run_start = f;
+                prev_end = Some(f);
+            }
+            None => {
+                run_start = f;
+                prev_end = Some(f);
+            }
+        }
+    }
+    if let Some(pe) = prev_end {
+        paint_run(run_start, pe);
+    }
+}
+
+/// Paints coalesced drawn-cel blocks for zoomed-out strips (`p < 4.0`), merging gaps smaller than `1px`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_coalesced_cel_blocks(
+    painter: &egui::Painter,
+    t: &Tokens,
+    origin_x: f32,
+    body_top: f32,
+    body_bottom: f32,
+    p: f32,
+    v: &VideoData,
+    draw_start: usize,
+    draw_end: usize,
+    is_active_row: bool,
+) {
+    let mut pending: Option<(f32, f32, CelKind)> = None;
+    let flush = |block: (f32, f32, CelKind)| {
+        let base = kind_fill(t, block.2);
+        let fill = if is_active_row { base } else { base.gamma_multiply(0.68) };
+        let rect = Rect::from_min_max(pos2(block.0, body_top), pos2(block.1.max(block.0 + 1.0), body_bottom));
+        painter.rect_filled(rect, egui::CornerRadius::from(1.0), fill);
+    };
+    let mut i = draw_start;
+    while i <= draw_end {
+        let cid = v.cel_at(i).unwrap_or(CelId::EMPTY);
+        if !is_drawn_cel(Some(v), cid) {
+            i += 1;
             continue;
         }
-        let run_start = f;
-        while f < last_vis && row_selected.contains(&(f + 1)) {
-            f += 1;
+        let head = i;
+        let mut tail = i;
+        while tail < draw_end && v.cel_at(tail + 1) == Some(cid) {
+            tail += 1;
         }
-        let run_end = f;
-        let x0 = origin_x + run_start as f32 * p + 1.0;
-        let x1 = origin_x + (run_end + 1) as f32 * p - 1.0;
-        if x1 > x0 {
-            let run_rect = Rect::from_min_max(pos2(x0, body_top), pos2(x1, body_bottom));
-            painter.rect_filled(run_rect, egui::CornerRadius::from(t.radius_sm), selection_fill(t));
-            painter.rect_stroke(run_rect, egui::CornerRadius::from(t.radius_sm), selection_stroke(t), StrokeKind::Inside);
+        let kind = v.cel(cid).map_or(CelKind::Key, |c| c.kind);
+        let x0 = origin_x + head as f32 * p;
+        let x1 = (origin_x + (tail + 1) as f32 * p).max(x0 + 1.0);
+        match pending {
+            Some((px0, px1, pkind)) if x0 - px1 < 1.0 && pkind == kind => {
+                pending = Some((px0, px1.max(x1), pkind));
+            }
+            Some(prev) => {
+                flush(prev);
+                pending = Some((x0, x1, kind));
+            }
+            None => pending = Some((x0, x1, kind)),
         }
-        f += 1;
+        i = tail + 1;
+    }
+    if let Some(last) = pending {
+        flush(last);
     }
 }
 
@@ -2151,6 +2197,7 @@ pub(crate) struct StripActions {
     pub(crate) move_clips_to_new_track: Option<Vec<(u64, f64)>>,
     pub(crate) strip_content_x0: Option<f32>,
     pub(crate) hovered_frame: Option<usize>,
+    pub(crate) zoom_scroll_applied: bool,
     pub(crate) set_camera_auto_key: Option<bool>,
     pub(crate) set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     pub(crate) discard_camera_free_preview: bool,
@@ -2181,69 +2228,21 @@ impl StripActions {
     }
 }
 
-/// Returns the smallest frame-label stride (`1, 2, 5, ...`) whose spacing `stride * p` fits `max_frame_num`'s digits.
-pub(crate) fn ruler_label_stride(p: f32, max_frame_num: usize) -> usize {
-    const STRIDES: [usize; 10] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000];
-    let digits = max_frame_num.max(1).ilog10() as usize + 1;
-    let label_w = digits as f32 * 6.2 + 8.0;
-    STRIDES.iter().copied().find(|&s| (s as f32) * p >= label_w).unwrap_or(1000)
-}
-
-/// Returns true when frame `f` should paint its 1-based ruler number without overlapping `cur` or neighbors.
-pub(crate) fn should_paint_ruler_label(f: usize, cur: usize, p: f32, max_frame_num: usize) -> bool {
-    if f == cur {
-        return true;
-    }
-    let digits = max_frame_num.max(1).ilog10() as usize + 1;
-    let label_w = digits as f32 * 6.2 + 8.0;
-    let stride = ruler_label_stride(p, max_frame_num);
-    let is_tick = if stride == 1 {
-        true
-    } else if f == 0 {
-        ((stride - 1) as f32) * p >= label_w
-    } else {
-        (f + 1).is_multiple_of(stride)
-    };
-    is_tick && (f.abs_diff(cur) as f32) * p >= label_w
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_empty_slot(
     painter: &egui::Painter,
     t: &Tokens,
     strip_rect: Rect,
     p: f32,
-    len: usize,
     i: usize,
-    cur: usize,
-    work_start: usize,
-    work_end: usize,
-    selected: bool,
     hidden_override: bool,
 ) {
     let slot_rect = Rect::from_min_size(pos2(strip_rect.left() + i as f32 * p, strip_rect.top()), vec2(p, CELL_H));
-    let top_rect = Rect::from_min_size(slot_rect.min, vec2(p, SUBHEADER_H)).shrink2(vec2(0.5, 0.5));
     let body_rect = Rect::from_min_size(pos2(slot_rect.left(), slot_rect.top() + SUBHEADER_H), vec2(p, CELL_H - SUBHEADER_H)).shrink2(vec2(1.0, 1.5));
-
-    let in_work = (work_start..work_end).contains(&i);
-    let top_fill = if i == cur {
-        t.accent_soft
-    } else if selected {
-        t.row_selected
-    } else if in_work {
-        t.card
-    } else {
-        t.chrome
-    };
-    painter.rect_filled(top_rect, egui::CornerRadius::ZERO, top_fill);
     painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), empty_slot_fill(t));
     painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
     if hidden_override {
         paint_hidden_frame_badge(painter, t, body_rect);
-    }
-    if should_paint_ruler_label(i, cur, p, len) {
-        let num_color = if i == cur { t.accent_text } else { t.text_dim };
-        painter.text(top_rect.center(), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::monospace(9.5), num_color);
     }
 }
 
@@ -2253,14 +2252,10 @@ fn paint_drawn_block(
     t: &Tokens,
     strip_rect: Rect,
     p: f32,
-    len: usize,
     video: Option<&VideoData>,
     cid: CelId,
     head: usize,
     tail: usize,
-    cur: usize,
-    work_start: usize,
-    work_end: usize,
     selected_frames: &BTreeSet<usize>,
     active_stretch: Option<(usize, i32)>,
     visual_sel: &mut BTreeSet<usize>,
@@ -2279,25 +2274,6 @@ fn paint_drawn_block(
     let has_drawing = is_drawn_cel(video, cid);
     if (head..=tail).any(|f| selected_frames.contains(&f)) {
         visual_sel.extend(head..=tail);
-    }
-
-    for f in head..=tail {
-        let slot_top = Rect::from_min_size(pos2(strip_rect.left() + f as f32 * p, strip_rect.top()), vec2(p, SUBHEADER_H)).shrink2(vec2(0.5, 0.5));
-        let in_work = (work_start..work_end).contains(&f);
-        let top_fill = if f == cur {
-            t.accent_soft
-        } else if selected_frames.contains(&f) {
-            t.row_selected
-        } else if in_work {
-            t.card
-        } else {
-            t.chrome
-        };
-        painter.rect_filled(slot_top, egui::CornerRadius::ZERO, top_fill);
-        if should_paint_ruler_label(f, cur, p, len) {
-            let num_color = if f == cur { t.accent_text } else { t.text_dim };
-            painter.text(slot_top.center(), egui::Align2::CENTER_CENTER, (f + 1).to_string(), egui::FontId::monospace(9.5), num_color);
-        }
     }
 
     let (body_fill, fg_col, border_col) = if has_drawing {
@@ -2350,21 +2326,99 @@ fn paint_drawn_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_strip_visuals(
+fn paint_strip_body_zoomed_out(
     painter: &egui::Painter,
     t: &Tokens,
     strip_rect: Rect,
+    vis: Rect,
     p: f32,
-    len: usize,
+    fps: f32,
     cur: usize,
-    work_start: usize,
-    work_end: usize,
+    first_vis: usize,
+    last_vis: usize,
     draw_start: usize,
     draw_end: usize,
     v: Option<&VideoData>,
     selected_frames: &BTreeSet<usize>,
     strip_drag: Option<StripDrag>,
 ) {
+    let clipped = vis.intersect(strip_rect);
+    if clipped.width() <= 0.0 {
+        return;
+    }
+    let body_vis = Rect::from_min_max(pos2(clipped.left(), strip_rect.top() + SUBHEADER_H + 1.5), pos2(clipped.right(), strip_rect.bottom() - 1.5));
+    painter.rect_filled(body_vis, egui::CornerRadius::from(t.radius_sm), empty_slot_fill(t));
+    painter.rect_stroke(body_vis, egui::CornerRadius::from(t.radius_sm), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
+    crate::panels::timeline_ruler::paint_adaptive_grid(painter, t, body_vis, strip_rect.left(), p, fps, first_vis..=last_vis);
+    if let Some(video) = v {
+        paint_coalesced_cel_blocks(painter, t, strip_rect.left(), body_vis.top(), body_vis.bottom(), p, video, draw_start, draw_end, true);
+    }
+    paint_selection_runs(
+        painter,
+        t,
+        strip_rect.left(),
+        body_vis.top(),
+        body_vis.bottom(),
+        p,
+        draw_start,
+        draw_end,
+        selected_frames,
+    );
+    if (draw_start..=draw_end).contains(&cur) {
+        let ph_x = strip_rect.left() + (cur as f32 + 0.5) * p;
+        painter.line_segment([pos2(ph_x, strip_rect.top()), pos2(ph_x, strip_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
+    }
+    if let Some(StripDrag::MoveSelection { delta, .. }) = strip_drag {
+        paint_move_ghosts(painter, t, strip_rect.left(), [body_vis.top(), body_vis.bottom()], p, selected_frames, delta);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_strip_visuals(
+    painter: &egui::Painter,
+    t: &Tokens,
+    strip_rect: Rect,
+    vis: Rect,
+    p: f32,
+    fps: f32,
+    len: usize,
+    vis_len: usize,
+    cur: usize,
+    work_start: usize,
+    work_end: usize,
+    first_vis: usize,
+    last_vis: usize,
+    draw_start: usize,
+    draw_end: usize,
+    v: Option<&VideoData>,
+    selected_frames: &BTreeSet<usize>,
+    strip_drag: Option<StripDrag>,
+) {
+    let ruler_vis_x0 = vis.left().max(strip_rect.left());
+    let ruler_vis_x1 = vis.right().min(strip_rect.right()).max(ruler_vis_x0 + 1.0);
+    let ruler_rect = Rect::from_min_max(pos2(ruler_vis_x0, strip_rect.top()), pos2(ruler_vis_x1, strip_rect.top() + SUBHEADER_H));
+    crate::panels::timeline_ruler::paint_adaptive_ruler(
+        painter,
+        t,
+        &crate::panels::timeline_ruler::RulerPaintParams {
+            ruler_rect,
+            content_x0: strip_rect.left(),
+            p,
+            fps,
+            len,
+            vis_len,
+            cur,
+            work_start,
+            work_end,
+            draw_playhead_head: false,
+        },
+    );
+
+    if p < 4.0 {
+        paint_strip_body_zoomed_out(painter, t, strip_rect, vis, p, fps, cur, first_vis, last_vis, draw_start, draw_end, v, selected_frames, strip_drag);
+        return;
+    }
+
     let active_stretch = match strip_drag {
         Some(StripDrag::Stretch { head, delta, .. }) => Some((head, delta)),
         _ => None,
@@ -2377,7 +2431,7 @@ fn paint_strip_visuals(
         if cid.is_empty() {
             let sel = selected_frames.contains(&i);
             let hidden = v.is_some_and(|video| video.overrides.at(i).and_then(|o| o.visible) == Some(false));
-            paint_empty_slot(painter, t, strip_rect, p, len, i, cur, work_start, work_end, sel, hidden);
+            paint_empty_slot(painter, t, strip_rect, p, i, hidden);
             if sel {
                 visual_sel.insert(i);
             }
@@ -2390,7 +2444,7 @@ fn paint_strip_visuals(
                     tail += 1;
                 }
             }
-            paint_drawn_block(painter, t, strip_rect, p, len, v, cid, head, tail, cur, work_start, work_end, selected_frames, active_stretch, &mut visual_sel);
+            paint_drawn_block(painter, t, strip_rect, p, v, cid, head, tail, selected_frames, active_stretch, &mut visual_sel);
             i = tail + 1;
         }
     }
@@ -2406,13 +2460,6 @@ fn paint_strip_visuals(
         draw_end,
         &visual_sel,
     );
-
-    if work_start > 0 || work_end < len {
-        let wx0 = strip_rect.left() + work_start as f32 * p;
-        let wx1 = strip_rect.left() + work_end as f32 * p;
-        let bar = Rect::from_min_max(pos2(wx0, strip_rect.top()), pos2(wx1, strip_rect.top() + 2.0));
-        painter.rect_filled(bar, egui::CornerRadius::ZERO, t.accent_border);
-    }
 
     if (draw_start..=draw_end).contains(&cur) {
         let cur_rect = Rect::from_min_size(pos2(strip_rect.left() + cur as f32 * p, strip_rect.top()), vec2(p, CELL_H)).shrink2(vec2(0.5, 0.5));
@@ -2809,7 +2856,211 @@ fn handle_pose_bank_cell_drop(ui: &egui::Ui, t: &Tokens, cell_rect: Rect, resp: 
     }
 }
 
-/// Virtualized single-row unified frame strip (`CELL_H = 38.0`): top 14px beat header for pure
+#[allow(clippy::too_many_arguments)]
+fn interact_strip_zoomed_out(
+    app: &PhotocraftApp,
+    ui: &mut egui::Ui,
+    strip_rect: Rect,
+    vis_strip: Rect,
+    p: f32,
+    len: usize,
+    cur: usize,
+    layer_id: LayerId,
+    v: Option<&VideoData>,
+    work_cropped: bool,
+    has_clip: bool,
+    row_sel: &BTreeSet<usize>,
+    selection: &mut TimelineSelection,
+    selection_anchor: &mut Option<SelectionAnchor>,
+    drag_base: &mut Option<TimelineSelection>,
+    strip_drag: &mut Option<StripDrag>,
+    context_frame: &mut Option<usize>,
+    scrub_target: &mut Option<usize>,
+    out: &mut StripActions,
+) {
+    if vis_strip.width() <= 0.0 {
+        return;
+    }
+    let resp = ui.interact(vis_strip, ui.make_persistent_id("tl-strip-zoomed-out"), Sense::click_and_drag());
+    let ptr = resp
+        .interact_pointer_pos()
+        .or_else(|| ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))));
+    let frame_at = |pos: egui::Pos2| (((pos.x - strip_rect.left()) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+    let at = ptr.map_or(cur, frame_at);
+    if resp.drag_started() {
+        let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p.max(1.0), CELL_H));
+        let cid = v.and_then(|video| video.cel_at(at)).unwrap_or(CelId::EMPTY);
+        start_cell_drag(ui, cell_rect, cell_rect, p, layer_id, at, cur, cid, v, false, true, selection, selection_anchor, drag_base, strip_drag);
+    }
+    if resp.dragged() {
+        if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
+            out.stop = true;
+        }
+        let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p.max(1.0), CELL_H));
+        update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub_target);
+    }
+    finish_or_click_cell(
+        ui,
+        &resp,
+        strip_rect,
+        p,
+        len,
+        layer_id,
+        at,
+        cur,
+        selection,
+        selection_anchor,
+        drag_base,
+        strip_drag,
+        context_frame,
+        false,
+        app.ui.timeline.link_tracks,
+        out,
+    );
+    if v.is_some() {
+        let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
+        let ctx_at = context_frame.unwrap_or(at);
+        show_cell_context_menu(
+            &resp,
+            len,
+            ctx_at,
+            work_cropped,
+            selection,
+            Some(layer_id),
+            &sel_sorted,
+            has_clip,
+            is_contiguous(row_sel) && row_sel.len() >= 2,
+            row_sel.first().copied().unwrap_or(ctx_at),
+            row_sel.last().copied().unwrap_or(ctx_at),
+            app.ui.timeline.link_tracks,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interact_strip_cells(
+    app: &PhotocraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    doc_opt: Option<&Document>,
+    strip_rect: Rect,
+    p: f32,
+    len: usize,
+    cur: usize,
+    first_vis: usize,
+    last_vis: usize,
+    layer_id: LayerId,
+    v: Option<&VideoData>,
+    work_cropped: bool,
+    has_clip: bool,
+    row_sel: &BTreeSet<usize>,
+    selection: &mut TimelineSelection,
+    selection_anchor: &mut Option<SelectionAnchor>,
+    drag_base: &mut Option<TimelineSelection>,
+    strip_drag: &mut Option<StripDrag>,
+    context_frame: &mut Option<usize>,
+    scrub_target: &mut Option<usize>,
+    out: &mut StripActions,
+) {
+    let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
+    let sel_contiguous = is_contiguous(row_sel);
+    let range_from = row_sel.first().copied();
+    let range_to = row_sel.last().copied();
+    let sel_len = row_sel.len();
+    let link_tracks = app.ui.timeline.link_tracks;
+
+    for at in first_vis..=last_vis {
+        let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
+        let resp = ui.interact(cell_rect, ui.make_persistent_id(("tl-strip-cell", at)), Sense::click_and_drag());
+        let cid = v.and_then(|video| video.cel_at(at)).unwrap_or(CelId::EMPTY);
+        let frame_label = crate::i18n::fmt(tl!("Frame {n}"), &[("n", &(at + 1).to_string())]);
+        let mut tip = match v.and_then(|video| (!cid.is_empty()).then(|| video.cel(cid)).flatten()) {
+            Some(cel) => format!("{frame_label} ({})", kind_name(cel.kind)),
+            None => frame_label.clone(),
+        };
+        if let Some(doc) = doc_opt
+            && let Some(summary) = crate::panels::timeline_stack::stack_tooltip_summary(doc, at)
+        {
+            tip = format!("{tip} | {summary}");
+        }
+        let resp = resp.on_hover_text(tip);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, frame_label.as_str()));
+
+        let is_block_tail = !cid.is_empty() && v.is_some_and(|video| at + 1 >= video.len() || video.cel_at(at + 1) != Some(cid));
+        let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + SUBHEADER_H), cell_rect.max);
+        if is_block_tail && p >= 14.0 && resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| grip_rect.contains(pos))) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+
+        handle_pose_bank_cell_drop(ui, t, cell_rect, &resp, at, out);
+
+        if resp.drag_started() {
+            start_cell_drag(
+                ui,
+                cell_rect,
+                grip_rect,
+                p,
+                layer_id,
+                at,
+                cur,
+                cid,
+                v,
+                is_block_tail,
+                true,
+                selection,
+                selection_anchor,
+                drag_base,
+                strip_drag,
+            );
+        }
+        if resp.dragged() {
+            if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
+                out.stop = true;
+            }
+            update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub_target);
+        }
+        finish_or_click_cell(
+            ui,
+            &resp,
+            strip_rect,
+            p,
+            len,
+            layer_id,
+            at,
+            cur,
+            selection,
+            selection_anchor,
+            drag_base,
+            strip_drag,
+            context_frame,
+            true,
+            link_tracks,
+            out,
+        );
+
+        if v.is_some() {
+            let ctx_at = context_frame.unwrap_or(at);
+            show_cell_context_menu(
+                &resp,
+                len,
+                ctx_at,
+                work_cropped,
+                selection,
+                Some(layer_id),
+                &sel_sorted,
+                has_clip,
+                sel_contiguous && sel_len >= 2,
+                range_from.unwrap_or(ctx_at),
+                range_to.unwrap_or(ctx_at),
+                link_tracks,
+                out,
+            );
+        }
+    }
+}
+
+/// Virtualized single-row unified frame strip (`CELL_H = 38.0`): top 14px adaptive ruler for pure
 /// interactive scrubbing, 24px body for merged self-stretching hold blocks, range selection/drag,
 /// geometric corner stretch handle, and right-click context menu.
 #[allow(clippy::too_many_arguments)]
@@ -2836,9 +3087,17 @@ fn unified_frame_strip(
     let layer_id = app.session.active().and_then(|s| s.active_layer).unwrap_or(LayerId(0));
     *pitch = clamp_pitch(*pitch);
 
-    if let Some(prev_rect) = *last_strip_rect {
-        consume_ctrl_wheel_zoom(ui, prev_rect, pitch);
-    }
+    let scroll_id = egui::Id::unique("tl-single-strip-scroll-x");
+    let prev_sx = ui.ctx().data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+    let zoom_sx = if let Some(prev_rect) = *last_strip_rect {
+        let (consumed, new_sx) = consume_ctrl_wheel_zoom(ui, prev_rect, pitch, prev_sx, prev_rect.left());
+        if consumed && new_sx.is_some() {
+            out.zoom_scroll_applied = true;
+        }
+        new_sx
+    } else {
+        None
+    };
 
     let p = *pitch;
     let has_clip = app.session.frame_clipboard.is_some();
@@ -2847,13 +3106,16 @@ fn unified_frame_strip(
     let audio_scroll_len = crate::panels::timeline_audio::audio_scroll_frames(tl.duration.max(len), audio_opt, tl.fps);
 
     let strip_area_h = ui.available_height().max(CELL_H + 14.0);
-    egui::ScrollArea::both()
+    let mut area = egui::ScrollArea::both()
         .id_salt("timeline-strip-scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .auto_shrink([false, false])
         .min_scrolled_height(strip_area_h)
-        .max_height(strip_area_h)
-        .show(ui, |ui| {
+        .max_height(strip_area_h);
+    if let Some(sx) = zoom_sx {
+        area = area.horizontal_scroll_offset(sx);
+    }
+    let scroll_out = area.show(ui, |ui| {
         let vis = ui.clip_rect();
         *last_strip_rect = Some(vis);
 
@@ -2886,17 +3148,23 @@ fn unified_frame_strip(
         let (draw_start, draw_end) = expand_draw_bounds(v, first_vis, last_vis, len);
         let work_start = tl.work_start.min(len - 1);
         let work_end = tl.work_end.clamp(work_start + 1, len);
+        let work_cropped = tl.work_start > 0 || tl.work_end < tl.duration;
         let row_sel = selection.active_layer_frames(Some(layer_id));
 
         paint_strip_visuals(
             ui.painter(),
             t,
             strip_rect,
+            vis,
             p,
+            tl.fps,
             len,
+            audio_scroll_len.max(len),
             cur,
             work_start,
             work_end,
+            first_vis,
+            last_vis,
             draw_start,
             draw_end,
             v,
@@ -2920,7 +3188,7 @@ fn unified_frame_strip(
                 audio,
             );
         }
-        let doc_opt = app.session.active().map(|s| &s.doc);
+        let doc_opt = app.session.active().map(|s| &*s.doc);
         if v.is_none()
             && let Some(st) = app.session.active()
             && let Some(aid) = st.active_layer
@@ -2945,100 +3213,17 @@ fn unified_frame_strip(
             }
         }
         let mut scrub_target: Option<usize> = None;
-        let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
-        let sel_contiguous = is_contiguous(&row_sel);
-        let range_from = row_sel.first().copied();
-        let range_to = row_sel.last().copied();
-        let sel_len = row_sel.len();
-        let link_tracks = app.ui.timeline.link_tracks;
-
-        for at in first_vis..=last_vis {
-            let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
-            let resp = ui.interact(cell_rect, ui.make_persistent_id(("tl-strip-cell", at)), Sense::click_and_drag());
-            let cid = v.and_then(|video| video.cel_at(at)).unwrap_or(CelId::EMPTY);
-            let frame_label = crate::i18n::fmt(tl!("Frame {n}"), &[("n", &(at + 1).to_string())]);
-            let mut tip = match v.and_then(|video| (!cid.is_empty()).then(|| video.cel(cid)).flatten()) {
-                Some(cel) => format!("{frame_label} ({})", kind_name(cel.kind)),
-                None => frame_label.clone(),
-            };
-            if let Some(doc) = doc_opt
-                && let Some(summary) = crate::panels::timeline_stack::stack_tooltip_summary(doc, at)
-            {
-                tip = format!("{tip} | {summary}");
-            }
-            let resp = resp.on_hover_text(tip);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, frame_label.as_str()));
-
-            let is_block_tail = !cid.is_empty() && v.is_some_and(|video| at + 1 >= video.len() || video.cel_at(at + 1) != Some(cid));
-            let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + SUBHEADER_H), cell_rect.max);
-            if is_block_tail && p >= 14.0 && resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| grip_rect.contains(pos))) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-
-            handle_pose_bank_cell_drop(ui, t, cell_rect, &resp, at, out);
-
-            if resp.drag_started() {
-                start_cell_drag(
-                    ui,
-                    cell_rect,
-                    grip_rect,
-                    p,
-                    layer_id,
-                    at,
-                    cur,
-                    cid,
-                    v,
-                    is_block_tail,
-                    true,
-                    selection,
-                    selection_anchor,
-                    drag_base,
-                    strip_drag,
-                );
-            }
-            if resp.dragged() {
-                if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
-                    out.stop = true;
-                }
-                update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, &mut scrub_target);
-            }
-            finish_or_click_cell(
-                ui,
-                &resp,
-                strip_rect,
-                p,
-                len,
-                layer_id,
-                at,
-                cur,
-                selection,
-                selection_anchor,
-                drag_base,
-                strip_drag,
-                context_frame,
-                true,
-                link_tracks,
-                out,
+        if p < 4.0 {
+            let vis_len_rect = Rect::from_min_max(clipped.min, pos2((strip_rect.left() + len as f32 * p).min(clipped.right()), clipped.bottom()));
+            interact_strip_zoomed_out(
+                app, ui, strip_rect, vis_len_rect, p, len, cur, layer_id, v, work_cropped, has_clip, &row_sel,
+                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub_target, out,
             );
-
-            if v.is_some() {
-                let ctx_at = context_frame.unwrap_or(at);
-                show_cell_context_menu(
-                    &resp,
-                    len,
-                    ctx_at,
-                    tl.work_start > 0 || tl.work_end < tl.duration,
-                    selection,
-                    Some(layer_id),
-                    &sel_sorted,
-                    has_clip,
-                    sel_contiguous && sel_len >= 2,
-                    range_from.unwrap_or(ctx_at),
-                    range_to.unwrap_or(ctx_at),
-                    link_tracks,
-                    out,
-                );
-            }
+        } else {
+            interact_strip_cells(
+                app, ui, t, doc_opt, strip_rect, p, len, cur, first_vis, last_vis, layer_id, v, work_cropped, has_clip, &row_sel,
+                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub_target, out,
+            );
         }
         let used_w = len as f32 * p;
         if strip_rect.width() > used_w + 1.0 {
@@ -3049,7 +3234,9 @@ fn unified_frame_strip(
                 *drag_base = None;
             }
         }
-        if let Some(doc) = doc_opt {
+        if p >= 4.0
+            && let Some(doc) = doc_opt
+        {
             crate::panels::timeline_stack::paint_single_row_stack_badges(ui, t, doc, strip_rect, p, first_vis, last_vis, out);
         }
         let mut hit_marker = false;
@@ -3112,6 +3299,7 @@ fn unified_frame_strip(
         paint_single_row_audio_slip(ui, &slip_ctx, audio_ui, selection, out);
         clear_selection_on_empty_bottom(ui, vis, selection, selection_anchor, drag_base);
     });
+    ui.ctx().data_mut(|d| d.insert_temp(scroll_id, scroll_out.state.clamped_offset().x));
 
     let _ = cam_ui;
 }
@@ -3176,6 +3364,10 @@ fn paint_single_row_audio_slip(
     );
     if slip_res.stop {
         out.stop = true;
+    }
+    if let Some(sf) = slip_res.scrubbed_frame {
+        out.scrubbed_frame = Some(sf);
+        out.scrub_is_drag = slip_res.scrub_is_drag;
     }
     if slip_res.open_import_dialog {
         out.open_audio_import = true;
@@ -3572,6 +3764,7 @@ struct TimelineFrameCollect {
     light_table_btn_rect: Option<Rect>,
     strip_content_x0: Option<f32>,
     hovered_frame: Option<usize>,
+    zoom_scroll_applied: bool,
     view_mode_change: Option<TimelineViewMode>,
     include_static_toggle: Option<bool>,
     open_popover: Option<Option<usize>>,
@@ -3654,6 +3847,10 @@ impl TimelineFrameCollect {
         if let Some(jf) = a.jump_to_frame {
             self.scrubbed_frame = Some(jf);
             self.scrub_is_drag = false;
+        }
+        if let Some(sf) = a.scrubbed_frame {
+            self.scrubbed_frame = Some(sf);
+            self.scrub_is_drag = a.scrub_is_drag;
         }
         if a.move_clips_to_new_track.is_some() {
             self.move_clips_to_new_track = a.move_clips_to_new_track;
@@ -3740,7 +3937,7 @@ fn timeline_settings_menu(
     egui::Popup::menu(&settings_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(245.0);
         ui.label(RichText::new(tl!("Timeline Zoom")).color(t.text_dim));
-        ui.add(egui::Slider::new(pitch, MIN_CELL_PITCH..=MAX_CELL_PITCH).suffix(" px"));
+        crate::panels::timeline_ruler::paint_log_zoom_slider(ui, pitch, MIN_CELL_PITCH, MAX_CELL_PITCH, None);
         ui.separator();
         let mut auto_flag = auto_unlink;
         if ui.checkbox(&mut auto_flag, tl!("Auto-Unlink Held Frames on Paint")).clicked() {
@@ -3937,16 +4134,10 @@ fn render_timeline_contents(
         if tl.is_some() {
             let header_resp = ui.horizontal(|ui| {
                 ui.label(RichText::new(tl!("Zoom")).small().color(t.text_dim));
-                let mut z = *pitch;
                 let sw = (ui.available_width() - 56.0).clamp(48.0, 140.0);
-                ui.spacing_mut().slider_width = sw;
-                let z_resp = ui
-                    .add(egui::Slider::new(&mut z, MIN_CELL_PITCH..=MAX_CELL_PITCH).show_value(false).clamping(egui::SliderClamping::Always))
-                    .on_hover_text(format!("Timeline Zoom: {:.0} px", z));
-                if z_resp.changed() {
-                    *pitch = clamp_pitch(z);
-                }
-                ui.label(RichText::new(format!("{:.0}px", *pitch)).small().color(t.text_dim).monospace());
+                let z_resp = crate::panels::timeline_ruler::paint_log_zoom_slider(ui, pitch, MIN_CELL_PITCH, MAX_CELL_PITCH, Some(sw));
+                let _ = z_resp.on_hover_text(format!("Timeline Zoom: {}", crate::panels::timeline_ruler::format_pitch(*pitch)));
+                ui.label(RichText::new(crate::panels::timeline_ruler::format_pitch(*pitch)).small().color(t.text_dim).monospace());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let aud_open = crate::panel_docking::checked(app, "window.panel.audioStudio").unwrap_or(false);
                     let aud_resp = crate::icons::button(ui, "audio-wave", 20.0, aud_open, tl!("Audio Studio (Left-click: Open/Focus | Right-click: Close)"));
@@ -3986,14 +4177,9 @@ fn render_timeline_contents(
                 }
                 if tl.is_some() {
                     ui.add_space(6.0);
-                    let mut z = *pitch;
-                    let z_resp = ui
-                        .add(egui::Slider::new(&mut z, MIN_CELL_PITCH..=MAX_CELL_PITCH).show_value(false).clamping(egui::SliderClamping::Always))
-                        .on_hover_text(format!("Timeline Zoom: {:.0} px", z));
-                    if z_resp.changed() {
-                        *pitch = clamp_pitch(z);
-                    }
-                    ui.label(RichText::new(format!("{:.0}px", *pitch)).small().color(t.text_dim).monospace());
+                    let z_resp = crate::panels::timeline_ruler::paint_log_zoom_slider(ui, pitch, MIN_CELL_PITCH, MAX_CELL_PITCH, None);
+                    let _ = z_resp.on_hover_text(format!("Timeline Zoom: {}", crate::panels::timeline_ruler::format_pitch(*pitch)));
+                    ui.label(RichText::new(crate::panels::timeline_ruler::format_pitch(*pitch)).small().color(t.text_dim).monospace());
                 }
             });
         });
@@ -4305,6 +4491,9 @@ fn render_timeline_contents(
             if strip_out.scrubbed_frame.is_some() {
                 collected.scrubbed_frame = strip_out.scrubbed_frame;
                 collected.scrub_is_drag = strip_out.scrub_is_drag;
+            }
+            if strip_out.zoom_scroll_applied {
+                collected.zoom_scroll_applied = true;
             }
             if strip_out.scrub_after_actions {
                 collected.scrub_after_actions = true;
@@ -5221,7 +5410,8 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
     app.ui.timeline.import_half_scale = seq_opts.half_scale;
     let old_pitch = app.ui.timeline.cell_pitch;
-    if (pitch - old_pitch).abs() > 1e-4
+    if !collected.zoom_scroll_applied
+        && (pitch - old_pitch).abs() > 1e-4
         && let Some(ref tl_cur) = tl
     {
         stack_scroll.x = (stack_scroll.x + tl_cur.current as f32 * (pitch - old_pitch)).max(0.0);
@@ -5437,7 +5627,8 @@ fn render_floating_timeline_window(
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
     app.ui.timeline.import_half_scale = seq_opts.half_scale;
     let old_pitch = app.ui.timeline.cell_pitch;
-    if (pitch - old_pitch).abs() > 1e-4
+    if !collected.zoom_scroll_applied
+        && (pitch - old_pitch).abs() > 1e-4
         && let Some(tl_cur) = tl
     {
         stack_scroll.x = (stack_scroll.x + tl_cur.current as f32 * (pitch - old_pitch)).max(0.0);

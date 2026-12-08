@@ -18,12 +18,13 @@ use crate::panels::timeline_camera::{
     CAMERA_ROW_H, CUTS_ROW_H, CameraMenuResult, CameraUiState, paint_camera_cuts_stack_header, paint_camera_cuts_track_row,
     paint_camera_stack_header, paint_camera_track_row,
 };
+use crate::panels::timeline_ruler;
 use crate::theme::Tokens;
 use crate::timeline_ui::{
     CELL_H, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection, TimelineViewMode,
-    clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill, paint_hidden_frame_badge,
-    paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range, selection_targets_value, shift_selection_frames,
-    should_paint_ruler_label, show_cell_context_menu, start_cell_drag, update_cell_drag,
+    clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill, paint_coalesced_cel_blocks,
+    paint_hidden_frame_badge, paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range, selection_targets_value,
+    shift_selection_frames, show_cell_context_menu, start_cell_drag, update_cell_drag,
 };
 
 const RULER_H: f32 = 18.0;
@@ -31,6 +32,12 @@ const ROW_H: f32 = 26.0;
 const HEADER_W_FULL: f32 = 136.0;
 const HEADER_W_AUDIO: f32 = 172.0;
 const HEADER_W_MINI: f32 = 28.0;
+const PLAYHEAD_HIT_PX: f32 = 4.0;
+
+fn is_near_stack_playhead(pos: egui::Pos2, grid_origin_x: f32, p: f32, cur: usize) -> bool {
+    let ph_x = grid_origin_x + (cur as f32 + 0.5) * p;
+    (pos.x - ph_x).abs() <= PLAYHEAD_HIT_PX
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DrawnLayerInfo {
@@ -365,6 +372,52 @@ fn cross_section_row(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_group_summary_zoomed_out(
+    painter: &egui::Painter,
+    t: &Tokens,
+    doc: &Document,
+    row_rect: Rect,
+    p: f32,
+    video_ids: &[LayerId],
+    collapsed: bool,
+    is_active: bool,
+    first_vis: usize,
+    last_vis: usize,
+) {
+    let x0 = row_rect.left() + first_vis as f32 * p;
+    let x1 = (row_rect.left() + (last_vis + 1) as f32 * p).max(x0 + 1.0);
+    let bg_rect = Rect::from_min_max(pos2(x0, row_rect.top() + 2.5), pos2(x1, row_rect.bottom() - 2.5));
+    painter.rect_filled(bg_rect, egui::CornerRadius::from(2.0), t.chrome);
+    if video_ids.is_empty() {
+        return;
+    }
+    let fill = if collapsed || is_active { t.accent_soft } else { t.card };
+    let step = (1.5 / p.max(1e-4)).floor().max(1.0) as usize;
+    let mut pending: Option<(f32, f32)> = None;
+    let mut f = first_vis;
+    while f <= last_vis {
+        if group_drawn_count_at(doc, video_ids, f) > 0 {
+            let bx0 = row_rect.left() + f as f32 * p;
+            let bx1 = (bx0 + (step as f32 * p).max(1.0)).min(x1);
+            match pending {
+                Some((px0, px1)) if bx0 - px1 < 1.0 => pending = Some((px0, px1.max(bx1))),
+                Some((px0, px1)) => {
+                    let r = Rect::from_min_max(pos2(px0, bg_rect.top()), pos2(px1.max(px0 + 1.0), bg_rect.bottom()));
+                    painter.rect_filled(r, egui::CornerRadius::from(1.0), fill);
+                    pending = Some((bx0, bx1));
+                }
+                None => pending = Some((bx0, bx1)),
+            }
+        }
+        f = f.saturating_add(step);
+    }
+    if let Some((px0, px1)) = pending {
+        let r = Rect::from_min_max(pos2(px0, bg_rect.top()), pos2(px1.max(px0 + 1.0), bg_rect.bottom()));
+        painter.rect_filled(r, egui::CornerRadius::from(1.0), fill);
+    }
+}
+
 /// Paints the virtualized summary exposure cells for a folder row over `first_vis..=last_vis`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_group_summary_cells(
@@ -380,6 +433,10 @@ pub(crate) fn paint_group_summary_cells(
     last_vis: usize,
     _cur: usize,
 ) {
+    if p < 4.0 {
+        paint_group_summary_zoomed_out(painter, t, doc, row_rect, p, video_ids, collapsed, is_active, first_vis, last_vis);
+        return;
+    }
     let row_h = row_rect.height();
     for f in first_vis..=last_vis {
         let count = group_drawn_count_at(doc, video_ids, f);
@@ -399,6 +456,34 @@ pub(crate) fn paint_group_summary_cells(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_stack_row_zoomed_out(
+    painter: &egui::Painter,
+    t: &Tokens,
+    row: &StackRowInfo,
+    row_rect: Rect,
+    p: f32,
+    fps: f32,
+    v: &VideoData,
+    first_vis: usize,
+    last_vis: usize,
+    draw_start: usize,
+    draw_end: usize,
+    is_active_row: bool,
+    selection: &TimelineSelection,
+) {
+    let x0 = row_rect.left() + first_vis as f32 * p;
+    let x1 = (row_rect.left() + (last_vis + 1) as f32 * p).max(x0 + 1.0);
+    let bg_rect = Rect::from_min_max(pos2(x0, row_rect.top() + 2.0), pos2(x1, row_rect.bottom() - 2.0));
+    painter.rect_filled(bg_rect, egui::CornerRadius::from(2.0), empty_slot_fill(t));
+    painter.rect_stroke(bg_rect, egui::CornerRadius::from(2.0), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
+    timeline_ruler::paint_adaptive_grid(painter, t, bg_rect, row_rect.left(), p, fps, first_vis..=last_vis);
+    paint_coalesced_cel_blocks(painter, t, row_rect.left(), bg_rect.top(), bg_rect.bottom(), p, v, draw_start, draw_end, is_active_row);
+    if let Some(row_sel) = selection.layer_frames(row.id) {
+        paint_selection_runs(painter, t, row_rect.left(), row_rect.top() + 1.5, row_rect.bottom() - 1.5, p, draw_start, draw_end, row_sel);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_stack_row_cells(
     painter: &egui::Painter,
     t: &Tokens,
@@ -406,6 +491,7 @@ fn paint_stack_row_cells(
     row: &StackRowInfo,
     row_rect: Rect,
     p: f32,
+    fps: f32,
     video: Option<&VideoData>,
     first_vis: usize,
     last_vis: usize,
@@ -438,6 +524,10 @@ fn paint_stack_row_cells(
         painter.text(bar.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "STATIC", egui::FontId::monospace(9.5), t.text_dim);
         return;
     };
+    if p < 4.0 {
+        paint_stack_row_zoomed_out(painter, t, row, row_rect, p, fps, v, first_vis, last_vis, draw_start, draw_end, is_active_row, selection);
+        return;
+    }
     let row_sel = selection.layer_frames(row.id);
     let mut visual_sel = BTreeSet::new();
     let mut i = draw_start;
@@ -530,41 +620,26 @@ fn paint_sticky_top_ruler(
     strip_drag: &mut Option<StripDrag>,
     out: &mut StripActions,
 ) {
-    ui.painter().rect_filled(ruler_rect, egui::CornerRadius::ZERO, t.chrome);
-    let clipped = ui.painter().with_clip_rect(ruler_rect);
     let content_x0 = ruler_rect.left() - scroll_x;
     let vis_len = vis_len.max(len).max(1);
     let first = (((ruler_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(vis_len - 1);
     let last = (((ruler_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(vis_len - 1);
-    let work_start = tl.work_start.min(len - 1);
-    let work_end = tl.work_end.clamp(work_start + 1, len);
-
-    for f in first..=last {
-        let cell = Rect::from_min_size(pos2(content_x0 + f as f32 * p, ruler_rect.top()), vec2(p, RULER_H)).shrink2(vec2(0.5, 0.5));
-        let in_work = (work_start..work_end).contains(&f);
-        let fill = if f == cur { t.accent_soft } else if in_work { t.card } else { t.chrome };
-        clipped.rect_filled(cell, egui::CornerRadius::ZERO, fill);
-        if should_paint_ruler_label(f, cur, p, vis_len) {
-            let fg = if f == cur { t.accent_text } else { t.text_dim };
-            clipped.text(cell.center(), egui::Align2::CENTER_CENTER, (f + 1).to_string(), egui::FontId::monospace(9.5), fg);
-        }
-    }
-    if work_start > 0 || work_end < len {
-        let wx0 = content_x0 + work_start as f32 * p;
-        let wx1 = content_x0 + work_end as f32 * p;
-        clipped.rect_filled(Rect::from_min_max(pos2(wx0, ruler_rect.top()), pos2(wx1, ruler_rect.top() + 2.0)), egui::CornerRadius::ZERO, t.accent_border);
-    }
-    if (first..=last).contains(&cur) {
-        let ph_x = content_x0 + (cur as f32 + 0.5) * p;
-        let half_w = 5.0_f32.min(p * 0.45).max(3.0);
-        let top_y = (ruler_rect.bottom() - 6.0).max(ruler_rect.top() + 2.0);
-        clipped.add(egui::Shape::convex_polygon(
-            vec![pos2(ph_x - half_w, top_y), pos2(ph_x + half_w, top_y), pos2(ph_x, ruler_rect.bottom())],
-            playhead_color(t),
-            Stroke::NONE,
-        ));
-    }
-    ui.painter().line_segment([ruler_rect.left_bottom(), ruler_rect.right_bottom()], Stroke::new(1.0, t.card_border));
+    timeline_ruler::paint_adaptive_ruler(
+        ui.painter(),
+        t,
+        &timeline_ruler::RulerPaintParams {
+            ruler_rect,
+            content_x0,
+            p,
+            fps: tl.fps,
+            len,
+            vis_len,
+            cur,
+            work_start: tl.work_start,
+            work_end: tl.work_end,
+            draw_playhead_head: true,
+        },
+    );
 
     let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
     let mut marker_out = AudioMenuResult::default();
@@ -1019,20 +1094,50 @@ fn interact_group_summary_row(
     len: usize,
     cur: usize,
     active_layer: Option<LayerId>,
+    strip_drag: &mut Option<StripDrag>,
     scrub_target: &mut Option<usize>,
     out: &mut StripActions,
 ) {
     let resp = ui.interact(row_rect, ui.make_persistent_id(("tl-stack-group-row", row.id.0)), Sense::click_and_drag());
-    if (resp.clicked() || resp.dragged())
-        && let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+    if resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let frame_at = |pos: egui::Pos2| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+    if resp.drag_started() {
+        *strip_drag = Some(StripDrag::Scrub);
+    }
+    if resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
     {
-        let target = (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
         out.stop = true;
-        if active_layer != Some(row.id) && resp.clicked() {
-            out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
+        *scrub_target = Some(frame_at(pos));
+    }
+    if resp.drag_stopped() {
+        if matches!(*strip_drag, Some(StripDrag::Scrub)) {
+            *strip_drag = None;
         }
+        if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
+            let target = frame_at(pos);
+            out.stop = true;
+            out.scrubbed_frame = Some(target);
+            out.scrub_is_drag = false;
+            if target != cur {
+                out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+            }
+        }
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())))
+    {
+        let target = frame_at(pos);
+        out.stop = true;
+        out.scrubbed_frame = Some(target);
+        out.scrub_is_drag = false;
         if target != cur {
-            *scrub_target = Some(target);
+            out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+        }
+        if active_layer != Some(row.id) {
+            out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
         }
     }
 }
@@ -1079,8 +1184,17 @@ fn handle_stack_cell_drag(
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     if resp.drag_started() {
-        let (mods, middle_down) = ui.input(|i| (i.modifiers, i.pointer.button_down(egui::PointerButton::Middle)));
-        if mods.shift && !middle_down {
+        let (mods, middle_down, press_pos) = ui.input(|i| {
+            (
+                i.modifiers,
+                i.pointer.button_down(egui::PointerButton::Middle),
+                i.pointer.press_origin().or_else(|| i.pointer.interact_pos()),
+            )
+        });
+        let near_ph = press_pos.is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur));
+        if near_ph && !mods.shift && !middle_down {
+            *strip_drag = Some(StripDrag::Scrub);
+        } else if mods.shift && !middle_down {
             let anchor = selection_anchor.unwrap_or(SelectionAnchor { layer: row.id, frame: cur });
             *selection_anchor = Some(anchor);
             let additive = mods.ctrl || mods.command;
@@ -1252,6 +1366,149 @@ fn handle_stack_cell_click(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn interact_stack_static_row(
+    ui: &mut egui::Ui,
+    row: &StackRowInfo,
+    vis_rect: Rect,
+    grid_origin_x: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    is_active_row: bool,
+    strip_drag: &mut Option<StripDrag>,
+    scrub_target: &mut Option<usize>,
+    out: &mut StripActions,
+) {
+    let resp = ui.interact(vis_rect, ui.make_persistent_id(("tl-stack-static-row", row.id.0)), Sense::click_and_drag());
+    if resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let frame_at = |pos: egui::Pos2| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+    if resp.drag_started() {
+        *strip_drag = Some(StripDrag::Scrub);
+    }
+    if resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+    {
+        out.stop = true;
+        *scrub_target = Some(frame_at(pos));
+    }
+    if resp.drag_stopped() {
+        if matches!(*strip_drag, Some(StripDrag::Scrub)) {
+            *strip_drag = None;
+        }
+        if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
+            let target = frame_at(pos);
+            out.stop = true;
+            out.scrubbed_frame = Some(target);
+            out.scrub_is_drag = false;
+            if target != cur {
+                out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+            }
+        }
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
+    {
+        let target = frame_at(pos);
+        out.stop = true;
+        out.scrubbed_frame = Some(target);
+        out.scrub_is_drag = false;
+        if target != cur {
+            out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+        }
+        if !is_active_row {
+            out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interact_stack_row_zoomed_out(
+    ui: &mut egui::Ui,
+    rows: &[StackRowInfo],
+    row: &StackRowInfo,
+    row_rect: Rect,
+    vis_rect: Rect,
+    grid_origin_x: f32,
+    canvas_top: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    is_active_row: bool,
+    v: Option<&VideoData>,
+    work_cropped: bool,
+    has_clip: bool,
+    link_tracks: bool,
+    selection: &mut TimelineSelection,
+    selection_anchor: &mut Option<SelectionAnchor>,
+    drag_base: &mut Option<TimelineSelection>,
+    strip_drag: &mut Option<StripDrag>,
+    context_frame: &mut Option<usize>,
+    scrub_target: &mut Option<usize>,
+    out: &mut StripActions,
+) {
+    if vis_rect.width() <= 0.0 {
+        return;
+    }
+    let resp = ui.interact(vis_rect, ui.make_persistent_id(("tl-stack-row-zo", row.id.0)), Sense::click_and_drag());
+    if resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let ptr = resp
+        .interact_pointer_pos()
+        .or_else(|| ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))));
+    let frame_at = |pos: egui::Pos2| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+    let at = ptr.map_or(cur, frame_at);
+    let cell_rect = Rect::from_min_size(pos2(grid_origin_x + at as f32 * p, row_rect.top()), vec2(p.max(1.0), ROW_H));
+    handle_stack_cell_drag(
+        ui,
+        &resp,
+        rows,
+        row,
+        row_rect,
+        cell_rect,
+        cell_rect,
+        grid_origin_x,
+        canvas_top,
+        p,
+        len,
+        at,
+        cur,
+        is_active_row,
+        v,
+        selection,
+        selection_anchor,
+        drag_base,
+        strip_drag,
+        scrub_target,
+        link_tracks,
+        out,
+    );
+    handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, out);
+    if v.is_some() {
+        let row_sel = selection.active_layer_frames(Some(row.id));
+        let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
+        let ctx_at = context_frame.unwrap_or(at);
+        show_cell_context_menu(
+            &resp,
+            len,
+            ctx_at,
+            work_cropped,
+            selection,
+            Some(row.id),
+            &sel_sorted,
+            has_clip,
+            is_contiguous(&row_sel) && row_sel.len() >= 2,
+            row_sel.first().copied().unwrap_or(ctx_at),
+            row_sel.last().copied().unwrap_or(ctx_at),
+            link_tracks,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn interact_stack_row(
     ui: &mut egui::Ui,
     rows: &[StackRowInfo],
@@ -1278,10 +1535,32 @@ fn interact_stack_row(
     out: &mut StripActions,
 ) {
     if row.is_group {
-        interact_group_summary_row(ui, row, row_rect, grid_origin_x, p, len, cur, active_layer, scrub_target, out);
+        interact_group_summary_row(ui, row, row_rect, grid_origin_x, p, len, cur, active_layer, strip_drag, scrub_target, out);
         return;
     }
     let is_active_row = active_layer == Some(row.id);
+    let vis_x0 = grid_origin_x + first_vis as f32 * p;
+    let vis_x1 = (grid_origin_x + (last_vis + 1) as f32 * p).max(vis_x0 + 1.0);
+    let vis_row_rect = Rect::from_min_max(pos2(vis_x0, row_rect.top()), pos2(vis_x1, row_rect.bottom()));
+
+    if !row.is_video {
+        interact_stack_static_row(ui, row, vis_row_rect, grid_origin_x, p, len, cur, is_active_row, strip_drag, scrub_target, out);
+        return;
+    }
+    if p < 4.0 {
+        interact_stack_row_zoomed_out(
+            ui, rows, row, row_rect, vis_row_rect, grid_origin_x, canvas_top, p, len, cur, is_active_row, v,
+            work_cropped, has_clip, link_tracks, selection, selection_anchor, drag_base, strip_drag, context_frame, scrub_target, out,
+        );
+        return;
+    }
+
+    if strip_drag.is_none()
+        && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| vis_row_rect.contains(pos) && is_near_stack_playhead(pos, grid_origin_x, p, cur)))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+
     let row_sel = selection.active_layer_frames(Some(row.id));
     let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
     let sel_contiguous = is_contiguous(&row_sel);
@@ -1294,19 +1573,6 @@ fn interact_stack_row(
         let resp = ui.interact(cell_rect, ui.make_persistent_id(("tl-stack-cell", row.id.0, at)), Sense::click_and_drag());
         let access_name = format!("{} frame {}", row.name, at + 1);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access_name.clone()));
-
-        if !row.is_video {
-            if resp.clicked() {
-                out.stop = true;
-                if at != cur {
-                    out.actions.push(("timeline.setFrame", json!({ "frame": at })));
-                }
-                if !is_active_row {
-                    out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
-                }
-            }
-            continue;
-        }
 
         let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + 2.0), cell_rect.max);
         handle_stack_cell_drag(
@@ -1369,8 +1635,15 @@ fn handle_stack_wheel(
     pitch: &mut f32,
     stack_scroll: egui::Vec2,
     allow_vertical: bool,
+    out: &mut StripActions,
 ) -> (Option<f32>, Option<f32>) {
-    if consume_ctrl_wheel_zoom(ui, outer_rect, pitch) {
+    let (zoom_consumed, zoom_sx) = consume_ctrl_wheel_zoom(ui, outer_rect, pitch, stack_scroll.x, ruler_rect.left());
+    if zoom_consumed {
+        if let Some(new_sx) = zoom_sx {
+            out.zoom_scroll_applied = true;
+            let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
+            return (Some(new_sx.clamp(0.0, max_sx)), None);
+        }
         return (None, None);
     }
     let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
@@ -1523,6 +1796,7 @@ fn render_pinned_active_layer_strip(
     track_rect: Rect,
     scroll_x: f32,
     p: f32,
+    fps: f32,
     len: usize,
     cur: usize,
     first_vis: usize,
@@ -1559,7 +1833,7 @@ fn render_pinned_active_layer_strip(
         let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
         let clipped = ui.painter().with_clip_rect(track_rect);
         clipped.rect_filled(track_rect, egui::CornerRadius::ZERO, t.chrome);
-        paint_stack_row_cells(&clipped, t, doc, row, full_row_rect, p, v, first_vis, last_vis, d_start, d_end, cur, true, selection, None);
+        paint_stack_row_cells(&clipped, t, doc, row, full_row_rect, p, fps, v, first_vis, last_vis, d_start, d_end, cur, true, selection, None);
         clipped.line_segment([track_rect.left_bottom(), track_rect.right_bottom()], Stroke::new(1.0, t.card_border));
         if (first_vis..=last_vis).contains(&cur) {
             let ph_x = content_x0 + (cur as f32 + 0.5) * p;
@@ -1766,6 +2040,10 @@ fn render_audio_tracks_section(
     if aud_res.stop {
         out.stop = true;
     }
+    if let Some(sf) = aud_res.scrubbed_frame {
+        out.scrubbed_frame = Some(sf);
+        out.scrub_is_drag = aud_res.scrub_is_drag;
+    }
     if aud_res.open_import_dialog {
         out.open_audio_import = true;
     }
@@ -1816,7 +2094,7 @@ fn render_stack_grid_rows(
         let v = doc.layer(row.id).and_then(|l| l.video.as_ref());
         let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
         let is_active_row = active_layer == Some(row.id);
-        paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selection, active_stretch);
+        paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, tl.fps, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selection, active_stretch);
         interact_stack_row(
             ui,
             rows,
@@ -1996,6 +2274,7 @@ pub(crate) fn multi_track_stack_view(
         pitch,
         *stack_scroll,
         !is_cam_graph,
+        out,
     );
     let p = *pitch;
     let mut visible_rows = (0usize, row_count - 1);
@@ -2113,6 +2392,7 @@ pub(crate) fn multi_track_stack_view(
             pinned_track_rect,
             scroll_now.x,
             p,
+            tl.fps,
             len,
             cur,
             visible_frames.0,
