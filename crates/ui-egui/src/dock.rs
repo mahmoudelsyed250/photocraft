@@ -551,6 +551,9 @@ pub fn restore(app: &mut PhotocraftApp) {
     if let Some(ws) = saved.get("workspace").and_then(Value::as_str) {
         app.ui.workspace = ws.to_string();
     }
+    if app.ui.docking.is_none() && (app.ui.timeline.open || app.ui.panels.timeline) {
+        let _ = crate::panel_docking::command(app, "window.panel.timeline", &json!({ "show": true }));
+    }
 }
 
 /// Apply the `panels`, `dockTabs`, `dock` and `timelineOpen` parts of a saved layout

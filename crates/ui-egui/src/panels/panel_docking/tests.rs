@@ -2369,3 +2369,108 @@ fn native_migration_still_waits_and_runs_without_an_accepted_explicit_request() 
         assert!(h.ctx.data_mut(|data| data.get_persisted::<egui::PanelState>(key)).is_none(), "the unchanged native migration consumes its state once");
     }
 }
+
+#[test]
+fn load_migrates_legacy_camera_settings_id_across_workspace_and_returns() {
+    let saved = json!({
+        "docking": {
+            "version": 2,
+            "layout": {
+                "root": {
+                    "Tabs": {
+                        "panels": ["canvas", "cameraSettings", "cameraTransform"],
+                        "active": 1
+                    }
+                },
+                "floating": [
+                    {
+                        "id": 1001,
+                        "panels": ["cameraSettings", "cameraFraming"],
+                        "active": 0,
+                        "rect": [40.0, 40.0, 340.0, 440.0]
+                    }
+                ]
+            },
+            "hidden": [
+                ["cameraSettings", {
+                    "floating": null,
+                    "anchor": "cameraSettings",
+                    "placement": { "Tab": { "before": "cameraSettings" } },
+                    "size": null,
+                    "stack": null,
+                    "sibling": ["cameraSettings", "cameraFraming"]
+                }],
+                ["cameraShake", {
+                    "floating": null,
+                    "anchor": "cameraSettings",
+                    "placement": { "Tab": { "before": null } },
+                    "size": null,
+                    "stack": null,
+                    "sibling": ["cameraSettings"]
+                }]
+            ],
+            "saved": {
+                "root": {
+                    "Tabs": {
+                        "panels": ["canvas", "cameraSettings"],
+                        "active": 1
+                    }
+                },
+                "floating": []
+            },
+            "locked": false
+        },
+        "dockingReturns": {
+            "cameraSettings": {
+                "floating": null,
+                "anchor": "cameraSettings",
+                "placement": { "Tab": { "before": null } },
+                "size": null,
+                "stack": null,
+                "sibling": []
+            },
+            "cameraFraming": {
+                "floating": null,
+                "anchor": "cameraSettings",
+                "placement": { "Tab": { "before": null } },
+                "size": null,
+                "stack": null,
+                "sibling": []
+            }
+        }
+    });
+    let (ws, returns) = load(&saved).expect("legacy cameraSettings workspace must migrate cleanly");
+    assert!(valid_workspace(&ws));
+    assert!(!ws.layout.contains(&"cameraSettings".to_owned()));
+    assert!(ws.layout.contains(&"cameraTransform".to_owned()));
+    assert!(ws.saved.as_ref().is_some_and(|s| s.contains(&"cameraTransform".to_owned()) && !s.contains(&"cameraSettings".to_owned())));
+    assert!(ws.hidden.iter().all(|(id, loc)| id != "cameraSettings" && loc.anchor.as_deref() != Some("cameraSettings")));
+    assert!(!returns.contains_key("cameraSettings"));
+}
+
+#[test]
+fn auxiliary_studios_and_groups_open_floating_without_splitting_timeline() {
+    let mut app = app();
+    app.last_canvas_rect = egui::Rect::from_min_size(pos2(0.0, 24.0), vec2(1200.0, 720.0));
+    app.run("window.panel.timeline", json!({ "show": true })).unwrap();
+    let root_before = lay(&app).root.clone();
+
+    app.run("window.panel.audioStudio", json!({ "show": true })).unwrap();
+    assert!(floats(lay(&app), "audioStudio"));
+    assert_eq!(lay(&app).root, root_before, "opening audioStudio must not split or move docked timeline");
+
+    app.run("window.panel.cameraStudio", json!({ "show": true })).unwrap();
+    assert!(floats(lay(&app), "cameraStudio"));
+    assert!(checked(&app, "window.panel.cameraSettings") == Some(false), "cameraStudio must not auto-open cameraSettings");
+
+    app.run("window.panel.cameraSettings", json!({ "show": true })).unwrap();
+    assert!(CAMERA_SETTINGS_TABS.iter().all(|id| floats(lay(&app), id)));
+
+    app.run("window.panel.animTools", json!({ "show": true })).unwrap();
+    assert!(ANIM_TOOLS_TABS.iter().all(|id| floats(lay(&app), id)));
+    assert_eq!(group_members(lay(&app), "animColorSuite"), ANIM_TOOLS_TABS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+
+    app.run("window.panel.animTools", json!({ "show": false })).unwrap();
+    assert!(ANIM_TOOLS_TABS.iter().all(|id| !lay(&app).contains(&(*id).to_owned())));
+    assert_eq!(checked(&app, "window.panel.animTools"), Some(false));
+}

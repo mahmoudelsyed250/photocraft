@@ -54,6 +54,7 @@ const PANELS: &[(&str, &str, Group)] = &[
 ];
 
 const CAMERA_SETTINGS_TABS: [&str; 3] = ["cameraTransform", "cameraFraming", "cameraShake"];
+const ANIM_TOOLS_TABS: [&str; 4] = ["animColorSuite", "animMotionGuides", "animPoseBank", "animBlueprint"];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
 /// craft-ui's English.
@@ -310,6 +311,9 @@ pub(crate) fn normalize(raw: &str) -> Option<&'static str> {
     if trimmed.eq_ignore_ascii_case("cameraSettings") || trimmed.eq_ignore_ascii_case("Camera Settings") {
         return Some("cameraTransform");
     }
+    if trimmed.eq_ignore_ascii_case("animTools") || trimmed.eq_ignore_ascii_case("Animation Tools") {
+        return Some("animColorSuite");
+    }
     PANELS.iter().find(|(id, label, _)| id.eq_ignore_ascii_case(trimmed) || label.eq_ignore_ascii_case(trimmed)).map(|p| p.0)
 }
 
@@ -329,6 +333,135 @@ pub(crate) fn valid_workspace(workspace: &Workspace) -> bool {
         && workspace.hidden.iter().all(|(id, at)| registered(id) && at.anchor.as_deref().is_none_or(registered))
 }
 
+fn is_legacy_camera_settings_id(id: &str) -> bool {
+    id.trim().eq_ignore_ascii_case("cameraSettings")
+}
+
+fn replace_legacy_id(id: &mut String) {
+    if is_legacy_camera_settings_id(id) {
+        *id = "cameraTransform".to_owned();
+    }
+}
+
+fn migrate_location_legacy_ids(loc: &mut Location<String>) {
+    if let Some(anchor) = loc.anchor.as_mut() {
+        replace_legacy_id(anchor);
+    }
+    if let Placement::Tab { before: Some(before) } = &mut loc.placement {
+        replace_legacy_id(before);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut next = Vec::with_capacity(loc.sibling.len());
+    for mut sib in std::mem::take(&mut loc.sibling) {
+        replace_legacy_id(&mut sib);
+        if seen.insert(sib.clone()) {
+            next.push(sib);
+        }
+    }
+    loc.sibling = next;
+}
+
+fn migrate_panel_list(panels: &mut Vec<String>, active: &mut usize, seen: &mut std::collections::HashSet<String>) {
+    let mut next = Vec::with_capacity(panels.len());
+    for mut panel in std::mem::take(panels) {
+        replace_legacy_id(&mut panel);
+        if seen.insert(panel.clone()) {
+            next.push(panel);
+        }
+    }
+    *panels = next;
+    *active = (*active).min(panels.len().saturating_sub(1));
+}
+
+fn migrate_node_legacy_ids(node: &mut Node<String>, seen: &mut std::collections::HashSet<String>) {
+    match node {
+        Node::Split { first, second, .. } => {
+            migrate_node_legacy_ids(first, seen);
+            migrate_node_legacy_ids(second, seen);
+        }
+        Node::Tabs { panels, active } => migrate_panel_list(panels, active, seen),
+        Node::Stack { entries } => {
+            entries.retain_mut(|entry| {
+                replace_legacy_id(&mut entry.panel);
+                seen.insert(entry.panel.clone())
+            });
+        }
+        Node::Dock { columns, .. } => {
+            for col in columns {
+                for group in &mut col.groups {
+                    migrate_panel_list(&mut group.panels, &mut group.active, seen);
+                }
+                col.groups.retain(|group| !group.panels.is_empty());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn migrate_layout_legacy_ids(layout: &mut Layout<String>) {
+    if layout.contains(&"cameraTransform".to_owned()) {
+        let legacy_ids: Vec<String> = layout
+            .panels()
+            .into_iter()
+            .filter(|id| is_legacy_camera_settings_id(id))
+            .cloned()
+            .collect();
+        for legacy in legacy_ids {
+            let _ = layout.apply(Action::Close { panel: legacy });
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(root) = layout.root.as_mut() {
+        migrate_node_legacy_ids(root, &mut seen);
+    }
+    for window in &mut layout.floating {
+        migrate_node_legacy_ids(&mut window.root, &mut seen);
+    }
+    layout.floating.retain(|window| window.panels().next().is_some());
+}
+
+fn migrate_legacy_panel_ids(workspace: &mut Workspace, returns: &mut Returns) {
+    migrate_layout_legacy_ids(&mut workspace.layout);
+    if let Some(saved) = workspace.saved.as_mut() {
+        migrate_layout_legacy_ids(saved);
+    }
+    let visible: std::collections::HashSet<String> = workspace.layout.panels().into_iter().cloned().collect();
+    let mut seen_hidden = std::collections::HashSet::new();
+    let mut next_hidden = Vec::with_capacity(workspace.hidden.len());
+    for (mut id, mut loc) in std::mem::take(&mut workspace.hidden) {
+        let was_legacy = is_legacy_camera_settings_id(&id);
+        replace_legacy_id(&mut id);
+        migrate_location_legacy_ids(&mut loc);
+        if loc.anchor.as_deref() == Some(id.as_str()) {
+            loc.anchor = None;
+        }
+        if !visible.contains(&id) && seen_hidden.insert(id.clone()) {
+            next_hidden.push((id, loc));
+        } else if !was_legacy
+            && !visible.contains(&id)
+            && let Some(existing) = next_hidden.iter_mut().find(|(k, _)| *k == id)
+        {
+            existing.1 = loc;
+        }
+    }
+    workspace.hidden = next_hidden;
+
+    let mut legacy_returns = Vec::new();
+    let mut next_returns = Returns::new();
+    for (key, mut loc) in std::mem::take(returns) {
+        migrate_location_legacy_ids(&mut loc);
+        if is_legacy_camera_settings_id(&key) {
+            legacy_returns.push(loc);
+        } else {
+            next_returns.insert(key, loc);
+        }
+    }
+    for loc in legacy_returns {
+        next_returns.entry("cameraTransform".to_owned()).or_insert(loc);
+    }
+    *returns = next_returns;
+}
+
 /// Read a saved `docking` workspace and where its floating panels dock back. Anything else,
 /// such as the bare layouts written before workspaces, gives `None`: the native dock's default.
 pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
@@ -337,6 +470,7 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     workspace.layout = beside_canvas(workspace.layout);
     workspace.saved = workspace.saved.map(beside_canvas);
     let mut returns: Returns = saved.get("dockingReturns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    migrate_legacy_panel_ids(&mut workspace, &mut returns);
     returns.retain(|panel, at| registered(panel) && at.floating.is_none() && floats(&workspace.layout, panel));
     valid_workspace(&workspace).then_some((workspace, returns))
 }
@@ -391,7 +525,16 @@ fn studio_properties_rect(app: &PhotocraftApp) -> [f32; 4] {
 
 /// The native dock as a workspace: its shown panels, and where each hidden one goes back.
 fn legacy_workspace(app: &PhotocraftApp) -> Workspace {
-    let layout = legacy(app);
+    let mut layout = legacy(app);
+    if app.ui.timeline.open
+        && !layout.contains(&"timeline".to_owned())
+        && let Ok(placement) = Placement::for_zone(&layout, &CANVAS.to_owned(), Zone::Bottom, crate::direction::is_rtl())
+    {
+        let _ = layout.apply_with_permissions(
+            Action::OpenAt { panel: "timeline".to_owned(), anchor: CANVAS.to_owned(), placement },
+            permissions,
+        );
+    }
     let hidden = migration_hidden(app, &layout);
     Workspace { hidden, ..Workspace::new(layout) }
 }
@@ -444,43 +587,98 @@ fn first_root(layout: &Layout<String>, except: &str) -> Option<String> {
     docked(layout).panels().into_iter().find(|p| p.as_str() != except && p.as_str() != CANVAS).cloned()
 }
 
+fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
+    match panel {
+        "audioStudio" => Some([740.0, 250.0]),
+        "cameraStudio" => Some([800.0, 340.0]),
+        "cameraTransform" | "cameraFraming" | "cameraShake" => Some([340.0, 440.0]),
+        "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
+        _ => None,
+    }
+}
+
+fn aux_group_siblings(panel: &str) -> Option<&'static [&'static str]> {
+    if CAMERA_SETTINGS_TABS.contains(&panel) {
+        Some(&CAMERA_SETTINGS_TABS)
+    } else if ANIM_TOOLS_TABS.contains(&panel) {
+        Some(&ANIM_TOOLS_TABS)
+    } else {
+        None
+    }
+}
+
+fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &str, size: [f32; 2]) -> [f32; 4] {
+    let area = if app.last_canvas_rect.is_positive() { app.last_canvas_rect } else { FLOAT_AREA };
+    let w = size[0].min((area.width() - 16.0).max(240.0));
+    let h = size[1].min((area.height() - 16.0).max(200.0));
+    let max_x = (area.right() - w - 8.0).max(area.left() + 8.0);
+    let max_y = (area.bottom() - h - 8.0).max(area.top() + 8.0);
+    let (raw_x, raw_y) = match panel {
+        "audioStudio" => (area.center().x - w * 0.5, area.bottom() - h - 24.0),
+        "cameraStudio" => (area.center().x - w * 0.5, area.top() + 28.0),
+        "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
+        _ => (area.left() + 16.0, area.top() + 28.0),
+    };
+    let mut x = raw_x.clamp(area.left() + 8.0, max_x);
+    let mut y = raw_y.clamp(area.top() + 8.0, max_y);
+    for _ in 0..4 {
+        let overlap = layout.floating.iter().any(|win| (win.rect[0] - x).abs() < 8.0 && (win.rect[1] - y).abs() < 8.0);
+        if !overlap {
+            break;
+        }
+        x = (x + 24.0).clamp(area.left() + 8.0, max_x);
+        y = (y + 24.0).clamp(area.top() + 8.0, max_y);
+    }
+    [x, y, w, h]
+}
+
+fn open_aux_sibling_tab(workspace: &mut Workspace, panel: &str) -> Option<Result<(), String>> {
+    let siblings = aux_group_siblings(panel)?;
+    let mate = siblings.iter().copied().find(|&id| id != panel && workspace.layout.contains(&id.to_owned()))?;
+    let members = group_members(&workspace.layout, mate);
+    let after = siblings.iter().position(|id| *id == panel).map_or(&[][..], |at| &siblings[at + 1..]);
+    let before = after.iter().find(|id| members.iter().any(|m| m == *id)).map(|id| (*id).to_owned());
+    let action = Action::OpenAt { panel: panel.to_owned(), anchor: mate.to_owned(), placement: Placement::Tab { before } };
+    Some(workspace.apply(action, permissions).map(drop).map_err(|e| e.to_string()))
+}
+
+fn ensure_timeline(app: &PhotocraftApp, workspace: &mut Workspace) -> Result<(), String> {
+    if workspace.hidden.iter().any(|(id, _)| id == "timeline") {
+        let mut trial = workspace.clone();
+        let anchor = first_root(&trial.layout, "timeline");
+        if trial.set_visible("timeline".to_owned(), true, anchor, permissions).is_ok() && !in_dock_column(&trial.layout, "timeline") {
+            *workspace = trial;
+            return Ok(());
+        }
+        workspace.hidden.retain(|(id, _)| id != "timeline");
+    }
+    let action = default_place(app, &workspace.layout, "timeline");
+    workspace.apply(action, permissions).map(drop).map_err(|e| e.to_string())
+}
+
 /// Show `panel` if it is not in the layout: a closed panel at its recorded place, one never laid
 /// out where the native dock puts it ([`default_place`]).
 fn ensure(app: &PhotocraftApp, workspace: &mut Workspace, panel: &str) -> Result<(), String> {
     if workspace.layout.contains(&panel.to_owned()) {
         return Ok(());
     }
+    if panel == "timeline" {
+        return ensure_timeline(app, workspace);
+    }
     if workspace.hidden.iter().any(|(id, _)| id == panel) {
         let anchor = first_root(&workspace.layout, panel);
         return workspace.set_visible(panel.to_owned(), true, anchor, permissions).map_err(|e| e.to_string());
     }
+    if let Some(res) = open_aux_sibling_tab(workspace, panel) {
+        return res;
+    }
+    if let Some(size) = default_aux_float_size(panel) {
+        let rect = default_aux_float_rect(app, &workspace.layout, panel, size);
+        workspace.layout.floating.push(Floating::single(vec![panel.to_owned()], 0, rect));
+        return workspace.validate().map_err(|e| e.to_string());
+    }
     let action = default_place(app, &workspace.layout, panel);
     workspace.apply(action, permissions).map(drop).map_err(|e| e.to_string())
-}
-
-fn default_aux_group_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str, group: Group) -> Option<Action<String>> {
-    if group == Group::CameraSettings
-        && layout.contains(&"cameraStudio".to_owned())
-        && let Ok(placement) = Placement::for_zone(layout, &"cameraStudio".to_owned(), Zone::Left, crate::direction::is_rtl())
-    {
-        return Some(Action::OpenAt {
-            panel: panel.to_owned(),
-            anchor: "cameraStudio".to_owned(),
-            placement,
-        });
-    }
-    if matches!(group, Group::AnimTools | Group::CameraSettings) {
-        let order = app.ui.dock.order();
-        let docked = |g: &Group| PANELS.iter().filter(|p| p.2 == *g).map(|p| p.0).find(|id| in_dock_column(layout, id));
-        if let Some(anchor) = order.iter().rev().find_map(docked) {
-            return Some(Action::OpenAt {
-                panel: panel.to_owned(),
-                anchor: anchor.to_owned(),
-                placement: Placement::Group { below: true, height: None },
-            });
-        }
-    }
-    None
 }
 
 /// Where the native dock shows `panel` in `layout`: a tab of its group, before the next of the
@@ -491,18 +689,6 @@ fn default_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str) -> A
         && let Ok(placement) = Placement::for_zone(layout, &"canvas".to_owned(), Zone::Bottom, crate::direction::is_rtl())
     {
         return Action::OpenAt { panel: panel.to_owned(), anchor: "canvas".to_owned(), placement };
-    }
-    if matches!(panel, "audioStudio" | "cameraStudio") {
-        if layout.contains(&"timeline".to_owned()) {
-            return Action::OpenAt {
-                panel: panel.to_owned(),
-                anchor: "timeline".to_owned(),
-                placement: Placement::Tab { before: None },
-            };
-        }
-        if let Ok(placement) = Placement::for_zone(layout, &"canvas".to_owned(), Zone::Bottom, crate::direction::is_rtl()) {
-            return Action::OpenAt { panel: panel.to_owned(), anchor: "canvas".to_owned(), placement };
-        }
     }
     let open = Action::Open { panel: panel.to_owned(), anchor: None };
     let Some(group) = PANELS.iter().find(|p| p.0 == panel).map(|p| p.2) else { return open };
@@ -525,8 +711,6 @@ fn default_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str) -> A
         if let Some(anchor) = order[..at].iter().rev().find_map(docked) {
             return new_group(anchor, true);
         }
-    } else if let Some(action) = default_aux_group_place(app, layout, panel, group) {
-        return action;
     }
     open
 }
@@ -582,24 +766,52 @@ fn closes(command: &DockCommand<String>) -> bool {
     )
 }
 
-fn open_camera_settings_group(app: &mut PhotocraftApp, activate: &str) -> Result<Value, String> {
-    dock_command(app, "window.panel.activate", &json!({"panel": "cameraTransform"}))?;
-    for tab in ["cameraFraming", "cameraShake"] {
-        if app.ui.docking.as_ref().is_some_and(|w| !w.layout.contains(&tab.to_string())) {
+fn any_tab_visible(app: &PhotocraftApp, layout: &Layout<String>, tabs: &[&str]) -> bool {
+    let collapsed = collapsed_members(app, layout);
+    tabs.iter().any(|p| layout.contains(&(*p).to_string()) && panel_active(layout, p) && !collapsed.contains(*p))
+}
+
+fn open_panel_tab_group(app: &mut PhotocraftApp, tabs: &[&str], default_activate: &str) -> Result<Value, String> {
+    let active_tab = app
+        .ui
+        .docking
+        .as_ref()
+        .and_then(|w| tabs.iter().copied().find(|p| panel_active(&w.layout, p)))
+        .unwrap_or(default_activate);
+    if let Some(first) = tabs.first()
+        && app.ui.docking.as_ref().is_none_or(|w| tabs.iter().all(|p| !w.layout.contains(&(*p).to_string())))
+    {
+        dock_command(app, "window.panel.activate", &json!({"panel": first}))?;
+    }
+    for tab in tabs {
+        if app.ui.docking.as_ref().is_some_and(|w| !w.layout.contains(&(*tab).to_string())) {
             dock_command(app, "window.panel.activate", &json!({"panel": tab}))?;
         }
     }
-    dock_command(app, "window.panel.activate", &json!({"panel": activate}))
+    dock_command(app, "window.panel.activate", &json!({"panel": active_tab}))
 }
 
-fn close_camera_settings_group(app: &mut PhotocraftApp) -> Result<Value, String> {
-    for tab in CAMERA_SETTINGS_TABS {
-        if app.ui.docking.as_ref().is_some_and(|w| w.layout.contains(&tab.to_string())) {
+fn close_panel_tab_group(app: &mut PhotocraftApp, tabs: &[&str], primary: &str) -> Result<Value, String> {
+    for tab in tabs {
+        if app.ui.docking.as_ref().is_some_and(|w| w.layout.contains(&(*tab).to_string())) {
             dock_command(app, "window.panel.close", &json!({"panel": tab}))?;
         }
     }
     let layout = app.ui.docking.as_ref().map(|w| &w.layout);
-    Ok(json!({"panel": "cameraTransform", "layout": layout}))
+    Ok(json!({"panel": primary, "layout": layout}))
+}
+
+fn toggle_panel_tab_group(app: &mut PhotocraftApp, tabs: &[&str], primary: &str, params: &Value) -> Result<Value, String> {
+    let show = match parse_show_param(params) {
+        Ok(Some(v)) => v,
+        Ok(None) => !app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, tabs)),
+        Err(e) => return Err(e),
+    };
+    if show {
+        open_panel_tab_group(app, tabs, primary)
+    } else {
+        close_panel_tab_group(app, tabs, primary)
+    }
 }
 
 fn parse_show_param(params: &Value) -> Result<Option<bool>, String> {
@@ -610,19 +822,12 @@ fn parse_show_param(params: &Value) -> Result<Option<bool>, String> {
 }
 
 fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value) -> Option<Result<Value, String>> {
-    if raw_panel.trim().eq_ignore_ascii_case("cameraSettings") {
-        let show = match parse_show_param(params) {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                let layout = app.ui.docking.as_ref().map(|w| &w.layout);
-                !layout.is_some_and(|l| {
-                    let collapsed = collapsed_members(app, l);
-                    CAMERA_SETTINGS_TABS.iter().any(|p| l.contains(&(*p).to_string()) && panel_active(l, p) && !collapsed.contains(*p))
-                })
-            }
-            Err(e) => return Some(Err(e)),
-        };
-        return Some(if show { open_camera_settings_group(app, "cameraTransform") } else { close_camera_settings_group(app) });
+    let trimmed = raw_panel.trim();
+    if trimmed.eq_ignore_ascii_case("cameraSettings") {
+        return Some(toggle_panel_tab_group(app, &CAMERA_SETTINGS_TABS, "cameraTransform", params));
+    }
+    if trimmed.eq_ignore_ascii_case("animTools") {
+        return Some(toggle_panel_tab_group(app, &ANIM_TOOLS_TABS, "animColorSuite", params));
     }
     let panel = normalize(raw_panel)?;
     if app.ui.docking.is_none()
@@ -652,22 +857,6 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
         }
         Err(e) => return Some(Err(e)),
     };
-    if panel == "cameraStudio" && show {
-        let open_settings_too = app
-            .ui
-            .docking
-            .as_ref()
-            .is_none_or(|w| {
-                CAMERA_SETTINGS_TABS
-                    .iter()
-                    .all(|p| !w.layout.contains(&(*p).to_string()) && !w.hidden.iter().any(|(id, _)| id == *p))
-            });
-        let res = dock_command(app, "window.panel.activate", &json!({"panel": panel}));
-        if res.is_ok() && open_settings_too {
-            let _ = open_camera_settings_group(app, "cameraTransform");
-        }
-        return Some(res);
-    }
     let cmd_id = if show { "window.panel.activate" } else { "window.panel.close" };
     Some(dock_command(app, cmd_id, &json!({"panel": panel})))
 }
@@ -694,8 +883,12 @@ pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Opti
 pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     let workspace = app.ui.docking.as_ref()?;
     let raw = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle."))?;
-    if raw.trim().eq_ignore_ascii_case("cameraSettings") {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("cameraSettings") {
         return Some(CAMERA_SETTINGS_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
+    }
+    if trimmed.eq_ignore_ascii_case("animTools") {
+        return Some(ANIM_TOOLS_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
     }
     let panel = normalize(raw)?;
     Some(workspace.layout.contains(&panel.to_string()))
@@ -706,11 +899,12 @@ pub(crate) fn is_visible(app: &PhotocraftApp, id: &str) -> bool {
     let Some(raw) = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")) else {
         return false;
     };
-    if raw.trim().eq_ignore_ascii_case("cameraSettings") {
-        let Some(workspace) = app.ui.docking.as_ref() else { return false };
-        let layout = &workspace.layout;
-        let collapsed = collapsed_members(app, layout);
-        return CAMERA_SETTINGS_TABS.iter().any(|p| layout.contains(&(*p).to_string()) && panel_active(layout, p) && !collapsed.contains(*p));
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("cameraSettings") {
+        return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &CAMERA_SETTINGS_TABS));
+    }
+    if trimmed.eq_ignore_ascii_case("animTools") {
+        return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &ANIM_TOOLS_TABS));
     }
     let Some(panel) = normalize(raw) else {
         return false;

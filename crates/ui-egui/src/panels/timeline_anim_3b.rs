@@ -162,6 +162,14 @@ fn clear_thumb_cache(ctx: &egui::Context) {
     guard.in_flight.clear();
 }
 
+fn invalidate_thumb(ctx: &egui::Context, id: &str) {
+    let loader = thumb_loader(ctx);
+    let mut guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.cache.remove(id);
+    guard.order.retain(|existing| existing != id);
+    guard.in_flight.remove(id);
+}
+
 fn lookup_cached_thumb(ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
     let loader = thumb_loader(ctx);
     let guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
@@ -323,6 +331,7 @@ pub(crate) struct Anim3bCollect {
     pub set_impact_intensity: Option<f32>,
     pub refresh_bank: bool,
     pub clear_thumb_cache: bool,
+    pub invalidate_thumbs: Vec<String>,
 }
 
 fn checker_texture(ctx: &egui::Context, c0: Color32, c1: Color32) -> TextureHandle {
@@ -418,7 +427,7 @@ fn bank_thumb_tile(ui: &mut egui::Ui, t: &Tokens, item: &BankItemUi, tile_w: f32
     if del_resp.clicked() {
         out.actions.push(("animation.bank.delete", json!({ "id": item.id })));
         out.refresh_bank = true;
-        out.clear_thumb_cache = true;
+        out.invalidate_thumbs.push(item.id.clone());
     } else if resp.clicked() && !del_resp.hovered() {
         out.stop = true;
         out.actions.push(("animation.bank.applySwatch", json!({ "id": item.id })));
@@ -557,7 +566,7 @@ fn bank_grid_section(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mu
     }
     let tile_w = st.thumb_size.clamp(44.0, 112.0);
     let spacing = 6.0;
-    let cols = (((ui.available_width() + spacing) / (tile_w + spacing)).floor() as usize).max(2);
+    let cols = (((ui.available_width() + spacing) / (tile_w + spacing)).floor() as usize).max(1);
     let row_h = tile_w + 18.0 + spacing;
     let total_rows = filtered.len().div_ceil(cols);
 
@@ -724,11 +733,21 @@ pub(crate) fn apply_anim_3b_collect(app: &mut PhotocraftApp, ctx: &egui::Context
         st.impact_intensity = intensity.clamp(0.1, 1.0);
     }
     for (cmd, params) in c.actions {
-        if let Err(e) = app.run(cmd, params) {
-            app.ui.status = e.to_string();
+        match app.run(cmd, params) {
+            Ok(val) => {
+                if cmd == "animation.bank.saveSwatch"
+                    && let Some(id) = val.get("id").and_then(Value::as_str)
+                {
+                    invalidate_thumb(ctx, id);
+                }
+            }
+            Err(e) => app.ui.status = e.to_string(),
         }
     }
-    if c.clear_thumb_cache || c.refresh_bank {
+    for id in &c.invalidate_thumbs {
+        invalidate_thumb(ctx, id);
+    }
+    if c.clear_thumb_cache {
         clear_thumb_cache(ctx);
     }
     if c.refresh_bank
@@ -893,13 +912,11 @@ pub(crate) fn blueprint_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.anim_3b.blueprint_json = json_buf.clone();
     if build_now {
         match app.run("animation.blueprint.build", json!({ "json": json_buf })) {
-            Ok(_) => {
-                let _ = app.run("window.panel.close", json!({ "panel": "animBlueprint" }));
-            }
+            Ok(_) => crate::panels::timeline_ui::queue_panel_cmd(&ctx, "window.panel.animBlueprint", false),
             Err(e) => app.ui.status = e.to_string(),
         }
     } else if close_clicked {
-        let _ = app.run("window.panel.close", json!({ "panel": "animBlueprint" }));
+        crate::panels::timeline_ui::queue_panel_cmd(&ctx, "window.panel.animBlueprint", false);
     }
 }
 

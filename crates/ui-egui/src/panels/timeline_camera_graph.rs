@@ -181,6 +181,7 @@ pub(crate) struct GraphKeyDrag {
     pub frames: Vec<u32>,
     pub start_pos: Pos2,
     pub start_val: f32,
+    pub locked_scale: (f32, f32),
     pub frame_delta: i32,
     pub value_delta: f32,
     pub axis_lock: KeyDragAxisLock,
@@ -265,6 +266,10 @@ pub(crate) struct CameraGraphParams<'a> {
 
 fn camera_rename_pass_id() -> egui::Id {
     egui::Id::unique("pc-tl-camera-rename-pass")
+}
+
+pub(crate) fn mark_camera_rename_active(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(camera_rename_pass_id(), ctx.cumulative_pass_nr()));
 }
 
 pub(crate) fn camera_rename_active(ctx: &egui::Context) -> bool {
@@ -762,7 +767,7 @@ fn paint_outliner_camera_row(
     let name_rect = Rect::from_min_max(pos2(chev_rect.right() + 2.0, row_rect.top() + 1.0), pos2((eye_rect.left() - 2.0).max(chev_rect.right() + 12.0), row_rect.bottom() - 1.0));
     let renaming = cam_ui.rename_buf.as_ref().is_some_and(|(id, _)| *id == tr.id.0);
     if renaming {
-        ui.ctx().data_mut(|d| d.insert_temp(camera_rename_pass_id(), ui.ctx().cumulative_pass_nr()));
+        mark_camera_rename_active(ui.ctx());
         if let Some((_, buf)) = cam_ui.rename_buf {
             let edit_id = egui::Id::unique(("cg-cam-rename", tr.id.0));
             let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect), |ui| {
@@ -1126,6 +1131,22 @@ fn paint_key_marker(painter: &egui::Painter, t: &Tokens, center: Pos2, sel: bool
     }
 }
 
+fn is_preview_key_selected(
+    kf: usize,
+    cam_id: u64,
+    len: usize,
+    selection: &TimelineSelection,
+    key_drag: Option<&GraphKeyDrag>,
+) -> bool {
+    if let Some(kd) = key_drag.filter(|d| d.camera_id == cam_id && d.frame_delta != 0) {
+        let max_f = (len.max(1) - 1) as i64;
+        if kd.frames.iter().any(|&orig| (i64::from(orig) + i64::from(kd.frame_delta)).clamp(0, max_f) as usize == kf) {
+            return true;
+        }
+    }
+    selection.contains_camera_frame(kf)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_channel_curves(
     painter: &egui::Painter,
@@ -1138,7 +1159,9 @@ fn paint_channel_curves(
     p: f32,
     first_vis: usize,
     last_vis: usize,
+    len: usize,
     selection: &TimelineSelection,
+    key_drag: Option<&GraphKeyDrag>,
     bezier_drag: Option<BezierHandleDrag>,
     active: bool,
     pts_scratch: &mut Vec<Pos2>,
@@ -1177,7 +1200,8 @@ fn paint_channel_curves(
             continue;
         }
         let center = pos2(content_x0 + (kf as f32 + 0.5) * p, scale.y_of(ch.key_val(k)));
-        paint_key_marker(painter, t, center, selection.contains_camera_frame(kf), active, k.breakdown, col);
+        let sel = is_preview_key_selected(kf, cam_id, len, selection, key_drag);
+        paint_key_marker(painter, t, center, sel, active, k.breakdown, col);
     }
 }
 
@@ -1278,7 +1302,42 @@ fn build_paired_bezier_drag(
     }
 }
 
-fn update_bezier_drag(pos: Pos2, handles: &[BezierHandleVisual], graph: &mut CameraGraphState) {
+#[allow(clippy::too_many_arguments)]
+fn paired_segment_endpoints(
+    pf: u32,
+    handles: &[BezierHandleVisual],
+    keys: &[CameraKey],
+    ch: GraphChannel,
+    scale: ChannelScale,
+    content_x0: f32,
+    p: f32,
+) -> Option<(Pos2, Pos2)> {
+    if let Some(phv) = handles.iter().find(|h| h.key_frame == pf) {
+        return Some((phv.p0, phv.p1));
+    }
+    let idx = keys.iter().position(|k| k.frame == pf)?;
+    let a = keys.get(idx)?;
+    let b = keys.get(idx + 1)?;
+    let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
+    let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
+    let y0 = scale.y_of(ch.key_val(a));
+    let mut y1 = scale.y_of(ch.key_val(b));
+    if (y1 - y0).abs() < 2.0 {
+        y1 = y0 - 24.0;
+    }
+    Some((pos2(x0, y0), pos2(x1, y1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_bezier_drag(
+    pos: Pos2,
+    handles: &[BezierHandleVisual],
+    keys: &[CameraKey],
+    scale: ChannelScale,
+    content_x0: f32,
+    p: f32,
+    graph: &mut CameraGraphState,
+) {
     let Some(mut bd) = graph.bezier_drag else { return };
     let Some(hv) = handles.iter().find(|h| h.key_frame == bd.key_frame) else { return };
     let dx = (hv.p1.x - hv.p0.x).max(1.0);
@@ -1295,24 +1354,24 @@ fn update_bezier_drag(pos: Pos2, handles: &[BezierHandleVisual], graph: &mut Cam
     }
     if graph.unified_tangents
         && let Some(pf) = bd.paired_key_frame
-        && let Some(phv) = handles.iter().find(|h| h.key_frame == pf)
+        && let Some((pp0, pp1)) = paired_segment_endpoints(pf, handles, keys, bd.channel, scale, content_x0, p)
     {
-        let p_dx = (phv.p1.x - phv.p0.x).max(1.0);
-        let p_dy = if (phv.p1.y - phv.p0.y).abs() < 2.0 { -24.0 } else { phv.p1.y - phv.p0.y };
+        let p_dx = (pp1.x - pp0.x).max(1.0);
+        let p_dy = if (pp1.y - pp0.y).abs() < 2.0 { -24.0 } else { pp1.y - pp0.y };
         if bd.handle_idx == 1 {
             let hx = hv.p0.x + dx * bd.cp1[0];
             let hy = hv.p0.y + dy * bd.cp1[1];
             let vx = (hx - hv.p0.x).max(1.0);
             let slope = (hy - hv.p0.y) / vx;
             let opp_y = hv.p0.y - slope * ((1.0 - bd.paired_cp2[0]) * p_dx);
-            bd.paired_cp2[1] = ((opp_y - phv.p0.y) / p_dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
+            bd.paired_cp2[1] = ((opp_y - pp0.y) / p_dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
         } else {
             let hx = hv.p0.x + dx * bd.cp2[0];
             let hy = hv.p0.y + dy * bd.cp2[1];
             let vx = (hv.p1.x - hx).max(1.0);
             let slope = (hv.p1.y - hy) / vx;
             let opp_y = hv.p1.y + slope * (bd.paired_cp1[0] * p_dx);
-            bd.paired_cp1[1] = ((opp_y - phv.p0.y) / p_dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
+            bd.paired_cp1[1] = ((opp_y - pp0.y) / p_dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
         }
     }
     graph.bezier_drag = Some(bd);
@@ -1381,6 +1440,7 @@ fn handle_graph_drag_start(
             .filter(|v: &Vec<u32>| !v.is_empty())
             .unwrap_or_else(|| vec![kf]);
         let start_val = cam.key_at(kf).map_or(0.0, |k| ch.key_val(k));
+        let ch_scale = scales[ch as usize];
         cam_ui.graph.key_drag = Some(GraphKeyDrag {
             camera_id: cam.id.0,
             channel: ch,
@@ -1388,6 +1448,7 @@ fn handle_graph_drag_start(
             frames,
             start_pos: pos,
             start_val,
+            locked_scale: (ch_scale.min_v, ch_scale.max_v),
             frame_delta: 0,
             value_delta: 0.0,
             axis_lock: KeyDragAxisLock::Free,
@@ -1424,7 +1485,11 @@ fn update_key_drag(
         kd.axis_lock = KeyDragAxisLock::Free;
     }
     kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical { 0 } else { (delta.x / p).round() as i32 };
-    let scale = scales[kd.channel as usize];
+    let scale = ChannelScale {
+        min_v: kd.locked_scale.0,
+        max_v: kd.locked_scale.1,
+        rect: scales[kd.channel as usize].rect,
+    };
     let val_span = scale.span();
     let plot_h = (scale.rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
     kd.value_delta = if kd.axis_lock == KeyDragAxisLock::Horizontal || kd.channel.is_locked(locks) {
@@ -1605,7 +1670,8 @@ fn handle_graph_interaction(
         && let Some(pos) = pointer
     {
         if cam_ui.graph.bezier_drag.is_some() {
-            update_bezier_drag(pos, handles, cam_ui.graph);
+            let active_scale = scales[cam_ui.graph.active_channel as usize];
+            update_bezier_drag(pos, handles, &cam.keys, active_scale, content_x0, p, cam_ui.graph);
         } else if cam_ui.graph.key_drag.is_some() {
             update_key_drag(ui, pos, p, scales, locks, cam_ui.graph);
         } else if cam_ui.graph.playhead_drag {
@@ -1701,12 +1767,24 @@ pub(crate) fn paint_camera_graph_editor(
     if let Some(c) = params.cam {
         build_preview_keys(c, cam_ui.graph.key_drag.as_ref(), len, &mut preview_keys);
     }
-    let scales = [
-        channel_scale(GraphChannel::X, &preview_keys, selection, cam_ui.graph, plot_rect),
-        channel_scale(GraphChannel::Y, &preview_keys, selection, cam_ui.graph, plot_rect),
-        channel_scale(GraphChannel::Zoom, &preview_keys, selection, cam_ui.graph, plot_rect),
-        channel_scale(GraphChannel::Rotation, &preview_keys, selection, cam_ui.graph, plot_rect),
+    let scale_keys: &[CameraKey] = if cam_ui.graph.key_drag.is_some() {
+        params.cam.map_or(&preview_keys[..], |c| c.keys.as_slice())
+    } else {
+        &preview_keys[..]
+    };
+    let mut scales = [
+        channel_scale(GraphChannel::X, scale_keys, selection, cam_ui.graph, plot_rect),
+        channel_scale(GraphChannel::Y, scale_keys, selection, cam_ui.graph, plot_rect),
+        channel_scale(GraphChannel::Zoom, scale_keys, selection, cam_ui.graph, plot_rect),
+        channel_scale(GraphChannel::Rotation, scale_keys, selection, cam_ui.graph, plot_rect),
     ];
+    if let Some(kd) = &cam_ui.graph.key_drag {
+        scales[kd.channel as usize] = ChannelScale {
+            min_v: kd.locked_scale.0,
+            max_v: kd.locked_scale.1,
+            rect: plot_rect,
+        };
+    }
 
     let active_ch = cam_ui.graph.active_channel;
     let painter = ui.painter().with_clip_rect(plot_rect);
@@ -1717,11 +1795,11 @@ pub(crate) fn paint_camera_graph_editor(
     for ch in GraphChannel::ALL {
         let idx = ch as usize;
         if cam_ui.graph.visible[idx] && ch != active_ch {
-            paint_channel_curves(&painter, t, c.id.0, &preview_keys, ch, scales[idx], content_x0, p, first_vis, last_vis, selection, cam_ui.graph.bezier_drag, false, &mut pts_scratch);
+            paint_channel_curves(&painter, t, c.id.0, &preview_keys, ch, scales[idx], content_x0, p, first_vis, last_vis, len, selection, cam_ui.graph.key_drag.as_ref(), cam_ui.graph.bezier_drag, false, &mut pts_scratch);
         }
     }
     if cam_ui.graph.visible[active_ch as usize] {
-        paint_channel_curves(&painter, t, c.id.0, &preview_keys, active_ch, scales[active_ch as usize], content_x0, p, first_vis, last_vis, selection, cam_ui.graph.bezier_drag, true, &mut pts_scratch);
+        paint_channel_curves(&painter, t, c.id.0, &preview_keys, active_ch, scales[active_ch as usize], content_x0, p, first_vis, last_vis, len, selection, cam_ui.graph.key_drag.as_ref(), cam_ui.graph.bezier_drag, true, &mut pts_scratch);
     }
     cam_ui.graph.curve_pts_scratch = pts_scratch;
 

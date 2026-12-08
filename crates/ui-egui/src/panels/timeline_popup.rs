@@ -10,6 +10,7 @@ pub struct PinnablePopupState {
     pub open: bool,
     pub pinned: bool,
     pub opened_pass: u64,
+    pub opened_frame: u64,
     pub anchor_rect: Option<Rect>,
 }
 
@@ -18,6 +19,7 @@ impl PinnablePopupState {
         self.open = !self.open;
         if self.open {
             self.opened_pass = ctx.cumulative_pass_nr();
+            self.opened_frame = ctx.cumulative_frame_nr();
         }
     }
 
@@ -123,6 +125,7 @@ pub(crate) fn show_pinnable_toolbar_popup(
         && !state.pinned
         && !cfg.suppress_outside_close
         && !close_clicked
+        && ctx.cumulative_frame_nr() > state.opened_frame
         && ctx.cumulative_pass_nr() > state.opened_pass
         && !ctx.any_popup_open()
         && !egui::Popup::is_any_open(ctx)

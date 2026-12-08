@@ -205,7 +205,10 @@ pub(crate) fn paint_camera_rig_switcher(
 
         let renaming_this = rename_buf.as_ref().is_some_and(|(id, _)| *id == cam.id.0);
         if renaming_this {
-            if let Some((_, buf)) = rename_buf {
+            crate::panels::timeline_camera_graph::mark_camera_rename_active(ui.ctx());
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                *rename_buf = None;
+            } else if let Some((_, buf)) = rename_buf {
                 let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(82.0));
                 let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter || ui.small_button("OK").clicked() {
