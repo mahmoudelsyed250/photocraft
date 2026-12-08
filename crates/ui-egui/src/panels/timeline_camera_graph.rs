@@ -262,6 +262,9 @@ pub(crate) struct CameraGraphParams<'a> {
     pub auto_key: bool,
     pub free_preview: Option<(u64, usize, CameraPose)>,
     pub locks_by_cam: &'a [(u64, CameraChannelLocks)],
+    pub sync_zoom_scroll: &'a mut bool,
+    pub zoom_scroll_changed: &'a mut bool,
+    pub sync_reenabled: &'a mut bool,
 }
 
 fn camera_rename_pass_id() -> egui::Id {
@@ -708,8 +711,16 @@ fn paint_top_toolbar(
             }
         }
         ui.separator();
+        let was_linked = *params.sync_zoom_scroll;
+        let link_resp = timeline_ruler::paint_zoom_link_button(ui, params.sync_zoom_scroll);
+        if link_resp.clicked() && !was_linked && *params.sync_zoom_scroll {
+            *params.sync_reenabled = true;
+        }
         ui.label(RichText::new("Zoom").small().color(t.text_dim));
         let z_resp = timeline_ruler::paint_log_zoom_slider(ui, params.pitch, timeline_ruler::MIN_TIMELINE_PITCH, params.max_pitch, Some(82.0));
+        if z_resp.changed() {
+            *params.zoom_scroll_changed = true;
+        }
         let _ = z_resp.on_hover_text(format!("Graph Zoom: {}", timeline_ruler::format_pitch(*params.pitch)));
         if params.show_settings_btn {
             let btn = crate::icons::button(
@@ -1003,7 +1014,16 @@ fn apply_pending_fit(
         *params.pitch = fitted;
         let left_pad = plot_rect.width() * 0.06;
         *params.scroll_x = ((a as f32 * fitted) - left_pad).max(0.0);
+        *params.zoom_scroll_changed = true;
     }
+}
+
+struct GraphNavCtx<'a> {
+    pitch: &'a mut f32,
+    max_pitch: f32,
+    scroll_x: &'a mut f32,
+    max_sx: f32,
+    zoom_scroll_changed: &'a mut bool,
 }
 
 fn consume_alt_wheel_y(ui: &egui::Ui) -> f32 {
@@ -1029,23 +1049,29 @@ fn consume_alt_wheel_y(ui: &egui::Ui) -> f32 {
 fn handle_graph_navigation(
     ui: &egui::Ui,
     plot_rect: Rect,
-    pitch: &mut f32,
-    max_pitch: f32,
-    scroll_x: &mut f32,
+    nav: &mut GraphNavCtx<'_>,
     graph: &mut CameraGraphState,
 ) {
     let hover = ui.input(|i| i.pointer.hover_pos());
     if !hover.is_some_and(|p| plot_rect.contains(p)) {
         return;
     }
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(*nav.scroll_x, nav.max_sx);
     if let Some((factor, pointer)) = timeline_ruler::consume_ctrl_zoom_factor(ui, plot_rect) {
         if (factor - 1.0).abs() > 1e-4 {
-            let old_p = *pitch;
-            let new_p = timeline_ruler::clamp_pitch_range(old_p * factor, timeline_ruler::MIN_TIMELINE_PITCH, max_pitch, old_p);
+            let old_p = *nav.pitch;
+            let new_p = timeline_ruler::clamp_pitch_range(old_p * factor, timeline_ruler::MIN_TIMELINE_PITCH, nav.max_pitch, old_p);
             if (new_p - old_p).abs() > 1e-4 {
-                *pitch = new_p;
-                *scroll_x = timeline_ruler::zoom_around_x(old_p, new_p, *scroll_x, pointer.x - plot_rect.left());
+                *nav.pitch = new_p;
+                *nav.scroll_x = timeline_ruler::zoom_around_x(old_p, new_p, cur_sx, pointer.x - plot_rect.left());
+                *nav.zoom_scroll_changed = true;
             }
+        }
+    } else if ui.input(|i| i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt) {
+        let dx = timeline_ruler::consume_shift_wheel_x(ui);
+        if dx.abs() > 0.01 {
+            *nav.scroll_x = (cur_sx - dx).max(0.0);
+            *nav.zoom_scroll_changed = true;
         }
     } else if ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command) {
         let dy = consume_alt_wheel_y(ui);
@@ -1056,7 +1082,10 @@ fn handle_graph_navigation(
     }
     let (mid_down, delta) = ui.input(|i| (i.pointer.button_down(egui::PointerButton::Middle), i.pointer.delta()));
     if mid_down && (delta.x.abs() > 0.0 || delta.y.abs() > 0.0) {
-        *scroll_x = (*scroll_x - delta.x).max(0.0);
+        if delta.x.abs() > 0.0 {
+            *nav.scroll_x = (cur_sx - delta.x).max(0.0);
+            *nav.zoom_scroll_changed = true;
+        }
         let h = (plot_rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
         graph.y_pan = (graph.y_pan + (delta.y / h) / graph.y_zoom.max(0.1)).clamp(-25.0, 25.0);
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1748,21 +1777,31 @@ pub(crate) fn paint_camera_graph_editor(
     let tree_rect = Rect::from_min_max(pos2(outliner_rect.left(), outliner_rect.top() + outliner_hdr_h), outliner_rect.max);
     paint_maya_outliner(ui, t, tree_rect, params, cam_ui, res);
 
+    let len = params.tl.duration.max(1);
+    let cur = params.tl.current.min(len - 1);
+    if plot_rect.height() >= 16.0 && plot_rect.width() >= 16.0 {
+        cam_ui.graph.last_plot_rect = Some(plot_rect);
+        apply_pending_fit(params, plot_rect, selection, cam_ui.graph);
+        let max_sx_before = ((len as f32 * *params.pitch) - plot_rect.width()).max(0.0);
+        let mut nav = GraphNavCtx {
+            pitch: params.pitch,
+            max_pitch: params.max_pitch,
+            scroll_x: params.scroll_x,
+            max_sx: max_sx_before,
+            zoom_scroll_changed: params.zoom_scroll_changed,
+        };
+        handle_graph_navigation(ui, plot_rect, &mut nav, cam_ui.graph);
+    }
+    let p = *params.pitch;
+    let render_max_sx = ((len as f32 * p) - plot_rect.width().max(1.0)).max(0.0);
+    let render_scroll_x = timeline_ruler::clamp_render_scroll_x(*params.scroll_x, render_max_sx);
     if let Some(rr) = ruler_rect_opt {
-        paint_graph_ruler(ui, t, params.tl, rr, *params.scroll_x, *params.pitch, res);
+        paint_graph_ruler(ui, t, params.tl, rr, render_scroll_x, p, res);
     }
     if plot_rect.height() < 16.0 || plot_rect.width() < 16.0 {
         return;
     }
-
-    cam_ui.graph.last_plot_rect = Some(plot_rect);
-    let len = params.tl.duration.max(1);
-    let cur = params.tl.current.min(len - 1);
-    apply_pending_fit(params, plot_rect, selection, cam_ui.graph);
-    handle_graph_navigation(ui, plot_rect, params.pitch, params.max_pitch, params.scroll_x, cam_ui.graph);
-
-    let p = *params.pitch;
-    let content_x0 = plot_rect.left() - *params.scroll_x;
+    let content_x0 = plot_rect.left() - render_scroll_x;
     let first_vis = (((plot_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
     let last_vis = (((plot_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
 

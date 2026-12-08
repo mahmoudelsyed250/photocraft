@@ -1636,12 +1636,15 @@ fn handle_stack_wheel(
     allow_vertical: bool,
     out: &mut StripActions,
 ) -> (Option<f32>, Option<f32>) {
-    let (zoom_consumed, zoom_sx) = consume_ctrl_wheel_zoom(ui, outer_rect, pitch, stack_scroll.x, ruler_rect.left());
+    let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(stack_scroll.x, max_sx);
+    let (zoom_consumed, zoom_sx) = consume_ctrl_wheel_zoom(ui, outer_rect, pitch, cur_sx, ruler_rect.left());
     if zoom_consumed {
         if let Some(new_sx) = zoom_sx {
             out.zoom_scroll_applied = true;
-            let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
-            return (Some(new_sx.clamp(0.0, max_sx)), None);
+            out.scroll_changed_by_user = true;
+            let new_max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
+            return (Some(new_sx.clamp(0.0, new_max_sx)), None);
         }
         return (None, None);
     }
@@ -1674,8 +1677,8 @@ fn handle_stack_wheel(
             total
         });
         if wheel.abs() > 0.0 {
-            let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
-            return (Some((stack_scroll.x - wheel).clamp(0.0, max_sx)), None);
+            out.scroll_changed_by_user = true;
+            return (Some((cur_sx - wheel).clamp(0.0, max_sx)), None);
         }
         return (None, None);
     }
@@ -1708,9 +1711,11 @@ fn handle_stack_wheel(
         }
         (dx, dy)
     });
-    let max_sx = ((len as f32 * *pitch) - grid_w).max(0.0);
     let max_sy = (total_tracks_h - body_h).max(0.0);
-    let hx = (wx.abs() > 0.0).then(|| (stack_scroll.x - wx).clamp(0.0, max_sx));
+    let hx = (wx.abs() > 0.0).then(|| (cur_sx - wx).clamp(0.0, max_sx));
+    if hx.is_some() {
+        out.scroll_changed_by_user = true;
+    }
     let vy = (wy.abs() > 0.0).then(|| (stack_scroll.y - wy).clamp(0.0, max_sy));
     (hx, vy)
 }
@@ -2148,6 +2153,75 @@ fn render_stack_grid_rows(
     }
 }
 
+struct StackCamGraphCtx<'a> {
+    app: &'a PhotocraftApp,
+    t: &'a Tokens,
+    doc: &'a Document,
+    tl: &'a Timeline,
+    body_rect: Rect,
+    header_w: f32,
+}
+
+fn render_stack_cam_graph_body(
+    ui: &mut egui::Ui,
+    ctx: &StackCamGraphCtx<'_>,
+    pitch: &mut f32,
+    stack_scroll: &mut egui::Vec2,
+    selection: &mut TimelineSelection,
+    cam_ui: &mut CameraUiState<'_>,
+    out: &mut StripActions,
+) {
+    let cam = crate::canvas::camera_overlay::active_camera_for_edit(ctx.doc).or(ctx.tl.camera.as_ref());
+    let locks_by_cam = crate::timeline_ui::collect_camera_locks(ctx.app, ctx.doc);
+    let mut graph_res = CameraMenuResult::default();
+    let mut graph_sx = stack_scroll.x;
+    let old_p = *pitch;
+    let mut sync_zoom_scroll = ctx.app.ui.timeline.sync_zoom_scroll;
+    let was_linked = sync_zoom_scroll;
+    let mut graph_nav_changed = false;
+    let mut graph_sync_reenabled = false;
+    let mut graph_params = crate::panels::timeline_camera_graph::CameraGraphParams {
+        doc: Some(ctx.doc),
+        tl: ctx.tl,
+        cam,
+        full_rect: ctx.body_rect,
+        scroll_x: &mut graph_sx,
+        pitch,
+        max_pitch: crate::timeline_ui::MAX_CELL_PITCH,
+        outliner_w_override: Some(ctx.header_w),
+        show_ruler: false,
+        show_settings_btn: false,
+        settings_open: false,
+        settings_id: egui::Id::unique("tl-stack-cam-settings-unused"),
+        auto_key: ctx.app.ui.timeline.camera_auto_key,
+        free_preview: ctx.app.ui.timeline.camera_free_preview,
+        locks_by_cam: &locks_by_cam,
+        sync_zoom_scroll: &mut sync_zoom_scroll,
+        zoom_scroll_changed: &mut graph_nav_changed,
+        sync_reenabled: &mut graph_sync_reenabled,
+    };
+    crate::panels::timeline_camera_graph::paint_camera_graph_editor(
+        ui,
+        ctx.t,
+        &mut graph_params,
+        selection,
+        cam_ui,
+        &mut graph_res,
+    );
+    if sync_zoom_scroll != was_linked {
+        out.set_sync_zoom_scroll = Some(sync_zoom_scroll);
+    }
+    if graph_sync_reenabled {
+        out.sync_zoom_reenabled = true;
+    }
+    if graph_nav_changed || (*pitch - old_p).abs() > 1e-4 {
+        stack_scroll.x = graph_sx.max(0.0);
+        out.zoom_scroll_applied = true;
+        out.scroll_changed_by_user = true;
+    }
+    out.merge_camera(graph_res);
+}
+
 /// Renders the On-Demand 2D Virtualized Multi-Track Stack View (`StackAll` / `StackAtFrame`)
 /// with a single pinned top frame ruler, tab filtering, and pinned active drawing layer strip.
 #[allow(clippy::too_many_arguments)]
@@ -2285,12 +2359,16 @@ pub(crate) fn multi_track_stack_view(
         _ => None,
     };
 
+    let est_max_sx = ((scroll_len as f32 * p) - grid_rect.width().max(1.0)).max(0.0);
     if !is_cam_graph {
+        let applied_scroll_x = timeline_ruler::clamp_render_scroll_x(horiz_override.unwrap_or(stack_scroll.x), est_max_sx);
+        let mut actual_max_sx = est_max_sx;
         ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
-            let mut area = egui::ScrollArea::both().id_salt("timeline-stack-grid").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).auto_shrink([false, false]);
-            if let Some(hx) = horiz_override {
-                area = area.horizontal_scroll_offset(hx);
-            }
+            let mut area = egui::ScrollArea::both()
+                .id_salt("timeline-stack-grid")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .auto_shrink([false, false])
+                .horizontal_scroll_offset(applied_scroll_x);
             if let Some(vy) = vert_override {
                 area = area.vertical_scroll_offset(vy);
             }
@@ -2367,12 +2445,23 @@ pub(crate) fn multi_track_stack_view(
                     out,
                 );
             });
+            actual_max_sx = (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
             scroll_now = scroll_out.state.clamped_offset();
         });
-        *stack_scroll = scroll_now;
-    } else if let Some(hx) = horiz_override {
-        scroll_now.x = hx;
-        stack_scroll.x = hx;
+        stack_scroll.y = scroll_now.y;
+        if timeline_ruler::scroll_offset_changed_by_user(scroll_now.x, applied_scroll_x, actual_max_sx) {
+            stack_scroll.x = scroll_now.x.max(0.0);
+            out.scroll_changed_by_user = true;
+        } else if let Some(hx) = horiz_override {
+            stack_scroll.x = hx.max(0.0);
+            out.scroll_changed_by_user = true;
+        }
+    } else {
+        if let Some(hx) = horiz_override {
+            stack_scroll.x = hx.max(0.0);
+            out.scroll_changed_by_user = true;
+        }
+        scroll_now.x = timeline_ruler::clamp_render_scroll_x(stack_scroll.x, est_max_sx);
     }
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(corner_rect), |ui| {
@@ -2482,41 +2571,8 @@ pub(crate) fn multi_track_stack_view(
     });
 
     if is_cam_graph {
-        let cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
-        let locks_by_cam = crate::timeline_ui::collect_camera_locks(app, doc);
-        let mut graph_res = CameraMenuResult::default();
-        let mut graph_sx = stack_scroll.x;
-        let old_p = *pitch;
-        let mut graph_params = crate::panels::timeline_camera_graph::CameraGraphParams {
-            doc: Some(doc),
-            tl,
-            cam,
-            full_rect: body_rect,
-            scroll_x: &mut graph_sx,
-            pitch,
-            max_pitch: crate::timeline_ui::MAX_CELL_PITCH,
-            outliner_w_override: Some(header_w),
-            show_ruler: false,
-            show_settings_btn: false,
-            settings_open: false,
-            settings_id: egui::Id::unique("tl-stack-cam-settings-unused"),
-            auto_key: app.ui.timeline.camera_auto_key,
-            free_preview: app.ui.timeline.camera_free_preview,
-            locks_by_cam: &locks_by_cam,
-        };
-        crate::panels::timeline_camera_graph::paint_camera_graph_editor(
-            ui,
-            t,
-            &mut graph_params,
-            selection,
-            cam_ui,
-            &mut graph_res,
-        );
-        if (*pitch - old_p).abs() > 1e-4 || (graph_sx - stack_scroll.x).abs() > 1e-4 {
-            stack_scroll.x = graph_sx;
-            out.zoom_scroll_applied = true;
-        }
-        out.merge_camera(graph_res);
+        let graph_ctx = StackCamGraphCtx { app, t, doc, tl, body_rect, header_w };
+        render_stack_cam_graph_body(ui, &graph_ctx, pitch, stack_scroll, selection, cam_ui, out);
     }
 
     if let Some(target) = scrub_target

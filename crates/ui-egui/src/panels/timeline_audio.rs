@@ -2764,7 +2764,21 @@ fn handle_audio_track_interaction(
         selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
     }
 
-    show_audio_track_context_menu(resp, t, audio, track, cur, px_per_sec / f64::from(p), audio_ui.has_clipboard, selection, out);
+    let menu_ctx = TrackMenuCtx {
+        cur,
+        scene_len,
+        fps_f: px_per_sec / f64::from(p),
+        has_clipboard: audio_ui.has_clipboard,
+    };
+    show_audio_track_context_menu(resp, t, audio, track, menu_ctx, selection, out);
+}
+
+#[derive(Clone, Copy)]
+struct TrackMenuCtx {
+    cur: usize,
+    scene_len: usize,
+    fps_f: f64,
+    has_clipboard: bool,
 }
 
 fn resolve_split_clips_for_menu(audio: &AudioTimeline, track: &AudioTrack, sel_clips: &[u64], playhead_sec: f64) -> Vec<u64> {
@@ -2789,19 +2803,87 @@ fn resolve_split_clips_for_menu(audio: &AudioTimeline, track: &AudioTrack, sel_c
     track.clips.iter().filter(|c| can_split(c)).map(|c| c.id.0).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+fn paint_clip_target_menu_items(
+    ui: &mut egui::Ui,
+    track: &AudioTrack,
+    clip: Option<&AudioClip>,
+    ctx: TrackMenuCtx,
+    out: &mut AudioMenuResult,
+) {
+    let Some(clip) = clip else { return };
+    if ui.button("Loop This Clip").clicked() {
+        let start = ((clip.timeline_start_sec * ctx.fps_f).floor().max(0.0) as usize)
+            .min(ctx.scene_len.saturating_sub(1));
+        let end = ((clip.timeline_end_sec() * ctx.fps_f).ceil().max(0.0) as usize)
+            .max(start + 1)
+            .min(ctx.scene_len.max(1));
+        out.actions.push(("timeline.setProps", json!({ "workStart": start, "workEnd": end })));
+        ui.close();
+    }
+    if (clip.fade_in_sec > 1e-4 || clip.fade_out_sec > 1e-4) && !track.locked && ui.button("Reset Fades").clicked() {
+        out.stop = true;
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "fadeInSec": 0.0, "fadeOutSec": 0.0 })));
+        ui.close();
+    }
+    if clip.timeline_start_sec.abs() > 1e-4 && !track.locked && ui.button("Reset Clip Start to 0.00s").clicked() {
+        out.stop = true;
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "startSec": 0.0 })));
+        ui.close();
+    }
+}
+
+fn paint_track_toggle_menu_items(ui: &mut egui::Ui, track: &AudioTrack, out: &mut AudioMenuResult) {
+    if ui.add_enabled(!track.locked, egui::Button::new("Import Clip onto This Track...")).clicked() {
+        out.stop = true;
+        out.open_import_on_track = Some(track.id);
+        ui.close();
+    }
+    if ui.button("Duplicate Track").clicked() {
+        out.stop = true;
+        out.actions.push(("animation.audio.duplicateTrack", json!({ "trackId": track.id.0 })));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(if track.mute { "Unmute Track" } else { "Mute Track" }).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "muted": !track.mute })));
+        ui.close();
+    }
+    if ui.button(if track.solo { "Unsolo Track" } else { "Solo Track" }).clicked() {
+        out.stop = true;
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "solo": !track.solo })));
+        ui.close();
+    }
+    if ui.button(if track.locked { "Unlock Track" } else { "Lock Track" }).clicked() {
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "locked": !track.locked })));
+        ui.close();
+    }
+    if ui.button(if track.waveform_visible { "Hide Waveform" } else { "Show Waveform" }).clicked() {
+        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "waveformVisible": !track.waveform_visible })));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Add Empty Track").clicked() {
+        out.actions.push(("animation.audio.addTrack", json!({})));
+        ui.close();
+    }
+    if ui.button("Remove Track").clicked() {
+        out.stop = true;
+        out.actions.push(("animation.audio.remove", json!({ "trackId": track.id.0 })));
+        ui.close();
+    }
+}
+
 fn show_audio_track_context_menu(
     resp: &egui::Response,
     t: &Tokens,
     audio: &AudioTimeline,
     track: &AudioTrack,
-    cur: usize,
-    fps_f: f64,
-    has_clipboard: bool,
+    ctx: TrackMenuCtx,
     selection: &TimelineSelection,
     out: &mut AudioMenuResult,
 ) {
-    let playhead_sec = cur as f64 / fps_f;
+    let playhead_sec = ctx.cur as f64 / ctx.fps_f;
     let sel_clips: Vec<u64> = selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
     let has_sel = !sel_clips.is_empty();
     let can_join = sel_clips.len() >= 2;
@@ -2826,7 +2908,7 @@ fn show_audio_track_context_menu(
             out.actions.push(("animation.audio.cut", json!({ "clipIds": sel_clips })));
             ui.close();
         }
-        if ui.add_enabled(has_clipboard, egui::Button::new("Paste at Playhead (Ctrl+V)")).clicked() {
+        if ui.add_enabled(ctx.has_clipboard, egui::Button::new("Paste at Playhead (Ctrl+V)")).clicked() {
             out.stop = true;
             out.actions.push(("animation.audio.paste", json!({ "atSec": playhead_sec, "targetTrackId": track.id.0 })));
             ui.close();
@@ -2852,58 +2934,9 @@ fn show_audio_track_context_menu(
             out.actions.push(("animation.audio.deleteClips", json!({ "clipIds": sel_clips, "ripple": true })));
             ui.close();
         }
-        if let Some(clip) = target_clip {
-            if (clip.fade_in_sec > 1e-4 || clip.fade_out_sec > 1e-4) && !track.locked && ui.button("Reset Fades").clicked() {
-                out.stop = true;
-                out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "fadeInSec": 0.0, "fadeOutSec": 0.0 })));
-                ui.close();
-            }
-            if clip.timeline_start_sec.abs() > 1e-4 && !track.locked && ui.button("Reset Clip Start to 0.00s").clicked() {
-                out.stop = true;
-                out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "startSec": 0.0 })));
-                ui.close();
-            }
-        }
+        paint_clip_target_menu_items(ui, track, target_clip, ctx, out);
         ui.separator();
-        if ui.add_enabled(!track.locked, egui::Button::new("Import Clip onto This Track...")).clicked() {
-            out.stop = true;
-            out.open_import_on_track = Some(track.id);
-            ui.close();
-        }
-        if ui.button("Duplicate Track").clicked() {
-            out.stop = true;
-            out.actions.push(("animation.audio.duplicateTrack", json!({ "trackId": track.id.0 })));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button(if track.mute { "Unmute Track" } else { "Mute Track" }).clicked() {
-            out.stop = true;
-            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "muted": !track.mute })));
-            ui.close();
-        }
-        if ui.button(if track.solo { "Unsolo Track" } else { "Solo Track" }).clicked() {
-            out.stop = true;
-            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "solo": !track.solo })));
-            ui.close();
-        }
-        if ui.button(if track.locked { "Unlock Track" } else { "Lock Track" }).clicked() {
-            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "locked": !track.locked })));
-            ui.close();
-        }
-        if ui.button(if track.waveform_visible { "Hide Waveform" } else { "Show Waveform" }).clicked() {
-            out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "waveformVisible": !track.waveform_visible })));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Add Empty Track").clicked() {
-            out.actions.push(("animation.audio.addTrack", json!({})));
-            ui.close();
-        }
-        if ui.button("Remove Track").clicked() {
-            out.stop = true;
-            out.actions.push(("animation.audio.remove", json!({ "trackId": track.id.0 })));
-            ui.close();
-        }
+        paint_track_toggle_menu_items(ui, track, out);
     });
 }
 

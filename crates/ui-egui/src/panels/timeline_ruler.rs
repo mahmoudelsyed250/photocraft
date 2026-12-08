@@ -8,6 +8,7 @@ use crate::timeline_ui::playhead_color;
 
 pub(crate) const MIN_TIMELINE_PITCH: f32 = 0.002;
 pub(crate) const MAX_TIMELINE_PITCH: f32 = 96.0;
+#[cfg(test)]
 pub(crate) const MAX_STRIP_PITCH: f32 = 48.0;
 pub(crate) const DEFAULT_MIN_LABEL_PX: f32 = 84.0;
 const MAX_RULER_FRAME: usize = 1_000_000;
@@ -131,6 +132,44 @@ pub(crate) fn consume_ctrl_zoom_factor(ui: &egui::Ui, target_rect: Rect) -> Opti
         1.0
     };
     Some((factor, hover))
+}
+
+pub(crate) fn consume_shift_wheel_x(ui: &egui::Ui) -> f32 {
+    ui.input_mut(|i| {
+        let dx = if i.smooth_scroll_delta.x.abs() > 0.01 {
+            i.smooth_scroll_delta.x
+        } else {
+            i.smooth_scroll_delta.y
+        };
+        if dx.abs() > 0.01 {
+            i.events.retain(|ev| !matches!(ev, egui::Event::MouseWheel { .. }));
+            i.smooth_scroll_delta = Vec2::ZERO;
+            dx
+        } else {
+            0.0
+        }
+    })
+}
+
+pub(crate) fn paint_zoom_link_button(ui: &mut egui::Ui, linked: &mut bool) -> egui::Response {
+    let icon = if *linked { "link" } else { "unlink" };
+    let tip = "Sync Zoom & Scroll across Timeline, Audio Studio & Camera Graph (Click to toggle)";
+    let resp = crate::icons::button(ui, icon, 20.0, *linked, tip);
+    if resp.clicked() {
+        *linked = !*linked;
+    }
+    resp
+}
+
+pub(crate) fn clamp_render_scroll_x(shared_scroll_x: f32, max_sx: f32) -> f32 {
+    let sx = if shared_scroll_x.is_finite() { shared_scroll_x.max(0.0) } else { 0.0 };
+    let hi = if max_sx.is_finite() { max_sx.max(0.0) } else { 0.0 };
+    sx.clamp(0.0, hi)
+}
+
+pub(crate) fn scroll_offset_changed_by_user(new_x: f32, applied_x: f32, actual_max_sx: f32) -> bool {
+    let expected = clamp_render_scroll_x(applied_x, actual_max_sx);
+    new_x.is_finite() && (new_x - expected).abs() > 0.5
 }
 
 pub(crate) fn paint_log_zoom_slider(

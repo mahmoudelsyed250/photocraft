@@ -18,7 +18,7 @@ use crate::theme::Tokens;
 pub(crate) const CELL_H: f32 = 38.0;
 pub(crate) const SUBHEADER_H: f32 = 14.0;
 pub(crate) const MIN_CELL_PITCH: f32 = crate::panels::timeline_ruler::MIN_TIMELINE_PITCH;
-pub(crate) const MAX_CELL_PITCH: f32 = crate::panels::timeline_ruler::MAX_STRIP_PITCH;
+pub(crate) const MAX_CELL_PITCH: f32 = crate::panels::timeline_ruler::MAX_TIMELINE_PITCH;
 const DEFAULT_CELL_PITCH: f32 = 18.0;
 const DEFAULT_DOCKED_HEIGHT: f32 = 250.0;
 const DEFAULT_FLOAT_SIZE: [f32; 2] = [820.0, 290.0];
@@ -761,6 +761,12 @@ pub struct TimelineUi {
     /// Shared 2D scroll offset for Multi-Track Stack View.
     #[serde(default, skip)]
     pub stack_scroll: egui::Vec2,
+    /// Synchronize horizontal zoom & scroll across Timeline, Audio Studio, and Camera & Graph.
+    #[serde(default = "default_true")]
+    pub sync_zoom_scroll: bool,
+    /// Shared horizontal scroll offset for Timeline (SingleRow and Stack).
+    #[serde(default, skip)]
+    pub timeline_scroll_x: f32,
     /// Render audio waveform bars inside unified frame cell bodies (0 extra rows).
     #[serde(default = "default_true")]
     pub audio_waveform_in_frames: bool,
@@ -1002,6 +1008,8 @@ impl Default for TimelineUi {
             link_tracks: false,
             popover_frame: None,
             stack_scroll: egui::Vec2::ZERO,
+            sync_zoom_scroll: true,
+            timeline_scroll_x: 0.0,
             audio_waveform_in_frames: true,
             audio_slip_open: false,
             audio_scrub_enabled: true,
@@ -1071,6 +1079,25 @@ impl Default for TimelineUi {
 }
 
 impl TimelineUi {
+    /// Broadcasts a normalized zoom pitch (`MIN_TIMELINE_PITCH..=MAX_TIMELINE_PITCH`) and horizontal
+    /// scroll offset across Timeline, Audio Studio, and Camera & Graph.
+    pub(crate) fn broadcast_zoom_scroll(&mut self, pitch: f32, scroll_x: f32) {
+        let p = crate::panels::timeline_ruler::clamp_pitch_range(
+            pitch,
+            crate::panels::timeline_ruler::MIN_TIMELINE_PITCH,
+            crate::panels::timeline_ruler::MAX_TIMELINE_PITCH,
+            DEFAULT_CELL_PITCH,
+        );
+        let sx = if scroll_x.is_finite() { scroll_x.max(0.0) } else { 0.0 };
+        self.cell_pitch = p;
+        self.audio_studio_pitch = p;
+        self.camera_studio_pitch = p;
+        self.timeline_scroll_x = sx;
+        self.stack_scroll.x = sx;
+        self.audio_studio_scroll.x = sx;
+        self.camera_studio_scroll_x = sx;
+    }
+
     /// Sanitizes `selection` against the current document (Undo, layer delete/reorder, duration shrink)
     /// and keeps the legacy active-layer `selected_frames` / `selection_anchor` mirror in sync.
     pub fn sanitize_and_sync_selection(&mut self, doc: Option<&Document>, active_layer: Option<LayerId>) {
@@ -2019,6 +2046,9 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         crate::panels::timeline_ruler::MAX_TIMELINE_PITCH,
         24.0,
     );
+    let mut sync_zoom_scroll = app.ui.timeline.sync_zoom_scroll;
+    let mut zoom_scroll_changed = false;
+    let mut sync_reenabled = false;
     let cam_state_auto_key = app.ui.timeline.camera_auto_key;
     let cam_state_free_preview = app.ui.timeline.camera_free_preview;
     let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
@@ -2051,12 +2081,20 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             auto_key: cam_state_auto_key,
             free_preview: cam_state_free_preview,
             locks_by_cam: &locks_by_cam,
+            sync_zoom_scroll: &mut sync_zoom_scroll,
+            zoom_scroll_changed: &mut zoom_scroll_changed,
+            sync_reenabled: &mut sync_reenabled,
         };
         crate::panels::timeline_camera_graph::paint_camera_graph_editor(ui, &t, &mut params, &mut selection, &mut cam_ui, &mut res);
     });
 
-    app.ui.timeline.camera_studio_scroll_x = scroll_x;
-    app.ui.timeline.camera_studio_pitch = pitch;
+    app.ui.timeline.sync_zoom_scroll = sync_zoom_scroll;
+    if sync_reenabled || (sync_zoom_scroll && zoom_scroll_changed) {
+        app.ui.timeline.broadcast_zoom_scroll(pitch, scroll_x);
+    } else if !sync_zoom_scroll {
+        app.ui.timeline.camera_studio_scroll_x = scroll_x;
+        app.ui.timeline.camera_studio_pitch = pitch;
+    }
     app.ui.timeline.selection = selection;
     app.ui.timeline.camera_key_anchor = cam_key_anchor;
     app.ui.timeline.camera_graph = cam_graph;
@@ -2631,6 +2669,9 @@ pub(crate) struct StripActions {
     pub(crate) strip_content_x0: Option<f32>,
     pub(crate) hovered_frame: Option<usize>,
     pub(crate) zoom_scroll_applied: bool,
+    pub(crate) scroll_changed_by_user: bool,
+    pub(crate) set_sync_zoom_scroll: Option<bool>,
+    pub(crate) sync_zoom_reenabled: bool,
     pub(crate) set_camera_auto_key: Option<bool>,
     pub(crate) set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     pub(crate) discard_camera_free_preview: bool,
@@ -3504,6 +3545,7 @@ fn unified_frame_strip(
     tl: &photocraft_doc::Timeline,
     v: Option<&VideoData>,
     pitch: &mut f32,
+    timeline_scroll_x: &mut f32,
     selection: &mut TimelineSelection,
     selection_anchor: &mut Option<SelectionAnchor>,
     drag_base: &mut Option<TimelineSelection>,
@@ -3520,12 +3562,18 @@ fn unified_frame_strip(
     let layer_id = app.session.active().and_then(|s| s.active_layer).unwrap_or(LayerId(0));
     *pitch = clamp_pitch(*pitch);
 
-    let scroll_id = egui::Id::unique("tl-single-strip-scroll-x");
-    let prev_sx = ui.ctx().data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+    let filter_tab = app.ui.timeline.filter_tab;
+    let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref()).filter(|a| !a.is_empty());
+    let audio_scroll_len = crate::panels::timeline_audio::audio_scroll_frames(tl.duration.max(len), audio_opt, tl.fps);
+    let est_vis_w = last_strip_rect.map_or_else(|| ui.available_width().max(1.0), |r| r.width().max(1.0));
+    let est_max_sx_before = ((audio_scroll_len as f32 * *pitch) - est_vis_w).max(0.0);
+    let prev_sx = crate::panels::timeline_ruler::clamp_render_scroll_x(*timeline_scroll_x, est_max_sx_before);
     let zoom_sx = if let Some(prev_rect) = *last_strip_rect {
         let (consumed, new_sx) = consume_ctrl_wheel_zoom(ui, prev_rect, pitch, prev_sx, prev_rect.left());
-        if consumed && new_sx.is_some() {
+        if consumed && let Some(sx) = new_sx {
+            *timeline_scroll_x = sx.max(0.0);
             out.zoom_scroll_applied = true;
+            out.scroll_changed_by_user = true;
         }
         new_sx
     } else {
@@ -3534,20 +3582,17 @@ fn unified_frame_strip(
 
     let p = *pitch;
     let has_clip = app.session.frame_clipboard.is_some();
-    let filter_tab = app.ui.timeline.filter_tab;
-    let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref()).filter(|a| !a.is_empty());
-    let audio_scroll_len = crate::panels::timeline_audio::audio_scroll_frames(tl.duration.max(len), audio_opt, tl.fps);
+    let est_max_sx = ((audio_scroll_len as f32 * p) - est_vis_w).max(0.0);
+    let applied_scroll_x = crate::panels::timeline_ruler::clamp_render_scroll_x(zoom_sx.unwrap_or(*timeline_scroll_x), est_max_sx);
 
     let strip_area_h = ui.available_height().max(CELL_H + 14.0);
-    let mut area = egui::ScrollArea::both()
+    let area = egui::ScrollArea::both()
         .id_salt("timeline-strip-scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .auto_shrink([false, false])
         .min_scrolled_height(strip_area_h)
-        .max_height(strip_area_h);
-    if let Some(sx) = zoom_sx {
-        area = area.horizontal_scroll_offset(sx);
-    }
+        .max_height(strip_area_h)
+        .horizontal_scroll_offset(applied_scroll_x);
     let scroll_out = area.show(ui, |ui| {
         let vis = ui.clip_rect();
         *last_strip_rect = Some(vis);
@@ -3731,7 +3776,12 @@ fn unified_frame_strip(
         paint_single_row_audio_slip(ui, &slip_ctx, audio_ui, selection, out);
         clear_selection_on_empty_bottom(ui, vis, selection, selection_anchor, drag_base);
     });
-    ui.ctx().data_mut(|d| d.insert_temp(scroll_id, scroll_out.state.clamped_offset().x));
+    let actual_max_sx = (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
+    let new_x = scroll_out.state.clamped_offset().x;
+    if crate::panels::timeline_ruler::scroll_offset_changed_by_user(new_x, applied_scroll_x, actual_max_sx) {
+        *timeline_scroll_x = new_x.max(0.0);
+        out.scroll_changed_by_user = true;
+    }
 
     let _ = cam_ui;
 }
@@ -3895,6 +3945,7 @@ fn animation_panel(
                 tl,
                 None,
                 pitch,
+                &mut stack_scroll.x,
                 selection,
                 selection_anchor,
                 drag_base,
@@ -3942,6 +3993,7 @@ fn animation_panel(
             tl,
             Some(v),
             pitch,
+            &mut stack_scroll.x,
             selection,
             selection_anchor,
             drag_base,
@@ -4003,6 +4055,9 @@ struct TimelineFrameCollect {
     strip_content_x0: Option<f32>,
     hovered_frame: Option<usize>,
     zoom_scroll_applied: bool,
+    scroll_changed_by_user: bool,
+    set_sync_zoom_scroll: Option<bool>,
+    sync_zoom_reenabled: bool,
     view_mode_change: Option<TimelineViewMode>,
     include_static_toggle: Option<bool>,
     open_popover: Option<Option<usize>>,
@@ -4557,8 +4612,16 @@ fn render_compact_panel_icon_button(
 
 fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) -> Rect {
     let header_resp = ui.horizontal(|ui| {
+        let mut linked = s.app.ui.timeline.sync_zoom_scroll;
+        let was_linked = linked;
+        if crate::panels::timeline_ruler::paint_zoom_link_button(ui, &mut linked).clicked() {
+            s.collected.set_sync_zoom_scroll = Some(linked);
+            if !was_linked && linked {
+                s.collected.sync_zoom_reenabled = true;
+            }
+        }
         ui.label(RichText::new(tl!("Zoom")).small().color(s.t.text_dim));
-        let sw = (ui.available_width() - 200.0).clamp(64.0, 140.0);
+        let sw = (ui.available_width() - 220.0).clamp(64.0, 140.0);
         let z_resp = crate::panels::timeline_ruler::paint_log_zoom_slider(ui, s.pitch, MIN_CELL_PITCH, MAX_CELL_PITCH, Some(sw));
         let _ = z_resp.on_hover_text(format!("Timeline Zoom: {}", crate::panels::timeline_ruler::format_pitch(*s.pitch)));
         ui.label(RichText::new(crate::panels::timeline_ruler::format_pitch(*s.pitch)).small().color(s.t.text_dim).monospace());
@@ -5124,6 +5187,11 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
         collected.scrub_is_drag = strip_out.scrub_is_drag;
     }
     collected.zoom_scroll_applied |= strip_out.zoom_scroll_applied;
+    collected.scroll_changed_by_user |= strip_out.scroll_changed_by_user;
+    if strip_out.set_sync_zoom_scroll.is_some() {
+        collected.set_sync_zoom_scroll = strip_out.set_sync_zoom_scroll;
+    }
+    collected.sync_zoom_reenabled |= strip_out.sync_zoom_reenabled;
     collected.scrub_after_actions |= strip_out.scrub_after_actions;
     collected.open_marker_editor = collected.open_marker_editor.or(strip_out.open_marker_editor);
     collected.actions.extend(strip_out.actions);
@@ -5593,8 +5661,14 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         let span = (b.saturating_sub(a) + 2).max(4) as f32;
         let strip_w = app.ui.timeline.last_strip_rect.map_or(420.0, |r| (r.width() - 160.0).max(160.0));
         let fitted = clamp_pitch(strip_w / span);
-        app.ui.timeline.cell_pitch = fitted;
-        app.ui.timeline.stack_scroll.x = (a as f32 * fitted).max(0.0);
+        let target_sx = (a as f32 * fitted).max(0.0);
+        if app.ui.timeline.sync_zoom_scroll {
+            app.ui.timeline.broadcast_zoom_scroll(fitted, target_sx);
+        } else {
+            app.ui.timeline.cell_pitch = fitted;
+            app.ui.timeline.timeline_scroll_x = target_sx;
+            app.ui.timeline.stack_scroll.x = target_sx;
+        }
     }
     if c.toggle_names_collapsed {
         app.ui.timeline.stack_names_collapsed = !app.ui.timeline.stack_names_collapsed;
@@ -6081,6 +6155,37 @@ pub fn docked_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     render_timeline_panel(app, ui, true);
 }
 
+fn commit_timeline_zoom_scroll(
+    app: &mut PhotocraftApp,
+    tl: &Option<photocraft_doc::Timeline>,
+    pitch: f32,
+    mut stack_scroll: egui::Vec2,
+    collected: &TimelineFrameCollect,
+) {
+    let old_pitch = app.ui.timeline.cell_pitch;
+    let zoom_changed = (pitch - old_pitch).abs() > 1e-4;
+    if !collected.zoom_scroll_applied
+        && zoom_changed
+        && let Some(tl_cur) = tl.as_ref()
+    {
+        stack_scroll.x = (stack_scroll.x + tl_cur.current as f32 * (pitch - old_pitch)).max(0.0);
+    }
+    if let Some(linked) = collected.set_sync_zoom_scroll {
+        app.ui.timeline.sync_zoom_scroll = linked;
+    }
+    app.ui.timeline.stack_scroll.y = stack_scroll.y;
+    let should_broadcast = collected.sync_zoom_reenabled
+        || (app.ui.timeline.sync_zoom_scroll
+            && (zoom_changed || collected.zoom_scroll_applied || collected.scroll_changed_by_user));
+    if should_broadcast {
+        app.ui.timeline.broadcast_zoom_scroll(pitch, stack_scroll.x);
+    } else if !app.ui.timeline.sync_zoom_scroll {
+        app.ui.timeline.cell_pitch = pitch;
+        app.ui.timeline.timeline_scroll_x = stack_scroll.x.max(0.0);
+        app.ui.timeline.stack_scroll.x = stack_scroll.x.max(0.0);
+    }
+}
+
 fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel: bool) {
     if !app.ui.timeline.open || !app.ui.timeline.docked_bottom {
         return;
@@ -6111,6 +6216,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     let mut last_strip_rect = app.ui.timeline.last_strip_rect;
     let mut last_scrolled_frame = app.ui.timeline.last_scrolled_frame;
     let mut stack_scroll = app.ui.timeline.stack_scroll;
+    stack_scroll.x = app.ui.timeline.timeline_scroll_x;
     let mut stack_col = StackColumnState {
         selected_layers: app.ui.timeline.stack_selected_layers.clone(),
         layer_anchor: app.ui.timeline.stack_layer_anchor,
@@ -6198,14 +6304,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
     app.ui.timeline.import_half_scale = seq_opts.half_scale;
     app.ui.timeline.import_linked = seq_opts.linked;
-    let old_pitch = app.ui.timeline.cell_pitch;
-    if !collected.zoom_scroll_applied
-        && (pitch - old_pitch).abs() > 1e-4
-        && let Some(ref tl_cur) = tl
-    {
-        stack_scroll.x = (stack_scroll.x + tl_cur.current as f32 * (pitch - old_pitch)).max(0.0);
-    }
-    app.ui.timeline.cell_pitch = pitch;
+    commit_timeline_zoom_scroll(app, &tl, pitch, stack_scroll, &collected);
     app.ui.timeline.frame_input = frame_input;
     app.ui.timeline.step_input = step_input;
     app.ui.timeline.selection = selection;
@@ -6216,7 +6315,6 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.last_header_rect = last_header_rect;
     app.ui.timeline.last_strip_rect = last_strip_rect;
     app.ui.timeline.last_scrolled_frame = last_scrolled_frame;
-    app.ui.timeline.stack_scroll = stack_scroll;
     app.ui.timeline.stack_selected_layers = stack_col.selected_layers;
     app.ui.timeline.stack_layer_anchor = stack_col.layer_anchor;
     app.ui.timeline.stack_rename = stack_col.rename;
@@ -6321,6 +6419,7 @@ fn render_floating_timeline_window(
     let mut last_strip_rect = app.ui.timeline.last_strip_rect;
     let mut last_scrolled_frame = app.ui.timeline.last_scrolled_frame;
     let mut stack_scroll = app.ui.timeline.stack_scroll;
+    stack_scroll.x = app.ui.timeline.timeline_scroll_x;
     let mut stack_col = StackColumnState {
         selected_layers: app.ui.timeline.stack_selected_layers.clone(),
         layer_anchor: app.ui.timeline.stack_layer_anchor,
@@ -6417,14 +6516,7 @@ fn render_floating_timeline_window(
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
     app.ui.timeline.import_half_scale = seq_opts.half_scale;
     app.ui.timeline.import_linked = seq_opts.linked;
-    let old_pitch = app.ui.timeline.cell_pitch;
-    if !collected.zoom_scroll_applied
-        && (pitch - old_pitch).abs() > 1e-4
-        && let Some(tl_cur) = tl
-    {
-        stack_scroll.x = (stack_scroll.x + tl_cur.current as f32 * (pitch - old_pitch)).max(0.0);
-    }
-    app.ui.timeline.cell_pitch = pitch;
+    commit_timeline_zoom_scroll(app, tl, pitch, stack_scroll, &collected);
     app.ui.timeline.frame_input = frame_input;
     app.ui.timeline.step_input = step_input;
     app.ui.timeline.selection = selection;
@@ -6435,7 +6527,6 @@ fn render_floating_timeline_window(
     app.ui.timeline.last_header_rect = last_header_rect;
     app.ui.timeline.last_strip_rect = last_strip_rect;
     app.ui.timeline.last_scrolled_frame = last_scrolled_frame;
-    app.ui.timeline.stack_scroll = stack_scroll;
     app.ui.timeline.stack_selected_layers = stack_col.selected_layers;
     app.ui.timeline.stack_layer_anchor = stack_col.layer_anchor;
     app.ui.timeline.stack_rename = stack_col.rename;
@@ -8098,5 +8189,63 @@ mod tests {
         h.run_steps(2);
         assert!(h.state().ui.timeline.scene.retime_drawings);
         assert_eq!(h.state().ui.timeline.scene.frames, "12", "suggests proportional frame count");
+    }
+
+    #[test]
+    fn broadcast_zoom_scroll_syncs_and_clamps_across_three_panels() {
+        assert_eq!(MAX_CELL_PITCH, crate::panels::timeline_ruler::MAX_TIMELINE_PITCH);
+        let mut tl_ui = TimelineUi::default();
+        assert!(tl_ui.sync_zoom_scroll);
+
+        tl_ui.broadcast_zoom_scroll(72.5, 420.0);
+        assert_eq!(tl_ui.cell_pitch, 72.5);
+        assert_eq!(tl_ui.audio_studio_pitch, 72.5);
+        assert_eq!(tl_ui.camera_studio_pitch, 72.5);
+        assert_eq!(tl_ui.timeline_scroll_x, 420.0);
+        assert_eq!(tl_ui.stack_scroll.x, 420.0);
+        assert_eq!(tl_ui.audio_studio_scroll.x, 420.0);
+        assert_eq!(tl_ui.camera_studio_scroll_x, 420.0);
+
+        tl_ui.broadcast_zoom_scroll(999.0, -50.0);
+        assert_eq!(tl_ui.cell_pitch, 96.0);
+        assert_eq!(tl_ui.audio_studio_pitch, 96.0);
+        assert_eq!(tl_ui.camera_studio_pitch, 96.0);
+        assert_eq!(tl_ui.timeline_scroll_x, 0.0);
+
+        tl_ui.broadcast_zoom_scroll(0.0001, 150.0);
+        assert_eq!(tl_ui.cell_pitch, 0.002);
+        assert_eq!(tl_ui.audio_studio_pitch, 0.002);
+        assert_eq!(tl_ui.camera_studio_pitch, 0.002);
+        assert_eq!(tl_ui.timeline_scroll_x, 150.0);
+    }
+
+    #[test]
+    fn reenable_sync_from_audio_studio_broadcasts_and_narrow_clamp_preserves_shared_scroll() {
+        let mut tl_ui = TimelineUi {
+            sync_zoom_scroll: false,
+            cell_pitch: 10.0,
+            timeline_scroll_x: 40.0,
+            camera_studio_pitch: 12.0,
+            camera_studio_scroll_x: 80.0,
+            audio_studio_pitch: 48.0,
+            audio_studio_scroll: egui::vec2(640.0, 0.0),
+            ..Default::default()
+        };
+
+        // Re-enabling sync from Audio Studio broadcasts Audio Studio's pitch & scroll to all 3 panels.
+        tl_ui.sync_zoom_scroll = true;
+        tl_ui.broadcast_zoom_scroll(tl_ui.audio_studio_pitch, tl_ui.audio_studio_scroll.x);
+        assert_eq!(tl_ui.cell_pitch, 48.0);
+        assert_eq!(tl_ui.camera_studio_pitch, 48.0);
+        assert_eq!(tl_ui.timeline_scroll_x, 640.0);
+        assert_eq!(tl_ui.camera_studio_scroll_x, 640.0);
+
+        // Local render clamping on a narrower panel (max_sx = 220.0) does not overwrite shared scroll_x
+        // and is not falsely detected as a user scroll change.
+        let render_sx = crate::panels::timeline_ruler::clamp_render_scroll_x(tl_ui.timeline_scroll_x, 220.0);
+        assert_eq!(render_sx, 220.0);
+        assert!(!crate::panels::timeline_ruler::scroll_offset_changed_by_user(220.0, render_sx, 220.0));
+        assert_eq!(tl_ui.timeline_scroll_x, 640.0);
+        assert!(crate::panels::timeline_ruler::scroll_offset_changed_by_user(180.0, render_sx, 220.0));
     }
 }
