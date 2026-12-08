@@ -45,6 +45,11 @@ impl PlaybackCache {
         }
     }
 
+    /// Returns `true` when `key` is already cached without mutating LRU order.
+    pub fn contains(&self, key: PlaybackCacheKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+
     /// Returns cached `(premultiplied_rgba8, opaque)` for `key` if present, refreshing LRU order.
     pub fn get(&mut self, key: PlaybackCacheKey) -> Option<(&[u8], bool)> {
         self.tick = self.tick.saturating_add(1);
@@ -127,6 +132,53 @@ pub(crate) fn color_image_to_premul_rgba8(img: &egui::ColorImage) -> Vec<u8> {
         out.extend_from_slice(&c.to_array());
     }
     out
+}
+
+fn linked_key_mix(doc: &photocraft_doc::Document) -> u64 {
+    if photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+        u64::from(photocraft_engine::linked_seq_cache::preview_divisor()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    } else {
+        0
+    }
+}
+
+fn ink_preview_key_for_doc(doc: &photocraft_doc::Document) -> u64 {
+    if doc.mode == photocraft_color::ColorMode::Multichannel {
+        u64::from(photocraft_compose::multichannel::spot_dot_gain().to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15) | (1 << 62)
+    } else {
+        0
+    }
+}
+
+/// Immediate O(1) check whether `frame` of `doc` is already composited in `app.playback_cache`.
+pub(crate) fn is_frame_in_playback_cache(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document, frame: usize) -> bool {
+    if !doc.has_video_layers() {
+        return false;
+    }
+    let stamp = doc.content_stamp(frame);
+    let linked_mix = linked_key_mix(doc);
+    let (display, cpu_display_key) = super::canvas_display(app, doc, None);
+    if app.gpu.is_some() {
+        let gpu_display_key = display.as_deref().map_or(0, |d| d.texture_key) ^ ink_preview_key_for_doc(doc);
+        let gpu_key = (doc.id, stamp, (gpu_display_key ^ (1u64 << 63)) ^ linked_mix, doc.size.width, doc.size.height);
+        if app.playback_cache.contains(gpu_key) {
+            return true;
+        }
+    }
+    let (w, h) = app
+        .canvases
+        .get(&super::cache_key(doc.id, None))
+        .and_then(|c| c.texture.as_ref())
+        .map(|t| t.size())
+        .map_or_else(
+            || {
+                let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
+                ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1))
+            },
+            |[tw, th]| (tw as u32, th as u32),
+        );
+    let cpu_key = (doc.id, stamp, cpu_display_key ^ linked_mix, w, h);
+    app.playback_cache.contains(cpu_key)
 }
 
 /// Rebuilds an `egui::ColorImage` from raw premultiplied RGBA8 bytes without extra allocation passes.

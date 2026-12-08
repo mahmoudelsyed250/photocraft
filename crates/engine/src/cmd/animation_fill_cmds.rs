@@ -254,8 +254,7 @@ pub(crate) fn auto_line_layer_id(doc: &Document, target_id: LayerId) -> Option<L
 fn surface_of_layer_at(doc: &Document, id: LayerId, frame: usize) -> Option<Surface> {
     let l = doc.layer(id)?;
     if let Some(v) = &l.video {
-        let at = frame.min(v.len().saturating_sub(1));
-        return v.frame(at).cloned();
+        return crate::video_cmds::resolve_video_frame_surface(v, frame, doc.size, doc.pixel_format(), 1, true);
     }
     l.surface().cloned()
 }
@@ -1189,10 +1188,37 @@ struct MultiFramePlan {
 struct MultiFrameComputed {
     from: usize,
     to: usize,
+    is_auto_track: bool,
     updates: Vec<(usize, Surface)>,
     leaked_frames: usize,
     unmatched_frames: usize,
     stopped_at: Option<usize>,
+}
+
+fn range_fill_touched_span(computed: &MultiFrameComputed) -> BTreeSet<usize> {
+    if computed.updates.is_empty() {
+        return BTreeSet::new();
+    }
+    if !computed.is_auto_track {
+        let (lo, hi) = (computed.from.min(computed.to), computed.from.max(computed.to));
+        return (lo..=hi).collect();
+    }
+    let mut span = BTreeSet::new();
+    if computed.stopped_at != Some(computed.from) {
+        if computed.from <= computed.to {
+            let hi = computed.stopped_at.map_or(computed.to, |s| s.saturating_sub(1)).min(computed.to);
+            if computed.from <= hi {
+                span.extend(computed.from..=hi);
+            }
+        } else {
+            let lo = computed.stopped_at.map_or(computed.to, |s| s.saturating_add(1)).max(computed.to);
+            if lo <= computed.from {
+                span.extend(lo..=computed.from);
+            }
+        }
+    }
+    span.extend(computed.updates.iter().map(|&(f, _)| f));
+    span
 }
 
 fn opt_finite_coord(p: &Value, key: &str) -> Option<f64> {
@@ -1361,7 +1387,8 @@ fn execute_multi_frame_plan(cmd: &str, doc: &Document, id: LayerId, plan: &Multi
             predict_seed_at(f, &plan.waypoints, prev_sig.as_ref(), ov)
         };
         let prev_c = prev_sig.as_ref().map(|s| s.centroid);
-        let input = MultiStepInput { frame: f, seed, has_override: ov.is_some() };
+        let wp_exact = plan.auto_track.is_none() && plan.waypoints.binary_search_by_key(&f, |&(wf, _)| wf).is_ok();
+        let input = MultiStepInput { frame: f, seed, has_override: ov.is_some() || wp_exact };
         let step = compute_multi_frame_step(cmd, doc, id, input, &plan.cfg, &mut prev_sig)?;
         if step.leaked || step.unmatched {
             if step.leaked {
@@ -1382,7 +1409,15 @@ fn execute_multi_frame_plan(cmd: &str, doc: &Document, id: LayerId, plan: &Multi
             }
         }
     }
-    Ok(MultiFrameComputed { from: plan.from, to: plan.to, updates, leaked_frames, unmatched_frames, stopped_at })
+    Ok(MultiFrameComputed {
+        from: plan.from,
+        to: plan.to,
+        is_auto_track: plan.auto_track.is_some(),
+        updates,
+        leaked_frames,
+        unmatched_frames,
+        stopped_at,
+    })
 }
 
 fn multi_frame_fill(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1404,7 +1439,12 @@ fn multi_frame_fill(s: &mut Session, p: &Value) -> Result<Value> {
             s.edit("Multi-Frame Range Fill", move |doc, _| {
                 crate::video_cmds::store(doc);
                 let updated_count = computed.updates.len();
+                let fmt = doc.pixel_format();
+                let touched_span = range_fill_touched_span(&computed);
                 if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
+                    if !touched_span.is_empty() {
+                        let _ = crate::video_cmds::unlink_selected_cels(v, &touched_span, false, fmt);
+                    }
                     for (f, surf) in computed.updates {
                         crate::video_cmds::set_frame_surface(v, f, surf);
                     }
@@ -2275,5 +2315,173 @@ mod tests {
         for f in 0..3 {
             assert!(v2.cel_at(f).unwrap().is_empty(), "single undo must restore frame {f} to empty");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn smart_bucket_and_enclose_lineart_respect_linked_sequence_lineart_on_disk() {
+        let dir = std::env::temp_dir().join(format!("photocraft-fill-linked-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a 32x32 PNG containing a closed black box [6..=24] x [6..=24] on transparent background.
+        let mut img_doc = Document::new("", photocraft_geom::Size::new(32, 32), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        let mut l = photocraft_doc::Layer::raster("LineImg", photocraft_color::PixelFormat::RGBA8);
+        if let Some(surf) = l.surface_mut() {
+            for x in 6..=24 {
+                surf.write_pixel(x, 6, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x, 24, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for y in 6..=24 {
+                surf.write_pixel(6, y, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(24, y, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        img_doc.layers.push(l);
+        let png_bytes = photocraft_io::export(&img_doc, "line.png", &Default::default()).unwrap().bytes;
+        std::fs::write(dir.join("line_001.png"), png_bytes).unwrap();
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 2, "fps": 12.0})).unwrap();
+        let color_id = LayerId(s.execute("layer.new.layer", json!({"name": "Color"})).unwrap()["layer"].as_u64().unwrap());
+        let line_id = LayerId(s.execute("layer.new.layer", json!({"name": "LineLinked"})).unwrap()["layer"].as_u64().unwrap());
+
+        let seq = photocraft_doc::LinkedSequence {
+            base_dir: dir.to_string_lossy().into_owned(),
+            files: vec!["line_001.png".into()],
+            center_align: false,
+            scale: 1.0,
+            transform: photocraft_doc::LinkedSequence::IDENTITY_TRANSFORM,
+        };
+        s.edit("Attach Linked Lineart", |doc, _| {
+            let fmt = doc.pixel_format();
+            let v = doc.layer_mut(line_id).unwrap().video.as_mut().unwrap();
+            let mut cel = Cel::blank(fmt);
+            cel.linked_index = Some(0);
+            let cid = v.push_cel(cel);
+            v.exposure[0] = cid;
+            v.exposure[1] = cid;
+            v.linked = Some(std::sync::Arc::new(seq));
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": color_id.0})).unwrap();
+        let smart_res = s
+            .execute(
+                "animation.fill.smart",
+                json!({
+                    "x": 15, "y": 15, "frame": 0,
+                    "color": "#ff3040", "lineSource": "auto", "gapRadius": 0, "areaScale": 0
+                }),
+            )
+            .unwrap();
+        assert_eq!(smart_res["touchedBorder"], false, "linked lineart must block leak");
+        assert!(smart_res["filled"].as_u64().unwrap() > 100);
+
+        let lasso = json!([[3.0, 3.0], [27.0, 3.0], [27.0, 27.0], [3.0, 27.0]]);
+        let enc_res = s
+            .execute(
+                "animation.fill.enclose",
+                json!({
+                    "points": lasso, "mode": "lineart", "lineSource": "auto",
+                    "frame": 1, "color": "#2090ff", "gapRadius": 0, "areaScale": 0
+                }),
+            )
+            .unwrap();
+        assert!(enc_res["filled"].as_u64().unwrap() > 100);
+
+        let mut px = [0.0f32; 4];
+        let cv = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        cv.frame(0).unwrap().read_pixel(15, 15, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "smart bucket interior must be filled");
+        cv.frame(0).unwrap().read_pixel(2, 2, &mut px);
+        assert!(px[3] < 0.05, "smart bucket must not leak outside linked box");
+        cv.frame(1).unwrap().read_pixel(15, 15, &mut px);
+        assert!(px[2] > 0.9 && px[3] > 0.9, "enclose lineart interior must be filled");
+        cv.frame(1).unwrap().read_pixel(2, 2, &mut px);
+        assert!(px[3] < 0.05, "enclose lineart must not leak outside linked box");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_frame_three_waypoints_large_mid_jump_and_external_hold_isolated() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 64, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+        let color_id = LayerId(s.execute("layer.new.layer", json!({"name": "Color"})).unwrap()["layer"].as_u64().unwrap());
+        let line_id = LayerId(s.execute("layer.new.layer", json!({"name": "Line"})).unwrap()["layer"].as_u64().unwrap());
+
+        let draw_box = |x0: i32, y0: i32, size: i32| -> Surface {
+            let mut surf = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            for x in x0..=(x0 + size) {
+                surf.write_pixel(x, y0, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x, y0 + size, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for y in y0..=(y0 + size) {
+                surf.write_pixel(x0, y, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x0 + size, y, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            surf
+        };
+
+        s.edit("Setup 3-Waypoint Jump and External Hold", |doc, _| {
+            let lv = doc.layer_mut(line_id).unwrap().video.as_mut().unwrap();
+            crate::video_cmds::set_frame_surface(lv, 0, draw_box(4, 4, 8));
+            // Large mid-frame jump in position & size so only exact waypoint re-anchoring matches cleanly.
+            crate::video_cmds::set_frame_surface(lv, 1, draw_box(42, 42, 16));
+            crate::video_cmds::set_frame_surface(lv, 2, draw_box(4, 44, 8));
+            crate::video_cmds::set_frame_surface(lv, 3, draw_box(4, 44, 8));
+
+            let cv = doc.layer_mut(color_id).unwrap().video.as_mut().unwrap();
+            let mut held = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            held.write_pixel(1, 1, &[0.1, 0.9, 0.2, 1.0]);
+            crate::video_cmds::set_frame_surface(cv, 2, held);
+            let shared = cv.exposure[2];
+            cv.exposure[3] = shared;
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": color_id.0})).unwrap();
+        let res = s
+            .execute(
+                "animation.fill.multiFrame",
+                json!({
+                    "waypoints": [
+                        { "frame": 0, "x": 8.0, "y": 8.0 },
+                        { "frame": 1, "x": 50.0, "y": 50.0 },
+                        { "frame": 2, "x": 8.0, "y": 48.0 }
+                    ],
+                    "color": "#ff3020",
+                    "gapRadius": 0,
+                    "areaScale": 0
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["updated"], 3);
+        assert_eq!(res["unmatched"], 0);
+
+        let mut px = [0.0f32; 4];
+        let cv = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        cv.frame(0).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "F0 must be filled");
+        cv.frame(1).unwrap().read_pixel(50, 50, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "middle waypoint F1 must re-anchor and fill despite large jump");
+        cv.frame(2).unwrap().read_pixel(8, 48, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "F2 must be filled");
+        cv.frame(3).unwrap().read_pixel(8, 48, &mut px);
+        assert!(px[3] < 0.05, "held frame 3 outside range must be unlinked and untouched");
+        cv.frame(3).unwrap().read_pixel(1, 1, &mut px);
+        assert!(px[1] > 0.8 && px[3] > 0.9, "held frame 3 must retain its original pixel");
+
+        assert!(s.undo());
+        let cv2 = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        assert!(cv2.cel_at(0).unwrap().is_empty());
+        assert!(cv2.cel_at(1).unwrap().is_empty());
+        cv2.frame(2).unwrap().read_pixel(8, 48, &mut px);
+        assert!(px[3] < 0.05, "single undo reverts F2 fill");
     }
 }

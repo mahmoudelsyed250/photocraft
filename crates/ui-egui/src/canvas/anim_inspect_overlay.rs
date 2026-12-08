@@ -87,12 +87,34 @@ fn inspect_cache(ctx: &egui::Context) -> Arc<Mutex<InspectorCache>> {
     ctx.data_mut(|d| Arc::clone(d.get_temp_mut_or_default::<Arc<Mutex<InspectorCache>>>(id)))
 }
 
-fn layer_surface_at(layer: &Layer, frame: usize) -> Option<&photocraft_raster::Surface> {
+fn layer_surface_at<'a>(
+    doc: &Document,
+    layer: &'a Layer,
+    frame: usize,
+    blocking_linked: bool,
+) -> Option<std::borrow::Cow<'a, photocraft_raster::Surface>> {
     if let Some(v) = &layer.video {
+        if v.is_empty() {
+            return None;
+        }
         let at = frame.min(v.len().saturating_sub(1));
-        return v.frame(at);
+        let is_linked = v.linked.is_some()
+            && v.cel_at(at).and_then(|cid| v.cel(cid)).is_some_and(|c| c.linked_index.is_some());
+        if is_linked {
+            let div = if blocking_linked { 1 } else { photocraft_engine::linked_seq_cache::preview_divisor() };
+            return photocraft_engine::video_cmds::resolve_video_frame_surface(
+                v,
+                frame,
+                doc.size,
+                doc.pixel_format(),
+                div,
+                blocking_linked,
+            )
+            .map(std::borrow::Cow::Owned);
+        }
+        return v.frame(at).map(std::borrow::Cow::Borrowed);
     }
-    layer.surface()
+    layer.surface().map(std::borrow::Cow::Borrowed)
 }
 
 fn active_doc_frame(doc: &Document) -> usize {
@@ -131,7 +153,7 @@ fn inspect_fingerprint(doc: &Document, mode: CanvasInspectorMode, frame: usize, 
         if mode == CanvasInspectorMode::BlackLight && Some(l.id) != active_id && Some(l.id) != line_id {
             continue;
         }
-        let fp = layer_surface_at(l, frame).map_or(0, crate::surface_fingerprint);
+        let fp = layer_surface_at(doc, l, frame, false).as_deref().map_or(0, crate::surface_fingerprint);
         h = h.rotate_left(7) ^ l.id.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ fp;
     }
     h
@@ -158,12 +180,12 @@ fn build_silhouette_image(doc: &Document, frame: usize, bounds: DRect, sensitivi
     } else {
         (w as usize, h as usize)
     };
-    let mut surfaces: Vec<(&photocraft_raster::Surface, photocraft_doc::PixelFormat, usize)> = Vec::new();
+    let mut surfaces: Vec<(std::borrow::Cow<'_, photocraft_raster::Surface>, photocraft_doc::PixelFormat, usize)> = Vec::new();
     for (_, _, l) in doc.walk() {
         if !l.visible || l.is_group() || l.opacity <= 0.01 || doc.is_background(l.id) {
             continue;
         }
-        if let Some(s) = layer_surface_at(l, frame) {
+        if let Some(s) = layer_surface_at(doc, l, frame, false) {
             let fmt = s.format();
             if fmt.channels() > 0 {
                 surfaces.push((s, fmt, fmt.channels()));
@@ -186,10 +208,10 @@ fn build_silhouette_image(doc: &Document, frame: usize, bounds: DRect, sensitivi
             let dx = (((tx as f32 + 0.5) * sx_scale).floor() as i32).clamp(0, max_x);
             let x = bounds.x0.saturating_add(dx);
             let mut hit = false;
-            for &(s, fmt, ch) in &surfaces {
-                let slice = &mut sample[..ch.min(8)];
+            for (s, fmt, ch) in &surfaces {
+                let slice = &mut sample[..(*ch).min(8)];
                 s.read_pixel(x, y, slice);
-                let rgba = photocraft_raster::to_rgba(&fmt, slice);
+                let rgba = photocraft_raster::to_rgba(fmt, slice);
                 if !is_paper_pixel(rgba, alpha_thresh, paper_luma_thresh) {
                     hit = true;
                     break;
@@ -206,19 +228,22 @@ fn resolve_black_light_surfaces(
     frame: usize,
     active_id: Option<LayerId>,
     line_id: Option<LayerId>,
-) -> Option<(&photocraft_raster::Surface, Option<&photocraft_raster::Surface>)> {
+) -> Option<(
+    std::borrow::Cow<'_, photocraft_raster::Surface>,
+    Option<std::borrow::Cow<'_, photocraft_raster::Surface>>,
+)> {
     let active_non_bg = active_id.filter(|&id| !doc.is_background(id));
     let line_non_bg = line_id.filter(|&id| !doc.is_background(id));
-    if let Some(ls) = line_non_bg.and_then(|id| doc.layer(id)).and_then(|l| layer_surface_at(l, frame)) {
+    if let Some(ls) = line_non_bg.and_then(|id| doc.layer(id)).and_then(|l| layer_surface_at(doc, l, frame, false)) {
         let cs = active_non_bg
             .filter(|&aid| Some(aid) != line_non_bg)
             .and_then(|id| doc.layer(id))
-            .and_then(|l| layer_surface_at(l, frame));
+            .and_then(|l| layer_surface_at(doc, l, frame, false));
         return Some((ls, cs));
     }
     active_non_bg
         .and_then(|id| doc.layer(id))
-        .and_then(|l| layer_surface_at(l, frame))
+        .and_then(|l| layer_surface_at(doc, l, frame, false))
         .map(|ls| (ls, None))
 }
 
@@ -288,7 +313,7 @@ fn build_black_light_image(
     }
     let (line_surface, color_surface) = resolve_black_light_surfaces(doc, frame, active_id, line_id)?;
     let (alpha_thresh, paper_luma_thresh, min_gap_px) = inspector_thresholds(sensitivity);
-    let gaps = detect_unfilled_gaps_with_threshold(color_surface, line_surface, bounds, alpha_thresh, paper_luma_thresh, min_gap_px);
+    let gaps = detect_unfilled_gaps_with_threshold(color_surface.as_deref(), line_surface.as_ref(), bounds, alpha_thresh, paper_luma_thresh, min_gap_px);
     if gaps.len() != w * h {
         return None;
     }
@@ -327,7 +352,9 @@ fn build_black_light_downsampled(
 
     let l_fmt = line_surface.format();
     let lch = l_fmt.channels().clamp(1, 8);
-    let color_paper = color_surface.is_some_and(|cs| color_surface_has_white_paper(cs, bounds, tw, th, alpha_thresh, paper_luma_thresh));
+    let color_paper = color_surface
+        .as_deref()
+        .is_some_and(|cs| color_surface_has_white_paper(cs, bounds, tw, th, alpha_thresh, paper_luma_thresh));
     let mut ls_buf = [0.0f32; 8];
     let mut cs_buf = [0.0f32; 8];
     let mut solid = Vec::with_capacity(tw * th);
@@ -336,9 +363,9 @@ fn build_black_light_downsampled(
         let y = bounds.y0.saturating_add(((ty as f32 + 0.5) * h as f32 / th as f32) as i32);
         for tx in 0..tw {
             let x = bounds.x0.saturating_add(((tx as f32 + 0.5) * w as f32 / tw as f32) as i32);
-            let lp = sample_rgba_at(line_surface, &l_fmt, lch, x, y, &mut ls_buf);
+            let lp = sample_rgba_at(line_surface.as_ref(), &l_fmt, lch, x, y, &mut ls_buf);
             let mut is_solid = !is_paper_pixel(lp, alpha_thresh, paper_luma_thresh);
-            if !is_solid && let Some(cs) = color_surface {
+            if !is_solid && let Some(cs) = color_surface.as_deref() {
                 let c_fmt = cs.format();
                 let cch = c_fmt.channels().clamp(1, 8);
                 let cp = sample_rgba_at(cs, &c_fmt, cch, x, y, &mut cs_buf);
@@ -1010,22 +1037,23 @@ struct PreviewBarrierReq {
 }
 
 fn resolve_preview_barrier(doc: &Document, req: PreviewBarrierReq) -> Option<Vec<bool>> {
-    let cur_surf = doc.layer(req.active_id).and_then(|l| layer_surface_at(l, req.frame))?;
+    let cur_surf = doc.layer(req.active_id).and_then(|l| layer_surface_at(doc, l, req.frame, true))?;
     let cx = req.seed[0].clamp(req.bounds.x0, req.bounds.x1 - 1);
     let cy = req.seed[1].clamp(req.bounds.y0, req.bounds.y1 - 1);
     let seed_idx = ((cy - req.bounds.y0) as usize) * (req.bounds.width() as usize) + ((cx - req.bounds.x0) as usize);
     match req.source {
-        FillLineSource::CurrentLayer => Some(same_color_barrier(cur_surf, req.bounds, seed_idx, req.opts.tolerance)),
+        FillLineSource::CurrentLayer => Some(same_color_barrier(cur_surf.as_ref(), req.bounds, seed_idx, req.opts.tolerance)),
         FillLineSource::AllVisible => {
-            let mut barrier = same_color_barrier(cur_surf, req.bounds, seed_idx, req.opts.tolerance);
-            let other: Vec<&photocraft_raster::Surface> = doc
+            let mut barrier = same_color_barrier(cur_surf.as_ref(), req.bounds, seed_idx, req.opts.tolerance);
+            let other: Vec<std::borrow::Cow<'_, photocraft_raster::Surface>> = doc
                 .walk()
                 .into_iter()
                 .filter(|(_, _, l)| l.visible && !l.is_group() && !doc.is_background(l.id) && l.id != req.active_id)
-                .filter_map(|(_, _, l)| layer_surface_at(l, req.frame))
+                .filter_map(|(_, _, l)| layer_surface_at(doc, l, req.frame, true))
                 .collect();
             if !other.is_empty() {
-                let extra = combined_line_barrier(&other, req.bounds, req.opts.line_alpha_threshold);
+                let other_refs: Vec<&photocraft_raster::Surface> = other.iter().map(std::borrow::Cow::as_ref).collect();
+                let extra = combined_line_barrier(&other_refs, req.bounds, req.opts.line_alpha_threshold);
                 for (dst, src) in barrier.iter_mut().zip(extra) {
                     *dst |= src;
                 }
@@ -1034,8 +1062,8 @@ fn resolve_preview_barrier(doc: &Document, req: PreviewBarrierReq) -> Option<Vec
         }
         FillLineSource::RefLayer => {
             let lid = req.req_line.map(LayerId)?;
-            let surf = doc.layer(lid).and_then(|l| layer_surface_at(l, req.frame))?;
-            Some(combined_line_barrier(&[surf], req.bounds, req.opts.line_alpha_threshold))
+            let surf = doc.layer(lid).and_then(|l| layer_surface_at(doc, l, req.frame, true))?;
+            Some(combined_line_barrier(&[surf.as_ref()], req.bounds, req.opts.line_alpha_threshold))
         }
     }
 }
@@ -1204,8 +1232,20 @@ fn handle_range_fill_input(app: &mut PhotocraftApp, response: &egui::Response, x
         ac.range_overrides.remove(&frame);
         sync_range_endpoints(ac);
         ac.range_preview = None;
-        if was_previewing && ac.range_waypoints.len() >= 2 {
-            recompute_range_preview(app);
+        let wp_count = ac.range_waypoints.len();
+        let span = ac
+            .range_waypoints
+            .keys()
+            .next()
+            .zip(ac.range_waypoints.keys().next_back())
+            .map_or(0, |(&f0, &f1)| f1.saturating_sub(f0).saturating_add(1));
+        if was_previewing && wp_count >= 2 {
+            if span <= 30 {
+                recompute_range_preview(app);
+            } else {
+                app.ui.status = tl!("Waypoint added - click Preview Range to refresh (>30 frames).").to_string();
+                app.ui.status_error = false;
+            }
         }
         return true;
     }
@@ -1302,23 +1342,23 @@ fn resolve_gap_preview_surfaces(
     source: FillLineSource,
     active_id: Option<LayerId>,
     ref_id: Option<u64>,
-) -> Vec<&photocraft_raster::Surface> {
+) -> Vec<std::borrow::Cow<'_, photocraft_raster::Surface>> {
     match source {
         FillLineSource::CurrentLayer => active_id
             .and_then(|id| doc.layer(id))
-            .and_then(|l| layer_surface_at(l, frame))
+            .and_then(|l| layer_surface_at(doc, l, frame, false))
             .into_iter()
             .collect(),
         FillLineSource::AllVisible => doc
             .walk()
             .into_iter()
             .filter(|(_, _, l)| l.visible && !l.is_group() && !doc.is_background(l.id))
-            .filter_map(|(_, _, l)| layer_surface_at(l, frame))
+            .filter_map(|(_, _, l)| layer_surface_at(doc, l, frame, false))
             .collect(),
         FillLineSource::RefLayer => ref_id
             .map(LayerId)
             .and_then(|id| doc.layer(id))
-            .and_then(|l| layer_surface_at(l, frame))
+            .and_then(|l| layer_surface_at(doc, l, frame, false))
             .into_iter()
             .collect(),
     }
@@ -1339,8 +1379,9 @@ fn paint_gap_preview_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &
     if surfaces.is_empty() {
         return;
     }
+    let refs: Vec<&photocraft_raster::Surface> = surfaces.iter().map(std::borrow::Cow::as_ref).collect();
     let mut fp = 0x9e37_79b9_7f4a_7c15u64;
-    for &s in &surfaces {
+    for &s in &refs {
         fp = fp.rotate_left(7) ^ crate::surface_fingerprint(s);
     }
     let key = GapPreviewKey {
@@ -1355,7 +1396,7 @@ fn paint_gap_preview_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &
     let cache = gap_preview_cache(painter.ctx());
     let bridges = cache.lock().unwrap_or_else(PoisonError::into_inner).get_or_compute(key, || {
         let opts = SmartFillOptions { gap_radius: u32::from(ac.gap_radius), ..Default::default() };
-        detect_endpoint_bridges(&surfaces, bounds, opts)
+        detect_endpoint_bridges(&refs, bounds, opts)
     });
     for b in bridges {
         let p0 = xf.to_screen(b.a[0] as f32 + 0.5, b.a[1] as f32 + 0.5);

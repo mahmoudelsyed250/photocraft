@@ -199,7 +199,9 @@ pub fn resolve_video_frame_surface(
         if blocking {
             return crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, doc_size, target_fmt, 1, true).ok();
         }
-        crate::linked_seq_cache::request_frame(std::sync::Arc::clone(seq), idx, doc_size, target_fmt, eff_div);
+        if !crate::linked_seq_cache::async_decode_suppressed() {
+            crate::linked_seq_cache::request_frame(std::sync::Arc::clone(seq), idx, doc_size, target_fmt, eff_div);
+        }
         return None;
     }
     Some(cel.surface.clone())

@@ -6570,6 +6570,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     photocraft_engine::linked_seq_cache::set_playback_active(app.ui.timeline.playing);
     if app.ui.timeline.playing {
         tick_playback(app, ctx);
+    } else {
+        photocraft_engine::linked_seq_cache::set_suppress_async_decode(false);
     }
     poll_linked_sequence_updates(app, ctx);
     if any_studio_open {
@@ -6606,75 +6608,103 @@ fn poll_linked_sequence_updates(app: &mut PhotocraftApp, ctx: &egui::Context) {
 fn maybe_prefetch_upcoming_frames(_app: &mut PhotocraftApp) {}
 
 #[cfg(not(target_arch = "wasm32"))]
-fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
-    let Some(st) = app.session.active() else { return };
-    if !photocraft_engine::video_cmds::doc_has_linked_video(&st.doc) {
+struct LinkedPrefetchCtx<'a> {
+    app: &'a PhotocraftApp,
+    doc: &'a Document,
+    tl: &'a photocraft_doc::Timeline,
+    target_fmt: photocraft_color::PixelFormat,
+    div: u8,
+    playing: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prefetch_linked_layer(ctx: &LinkedPrefetchCtx<'_>, layer: &photocraft_doc::Layer) {
+    let Some(v) = &layer.video else { return };
+    let Some(seq) = &v.linked else { return };
+    if !layer.visible || v.is_empty() {
         return;
     }
-    let Some(tl) = &st.doc.timeline else { return };
+    let start = ctx.tl.work_start.min(ctx.tl.duration.saturating_sub(1));
+    let end = ctx.tl.work_end.clamp(start + 1, ctx.tl.duration);
+    let work_len = (end - start).max(1);
+    let offsets: &[isize] = if ctx.playing { &[1, 2, 3, 4, 5, 6] } else { &[1, -1, 2, -2, 3, 4] };
+
+    let cur = ctx.tl.current.min(v.len().saturating_sub(1));
+    let raw_primary = v.cel_at(cur).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index);
+    let mut seen = BTreeSet::new();
+    if let Some(p) = raw_primary {
+        seen.insert(p);
+    }
+    let primary = if ctx.playing && crate::canvas::playback_cache::is_frame_in_playback_cache(ctx.app, ctx.doc, ctx.tl.current) {
+        None
+    } else {
+        raw_primary
+    };
+    let mut lookahead = Vec::with_capacity(offsets.len());
+    for &off in offsets {
+        let target_f = if ctx.playing {
+            let step = usize::try_from(off).unwrap_or(0);
+            let f_work = start + ((ctx.tl.current.saturating_sub(start) + step) % work_len);
+            if f_work >= v.len() {
+                continue;
+            }
+            f_work
+        } else {
+            let next = ctx.tl.current as isize + off;
+            let Some(next_u) = usize::try_from(next).ok().filter(|&u| u < v.len()) else {
+                continue;
+            };
+            next_u
+        };
+        if ctx.playing && crate::canvas::playback_cache::is_frame_in_playback_cache(ctx.app, ctx.doc, target_f) {
+            continue;
+        }
+        if let Some(idx) = v.cel_at(target_f).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+            && seen.insert(idx)
+        {
+            lookahead.push(idx);
+        }
+    }
+    if primary.is_none() && lookahead.is_empty() {
+        return;
+    }
+    photocraft_engine::linked_seq_cache::request_lookahead(
+        std::sync::Arc::clone(seq),
+        primary,
+        lookahead,
+        ctx.doc.size,
+        ctx.target_fmt,
+        ctx.div,
+        ctx.playing,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
+    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return };
+    if !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
+        return;
+    }
+    let Some(tl) = &doc.timeline else { return };
     let playing = app.ui.timeline.playing;
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let key = (st.doc.id, tl.current, playing, div);
+    let key = (doc.id, tl.current, playing, div);
     if app.ui.timeline.last_linked_prefetch_key == Some(key) {
         return;
     }
     app.ui.timeline.last_linked_prefetch_key = Some(key);
 
-    let f = st.doc.pixel_format();
-    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
-    let doc_size = st.doc.size;
-    let start = tl.work_start.min(tl.duration.saturating_sub(1));
-    let end = tl.work_end.clamp(start + 1, tl.duration);
-    let work_len = (end - start).max(1);
-    let offsets: &[isize] = if playing {
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
-    } else {
-        &[1, -1, 2, -2, 3, 4]
+    let f = doc.pixel_format();
+    let ctx = LinkedPrefetchCtx {
+        app,
+        doc: &doc,
+        tl,
+        target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
+        div,
+        playing,
     };
-
-    for (_, _, layer) in st.doc.walk() {
-        let Some(v) = &layer.video else { continue };
-        let Some(seq) = &v.linked else { continue };
-        if !layer.visible || v.is_empty() {
-            continue;
-        }
-        let cur = tl.current.min(v.len().saturating_sub(1));
-        let primary = v.cel_at(cur).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index);
-        let mut seen = BTreeSet::new();
-        if let Some(p) = primary {
-            seen.insert(p);
-        }
-        let mut lookahead = Vec::with_capacity(offsets.len());
-        for &off in offsets {
-            let target_f = if playing {
-                let step = usize::try_from(off).unwrap_or(0);
-                let f_work = start + ((tl.current.saturating_sub(start) + step) % work_len);
-                if f_work >= v.len() {
-                    continue;
-                }
-                f_work
-            } else {
-                let next = tl.current as isize + off;
-                let Some(next_u) = usize::try_from(next).ok().filter(|&u| u < v.len()) else {
-                    continue;
-                };
-                next_u
-            };
-            if let Some(idx) = v.cel_at(target_f).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-                && seen.insert(idx)
-            {
-                lookahead.push(idx);
-            }
-        }
-        photocraft_engine::linked_seq_cache::request_lookahead(
-            std::sync::Arc::clone(seq),
-            primary,
-            lookahead,
-            doc_size,
-            target_fmt,
-            div,
-            playing,
-        );
+    for (_, _, layer) in doc.walk() {
+        prefetch_linked_layer(&ctx, layer);
     }
 }
 
@@ -6771,6 +6801,20 @@ fn maybe_prefetch_upcoming_frames(app: &mut PhotocraftApp) {
     slot.1.notify_one();
 }
 
+fn set_frame_during_playback(app: &mut PhotocraftApp, next_frame: usize) {
+    let cached = app
+        .session
+        .active()
+        .is_some_and(|st| crate::canvas::playback_cache::is_frame_in_playback_cache(app, &st.doc, next_frame));
+    if cached {
+        photocraft_engine::linked_seq_cache::set_suppress_async_decode(true);
+    }
+    let _ = app.run("timeline.setFrame", json!({ "frame": next_frame as u64 }));
+    if cached {
+        photocraft_engine::linked_seq_cache::set_suppress_async_decode(false);
+    }
+}
+
 fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timeline, now: f64) -> bool {
     use crate::panels::timeline_audio::PlaybackClockSample;
 
@@ -6791,14 +6835,14 @@ fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timel
                     app.audio_player.play_loop(&audio, t, start, end, speed);
                 }
                 if start != t.current {
-                    let _ = app.run("timeline.setFrame", json!({ "frame": start as u64 }));
+                    set_frame_during_playback(app, start);
                 }
             } else {
                 let abs_frame = (timeline_sec * fps + 1e-6).floor().max(0.0) as usize;
                 let next = start + (abs_frame.saturating_sub(start) % work_len);
                 app.ui.timeline.last_time = now;
                 if next != t.current {
-                    let _ = app.run("timeline.setFrame", json!({ "frame": next as u64 }));
+                    set_frame_during_playback(app, next);
                 }
             }
             true
@@ -6814,6 +6858,7 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .and_then(|d| d.doc.timeline.clone().map(|t| (t, d.doc.audio.as_ref().is_some_and(|a| !a.is_empty()))))
     else {
         app.ui.timeline.playing = false;
+        photocraft_engine::linked_seq_cache::set_suppress_async_decode(false);
         app.audio_player.stop();
         return;
     };
@@ -6846,7 +6891,7 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
             }
         }
         if next != t.current {
-            let _ = app.run("timeline.setFrame", json!({ "frame": next as u64 }));
+            set_frame_during_playback(app, next);
         }
     }
     ctx.request_repaint();

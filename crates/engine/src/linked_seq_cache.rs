@@ -66,6 +66,26 @@ impl PreviewQuality {
 
 static PREVIEW_DIVISOR: AtomicU8 = AtomicU8::new(1);
 static PLAYBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_ASYNC_DECODE: AtomicBool = AtomicBool::new(false);
+
+const MAX_LOOKAHEAD_PLAYING: usize = 6;
+const MAX_LOOKAHEAD_IDLE: usize = 8;
+
+/// Suppresses enqueueing background async decodes when the target frame is already cached in `PlaybackCache`.
+pub fn set_suppress_async_decode(suppress: bool) {
+    SUPPRESS_ASYNC_DECODE.store(suppress, Ordering::Release);
+}
+
+/// Returns `true` when async background decode enqueueing is currently suppressed.
+pub fn async_decode_suppressed() -> bool {
+    SUPPRESS_ASYNC_DECODE.load(Ordering::Acquire)
+}
+
+fn cap_lookahead(mut indices: Vec<u32>, playing: bool) -> Vec<u32> {
+    let limit = if playing { MAX_LOOKAHEAD_PLAYING } else { MAX_LOOKAHEAD_IDLE };
+    indices.truncate(limit);
+    indices
+}
 
 type RepaintCb = Arc<dyn Fn() + Send + Sync>;
 
@@ -635,6 +655,230 @@ struct FastPlacement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct SrcBuf<'a> {
+    data: &'a [u8],
+    w: i32,
+    h: i32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct AffineInv {
+    inv_a: f64,
+    inv_b: f64,
+    inv_c: f64,
+    inv_d: f64,
+    inv_e: f64,
+    inv_f: f64,
+    inv_a_fp: i64,
+    inv_b_fp: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_warp_dst_rect(sw: u32, sh: u32, affine: [f64; 6], doc_size: Size) -> Option<Rect> {
+    let [a, b, c, d, e, f] = affine;
+    let w = f64::from(sw);
+    let h = f64::from(sh);
+    let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+    if !corners.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let min_x = corners.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor() - 1.0;
+    let min_y = corners.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor() - 1.0;
+    let max_x = corners.iter().map(|p| p.0).fold(f64::MIN, f64::max).ceil() + 1.0;
+    let max_y = corners.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil() + 1.0;
+    let lim = 1_048_576.0f64;
+    let x0 = min_x.clamp(-lim, lim) as i32;
+    let y0 = min_y.clamp(-lim, lim) as i32;
+    let x1 = max_x.clamp(-lim, lim) as i32;
+    let y1 = max_y.clamp(-lim, lim) as i32;
+    Some(Rect::new(x0, y0, x1, y1).intersect(&Rect::from_size(doc_size)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn invert_affine_for_warp(affine: [f64; 6]) -> Option<AffineInv> {
+    if !affine.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [a, b, c, d, e, f] = affine;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_a = d / det;
+    let inv_c = -c / det;
+    let inv_b = -b / det;
+    let inv_d = a / det;
+    let inv_e = -(inv_a * e + inv_c * f);
+    let inv_f = -(inv_b * e + inv_d * f);
+    if [inv_a, inv_b, inv_c, inv_d, inv_e, inv_f].iter().any(|v| !v.is_finite() || v.abs() > 1e7) {
+        return None;
+    }
+    Some(AffineInv {
+        inv_a,
+        inv_b,
+        inv_c,
+        inv_d,
+        inv_e,
+        inv_f,
+        inv_a_fp: (inv_a * 65536.0).round() as i64,
+        inv_b_fp: (inv_b * 65536.0).round() as i64,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn sample_rgba_or_zero(src: SrcBuf<'_>, x: i32, y: i32) -> [u8; 4] {
+    if x < 0 || y < 0 || x >= src.w || y >= src.h {
+        return [0, 0, 0, 0];
+    }
+    let off = (y as usize * src.w as usize + x as usize) * 4;
+    match src.data.get(off..off + 4) {
+        Some(&[r, g, b, a]) => [r, g, b, a],
+        _ => [0, 0, 0, 0],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn blend_bilinear_rgba8(p00: [u8; 4], p01: [u8; 4], p10: [u8; 4], p11: [u8; 4], fx: u64, fy: u64) -> [u8; 4] {
+    let wx0 = 65536 - fx;
+    let wy0 = 65536 - fy;
+    let w00 = wx0 * wy0;
+    let w01 = fx * wy0;
+    let w10 = wx0 * fy;
+    let w11 = fx * fy;
+    if p00[3] == 255 && p01[3] == 255 && p10[3] == 255 && p11[3] == 255 {
+        let ch = |c: usize| -> u8 {
+            let sum = u64::from(p00[c]) * w00 + u64::from(p01[c]) * w01 + u64::from(p10[c]) * w10 + u64::from(p11[c]) * w11;
+            ((sum + (1u64 << 31)) >> 32).min(255) as u8
+        };
+        return [ch(0), ch(1), ch(2), 255];
+    }
+    let a00 = u64::from(p00[3]) * w00;
+    let a01 = u64::from(p01[3]) * w01;
+    let a10 = u64::from(p10[3]) * w10;
+    let a11 = u64::from(p11[3]) * w11;
+    let a_sum = a00 + a01 + a10 + a11;
+    let a_out = ((a_sum + (1u64 << 31)) >> 32).min(255) as u8;
+    if a_out == 0 || a_sum == 0 {
+        return [0, 0, 0, 0];
+    }
+    let ch = |c: usize| -> u8 {
+        let pm = u64::from(p00[c]) * a00 + u64::from(p01[c]) * a01 + u64::from(p10[c]) * a10 + u64::from(p11[c]) * a11;
+        ((pm + (a_sum >> 1)) / a_sum).min(255) as u8
+    };
+    [ch(0), ch(1), ch(2), a_out]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn warp_row_nearest(src: SrcBuf<'_>, dst_row: &mut [u8], sx0: i64, sy0: i64, inv: &AffineInv) {
+    let mut sx = sx0;
+    let mut sy = sy0;
+    for px in dst_row.as_chunks_mut::<4>().0 {
+        let ix = (sx >> 16) as i32;
+        let iy = (sy >> 16) as i32;
+        if (0..src.w).contains(&ix) && (0..src.h).contains(&iy) {
+            let off = (iy as usize * src.w as usize + ix as usize) * 4;
+            if let Some(s) = src.data.get(off..off + 4) {
+                px.copy_from_slice(s);
+            }
+        }
+        sx += inv.inv_a_fp;
+        sy += inv.inv_b_fp;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn warp_row_bilinear(src: SrcBuf<'_>, dst_row: &mut [u8], sx0: i64, sy0: i64, inv: &AffineInv) {
+    let mut sx = sx0;
+    let mut sy = sy0;
+    let stride = src.w as usize * 4;
+    for px in dst_row.as_chunks_mut::<4>().0 {
+        let ix = (sx >> 16) as i32;
+        let iy = (sy >> 16) as i32;
+        if ix >= -1 && iy >= -1 && ix < src.w && iy < src.h {
+            let fx = (sx & 0xFFFF) as u64;
+            let fy = (sy & 0xFFFF) as u64;
+            let (p00, p01, p10, p11) = if ix >= 0 && ix + 1 < src.w && iy >= 0 && iy + 1 < src.h {
+                let off0 = iy as usize * stride + ix as usize * 4;
+                let off1 = off0 + stride;
+                (
+                    [src.data[off0], src.data[off0 + 1], src.data[off0 + 2], src.data[off0 + 3]],
+                    [src.data[off0 + 4], src.data[off0 + 5], src.data[off0 + 6], src.data[off0 + 7]],
+                    [src.data[off1], src.data[off1 + 1], src.data[off1 + 2], src.data[off1 + 3]],
+                    [src.data[off1 + 4], src.data[off1 + 5], src.data[off1 + 6], src.data[off1 + 7]],
+                )
+            } else {
+                (
+                    sample_rgba_or_zero(src, ix, iy),
+                    sample_rgba_or_zero(src, ix + 1, iy),
+                    sample_rgba_or_zero(src, ix, iy + 1),
+                    sample_rgba_or_zero(src, ix + 1, iy + 1),
+                )
+            };
+            px.copy_from_slice(&blend_bilinear_rgba8(p00, p01, p10, p11, fx, fy));
+        }
+        sx += inv.inv_a_fp;
+        sy += inv.inv_b_fp;
+    }
+}
+
+/// Direct flat-buffer RGBA8 affine warp (16.16 fixed-point bilinear or nearest) clipped to `doc_size`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn warp_flat_rgba8_affine(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    affine: [f64; 6],
+    doc_size: Size,
+    nearest: bool,
+) -> Option<Surface> {
+    if sw == 0 || sh == 0 || doc_size.width == 0 || doc_size.height == 0 {
+        return Some(Surface::new(PixelFormat::RGBA8));
+    }
+    let sw_i = i32::try_from(sw).ok()?;
+    let sh_i = i32::try_from(sh).ok()?;
+    let expected = (sw as usize).checked_mul(sh as usize)?.checked_mul(4)?;
+    if src.len() < expected {
+        return None;
+    }
+    let dst_rect = compute_warp_dst_rect(sw, sh, affine, doc_size)?;
+    if dst_rect.is_empty() {
+        return Some(Surface::new(PixelFormat::RGBA8));
+    }
+    let dst_w = dst_rect.width() as usize;
+    let dst_h = dst_rect.height() as usize;
+    if (dst_w as u64).saturating_mul(dst_h as u64) > photocraft_compose::MAX_RENDER_PIXELS {
+        return None;
+    }
+    let inv = invert_affine_for_warp(affine)?;
+    let out_len = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    let row_bytes = dst_w * 4;
+    let src_buf = SrcBuf { data: &src[..expected], w: sw_i, h: sh_i };
+    let bias = if nearest { 0.0 } else { -0.5 };
+    let xd = f64::from(dst_rect.x0) + 0.5;
+    for (ry, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+        let yd = f64::from(dst_rect.y0) + ry as f64 + 0.5;
+        let u0 = inv.inv_a * xd + inv.inv_c * yd + inv.inv_e + bias;
+        let v0 = inv.inv_b * xd + inv.inv_d * yd + inv.inv_f + bias;
+        if !u0.is_finite() || !v0.is_finite() || u0.abs() > 1e8 || v0.abs() > 1e8 {
+            return None;
+        }
+        let sx0 = (u0 * 65536.0).round() as i64;
+        let sy0 = (v0 * 65536.0).round() as i64;
+        if nearest {
+            warp_row_nearest(src_buf, dst_row, sx0, sy0, &inv);
+        } else {
+            warp_row_bilinear(src_buf, dst_row, sx0, sy0, &inv);
+        }
+    }
+    Some(Surface::from_interleaved(PixelFormat::RGBA8, dst_rect, &out))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn finish_fast_rgba8_div1(seq: &LinkedSequence, base_px: &[u8], pl: FastPlacement) -> Result<Surface> {
     if let Some((tx, ty)) = is_pure_translation(seq.transform) {
         let ox = pl.dx.saturating_add(tx);
@@ -645,6 +889,18 @@ fn finish_fast_rgba8_div1(seq: &LinkedSequence, base_px: &[u8], pl: FastPlacemen
             surface.prune();
         }
         return Ok(surface);
+    }
+    if !pl.spec.high_quality {
+        let [a, b, c, d, e, f] = seq.transform;
+        let dx = f64::from(pl.dx);
+        let dy = f64::from(pl.dy);
+        let total_affine = [a, b, c, d, a * dx + c * dy + e, b * dx + d * dy + f];
+        if let Some(mut surface) = warp_flat_rgba8_affine(base_px, pl.fw, pl.fh, total_affine, pl.spec.doc_size, false) {
+            if pl.has_alpha {
+                surface.prune();
+            }
+            return Ok(surface);
+        }
     }
     let rect = Rect::new(pl.dx, pl.dy, pl.dx.saturating_add(pl.fw as i32), pl.dy.saturating_add(pl.fh as i32));
     let surface = Surface::from_interleaved(PixelFormat::RGBA8, rect, base_px);
@@ -674,22 +930,21 @@ fn finish_fast_rgba8_reduced(seq: &LinkedSequence, base_px: &[u8], pl: FastPlace
         }
         return Ok(surface);
     }
-    let small_rect = Rect::new(0, 0, pw as i32, ph as i32);
-    let small = Surface::from_interleaved(PixelFormat::RGBA8, small_rect, &preview_rgba);
     let sx = f64::from(pl.fw) / f64::from(pw);
     let sy = f64::from(pl.fh) / f64::from(ph);
     let [a, b, c, d, e, f] = seq.transform;
-    let total_h = Homography([
-        a * sx,
-        c * sy,
-        a * f64::from(pl.dx) + c * f64::from(pl.dy) + e,
-        b * sx,
-        d * sy,
-        b * f64::from(pl.dx) + d * f64::from(pl.dy) + f,
-        0.0,
-        0.0,
-        1.0,
-    ]);
+    let dx = f64::from(pl.dx);
+    let dy = f64::from(pl.dy);
+    let total_affine = [a * sx, b * sx, c * sy, d * sy, a * dx + c * dy + e, b * dx + d * dy + f];
+    if let Some(mut surface) = warp_flat_rgba8_affine(&preview_rgba, pw, ph, total_affine, pl.spec.doc_size, pl.spec.div >= 4) {
+        if pl.has_alpha {
+            surface.prune();
+        }
+        return Ok(surface);
+    }
+    let small_rect = Rect::new(0, 0, pw as i32, ph as i32);
+    let small = Surface::from_interleaved(PixelFormat::RGBA8, small_rect, &preview_rgba);
+    let total_h = affine_to_homography(total_affine);
     warp_linked_surface(&small, small_rect, &total_h, pl.spec.doc_size, pl.spec.div, false)
 }
 
@@ -884,6 +1139,20 @@ struct EnqueueArgs {
     playing: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = (std::thread::available_parallelism().map(usize::from).unwrap_or(4) / 2).clamp(1, 3);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("pc-linked-dec-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 /// Asynchronous background decoder implementing Latest-Wins cancellation + lookahead prefetching.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LinkedSeqStreamer {
@@ -969,34 +1238,41 @@ impl LinkedSeqStreamer {
         if let Some(primary) = job.primary_index {
             let _ = self.decode_if_uncached(&job, primary);
         }
-        for chunk in job.lookahead_indices.chunks(4) {
-            if self.is_stale(job.generation) {
+        for chunk in job.lookahead_indices.chunks(2) {
+            if self.is_stale(job.generation) || (job.playing && self.has_pending()) {
                 return;
             }
-            if job.playing && self.has_pending() {
-                return;
+            if let Some(pool) = decode_pool() {
+                pool.install(|| {
+                    chunk.par_iter().for_each(|&idx| {
+                        let _ = self.decode_if_uncached(&job, idx);
+                    });
+                });
+            } else {
+                for &idx in chunk {
+                    let _ = self.decode_if_uncached(&job, idx);
+                }
             }
-            chunk.par_iter().for_each(|&idx| {
-                let _ = self.decode_if_uncached(&job, idx);
-            });
         }
     }
 
     fn enqueue(&self, args: EnqueueArgs) {
         let div = normalize_divisor(args.div);
+        let playing = args.playing || is_playback_active();
         let uncached_primary = args
             .primary_index
             .filter(|&idx| !is_cached(&args.seq, idx, args.doc_size, args.target_fmt, div));
-        let uncached_lookahead: Vec<u32> = args
-            .lookahead_indices
-            .into_iter()
-            .filter(|&idx| !is_cached(&args.seq, idx, args.doc_size, args.target_fmt, div))
-            .collect();
+        let uncached_lookahead: Vec<u32> = cap_lookahead(
+            args.lookahead_indices
+                .into_iter()
+                .filter(|&idx| !is_cached(&args.seq, idx, args.doc_size, args.target_fmt, div))
+                .collect(),
+            playing,
+        );
         if uncached_primary.is_none() && uncached_lookahead.is_empty() {
             return;
         }
         let seq_key = LinkedFrameKey::from_seq(&args.seq, 0, args.doc_size, args.target_fmt, div);
-        let playing = args.playing || is_playback_active();
         let tag = DispatchedTag {
             primary: uncached_primary.map(|idx| LinkedFrameKey::from_seq(&args.seq, idx, args.doc_size, args.target_fmt, div)),
             lookahead: uncached_lookahead.clone(),
@@ -1384,5 +1660,81 @@ mod tests {
         let (tw, th, t_out) = downscale_rgba8_fast_div(1, 1, &tiny, 4);
         assert_eq!((tw, th), (1, 1));
         assert_eq!(t_out, tiny);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn warp_flat_rgba8_affine_matches_bilinear_warp_surface_clipped() {
+        let (sw, sh) = (32u32, 24u32);
+        let mut src_rgba = vec![0u8; (sw * sh * 4) as usize];
+        let mut src_surf = Surface::new(PixelFormat::RGBA8);
+        for y in 0..sh {
+            for x in 0..sw {
+                let r = ((x * 255) / (sw - 1)) as u8;
+                let g = ((y * 255) / (sh - 1)) as u8;
+                let b = (((x + y) * 127) / (sw + sh - 2)) as u8;
+                let a = if x < 16 && y < 12 { 190 } else { 255 };
+                let off = (y as usize * sw as usize + x as usize) * 4;
+                src_rgba[off..off + 4].copy_from_slice(&[r, g, b, a]);
+                src_surf.write_pixel(
+                    x as i32,
+                    y as i32,
+                    &[f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 255.0],
+                );
+            }
+        }
+        let doc_size = Size::new(96, 80);
+        let angle = 22.0f64.to_radians();
+        let (cos_a, sin_a) = (angle.cos(), angle.sin());
+        let (sx, sy) = (1.25f64, 0.85f64);
+        let affine = [sx * cos_a, sx * sin_a, -sy * sin_a, sy * cos_a, 24.5, 14.25];
+        let fast = warp_flat_rgba8_affine(&src_rgba, sw, sh, affine, doc_size, false).expect("valid warp");
+        let clip = Rect::from_size(doc_size);
+        let ref_surf = warp_surface_clipped(&src_surf, Rect::new(0, 0, sw as i32, sh as i32), &affine_to_homography(affine), Interp::Bilinear, clip)
+            .expect("ref warp");
+
+        let fb = fast.content_bounds();
+        let rb = ref_surf.content_bounds();
+        assert!(!fb.is_empty() && !rb.is_empty());
+        assert!((fb.x0 - rb.x0).abs() <= 1 && (fb.y0 - rb.y0).abs() <= 1);
+        assert!((fb.x1 - rb.x1).abs() <= 1 && (fb.y1 - rb.y1).abs() <= 1);
+
+        let inv = invert_affine_for_warp(affine).expect("invertible");
+        let mut checked_interior = 0usize;
+        let mut p_fast = [0.0f32; 4];
+        let mut p_ref = [0.0f32; 4];
+        for y in rb.y0..rb.y1 {
+            for x in rb.x0..rb.x1 {
+                let xd = f64::from(x) + 0.5;
+                let yd = f64::from(y) + 0.5;
+                let u = inv.inv_a * xd + inv.inv_c * yd + inv.inv_e - 0.5;
+                let v = inv.inv_b * xd + inv.inv_d * yd + inv.inv_f - 0.5;
+                if u >= 1.5 && u <= f64::from(sw) - 2.5 && v >= 1.5 && v <= f64::from(sh) - 2.5 {
+                    fast.read_pixel(x, y, &mut p_fast);
+                    ref_surf.read_pixel(x, y, &mut p_ref);
+                    for c in 0..4 {
+                        let diff = (p_fast[c] - p_ref[c]).abs();
+                        assert!(diff <= 2.0 / 255.0 + 1e-4, "pixel ({x},{y}) ch {c} diff {diff}");
+                    }
+                    checked_interior += 1;
+                }
+            }
+        }
+        assert!(checked_interior > 100);
+        let nearest = warp_flat_rgba8_affine(&src_rgba, sw, sh, affine, doc_size, true).expect("nearest");
+        assert!(!nearest.content_bounds().is_empty());
+        assert!(warp_flat_rgba8_affine(&src_rgba, sw, sh, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], doc_size, false).is_none());
+    }
+
+    #[test]
+    fn lookahead_cap_and_suppress_async_decode_guard() {
+        let many: Vec<u32> = (0..24).collect();
+        assert_eq!(cap_lookahead(many.clone(), true), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(cap_lookahead(many, false), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        set_suppress_async_decode(true);
+        assert!(async_decode_suppressed());
+        set_suppress_async_decode(false);
+        assert!(!async_decode_suppressed());
     }
 }
