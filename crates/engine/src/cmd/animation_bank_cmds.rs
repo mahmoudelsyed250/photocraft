@@ -257,6 +257,68 @@ fn list_swatches_in(dir: &Path, cat_filter: Option<&str>, tag_filter: Option<&st
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn surface_region_to_rgba8(src: &Surface, area: Rect) -> (u32, u32, Vec<u8>) {
+    if area.is_empty() {
+        return (0, 0, Vec::new());
+    }
+    let w = area.width();
+    let h = area.height();
+    let fmt = src.format();
+    let ch = fmt.channels().clamp(1, 8);
+    let vals = src.read_region(area);
+    let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
+    for px in vals.chunks_exact(ch) {
+        let rgba = to_rgba(&fmt, px);
+        out.push((rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    (w, h, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_swatch_thumb_rgba8(dir: &Path, id: &str, rgba: &[u8], w: u32, h: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (tw, th, thumb) = downsample_rgba_u8(rgba, w, h, 128);
+    if tw == 0 || th == 0 {
+        return;
+    }
+    let Ok(img) = photocraft_codecs::Image::from_u8(tw, th, photocraft_codecs::ChannelLayout::Rgba, thumb) else {
+        return;
+    };
+    let opts = photocraft_codecs::EncodeOptions {
+        png_compression: photocraft_codecs::PngCompression::Fast,
+        embed_icc: false,
+        embed_metadata: false,
+        ..Default::default()
+    };
+    if let Ok(bytes) = photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &opts) {
+        let _ = std::fs::write(dir.join(format!("{id}.thumb.png")), bytes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_png_rgba8_fast(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if let Some(rgba) = crate::animation_sequence_cmds::img_to_rgba8(&img)
+        && rgba.len() == expected
+    {
+        return Some((w, h, rgba));
+    }
+    let conv = img.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
+    let data = conv.data();
+    (data.len() == expected).then(|| (w, h, data.to_vec()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn save_swatch_in(dir: &Path, id: &str, name: &str, category: &str, tags: Vec<String>, src: &Surface, bounds: Rect) -> Result<BankEntryMeta> {
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("cannot create anim_bank dir: {e}")))?;
     let png = surface_to_png_bytes(src, bounds)?;
@@ -271,6 +333,8 @@ fn save_swatch_in(dir: &Path, id: &str, name: &str, category: &str, tags: Vec<St
     std::fs::write(dir.join(format!("{id}.png")), png).map_err(|e| EngineError::Other(format!("cannot write swatch PNG: {e}")))?;
     let json_txt = serde_json::to_string_pretty(&meta).map_err(|e| EngineError::Other(e.to_string()))?;
     std::fs::write(dir.join(format!("{id}.json")), json_txt).map_err(|e| EngineError::Other(format!("cannot write swatch metadata: {e}")))?;
+    let (rw, rh, rgba) = surface_region_to_rgba8(src, bounds);
+    write_swatch_thumb_rgba8(dir, id, &rgba, rw, rh);
     Ok(meta)
 }
 
@@ -287,6 +351,9 @@ fn delete_swatch_in(dir: &Path, id: &str) -> bool {
     if std::fs::remove_file(dir.join(format!("{id}.png"))).is_ok() {
         removed = true;
     }
+    if std::fs::remove_file(dir.join(format!("{id}.thumb.png"))).is_ok() {
+        removed = true;
+    }
     if std::fs::remove_file(dir.join(format!("{id}.json"))).is_ok() {
         removed = true;
     }
@@ -294,39 +361,56 @@ fn delete_swatch_in(dir: &Path, id: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn sample_box_rgba8(src: &[u8], sw: u32, sx0: u32, sx1: u32, sy0: u32, sy1: u32) -> [u8; 4] {
+    let (mut r_acc, mut g_acc, mut b_acc, mut a_acc, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for sy in sy0..sy1 {
+        for sx in sx0..sx1 {
+            let i = (sy as usize * sw as usize + sx as usize) * 4;
+            let Some(p) = src.get(i..i + 4) else { continue };
+            let a = u32::from(p[3]);
+            r_acc += u32::from(p[0]) * a;
+            g_acc += u32::from(p[1]) * a;
+            b_acc += u32::from(p[2]) * a;
+            a_acc += a;
+            cnt += 1;
+        }
+    }
+    if let (Some(r), Some(g), Some(b)) = (r_acc.checked_div(a_acc), g_acc.checked_div(a_acc), b_acc.checked_div(a_acc)) {
+        [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8, (a_acc / cnt.max(1)).min(255) as u8]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn downsample_rgba_u8(src: &[u8], sw: u32, sh: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
     let max_d = max_dim.max(1);
+    let Some(expected) = (sw as usize).checked_mul(sh as usize).and_then(|n| n.checked_mul(4)) else {
+        return (0, 0, Vec::new());
+    };
+    let Some(valid_src) = src.get(..expected) else {
+        return (0, 0, Vec::new());
+    };
+    if sw == 0 || sh == 0 {
+        return (0, 0, Vec::new());
+    }
     if sw <= max_d && sh <= max_d {
-        return (sw, sh, src.to_vec());
+        return (sw, sh, valid_src.to_vec());
     }
     let scale = (max_d as f32 / sw.max(sh) as f32).min(1.0);
     let dw = ((sw as f32 * scale).round() as u32).max(1);
     let dh = ((sh as f32 * scale).round() as u32).max(1);
-    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    let mut dst = vec![0u8; (dw as usize).saturating_mul(dh as usize).saturating_mul(4)];
     for dy in 0..dh {
         let sy0 = (dy as f32 * sh as f32 / dh as f32).floor() as u32;
         let sy1 = (((dy + 1) as f32 * sh as f32 / dh as f32).ceil() as u32).clamp(sy0 + 1, sh);
         for dx in 0..dw {
             let sx0 = (dx as f32 * sw as f32 / dw as f32).floor() as u32;
             let sx1 = (((dx + 1) as f32 * sw as f32 / dw as f32).ceil() as u32).clamp(sx0 + 1, sw);
-            let (mut r_acc, mut g_acc, mut b_acc, mut a_acc, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let i = ((sy * sw + sx) * 4) as usize;
-                    let a = u32::from(src[i + 3]);
-                    r_acc += u32::from(src[i]) * a;
-                    g_acc += u32::from(src[i + 1]) * a;
-                    b_acc += u32::from(src[i + 2]) * a;
-                    a_acc += a;
-                    cnt += 1;
-                }
-            }
-            let out_i = ((dy * dw + dx) * 4) as usize;
-            if let (Some(r), Some(g), Some(b)) = (r_acc.checked_div(a_acc), g_acc.checked_div(a_acc), b_acc.checked_div(a_acc)) {
-                dst[out_i] = r.min(255) as u8;
-                dst[out_i + 1] = g.min(255) as u8;
-                dst[out_i + 2] = b.min(255) as u8;
-                dst[out_i + 3] = (a_acc / cnt.max(1)).min(255) as u8;
+            let rgba = sample_box_rgba8(valid_src, sw, sx0, sx1, sy0, sy1);
+            let out_i = (dy as usize * dw as usize + dx as usize) * 4;
+            if let Some(out) = dst.get_mut(out_i..out_i + 4) {
+                out.copy_from_slice(&rgba);
             }
         }
     }
@@ -337,20 +421,26 @@ fn downsample_rgba_u8(src: &[u8], sw: u32, sh: u32, max_dim: u32) -> (u32, u32, 
 pub fn load_swatch_thumbnail_rgba8(id: &str, max_dim: u32) -> Result<(u32, u32, Vec<u8>)> {
     let sid = valid_id("animation.bank.thumbnail", id)?;
     let dir = default_bank_dir()?;
-    let (surf, w, h) = load_swatch_in(&dir, &sid, PixelFormat::RGBA8)?;
-    let mut raw = vec![0u8; (w * h * 4) as usize];
-    let mut buf = [0.0f32; 4];
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            surf.read_pixel(x, y, &mut buf);
-            let idx = ((y as u32 * w + x as u32) * 4) as usize;
-            raw[idx] = (buf[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            raw[idx + 1] = (buf[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            raw[idx + 2] = (buf[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            raw[idx + 3] = (buf[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
+    let max_d = max_dim.max(1);
+    if let Ok(thumb_bytes) = std::fs::read(dir.join(format!("{sid}.thumb.png")))
+        && let Some((tw, th, rgba)) = decode_png_rgba8_fast(&thumb_bytes)
+    {
+        return Ok(if tw <= max_d && th <= max_d { (tw, th, rgba) } else { downsample_rgba_u8(&rgba, tw, th, max_d) });
     }
-    Ok(downsample_rgba_u8(&raw, w, h, max_dim))
+    let png_bytes = std::fs::read(dir.join(format!("{sid}.png"))).map_err(|e| EngineError::Other(format!("swatch `{sid}` not found: {e}")))?;
+    let (w, h, rgba) = if let Some(decoded) = decode_png_rgba8_fast(&png_bytes) {
+        decoded
+    } else {
+        let (surf, w, h) = png_bytes_to_surface(&png_bytes, PixelFormat::RGBA8)?;
+        surface_region_to_rgba8(&surf, Rect::new(0, 0, w as i32, h as i32))
+    };
+    let (tw, th, thumb_rgba) = downsample_rgba_u8(&rgba, w, h, 128);
+    write_swatch_thumb_rgba8(&dir, &sid, &thumb_rgba, tw, th);
+    Ok(if max_d < 128 && (tw > max_d || th > max_d) {
+        downsample_rgba_u8(&thumb_rgba, tw, th, max_d)
+    } else {
+        (tw, th, thumb_rgba)
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

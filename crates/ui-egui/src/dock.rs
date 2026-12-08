@@ -42,6 +42,7 @@ pub enum Group {
     CameraStudio,
     CameraSettings,
     AudioStudio,
+    AnimTools,
 }
 
 impl Group {
@@ -61,6 +62,7 @@ impl Group {
             Group::CameraStudio => "cameraStudio",
             Group::CameraSettings => "cameraSettings",
             Group::AudioStudio => "audioStudio",
+            Group::AnimTools => "animTools",
         }
     }
 
@@ -79,6 +81,7 @@ impl Group {
             Group::CameraStudio => 340.0,
             Group::CameraSettings => 260.0,
             Group::AudioStudio => 220.0,
+            Group::AnimTools => 320.0,
         }
     }
 
@@ -97,6 +100,7 @@ impl Group {
             Group::CameraStudio => 220.0,
             Group::CameraSettings => 180.0,
             Group::AudioStudio => 160.0,
+            Group::AnimTools => 180.0,
         }
     }
 
@@ -119,6 +123,7 @@ impl Group {
             Group::CameraStudio => 180.0,
             Group::CameraSettings => 140.0,
             Group::AudioStudio => 140.0,
+            Group::AnimTools => 140.0,
             _ => 80.0,
         }
     }
@@ -136,8 +141,9 @@ impl Group {
             Group::Brushes => &["Brushes"],
             Group::Timeline => &["Timeline"],
             Group::CameraStudio => &["Camera & Graph"],
-            Group::CameraSettings => &["Camera Settings"],
+            Group::CameraSettings => &["Transform", "Framing & Blur", "Shake"],
             Group::AudioStudio => &["Audio Studio"],
+            Group::AnimTools => &["Color Suite", "Motion Guides", "Pose Bank", "Motion Blueprint"],
         }
     }
 
@@ -147,7 +153,17 @@ impl Group {
     /// areas shared the wheel, and where the outer content overflowed by one physical pixel (at
     /// 125 % scaling for some window heights) the footer and list moved a pixel as you scrolled (#6238).
     pub fn scrolls_itself(self, tab: usize) -> bool {
-        matches!((self, tab), (Group::Layers, 0..=2) | (Group::History, 0) | (Group::History, 1) | (Group::Navigator, 0) | (Group::Timeline, _) | (Group::CameraStudio, _) | (Group::CameraSettings, _) | (Group::AudioStudio, _))
+        matches!(
+            (self, tab),
+            (Group::Layers, 0..=2)
+                | (Group::History, 0)
+                | (Group::History, 1)
+                | (Group::Navigator, 0)
+                | (Group::Timeline, _)
+                | (Group::CameraStudio, _)
+                | (Group::AudioStudio, _)
+                | (Group::AnimTools, 2)
+        )
     }
 
     pub(crate) fn tab_mut(self, tabs: &mut DockTabs) -> &mut usize {
@@ -163,6 +179,7 @@ impl Group {
             Group::CameraStudio => &mut tabs.camera_studio,
             Group::CameraSettings => &mut tabs.camera_settings,
             Group::AudioStudio => &mut tabs.audio_studio,
+            Group::AnimTools => &mut tabs.anim_tools,
         }
     }
 
@@ -171,6 +188,7 @@ impl Group {
         if key == "cameraStudio" { return Some(Group::CameraStudio); }
         if key == "cameraSettings" { return Some(Group::CameraSettings); }
         if key == "audioStudio" { return Some(Group::AudioStudio); }
+        if key == "animTools" { return Some(Group::AnimTools); }
         if key == "timeline" {
             return Some(Group::Timeline);
         }
@@ -190,6 +208,7 @@ impl Group {
             Group::CameraStudio => panels.camera_studio,
             Group::CameraSettings => panels.camera_settings,
             Group::AudioStudio => panels.audio_studio,
+            Group::AnimTools => panels.anim_tools,
         }
     }
 
@@ -206,6 +225,7 @@ impl Group {
             Group::CameraStudio => &mut panels.camera_studio,
             Group::CameraSettings => &mut panels.camera_settings,
             Group::AudioStudio => &mut panels.audio_studio,
+            Group::AnimTools => &mut panels.anim_tools,
         }
     }
 }

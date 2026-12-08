@@ -2,9 +2,12 @@
 //! - `AI Motion Blueprint` floating builder (`animation.blueprint.build`, 100% offline JSON + rig interpolation)
 //! - `Pose Bank, Lip-Sync & Impact Frame` dropdown (`Bank | Lip-Sync | Impact`)
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
 
-use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, pos2, vec2};
+use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, TextureWrapMode, pos2, vec2};
 use photocraft_engine::animation_blueprint_cmds::{BLUEPRINT_FORMAT_GUIDE, SAMPLE_WALK_BLUEPRINT};
 use serde_json::{Value, json};
 
@@ -69,40 +72,155 @@ pub(crate) struct PoseBankDrag {
     pub height: u32,
 }
 
-#[derive(Clone, Default)]
-struct BankThumbCache(HashMap<String, Option<TextureHandle>>);
+const MAX_THUMB_CACHE_ENTRIES: usize = 256;
 
-fn thumb_cache_id() -> egui::Id {
-    egui::Id::unique("pc-pose-bank-thumb-cache")
+#[cfg(not(target_arch = "wasm32"))]
+struct DecodedThumb {
+    id: String,
+    gen_id: u64,
+    image: Option<ColorImage>,
+}
+
+struct PoseBankThumbLoader {
+    cache: HashMap<String, Option<TextureHandle>>,
+    order: VecDeque<String>,
+    in_flight: HashSet<String>,
+    generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    req_tx: mpsc::Sender<(String, u64)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    res_rx: mpsc::Receiver<DecodedThumb>,
+}
+
+impl PoseBankThumbLoader {
+    fn new(ctx: &egui::Context) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (req_tx, req_rx) = mpsc::channel::<(String, u64)>();
+            let (res_tx, res_rx) = mpsc::channel::<DecodedThumb>();
+            let repaint_ctx = ctx.clone();
+            let _ = std::thread::Builder::new().name("pc-pose-bank-thumbs".into()).spawn(move || {
+                while let Ok((id, gen_id)) = req_rx.recv() {
+                    let image = photocraft_engine::animation_bank_cmds::load_swatch_thumbnail_rgba8(&id, 128)
+                        .ok()
+                        .filter(|(w, h, rgba)| *w > 0 && *h > 0 && rgba.len() == (*w as usize).saturating_mul(*h as usize).saturating_mul(4))
+                        .map(|(w, h, rgba)| ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba));
+                    if res_tx.send(DecodedThumb { id, gen_id, image }).is_err() {
+                        break;
+                    }
+                    repaint_ctx.request_repaint();
+                }
+            });
+            Self {
+                cache: HashMap::new(),
+                order: VecDeque::new(),
+                in_flight: HashSet::new(),
+                generation: 0,
+                req_tx,
+                res_rx,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            Self {
+                cache: HashMap::new(),
+                order: VecDeque::new(),
+                in_flight: HashSet::new(),
+                generation: 0,
+            }
+        }
+    }
+
+    fn insert_cache(&mut self, id: String, tex: Option<TextureHandle>) {
+        self.order.retain(|existing| existing != &id);
+        self.order.push_back(id.clone());
+        self.cache.insert(id, tex);
+        while self.cache.len() > MAX_THUMB_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.cache.remove(&oldest);
+        }
+    }
+}
+
+fn thumb_loader(ctx: &egui::Context) -> Arc<Mutex<PoseBankThumbLoader>> {
+    let id = egui::Id::unique("pc-pose-bank-thumb-loader");
+    if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<PoseBankThumbLoader>>>(id)) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(PoseBankThumbLoader::new(ctx)));
+    ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&created)));
+    created
 }
 
 fn clear_thumb_cache(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove_temp::<BankThumbCache>(thumb_cache_id()));
+    let loader = thumb_loader(ctx);
+    let mut guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.cache.clear();
+    guard.order.clear();
+    guard.in_flight.clear();
 }
 
 fn lookup_cached_thumb(ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
-    ctx.data(|d| d.get_temp::<BankThumbCache>(thumb_cache_id())).and_then(|c| c.0.get(id).cloned().flatten())
+    let loader = thumb_loader(ctx);
+    let guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.cache.get(id).cloned().flatten()
 }
 
-fn cached_thumb(ctx: &egui::Context, id: &str, decode_budget: &mut usize) -> Option<TextureHandle> {
-    if let Some(entry) = ctx.data(|d| d.get_temp::<BankThumbCache>(thumb_cache_id()).and_then(|c| c.0.get(id).cloned())) {
-        return entry;
+fn drain_ready_thumbs(ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let loader = thumb_loader(ctx);
+        let (cur_gen, ready): (u64, Vec<DecodedThumb>) = {
+            let guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut items = Vec::new();
+            while let Ok(item) = guard.res_rx.try_recv() {
+                if item.gen_id == guard.generation {
+                    items.push(item);
+                }
+            }
+            (guard.generation, items)
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let uploaded: Vec<(String, Option<TextureHandle>)> = ready
+            .into_iter()
+            .map(|item| {
+                let tex = item
+                    .image
+                    .map(|img| ctx.load_texture(format!("pc-bank-thumb-{}", item.id), img, TextureOptions::LINEAR));
+                (item.id, tex)
+            })
+            .collect();
+        let mut guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.generation != cur_gen {
+            return;
+        }
+        for (id, tex) in uploaded {
+            guard.in_flight.remove(&id);
+            guard.insert_cache(id, tex);
+        }
     }
-    if *decode_budget == 0 {
-        ctx.request_repaint();
-        return None;
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
+}
+
+fn request_or_get_thumb(ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
+    let loader = thumb_loader(ctx);
+    let mut guard = loader.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = guard.cache.get(id) {
+        return entry.clone();
     }
-    *decode_budget -= 1;
-    let tex = photocraft_engine::animation_bank_cmds::load_swatch_thumbnail_rgba8(id, 128).ok().map(|(w, h, rgba)| {
-        let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        ctx.load_texture(format!("pc-bank-thumb-{id}"), img, TextureOptions::LINEAR)
-    });
-    ctx.data_mut(|d| {
-        let mut cache = d.get_temp::<BankThumbCache>(thumb_cache_id()).unwrap_or_default();
-        cache.0.insert(id.to_string(), tex.clone());
-        d.insert_temp(thumb_cache_id(), cache);
-    });
-    tex
+    #[cfg(not(target_arch = "wasm32"))]
+    if guard.in_flight.insert(id.to_string()) {
+        let gen_id = guard.generation;
+        let _ = guard.req_tx.send((id.to_string(), gen_id));
+    }
+    #[cfg(target_arch = "wasm32")]
+    guard.insert_cache(id.to_string(), None);
+    None
 }
 
 fn default_cat() -> String {
@@ -191,7 +309,6 @@ impl Default for Anim3bUiState {
 pub(crate) struct Anim3bCollect {
     pub stop: bool,
     pub actions: Vec<(&'static str, Value)>,
-    pub toggle_blueprint: bool,
     pub set_tab: Option<Anim3bTab>,
     pub set_save_name: Option<String>,
     pub set_save_cat: Option<String>,
@@ -208,153 +325,38 @@ pub(crate) struct Anim3bCollect {
     pub clear_thumb_cache: bool,
 }
 
-pub(crate) fn blueprint_toolbar_button(ui: &mut egui::Ui, t: &Tokens, open: bool, out: &mut Anim3bCollect) {
-    let tip = tl!("Motion Blueprint (Stickman / Timing Guide): Paste structured JSON to generate animated guide rigs, markers & camera keys");
-    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-    let (fill, stroke, tint) = if open {
-        (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text)
-    } else if resp.hovered() {
-        (t.hover, Stroke::new(1.0, t.field_border), t.text)
-    } else {
-        (t.field, Stroke::new(1.0, t.field_border), t.icon)
+fn checker_texture(ctx: &egui::Context, c0: Color32, c1: Color32) -> TextureHandle {
+    let id = egui::Id::unique("pc-pose-bank-checker-tex");
+    if let Some((k0, k1, tex)) = ctx.data(|d| d.get_temp::<(Color32, Color32, TextureHandle)>(id))
+        && k0 == c0
+        && k1 == c1
+    {
+        return tex;
+    }
+    let mut pixels = vec![c0; 16 * 16];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            if !((x / 8) + (y / 8)).is_multiple_of(2)
+                && let Some(px) = pixels.get_mut(y * 16 + x)
+            {
+                *px = c1;
+            }
+        }
+    }
+    let img = ColorImage::new([16, 16], pixels);
+    let opts = TextureOptions {
+        wrap_mode: TextureWrapMode::Repeat,
+        ..TextureOptions::NEAREST
     };
-    ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
-    ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    crate::icons::paint(ui, rect, "sparkles", 13.5, tint);
-    let resp = resp.on_hover_text(tip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Motion Blueprint")));
-    if resp.clicked() {
-        out.toggle_blueprint = true;
-    }
+    let tex = ctx.load_texture("pc-pose-bank-checker", img, opts);
+    ctx.data_mut(|d| d.insert_temp(id, (c0, c1, tex.clone())));
+    tex
 }
 
-fn parse_tags_input(raw: &str) -> Vec<String> {
-    raw.split([',', '،', ';', '|'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn bank_save_section(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mut Anim3bCollect) {
-    let mut name = st.save_name.clone();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Name:")).color(t.text_dim));
-        if ui.add(egui::TextEdit::singleline(&mut name).desired_width(142.0).hint_text(tl!("e.g. Mouth A"))).changed() {
-            out.set_save_name = Some(name.clone());
-        }
-        let can_save = !name.trim().is_empty();
-        if ui.add_enabled(can_save, egui::Button::new(tl!("Save"))).clicked() {
-            let tags = parse_tags_input(&st.save_tags);
-            out.actions.push(("animation.bank.saveSwatch", json!({ "name": name.trim(), "category": st.save_category, "tags": tags })));
-            out.refresh_bank = true;
-            out.clear_thumb_cache = true;
-        }
-        if ui.small_button(tl!("Refresh")).clicked() {
-            out.refresh_bank = true;
-            out.clear_thumb_cache = true;
-        }
-    });
-    let mut tags = st.save_tags.clone();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Tags:")).color(t.text_dim));
-        if ui.add(egui::TextEdit::singleline(&mut tags).desired_width(142.0).hint_text(tl!("tag1, tag2"))).changed() {
-            out.set_save_tags = Some(tags);
-        }
-        for cat in ["mouth", "eye", "hand", "prop", "pose"] {
-            if ui.selectable_label(st.save_category == cat, cat).clicked() {
-                out.set_save_cat = Some(cat.into());
-            }
-        }
-    });
-}
-
-fn collect_filter_tags(items: &[BankItemUi]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for item in items {
-        set.insert(item.category.clone());
-        for tag in &item.tags {
-            set.insert(tag.clone());
-        }
-    }
-    set.into_iter().collect()
-}
-
-fn bank_filter_bar(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mut Anim3bCollect) {
-    let mut query = st.search_query.clone();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Search:")).color(t.text_dim));
-        if ui.add(egui::TextEdit::singleline(&mut query).desired_width(135.0).hint_text(tl!("Search name or tag..."))).changed() {
-            out.set_search_query = Some(query.clone());
-        }
-        if !query.is_empty() && ui.small_button(tl!("Clear")).clicked() {
-            out.set_search_query = Some(String::new());
-        }
-        let mut sz = st.thumb_size;
-        if ui.add(egui::Slider::new(&mut sz, 44.0..=112.0).show_value(false).text(tl!("Size"))).changed() {
-            out.set_thumb_size = Some(sz);
-        }
-    });
-
-    let all_tags = collect_filter_tags(&st.cached_items);
-    if all_tags.is_empty() {
-        return;
-    }
-    egui::ScrollArea::horizontal().id_salt(egui::Id::unique("pc-bank-tags-scroll")).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if ui.selectable_label(st.active_tag_filter.is_none(), tl!("All")).clicked() {
-                out.set_tag_filter = Some(None);
-            }
-            for tag in &all_tags {
-                let active = st.active_tag_filter.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(tag) || f.to_lowercase() == tag.to_lowercase());
-                if ui.selectable_label(active, tag).clicked() {
-                    out.set_tag_filter = Some(if active { None } else { Some(tag.clone()) });
-                }
-            }
-        });
-    });
-}
-
-fn matches_bank_filter(item: &BankItemUi, query: &str, tag_filter: Option<&str>) -> bool {
-    if let Some(tf) = tag_filter {
-        let tf_l = tf.to_lowercase();
-        let cat_hit = item.category.to_lowercase() == tf_l;
-        let tag_hit = item.tags.iter().any(|tag| tag.to_lowercase() == tf_l);
-        if !cat_hit && !tag_hit {
-            return false;
-        }
-    }
-    let q = query.trim();
-    if q.is_empty() {
-        return true;
-    }
-    let name_l = item.name.to_lowercase();
-    let cat_l = item.category.to_lowercase();
-    let tags_l: Vec<String> = item.tags.iter().map(|tag| tag.to_lowercase()).collect();
-    q.split_whitespace().all(|tok| {
-        let tok_l = tok.to_lowercase();
-        name_l.contains(&tok_l) || cat_l.contains(&tok_l) || tags_l.iter().any(|tag| tag.contains(&tok_l))
-    })
-}
-
-fn paint_checkerboard(painter: &egui::Painter, rect: Rect, t: &Tokens) {
-    let c0 = t.field;
-    let c1 = t.hover;
-    painter.rect_filled(rect, CornerRadius::from(3.0), c0);
-    let step = 6.0;
-    let cols = (rect.width() / step).ceil() as usize;
-    let rows = (rect.height() / step).ceil() as usize;
-    for row in 0..rows {
-        for col in 0..cols {
-            if (row + col).is_multiple_of(2) {
-                continue;
-            }
-            let x0 = rect.left() + col as f32 * step;
-            let y0 = rect.top() + row as f32 * step;
-            let cell = Rect::from_min_max(pos2(x0, y0), pos2((x0 + step).min(rect.right()), (y0 + step).min(rect.bottom())));
-            painter.rect_filled(cell, CornerRadius::ZERO, c1);
-        }
-    }
+fn paint_checkerboard(ui: &egui::Ui, rect: Rect, t: &Tokens) {
+    let tex = checker_texture(ui.ctx(), t.field, t.hover);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(rect.width() / 16.0, rect.height() / 16.0));
+    ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
 }
 
 fn aspect_fit_rect(bounds: Rect, tex_size: egui::Vec2) -> Rect {
@@ -374,7 +376,7 @@ fn bank_thumb_tile(ui: &mut egui::Ui, t: &Tokens, item: &BankItemUi, tile_w: f32
     ui.painter().rect_stroke(tile_rect, CornerRadius::from(t.radius_sm), border, StrokeKind::Inside);
 
     let thumb_rect = Rect::from_min_size(tile_rect.min + vec2(3.0, 3.0), vec2(tile_w - 6.0, tile_w - 6.0));
-    paint_checkerboard(ui.painter(), thumb_rect, t);
+    paint_checkerboard(ui, thumb_rect, t);
     if let Some(tex) = &thumb {
         let draw_rect = aspect_fit_rect(thumb_rect.shrink(2.0), tex.size_vec2());
         ui.painter().image(tex.id(), draw_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -423,7 +425,123 @@ fn bank_thumb_tile(ui: &mut egui::Ui, t: &Tokens, item: &BankItemUi, tile_w: f32
     }
 }
 
+fn parse_tags_input(raw: &str) -> Vec<String> {
+    raw.split([',', '،', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn matches_bank_filter(item: &BankItemUi, query: &str, tag_filter: Option<&str>) -> bool {
+    if let Some(tf) = tag_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let tf_low = tf.to_lowercase();
+        let cat_ok = item.category.to_lowercase() == tf_low;
+        let tag_ok = item.tags.iter().any(|t| t.to_lowercase() == tf_low);
+        if !cat_ok && !tag_ok {
+            return false;
+        }
+    }
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let name_low = item.name.to_lowercase();
+    let cat_low = item.category.to_lowercase();
+    let tags_low: Vec<String> = item.tags.iter().map(|t| t.to_lowercase()).collect();
+    q.split_whitespace().all(|tok| name_low.contains(tok) || cat_low.contains(tok) || tags_low.iter().any(|t| t.contains(tok)))
+}
+
+fn bank_save_section(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mut Anim3bCollect) {
+    let mut name = st.save_name.clone();
+    let mut cat = st.save_category.clone();
+    let mut tags = st.save_tags.clone();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tl!("Name")).color(t.text_dim));
+        if ui.add(egui::TextEdit::singleline(&mut name).desired_width(110.0).hint_text(tl!("Swatch name"))).changed() {
+            out.set_save_name = Some(name.clone());
+        }
+        let can_save = !name.trim().is_empty();
+        if ui.add_enabled(can_save, egui::Button::new(tl!("Save Current"))).clicked() {
+            out.stop = true;
+            out.actions.push((
+                "animation.bank.saveSwatch",
+                json!({
+                    "name": name.trim(),
+                    "category": if cat.trim().is_empty() { "mouth" } else { cat.trim() },
+                    "tags": parse_tags_input(&tags),
+                }),
+            ));
+            out.refresh_bank = true;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(tl!("Cat")).color(t.text_dim));
+        craft_ui::ComboBox::from_id_salt(ui.scope_id().with("bank-save-cat"))
+            .selected_text(cat.as_str())
+            .width(74.0)
+            .show_ui(ui, |ui| {
+                for preset in ["mouth", "eye", "hand", "pose", "prop", "fx"] {
+                    if ui.selectable_label(cat == preset, preset).clicked() {
+                        cat = preset.to_string();
+                        out.set_save_cat = Some(cat.clone());
+                    }
+                }
+            });
+        ui.label(RichText::new(tl!("Tags")).color(t.text_dim));
+        if ui.add(egui::TextEdit::singleline(&mut tags).desired_width(110.0).hint_text(tl!("tag1, tag2"))).changed() {
+            out.set_save_tags = Some(tags);
+        }
+    });
+}
+
+fn bank_filter_bar(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mut Anim3bCollect) {
+    let mut q = st.search_query.clone();
+    let mut sz = st.thumb_size;
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(egui::TextEdit::singleline(&mut q).desired_width(120.0).hint_text(tl!("Search swatches..."))).changed() {
+            out.set_search_query = Some(q);
+        }
+        ui.add(egui::Slider::new(&mut sz, 44.0..=112.0).show_value(false));
+        if (sz - st.thumb_size).abs() > 0.5 {
+            out.set_thumb_size = Some(sz);
+        }
+        if ui.button(tl!("Refresh")).clicked() {
+            out.refresh_bank = true;
+            out.clear_thumb_cache = true;
+        }
+    });
+
+    let mut tags: BTreeSet<&str> = BTreeSet::new();
+    for item in &st.cached_items {
+        if !item.category.is_empty() {
+            tags.insert(item.category.as_str());
+        }
+        for tg in &item.tags {
+            if !tg.is_empty() {
+                tags.insert(tg.as_str());
+            }
+        }
+    }
+    if !tags.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tl!("Filter:")).color(t.text_dim));
+            if ui.selectable_label(st.active_tag_filter.is_none(), tl!("All")).clicked() {
+                out.set_tag_filter = Some(None);
+            }
+            for tg in tags {
+                let selected = st.active_tag_filter.as_deref() == Some(tg);
+                if ui.selectable_label(selected, tg).clicked() {
+                    out.set_tag_filter = Some(if selected { None } else { Some(tg.to_string()) });
+                }
+            }
+        });
+    }
+}
+
 fn bank_grid_section(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mut Anim3bCollect) {
+    drain_ready_thumbs(ui.ctx());
     if st.cached_items.is_empty() {
         ui.weak(tl!("No saved swatches yet. Click Refresh or Save current drawing."));
         return;
@@ -440,19 +558,26 @@ fn bank_grid_section(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mu
     let tile_w = st.thumb_size.clamp(44.0, 112.0);
     let spacing = 6.0;
     let cols = (((ui.available_width() + spacing) / (tile_w + spacing)).floor() as usize).max(2);
-    let mut decode_budget = 16usize;
+    let row_h = tile_w + 18.0 + spacing;
+    let total_rows = filtered.len().div_ceil(cols);
 
-    egui::ScrollArea::vertical().id_salt(egui::Id::unique("pc-bank-grid-scroll")).max_height(240.0).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(spacing, spacing);
-        for row in filtered.chunks(cols) {
-            ui.horizontal(|ui| {
-                for item in row {
-                    let thumb = cached_thumb(ui.ctx(), &item.id, &mut decode_budget);
-                    bank_thumb_tile(ui, t, item, tile_w, thumb, out);
-                }
-            });
-        }
-    });
+    egui::ScrollArea::vertical()
+        .id_salt(egui::Id::unique("pc-bank-grid-scroll"))
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, total_rows, |ui, row_range| {
+            ui.spacing_mut().item_spacing = vec2(spacing, spacing);
+            for row_idx in row_range {
+                let start = row_idx.saturating_mul(cols);
+                let end = (start + cols).min(filtered.len());
+                let Some(row_items) = filtered.get(start..end) else { continue };
+                ui.horizontal(|ui| {
+                    for item in row_items {
+                        let thumb = request_or_get_thumb(ui.ctx(), &item.id);
+                        bank_thumb_tile(ui, t, item, tile_w, thumb, out);
+                    }
+                });
+            }
+        });
 }
 
 fn bank_tab_ui(ui: &mut egui::Ui, t: &Tokens, st: &Anim3bUiState, out: &mut Anim3bCollect) {
@@ -471,27 +596,25 @@ fn lipsync_tab_ui(ui: &mut egui::Ui, st: &Anim3bUiState, has_audio: bool, out: &
     if auto_btn.clicked() {
         out.stop = true;
         out.actions.push(("animation.bank.autoLipSync", json!({})));
-        ui.close();
     }
     ui.separator();
     ui.weak(tl!("Paste Rhubarb Lip Sync JSON (mouthCues):"));
     let mut r_json = st.rhubarb_json.clone();
-    egui::ScrollArea::vertical().id_salt(egui::Id::unique("pc-rhubarb-scroll")).max_height(78.0).show(ui, |ui| {
-        if ui.add(egui::TextEdit::multiline(&mut r_json).desired_rows(3).desired_width(240.0)).changed() {
+    egui::ScrollArea::vertical().id_salt(egui::Id::unique("pc-rhubarb-scroll")).max_height(140.0).show(ui, |ui| {
+        if ui.add(egui::TextEdit::multiline(&mut r_json).desired_rows(5).desired_width(f32::INFINITY)).changed() {
             out.set_rhubarb_json = Some(r_json.clone());
         }
     });
     if ui.add_enabled(!r_json.trim().is_empty(), egui::Button::new(tl!("Apply Rhubarb JSON"))).clicked() {
         out.stop = true;
         out.actions.push(("animation.bank.importRhubarb", json!({ "json": r_json })));
-        ui.close();
     }
 }
 
 fn impact_tab_ui(ui: &mut egui::Ui, st: &Anim3bUiState, out: &mut Anim3bCollect) {
     ui.weak(tl!("Impact Preset:"));
     for pair in ImpactPresetUi::ALL.as_chunks::<2>().0 {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for &preset in pair {
                 if ui.selectable_label(st.impact_preset == preset, tl!(preset.label())).clicked() {
                     out.set_impact_preset = Some(preset);
@@ -524,71 +647,46 @@ fn impact_tab_ui(ui: &mut egui::Ui, st: &Anim3bUiState, out: &mut Anim3bCollect)
                 "shakePx": st.impact_shake,
             }),
         ));
-        ui.close();
     }
 }
 
-pub(crate) fn bank_and_impact_toolbar_dropdown(
+pub(crate) fn pose_bank_panel_ui(
     ui: &mut egui::Ui,
     t: &Tokens,
     has_audio: bool,
     state: &Anim3bUiState,
     out: &mut Anim3bCollect,
 ) {
-    let tip = tl!("Pose Bank, Rhubarb & Auto Lip-Sync, and Impact Frame Preset");
-    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    let (fill, stroke, tint) = if open {
-        (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text)
-    } else if resp.hovered() {
-        (t.hover, Stroke::new(1.0, t.field_border), t.text)
-    } else {
-        (t.field, Stroke::new(1.0, t.field_border), t.icon)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
-    ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    let icon_rect = Rect::from_min_max(rect.min + vec2(3.0, 0.0), pos2(rect.left() + 19.0, rect.bottom()));
-    let arrow_rect = Rect::from_min_max(pos2(rect.right() - 13.0, rect.top()), rect.max - vec2(2.0, 0.0));
-    crate::icons::paint(ui, icon_rect, "swatch-book", 13.0, tint);
-    crate::icons::paint(ui, arrow_rect, "chevron-down", 10.0, tint);
-    let resp = resp.on_hover_text(tip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Pose Bank and Lip-Sync")));
-
-    if open && !state.items_loaded {
+    if !state.items_loaded {
         out.refresh_bank = true;
     }
-
-    let dragging_pose = egui::DragAndDrop::has_payload_of_type::<PoseBankDrag>(ui.ctx());
-    let close_behavior = if dragging_pose {
-        egui::PopupCloseBehavior::IgnoreClicks
-    } else {
-        egui::PopupCloseBehavior::CloseOnClickOutside
-    };
-    let min_w = if state.bank_tab == Anim3bTab::Bank { 348.0 } else { 268.0 };
-
-    egui::Popup::menu(&resp).close_behavior(close_behavior).show(|ui| {
-        ui.set_min_width(min_w);
-        ui.horizontal(|ui| {
-            for (tab, label) in [(Anim3bTab::Bank, "Bank"), (Anim3bTab::LipSync, "Lip-Sync"), (Anim3bTab::Impact, "Impact")] {
-                if ui.selectable_label(state.bank_tab == tab, label).clicked() {
-                    out.set_tab = Some(tab);
-                }
+    ui.horizontal(|ui| {
+        for (tab, label) in [(Anim3bTab::Bank, "Bank"), (Anim3bTab::LipSync, "Lip-Sync"), (Anim3bTab::Impact, "Impact")] {
+            if ui.selectable_label(state.bank_tab == tab, label).clicked() {
+                out.set_tab = Some(tab);
             }
-        });
-        ui.separator();
-        match state.bank_tab {
-            Anim3bTab::Bank => bank_tab_ui(ui, t, state, out),
-            Anim3bTab::LipSync => lipsync_tab_ui(ui, state, has_audio, out),
-            Anim3bTab::Impact => impact_tab_ui(ui, state, out),
         }
     });
+    ui.separator();
+    match state.bank_tab {
+        Anim3bTab::Bank => bank_tab_ui(ui, t, state, out),
+        Anim3bTab::LipSync => {
+            egui::ScrollArea::vertical()
+                .id_salt(egui::Id::unique("pc-bank-lipsync-scroll"))
+                .auto_shrink([false, false])
+                .show(ui, |ui| lipsync_tab_ui(ui, state, has_audio, out));
+        }
+        Anim3bTab::Impact => {
+            egui::ScrollArea::vertical()
+                .id_salt(egui::Id::unique("pc-bank-impact-scroll"))
+                .auto_shrink([false, false])
+                .show(ui, |ui| impact_tab_ui(ui, state, out));
+        }
+    }
 }
 
 pub(crate) fn apply_anim_3b_collect(app: &mut PhotocraftApp, ctx: &egui::Context, c: Anim3bCollect) {
     let st = &mut app.ui.timeline.anim_3b;
-    if c.toggle_blueprint {
-        st.blueprint_open = !st.blueprint_open;
-    }
     if let Some(tab) = c.set_tab {
         st.bank_tab = tab;
     }
@@ -748,69 +846,60 @@ pub(crate) fn paint_pose_bank_drag_ghost(ctx: &egui::Context) {
     });
 }
 
-/// Floating window for pasting AI JSON and generating the procedural mannequin rig + arcs + camera keys.
-pub(crate) fn blueprint_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if !app.ui.timeline.anim_3b.blueprint_open {
-        return;
-    }
-    let t = Tokens::get(ctx);
-    let mut open = app.ui.timeline.anim_3b.blueprint_open;
+/// Dockable panel body for pasting AI JSON and generating the procedural mannequin rig + arcs + camera keys.
+pub(crate) fn blueprint_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let t = Tokens::get(&ctx);
     let mut json_buf = app.ui.timeline.anim_3b.blueprint_json.clone();
     let mut build_now = false;
     let mut close_clicked = false;
     let now = ctx.input(|i| i.time);
     let copied_badge = app.ui.timeline.anim_3b.blueprint_copied_until > now;
 
-    egui::Window::new(tl!("Motion Blueprint (Stickman / Timing Guide)"))
-        .id(egui::Id::unique("pc-ai-blueprint-window"))
-        .open(&mut open)
-        .default_width(360.0)
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let copy_label = if copied_badge { tl!("Copied Guide!") } else { tl!("Copy Format Guide") };
-                if crate::widgets::secondary_button(ui, copy_label, 0.0).clicked() {
-                    ctx.copy_text(BLUEPRINT_FORMAT_GUIDE.to_string());
-                    app.ui.timeline.anim_3b.blueprint_copied_until = now + 2.0;
-                }
-                if crate::widgets::secondary_button(ui, tl!("Load Sample"), 0.0).clicked() {
-                    json_buf = SAMPLE_WALK_BLUEPRINT.to_string();
-                }
-                if crate::widgets::secondary_button(ui, tl!("Clear"), 0.0).clicked() {
-                    json_buf.clear();
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new(tl!("Paste JSON (rigKeyPoses, frames, motionArcs, markers, cameraKeys):")).color(t.text_dim));
-            egui::ScrollArea::vertical().id_salt(egui::Id::unique("pc-blueprint-json-scroll")).max_height(210.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut json_buf).code_editor().desired_rows(11).desired_width(f32::INFINITY));
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled_ui(!json_buf.trim().is_empty(), |ui| crate::widgets::primary_button(ui, tl!("Build Blueprint"), 130.0))
-                    .inner
-                    .clicked()
-                    && !json_buf.trim().is_empty()
-                {
-                    build_now = true;
-                }
-                if crate::widgets::secondary_button(ui, tl!("Close"), 70.0).clicked() {
-                    close_clicked = true;
-                }
-            });
-        });
+    ui.horizontal_wrapped(|ui| {
+        let copy_label = if copied_badge { tl!("Copied Guide!") } else { tl!("Copy Format Guide") };
+        if crate::widgets::secondary_button(ui, copy_label, 0.0).clicked() {
+            ctx.copy_text(BLUEPRINT_FORMAT_GUIDE.to_string());
+            app.ui.timeline.anim_3b.blueprint_copied_until = now + 2.0;
+        }
+        if crate::widgets::secondary_button(ui, tl!("Load Sample"), 0.0).clicked() {
+            json_buf = SAMPLE_WALK_BLUEPRINT.to_string();
+        }
+        if crate::widgets::secondary_button(ui, tl!("Clear"), 0.0).clicked() {
+            json_buf.clear();
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new(tl!("Paste JSON (rigKeyPoses, frames, motionArcs, markers, cameraKeys):")).color(t.text_dim));
+    let editor_h = (ui.available_height() - 42.0).max(160.0);
+    egui::ScrollArea::vertical().id_salt(egui::Id::unique("pc-blueprint-json-scroll")).max_height(editor_h).show(ui, |ui| {
+        ui.add(egui::TextEdit::multiline(&mut json_buf).code_editor().desired_rows(11).desired_width(f32::INFINITY));
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled_ui(!json_buf.trim().is_empty(), |ui| crate::widgets::primary_button(ui, tl!("Build Blueprint"), 130.0))
+            .inner
+            .clicked()
+            && !json_buf.trim().is_empty()
+        {
+            build_now = true;
+        }
+        if crate::widgets::secondary_button(ui, tl!("Close"), 70.0).clicked() {
+            close_clicked = true;
+        }
+    });
 
-    if close_clicked {
-        open = false;
-    }
-    app.ui.timeline.anim_3b.blueprint_open = open;
     app.ui.timeline.anim_3b.blueprint_json = json_buf.clone();
     if build_now {
         match app.run("animation.blueprint.build", json!({ "json": json_buf })) {
-            Ok(_) => app.ui.timeline.anim_3b.blueprint_open = false,
+            Ok(_) => {
+                let _ = app.run("window.panel.close", json!({ "panel": "animBlueprint" }));
+            }
             Err(e) => app.ui.status = e.to_string(),
         }
+    } else if close_clicked {
+        let _ = app.run("window.panel.close", json!({ "panel": "animBlueprint" }));
     }
 }
 

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use egui::{Color32, CornerRadius, Key, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, CornerRadius, Key, RichText, Sense, Stroke, StrokeKind, vec2};
 use photocraft_algo::anim_fill::RegionSignature;
 use photocraft_doc::{BlendMode, Document, Effect, Layer, Timeline};
 use serde_json::{Value, json};
@@ -329,27 +329,6 @@ fn parse_hex_color32(s: &str) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
-fn compact_dropdown_chrome(ui: &mut egui::Ui, t: &Tokens, icon: &str, active: bool, tip: &str, label: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    let (fill, stroke, tint) = if active || open {
-        (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text)
-    } else if resp.hovered() {
-        (t.hover, Stroke::new(1.0, t.field_border), t.text)
-    } else {
-        (t.field, Stroke::new(1.0, t.field_border), t.icon)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
-    ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    let icon_rect = Rect::from_min_max(rect.min + vec2(3.0, 0.0), pos2(rect.left() + 19.0, rect.bottom()));
-    let arrow_rect = Rect::from_min_max(pos2(rect.right() - 13.0, rect.top()), rect.max - vec2(2.0, 0.0));
-    crate::icons::paint(ui, icon_rect, icon, 13.0, tint);
-    crate::icons::paint(ui, arrow_rect, "chevron-down", 10.0, tint);
-    let resp = resp.on_hover_text(tip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    resp
-}
-
 pub(crate) fn cleanup_toolbar_button(ui: &mut egui::Ui, t: &Tokens, active_cleanup: bool, out: &mut AnimToolsCollect) {
     let tip = tl!("Clean-Up Layer: Tint sketch to 35% Non-Photo Blue, lock it, and create an Ink layer (click again to restore)");
     let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
@@ -372,7 +351,7 @@ pub(crate) fn cleanup_toolbar_button(ui: &mut egui::Ui, t: &Tokens, active_clean
 }
 
 fn color_mode_pills(ui: &mut egui::Ui, cur: AnimColorMode, out: &mut AnimToolsCollect) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (mode, label) in [
             (AnimColorMode::Off, "Off"),
             (AnimColorMode::SmartBucket, "Bucket"),
@@ -387,7 +366,7 @@ fn color_mode_pills(ui: &mut egui::Ui, cur: AnimColorMode, out: &mut AnimToolsCo
 }
 
 fn enclose_mode_pills(ui: &mut egui::Ui, cur: EncloseSubMode, out: &mut AnimToolsCollect) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (mode, label) in [
             (EncloseSubMode::FreehandFill, tl!("Freehand Fill")),
             (EncloseSubMode::FreehandErase, tl!("Freehand Erase")),
@@ -422,7 +401,7 @@ fn ref_layer_combo(ui: &mut egui::Ui, doc: Option<&Document>, cur: Option<u64>, 
 }
 
 fn line_source_buttons(ui: &mut egui::Ui, doc: Option<&Document>, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(tl!("Source:"));
         for (src, label) in [
             (FillLineSource::CurrentLayer, tl!("Current Layer")),
@@ -580,7 +559,7 @@ fn swatch_strip(ui: &mut egui::Ui, t: &Tokens, swatches: &[String], out: &mut An
     });
 }
 
-pub(crate) fn color_suite_toolbar_dropdown(
+pub(crate) fn color_suite_panel_ui(
     ui: &mut egui::Ui,
     t: &Tokens,
     doc: Option<&Document>,
@@ -588,121 +567,108 @@ pub(crate) fn color_suite_toolbar_dropdown(
     selected_frame_count: usize,
     out: &mut AnimToolsCollect,
 ) {
-    let active = state.mode != AnimColorMode::Off;
-    let tip = tl!("Animator Coloring Suite: Smart Gap-Closing Bucket, Enclose & Fill, Range Fill, Replace Color, and Swatches");
-    let resp = compact_dropdown_chrome(ui, t, "paint-bucket", active, tip, tl!("Animator Coloring"));
+    color_mode_pills(ui, state.mode, out);
+    if state.mode == AnimColorMode::EncloseFill {
+        enclose_mode_pills(ui, state.enclose_mode, out);
+    }
+    ui.weak(tl!(color_mode_hint(state)));
+    auto_next_checkbox(ui, state, out);
 
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(284.0);
-        color_mode_pills(ui, state.mode, out);
-        if state.mode == AnimColorMode::EncloseFill {
-            enclose_mode_pills(ui, state.enclose_mode, out);
-        }
-        ui.weak(tl!(color_mode_hint(state)));
-        auto_next_checkbox(ui, state, out);
-
-        let uses_lineart = state.mode != AnimColorMode::EncloseFill || state.enclose_mode == EncloseSubMode::EncloseLineart;
-        if uses_lineart {
-            ui.separator();
-            let mut gap = state.gap_radius;
-            if ui.add(egui::Slider::new(&mut gap, 0..=15).text(tl!("Gap Closing (px)"))).changed() {
-                out.set_gap_radius = Some(gap);
-            }
-            let mut scale = state.area_scale;
-            if ui.add(egui::Slider::new(&mut scale, 0..=3).text(tl!("Expand under line (px)"))).changed() {
-                out.set_area_scale = Some(scale);
-            }
-            if state.mode == AnimColorMode::SmartBucket {
-                let mut preview = state.gap_preview;
-                if ui.checkbox(&mut preview, tl!("Gap Preview")).changed() {
-                    out.set_gap_preview = Some(preview);
-                }
-            }
-            if state.mode == AnimColorMode::EncloseFill {
-                let mut tiny = state.fill_tiny_gaps;
-                if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
-                    out.set_fill_tiny_gaps = Some(tiny);
-                }
-            }
-            line_source_buttons(ui, doc, state, out);
-        }
-
-        if state.mode == AnimColorMode::RangeFill {
-            range_fill_controls(ui, t, state, out);
-        }
-        replace_color_section(ui, t, doc, state, selected_frame_count, out);
+    let uses_lineart = state.mode != AnimColorMode::EncloseFill || state.enclose_mode == EncloseSubMode::EncloseLineart;
+    if uses_lineart {
         ui.separator();
-        swatch_strip(ui, t, &state.swatches, out);
-    });
+        let mut gap = state.gap_radius;
+        if ui.add(egui::Slider::new(&mut gap, 0..=15).text(tl!("Gap Closing (px)"))).changed() {
+            out.set_gap_radius = Some(gap);
+        }
+        let mut scale = state.area_scale;
+        if ui.add(egui::Slider::new(&mut scale, 0..=3).text(tl!("Expand under line (px)"))).changed() {
+            out.set_area_scale = Some(scale);
+        }
+        if state.mode == AnimColorMode::SmartBucket {
+            let mut preview = state.gap_preview;
+            if ui.checkbox(&mut preview, tl!("Gap Preview")).changed() {
+                out.set_gap_preview = Some(preview);
+            }
+        }
+        if state.mode == AnimColorMode::EncloseFill {
+            let mut tiny = state.fill_tiny_gaps;
+            if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
+                out.set_fill_tiny_gaps = Some(tiny);
+            }
+        }
+        line_source_buttons(ui, doc, state, out);
+    }
+
+    if state.mode == AnimColorMode::RangeFill {
+        range_fill_controls(ui, t, state, out);
+    }
+    replace_color_section(ui, t, doc, state, selected_frame_count, out);
+    ui.separator();
+    swatch_strip(ui, t, &state.swatches, out);
 }
 
-pub(crate) fn inspector_toolbar_dropdown(ui: &mut egui::Ui, t: &Tokens, tl: &Timeline, guides: &AnimGuidesUiState, out: &mut AnimToolsCollect) {
-    let active = guides.inspector != CanvasInspectorMode::Off || guides.arc.enabled || guides.track_pins_enabled || !guides.track_pins.is_empty();
-    let tip = tl!("Motion Guides & View Inspector: Silhouette, Black-Light gap finder, Spacing Arc, Arc Pins, Hold-to-Flip (Alt+Q)");
-    let resp = compact_dropdown_chrome(ui, t, "compass", active, tip, tl!("Motion Guides and Inspector"));
-
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(248.0);
-        ui.label(RichText::new(tl!("View Inspector")).color(t.text_dim));
-        ui.horizontal(|ui| {
-            for (mode, label) in [
-                (CanvasInspectorMode::Off, "Off"),
-                (CanvasInspectorMode::Silhouette, "Silhouette"),
-                (CanvasInspectorMode::BlackLight, "Black Light"),
-            ] {
-                if ui.selectable_label(guides.inspector == mode, label).clicked() {
-                    out.set_inspector = Some(mode);
-                }
-            }
-        });
-        if guides.inspector != CanvasInspectorMode::Off {
-            let mut sens = guides.inspector_sensitivity;
-            if ui.add(egui::Slider::new(&mut sens, 0..=100).text(tl!("Sensitivity"))).changed() {
-                out.set_inspector_sensitivity = Some(sens);
+pub(crate) fn motion_guides_panel_ui(ui: &mut egui::Ui, t: &Tokens, tl: Option<&Timeline>, guides: &AnimGuidesUiState, out: &mut AnimToolsCollect) {
+    ui.label(RichText::new(tl!("View Inspector")).color(t.text_dim));
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label) in [
+            (CanvasInspectorMode::Off, "Off"),
+            (CanvasInspectorMode::Silhouette, "Silhouette"),
+            (CanvasInspectorMode::BlackLight, "Black Light"),
+        ] {
+            if ui.selectable_label(guides.inspector == mode, label).clicked() {
+                out.set_inspector = Some(mode);
             }
         }
-        ui.separator();
-
-        let mut arc_on = guides.arc.enabled;
-        if ui.checkbox(&mut arc_on, tl!("Spacing Arc Ruler")).changed() {
-            out.set_arc_enabled = Some(arc_on);
-        }
-        if guides.arc.enabled {
-            let mut steps = guides.arc.steps;
-            if ui.add(egui::Slider::new(&mut steps, 3..=24).text(tl!("Steps"))).changed() {
-                out.set_arc_steps = Some(steps);
-            }
-            ui.horizontal(|ui| {
-                let mut ein = guides.arc.ease_in;
-                if ui.checkbox(&mut ein, tl!("Ease In")).changed() {
-                    out.set_arc_ease_in = Some(ein);
-                }
-                let mut eout = guides.arc.ease_out;
-                if ui.checkbox(&mut eout, tl!("Ease Out")).changed() {
-                    out.set_arc_ease_out = Some(eout);
-                }
-                if ui.small_button(tl!("Reset")).clicked() {
-                    out.reset_arc = true;
-                }
-            });
-        }
-        ui.separator();
-
-        let mut pins_on = guides.track_pins_enabled;
-        if ui.checkbox(&mut pins_on, format!("Arc Tracker Pins ({})", guides.track_pins.len())).changed() {
-            out.set_track_pins_enabled = Some(pins_on);
-        }
-        ui.horizontal(|ui| {
-            if ui.small_button(format!("Pin F{}", tl.current + 1)).clicked() {
-                out.pin_current = true;
-            }
-            if !guides.track_pins.is_empty() && ui.small_button(tl!("Clear Pins")).clicked() {
-                out.clear_pins = true;
-            }
-        });
-        ui.separator();
-        ui.weak(tl!("Hold Alt+Q on canvas to Flip-Book prev/cur/next frames."));
     });
+    if guides.inspector != CanvasInspectorMode::Off {
+        let mut sens = guides.inspector_sensitivity;
+        if ui.add(egui::Slider::new(&mut sens, 0..=100).text(tl!("Sensitivity"))).changed() {
+            out.set_inspector_sensitivity = Some(sens);
+        }
+    }
+    ui.separator();
+
+    let mut arc_on = guides.arc.enabled;
+    if ui.checkbox(&mut arc_on, tl!("Spacing Arc Ruler")).changed() {
+        out.set_arc_enabled = Some(arc_on);
+    }
+    if guides.arc.enabled {
+        let mut steps = guides.arc.steps;
+        if ui.add(egui::Slider::new(&mut steps, 3..=24).text(tl!("Steps"))).changed() {
+            out.set_arc_steps = Some(steps);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut ein = guides.arc.ease_in;
+            if ui.checkbox(&mut ein, tl!("Ease In")).changed() {
+                out.set_arc_ease_in = Some(ein);
+            }
+            let mut eout = guides.arc.ease_out;
+            if ui.checkbox(&mut eout, tl!("Ease Out")).changed() {
+                out.set_arc_ease_out = Some(eout);
+            }
+            if ui.small_button(tl!("Reset")).clicked() {
+                out.reset_arc = true;
+            }
+        });
+    }
+    ui.separator();
+
+    let mut pins_on = guides.track_pins_enabled;
+    if ui.checkbox(&mut pins_on, format!("Arc Tracker Pins ({})", guides.track_pins.len())).changed() {
+        out.set_track_pins_enabled = Some(pins_on);
+    }
+    let cur_frame = tl.map_or(0, |timeline| timeline.current);
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(tl.is_some(), egui::Button::new(format!("Pin F{}", cur_frame + 1)).small()).clicked() {
+            out.pin_current = true;
+        }
+        if !guides.track_pins.is_empty() && ui.small_button(tl!("Clear Pins")).clicked() {
+            out.clear_pins = true;
+        }
+    });
+    ui.separator();
+    ui.weak(tl!("Hold Alt+Q on canvas to Flip-Book prev/cur/next frames."));
 }
 
 fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
