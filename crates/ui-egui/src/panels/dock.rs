@@ -331,6 +331,7 @@ pub(crate) fn dock_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, group: crate
         (Group::Timeline, _) => crate::timeline_ui::panel_body(app, ui),
         (Group::CameraStudio, _) => crate::timeline_ui::camera_studio_panel_body(app, ui),
         (Group::CameraSettings, tab) => crate::timeline_ui::camera_settings_tab_body(app, ui, tab),
+        (Group::CameraQuick, _) => crate::timeline_ui::camera_quick_panel_body(app, ui),
         (Group::AudioStudio, _) => crate::timeline_ui::audio_studio_panel_body(app, ui),
         (Group::AnimTools, 0) => crate::timeline_ui::anim_color_suite_panel_body(app, ui),
         (Group::AnimTools, 1) => crate::timeline_ui::anim_motion_guides_panel_body(app, ui),

@@ -46,6 +46,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("cameraTransform", "Transform", Group::CameraSettings),
     ("cameraFraming", "Framing & Blur", Group::CameraSettings),
     ("cameraShake", "Shake", Group::CameraSettings),
+    ("cameraQuick", "2D Camera", Group::CameraQuick),
     ("audioStudio", "Audio Studio", Group::AudioStudio),
     ("animColorSuite", "Color Suite", Group::AnimTools),
     ("animMotionGuides", "Motion Guides", Group::AnimTools),
@@ -592,6 +593,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "audioStudio" => Some([740.0, 250.0]),
         "cameraStudio" => Some([800.0, 340.0]),
         "cameraTransform" | "cameraFraming" | "cameraShake" => Some([340.0, 440.0]),
+        "cameraQuick" => Some([760.0, 440.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
         _ => None,
     }
@@ -616,6 +618,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
     let (raw_x, raw_y) = match panel {
         "audioStudio" => (area.center().x - w * 0.5, area.bottom() - h - 24.0),
         "cameraStudio" => (area.center().x - w * 0.5, area.top() + 28.0),
+        "cameraQuick" => (area.left() + 24.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
     };
@@ -877,6 +880,7 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "cameraTransform"
                 | "cameraFraming"
                 | "cameraShake"
+                | "cameraQuick"
                 | "audioStudio"
                 | "animColorSuite"
                 | "animMotionGuides"
@@ -1249,7 +1253,14 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
             } else {
                 // The native group's smallest height, tab strip included.
                 let height = PANELS.iter().find(|p| p.0 == id).map_or(80.0, |p| p.2.min_height() - strip);
-                craft_ui::docking::PanelLimits { min: egui::vec2(220.0, height), ..Default::default() }
+                let min_w = if matches!(id.as_str(), "audioStudio" | "cameraStudio")
+                    && (floats(&layout, id) || !in_dock_column(&layout, id))
+                {
+                    440.0
+                } else {
+                    220.0
+                };
+                craft_ui::docking::PanelLimits { min: egui::vec2(min_w, height), ..Default::default() }
             }
         },
         &mut PanelContent { app, collapsed: &collapsed, fillers: &fillers, card: &card, strip, commands: &mut commands },
@@ -1889,6 +1900,7 @@ pub(crate) fn prepare_legacy_update(
                 Group::Timeline => tabs.timeline,
                 Group::CameraStudio => tabs.camera_studio,
                 Group::CameraSettings => tabs.camera_settings,
+                Group::CameraQuick => tabs.camera_quick,
                 Group::AudioStudio => tabs.audio_studio,
                 Group::AnimTools => tabs.anim_tools,
             };
@@ -2049,7 +2061,7 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             return;
         }
         let pro = app.ui.theme.is_pro();
-        const AUX_GROUPS: [Group; 5] = [Group::Timeline, Group::CameraStudio, Group::CameraSettings, Group::AudioStudio, Group::AnimTools];
+        const AUX_GROUPS: [Group; 6] = [Group::Timeline, Group::CameraStudio, Group::CameraSettings, Group::CameraQuick, Group::AudioStudio, Group::AnimTools];
         for group in Group::ALL.into_iter().chain(AUX_GROUPS) {
             *group.shown_mut(&mut app.ui.panels) = PANELS.iter().filter(|p| p.2 == group).any(|p| layout.contains(&p.0.to_owned()));
             for (index, label) in group.tabs(pro).iter().enumerate() {

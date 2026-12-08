@@ -2501,3 +2501,42 @@ fn reopening_closed_anim_tools_stays_floating_unified_with_unique_window_ids() {
     let ids_after: std::collections::HashSet<u64> = layout.floating.iter().map(|w| w.id).collect();
     assert_eq!(ids_after.len(), layout.floating.len(), "floating window IDs must remain unique after reopen");
 }
+
+#[test]
+fn camera_quick_opens_floating_coexists_with_camera_settings_and_reopens_cleanly() {
+    let mut app = app();
+    app.last_canvas_rect = egui::Rect::from_min_size(pos2(0.0, 24.0), vec2(1200.0, 720.0));
+
+    app.run("window.panel.cameraQuick", json!({ "show": true })).unwrap();
+    let ws = app.ui.docking.as_ref().expect("docking workspace created");
+    assert!(valid_workspace(ws));
+    assert!(floats(&ws.layout, "cameraQuick"));
+    assert_eq!(checked(&app, "window.panel.cameraQuick"), Some(true));
+    let quick_win = ws.layout.floating.iter().find(|w| w.contains(&"cameraQuick".to_owned())).expect("floating cameraQuick window");
+    assert!(quick_win.id > 0);
+    assert!((quick_win.rect[2] - 760.0).abs() < 1.0, "expected width ~760, got {}", quick_win.rect[2]);
+    assert!((quick_win.rect[3] - 440.0).abs() < 1.0, "expected height ~440, got {}", quick_win.rect[3]);
+
+    app.run("window.panel.cameraSettings", json!({ "show": true })).unwrap();
+    let ws_both = app.ui.docking.as_ref().expect("docking workspace");
+    assert!(valid_workspace(ws_both));
+    assert!(floats(&ws_both.layout, "cameraQuick"));
+    assert!(CAMERA_SETTINGS_TABS.iter().all(|id| floats(&ws_both.layout, id)));
+    assert_eq!(checked(&app, "window.panel.cameraQuick"), Some(true));
+    assert_eq!(checked(&app, "window.panel.cameraSettings"), Some(true));
+    let ids: std::collections::HashSet<u64> = ws_both.layout.floating.iter().map(|w| w.id).collect();
+    assert_eq!(ids.len(), ws_both.layout.floating.len(), "floating window IDs must be unique");
+
+    app.run("window.panel.cameraQuick", json!({ "show": false })).unwrap();
+    assert_eq!(checked(&app, "window.panel.cameraQuick"), Some(false));
+    assert_eq!(checked(&app, "window.panel.cameraSettings"), Some(true));
+    assert!(!lay(&app).contains(&"cameraQuick".to_owned()));
+
+    app.run("window.panel.cameraQuick", json!({ "show": true })).unwrap();
+    let ws_reopened = app.ui.docking.as_ref().expect("docking workspace");
+    assert!(valid_workspace(ws_reopened));
+    assert!(floats(&ws_reopened.layout, "cameraQuick"));
+    assert_eq!(checked(&app, "window.panel.cameraQuick"), Some(true));
+    let ids_after: std::collections::HashSet<u64> = ws_reopened.layout.floating.iter().map(|w| w.id).collect();
+    assert_eq!(ids_after.len(), ws_reopened.layout.floating.len(), "floating window IDs must remain unique after reopen");
+}

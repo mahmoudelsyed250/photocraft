@@ -942,6 +942,9 @@ pub struct TimelineUi {
     /// Fallback PNG Sequence + WAV notice when `ffmpeg` is unavailable.
     #[serde(default, skip)]
     pub playblast_fallback: Option<crate::panels::timeline_playblast::PlayblastFallbackNotice>,
+    /// Confirmation modal visibility before deleting the document timeline.
+    #[serde(default, skip)]
+    pub delete_confirm_open: bool,
 }
 
 impl Default for TimelineUi {
@@ -1062,6 +1065,7 @@ impl Default for TimelineUi {
             stack_layer_drag: None,
             playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState::default(),
             playblast_fallback: None,
+            delete_confirm_open: false,
         }
     }
 }
@@ -1559,7 +1563,19 @@ pub(crate) fn paint_move_ghosts(
 }
 
 pub(crate) fn compact_dropdown_button(ui: &mut egui::Ui, t: &Tokens, icon: &str, tooltip: &str, access_label: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+    compact_dropdown_button_sized(ui, t, icon, tooltip, access_label, vec2(34.0, 22.0), 13.0)
+}
+
+fn compact_dropdown_button_sized(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    icon: &str,
+    tooltip: &str,
+    access_label: &str,
+    size: egui::Vec2,
+    icon_size: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let (fill, stroke, tint) = if open {
         (t.accent_soft, Stroke::new(1.0, t.accent_border), t.accent_text)
@@ -1570,17 +1586,31 @@ pub(crate) fn compact_dropdown_button(ui: &mut egui::Ui, t: &Tokens, icon: &str,
     };
     ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    let icon_rect = Rect::from_min_max(rect.min + vec2(3.0, 0.0), pos2(rect.left() + 19.0, rect.bottom()));
-    let arrow_rect = Rect::from_min_max(pos2(rect.right() - 13.0, rect.top()), rect.max - vec2(2.0, 0.0));
-    crate::icons::paint(ui, icon_rect, icon, 13.0, tint);
-    crate::icons::paint(ui, arrow_rect, "chevron-down", 10.0, tint);
+    let arrow_w = (size.x * 0.36).clamp(13.0, 16.0);
+    let icon_rect = Rect::from_min_max(rect.min + vec2(3.0, 0.0), pos2(rect.right() - arrow_w, rect.bottom()));
+    let arrow_rect = Rect::from_min_max(pos2(rect.right() - arrow_w, rect.top()), rect.max - vec2(2.0, 0.0));
+    let arrow_size = (icon_size * 0.76).clamp(10.0, 12.0);
+    crate::icons::paint(ui, icon_rect, icon, icon_size, tint);
+    crate::icons::paint(ui, arrow_rect, "chevron-down", arrow_size, tint);
     let resp = resp.on_hover_text(tooltip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), access_label));
     resp
 }
 
 fn compact_letter_button(ui: &mut egui::Ui, t: &Tokens, letter: &str, access_label: &str, tooltip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    compact_letter_button_sized(ui, t, letter, access_label, tooltip, vec2(24.0, 22.0), 11.5)
+}
+
+fn compact_letter_button_sized(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    letter: &str,
+    access_label: &str,
+    tooltip: &str,
+    size: egui::Vec2,
+    font_size: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (fill, stroke, fg) = if resp.hovered() {
         (t.hover, Stroke::new(1.0, t.field_border), t.text)
     } else {
@@ -1588,7 +1618,7 @@ fn compact_letter_button(ui: &mut egui::Ui, t: &Tokens, letter: &str, access_lab
     };
     ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
     ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), fg);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(font_size), fg);
     let resp = resp.on_hover_text(tooltip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), access_label));
     resp
@@ -1920,7 +1950,13 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
     if res.discard_free_preview {
         app.ui.timeline.camera_free_preview = None;
     }
-    if res.stop {
+    if res.reset_pivot {
+        app.ui.timeline.camera_pivot_doc = None;
+    }
+    if res.fit_camera_to_view {
+        app.ui.timeline.camera_fit_requested = true;
+    }
+    if res.stop && app.ui.timeline.playing {
         app.ui.timeline.playing = false;
         app.audio_player.stop();
     }
@@ -2099,6 +2135,39 @@ pub fn camera_settings_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab:
     apply_camera_studio_result(app, &ctx, res);
 }
 
+pub fn camera_quick_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let Some((doc, tl, locks)) = app.session.active().and_then(|st| {
+        let tl = st.doc.timeline.clone()?;
+        let locks = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc)
+            .map(|cam| app.session.camera_channel_locks(st.doc.id, cam.id))
+            .unwrap_or_default();
+        Some((st.doc.clone(), tl, locks))
+    }) else {
+        ui.weak(tl!("Create a timeline to use 2D Camera."));
+        return;
+    };
+    let t = Tokens::get(ui.ctx());
+    let mut cam_rename_buf = app.ui.timeline.camera_rename_buf.clone();
+    let mut res = crate::panels::timeline_camera::CameraMenuResult::default();
+    let cam_state = crate::panels::timeline_camera::CameraDropdownState {
+        doc: Some(&doc),
+        tl: &tl,
+        locks,
+        camera_view_active: app.ui.timeline.camera_view_active,
+        camera_overlay_visible: app.ui.timeline.camera_overlay_visible,
+        camera_edit_on_canvas: app.ui.timeline.camera_edit_on_canvas,
+        camera_auto_key: app.ui.timeline.camera_auto_key,
+        free_preview: app.ui.timeline.camera_free_preview,
+        camera_popup_open: true,
+    };
+    egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        crate::panels::timeline_camera::paint_camera_full_settings(ui, &t, &cam_state, &mut cam_rename_buf, false, &mut res);
+    });
+    app.ui.timeline.camera_rename_buf = cam_rename_buf;
+    let ctx = ui.ctx().clone();
+    apply_camera_studio_result(app, &ctx, res);
+}
+
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let (doc_cloned, active_id) = match app.session.active() {
@@ -2266,67 +2335,6 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     app.ui.timeline.onion = onion;
     app.ui.timeline.eq_last_col = eq_last_col;
-}
-
-fn camera_quick_popup_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if !app.ui.timeline.open || !app.ui.timeline.camera_popup.open {
-        return;
-    }
-    let Some((doc, tl, locks)) = app.session.active().and_then(|st| {
-        let tl = st.doc.timeline.clone()?;
-        let locks = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc)
-            .map(|cam| app.session.camera_channel_locks(st.doc.id, cam.id))
-            .unwrap_or_default();
-        Some((st.doc.clone(), tl, locks))
-    }) else {
-        return;
-    };
-    let t = Tokens::get(ctx);
-    let mut pop = app.ui.timeline.camera_popup;
-    let mut cam_rename_buf = app.ui.timeline.camera_rename_buf.clone();
-    let mut res = crate::panels::timeline_camera::CameraMenuResult::default();
-    let cam_state = crate::panels::timeline_camera::CameraDropdownState {
-        doc: Some(&doc),
-        tl: &tl,
-        locks,
-        camera_view_active: app.ui.timeline.camera_view_active,
-        camera_overlay_visible: app.ui.timeline.camera_overlay_visible,
-        camera_edit_on_canvas: app.ui.timeline.camera_edit_on_canvas,
-        camera_auto_key: app.ui.timeline.camera_auto_key,
-        free_preview: app.ui.timeline.camera_free_preview,
-        camera_popup_open: pop.open,
-    };
-    let has_cam = crate::canvas::camera_overlay::active_camera_for_edit(&doc).or(tl.camera.as_ref()).is_some();
-    let default_w = if has_cam {
-        (ctx.content_rect().width() - 32.0).clamp(320.0, 760.0)
-    } else {
-        260.0
-    };
-    let cfg = crate::panels::timeline_popup::PinnablePopupConfig {
-        id_salt: "timeline-camera-quick-popup",
-        title: tl!("2D Camera"),
-        pin_label: tl!("Pin 2D Camera"),
-        close_label: tl!("Close 2D Camera"),
-        fallback_anchor: pos2(24.0, 180.0),
-        default_width: default_w,
-        suppress_outside_close: false,
-    };
-    crate::panels::timeline_popup::show_pinnable_toolbar_popup(
-        ctx,
-        &t,
-        &cfg,
-        &mut pop,
-        |_| {},
-        |ui| {
-            crate::panels::timeline_camera::paint_camera_full_settings(ui, &t, &cam_state, &mut cam_rename_buf, true, &mut res);
-        },
-    );
-    if res.close_popup {
-        pop.close_if_unpinned();
-    }
-    app.ui.timeline.camera_popup = pop;
-    app.ui.timeline.camera_rename_buf = cam_rename_buf;
-    apply_camera_studio_result(app, ctx, res);
 }
 
 fn cel_kind_popup_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -4030,8 +4038,7 @@ struct TimelineFrameCollect {
     camera_fit_range: Option<(usize, usize)>,
     open_playblast_dialog: bool,
     clear_playback_cache: bool,
-    toggle_camera_popup: bool,
-    camera_btn_rect: Option<Rect>,
+    open_delete_confirm: bool,
     toggle_cel_kind_popup: bool,
     cel_kind_btn_rect: Option<Rect>,
     toggle_capture_popup: bool,
@@ -4126,11 +4133,8 @@ impl TimelineFrameCollect {
         if c.fit_frame_range.is_some() {
             self.camera_fit_range = c.fit_frame_range;
         }
-        if c.toggle_camera_popup {
-            self.toggle_camera_popup = true;
-        }
-        if c.camera_btn_rect.is_some() {
-            self.camera_btn_rect = c.camera_btn_rect;
+        if let Some(show) = c.camera_quick_cmd {
+            self.panel_commands.push(("window.panel.cameraQuick", show));
         }
         if let Some(cf) = c.scrubbed_frame {
             self.scrubbed_frame = Some(cf);
@@ -4273,7 +4277,15 @@ fn import_sequence_dropdown(
     seq_opts: &mut SeqImportUiOpts,
     collected: &mut TimelineFrameCollect,
 ) {
-    let seq_resp = compact_dropdown_button(ui, t, "folder-open", tl!("Import Image Sequence into Timeline"), tl!("Import image sequence"));
+    let seq_resp = compact_dropdown_button_sized(
+        ui,
+        t,
+        "folder-open",
+        tl!("Import Image Sequence into Timeline"),
+        tl!("Import image sequence"),
+        vec2(42.0, 26.0),
+        14.5,
+    );
     egui::Popup::menu(&seq_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(250.0);
         if ui.button(tl!("Import Folder (Linked Streaming)...")).clicked() {
@@ -4441,18 +4453,20 @@ fn render_step_control(
 ) {
     let max_step = photocraft_doc::video::MAX_STEP;
     let shorter = step.saturating_sub(1).max(1);
-    if shorter != step && crate::icons::button(ui, "minus", 18.0, false, tl!("Shorter drawing step")).clicked() {
+    if shorter != step && crate::icons::button_with_icon_size(ui, "minus", 26.0, 14.5, false, tl!("Shorter drawing step")).clicked() {
         collected.actions.push(("animation.setStep", json!({ "step": shorter })));
     }
-    ui.label(RichText::new(tl!("Step")).color(t.text_dim));
+    ui.label(RichText::new(tl!("Step")).size(11.5).color(t.text_dim));
     if scene_open {
-        ui.label(RichText::new(format!("{step}")).color(t.text).monospace());
+        ui.label(RichText::new(format!("{step}")).size(11.5).color(t.text).monospace());
     } else {
         let step_id = egui::Id::unique("timeline-step-input");
         if !ui.ctx().memory(|m| m.has_focus(step_id)) {
             *step_input = step.to_string();
         }
-        let s_resp = ui.add(egui::TextEdit::singleline(step_input).id(step_id).desired_width(36.0)).on_hover_text(tl!("Drawing Step (1..=24)"));
+        let s_resp = ui
+            .add_sized(vec2(38.0, 26.0), egui::TextEdit::singleline(step_input).id(step_id).font(egui::FontId::proportional(11.5)))
+            .on_hover_text(tl!("Drawing Step (1..=24)"));
         s_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Drawing step")));
         let enter = s_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if s_resp.lost_focus() || enter {
@@ -4468,7 +4482,7 @@ fn render_step_control(
         }
     }
     let longer = step.saturating_add(1).min(max_step);
-    if longer != step && crate::icons::button(ui, "plus", 18.0, false, tl!("Longer drawing step")).clicked() {
+    if longer != step && crate::icons::button_with_icon_size(ui, "plus", 26.0, 14.5, false, tl!("Longer drawing step")).clicked() {
         collected.actions.push(("animation.setStep", json!({ "step": longer })));
     }
 }
@@ -4560,6 +4574,16 @@ fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            timeline_settings_menu(
+                s.app,
+                ui,
+                s.t,
+                s.tl,
+                s.pitch,
+                s.app.session.auto_unlink_held,
+                s.selection,
+                s.collected,
+            );
             let cam_set_open = crate::panel_docking::checked(s.app, "window.panel.cameraSettings").unwrap_or(false);
             render_compact_panel_icon_button(
                 ui,
@@ -4593,6 +4617,7 @@ fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
                 "window.panel.audioStudio",
                 s.collected,
             );
+            render_fps_duration_readout(ui, s.app, s.t, s.tl);
         });
     });
     header_resp.response.rect
@@ -4636,81 +4661,86 @@ fn render_loop_work_area_button(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
     }
 }
 
-fn render_header_row2_transport_tools(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
-    let playing = s.app.ui.timeline.playing;
-    ui.horizontal_wrapped(|ui| {
-        let play_icon = if playing { "pause" } else { "play" };
-        if crate::icons::button(ui, play_icon, 22.0, playing, if playing { tl!("Pause") } else { tl!("Play") }).clicked() {
-            s.collected.toggle_play = true;
-        }
-        if crate::icons::button(ui, "square", 22.0, false, tl!("Stop")).clicked() {
-            if !playing {
-                s.collected.actions.push(("timeline.setFrame", json!({ "frame": 0 })));
-            }
-            s.collected.stop_play = true;
-        }
-        render_loop_work_area_button(ui, s);
-        playback_speed_dropdown_button(ui, s.t, s.app.ui.timeline.playback_speed, s.collected);
-        if crate::icons::button(ui, "chevron-left", 22.0, false, tl!("Previous frame")).clicked() {
-            s.collected.stop_play = true;
-            s.collected.scrub_after_actions = true;
-            s.collected.actions.push(("timeline.previousFrame", json!({})));
-        }
-        render_frame_jump_input(ui, s.t, s.tl, s.app.ui.timeline.scene.open, s.frame_input, s.collected);
-        if crate::icons::button(ui, "chevron-right", 22.0, false, tl!("Next frame")).clicked() {
-            s.collected.stop_play = true;
-            s.collected.scrub_after_actions = true;
-            s.collected.actions.push(("timeline.nextFrame", json!({})));
-        }
-        ui.label(RichText::new(format!("{:.2}s", s.tl.time())).color(s.t.text_dim).monospace());
-        marker_toolbar_buttons(ui, s.t, s.app.session.active().and_then(|st| st.doc.audio.as_ref()), s.tl.current, s.collected);
-
-        let mut anim_out = crate::panels::timeline_anim_tools::AnimToolsCollect::default();
-        let active_cleanup = s
-            .app
-            .session
-            .active()
-            .and_then(|st| st.active_layer.and_then(|lid| st.doc.layer(lid)))
-            .is_some_and(crate::panels::timeline_anim_tools::is_cleanup_layer);
-        crate::panels::timeline_anim_tools::cleanup_toolbar_button(ui, s.t, active_cleanup, &mut anim_out);
-        if anim_out.stop {
-            s.collected.stop_play = true;
-        }
-        s.collected.anim_tools = anim_out;
-
-        render_compact_panel_icon_button(
-            ui,
-            s.t,
-            "palette",
-            tl!("Animation Tools"),
-            tl!("Animation Tools (Color Suite, Motion Guides, Pose Bank, Blueprint) - Left-click: Open/Focus | Right-click: Close"),
-            anim_tools_lit(s.app),
-            "window.panel.animTools",
-            s.collected,
-        );
-
-        if s.app.session.active().is_some_and(|st| photocraft_engine::video_cmds::doc_has_linked_video(&st.doc)) {
-            preview_quality_switcher(ui, s.t, s.collected);
-        }
-        ui.separator();
-        if crate::widgets::secondary_button(ui, tl!("Scene Settings"), 0.0).clicked() {
-            s.collected.scene_open = true;
-        }
-        timeline_settings_menu(
-            s.app,
-            ui,
-            s.t,
-            s.tl,
-            s.pitch,
-            s.app.session.auto_unlink_held,
-            s.selection,
-            s.collected,
-        );
-        if crate::icons::button(ui, "trash", 20.0, false, tl!("Delete Timeline")).clicked() {
+fn render_delete_timeline_button(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    let tip = tl!("Delete Timeline (Click: Confirm | Ctrl+Click: Delete Immediately)");
+    let resp = crate::icons::button_with_icon_size_tip(ui, "trash", 20.0, 10.0, false, tl!("Delete Timeline"), false)
+        .on_hover_text(tip);
+    if resp.clicked() {
+        if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
             s.collected.stop_play = true;
             s.collected.actions.push(("timeline.delete", json!({})));
+        } else {
+            s.collected.open_delete_confirm = true;
         }
-        render_fps_duration_readout(ui, s.app, s.t, s.tl);
+    }
+}
+
+fn render_header_row2_left(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    let playing = s.app.ui.timeline.playing;
+    let play_icon = if playing { "pause" } else { "play" };
+    if crate::icons::button(ui, play_icon, 22.0, playing, if playing { tl!("Pause") } else { tl!("Play") }).clicked() {
+        s.collected.toggle_play = true;
+    }
+    if crate::icons::button(ui, "square", 22.0, false, tl!("Stop")).clicked() {
+        if !playing {
+            s.collected.actions.push(("timeline.setFrame", json!({ "frame": 0 })));
+        }
+        s.collected.stop_play = true;
+    }
+    render_loop_work_area_button(ui, s);
+    playback_speed_dropdown_button(ui, s.t, s.app.ui.timeline.playback_speed, s.collected);
+    if crate::icons::button(ui, "chevron-left", 22.0, false, tl!("Previous frame")).clicked() {
+        s.collected.stop_play = true;
+        s.collected.scrub_after_actions = true;
+        s.collected.actions.push(("timeline.previousFrame", json!({})));
+    }
+    render_frame_jump_input(ui, s.t, s.tl, s.app.ui.timeline.scene.open, s.frame_input, s.collected);
+    if crate::icons::button(ui, "chevron-right", 22.0, false, tl!("Next frame")).clicked() {
+        s.collected.stop_play = true;
+        s.collected.scrub_after_actions = true;
+        s.collected.actions.push(("timeline.nextFrame", json!({})));
+    }
+    ui.label(RichText::new(format!("{:.2}s", s.tl.time())).color(s.t.text_dim).monospace());
+    marker_toolbar_buttons(ui, s.t, s.app.session.active().and_then(|st| st.doc.audio.as_ref()), s.tl.current, s.collected);
+
+    let mut anim_out = crate::panels::timeline_anim_tools::AnimToolsCollect::default();
+    let active_cleanup = s
+        .app
+        .session
+        .active()
+        .and_then(|st| st.active_layer.and_then(|lid| st.doc.layer(lid)))
+        .is_some_and(crate::panels::timeline_anim_tools::is_cleanup_layer);
+    crate::panels::timeline_anim_tools::cleanup_toolbar_button(ui, s.t, active_cleanup, &mut anim_out);
+    if anim_out.stop {
+        s.collected.stop_play = true;
+    }
+    s.collected.anim_tools = anim_out;
+
+    render_compact_panel_icon_button(
+        ui,
+        s.t,
+        "palette",
+        tl!("Animation Tools"),
+        tl!("Animation Tools (Color Suite, Motion Guides, Pose Bank, Blueprint) - Left-click: Open/Focus | Right-click: Close"),
+        anim_tools_lit(s.app),
+        "window.panel.animTools",
+        s.collected,
+    );
+
+    if s.app.session.active().is_some_and(|st| photocraft_engine::video_cmds::doc_has_linked_video(&st.doc)) {
+        preview_quality_switcher(ui, s.t, s.collected);
+    }
+}
+
+fn render_header_row2_transport_tools(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    ui.horizontal(|ui| {
+        render_header_row2_left(ui, s);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            render_delete_timeline_button(ui, s);
+            if crate::widgets::secondary_button(ui, tl!("Scene Settings"), 0.0).clicked() {
+                s.collected.scene_open = true;
+            }
+        });
     });
 }
 
@@ -4724,9 +4754,8 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
             s.collected.stop_play = true;
             s.collected.actions.push(("layer.new.staticLayer", json!({})));
         }
-        ui.separator();
-        import_sequence_dropdown(ui, s.t, s.active_is_anim, s.seq_opts, s.collected);
         view_mode_dropdown_button(ui, s.t, s.app.ui.timeline.view_mode, s.app.ui.timeline.stack_include_static, s.collected);
+        ui.add_space(32.0);
 
         let mut audio_out = crate::panels::timeline_audio::AudioMenuResult::default();
         crate::panels::timeline_audio::audio_toolbar_dropdown(
@@ -4767,7 +4796,7 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
             camera_edit_on_canvas: s.app.ui.timeline.camera_edit_on_canvas,
             camera_auto_key: s.app.ui.timeline.camera_auto_key,
             free_preview: s.app.ui.timeline.camera_free_preview,
-            camera_popup_open: s.app.ui.timeline.camera_popup.open,
+            camera_popup_open: crate::panel_docking::checked(s.app, "window.panel.cameraQuick").unwrap_or(false),
         };
         crate::panels::timeline_camera::camera_toolbar_dropdown(ui, s.t, &cam_state, &mut cam_out);
         s.collected.merge_camera(cam_out);
@@ -4776,7 +4805,7 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
 
 fn render_duplicate_cel_button(ui: &mut egui::Ui, multi_sel: bool, cur: usize, targets_json: &Value, collected: &mut TimelineFrameCollect) {
     if multi_sel {
-        let dup_resp = crate::icons::button(ui, "copy", 22.0, false, tl!("Duplicate cel"));
+        let dup_resp = crate::icons::button_with_icon_size(ui, "copy", 26.0, 14.5, false, tl!("Duplicate cel"));
         egui::Popup::menu(&dup_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(175.0);
             if ui.button(tl!("Duplicate In-Place")).clicked() {
@@ -4790,7 +4819,7 @@ fn render_duplicate_cel_button(ui: &mut egui::Ui, multi_sel: bool, cur: usize, t
                 ui.close();
             }
         });
-    } else if crate::icons::button(ui, "copy", 22.0, false, tl!("Duplicate cel")).clicked() {
+    } else if crate::icons::button_with_icon_size(ui, "copy", 26.0, 14.5, false, tl!("Duplicate cel")).clicked() {
         collected.stop_play = true;
         collected.actions.push(("animation.duplicateCel", json!({ "frame": cur, "after": true, "useStep": true })));
     }
@@ -4810,7 +4839,7 @@ fn render_cel_kind_controls(
         ("I", "inBetween", CelKind::InBetween, tl!("Set In-Between"), tl!("Classify selected cel(s) as In-Between (Alt+Shift+3)")),
     ] {
         let active_k = current_kind == Some(kind_val);
-        let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
         let (fill, stroke, fg) = if active_k {
             (kind_fill(t, kind_val), Stroke::new(1.0, t.accent_border), t.primary_text)
         } else if resp.hovered() {
@@ -4820,7 +4849,7 @@ fn render_cel_kind_controls(
         };
         ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
         ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.0), fg);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), fg);
         let resp = resp.on_hover_text(tip);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), access_label));
         if resp.clicked() {
@@ -4829,7 +4858,7 @@ fn render_cel_kind_controls(
         }
     }
     let kind_tip = current_kind.map_or_else(|| tl!("Cel Kind & Key Navigation").to_string(), |k| format!("Cel Kind ({}) & Key Navigation", kind_name(k)));
-    let (k_rect, k_resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+    let (k_rect, k_resp) = ui.allocate_exact_size(vec2(42.0, 26.0), Sense::click());
     let (k_fill, k_stroke, k_tint) = if popup_open {
         (t.accent_soft, Stroke::new(1.0, t.accent_border), t.accent_text)
     } else if k_resp.hovered() {
@@ -4839,10 +4868,10 @@ fn render_cel_kind_controls(
     };
     ui.painter().rect_filled(k_rect, egui::CornerRadius::from(t.radius_sm), k_fill);
     ui.painter().rect_stroke(k_rect, egui::CornerRadius::from(t.radius_sm), k_stroke, StrokeKind::Inside);
-    let icon_r = Rect::from_min_max(k_rect.min + vec2(3.0, 0.0), pos2(k_rect.left() + 19.0, k_rect.bottom()));
-    let arrow_r = Rect::from_min_max(pos2(k_rect.right() - 13.0, k_rect.top()), k_rect.max - vec2(2.0, 0.0));
-    crate::icons::paint(ui, icon_r, "diamond", 13.0, k_tint);
-    crate::icons::paint(ui, arrow_r, "chevron-down", 10.0, k_tint);
+    let icon_r = Rect::from_min_max(k_rect.min + vec2(3.0, 0.0), pos2(k_rect.right() - 15.0, k_rect.bottom()));
+    let arrow_r = Rect::from_min_max(pos2(k_rect.right() - 15.0, k_rect.top()), k_rect.max - vec2(2.0, 0.0));
+    crate::icons::paint(ui, icon_r, "diamond", 14.5, k_tint);
+    crate::icons::paint(ui, arrow_r, "chevron-down", 11.0, k_tint);
     let k_resp = k_resp.on_hover_text(kind_tip);
     k_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Cel Kind")));
     collected.cel_kind_btn_rect = Some(k_rect);
@@ -4852,10 +4881,10 @@ fn render_cel_kind_controls(
 }
 
 fn render_capture_split_button(ui: &mut egui::Ui, t: &Tokens, open: bool, collected: &mut TimelineFrameCollect) {
-    let (rect, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(42.0, 26.0), Sense::hover());
     collected.capture_btn_rect = Some(rect);
-    let icon_rect = Rect::from_min_max(rect.min, pos2(rect.left() + 23.0, rect.bottom()));
-    let arrow_rect = Rect::from_min_max(pos2(rect.left() + 23.0, rect.top()), rect.max);
+    let icon_rect = Rect::from_min_max(rect.min, pos2(rect.left() + 26.0, rect.bottom()));
+    let arrow_rect = Rect::from_min_max(pos2(rect.left() + 26.0, rect.top()), rect.max);
 
     let icon_resp = ui
         .interact(icon_rect, ui.scope_id().with("cap-icon-run"), Sense::click())
@@ -4880,8 +4909,8 @@ fn render_capture_split_button(ui: &mut egui::Ui, t: &Tokens, open: bool, collec
         [pos2(arrow_rect.left(), rect.top() + 3.0), pos2(arrow_rect.left(), rect.bottom() - 3.0)],
         Stroke::new(0.75, t.card_border),
     );
-    crate::icons::paint(ui, icon_rect.shrink2(vec2(2.0, 0.0)), "stamp", 13.0, icon_tint);
-    crate::icons::paint(ui, arrow_rect.shrink2(vec2(1.0, 0.0)), "chevron-down", 10.0, arrow_tint);
+    crate::icons::paint(ui, icon_rect.shrink2(vec2(2.0, 0.0)), "stamp", 14.5, icon_tint);
+    crate::icons::paint(ui, arrow_rect.shrink2(vec2(1.0, 0.0)), "chevron-down", 11.0, arrow_tint);
 
     let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     if icon_resp.clicked() {
@@ -4892,8 +4921,110 @@ fn render_capture_split_button(ui: &mut egui::Ui, t: &Tokens, open: bool, collec
     }
 }
 
-fn render_header_row4_cels_capture(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+fn render_row4_cel_edit_buttons(
+    ui: &mut egui::Ui,
+    s: &mut HeaderRowState<'_>,
+    cur: usize,
+    v_len: usize,
+    targets_json: &Value,
+    multi_sel: bool,
+) {
     let link_tracks = s.app.ui.timeline.link_tracks;
+    if crate::icons::button_with_icon_size(ui, "chevron-left", 26.0, 14.5, false, tl!("Previous drawing")).clicked() {
+        s.collected.stop_play = true;
+        s.collected.actions.push(("animation.previousDrawing", json!({})));
+    }
+    if crate::icons::button_with_icon_size(ui, "chevron-right", 26.0, 14.5, false, tl!("Next drawing")).clicked() {
+        s.collected.stop_play = true;
+        s.collected.actions.push(("animation.nextDrawing", json!({})));
+    }
+    if crate::icons::button_with_icon_size(ui, "plus", 26.0, 14.5, false, tl!("New cel")).clicked() {
+        s.collected.stop_play = true;
+        s.collected.actions.push(("animation.insertCel", json!({ "frame": cur, "after": true, "useStep": true })));
+    }
+    if crate::icons::button_with_icon_size_tip(ui, "file-plus", 26.0, 14.5, false, tl!("Insert blank frame"), false)
+        .on_hover_text(tl!("Insert Blank Frame Slot at Playhead"))
+        .clicked()
+    {
+        s.collected.stop_play = true;
+        s.collected.actions.push(("animation.frame.insert", json!({ "at": cur, "count": 1, "linked": link_tracks })));
+    }
+    render_duplicate_cel_button(ui, multi_sel, cur, targets_json, s.collected);
+    if crate::icons::button_with_icon_size_tip(ui, "eraser", 26.0, 14.5, false, tl!("Delete cel"), false)
+        .on_hover_text(tl!("Clear Cel Drawing: Erase the pixels inside this frame or selected frames while keeping empty slots"))
+        .clicked()
+    {
+        s.collected.stop_play = true;
+        let payload = if multi_sel { json!({ "targets": targets_json }) } else { json!({ "frame": cur }) };
+        s.collected.actions.push(("animation.deleteCel", payload));
+    }
+    if ui
+        .add_enabled_ui(v_len > 1, |ui| {
+            crate::icons::button_with_icon_size_tip(ui, "trash", 26.0, 14.5, false, tl!("Delete frame"), false)
+                .on_hover_text(tl!("Delete Frame Slot: Remove selected frame(s) from the timeline and shift following frames left"))
+        })
+        .inner
+        .clicked()
+        && v_len > 1
+    {
+        s.collected.stop_play = true;
+        let payload = if !s.selection.is_empty() {
+            json!({ "targets": targets_json, "linked": link_tracks })
+        } else {
+            json!({ "at": cur, "linked": link_tracks })
+        };
+        s.collected.actions.push(("animation.frame.delete", payload));
+    }
+}
+
+fn render_row4_timing_buttons(
+    ui: &mut egui::Ui,
+    s: &mut HeaderRowState<'_>,
+    cur: usize,
+    targets_json: &Value,
+    multi_sel: bool,
+    current_kind: Option<CelKind>,
+) {
+    let link_tracks = s.app.ui.timeline.link_tracks;
+    let step = s.tl.step;
+    let hold_tip = format!("Hold Cel (+{step} Frame(s)): Extend how long selected drawing(s) stay on screen by Timeline Step ({step})");
+    if compact_letter_button_sized(ui, s.t, "H", tl!("Hold"), &hold_tip, vec2(26.0, 26.0), 11.5).clicked() {
+        s.collected.stop_play = true;
+        let payload = if multi_sel {
+            json!({ "targets": targets_json, "useStep": true, "linked": link_tracks })
+        } else {
+            json!({ "frame": cur, "useStep": true, "linked": link_tracks })
+        };
+        s.collected.actions.push(("animation.hold", payload));
+    }
+    let reduce_tip = format!("Reduce Hold (-{step} Frame(s)): Shorten selected held drawing(s) by Timeline Step ({step})");
+    if compact_letter_button_sized(ui, s.t, "R", tl!("Reduce"), &reduce_tip, vec2(26.0, 26.0), 11.5).clicked() {
+        s.collected.stop_play = true;
+        let payload = if multi_sel {
+            json!({ "targets": targets_json, "useStep": true, "linked": link_tracks })
+        } else {
+            json!({ "frame": cur, "useStep": true, "linked": link_tracks })
+        };
+        s.collected.actions.push(("animation.reduceHold", payload));
+    }
+    if crate::icons::button_with_icon_size_tip(ui, "unlink", 26.0, 14.5, false, tl!("Unlink cel"), false)
+        .on_hover_text(tl!("Unlink Held Cel (Make Unique): Split selected held frame(s) into independent copies"))
+        .clicked()
+    {
+        s.collected.stop_play = true;
+        let payload = if multi_sel { json!({ "targets": targets_json }) } else { json!({ "frame": cur }) };
+        s.collected.actions.push(("animation.unlinkCel", payload));
+    }
+    if crate::icons::button_with_icon_size_tip(ui, "link", 26.0, 14.5, link_tracks, tl!("Link tracks"), false)
+        .on_hover_text(tl!("Link Tracks: Apply Hold, Reduce, Stretch, and Insert/Delete Frame across all unlocked animation layers in one Undo step"))
+        .clicked()
+    {
+        s.collected.toggle_link_tracks = true;
+    }
+    render_cel_kind_controls(ui, s.t, current_kind, targets_json, s.app.ui.timeline.cel_kind_popup.open, s.collected);
+}
+
+fn render_header_row4_cels_capture(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
     let step = s.tl.step;
     let v_len = s.active_video.map_or(s.tl.duration, |v| v.len()).max(1);
     let cur = s.tl.current.min(v_len - 1);
@@ -4907,89 +5038,12 @@ fn render_header_row4_cels_capture(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
         ui.separator();
 
         ui.add_enabled_ui(s.active_is_anim, |ui| {
-            if crate::icons::button(ui, "chevron-left", 22.0, false, tl!("Previous drawing")).clicked() {
-                s.collected.stop_play = true;
-                s.collected.actions.push(("animation.previousDrawing", json!({})));
-            }
-            if crate::icons::button(ui, "chevron-right", 22.0, false, tl!("Next drawing")).clicked() {
-                s.collected.stop_play = true;
-                s.collected.actions.push(("animation.nextDrawing", json!({})));
-            }
-            if crate::icons::button(ui, "plus", 22.0, false, tl!("New cel")).clicked() {
-                s.collected.stop_play = true;
-                s.collected.actions.push(("animation.insertCel", json!({ "frame": cur, "after": true, "useStep": true })));
-            }
-            if crate::icons::button_with_icon_size_tip(ui, "file-plus", 22.0, 12.0, false, tl!("Insert blank frame"), false)
-                .on_hover_text(tl!("Insert Blank Frame Slot at Playhead"))
-                .clicked()
-            {
-                s.collected.stop_play = true;
-                s.collected.actions.push(("animation.frame.insert", json!({ "at": cur, "count": 1, "linked": link_tracks })));
-            }
-            render_duplicate_cel_button(ui, multi_sel, cur, &targets_json, s.collected);
-            if crate::icons::button_with_icon_size_tip(ui, "eraser", 22.0, 12.0, false, tl!("Delete cel"), false)
-                .on_hover_text(tl!("Clear Cel Drawing: Erase the pixels inside this frame or selected frames while keeping empty slots"))
-                .clicked()
-            {
-                s.collected.stop_play = true;
-                let payload = if multi_sel { json!({ "targets": targets_json }) } else { json!({ "frame": cur }) };
-                s.collected.actions.push(("animation.deleteCel", payload));
-            }
-            if ui
-                .add_enabled_ui(v_len > 1, |ui| {
-                    crate::icons::button_with_icon_size_tip(ui, "trash", 22.0, 12.0, false, tl!("Delete frame"), false)
-                        .on_hover_text(tl!("Delete Frame Slot: Remove selected frame(s) from the timeline and shift following frames left"))
-                })
-                .inner
-                .clicked()
-                && v_len > 1
-            {
-                s.collected.stop_play = true;
-                let payload = if !s.selection.is_empty() {
-                    json!({ "targets": targets_json, "linked": link_tracks })
-                } else {
-                    json!({ "at": cur, "linked": link_tracks })
-                };
-                s.collected.actions.push(("animation.frame.delete", payload));
-            }
-            let hold_tip = format!("Hold Cel (+{step} Frame(s)): Extend how long selected drawing(s) stay on screen by Timeline Step ({step})");
-            if compact_letter_button(ui, s.t, "H", tl!("Hold"), &hold_tip).clicked() {
-                s.collected.stop_play = true;
-                let payload = if multi_sel {
-                    json!({ "targets": targets_json, "useStep": true, "linked": link_tracks })
-                } else {
-                    json!({ "frame": cur, "useStep": true, "linked": link_tracks })
-                };
-                s.collected.actions.push(("animation.hold", payload));
-            }
-            let reduce_tip = format!("Reduce Hold (-{step} Frame(s)): Shorten selected held drawing(s) by Timeline Step ({step})");
-            if compact_letter_button(ui, s.t, "R", tl!("Reduce"), &reduce_tip).clicked() {
-                s.collected.stop_play = true;
-                let payload = if multi_sel {
-                    json!({ "targets": targets_json, "useStep": true, "linked": link_tracks })
-                } else {
-                    json!({ "frame": cur, "useStep": true, "linked": link_tracks })
-                };
-                s.collected.actions.push(("animation.reduceHold", payload));
-            }
-            if crate::icons::button_with_icon_size_tip(ui, "unlink", 22.0, 12.0, false, tl!("Unlink cel"), false)
-                .on_hover_text(tl!("Unlink Held Cel (Make Unique): Split selected held frame(s) into independent copies"))
-                .clicked()
-            {
-                s.collected.stop_play = true;
-                let payload = if multi_sel { json!({ "targets": targets_json }) } else { json!({ "frame": cur }) };
-                s.collected.actions.push(("animation.unlinkCel", payload));
-            }
-            if crate::icons::button_with_icon_size_tip(ui, "link", 22.0, 12.0, link_tracks, tl!("Link tracks"), false)
-                .on_hover_text(tl!("Link Tracks: Apply Hold, Reduce, Stretch, and Insert/Delete Frame across all unlocked animation layers in one Undo step"))
-                .clicked()
-            {
-                s.collected.toggle_link_tracks = true;
-            }
-            render_cel_kind_controls(ui, s.t, current_kind, &targets_json, s.app.ui.timeline.cel_kind_popup.open, s.collected);
+            render_row4_cel_edit_buttons(ui, s, cur, v_len, &targets_json, multi_sel);
+            render_row4_timing_buttons(ui, s, cur, &targets_json, multi_sel, current_kind);
         });
 
         render_capture_split_button(ui, s.t, s.app.ui.timeline.capture_popup.open, s.collected);
+        import_sequence_dropdown(ui, s.t, s.active_is_anim, s.seq_opts, s.collected);
     });
 }
 
@@ -5363,9 +5417,6 @@ fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c
             app.ui.timeline.onion.shift_trace_editing = false;
         }
     }
-    if c.toggle_camera_popup {
-        app.ui.timeline.camera_popup.toggle(ctx);
-    }
     if c.toggle_cel_kind_popup {
         app.ui.timeline.cel_kind_popup.toggle(ctx);
     }
@@ -5437,9 +5488,6 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if c.light_table_btn_rect.is_some() {
         app.ui.timeline.light_table_btn_rect = c.light_table_btn_rect;
     }
-    if c.camera_btn_rect.is_some() {
-        app.ui.timeline.camera_popup.anchor_rect = c.camera_btn_rect;
-    }
     if c.cel_kind_btn_rect.is_some() {
         app.ui.timeline.cel_kind_popup.anchor_rect = c.cel_kind_btn_rect;
     }
@@ -5481,11 +5529,15 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.scene.orig_fps = fps;
         app.ui.timeline.scene.last_auto_retime_fps = None;
     }
+    if c.open_delete_confirm {
+        app.ui.timeline.delete_confirm_open = true;
+    }
     if c.close {
         app.ui.timeline.open = false;
         app.ui.timeline.playing = false;
         app.audio_player.stop();
         app.ui.timeline.scene.open = false;
+        app.ui.timeline.delete_confirm_open = false;
         app.ui.timeline.onion.popup_open = false;
         app.ui.timeline.onion.shift_trace_editing = false;
         app.ui.timeline.camera_popup.open = false;
@@ -6511,6 +6563,59 @@ fn render_scene_settings_window(
     }
 }
 
+fn render_delete_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, t: &Tokens, has_timeline: bool) {
+    if !app.ui.timeline.delete_confirm_open {
+        return;
+    }
+    if !has_timeline {
+        app.ui.timeline.delete_confirm_open = false;
+        return;
+    }
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("timeline-delete-confirm")).show(ctx, |ui| {
+        ui.set_max_width(380.0);
+        ui.label(RichText::new(tl!("Delete Timeline?")).font(crate::theme::semibold(15.0)));
+        ui.add_space(4.0);
+        crate::widgets::hairline(ui);
+        ui.add_space(8.0);
+        ui.label(tl!("Deleting the timeline will remove the animation sequence from this document."));
+        ui.add_space(4.0);
+        ui.label(RichText::new(tl!("Tip: Ctrl+Click deletes immediately")).small().color(t.text_dim));
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let del_btn = egui::Button::new(RichText::new(tl!("Delete")).color(t.primary_text))
+                .fill(t.danger)
+                .corner_radius(egui::CornerRadius::from(t.radius_sm))
+                .min_size(vec2(84.0, 28.0));
+            if ui.add(del_btn).clicked() {
+                confirm = true;
+            }
+            if crate::widgets::secondary_button(ui, tl!("Cancel"), 84.0).clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if modal.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cancel = true;
+    }
+    if confirm {
+        app.ui.timeline.delete_confirm_open = false;
+        if app.ui.timeline.playing {
+            app.ui.timeline.playing = false;
+            app.audio_player.stop();
+        }
+        if let Err(e) = app.run("timeline.delete", json!({})) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+        sync_timeline_selection_from_app(app);
+    } else if cancel {
+        app.ui.timeline.delete_confirm_open = false;
+    }
+}
+
 /// Render the floating Timeline window (when not docked bottom), Scene Settings, Studio windows, and playback tick.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     flush_pending_panel_cmds(app, ctx);
@@ -6523,6 +6628,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || crate::panel_docking::checked(app, "window.panel.audioStudio").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraStudio").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false)
+        || crate::panel_docking::checked(app, "window.panel.cameraQuick").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.animTools").unwrap_or(false);
 
     if any_studio_open {
@@ -6535,8 +6641,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let have_doc = app.session.active().is_some();
         render_floating_timeline_window(app, ctx, &t, &tl, have_doc);
         render_scene_settings_window(app, ctx, &t, &tl);
+        render_delete_confirm_modal(app, ctx, &t, tl.is_some());
         light_table_window(app, ctx);
-        camera_quick_popup_window(app, ctx);
         cel_kind_popup_window(app, ctx);
         capture_popup_window(app, ctx);
     }

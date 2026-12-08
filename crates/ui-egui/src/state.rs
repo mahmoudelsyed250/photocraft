@@ -86,6 +86,8 @@ pub struct Panels {
     #[serde(default)]
     pub camera_settings: bool,
     #[serde(default)]
+    pub camera_quick: bool,
+    #[serde(default)]
     pub audio_studio: bool,
     #[serde(default)]
     pub anim_tools: bool,
@@ -159,6 +161,7 @@ impl Default for Panels {
             timeline: false,
             camera_studio: false,
             camera_settings: false,
+            camera_quick: false,
             audio_studio: false,
             anim_tools: false,
             character: false,

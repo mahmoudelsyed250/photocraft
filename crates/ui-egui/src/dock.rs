@@ -41,6 +41,7 @@ pub enum Group {
     Timeline,
     CameraStudio,
     CameraSettings,
+    CameraQuick,
     AudioStudio,
     AnimTools,
 }
@@ -61,6 +62,7 @@ impl Group {
             Group::Timeline => "timeline",
             Group::CameraStudio => "cameraStudio",
             Group::CameraSettings => "cameraSettings",
+            Group::CameraQuick => "cameraQuick",
             Group::AudioStudio => "audioStudio",
             Group::AnimTools => "animTools",
         }
@@ -80,6 +82,7 @@ impl Group {
             Group::Timeline => 280.0,
             Group::CameraStudio => 340.0,
             Group::CameraSettings => 260.0,
+            Group::CameraQuick => 420.0,
             Group::AudioStudio => 220.0,
             Group::AnimTools => 320.0,
         }
@@ -99,6 +102,7 @@ impl Group {
             Group::Timeline => 160.0,
             Group::CameraStudio => 220.0,
             Group::CameraSettings => 180.0,
+            Group::CameraQuick => 240.0,
             Group::AudioStudio => 160.0,
             Group::AnimTools => 180.0,
         }
@@ -122,6 +126,7 @@ impl Group {
             Group::Timeline => 120.0,
             Group::CameraStudio => 180.0,
             Group::CameraSettings => 140.0,
+            Group::CameraQuick => 180.0,
             Group::AudioStudio => 140.0,
             Group::AnimTools => 140.0,
             _ => 80.0,
@@ -142,6 +147,7 @@ impl Group {
             Group::Timeline => &["Timeline"],
             Group::CameraStudio => &["Camera & Graph"],
             Group::CameraSettings => &["Transform", "Framing & Blur", "Shake"],
+            Group::CameraQuick => &["2D Camera"],
             Group::AudioStudio => &["Audio Studio"],
             Group::AnimTools => &["Color Suite", "Motion Guides", "Pose Bank", "Motion Blueprint"],
         }
@@ -161,6 +167,7 @@ impl Group {
                 | (Group::Navigator, 0)
                 | (Group::Timeline, _)
                 | (Group::CameraStudio, _)
+                | (Group::CameraQuick, _)
                 | (Group::AudioStudio, _)
                 | (Group::AnimTools, 2)
         )
@@ -178,6 +185,7 @@ impl Group {
             Group::Timeline => &mut tabs.timeline,
             Group::CameraStudio => &mut tabs.camera_studio,
             Group::CameraSettings => &mut tabs.camera_settings,
+            Group::CameraQuick => &mut tabs.camera_quick,
             Group::AudioStudio => &mut tabs.audio_studio,
             Group::AnimTools => &mut tabs.anim_tools,
         }
@@ -187,6 +195,7 @@ impl Group {
     pub fn from_key(key: &str) -> Option<Group> {
         if key == "cameraStudio" { return Some(Group::CameraStudio); }
         if key == "cameraSettings" { return Some(Group::CameraSettings); }
+        if key == "cameraQuick" { return Some(Group::CameraQuick); }
         if key == "audioStudio" { return Some(Group::AudioStudio); }
         if key == "animTools" { return Some(Group::AnimTools); }
         if key == "timeline" {
@@ -207,6 +216,7 @@ impl Group {
             Group::Timeline => panels.timeline,
             Group::CameraStudio => panels.camera_studio,
             Group::CameraSettings => panels.camera_settings,
+            Group::CameraQuick => panels.camera_quick,
             Group::AudioStudio => panels.audio_studio,
             Group::AnimTools => panels.anim_tools,
         }
@@ -224,6 +234,7 @@ impl Group {
             Group::Timeline => &mut panels.timeline,
             Group::CameraStudio => &mut panels.camera_studio,
             Group::CameraSettings => &mut panels.camera_settings,
+            Group::CameraQuick => &mut panels.camera_quick,
             Group::AudioStudio => &mut panels.audio_studio,
             Group::AnimTools => &mut panels.anim_tools,
         }

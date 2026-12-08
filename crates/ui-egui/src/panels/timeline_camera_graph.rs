@@ -960,8 +960,10 @@ fn paint_graph_ruler(
         res.stop = true;
         if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
             let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
-            res.scrubbed_frame = Some(target);
-            res.scrub_is_drag = resp.dragged() || !resp.clicked();
+            if target != cur || resp.clicked() || resp.drag_started() {
+                res.scrubbed_frame = Some(target);
+                res.scrub_is_drag = resp.dragged() && !resp.clicked();
+            }
             if target != cur {
                 res.actions.push(("timeline.setFrame", json!({ "frame": target })));
             }
@@ -1677,9 +1679,9 @@ fn handle_graph_interaction(
         } else if cam_ui.graph.playhead_drag {
             let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len.max(1) - 1) as isize) as usize;
             res.stop = true;
-            res.scrubbed_frame = Some(target);
-            res.scrub_is_drag = true;
             if target != cur {
+                res.scrubbed_frame = Some(target);
+                res.scrub_is_drag = true;
                 res.actions.push(("timeline.setFrame", json!({ "frame": target })));
             }
         } else if let Some((start, _)) = cam_ui.graph.box_select {
@@ -1711,6 +1713,7 @@ pub(crate) fn paint_camera_graph_editor(
     if full.width() < 40.0 || full.height() < 40.0 {
         return;
     }
+    ui.set_clip_rect(full.intersect(ui.clip_rect()));
     let toolbar_resp = ui
         .scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
             paint_top_toolbar(ui, t, params, selection, cam_ui.graph, res);

@@ -18,6 +18,7 @@ pub struct DockTabs {
     pub timeline: usize,
     pub camera_studio: usize,
     pub camera_settings: usize,
+    pub camera_quick: usize,
     pub audio_studio: usize,
     pub anim_tools: usize,
 }
