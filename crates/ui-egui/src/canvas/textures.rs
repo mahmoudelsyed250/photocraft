@@ -249,6 +249,40 @@ pub(crate) fn ensure_texture_in_view(
 /// Most CPU canvas views of one document on one display that keep a detail texture.
 const MAX_DETAIL_VIEWS: usize = 4;
 
+/// Returns `(key_mix, all_linked_ready)` for playback-cache keying and gating on `LinkedSequence` layers.
+fn linked_playback_cache_state(doc: &Document, cur_frame: usize) -> (u64, bool) {
+    if !photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+        return (0, true);
+    }
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let f = doc.pixel_format();
+    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+    let mut stack: Vec<&photocraft_doc::Layer> = doc.layers.iter().collect();
+    let mut all_ready = true;
+    while let Some(l) = stack.pop() {
+        if !l.visible {
+            continue;
+        }
+        if let Some(v) = &l.video
+            && let Some(seq) = &v.linked
+            && !v.is_empty()
+        {
+            let at = cur_frame.min(v.len().saturating_sub(1));
+            if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && !photocraft_engine::linked_seq_cache::is_cached(seq, idx, doc.size, target_fmt, div)
+            {
+                all_ready = false;
+                break;
+            }
+        }
+        if let Some(ch) = l.children() {
+            stack.extend(ch);
+        }
+    }
+    let mix = u64::from(div).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mix, all_ready)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_cpu_full_frame(
     ctx: &egui::Context,
@@ -267,8 +301,13 @@ fn upload_cpu_full_frame(
     t0: f64,
 ) {
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-    let cache_ok = doc.has_video_layers() && preview_key == display_key;
-    let content_key = cache_ok.then(|| (id, doc.content_stamp(cur_frame), display_key, w, h));
+    let can_use_cache = doc.has_video_layers() && preview_key == display_key;
+    let (linked_mix, linked_ready) = if can_use_cache {
+        linked_playback_cache_state(doc, cur_frame)
+    } else {
+        (0, false)
+    };
+    let content_key = can_use_cache.then(|| (id, doc.content_stamp(cur_frame), display_key ^ linked_mix, w, h));
     if let Some(k) = content_key
         && let Some((premul, opaque)) = playback_cache.get(k)
         && let Some(img) = super::playback_cache::premul_rgba8_to_color_image(w, h, premul)
@@ -285,7 +324,7 @@ fn upload_cpu_full_frame(
     let t1 = crate::gpu_canvas::now_ms();
     let (img, scale) = (display_image(display, &full), 1.0 / factor as f32);
     cache.texture_opaque = img.pixels.iter().all(|p| p.is_opaque());
-    if let Some(k) = content_key {
+    if linked_ready && let Some(k) = content_key {
         let premul = super::playback_cache::color_image_to_premul_rgba8(&img);
         playback_cache.insert(k, premul, cache.texture_opaque);
     }
@@ -549,15 +588,18 @@ fn try_gpu_playback_cache(
         return false;
     }
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-    let pb_key = (id, doc.content_stamp(cur_frame), display_key ^ (1u64 << 63), size[0], size[1]);
+    let (linked_mix, linked_ready) = linked_playback_cache_state(doc, cur_frame);
+    let pb_key = (id, doc.content_stamp(cur_frame), (display_key ^ (1u64 << 63)) ^ linked_mix, size[0], size[1]);
     if let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(id.0, size, premul);
-    } else {
+    } else if linked_ready {
         let full = photocraft_compose::render_reduced(doc, size[0], size[1]);
         let premul = crate::gpu_canvas::premultiply_rgba8(&full.px);
         let opaque = full.px.iter().all(|p| p[3] >= 0.999);
         gpu.upload_full(id.0, size, &premul);
         app.playback_cache.insert(pb_key, premul, opaque);
+    } else {
+        return false;
     }
     if let Some(cache) = app.canvases.get_mut(&(id, GPU_OUTPUT)) {
         cache.revision = revision;

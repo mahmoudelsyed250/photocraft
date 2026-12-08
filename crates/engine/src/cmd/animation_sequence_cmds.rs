@@ -7,21 +7,23 @@
 
 use std::cmp::Ordering;
 use std::path::Path;
+use std::sync::Arc;
 
 use photocraft_algo::transform::{Homography, Interp, warp_surface};
 use photocraft_color::PixelFormat;
-use photocraft_doc::{Cel, CelId, Layer, LayerContent, Timeline, VideoData, VideoSource};
+use photocraft_doc::{Cel, CelId, CelKind, LabelColor, Layer, LayerContent, LinkedSequence, Timeline, VideoData, VideoSource};
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
+use crate::jobs::JobCtx;
 use crate::{EngineError, Result, Session};
 
 /// Soft memory threshold above which we emit a warning only if disk spill is disabled/paused.
 const SOFT_RAM_WARNING_BYTES: u64 = 2 << 30;
 /// Maximum single image file size read from disk per frame.
-const MAX_SINGLE_FILE_BYTES: u64 = 512 << 20;
+pub(crate) const MAX_SINGLE_FILE_BYTES: u64 = 512 << 20;
 /// Parallel decode chunk size between `spill::maintain_budget()` sweeps.
 const DECODE_CHUNK_SIZE: usize = 16;
 
@@ -86,6 +88,89 @@ fn sort_paths_naturally(paths: &mut [String]) {
         let fb = Path::new(b).file_name().and_then(|s| s.to_str()).unwrap_or(b);
         natural_cmp(fa, fb).then_with(|| natural_cmp(a, b))
     });
+}
+
+fn is_supported_seq_image(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "gif"
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_folder_sequence_paths(cmd: &str, folder: &str) -> Result<(Vec<String>, Option<String>)> {
+    let dir = Path::new(folder);
+    if !dir.is_dir() {
+        return Err(bad(cmd, format!("`folder` is not a readable directory: `{folder}`")));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| EngineError::Other(format!("read folder `{folder}`: {e}")))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| EngineError::Other(format!("read folder `{folder}`: {e}")))?;
+        let path = entry.path();
+        if path.is_file() && is_supported_seq_image(&path) {
+            if out.len() >= photocraft_doc::video::MAX_FRAMES {
+                return Err(bad(
+                    cmd,
+                    format!("folder `{folder}` exceeds the {} frame limit", photocraft_doc::video::MAX_FRAMES),
+                ));
+            }
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+    if out.is_empty() {
+        return Err(bad(cmd, format!("no supported images found in `{folder}`")));
+    }
+    sort_paths_naturally(&mut out);
+    let hint = dir.file_name().and_then(|n| n.to_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    Ok((out, hint))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_folder_sequence_paths(_cmd: &str, _folder: &str) -> Result<(Vec<String>, Option<String>)> {
+    Err(EngineError::Other("reading image sequence folders from disk is unavailable on the web".into()))
+}
+
+fn parse_source_paths(cmd: &str, p: &Value) -> Result<(Vec<String>, Option<String>)> {
+    if !matches!(p, Value::Object(_)) {
+        return Err(bad(cmd, "expected a JSON object"));
+    }
+    if let Some(folder_val) = p.get("folder").filter(|v| !v.is_null()) {
+        let folder = folder_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad(cmd, "`folder` must be a non-empty directory path"))?;
+        return read_folder_sequence_paths(cmd, folder);
+    }
+    Ok((parse_paths(cmd, p)?, None))
+}
+
+fn split_base_dir_and_files(paths: &[String]) -> (String, Vec<String>) {
+    let Some(first) = paths.first() else {
+        return (String::new(), Vec::new());
+    };
+    let Some(base) = Path::new(first).parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return (String::new(), paths.to_vec());
+    };
+    let mut rels = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = Path::new(raw);
+        let Some(parent) = path.parent() else {
+            return (String::new(), paths.to_vec());
+        };
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return (String::new(), paths.to_vec());
+        };
+        if parent != base {
+            return (String::new(), paths.to_vec());
+        }
+        rels.push(name.to_string());
+    }
+    (base.to_string_lossy().into_owned(), rels)
 }
 
 fn parse_paths(cmd: &str, p: &Value) -> Result<Vec<String>> {
@@ -153,8 +238,8 @@ fn parse_at_opt(cmd: &str, p: &Value) -> Result<Option<usize>> {
     }
 }
 
-struct DecodedFrame {
-    surface: Surface,
+pub(crate) struct DecodedFrame {
+    pub(crate) surface: Surface,
     hash: Option<[u8; 32]>,
 }
 
@@ -164,7 +249,7 @@ struct LoadedSequence {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn img_to_rgba8(img: &photocraft_codecs::Image) -> Option<Vec<u8>> {
+pub(crate) fn img_to_rgba8(img: &photocraft_codecs::Image) -> Option<Vec<u8>> {
     use photocraft_codecs::{ChannelLayout, SampleType};
     if img.sample_type() != SampleType::U8 {
         return None;
@@ -209,7 +294,7 @@ fn img_to_rgba8(img: &photocraft_codecs::Image) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sample_box_rgba8(src: &[u8], sw: usize, sh: usize, fx0: f64, fx1: f64, fy0: f64, fy1: f64) -> [u8; 4] {
+pub(crate) fn sample_box_rgba8(src: &[u8], sw: usize, sh: usize, fx0: f64, fx1: f64, fy0: f64, fy1: f64) -> [u8; 4] {
     let max_x = sw.saturating_sub(1);
     let max_y = sh.saturating_sub(1);
     let sy0 = (fy0.floor().max(0.0) as usize).min(max_y);
@@ -262,7 +347,7 @@ fn sample_box_rgba8(src: &[u8], sw: usize, sh: usize, fx0: f64, fx1: f64, fy0: f
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn downscale_rgba8(w: u32, h: u32, src: &[u8], scale: f64) -> (u32, u32, Vec<u8>) {
+pub(crate) fn downscale_rgba8(w: u32, h: u32, src: &[u8], scale: f64) -> (u32, u32, Vec<u8>) {
     if w == 0 || h == 0 || scale >= 0.999 {
         return (w, h, src.to_vec());
     }
@@ -285,7 +370,7 @@ fn downscale_rgba8(w: u32, h: u32, src: &[u8], scale: f64) -> (u32, u32, Vec<u8>
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn center_offset(w: u32, h: u32, doc_size: photocraft_geom::Size, center_align: bool) -> (i32, i32) {
+pub(crate) fn center_offset(w: u32, h: u32, doc_size: photocraft_geom::Size, center_align: bool) -> (i32, i32) {
     if center_align && (w != doc_size.width || h != doc_size.height) {
         ((doc_size.width as i32 - w as i32) / 2, (doc_size.height as i32 - h as i32) / 2)
     } else {
@@ -354,7 +439,7 @@ fn hash_surface(surface: &Surface) -> [u8; 32] {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-fn decode_fallback(
+pub(crate) fn decode_fallback(
     bytes: &[u8],
     path: &Path,
     opts: &photocraft_io::ImportOptions,
@@ -406,35 +491,62 @@ fn decode_fallback(
     Ok(DecodedFrame { surface, hash })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn load_sequence_surfaces(
-    s: &Session,
-    cmd: &str,
-    paths: &[String],
+#[derive(Clone, Copy)]
+struct LoadSeqSpec {
     target_fmt: PixelFormat,
     doc_size: photocraft_geom::Size,
     center_align: bool,
     scale: f64,
     hash_content: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_sequence_surfaces_job(
+    opts: &photocraft_io::ImportOptions,
+    cmd: &str,
+    paths: &[String],
+    spec: LoadSeqSpec,
+    ctx: &JobCtx,
 ) -> Result<LoadedSequence> {
     use rayon::prelude::*;
 
-    let opts = crate::jobs::import_options(s.prefs());
+    let total = paths.len().max(1);
     let mut frames = Vec::with_capacity(paths.len());
     let mut kept_bytes = 0u64;
 
     for chunk in paths.chunks(DECODE_CHUNK_SIZE) {
+        ctx.check()?;
         let decoded: Vec<Result<DecodedFrame>> = chunk
             .par_iter()
             .map(|path_str| {
+                if ctx.cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
                 let path = Path::new(path_str);
                 let bytes = crate::allocation::read_file_within(path, MAX_SINGLE_FILE_BYTES)
                     .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
-                if let Some(fast) = decode_fast_rgba8(&bytes, path, target_fmt, doc_size, center_align, scale, hash_content) {
+                if let Some(fast) = decode_fast_rgba8(
+                    &bytes,
+                    path,
+                    spec.target_fmt,
+                    spec.doc_size,
+                    spec.center_align,
+                    spec.scale,
+                    spec.hash_content,
+                ) {
                     return Ok(fast);
                 }
-                decode_fallback(&bytes, path, &opts, cmd, target_fmt, doc_size, center_align, scale, hash_content)
+                decode_fallback(
+                    &bytes,
+                    path,
+                    opts,
+                    cmd,
+                    spec.target_fmt,
+                    spec.doc_size,
+                    spec.center_align,
+                    spec.scale,
+                    spec.hash_content,
+                )
             })
             .collect();
 
@@ -447,6 +559,8 @@ fn load_sequence_surfaces(
             frames.push(frame);
         }
         photocraft_raster::spill::maintain_budget();
+        let done = frames.len();
+        ctx.progress(done as f32 / total as f32, &format!("Importing frame {done} / {total}..."));
     }
 
     let warning = if kept_bytes > SOFT_RAM_WARNING_BYTES {
@@ -466,16 +580,12 @@ fn load_sequence_surfaces(
 }
 
 #[cfg(target_arch = "wasm32")]
-#[allow(clippy::too_many_arguments)]
-fn load_sequence_surfaces(
-    _s: &Session,
+fn load_sequence_surfaces_job(
+    _opts: &photocraft_io::ImportOptions,
     _cmd: &str,
     _paths: &[String],
-    _target_fmt: PixelFormat,
-    _doc_size: photocraft_geom::Size,
-    _center_align: bool,
-    _scale: f64,
-    _hash_content: bool,
+    _spec: LoadSeqSpec,
+    _ctx: &JobCtx,
 ) -> Result<LoadedSequence> {
     Err(EngineError::Other("reading image sequence paths from disk is unavailable on the web".into()))
 }
@@ -508,25 +618,219 @@ fn push_sequence_cels(
     exposure
 }
 
+struct LinkedImportArgs {
+    paths: Vec<String>,
+    step: usize,
+    at: usize,
+    requested_at: Option<usize>,
+    added_frames: usize,
+    total_frames: usize,
+    auto_extend: bool,
+    center_align: bool,
+    scale: f64,
+    layer_name: Option<String>,
+    target_fmt: PixelFormat,
+    doc_size: photocraft_geom::Size,
+    initial_timeline_cur: usize,
+}
+
+fn import_linked_layer_sequence(s: &mut Session, args: LinkedImportArgs) -> Result<Value> {
+    let image_count = args.paths.len();
+    let (base_dir, files) = split_base_dir_and_files(&args.paths);
+    let mut seq = LinkedSequence {
+        base_dir,
+        files,
+        center_align: args.center_align,
+        scale: args.scale,
+        transform: LinkedSequence::IDENTITY_TRANSFORM,
+    };
+    seq.sanitize();
+    let arc_seq = Arc::new(seq);
+
+    // Resolve which file index is shown at the resulting playhead so frame 0 / `at` renders immediately.
+    let shown_frame = if args.requested_at.is_some() { args.at } else { args.initial_timeline_cur };
+    let initial_idx = if (args.at..args.at.saturating_add(args.added_frames)).contains(&shown_frame) {
+        ((shown_frame - args.at) / args.step.max(1)).min(image_count.saturating_sub(1)) as u32
+    } else {
+        0
+    };
+    let _first_surface = crate::linked_seq_cache::resolve_linked_surface(
+        &arc_seq,
+        initial_idx,
+        args.doc_size,
+        args.target_fmt,
+        1,
+    )?;
+
+    let layer_id = s.edit("Import Linked Image Sequence", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let fmt = doc.pixel_format();
+        if doc.timeline.is_none() {
+            doc.timeline = Some(Timeline::new(args.total_frames, 12.0));
+        }
+        let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
+        let mut cels = Vec::with_capacity(image_count.saturating_add(1));
+        cels.push(Cel::blank(fmt));
+        let mut exposure = vec![CelId::EMPTY; args.at];
+        for i in 0..image_count {
+            let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
+            cels.push(Cel {
+                surface: Surface::new(fmt),
+                label: LabelColor::None,
+                kind: CelKind::Key,
+                linked_index: Some(u32::try_from(i).unwrap_or(u32::MAX)),
+            });
+            for _ in 0..args.step {
+                exposure.push(cid);
+            }
+        }
+        let mut v = VideoData::from_cels(cels, exposure, fps);
+        v.source = VideoSource::Blank;
+        v.original_frames = None;
+        v.linked = Some(Arc::clone(&arc_seq));
+
+        let mut sync_len = None;
+        if let Some(t) = &mut doc.timeline {
+            if args.auto_extend {
+                let old = t.duration;
+                crate::video_cmds::grow_duration(t, args.total_frames);
+                if t.duration > old {
+                    sync_len = Some(t.duration);
+                }
+            }
+            if v.len() < t.duration {
+                v.resize(t.duration, fmt);
+            }
+            if args.requested_at.is_some() {
+                t.current = args.at.min(t.duration.saturating_sub(1));
+                t.clamp();
+            }
+        }
+        if let Some(len) = sync_len {
+            crate::video_cmds::sync_other_video_lengths(doc, len);
+        }
+
+        let name = args.layer_name.unwrap_or_else(|| doc.next_layer_name("Sequence"));
+        let mut layer = Layer::raster(name, fmt);
+        layer.video = Some(v);
+        let id = crate::layer_place::insert_new(doc, *active, layer, crate::layer_place::Place::AutoEditable);
+        *active = Some(id);
+        crate::video_cmds::sync(doc);
+        Ok(id)
+    })?;
+
+    Ok(json!({
+        "layer": layer_id.0,
+        "at": args.at,
+        "images": image_count,
+        "frames": args.added_frames,
+        "step": args.step,
+        "linked": true,
+    }))
+}
+
+struct EmbeddedLayerApplyArgs {
+    at: usize,
+    requested_at: Option<usize>,
+    added_frames: usize,
+    step: usize,
+    total_frames: usize,
+    auto_extend: bool,
+    auto_hold: bool,
+    custom_name: Option<String>,
+}
+
+fn apply_embedded_layer_sequence(s: &mut Session, loaded: LoadedSequence, args: EmbeddedLayerApplyArgs) -> Result<Value> {
+    let image_count = loaded.frames.len();
+    let warning = loaded.warning;
+    let frames = loaded.frames;
+    let layer_id = s.edit("Import Image Sequence Layer", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let fmt = doc.pixel_format();
+        if doc.timeline.is_none() {
+            doc.timeline = Some(Timeline::new(args.total_frames, 12.0));
+        }
+        let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
+        let mut cels = vec![Cel::blank(fmt)];
+        let mut exposure = vec![CelId::EMPTY; args.at];
+        let mut seq_exposure = push_sequence_cels(frames, args.step, args.auto_hold, &mut |surf| {
+            let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
+            cels.push(Cel::from_surface(surf));
+            cid
+        });
+        exposure.append(&mut seq_exposure);
+        let mut v = VideoData::from_cels(cels, exposure, fps);
+        v.source = VideoSource::Blank;
+        v.original_frames = None;
+
+        let mut sync_len = None;
+        if let Some(t) = &mut doc.timeline {
+            if args.auto_extend {
+                let old = t.duration;
+                crate::video_cmds::grow_duration(t, args.total_frames);
+                if t.duration > old {
+                    sync_len = Some(t.duration);
+                }
+            }
+            if v.len() < t.duration {
+                v.resize(t.duration, fmt);
+            }
+            if args.requested_at.is_some() {
+                t.current = args.at.min(t.duration.saturating_sub(1));
+                t.clamp();
+            }
+        }
+        if let Some(len) = sync_len {
+            crate::video_cmds::sync_other_video_lengths(doc, len);
+        }
+
+        let name = args.custom_name.unwrap_or_else(|| doc.next_layer_name("Sequence"));
+        let mut layer = Layer::raster(name, fmt);
+        layer.video = Some(v);
+        let id = crate::layer_place::insert_new(doc, *active, layer, crate::layer_place::Place::AutoEditable);
+        *active = Some(id);
+        crate::video_cmds::sync(doc);
+        Ok(id)
+    })?;
+
+    let mut out = json!({
+        "layer": layer_id.0,
+        "at": args.at,
+        "images": image_count,
+        "frames": args.added_frames,
+        "step": args.step,
+    });
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
+    Ok(out)
+}
+
+fn parse_optional_name(cmd: &str, p: &Value) -> Result<Option<String>> {
+    match p.get("name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) if !name.trim().is_empty() => Ok(Some(name.trim().to_string())),
+        Some(v) => Err(bad(cmd, format!("`name` must be a non-empty string, got {v}"))),
+    }
+}
+
 fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.layer.importSequence";
-    let paths = parse_paths(cmd, p)?;
+    let (paths, folder_hint) = parse_source_paths(cmd, p)?;
+    let linked = bool_opt(cmd, p, "linked", false)?;
     let auto_extend = bool_opt(cmd, p, "autoExtendTimeline", true)?;
     let auto_hold = bool_opt(cmd, p, "autoHoldDuplicates", false)?;
     let scale = parse_scale_opt(cmd, p)?;
     let requested_at = parse_at_opt(cmd, p)?;
     let center_align = parse_center_align(cmd, p)?;
-    let custom_name = match p.get("name") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) if !name.trim().is_empty() => Some(name.trim().to_string()),
-        Some(v) => return Err(bad(cmd, format!("`name` must be a non-empty string, got {v}"))),
-    };
+    let custom_name = parse_optional_name(cmd, p)?;
 
-    let (target_fmt, doc_size, timeline_step) = {
+    let (target_fmt, doc_size, timeline_step, timeline_cur) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let f = st.doc.pixel_format();
         let step = st.doc.timeline.as_ref().map_or(1, |t| t.step);
-        (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step)
+        let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+        (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step, cur)
     };
     let step = parse_step_mode(cmd, p, timeline_step)?;
     let at = requested_at.unwrap_or(0);
@@ -540,130 +844,71 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|&n| n <= photocraft_doc::video::MAX_FRAMES)
         .ok_or_else(|| bad(cmd, format!("sequence exceeds the {} frame limit", photocraft_doc::video::MAX_FRAMES)))?;
 
-    let loaded = load_sequence_surfaces(s, cmd, &paths, target_fmt, doc_size, center_align, scale, auto_hold)?;
-    let image_count = loaded.frames.len();
-    let warning = loaded.warning;
-    let frames = loaded.frames;
-
-    let layer_id = s.edit("Import Image Sequence Layer", move |doc, active| {
-        crate::video_cmds::store(doc);
-        let fmt = doc.pixel_format();
-        if doc.timeline.is_none() {
-            doc.timeline = Some(Timeline::new(total_frames, 12.0));
-        }
-        let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
-        let mut cels = vec![Cel::blank(fmt)];
-        let mut exposure = vec![CelId::EMPTY; at];
-        let mut seq_exposure = push_sequence_cels(frames, step, auto_hold, &mut |surf| {
-            let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
-            cels.push(Cel::from_surface(surf));
-            cid
-        });
-        exposure.append(&mut seq_exposure);
-        let mut v = VideoData::from_cels(cels, exposure, fps);
-        v.source = VideoSource::Blank;
-        v.original_frames = None;
-
-        let mut sync_len = None;
-        if let Some(t) = &mut doc.timeline {
-            if auto_extend {
-                let old = t.duration;
-                crate::video_cmds::grow_duration(t, total_frames);
-                if t.duration > old {
-                    sync_len = Some(t.duration);
-                }
-            }
-            if v.len() < t.duration {
-                v.resize(t.duration, fmt);
-            }
-            if requested_at.is_some() {
-                t.current = at.min(t.duration.saturating_sub(1));
-                t.clamp();
-            }
-        }
-        if let Some(len) = sync_len {
-            crate::video_cmds::sync_other_video_lengths(doc, len);
-        }
-
-        let name = custom_name.unwrap_or_else(|| doc.next_layer_name("Sequence"));
-        let mut layer = Layer::raster(name, fmt);
-        layer.video = Some(v);
-        let id = crate::layer_place::insert_new(doc, *active, layer, crate::layer_place::Place::AutoEditable);
-        *active = Some(id);
-        crate::video_cmds::sync(doc);
-        Ok(id)
-    })?;
-
-    let mut out = json!({
-        "layer": layer_id.0,
-        "at": at,
-        "images": image_count,
-        "frames": added_frames,
-        "step": step,
-    });
-    if let Some(w) = warning {
-        out["warning"] = json!(w);
+    if linked {
+        return import_linked_layer_sequence(
+            s,
+            LinkedImportArgs {
+                paths,
+                step,
+                at,
+                requested_at,
+                added_frames,
+                total_frames,
+                auto_extend,
+                center_align,
+                scale,
+                layer_name: custom_name.or(folder_hint),
+                target_fmt,
+                doc_size,
+                initial_timeline_cur: timeline_cur,
+            },
+        );
     }
-    Ok(out)
+
+    let opts = crate::jobs::import_options(s.prefs());
+    let spec = LoadSeqSpec { target_fmt, doc_size, center_align, scale, hash_content: auto_hold };
+    let apply_args = EmbeddedLayerApplyArgs {
+        at,
+        requested_at,
+        added_frames,
+        step,
+        total_frames,
+        auto_extend,
+        auto_hold,
+        custom_name: custom_name.or(folder_hint),
+    };
+    crate::jobs::run(
+        s,
+        "Import Image Sequence Layer",
+        true,
+        move |ctx| load_sequence_surfaces_job(&opts, cmd, &paths, spec, ctx),
+        move |s, loaded| apply_embedded_layer_sequence(s, loaded, apply_args),
+    )
 }
 
-fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "animation.cel.importSequence";
-    let paths = parse_paths(cmd, p)?;
-    let mode = match p.get("mode") {
-        None | Some(Value::Null) => "insert",
-        Some(Value::String(m)) if m == "insert" || m == "replace" => m.as_str(),
-        Some(v) => return Err(bad(cmd, format!("`mode` must be \"insert\" or \"replace\", got {v}"))),
-    };
-    let requested_at = parse_at_opt(cmd, p)?;
-    let auto_hold = bool_opt(cmd, p, "autoHoldDuplicates", false)?;
-    let scale = parse_scale_opt(cmd, p)?;
+struct EmbeddedCelApplyArgs {
+    at: usize,
+    total_added: usize,
+    step: usize,
+    auto_hold: bool,
+    replace_mode: bool,
+    mode_label: String,
+}
 
-    let center_align = parse_center_align(cmd, p)?;
-    let (target_fmt, doc_size, timeline_step, at, v_len) = {
-        let st = s.active().ok_or(EngineError::NoDocument)?;
-        let active_id = st.active_layer.ok_or_else(|| bad(cmd, "select an animation layer"))?;
-        let layer = st.doc.layer(active_id).ok_or(EngineError::NoLayer(active_id))?;
-        let v = layer.video.as_ref().ok_or_else(no_cels_err)?;
-        let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current).min(v.len().saturating_sub(1));
-        let at = requested_at.unwrap_or(cur);
-        let f = st.doc.pixel_format();
-        let step = st.doc.timeline.as_ref().map_or(1, |t| t.step);
-        (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step, at, v.len())
-    };
-
-    let step = parse_step_mode(cmd, p, timeline_step)?;
-    let total_added = paths
-        .len()
-        .checked_mul(step)
-        .filter(|&n| (1..=photocraft_doc::video::MAX_FRAMES).contains(&n))
-        .ok_or_else(|| bad(cmd, format!("sequence exceeds the {} frame limit", photocraft_doc::video::MAX_FRAMES)))?;
-
-    if mode == "insert" {
-        if at > v_len {
-            return Err(bad(cmd, format!("frame {at} is outside the layer's {v_len} frames")));
-        }
-        if v_len.checked_add(total_added).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
-            return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
-        }
-    } else if at.checked_add(total_added).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
-        return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
-    }
-
-    let loaded = load_sequence_surfaces(s, cmd, &paths, target_fmt, doc_size, center_align, scale, auto_hold)?;
+fn apply_embedded_cel_sequence(s: &mut Session, loaded: LoadedSequence, args: EmbeddedCelApplyArgs) -> Result<Value> {
     let image_count = loaded.frames.len();
     let warning = loaded.warning;
     let frames = loaded.frames;
-    let replace_mode = mode == "replace";
-
+    let at = args.at;
+    let total_added = args.total_added;
     let layer_frames = s.edit("Import Image Sequence into Cels", move |doc, active| {
         crate::video_cmds::store(doc);
         let fmt = doc.pixel_format();
         let id = active.ok_or(EngineError::NoDocument)?;
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let v = layer.video.as_mut().ok_or_else(no_cels_err)?;
-        let new_ids = push_sequence_cels(frames, step, auto_hold, &mut |surf| v.push_cel(Cel::from_surface(surf)));
-        if replace_mode {
+        let new_ids = push_sequence_cels(frames, args.step, args.auto_hold, &mut |surf| v.push_cel(Cel::from_surface(surf)));
+        if args.replace_mode {
             let needed = at.saturating_add(total_added);
             if needed > v.len() {
                 v.resize(needed, fmt);
@@ -707,13 +952,91 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         "images": image_count,
         "insertedFrames": total_added,
         "frames": layer_frames,
-        "mode": mode,
-        "step": step,
+        "mode": args.mode_label,
+        "step": args.step,
     });
     if let Some(w) = warning {
         out["warning"] = json!(w);
     }
     Ok(out)
+}
+
+fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.cel.importSequence";
+    let (paths, _) = parse_source_paths(cmd, p)?;
+    if bool_opt(cmd, p, "linked", false)? {
+        return Err(bad(cmd, "`linked` streaming is supported only on `animation.layer.importSequence`"));
+    }
+    let mode = match p.get("mode") {
+        None | Some(Value::Null) => "insert",
+        Some(Value::String(m)) if m == "insert" || m == "replace" => m.as_str(),
+        Some(v) => return Err(bad(cmd, format!("`mode` must be \"insert\" or \"replace\", got {v}"))),
+    };
+    let requested_at = parse_at_opt(cmd, p)?;
+    let auto_hold = bool_opt(cmd, p, "autoHoldDuplicates", false)?;
+    let scale = parse_scale_opt(cmd, p)?;
+
+    let center_align = parse_center_align(cmd, p)?;
+    let (target_fmt, doc_size, timeline_step, at, v_len) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let active_id = st.active_layer.ok_or_else(|| bad(cmd, "select an animation layer"))?;
+        let layer = st.doc.layer(active_id).ok_or(EngineError::NoLayer(active_id))?;
+        let v = layer.video.as_ref().ok_or_else(no_cels_err)?;
+        let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current).min(v.len().saturating_sub(1));
+        let at = requested_at.unwrap_or(cur);
+        let f = st.doc.pixel_format();
+        let step = st.doc.timeline.as_ref().map_or(1, |t| t.step);
+        (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step, at, v.len())
+    };
+
+    let step = parse_step_mode(cmd, p, timeline_step)?;
+    let total_added = paths
+        .len()
+        .checked_mul(step)
+        .filter(|&n| (1..=photocraft_doc::video::MAX_FRAMES).contains(&n))
+        .ok_or_else(|| bad(cmd, format!("sequence exceeds the {} frame limit", photocraft_doc::video::MAX_FRAMES)))?;
+
+    if mode == "insert" {
+        if at > v_len {
+            return Err(bad(cmd, format!("frame {at} is outside the layer's {v_len} frames")));
+        }
+        if v_len.checked_add(total_added).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
+            return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
+        }
+    } else if at.checked_add(total_added).is_none_or(|n| n > photocraft_doc::video::MAX_FRAMES) {
+        return Err(bad(cmd, format!("a video layer is limited to {} frames", photocraft_doc::video::MAX_FRAMES)));
+    }
+
+    let opts = crate::jobs::import_options(s.prefs());
+    let spec = LoadSeqSpec { target_fmt, doc_size, center_align, scale, hash_content: auto_hold };
+    let apply_args = EmbeddedCelApplyArgs {
+        at,
+        total_added,
+        step,
+        auto_hold,
+        replace_mode: mode == "replace",
+        mode_label: mode.to_string(),
+    };
+    crate::jobs::run(
+        s,
+        "Import Image Sequence into Cels",
+        true,
+        move |ctx| load_sequence_surfaces_job(&opts, cmd, &paths, spec, ctx),
+        move |s, loaded| apply_embedded_cel_sequence(s, loaded, apply_args),
+    )
+}
+
+fn set_preview_quality(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.setPreviewQuality";
+    let raw = p
+        .get("quality")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad(cmd, "`quality` must be \"full\", \"half\", or \"quarter\""))?;
+    let quality = crate::linked_seq_cache::PreviewQuality::parse(raw)
+        .ok_or_else(|| bad(cmd, format!("`quality` must be \"full\", \"half\", or \"quarter\", got `{raw}`")))?;
+    crate::linked_seq_cache::set_preview_quality(quality);
+    crate::video_cmds::resync_linked_after_quality_change(s);
+    Ok(json!({ "quality": quality.as_str(), "divisor": quality.divisor() }))
 }
 
 fn no_cels_err() -> EngineError {
@@ -731,17 +1054,27 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.layer.importSequence",
             "Import Image Sequence Layer",
-            r#"{paths:[str], stepMode?:"ones"|"timelineStep", autoExtendTimeline?:true, autoHoldDuplicates?:false, scale?:1.0, at?:0, name?:str} → {layer, at, images, frames, step}"#,
+            r#"{paths?:[str], folder?:str, linked?:false, stepMode?:"ones"|"timelineStep", autoExtendTimeline?:true, autoHoldDuplicates?:false, scale?:1.0, at?:0, name?:str} → {layer, at, images, frames, step, linked?}"#,
             has_doc,
             |s, p| import_layer_sequence(s, p)
         ),
         spec!(
             "animation.cel.importSequence",
             "Import Image Sequence into Layer",
-            r#"{paths:[str], mode?:"insert"|"replace", stepMode?:"ones"|"timelineStep", autoHoldDuplicates?:false, scale?:1.0, at?:current} → {at, images, insertedFrames, frames, mode, step}"#,
+            r#"{paths?:[str], folder?:str, mode?:"insert"|"replace", stepMode?:"ones"|"timelineStep", autoHoldDuplicates?:false, scale?:1.0, at?:current} → {at, images, insertedFrames, frames, mode, step}"#,
             has_video,
             |s, p| import_cel_sequence(s, p)
         ),
+        CommandSpec {
+            id: "animation.setPreviewQuality",
+            label: "Set Preview Quality",
+            menu: &[],
+            shortcut: None,
+            params: r#"{quality:"full"|"half"|"quarter"} → {quality, divisor}"#,
+            enabled: has_doc,
+            journal: false,
+            run: |s, p| set_preview_quality(s, p),
+        },
     ]
 }
 
@@ -944,5 +1277,65 @@ mod tests {
         assert_eq!(out_edge[1], 0);
         assert_eq!(out_edge[2], 0);
         assert!((127..=129).contains(&out_edge[3]), "expected ~50% alpha, got {out_edge:?}");
+    }
+
+    #[test]
+    fn import_folder_linked_creates_lightweight_sequence_and_undoes_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("photocraft-seq-linked-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "shot_2.png", [0, 255, 0, 255]);
+        write_test_png(&dir, "shot_10.png", [0, 0, 255, 255]);
+        write_test_png(&dir, "shot_1.png", [255, 0, 0, 255]);
+        std::fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8, "background": "transparent"})).unwrap();
+        let before_layers = s.active().unwrap().doc.layers.len();
+
+        let r = s
+            .execute(
+                "animation.layer.importSequence",
+                json!({
+                    "folder": dir.to_string_lossy(),
+                    "linked": true,
+                    "stepMode": "ones"
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["images"], 3);
+        assert_eq!(r["frames"], 3);
+        assert_eq!(r["linked"], true);
+
+        let id = LayerId(r["layer"].as_u64().unwrap());
+        let st = s.active().unwrap();
+        let layer = st.doc.layer(id).unwrap();
+        let v = layer.video.as_ref().unwrap();
+        let seq = v.linked.as_ref().expect("VideoData.linked must be populated");
+        assert_eq!(seq.files, vec!["shot_1.png", "shot_2.png", "shot_10.png"]);
+        assert_eq!(v.cels.len(), 4);
+        for i in 0..3u32 {
+            let cel = &v.cels[i as usize + 1];
+            assert_eq!(cel.linked_index, Some(i));
+            assert!(cel.surface.content_bounds().is_empty(), "linked cel surface stays unmaterialized");
+        }
+        // Frame 0 was resolved immediately onto the layer's displayed content.
+        let shown = layer.surface().unwrap();
+        assert!(shown.rgba(3, 3)[0] > 0.9, "first frame must be visible immediately");
+
+        // Undo removes the imported linked sequence layer in 1 step.
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.layers.len(), before_layers);
+
+        // Preview quality command updates atomic divisor and rejects invalid values.
+        assert_eq!(
+            s.execute("animation.setPreviewQuality", json!({"quality": "half"})).unwrap()["divisor"],
+            2
+        );
+        assert_eq!(crate::linked_seq_cache::preview_divisor(), 2);
+        assert!(s.execute("animation.setPreviewQuality", json!({"quality": "ultra"})).is_err());
+        s.execute("animation.setPreviewQuality", json!({"quality": "full"})).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

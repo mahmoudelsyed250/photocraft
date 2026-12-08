@@ -24,7 +24,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     }
     let target = crate::canvas::paint_target(app);
     let st = app.session.active().ok_or("no document")?;
-    let (doc, revision) = (st.doc.clone(), st.revision);
+    let (mut doc, mut revision) = (st.doc.clone(), st.revision);
     let lone = photocraft_engine::transform_cmds::lone_target(&doc, st.active_layer, &json!({ "target": target })).map_err(|e| e.to_string())?.cloned();
     if let Some(surf) = lone {
         return begin_lone(app, ctx, doc, surf, target);
@@ -36,6 +36,11 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     // over one linked layer frames and moves the whole link group (#11217), but not a linked
     // Background (`box_targets`). Unlinked, unchanged.
     let targets = photocraft_engine::transform_cmds::box_targets(&doc, &targets);
+    if photocraft_engine::video_cmds::sync_linked_targets_now(&mut app.session, &targets) {
+        let st = app.session.active().ok_or("no document")?;
+        doc = st.doc.clone();
+        revision = st.revision;
+    }
     if targets != [id] {
         return begin_several(app, ctx, doc, revision, id, targets);
     }

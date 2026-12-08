@@ -168,34 +168,373 @@ where
     crate::file_cmds::write_file(path, &bytes)
 }
 
+/// Resolves the surface shown at `frame` for `v`.
+///
+/// For linked cels (`cel.linked_index == Some(idx)` with `v.linked == Some(seq)`), looks up the
+/// bounded LRU cache first; if missing and `blocking == true`, decodes synchronously at Full
+/// quality (`divisor = 1`), otherwise requests an async Latest-Wins decode and returns `None`.
+pub fn resolve_video_frame_surface(
+    v: &VideoData,
+    frame: usize,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+    preview_divisor: u8,
+    blocking: bool,
+) -> Option<Surface> {
+    if v.is_empty() {
+        return None;
+    }
+    let at = frame.min(v.len().saturating_sub(1));
+    if !v.show_altered && v.original_frames.is_some() {
+        return v.original_frames.as_ref().and_then(|f| f.get(at)).cloned();
+    }
+    let cid = v.cel_at(at)?;
+    let cel = v.cel(cid)?;
+    if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
+        let target_fmt = photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true);
+        let eff_div = if blocking { 1 } else { crate::linked_seq_cache::normalize_divisor(preview_divisor) };
+        if let Some(hit) = crate::linked_seq_cache::lookup_cached(seq, idx, doc_size, target_fmt, eff_div) {
+            return Some(hit);
+        }
+        if blocking {
+            return crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, doc_size, target_fmt, 1, true).ok();
+        }
+        crate::linked_seq_cache::request_frame(std::sync::Arc::clone(seq), idx, doc_size, target_fmt, eff_div);
+        return None;
+    }
+    Some(cel.surface.clone())
+}
+
+#[derive(Clone, Copy)]
+struct SyncCtx {
+    doc_id: u64,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+    cur: usize,
+    preview_divisor: u8,
+    blocking: bool,
+}
+
 /// Set every video layer's displayed content to its frame at the playhead.
 pub fn sync(doc: &mut Document) {
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
-    sync_layers(&mut doc.layers, cur);
+    let ctx = SyncCtx {
+        doc_id: doc.id.0,
+        doc_size: doc.size,
+        fmt: doc.pixel_format(),
+        cur,
+        preview_divisor: crate::linked_seq_cache::preview_divisor(),
+        blocking: false,
+    };
+    sync_layers(&mut doc.layers, ctx);
 }
 
-fn sync_layers(layers: &mut [Layer], cur: usize) {
-    for l in layers.iter_mut() {
-        let frame = l
-            .video
-            .as_ref()
-            .and_then(|v| {
-                // A playhead past the last drawing holds the last one, as the frame stack did.
-                let at = cur.min(v.len().saturating_sub(1));
-                if v.show_altered || v.original_frames.is_none() {
-                    v.frame(at)
-                } else {
-                    v.original_frames.as_ref().and_then(|f| f.get(at))
+/// Synchronous full-quality sync used by export and rendering pipelines.
+pub(crate) fn sync_blocking(doc: &mut Document) {
+    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let ctx = SyncCtx {
+        doc_id: doc.id.0,
+        doc_size: doc.size,
+        fmt: doc.pixel_format(),
+        cur,
+        preview_divisor: 1,
+        blocking: true,
+    };
+    sync_layers(&mut doc.layers, ctx);
+}
+
+/// Immediately resolves and syncs one linked video layer at `cur` (blocking at current preview divisor).
+pub(crate) fn sync_layer_linked_now(
+    doc_id: u64,
+    l: &mut Layer,
+    cur: usize,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+) {
+    let Some(v) = &l.video else { return };
+    if v.is_empty() {
+        return;
+    }
+    let at = cur.min(v.len().saturating_sub(1));
+    let Some(cid) = v.cel_at(at) else { return };
+    let Some(cel) = v.cel(cid) else { return };
+    let resolved = if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
+        let target_fmt = photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true);
+        let div = crate::linked_seq_cache::preview_divisor();
+        crate::linked_seq_cache::resolve_linked_surface(seq, idx, doc_size, target_fmt, div).ok()
+    } else {
+        Some(cel.surface.clone())
+    };
+    if let Some(surf) = resolved
+        && let LayerContent::Raster(s) = &mut l.content
+    {
+        if v.linked.is_some() {
+            crate::linked_seq_cache::note_layer_synced(doc_id, l.id.0, &surf);
+        }
+        *s = surf;
+    }
+}
+
+/// Resolves any linked video layers in `doc` at `frame` with `blocking = true` and `Full` quality.
+pub(crate) fn resolve_linked_layers_at_blocking(doc: &mut Document, frame: usize) {
+    fn walk(
+        layers: &mut [Layer],
+        frame: usize,
+        doc_size: photocraft_geom::Size,
+        fmt: photocraft_color::PixelFormat,
+        depth: usize,
+    ) {
+        if depth > photocraft_doc::MAX_GROUP_DEPTH {
+            return;
+        }
+        for l in layers.iter_mut() {
+            if let Some(v) = &l.video
+                && v.linked.is_some()
+                && !v.is_empty()
+            {
+                let at = frame.min(v.len().saturating_sub(1));
+                let is_linked_cel = v.cel_at(at).and_then(|cid| v.cel(cid)).is_some_and(|c| c.linked_index.is_some());
+                if is_linked_cel
+                    && let Some(surf) = resolve_video_frame_surface(v, frame, doc_size, fmt, 1, true)
+                    && let LayerContent::Raster(s) = &mut l.content
+                {
+                    *s = surf;
                 }
-            })
-            .cloned();
-        if let Some(f) = frame
+            }
+            if let Some(ch) = l.children_mut() {
+                walk(ch, frame, doc_size, fmt, depth + 1);
+            }
+        }
+    }
+    let doc_size = doc.size;
+    let fmt = doc.pixel_format();
+    walk(&mut doc.layers, frame, doc_size, fmt, 0);
+}
+
+/// Returns `true` if any visible layer in `doc` holds a `LinkedSequence` whose current cel is
+/// not yet present in the linked-frame cache.
+pub fn has_uncached_current_linked_frame(doc: &Document) -> bool {
+    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let div = crate::linked_seq_cache::preview_divisor();
+    let f = doc.pixel_format();
+    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+    fn walk(
+        layers: &[Layer],
+        cur: usize,
+        doc_size: photocraft_geom::Size,
+        target_fmt: photocraft_color::PixelFormat,
+        div: u8,
+        depth: usize,
+    ) -> bool {
+        if depth > photocraft_doc::MAX_GROUP_DEPTH {
+            return false;
+        }
+        for l in layers {
+            if !l.visible {
+                continue;
+            }
+            if let Some(v) = &l.video
+                && let Some(seq) = &v.linked
+                && !v.is_empty()
+            {
+                let at = cur.min(v.len().saturating_sub(1));
+                if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                    && !crate::linked_seq_cache::is_cached(seq, idx, doc_size, target_fmt, div)
+                {
+                    return true;
+                }
+            }
+            if let Some(ch) = l.children()
+                && walk(ch, cur, doc_size, target_fmt, div, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    walk(&doc.layers, cur, doc.size, target_fmt, div, 0)
+}
+
+fn layer_tree_needs_linked_sync(
+    l: &Layer,
+    cur: usize,
+    doc_size: photocraft_geom::Size,
+    target_fmt: photocraft_color::PixelFormat,
+    div: u8,
+    depth: usize,
+) -> bool {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return false;
+    }
+    if let (Some(v), LayerContent::Raster(shown)) = (&l.video, &l.content)
+        && let Some(seq) = &v.linked
+        && !v.is_empty()
+    {
+        let at = cur.min(v.len().saturating_sub(1));
+        if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) {
+            match crate::linked_seq_cache::lookup_cached(seq, idx, doc_size, target_fmt, div) {
+                Some(cached) if same_surface_tiles(shown, &cached) => {}
+                _ => return true,
+            }
+        }
+    }
+    if let Some(ch) = l.children() {
+        return ch.iter().any(|c| layer_tree_needs_linked_sync(c, cur, doc_size, target_fmt, div, depth + 1));
+    }
+    false
+}
+
+fn sync_target_subtree_linked_now(
+    doc_id: u64,
+    l: &mut Layer,
+    cur: usize,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+    depth: usize,
+) {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    sync_layer_linked_now(doc_id, l, cur, doc_size, fmt);
+    if let Some(ch) = l.children_mut() {
+        for c in ch.iter_mut() {
+            sync_target_subtree_linked_now(doc_id, c, cur, doc_size, fmt, depth + 1);
+        }
+    }
+}
+
+/// Synchronously resolves and syncs only the current frame of linked video layers in `ids`
+/// before opening Free Transform so the bounding box and preview match the active frame.
+pub fn sync_linked_targets_now(s: &mut Session, ids: &[photocraft_doc::LayerId]) -> bool {
+    let div = crate::linked_seq_cache::preview_divisor();
+    let needs_sync = s.active().is_some_and(|st| {
+        let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+        let f = st.doc.pixel_format();
+        let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+        ids.iter().any(|id| {
+            st.doc
+                .layer(*id)
+                .is_some_and(|l| layer_tree_needs_linked_sync(l, cur, st.doc.size, target_fmt, div, 0))
+        })
+    });
+    if !needs_sync {
+        return false;
+    }
+    let Some(st) = s.active_mut() else {
+        return false;
+    };
+    let before = st.doc.clone();
+    let mut doc = (*before).clone();
+    let doc_id = doc.id.0;
+    let doc_size = doc.size;
+    let fmt = doc.pixel_format();
+    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+    for &id in ids {
+        if let Some(l) = doc.layer_mut(id) {
+            sync_target_subtree_linked_now(doc_id, l, cur, doc_size, fmt, 0);
+        }
+    }
+    st.doc = std::sync::Arc::new(doc);
+    st.revision += 1;
+    st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
+    true
+}
+
+/// Returns `true` if any layer in `doc` holds a `LinkedSequence`.
+pub fn doc_has_linked_video(doc: &Document) -> bool {
+    fn walk(layers: &[Layer], depth: usize) -> bool {
+        if depth > photocraft_doc::MAX_GROUP_DEPTH {
+            return false;
+        }
+        for l in layers {
+            if l.video.as_ref().is_some_and(|v| v.linked.is_some()) {
+                return true;
+            }
+            if let Some(ch) = l.children()
+                && walk(ch, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    walk(&doc.layers, 0)
+}
+
+fn has_ready_linked_update(layers: &[Layer], cur: usize, doc_size: photocraft_geom::Size, fmt: photocraft_color::PixelFormat, div: u8) -> bool {
+    let target_fmt = photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true);
+    for l in layers {
+        if let (Some(v), LayerContent::Raster(shown)) = (&l.video, &l.content)
+            && !v.is_empty()
+            && let Some(seq) = &v.linked
+        {
+            let at = cur.min(v.len().saturating_sub(1));
+            if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && let Some(cached) = crate::linked_seq_cache::lookup_cached(seq, idx, doc_size, target_fmt, div)
+                && !same_surface_tiles(shown, &cached)
+            {
+                return true;
+            }
+        }
+        if let Some(ch) = l.children()
+            && has_ready_linked_update(ch, cur, doc_size, fmt, div)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refreshes displayed content for linked layers whose async decoded frame is now cached, without adding a history step.
+pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
+    let div = crate::linked_seq_cache::preview_divisor();
+    let needs_update = s.active().is_some_and(|st| {
+        let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+        has_ready_linked_update(&st.doc.layers, cur, st.doc.size, st.doc.pixel_format(), div)
+    });
+    if !needs_update {
+        return false;
+    }
+    let Some(st) = s.active_mut() else {
+        return false;
+    };
+    let before = st.doc.clone();
+    let mut doc = (*before).clone();
+    sync(&mut doc);
+    st.doc = std::sync::Arc::new(doc);
+    st.revision += 1;
+    st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
+    true
+}
+
+/// Re-syncs the active document's linked layers after a preview quality change (no history step).
+pub(crate) fn resync_linked_after_quality_change(s: &mut Session) {
+    let Some(st) = s.active_mut() else { return };
+    if !doc_has_linked_video(&st.doc) {
+        return;
+    }
+    let before = st.doc.clone();
+    let mut doc = (*before).clone();
+    store(&mut doc);
+    sync(&mut doc);
+    st.doc = std::sync::Arc::new(doc);
+    st.revision += 1;
+    st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
+}
+
+fn sync_layers(layers: &mut [Layer], ctx: SyncCtx) {
+    for l in layers.iter_mut() {
+        if let Some(v) = l.video.as_ref()
+            && let Some(surf) = resolve_video_frame_surface(v, ctx.cur, ctx.doc_size, ctx.fmt, ctx.preview_divisor, ctx.blocking)
             && let LayerContent::Raster(s) = &mut l.content
         {
-            *s = f;
+            if v.linked.is_some() {
+                crate::linked_seq_cache::note_layer_synced(ctx.doc_id, l.id.0, &surf);
+            }
+            *s = surf;
         }
         if let Some(ch) = l.children_mut() {
-            sync_layers(ch, cur);
+            sync_layers(ch, ctx);
         }
     }
 }
@@ -215,11 +554,30 @@ pub fn store_with(doc: &mut Document, auto_unlink_held: bool) {
     store_with_opts(doc, auto_unlink_held, false);
 }
 
+#[derive(Clone, Copy)]
+struct StoreCtx {
+    doc_id: u64,
+    doc_size: photocraft_geom::Size,
+    target_fmt: photocraft_color::PixelFormat,
+    cur: usize,
+    auto_unlink_held: bool,
+    auto_classify: bool,
+}
+
 /// Like [`store_with`], optionally auto-classifying newly forked cels as Key / Breakdown /
 /// In-Between based on neighboring drawn cels.
 pub fn store_with_opts(doc: &mut Document, auto_unlink_held: bool, auto_classify: bool) {
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
-    store_layers(&mut doc.layers, cur, auto_unlink_held, auto_classify);
+    let f = doc.pixel_format();
+    let ctx = StoreCtx {
+        doc_id: doc.id.0,
+        doc_size: doc.size,
+        target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
+        cur,
+        auto_unlink_held,
+        auto_classify,
+    };
+    store_layers(&mut doc.layers, ctx);
 }
 
 /// Infers Key / Breakdown / In-Between for a new cel at `frame` from neighboring drawn cels.
@@ -247,20 +605,58 @@ pub fn snapshot_for_write(doc: &Document) -> Document {
     copy
 }
 
-fn store_layers(layers: &mut [Layer], cur: usize, auto_unlink_held: bool, auto_classify: bool) {
+fn store_layers(layers: &mut [Layer], ctx: StoreCtx) {
     for l in layers.iter_mut() {
         if let (Some(v), LayerContent::Raster(s)) = (&mut l.video, &l.content) {
             // When showing the original, the layer's displayed surface is a preview,
             // not an edit to write over the altered frame (#3060).
             if v.show_altered || v.original_frames.is_none() {
                 // A playhead past the last drawing edits the last one, as the frame stack did.
-                let at = cur.min(v.len().saturating_sub(1));
-                set_frame_surface_with_opts(v, at, s.clone(), auto_unlink_held, auto_classify);
+                let at = ctx.cur.min(v.len().saturating_sub(1));
+                store_layer_frame(v, l.id.0, at, s, ctx);
             }
         }
         if let Some(ch) = l.children_mut() {
-            store_layers(ch, cur, auto_unlink_held, auto_classify);
+            store_layers(ch, ctx);
         }
+    }
+}
+
+fn is_linked_surface_unchanged(v: &VideoData, layer_id: u64, idx: u32, surface: &Surface, ctx: StoreCtx) -> bool {
+    if surface.content_bounds().is_empty() {
+        return true;
+    }
+    if crate::linked_seq_cache::is_unmodified_synced_surface(ctx.doc_id, layer_id, surface) {
+        return true;
+    }
+    let Some(seq) = v.linked.as_ref() else {
+        return false;
+    };
+    let div = crate::linked_seq_cache::preview_divisor();
+    if let Some(cached) = crate::linked_seq_cache::lookup_cached(seq, idx, ctx.doc_size, ctx.target_fmt, div)
+        && same_surface_tiles(surface, &cached)
+    {
+        return true;
+    }
+    if div != 1
+        && let Some(full) = crate::linked_seq_cache::lookup_cached(seq, idx, ctx.doc_size, ctx.target_fmt, 1)
+        && same_surface_tiles(surface, &full)
+    {
+        return true;
+    }
+    false
+}
+
+fn store_layer_frame(v: &mut VideoData, layer_id: u64, frame: usize, surface: &Surface, ctx: StoreCtx) {
+    let Some(id) = v.cel_at(frame) else { return };
+    if let Some(cel) = v.cel(id)
+        && let Some(idx) = cel.linked_index
+        && is_linked_surface_unchanged(v, layer_id, idx, surface, ctx)
+    {
+        return;
+    }
+    if set_frame_surface_with_opts(v, frame, surface.clone(), ctx.auto_unlink_held, ctx.auto_classify) {
+        crate::linked_seq_cache::clear_layer_synced(ctx.doc_id, layer_id);
     }
 }
 
@@ -281,16 +677,16 @@ pub(crate) fn set_frame_surface_with(v: &mut VideoData, frame: usize, surface: S
     set_frame_surface_with_opts(v, frame, surface, auto_unlink_held, false);
 }
 
-pub(crate) fn set_frame_surface_with_opts(v: &mut VideoData, frame: usize, surface: Surface, auto_unlink_held: bool, auto_classify: bool) {
-    let Some(id) = v.cel_at(frame) else { return };
-    if v.frame(frame).is_some_and(|existing| same_surface_tiles(&surface, existing)) {
-        return;
+pub(crate) fn set_frame_surface_with_opts(v: &mut VideoData, frame: usize, surface: Surface, auto_unlink_held: bool, auto_classify: bool) -> bool {
+    let Some(id) = v.cel_at(frame) else { return false };
+    if v.cel(id).is_some_and(|c| c.linked_index.is_none() && same_surface_tiles(&surface, &c.surface)) {
+        return false;
     }
     if id.is_empty() {
         // Writing a still-blank surface changes nothing: keep the shared blank cel instead of
         // forking one per empty frame the playhead visits. Painting the frame forks it below.
         if surface.content_bounds().is_empty() {
-            return;
+            return false;
         }
         let format = surface.format();
         let mut cel = Cel::blank(format);
@@ -304,10 +700,15 @@ pub(crate) fn set_frame_surface_with_opts(v: &mut VideoData, frame: usize, surfa
     } else if auto_unlink_held && frame > 0 && v.cel_at(frame - 1) == Some(id) {
         let _ = v.split_hold_at(frame);
     }
-    if let Some(dst) = v.frame_mut(frame) {
-        *dst = surface;
+    if let Some(new_id) = v.cel_at(frame)
+        && let Some(cel) = v.cel_mut(new_id)
+    {
+        cel.surface = surface;
+        // Copy-on-Write: once the artist modifies a linked frame, detach only this cel.
+        cel.linked_index = None;
     }
     v.touch();
+    true
 }
 
 /// Pad any shorter video layer in `doc` with empty cels up to `target_len`, so extending one
@@ -1127,7 +1528,7 @@ fn render_gif_frames<W: std::io::Write>(
             if let Some(t) = &mut doc.timeline {
                 t.current = f;
             }
-            sync(doc);
+            sync_blocking(doc);
             let surf = crate::file_cmds::flattened(doc, fmt);
             let mut px = vec![[0.0f32; 4]; w * h];
             surf.read_rgba_into(bounds, &mut px);
@@ -1187,7 +1588,7 @@ fn render_video_sequence(
             if let Some(t) = &mut doc.timeline {
                 t.current = f;
             }
-            sync(&mut doc);
+            sync_blocking(&mut doc);
             let bytes = photocraft_io::export(&doc, target.format, &opts).map(|r| r.bytes).map_err(|e| EngineError::Other(format!("render frame {f}: {e}")))?;
             write(&path, &bytes)?;
             last = Some((stamp, bytes));

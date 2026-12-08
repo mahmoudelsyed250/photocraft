@@ -330,7 +330,19 @@ fn paint_direction(
             continue;
         }
         let Some(cel) = video.cel(cid) else { continue };
-        if let Some((bounds, tex)) = get_or_upload_cel_texture(ctx, doc, layer_id, cid, cel, tint) {
+        let linked_temp: Option<Cel> = if let (Some(idx), Some(seq)) = (cel.linked_index, video.linked.as_ref()) {
+            let f = doc.pixel_format();
+            let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+            let div = photocraft_engine::linked_seq_cache::preview_divisor();
+            let Some(surface) = photocraft_engine::linked_seq_cache::lookup_cached(seq, idx, doc.size, target_fmt, div) else {
+                continue;
+            };
+            Some(Cel { surface, label: cel.label, kind: cel.kind, linked_index: None })
+        } else {
+            None
+        };
+        let effective_cel = linked_temp.as_ref().unwrap_or(cel);
+        if let Some((bounds, tex)) = get_or_upload_cel_texture(ctx, doc, layer_id, cid, effective_cel, tint) {
             paint_cel_quad(painter, xf, doc, onion, bounds, tex, opacity);
         }
     }

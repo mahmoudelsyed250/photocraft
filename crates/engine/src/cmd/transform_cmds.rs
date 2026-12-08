@@ -71,7 +71,19 @@ pub(crate) fn whole_layer_bounds(doc: &Document, layer: &Layer) -> Rect {
         LayerContent::Shape(sh) if sh.has_soft_mask() => photocraft_compose::soft_shape_frame(sh, doc.pixel_format(), doc.bounds()).unwrap_or(Rect::EMPTY),
         _ => layer.surface().map_or(Rect::EMPTY, photocraft_compose::bounds::content_bounds),
     };
-    if content.is_empty() { layer.mask.as_ref().map_or(Rect::EMPTY, |m| photocraft_compose::bounds::content_bounds(&m.surface)) } else { content }
+    if !content.is_empty() {
+        return content;
+    }
+    if let Some(v) = &layer.video
+        && v.linked.is_some()
+        && !v.is_empty()
+    {
+        let cur = doc.timeline.as_ref().map_or(0, |t| t.current).min(v.len().saturating_sub(1));
+        if v.cel_at(cur).and_then(|cid| v.cel(cid)).is_some_and(|c| c.linked_index.is_some()) {
+            return doc.bounds();
+        }
+    }
+    layer.mask.as_ref().map_or(Rect::EMPTY, |m| photocraft_compose::bounds::content_bounds(&m.surface))
 }
 
 /// Warp a surface whose pixels outside the content read as `default` (masks, selections):
@@ -404,10 +416,20 @@ fn check_budget_with_limit(src: Rect, h: &Homography, what: &str, format: PixelF
     Ok(())
 }
 
+fn check_linked_video_edited_cels_budget(l: &Layer, v: &photocraft_doc::VideoData, h: &Homography) -> Result<()> {
+    let what = format!("layer \"{}\"", l.name);
+    for cel in &v.cels {
+        if cel.linked_index.is_none() && !cel.is_blank() {
+            check_budget(cel.surface.content_bounds(), h, &what, cel.surface.format())?;
+        }
+    }
+    Ok(())
+}
+
 /// [`check_budget`] for every warp [`transform_layer`] would make of `l` (for a group, of every
 /// layer inside it), so a transform that doesn't fit is refused before any layer is built and a
 /// group that partly fits isn't half-transformed.
-fn check_layer_budget(doc_sel: Option<&Surface>, l: &Layer, h: &Homography) -> Result<()> {
+fn check_layer_budget(doc_sel: Option<&Surface>, l: &Layer, h: &Homography, affine: Option<Affine>) -> Result<()> {
     if h.is_identity() {
         return Ok(());
     }
@@ -426,7 +448,9 @@ fn check_layer_budget(doc_sel: Option<&Surface>, l: &Layer, h: &Homography) -> R
                 }
             }
             _ => {
-                if let Some(surf) = l.surface() {
+                if sel.is_none() && affine.is_some() && let Some(v) = l.video.as_ref().filter(|v| v.linked.is_some()) {
+                    check_linked_video_edited_cels_budget(l, v, h)?;
+                } else if let Some(surf) = l.surface() {
                     // With a selection only the lifted pixels are warped (`split_selected`).
                     let src = match sel {
                         Some(sel) => surf.content_bounds().intersect(&sel.content_bounds()),
@@ -468,7 +492,7 @@ fn transform_layer_with(
     interp: Interp,
     ctl: &Interrupt,
 ) -> Result<()> {
-    check_layer_budget(doc_sel, l, h)?;
+    check_layer_budget(doc_sel, l, h, affine)?;
     apply_transform(doc_sel, group, l, h, affine, interp, ctl)
 }
 
@@ -652,7 +676,7 @@ pub(crate) fn transform_by_map(doc: &mut Document, id: LayerId, h: &Homography, 
     let group = group_locks(doc, id);
     let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
     // Price the smart object caches before they are taken: the fallback warp below isn't budgeted.
-    check_layer_budget(None, l, h)?;
+    check_layer_budget(None, l, h, affine)?;
     let taken = crate::smart_cmds::take_caches(std::slice::from_mut(l));
     apply_transform(None, group, l, h, affine, interp, &Interrupt::NONE)?;
     let snapshot = doc.clone();
@@ -981,12 +1005,30 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+fn covers_all_frames(v: &photocraft_doc::VideoData, frames: &std::collections::BTreeSet<usize>) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut has_drawn = false;
+    for (f, &cid) in v.exposure.iter().enumerate() {
+        if !cid.is_empty() {
+            has_drawn = true;
+            if !frames.contains(&f) {
+                return false;
+            }
+        }
+    }
+    has_drawn
+}
+
 fn check_frame_targets(
     doc: &Document,
     targets: &[crate::video_cmds::FrameTarget],
     sel: Option<&Surface>,
     h: &Homography,
+    affine: Option<Affine>,
 ) -> Result<()> {
+    let doc_fmt = PixelFormat::new(doc.pixel_format().mode, doc.pixel_format().sample, true);
     for (lid, frames) in targets {
         let l = doc.layer(*lid).ok_or(EngineError::NoLayer(*lid))?;
         let locks = transform_locks(l, group_locks(doc, *lid), false);
@@ -994,19 +1036,10 @@ fn check_frame_targets(
             return Err(EngineError::Other(format!("layer \"{}\" is locked", l.name)));
         }
         let Some(v) = &l.video else { continue };
-        let mut seen = std::collections::HashSet::new();
-        for &f in frames {
-            let Some(cid) = v.cel_at(f).filter(|c| !c.is_empty()) else { continue };
-            if !seen.insert(cid) {
-                continue;
-            }
-            if let Some(cel) = v.cel(cid) {
-                let src = match sel {
-                    Some(s) => cel.surface.content_bounds().intersect(&s.content_bounds()),
-                    None => cel.surface.content_bounds(),
-                };
-                check_budget(src, h, &format!("layer \"{}\"", l.name), cel.surface.format())?;
-            }
+        if sel.is_none() && affine.is_some() && v.linked.is_some() && covers_all_frames(v, frames) {
+            check_linked_video_edited_cels_budget(l, v, h)?;
+        } else {
+            check_selected_cels_budget(doc.bounds(), doc_fmt, l, v, frames, sel, h)?;
         }
         if let Some(m) = &l.mask
             && m.linked
@@ -1021,6 +1054,126 @@ fn check_frame_targets(
     Ok(())
 }
 
+fn check_selected_cels_budget(
+    doc_bounds: Rect,
+    doc_fmt: PixelFormat,
+    l: &Layer,
+    v: &photocraft_doc::VideoData,
+    frames: &std::collections::BTreeSet<usize>,
+    sel: Option<&Surface>,
+    h: &Homography,
+) -> Result<()> {
+    let what = format!("layer \"{}\"", l.name);
+    let mut seen = std::collections::HashSet::new();
+    let mut checked_linked = false;
+    for &f in frames {
+        let Some(cid) = v.cel_at(f).filter(|c| !c.is_empty()) else { continue };
+        if !seen.insert(cid) {
+            continue;
+        }
+        if let Some(cel) = v.cel(cid) {
+            if cel.linked_index.is_some() && v.linked.is_some() {
+                if !checked_linked {
+                    checked_linked = true;
+                    let src = match sel {
+                        Some(s) => doc_bounds.intersect(&s.content_bounds()),
+                        None => doc_bounds,
+                    };
+                    check_budget(src, h, &what, doc_fmt)?;
+                }
+            } else {
+                let src = match sel {
+                    Some(s) => cel.surface.content_bounds().intersect(&s.content_bounds()),
+                    None => cel.surface.content_bounds(),
+                };
+                check_budget(src, h, &what, cel.surface.format())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct WarpCelsCtx<'a> {
+    doc_size: photocraft_geom::Size,
+    fmt: PixelFormat,
+    sel: Option<&'a Surface>,
+    h: &'a Homography,
+    interp: Interp,
+    ctl: &'a Interrupt<'a>,
+}
+
+fn apply_linked_affine_transform(
+    v: &mut photocraft_doc::VideoData,
+    a: Affine,
+    h: &Homography,
+    interp: Interp,
+    ctl: &Interrupt,
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    if let Some(seq) = &v.linked {
+        let mut updated = (**seq).clone();
+        updated.transform = a.mul(&Affine { m: updated.transform }).m;
+        updated.sanitize();
+        v.linked = Some(std::sync::Arc::new(updated));
+    }
+    let edited: Vec<(usize, Surface)> = v
+        .cels
+        .iter()
+        .enumerate()
+        .filter(|(_, cel)| cel.linked_index.is_none() && !cel.is_blank())
+        .map(|(i, cel)| (i, cel.surface.clone()))
+        .collect();
+    if !edited.is_empty() {
+        let warped: Vec<(usize, Result<Surface>)> = edited
+            .into_par_iter()
+            .map(|(i, surf)| (i, warp_raster_surface(&surf, None, h, interp, ctl)))
+            .collect();
+        for (i, res) in warped {
+            let surf = res?;
+            if let Some(cel) = v.cels.get_mut(i) {
+                cel.surface = surf;
+            }
+        }
+    }
+    v.touch();
+    Ok(())
+}
+
+fn materialize_and_warp_cels(
+    v: &mut photocraft_doc::VideoData,
+    cels: &[photocraft_doc::CelId],
+    ctx: &WarpCelsCtx<'_>,
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    let mut work: Vec<(photocraft_doc::CelId, Surface)> = Vec::with_capacity(cels.len());
+    for &cid in cels {
+        let Some(cel) = v.cel(cid) else { continue };
+        let surf = if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
+            let target_fmt = PixelFormat::new(ctx.fmt.mode, ctx.fmt.sample, true);
+            crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, ctx.doc_size, target_fmt, 1, true)?
+        } else {
+            cel.surface.clone()
+        };
+        work.push((cid, surf));
+    }
+    let warped: Vec<(photocraft_doc::CelId, Result<Surface>)> = work
+        .into_par_iter()
+        .map(|(cid, surf)| (cid, warp_raster_surface(&surf, ctx.sel, ctx.h, ctx.interp, ctx.ctl)))
+        .collect();
+    for (cid, res) in warped {
+        let surf = res?;
+        if let Some(cel) = v.cel_mut(cid) {
+            cel.surface = surf;
+            cel.linked_index = None;
+        }
+    }
+    v.touch();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_frame_targets(
     doc: &mut Document,
@@ -1032,7 +1185,11 @@ fn apply_frame_targets(
     ctl: &Interrupt,
 ) -> Result<std::collections::HashSet<LayerId>> {
     crate::video_cmds::store(doc);
+    let doc_id = doc.id.0;
+    let doc_size = doc.size;
     let fmt = doc.pixel_format();
+    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let warp_ctx = WarpCelsCtx { doc_size, fmt, sel, h, interp, ctl };
     let mut handled = std::collections::HashSet::new();
     for (lid, frames) in targets {
         let Some(l) = doc.layer_mut(*lid) else { continue };
@@ -1041,21 +1198,54 @@ fn apply_frame_targets(
         }
         handled.insert(*lid);
         l.fill_cache = None;
+        let mut used_linked_fast = false;
         if let Some(v) = &mut l.video {
-            let cels = crate::video_cmds::unlink_selected_cels(v, frames, false, fmt);
-            for cid in cels {
-                if let Some(cel) = v.cel_mut(cid) {
-                    cel.surface = warp_raster_surface(&cel.surface, sel, h, interp, ctl)?;
-                }
+            if sel.is_none() && let Some(a) = affine && v.linked.is_some() && covers_all_frames(v, frames) {
+                apply_linked_affine_transform(v, a, h, interp, ctl)?;
+                used_linked_fast = true;
+            } else {
+                let cels = crate::video_cmds::unlink_selected_cels(v, frames, false, fmt);
+                materialize_and_warp_cels(v, &cels, &warp_ctx)?;
             }
-            v.touch();
         }
         transform_linked_masks(l, sel, h, affine, interp)?;
+        if used_linked_fast {
+            crate::video_cmds::sync_layer_linked_now(doc_id, l, cur, doc_size, fmt);
+        }
     }
     if !handled.is_empty() {
         crate::video_cmds::sync(doc);
     }
     Ok(handled)
+}
+
+#[derive(Clone, Copy)]
+struct LinkedSyncMeta {
+    doc_id: u64,
+    cur: usize,
+    doc_size: photocraft_geom::Size,
+    fmt: PixelFormat,
+}
+
+fn transform_whole_linked_layer(
+    meta: LinkedSyncMeta,
+    group: Locks,
+    l: &mut Layer,
+    a: Affine,
+    warp: &WarpCelsCtx<'_>,
+) -> Result<()> {
+    crate::allocation::checkpoint("transforming pixels")?;
+    let locks = transform_locks(l, group, false);
+    if locks.position || locks.all {
+        return Err(EngineError::Other(format!("layer \"{}\" is locked", l.name)));
+    }
+    l.fill_cache = None;
+    if let Some(v) = &mut l.video {
+        apply_linked_affine_transform(v, a, warp.h, warp.interp, warp.ctl)?;
+    }
+    transform_linked_masks(l, None, warp.h, Some(a), warp.interp)?;
+    crate::video_cmds::sync_layer_linked_now(meta.doc_id, l, meta.cur, meta.doc_size, meta.fmt);
+    Ok(())
 }
 
 /// The edit of [`transform`]: the layers `ids` (or the lone mask or channel of `id`) and the
@@ -1098,7 +1288,7 @@ fn transform_doc(
         return Err(EngineError::Other("no active layer".into()));
     }
     if let Some(targets) = frame_targets.filter(|t| !t.is_empty() && !h.is_identity()) {
-        check_frame_targets(doc, targets, sel.as_ref(), h)?;
+        check_frame_targets(doc, targets, sel.as_ref(), h, affine)?;
     }
     let targeted_video_ids: std::collections::HashSet<LayerId> = frame_targets
         .filter(|t| !t.is_empty() && !h.is_identity())
@@ -1112,12 +1302,27 @@ fn transform_doc(
             continue;
         }
         let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-        check_layer_budget(layer_sel(l), l, h)?;
+        check_layer_budget(layer_sel(l), l, h, affine)?;
     }
     let handled_videos = match frame_targets.filter(|t| !t.is_empty() && !h.is_identity()) {
         Some(targets) => apply_frame_targets(doc, targets, sel.as_ref(), h, affine, interp, ctl)?,
         None => std::collections::HashSet::new(),
     };
+    let need_linked_store = handled_videos.is_empty()
+        && sel.is_none()
+        && affine.is_some()
+        && !h.is_identity()
+        && ids.iter().any(|id| doc.layer(*id).is_some_and(|l| l.video.as_ref().is_some_and(|v| v.linked.is_some())));
+    if need_linked_store {
+        crate::video_cmds::store(doc);
+    }
+    let meta = LinkedSyncMeta {
+        doc_id: doc.id.0,
+        cur: doc.timeline.as_ref().map_or(0, |t| t.current),
+        doc_size: doc.size,
+        fmt: doc.pixel_format(),
+    };
+    let whole_warp = WarpCelsCtx { doc_size: meta.doc_size, fmt: meta.fmt, sel: None, h, interp, ctl };
     let mut taken = Vec::new();
     for &id in ids {
         if handled_videos.contains(&id) {
@@ -1128,6 +1333,14 @@ fn transform_doc(
         crate::extra_cmds::background_to_layer(doc, id);
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let doc_sel = layer_sel(l);
+        if doc_sel.is_none()
+            && !h.is_identity()
+            && let Some(a) = affine
+            && l.video.as_ref().is_some_and(|v| v.linked.is_some())
+        {
+            transform_whole_linked_layer(meta, group, l, a, &whole_warp)?;
+            continue;
+        }
         if !h.is_identity() {
             taken.extend(crate::smart_cmds::take_caches(std::slice::from_mut(l)));
         }

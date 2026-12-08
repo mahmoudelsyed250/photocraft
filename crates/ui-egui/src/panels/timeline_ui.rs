@@ -584,6 +584,7 @@ pub enum TimelineFilterTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SequenceImportTarget {
+    FolderLinked,
     NewLayer,
     CurrentInsert,
     CurrentReplace,
@@ -651,6 +652,9 @@ pub struct TimelineUi {
     /// Opt-in: downscale imported sequence images to 50% during menu sequence import.
     #[serde(default)]
     pub import_half_scale: bool,
+    /// Use zero-RAM linked streaming when importing image sequences.
+    #[serde(default = "default_true")]
+    pub import_linked: bool,
     /// Last drawn panel/window rectangle for safe sequence Drag-and-Drop routing.
     #[serde(default, skip)]
     pub last_rect: Option<Rect>,
@@ -675,6 +679,12 @@ pub struct TimelineUi {
     /// Last `(doc_id, frame)` sent to the background spill pre-fetch worker.
     #[serde(default, skip)]
     pub last_prefetch_key: Option<(photocraft_doc::DocId, usize)>,
+    /// Last `(doc_id, frame, playing, preview_divisor)` dispatched to the linked sequence streamer.
+    #[serde(default, skip)]
+    pub last_linked_prefetch_key: Option<(photocraft_doc::DocId, usize, bool, u8)>,
+    /// Whether `linked_seq_cache::set_repaint_notifier` has been registered with the egui context.
+    #[serde(default, skip)]
+    pub linked_notifier_registered: bool,
     /// Last playhead frame that triggered auto-scroll.
     #[serde(default, skip)]
     pub last_scrolled_frame: Option<usize>,
@@ -938,6 +948,7 @@ impl Default for TimelineUi {
             import_use_step: false,
             import_auto_hold_duplicates: false,
             import_half_scale: false,
+            import_linked: true,
             last_rect: None,
             last_header_rect: None,
             last_strip_rect: None,
@@ -946,6 +957,8 @@ impl Default for TimelineUi {
             light_table_btn_rect: None,
             light_table_opened_pass: 0,
             last_prefetch_key: None,
+            last_linked_prefetch_key: None,
+            linked_notifier_registered: false,
             last_scrolled_frame: None,
             frame_input: String::new(),
             step_input: String::new(),
@@ -1376,18 +1389,24 @@ pub(crate) fn paint_coalesced_cel_blocks(
         let rect = Rect::from_min_max(pos2(block.0, body_top), pos2(block.1.max(block.0 + 1.0), body_bottom));
         painter.rect_filled(rect, egui::CornerRadius::from(1.0), fill);
     };
+    let stride = if p < 1.0 { (1.0 / p.max(1e-4)).floor().max(1.0) as usize } else { 1 };
     let mut i = draw_start;
     while i <= draw_end {
         let cid = v.cel_at(i).unwrap_or(CelId::EMPTY);
         if !is_drawn_cel(Some(v), cid) {
-            i += 1;
+            i = i.saturating_add(stride);
             continue;
         }
         let head = i;
-        let mut tail = i;
-        while tail < draw_end && v.cel_at(tail + 1) == Some(cid) {
-            tail += 1;
-        }
+        let tail = if stride > 1 {
+            i.saturating_add(stride - 1).min(draw_end)
+        } else {
+            let mut t_end = i;
+            while t_end < draw_end && v.cel_at(t_end + 1) == Some(cid) {
+                t_end += 1;
+            }
+            t_end
+        };
         let kind = v.cel(cid).map_or(CelKind::Key, |c| c.kind);
         let x0 = origin_x + head as f32 * p;
         let x1 = (origin_x + (tail + 1) as f32 * p).max(x0 + 1.0);
@@ -1401,7 +1420,7 @@ pub(crate) fn paint_coalesced_cel_blocks(
             }
             None => pending = Some((x0, x1, kind)),
         }
-        i = tail + 1;
+        i = tail.saturating_add(1);
     }
     if let Some(last) = pending {
         flush(last);
@@ -2347,9 +2366,10 @@ fn paint_strip_body_zoomed_out(
         return;
     }
     let body_vis = Rect::from_min_max(pos2(clipped.left(), strip_rect.top() + SUBHEADER_H + 1.5), pos2(clipped.right(), strip_rect.bottom() - 1.5));
+    let grid_rect = Rect::from_min_max(pos2(body_vis.left(), body_vis.top()), pos2(vis.right().max(body_vis.right()), body_vis.bottom()));
     painter.rect_filled(body_vis, egui::CornerRadius::from(t.radius_sm), empty_slot_fill(t));
     painter.rect_stroke(body_vis, egui::CornerRadius::from(t.radius_sm), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
-    crate::panels::timeline_ruler::paint_adaptive_grid(painter, t, body_vis, strip_rect.left(), p, fps, first_vis..=last_vis);
+    crate::panels::timeline_ruler::paint_adaptive_grid(painter, t, grid_rect, strip_rect.left(), p, fps, first_vis..=last_vis);
     if let Some(video) = v {
         paint_coalesced_cel_blocks(painter, t, strip_rect.left(), body_vis.top(), body_vis.bottom(), p, video, draw_start, draw_end, true);
     }
@@ -2382,7 +2402,6 @@ fn paint_strip_visuals(
     p: f32,
     fps: f32,
     len: usize,
-    vis_len: usize,
     cur: usize,
     work_start: usize,
     work_end: usize,
@@ -2395,7 +2414,7 @@ fn paint_strip_visuals(
     strip_drag: Option<StripDrag>,
 ) {
     let ruler_vis_x0 = vis.left().max(strip_rect.left());
-    let ruler_vis_x1 = vis.right().min(strip_rect.right()).max(ruler_vis_x0 + 1.0);
+    let ruler_vis_x1 = vis.right().max(ruler_vis_x0 + 1.0);
     let ruler_rect = Rect::from_min_max(pos2(ruler_vis_x0, strip_rect.top()), pos2(ruler_vis_x1, strip_rect.top() + SUBHEADER_H));
     crate::panels::timeline_ruler::paint_adaptive_ruler(
         painter,
@@ -2406,7 +2425,6 @@ fn paint_strip_visuals(
             p,
             fps,
             len,
-            vis_len,
             cur,
             work_start,
             work_end,
@@ -3159,7 +3177,6 @@ fn unified_frame_strip(
             p,
             tl.fps,
             len,
-            audio_scroll_len.max(len),
             cur,
             work_start,
             work_end,
@@ -3744,6 +3761,7 @@ struct SeqImportUiOpts {
     use_step: bool,
     auto_hold_duplicates: bool,
     half_scale: bool,
+    linked: bool,
 }
 
 #[derive(Default)]
@@ -3960,6 +3978,9 @@ fn timeline_settings_menu(
             ui.close();
         }
         ui.separator();
+        ui.label(RichText::new(tl!("Linked Preview Quality")).color(t.text_dim));
+        preview_quality_menu_row(ui, t, collected);
+        ui.separator();
         let mb = app.playback_cache.total_bytes() as f64 / (1024.0 * 1024.0);
         ui.label(RichText::new(format!("Playback Cache: {mb:.1} MB ({} frames)", app.playback_cache.len())).color(t.text_dim));
         if ui.add_enabled(!app.playback_cache.is_empty(), egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
@@ -3972,6 +3993,88 @@ fn timeline_settings_menu(
             collected.open_playblast_dialog = true;
             ui.close();
         }
+    });
+}
+
+fn preview_quality_switcher(ui: &mut egui::Ui, t: &Tokens, collected: &mut TimelineFrameCollect) {
+    let cur_div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let choices = [
+        (1u8, "Full", "full", tl!("Preview Quality: Full (1:1)")),
+        (2u8, "1/2", "half", tl!("Preview Quality: Half (1/2)")),
+        (4u8, "1/4", "quarter", tl!("Preview Quality: Quarter (1/4)")),
+    ];
+    for (div, label, quality, tip) in choices {
+        let active = cur_div == div;
+        let fill = if active { t.primary_bg } else { t.field };
+        let fg = if active { t.primary_text } else { t.text_dim };
+        let btn = egui::Button::new(RichText::new(label).small().color(fg))
+            .fill(fill)
+            .corner_radius(egui::CornerRadius::same(t.radius_sm as u8))
+            .min_size(vec2(28.0, 20.0));
+        let resp = ui.add(btn).on_hover_text(tip);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        if resp.clicked() && !active {
+            collected.actions.push(("animation.setPreviewQuality", json!({ "quality": quality })));
+        }
+    }
+}
+
+fn preview_quality_menu_row(ui: &mut egui::Ui, t: &Tokens, collected: &mut TimelineFrameCollect) {
+    let cur_div = photocraft_engine::linked_seq_cache::preview_divisor();
+    ui.horizontal(|ui| {
+        let choices = [
+            (1u8, tl!("Full (1:1)"), "full"),
+            (2u8, tl!("Half (1/2)"), "half"),
+            (4u8, tl!("Quarter (1/4)"), "quarter"),
+        ];
+        for (div, label, quality) in choices {
+            let active = cur_div == div;
+            let fill = if active { t.primary_bg } else { t.field };
+            let fg = if active { t.primary_text } else { t.text };
+            let btn = egui::Button::new(RichText::new(label).small().color(fg)).fill(fill);
+            if ui.add(btn).clicked() && !active {
+                collected.actions.push(("animation.setPreviewQuality", json!({ "quality": quality })));
+                ui.close();
+            }
+        }
+    });
+}
+
+fn import_sequence_dropdown(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    active_is_anim: bool,
+    seq_opts: &mut SeqImportUiOpts,
+    collected: &mut TimelineFrameCollect,
+) {
+    let seq_resp = compact_dropdown_button(ui, t, "folder-open", tl!("Import Image Sequence into Timeline"), tl!("Import image sequence"));
+    egui::Popup::menu(&seq_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(250.0);
+        if ui.button(tl!("Import Folder (Linked Streaming)...")).clicked() {
+            collected.stop_play = true;
+            collected.open_seq_import = Some(SequenceImportTarget::FolderLinked);
+            ui.close();
+        }
+        if ui.button(tl!("Import Sequence as New Layer...")).clicked() {
+            collected.stop_play = true;
+            collected.open_seq_import = Some(SequenceImportTarget::NewLayer);
+            ui.close();
+        }
+        if ui.add_enabled(active_is_anim, egui::Button::new(tl!("Import into Current Layer (Insert)..."))).clicked() {
+            collected.stop_play = true;
+            collected.open_seq_import = Some(SequenceImportTarget::CurrentInsert);
+            ui.close();
+        }
+        if ui.add_enabled(active_is_anim, egui::Button::new(tl!("Import into Current Layer (Replace)..."))).clicked() {
+            collected.stop_play = true;
+            collected.open_seq_import = Some(SequenceImportTarget::CurrentReplace);
+            ui.close();
+        }
+        ui.separator();
+        ui.checkbox(&mut seq_opts.linked, tl!("Linked Streaming (Instant, Low RAM)"));
+        ui.checkbox(&mut seq_opts.use_step, tl!("Hold Each Image by Timeline Step"));
+        ui.checkbox(&mut seq_opts.auto_hold_duplicates, tl!("Auto-Hold Exact Duplicates"));
+        ui.checkbox(&mut seq_opts.half_scale, tl!("Import at 50% Scale"));
     });
 }
 
@@ -4303,6 +4406,10 @@ fn render_timeline_contents(
                 ui.separator();
                 ui.label(RichText::new(format!("{:.2}s", tl.time())).color(t.text_dim).monospace());
                 marker_toolbar_buttons(ui, t, app.session.active().and_then(|st| st.doc.audio.as_ref()), tl.current, collected);
+                if app.session.active().is_some_and(|st| photocraft_engine::video_cmds::doc_has_linked_video(&st.doc)) {
+                    ui.separator();
+                    preview_quality_switcher(ui, t, collected);
+                }
                 if ui.available_width() > 240.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::icons::button(ui, "trash", 20.0, false, tl!("Delete Timeline")).clicked() {
@@ -4359,29 +4466,7 @@ fn render_timeline_contents(
                         ui.close();
                     }
                 });
-                let seq_resp = compact_dropdown_button(ui, t, "folder-open", tl!("Import Image Sequence into Timeline"), tl!("Import image sequence"));
-                egui::Popup::menu(&seq_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.set_min_width(230.0);
-                    if ui.button(tl!("Import Sequence as New Layer...")).clicked() {
-                        collected.stop_play = true;
-                        collected.open_seq_import = Some(SequenceImportTarget::NewLayer);
-                        ui.close();
-                    }
-                    if ui.add_enabled(active_is_anim, egui::Button::new(tl!("Import into Current Layer (Insert)..."))).clicked() {
-                        collected.stop_play = true;
-                        collected.open_seq_import = Some(SequenceImportTarget::CurrentInsert);
-                        ui.close();
-                    }
-                    if ui.add_enabled(active_is_anim, egui::Button::new(tl!("Import into Current Layer (Replace)..."))).clicked() {
-                        collected.stop_play = true;
-                        collected.open_seq_import = Some(SequenceImportTarget::CurrentReplace);
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut seq_opts.use_step, tl!("Hold Each Image by Timeline Step"));
-                    ui.checkbox(&mut seq_opts.auto_hold_duplicates, tl!("Auto-Hold Exact Duplicates"));
-                    ui.checkbox(&mut seq_opts.half_scale, tl!("Import at 50% Scale"));
-                });
+                import_sequence_dropdown(ui, t, active_is_anim, seq_opts, collected);
                 let (lt_toggle, lt_open, lt_rect) =
                     compact_light_table_button(ui, t, app.ui.timeline.onion.enabled, app.ui.timeline.onion.popup_open);
                 collected.light_table_btn_rect = Some(lt_rect);
@@ -4555,6 +4640,38 @@ fn render_timeline_contents(
 
 fn start_sequence_import_dialog(app: &mut PhotocraftApp, target: SequenceImportTarget) {
     let initial_dir = crate::file_dialog::last_used_dir(&app.ui.recent_files);
+    let use_step = app.ui.timeline.import_use_step;
+    let step_mode = if use_step { "timelineStep" } else { "ones" };
+    let auto_hold = app.ui.timeline.import_auto_hold_duplicates;
+    let scale = if app.ui.timeline.import_half_scale { 0.5 } else { 1.0 };
+    let linked = app.ui.timeline.import_linked;
+    let cur_frame = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.current);
+    if target == SequenceImportTarget::FolderLinked {
+        let res = app.ask_folder(move |app, folder| {
+            let reply = app.run(
+                "animation.layer.importSequence",
+                json!({
+                    "folder": folder,
+                    "linked": true,
+                    "at": cur_frame,
+                    "stepMode": step_mode,
+                    "autoExtendTimeline": true,
+                    "scale": scale,
+                }),
+            )?;
+            if let Some(w) = reply.get("warning").and_then(Value::as_str) {
+                app.ui.status = w.to_owned();
+                crate::notices::post(app, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
+            }
+            Ok(reply)
+        });
+        if let Err(e) = res
+            && e != crate::file_dialog::CANCELLED
+        {
+            app.ui.status = e;
+        }
+        return;
+    }
     let extensions = Some(vec![
         "png".into(),
         "jpg".into(),
@@ -4566,20 +4683,19 @@ fn start_sequence_import_dialog(app: &mut PhotocraftApp, target: SequenceImportT
         "tiff".into(),
         "gif".into(),
     ]);
-    let use_step = app.ui.timeline.import_use_step;
-    let step_mode = if use_step { "timelineStep" } else { "ones" };
-    let auto_hold = app.ui.timeline.import_auto_hold_duplicates;
-    let scale = if app.ui.timeline.import_half_scale { 0.5 } else { 1.0 };
     let res = app.ask_file(FileDialogRequest::Open { multiple: true, initial_dir, extensions }, move |app, answer| match answer {
         FileDialogAnswer::Paths(paths) => {
             if paths.is_empty() {
                 return Ok(Value::Null);
             }
             let reply = match target {
+                SequenceImportTarget::FolderLinked => unreachable_safe_fallback(app, step_mode, scale),
                 SequenceImportTarget::NewLayer => app.run(
                     "animation.layer.importSequence",
                     json!({
                         "paths": paths,
+                        "linked": linked,
+                        "at": cur_frame,
                         "stepMode": step_mode,
                         "autoExtendTimeline": true,
                         "autoHoldDuplicates": auto_hold,
@@ -4620,6 +4736,10 @@ fn start_sequence_import_dialog(app: &mut PhotocraftApp, target: SequenceImportT
     {
         app.ui.status = e;
     }
+}
+
+fn unreachable_safe_fallback(_app: &mut PhotocraftApp, _step_mode: &str, _scale: f64) -> Value {
+    Value::Null
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -5310,6 +5430,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
         use_step: app.ui.timeline.import_use_step,
         auto_hold_duplicates: app.ui.timeline.import_auto_hold_duplicates,
         half_scale: app.ui.timeline.import_half_scale,
+        linked: app.ui.timeline.import_linked,
     };
     let mut pitch = app.ui.timeline.cell_pitch;
     let mut frame_input = app.ui.timeline.frame_input.clone();
@@ -5409,6 +5530,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.import_use_step = seq_opts.use_step;
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
     app.ui.timeline.import_half_scale = seq_opts.half_scale;
+    app.ui.timeline.import_linked = seq_opts.linked;
     let old_pitch = app.ui.timeline.cell_pitch;
     if !collected.zoom_scroll_applied
         && (pitch - old_pitch).abs() > 1e-4
@@ -5518,6 +5640,7 @@ fn render_floating_timeline_window(
         use_step: app.ui.timeline.import_use_step,
         auto_hold_duplicates: app.ui.timeline.import_auto_hold_duplicates,
         half_scale: app.ui.timeline.import_half_scale,
+        linked: app.ui.timeline.import_linked,
     };
     let mut pitch = app.ui.timeline.cell_pitch;
     let mut frame_input = app.ui.timeline.frame_input.clone();
@@ -5626,6 +5749,7 @@ fn render_floating_timeline_window(
     app.ui.timeline.import_use_step = seq_opts.use_step;
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
     app.ui.timeline.import_half_scale = seq_opts.half_scale;
+    app.ui.timeline.import_linked = seq_opts.linked;
     let old_pitch = app.ui.timeline.cell_pitch;
     if !collected.zoom_scroll_applied
         && (pitch - old_pitch).abs() > 1e-4
@@ -5823,9 +5947,11 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     app.ui.timeline.was_playing = app.ui.timeline.playing;
 
+    photocraft_engine::linked_seq_cache::set_playback_active(app.ui.timeline.playing);
     if app.ui.timeline.playing {
         tick_playback(app, ctx);
     }
+    poll_linked_sequence_updates(app, ctx);
     if any_studio_open {
         maybe_prefetch_upcoming_frames(app);
         crate::panels::timeline_anim_tools::tick_hold_to_flip(app, ctx);
@@ -5835,13 +5961,109 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     crate::panels::timeline_playblast::show_dialogs(app, ctx);
 }
 
+fn poll_linked_sequence_updates(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !app.ui.timeline.linked_notifier_registered {
+        app.ui.timeline.linked_notifier_registered = true;
+        let repaint_ctx = ctx.clone();
+        photocraft_engine::linked_seq_cache::set_repaint_notifier(std::sync::Arc::new(move || {
+            repaint_ctx.request_repaint();
+        }));
+    }
+    if photocraft_engine::linked_seq_cache::poll_completed()
+        && photocraft_engine::video_cmds::refresh_ready_linked_frames(&mut app.session)
+    {
+        ctx.request_repaint();
+    }
+    let waiting_current = app
+        .session
+        .active()
+        .is_some_and(|st| photocraft_engine::video_cmds::has_uncached_current_linked_frame(&st.doc));
+    if waiting_current && photocraft_engine::linked_seq_cache::is_busy() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn maybe_prefetch_upcoming_frames(_app: &mut PhotocraftApp) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
+    let Some(st) = app.session.active() else { return };
+    if !photocraft_engine::video_cmds::doc_has_linked_video(&st.doc) {
+        return;
+    }
+    let Some(tl) = &st.doc.timeline else { return };
+    let playing = app.ui.timeline.playing;
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let key = (st.doc.id, tl.current, playing, div);
+    if app.ui.timeline.last_linked_prefetch_key == Some(key) {
+        return;
+    }
+    app.ui.timeline.last_linked_prefetch_key = Some(key);
+
+    let f = st.doc.pixel_format();
+    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+    let doc_size = st.doc.size;
+    let start = tl.work_start.min(tl.duration.saturating_sub(1));
+    let end = tl.work_end.clamp(start + 1, tl.duration);
+    let work_len = (end - start).max(1);
+    let offsets: &[isize] = if playing {
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    } else {
+        &[1, -1, 2, -2, 3, 4]
+    };
+
+    for (_, _, layer) in st.doc.walk() {
+        let Some(v) = &layer.video else { continue };
+        let Some(seq) = &v.linked else { continue };
+        if !layer.visible || v.is_empty() {
+            continue;
+        }
+        let cur = tl.current.min(v.len().saturating_sub(1));
+        let primary = v.cel_at(cur).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index);
+        let mut seen = BTreeSet::new();
+        if let Some(p) = primary {
+            seen.insert(p);
+        }
+        let mut lookahead = Vec::with_capacity(offsets.len());
+        for &off in offsets {
+            let target_f = if playing {
+                let step = usize::try_from(off).unwrap_or(0);
+                let f_work = start + ((tl.current.saturating_sub(start) + step) % work_len);
+                if f_work >= v.len() {
+                    continue;
+                }
+                f_work
+            } else {
+                let next = tl.current as isize + off;
+                let Some(next_u) = usize::try_from(next).ok().filter(|&u| u < v.len()) else {
+                    continue;
+                };
+                next_u
+            };
+            if let Some(idx) = v.cel_at(target_f).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && seen.insert(idx)
+            {
+                lookahead.push(idx);
+            }
+        }
+        photocraft_engine::linked_seq_cache::request_lookahead(
+            std::sync::Arc::clone(seq),
+            primary,
+            lookahead,
+            doc_size,
+            target_fmt,
+            div,
+            playing,
+        );
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn maybe_prefetch_upcoming_frames(app: &mut PhotocraftApp) {
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
+    maybe_prefetch_linked_frames(app);
     if !photocraft_raster::spill::enabled() {
         return;
     }

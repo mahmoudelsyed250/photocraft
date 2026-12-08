@@ -303,7 +303,6 @@ fn paint_pinned_ruler(
             p,
             fps: tl.fps,
             len,
-            vis_len,
             cur,
             work_start: tl.work_start,
             work_end: tl.work_end,

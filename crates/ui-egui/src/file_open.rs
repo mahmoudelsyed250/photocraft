@@ -439,12 +439,17 @@ impl PhotocraftApp {
         };
         let mut image_paths = Vec::new();
         let mut audio_paths = Vec::new();
+        let mut folder_paths = Vec::new();
         for f in files {
             let path = f.path();
-            if !path.is_absolute() || folder_error(path).is_some() {
+            if !path.is_absolute() {
                 return false;
             }
-            if is_audio_file(path) {
+            if path.is_dir() {
+                folder_paths.push(path.to_string_lossy().into_owned());
+            } else if folder_error(path).is_some() {
+                return false;
+            } else if is_audio_file(path) {
                 audio_paths.push(path.to_string_lossy().into_owned());
             } else if is_flat_image(path) {
                 image_paths.push(path.to_string_lossy().into_owned());
@@ -460,6 +465,9 @@ impl PhotocraftApp {
         }) else {
             return false;
         };
+        for folder in folder_paths {
+            self.drop_folder_sequence_at_frame(folder, target_frame);
+        }
         if !image_paths.is_empty() {
             self.drop_image_sequence_at_frame(image_paths, target_frame);
         }
@@ -469,9 +477,54 @@ impl PhotocraftApp {
         true
     }
 
+    fn drop_folder_sequence_at_frame(&mut self, folder: String, target_frame: usize) {
+        let step_mode = if self.ui.timeline.import_use_step { "timelineStep" } else { "ones" };
+        let res = self.run(
+            "animation.layer.importSequence",
+            serde_json::json!({
+                "folder": folder,
+                "linked": true,
+                "stepMode": step_mode,
+                "autoExtendTimeline": true,
+                "at": target_frame,
+            }),
+        );
+        match res {
+            Ok(val) => {
+                if let Some(w) = val.get("warning").and_then(serde_json::Value::as_str) {
+                    self.ui.status = w.to_owned();
+                    notices::post(self, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
     fn drop_image_sequence_at_frame(&mut self, paths: Vec<String>, target_frame: usize) {
         let use_step = self.ui.timeline.import_use_step;
         let step_mode = if use_step { "timelineStep" } else { "ones" };
+        if paths.len() > 64 && self.ui.timeline.import_linked {
+            let res = self.run(
+                "animation.layer.importSequence",
+                serde_json::json!({
+                    "paths": paths,
+                    "linked": true,
+                    "stepMode": step_mode,
+                    "autoExtendTimeline": true,
+                    "at": target_frame,
+                }),
+            );
+            match res {
+                Ok(val) => {
+                    if let Some(w) = val.get("warning").and_then(serde_json::Value::as_str) {
+                        self.ui.status = w.to_owned();
+                        notices::post(self, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
+                    }
+                }
+                Err(e) => self.failed(e),
+            }
+            return;
+        }
         let can_place_on_same_layer = {
             let Some(st) = self.session.active() else { return };
             let step = if use_step {

@@ -116,6 +116,157 @@ pub fn moves_mask_alone(l: &Layer) -> bool {
     l.mask.as_ref().is_some_and(|m| !m.linked)
 }
 
+#[derive(Clone, Copy)]
+struct VideoMoveMeta {
+    doc_id: u64,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+    cur: usize,
+    dx: i32,
+    dy: i32,
+}
+
+fn selected_frames_for_layer<'a>(
+    id: LayerId,
+    target_map: &'a std::collections::BTreeMap<LayerId, std::collections::BTreeSet<usize>>,
+    req_set: Option<&'a std::collections::BTreeSet<usize>>,
+) -> Option<&'a std::collections::BTreeSet<usize>> {
+    target_map.get(&id).or(req_set)
+}
+
+fn covers_all_video_frames(v: &photocraft_doc::VideoData, frames: &std::collections::BTreeSet<usize>) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut has_drawn = false;
+    for (f, &cid) in v.exposure.iter().enumerate() {
+        if !cid.is_empty() {
+            has_drawn = true;
+            if !frames.contains(&f) {
+                return false;
+            }
+        }
+    }
+    has_drawn
+}
+
+fn translate_linked_video_whole(before: &Document, l: &mut Layer, meta: VideoMoveMeta) {
+    if let Some(r) = &mut l.effects.reference {
+        *r = (r.0 + f64::from(meta.dx), r.1 + f64::from(meta.dy));
+    }
+    if let Some(v) = &mut l.video {
+        if let Some(seq) = &v.linked {
+            let mut updated = (**seq).clone();
+            updated.transform[4] += f64::from(meta.dx);
+            updated.transform[5] += f64::from(meta.dy);
+            updated.sanitize();
+            v.linked = Some(std::sync::Arc::new(updated));
+        }
+        for cel in &mut v.cels {
+            if cel.linked_index.is_none() && !cel.is_blank() {
+                cel.surface = move_surface(&cel.surface, meta.dx, meta.dy, None);
+            }
+        }
+        v.touch();
+    }
+    if let Some(m) = &mut l.mask
+        && m.linked
+    {
+        m.surface = move_surface(&m.surface, meta.dx, meta.dy, None);
+    }
+    crate::vector_cmds::translate_vectors_wrapped(before, l, f64::from(meta.dx), f64::from(meta.dy), None);
+    crate::video_cmds::sync_layer_linked_now(meta.doc_id, l, meta.cur, meta.doc_size, meta.fmt);
+}
+
+fn translate_cels_subset(
+    v: &mut photocraft_doc::VideoData,
+    cels: &[photocraft_doc::CelId],
+    meta: VideoMoveMeta,
+    tile: Option<photocraft_geom::Rect>,
+) {
+    let target_fmt = photocraft_color::PixelFormat::new(meta.fmt.mode, meta.fmt.sample, true);
+    let linked = v.linked.clone();
+    for &cid in cels {
+        let Some(cel) = v.cel_mut(cid) else { continue };
+        if let (Some(idx), Some(seq)) = (cel.linked_index, linked.as_ref())
+            && let Ok(surf) = crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, meta.doc_size, target_fmt, 1, true)
+        {
+            cel.surface = surf;
+            cel.linked_index = None;
+        }
+        cel.surface = move_surface(&cel.surface, meta.dx, meta.dy, tile);
+    }
+    v.touch();
+}
+
+struct VideoMovesCtx<'a> {
+    before: &'a Document,
+    video_ids: &'a [LayerId],
+    target_map: &'a std::collections::BTreeMap<LayerId, std::collections::BTreeSet<usize>>,
+    req_set: Option<&'a std::collections::BTreeSet<usize>>,
+    multi_frame: bool,
+    all_frames: bool,
+    tile: Option<photocraft_geom::Rect>,
+    dx: i32,
+    dy: i32,
+}
+
+fn apply_video_moves(doc: &mut Document, ctx: &VideoMovesCtx<'_>) -> Result<()> {
+    let meta = VideoMoveMeta {
+        doc_id: doc.id.0,
+        doc_size: doc.size,
+        fmt: doc.pixel_format(),
+        cur: doc.timeline.as_ref().map_or(0, |t| t.current),
+        dx: ctx.dx,
+        dy: ctx.dy,
+    };
+    let mut needs_sync = false;
+    for id in ctx.video_ids {
+        let locks = doc.effective_locks(*id);
+        let l = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
+        if locks.position || locks.all {
+            return Err(EngineError::Other(format!("layer \"{}\" is position-locked", l.name)));
+        }
+        let sel_frames = selected_frames_for_layer(*id, ctx.target_map, ctx.req_set);
+        let whole_linked = ctx.tile.is_none()
+            && l.video.as_ref().is_some_and(|v| {
+                v.linked.is_some()
+                    && (!ctx.multi_frame || ctx.all_frames || sel_frames.is_some_and(|f| covers_all_video_frames(v, f)))
+            });
+        if whole_linked {
+            translate_linked_video_whole(ctx.before, l, meta);
+            continue;
+        }
+        if let Some(v) = &mut l.video {
+            let target_cels = if ctx.all_frames {
+                let mut seen = std::collections::HashSet::with_capacity(v.cels.len());
+                let mut cels = Vec::new();
+                for &cid in &v.exposure {
+                    if !cid.is_empty() && seen.insert(cid) {
+                        cels.push(cid);
+                    }
+                }
+                cels
+            } else if let Some(frames) = sel_frames {
+                crate::video_cmds::unlink_selected_cels(v, frames, false, meta.fmt)
+            } else {
+                Vec::new()
+            };
+            translate_cels_subset(v, &target_cels, meta, ctx.tile);
+            needs_sync = true;
+        }
+        if let Some(m) = &mut l.mask
+            && m.linked
+        {
+            m.surface = move_surface(&m.surface, ctx.dx, ctx.dy, ctx.tile);
+        }
+    }
+    if needs_sync {
+        crate::video_cmds::sync(doc);
+    }
+    Ok(())
+}
+
 /// `layer.translate`: the explicit layer, or every selected layer, plus their linked layers.
 /// With `"target":"mask"` a layer whose mask is unlinked moves that mask alone.
 pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -200,6 +351,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
     if tile.is_some_and(|tile| wrapped_delta(dx, dy, tile) == (0, 0) && targets_only_wrap(&before, &roots, mask_target)) {
         return Ok(Value::Null);
     }
+    let req_set: Option<std::collections::BTreeSet<usize>> = req_frames.as_ref().map(|list| list.iter().copied().collect());
     let mut shift = (0, 0);
     let nested = s.edit("Move", |doc, _| {
         let (alone, rest): (Vec<LayerId>, Vec<LayerId>) = roots.iter().partition(|id| mask_target && doc.layer(**id).is_some_and(moves_mask_alone));
@@ -207,55 +359,38 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
         if ids.is_empty() && alone.is_empty() {
             return Err(EngineError::NoLayer(roots[0]));
         }
-        if multi_frame {
+        let has_linked_video_target = !mask_target
+            && tile.is_none()
+            && ids.iter().any(|id| doc.layer(*id).is_some_and(|l| l.video.as_ref().is_some_and(|v| v.linked.is_some())));
+        if multi_frame || has_linked_video_target {
             crate::video_cmds::store(doc);
         }
-        let (video_ids, plain_ids): (Vec<LayerId>, Vec<LayerId>) = if multi_frame && !mask_target {
-            ids.iter().copied().partition(|id| doc.layer(*id).is_some_and(|l| l.video.is_some()))
+        let (video_ids, plain_ids): (Vec<LayerId>, Vec<LayerId>) = if !mask_target {
+            ids.iter()
+                .copied()
+                .partition(|id| {
+                    doc.layer(*id).is_some_and(|l| {
+                        l.video.as_ref().is_some_and(|v| multi_frame || (tile.is_none() && v.linked.is_some()))
+                    })
+                })
         } else {
             (Vec::new(), ids.clone())
         };
         let moves: Vec<_> = plain_ids.iter().map(|&id| (id, dx, dy)).collect();
         move_layers_wrapped(doc, &before, &moves, tile)?;
-        let fmt = doc.pixel_format();
-        for id in &video_ids {
-            let locks = doc.effective_locks(*id);
-            let l = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
-            if locks.position || locks.all {
-                return Err(EngineError::Other(format!("layer \"{}\" is position-locked", l.name)));
-            }
-            if let Some(v) = &mut l.video {
-                let target_cels = if all_frames {
-                    let mut cels = Vec::new();
-                    for &cid in &v.exposure {
-                        if !cid.is_empty() && !cels.contains(&cid) {
-                            cels.push(cid);
-                        }
-                    }
-                    cels
-                } else if let Some(sel_frames) = target_map.get(id) {
-                    crate::video_cmds::unlink_selected_cels(v, sel_frames, false, fmt)
-                } else if let Some(list) = &req_frames {
-                    let set: std::collections::BTreeSet<usize> = list.iter().copied().collect();
-                    crate::video_cmds::unlink_selected_cels(v, &set, false, fmt)
-                } else {
-                    Vec::new()
-                };
-                for cid in target_cels {
-                    if let Some(cel) = v.cel_mut(cid) {
-                        cel.surface = move_surface(&cel.surface, dx, dy, tile);
-                    }
-                }
-                v.touch();
-            }
-            if let Some(m) = &mut l.mask
-                && m.linked
-            {
-                m.surface = move_surface(&m.surface, dx, dy, tile);
-            }
-        }
         if !video_ids.is_empty() {
-            crate::video_cmds::sync(doc);
+            let vctx = VideoMovesCtx {
+                before: &before,
+                video_ids: &video_ids,
+                target_map: &target_map,
+                req_set: req_set.as_ref(),
+                multi_frame,
+                all_frames,
+                tile,
+                dx,
+                dy,
+            };
+            apply_video_moves(doc, &vctx)?;
         }
         // In the same step, so Undo takes the move and the change of board back together.
         let nested = if nest { auto_nest(doc, &ids) } else { Vec::new() };

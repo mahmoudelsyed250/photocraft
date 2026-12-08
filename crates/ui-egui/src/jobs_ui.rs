@@ -687,6 +687,9 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
         JobOutcome::Done(ref result) if matches!(e.command.as_str(), "animation.audio.import" | "animation.audio.importBatch") => {
             finish_audio_import(app, &e.command, result, e.label);
         }
+        JobOutcome::Done(ref result) if matches!(e.command.as_str(), "animation.layer.importSequence" | "animation.cel.importSequence") => {
+            finish_sequence_import(app, result, e.label);
+        }
         JobOutcome::Done(_) if cancelled_batch => {
             app.ui.status = crate::i18n::fmt(tl!("Canceled {label}"), &[("label", &e.label)]);
             app.ui.status_error = false;
@@ -717,6 +720,19 @@ fn finish_audio_import(app: &mut PhotocraftApp, cmd: &str, result: &Value, label
     crate::timeline_ui::sync_timeline_selection_from_app(app);
     app.ui.status = label;
     app.ui.status_error = false;
+}
+
+fn finish_sequence_import(app: &mut PhotocraftApp, result: &Value, label: String) {
+    app.sync_views();
+    crate::timeline_ui::sync_timeline_selection_from_app(app);
+    if let Some(w) = result.get("warning").and_then(Value::as_str) {
+        app.ui.status = w.to_owned();
+        app.ui.status_error = false;
+        notices::post(app, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
+    } else {
+        app.ui.status = label;
+        app.ui.status_error = false;
+    }
 }
 
 /// What [`crate::PhotocraftApp::open_bytes`] does after decoding, for a background open's result

@@ -991,3 +991,156 @@ fn step_name_transform_path_is_the_only_name_taken() {
     }
     assert_eq!(s.active().unwrap().history.past_len(), steps, "a refused name changes nothing");
 }
+
+#[test]
+fn edit_transform_updates_linked_sequence_transform_instantly_and_undoes() {
+    let dir = std::env::temp_dir().join(format!("photocraft-linked-xform-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, color) in [("f_1.png", [255u8, 0, 0, 255]), ("f_2.png", [0, 255, 0, 255]), ("f_3.png", [0, 0, 255, 255])] {
+        let mut doc = photocraft_doc::Document::new("", photocraft_doc::Size::new(4, 4), ColorMode::Rgb, SampleType::U8);
+        let mut layer = Layer::raster("L", PixelFormat::RGBA8);
+        if let Some(s) = layer.surface_mut() {
+            s.fill_rect(Rect::new(0, 0, 4, 4), &color.map(|v| f32::from(v) / 255.0));
+        }
+        doc.layers.push(layer);
+        let bytes = photocraft_io::export(&doc, "frame.png", &Default::default()).unwrap().bytes;
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+    let imp = s
+        .execute(
+            "animation.layer.importSequence",
+            json!({"folder": dir.to_string_lossy(), "linked": true, "align": "topLeft"}),
+        )
+        .unwrap();
+    let lid = LayerId(imp["layer"].as_u64().unwrap());
+
+    // Instant non-destructive transform updates seq.transform in 1 Undo step without unlinking cels.
+    s.execute("edit.transform", json!({"matrix": [2.0, 0.0, 0.0, 2.0, 4.0, 6.0]})).unwrap();
+    {
+        let st = s.active().unwrap();
+        let l = st.doc.layer(lid).unwrap();
+        let v = l.video.as_ref().unwrap();
+        let seq = v.linked.as_ref().unwrap();
+        assert_eq!(seq.transform, [2.0, 0.0, 0.0, 2.0, 4.0, 6.0]);
+        for i in 1..v.cels.len() {
+            assert!(v.cels[i].linked_index.is_some(), "cel {i} stays linked");
+        }
+        assert_eq!(l.surface().unwrap().content_bounds(), Rect::new(4, 6, 12, 14));
+    }
+
+    // Undo restores identity transform in 1 step.
+    assert!(s.undo());
+    {
+        let st = s.active().unwrap();
+        let l = st.doc.layer(lid).unwrap();
+        let v = l.video.as_ref().unwrap();
+        assert_eq!(v.linked.as_ref().unwrap().transform, photocraft_doc::LinkedSequence::IDENTITY_TRANSFORM);
+        assert_eq!(l.surface().unwrap().content_bounds(), Rect::new(0, 0, 4, 4));
+    }
+
+    // Layer translate moves seq.transform[4..6] in O(1) and undoes cleanly.
+    s.execute("layer.translate", json!({"dx": 5, "dy": 7})).unwrap();
+    {
+        let st = s.active().unwrap();
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.linked.as_ref().unwrap().transform, [1.0, 0.0, 0.0, 1.0, 5.0, 7.0]);
+        assert!(v.cels[2].linked_index.is_some());
+    }
+    assert!(s.undo());
+    assert_eq!(
+        s.active().unwrap().doc.layer(lid).unwrap().video.as_ref().unwrap().linked.as_ref().unwrap().transform,
+        photocraft_doc::LinkedSequence::IDENTITY_TRANSFORM
+    );
+
+    // Partial frameTargets unlinks only the targeted frame while keeping seq.transform untouched.
+    s.execute(
+        "edit.transform",
+        json!({
+            "frameTargets": [{"layer": lid.0, "frames": [1]}],
+            "matrix": [1.0, 0.0, 0.0, 1.0, 8.0, 0.0]
+        }),
+    )
+    .unwrap();
+    {
+        let st = s.active().unwrap();
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.linked.as_ref().unwrap().transform, photocraft_doc::LinkedSequence::IDENTITY_TRANSFORM);
+        assert!(v.cel(v.cel_at(0).unwrap()).unwrap().linked_index.is_some());
+        assert!(v.cel(v.cel_at(1).unwrap()).unwrap().linked_index.is_none());
+        assert!(v.cel(v.cel_at(2).unwrap()).unwrap().linked_index.is_some());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn linked_sequence_at_offset_two_uses_instant_transform_and_translate() {
+    let dir = std::env::temp_dir().join(format!("photocraft-linked-at2-xform-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, color) in [("f_1.png", [255u8, 0, 0, 255]), ("f_2.png", [0, 255, 0, 255]), ("f_3.png", [0, 0, 255, 255])] {
+        let mut doc = photocraft_doc::Document::new("", photocraft_doc::Size::new(4, 4), ColorMode::Rgb, SampleType::U8);
+        let mut layer = Layer::raster("L", PixelFormat::RGBA8);
+        if let Some(s) = layer.surface_mut() {
+            s.fill_rect(Rect::new(0, 0, 4, 4), &color.map(|v| f32::from(v) / 255.0));
+        }
+        doc.layers.push(layer);
+        let bytes = photocraft_io::export(&doc, "frame.png", &Default::default()).unwrap().bytes;
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+    let imp = s
+        .execute(
+            "animation.layer.importSequence",
+            json!({"folder": dir.to_string_lossy(), "linked": true, "align": "topLeft", "at": 2}),
+        )
+        .unwrap();
+    let lid = LayerId(imp["layer"].as_u64().unwrap());
+    // Extend timeline past the end so there are empty frames both before (0, 1) and after (5, 6).
+    s.execute("timeline.setScene", json!({"frames": 7, "fps": 24.0})).unwrap();
+
+    // Selecting all drawn frames [2, 3, 4] takes the O(1) instant path without unlinking cels.
+    s.execute(
+        "edit.transform",
+        json!({
+            "frameTargets": [{"layer": lid.0, "frames": [2, 3, 4]}],
+            "matrix": [2.0, 0.0, 0.0, 2.0, 4.0, 6.0]
+        }),
+    )
+    .unwrap();
+    {
+        let st = s.active().unwrap();
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.linked.as_ref().unwrap().transform, [2.0, 0.0, 0.0, 2.0, 4.0, 6.0]);
+        for f in 2..=4 {
+            assert!(v.cel(v.cel_at(f).unwrap()).unwrap().linked_index.is_some(), "frame {f} stays linked");
+        }
+    }
+
+    // `layer.translate` on [2, 3, 4] also takes the O(1) path without unlinking cels.
+    s.execute(
+        "layer.translate",
+        json!({
+            "frameTargets": [{"layer": lid.0, "frames": [2, 3, 4]}],
+            "dx": 3,
+            "dy": -2
+        }),
+    )
+    .unwrap();
+    {
+        let st = s.active().unwrap();
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.linked.as_ref().unwrap().transform, [2.0, 0.0, 0.0, 2.0, 7.0, 4.0]);
+        for f in 2..=4 {
+            assert!(v.cel(v.cel_at(f).unwrap()).unwrap().linked_index.is_some(), "frame {f} stays linked after translate");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

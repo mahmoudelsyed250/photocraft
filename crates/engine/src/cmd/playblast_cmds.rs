@@ -219,7 +219,10 @@ fn render_playblast_frame(
     use_camera: bool,
     quality: CameraResampleQuality,
 ) -> photocraft_compose::Buffer {
-    let resolved = base.frame_at(frame);
+    let mut resolved = base.frame_at(frame);
+    if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
+        crate::video_cmds::resolve_linked_layers_at_blocking(doc, frame);
+    }
     let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
     let cam = if use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
     let Some(track) = cam else {

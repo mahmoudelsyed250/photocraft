@@ -6,10 +6,11 @@ use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use crate::theme::Tokens;
 use crate::timeline_ui::playhead_color;
 
-pub(crate) const MIN_TIMELINE_PITCH: f32 = 0.02;
+pub(crate) const MIN_TIMELINE_PITCH: f32 = 0.002;
 pub(crate) const MAX_TIMELINE_PITCH: f32 = 96.0;
 pub(crate) const MAX_STRIP_PITCH: f32 = 48.0;
 pub(crate) const DEFAULT_MIN_LABEL_PX: f32 = 84.0;
+const MAX_RULER_FRAME: usize = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RulerUnit {
@@ -32,7 +33,6 @@ pub(crate) struct RulerPaintParams {
     pub p: f32,
     pub fps: f32,
     pub len: usize,
-    pub vis_len: usize,
     pub cur: usize,
     pub work_start: usize,
     pub work_end: usize,
@@ -75,6 +75,8 @@ pub(crate) fn zoom_around_x(old_pitch: f32, new_pitch: f32, scroll_x: f32, ancho
 pub(crate) fn format_pitch(p: f32) -> String {
     if !p.is_finite() {
         "18px".to_string()
+    } else if p < 0.01 {
+        format!("{p:.3}px")
     } else if p < 0.1 {
         format!("{p:.2}px")
     } else if p < 1.0 {
@@ -162,7 +164,7 @@ pub(crate) fn compute_ruler_lod(p: f32, fps: f32, min_label_px: f32) -> RulerLod
     let min_frames = fps_i.saturating_mul(60);
     let hour_frames = min_frames.saturating_mul(60);
 
-    let candidates: [(usize, usize, RulerUnit); 14] = [
+    let candidates: [(usize, usize, RulerUnit); 17] = [
         (1, 1, RulerUnit::Frames),
         (2, 1, RulerUnit::Frames),
         (5, 1, RulerUnit::Frames),
@@ -177,6 +179,9 @@ pub(crate) fn compute_ruler_lod(p: f32, fps: f32, min_label_px: f32) -> RulerLod
         (min_frames.saturating_mul(15), min_frames.saturating_mul(5), RulerUnit::Minutes),
         (min_frames.saturating_mul(30), min_frames.saturating_mul(5), RulerUnit::Minutes),
         (hour_frames, min_frames.saturating_mul(15), RulerUnit::Hours),
+        (hour_frames.saturating_mul(2), min_frames.saturating_mul(30), RulerUnit::Hours),
+        (hour_frames.saturating_mul(4), hour_frames, RulerUnit::Hours),
+        (hour_frames.saturating_mul(6), hour_frames, RulerUnit::Hours),
     ];
 
     for (major, minor, unit) in candidates {
@@ -192,8 +197,8 @@ pub(crate) fn compute_ruler_lod(p: f32, fps: f32, min_label_px: f32) -> RulerLod
         }
     }
     RulerLod {
-        major_step_frames: hour_frames.max(1),
-        minor_step_frames: min_frames.saturating_mul(15).max(1),
+        major_step_frames: hour_frames.saturating_mul(6).max(1),
+        minor_step_frames: hour_frames.max(1),
         unit: RulerUnit::Hours,
     }
 }
@@ -227,17 +232,45 @@ pub(crate) fn visible_tick_frames(first_vis: usize, last_vis: usize, step: usize
 
 fn paint_ruler_work_area(clipped: &egui::Painter, t: &Tokens, params: &RulerPaintParams) {
     let len = params.len.max(1);
+    let sx0 = params.content_x0.max(params.ruler_rect.left());
+    let sx1 = (params.content_x0 + len as f32 * params.p).min(params.ruler_rect.right());
     let ws = params.work_start.min(len - 1);
     let we = params.work_end.clamp(ws + 1, len);
+    let cropped = ws > 0 || we < len;
+    if cropped && sx1 > sx0 {
+        let scene_rect = Rect::from_min_max(pos2(sx0, params.ruler_rect.top()), pos2(sx1, params.ruler_rect.bottom()));
+        clipped.rect_filled(scene_rect, CornerRadius::ZERO, t.card.gamma_multiply(0.72));
+    }
     let wx0 = (params.content_x0 + ws as f32 * params.p).max(params.ruler_rect.left());
     let wx1 = (params.content_x0 + we as f32 * params.p).min(params.ruler_rect.right());
     if wx1 > wx0 {
         let work_rect = Rect::from_min_max(pos2(wx0, params.ruler_rect.top()), pos2(wx1, params.ruler_rect.bottom()));
         clipped.rect_filled(work_rect, CornerRadius::ZERO, t.card);
-        if ws > 0 || we < len {
+        if cropped {
             let bar = Rect::from_min_max(pos2(wx0, params.ruler_rect.top()), pos2(wx1, params.ruler_rect.top() + 2.0));
             clipped.rect_filled(bar, CornerRadius::ZERO, t.accent_border);
         }
+    }
+    let scene_end_x = params.content_x0 + len as f32 * params.p;
+    if (params.ruler_rect.left()..=params.ruler_rect.right()).contains(&scene_end_x) {
+        clipped.line_segment(
+            [pos2(scene_end_x, params.ruler_rect.top()), pos2(scene_end_x, params.ruler_rect.bottom())],
+            Stroke::new(1.0, t.card_border),
+        );
+    }
+}
+
+fn paint_minor_ruler_ticks(clipped: &egui::Painter, t: &Tokens, params: &RulerPaintParams, lod: RulerLod, first: usize, last: usize) {
+    if lod.minor_step_frames >= lod.major_step_frames || (lod.minor_step_frames as f32) * params.p < 10.0 {
+        return;
+    }
+    let rect = params.ruler_rect;
+    let in_scene = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
+    let past_scene = Stroke::new(1.0, t.card_border.gamma_multiply(0.32));
+    for f in visible_tick_frames(first, last, lod.minor_step_frames) {
+        let x = params.content_x0 + (f as f32 + 0.5) * params.p;
+        let stroke = if f < params.len { in_scene } else { past_scene };
+        clipped.line_segment([pos2(x, rect.bottom() - 4.0), pos2(x, rect.bottom())], stroke);
     }
 }
 
@@ -252,20 +285,16 @@ fn paint_ruler_ticks_and_labels(
     let lod = compute_ruler_lod(params.p, params.fps, DEFAULT_MIN_LABEL_PX);
     let rect = params.ruler_rect;
     let font = FontId::monospace(9.5);
+    paint_minor_ruler_ticks(clipped, t, params, lod, first, last);
 
-    if lod.minor_step_frames < lod.major_step_frames && (lod.minor_step_frames as f32) * params.p >= 10.0 {
-        let minor_stroke = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
-        for f in visible_tick_frames(first, last, lod.minor_step_frames) {
-            let x = params.content_x0 + (f as f32 + 0.5) * params.p;
-            clipped.line_segment([pos2(x, rect.bottom() - 4.0), pos2(x, rect.bottom())], minor_stroke);
-        }
-    }
-
-    let major_stroke = Stroke::new(1.0, t.card_border);
+    let major_in = Stroke::new(1.0, t.card_border);
+    let major_out = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
+    let label_out = t.text_dim.gamma_multiply(0.55);
     let mut last_label_right = f32::NEG_INFINITY;
     for f in visible_tick_frames(first, last, lod.major_step_frames) {
         let x = params.content_x0 + (f as f32 + 0.5) * params.p;
-        clipped.line_segment([pos2(x, rect.bottom() - 7.0), pos2(x, rect.bottom())], major_stroke);
+        let in_scene = f < params.len;
+        clipped.line_segment([pos2(x, rect.bottom() - 7.0), pos2(x, rect.bottom())], if in_scene { major_in } else { major_out });
         if (x - cur_x_center).abs() < 34.0 || x < last_label_right + 12.0 {
             continue;
         }
@@ -273,7 +302,7 @@ fn paint_ruler_ticks_and_labels(
         let align = if x - rect.left() < 18.0 { Align2::LEFT_CENTER } else { Align2::CENTER_CENTER };
         let tx = if align == Align2::LEFT_CENTER { rect.left() + 3.0 } else { x };
         let ty = rect.top() + (rect.height() - 4.0) * 0.5;
-        clipped.text(pos2(tx, ty), align, &text, font.clone(), t.text_dim);
+        clipped.text(pos2(tx, ty), align, &text, font.clone(), if in_scene { t.text_dim } else { label_out });
         last_label_right = tx + (text.len() as f32 * 5.6);
     }
 }
@@ -287,9 +316,8 @@ pub(crate) fn paint_adaptive_ruler(painter: &egui::Painter, t: &Tokens, params: 
     clipped.rect_filled(rect, CornerRadius::ZERO, t.chrome);
     paint_ruler_work_area(&clipped, t, params);
 
-    let max_idx = params.vis_len.max(params.len).max(1) - 1;
-    let first = (((rect.left() - params.content_x0) / params.p).floor().max(0.0) as usize).min(max_idx);
-    let last = (((rect.right() - params.content_x0) / params.p).ceil().max(0.0) as usize).min(max_idx);
+    let first = (((rect.left() - params.content_x0) / params.p).floor().max(0.0) as usize).min(MAX_RULER_FRAME);
+    let last = (((rect.right() - params.content_x0) / params.p).ceil().max(0.0) as usize).min(MAX_RULER_FRAME);
     let cur_x = params.content_x0 + (params.cur as f32 + 0.5) * params.p;
 
     paint_ruler_ticks_and_labels(&clipped, t, params, first, last, cur_x);
@@ -322,25 +350,32 @@ pub(crate) fn paint_adaptive_grid(
     fps: f32,
     vis_range: std::ops::RangeInclusive<usize>,
 ) {
-    let (first_vis, last_vis) = (*vis_range.start(), *vis_range.end());
-    if !p.is_finite() || p <= 0.0 || first_vis > last_vis {
+    if !p.is_finite() || p <= 0.0 || rect.width() <= 0.0 {
         return;
     }
+    let first_vis = (((rect.left() - content_x0) / p).floor().max(0.0) as usize).min(MAX_RULER_FRAME);
+    let last_vis = (((rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(MAX_RULER_FRAME);
+    if first_vis > last_vis {
+        return;
+    }
+    let scene_end = *vis_range.end();
     let lod = compute_ruler_lod(p, fps, DEFAULT_MIN_LABEL_PX);
     if lod.minor_step_frames < lod.major_step_frames && (lod.minor_step_frames as f32) * p >= 14.0 {
-        let minor_col = t.card_border.gamma_multiply(0.24);
+        let minor_in = Stroke::new(1.0, t.card_border.gamma_multiply(0.24));
+        let minor_out = Stroke::new(1.0, t.card_border.gamma_multiply(0.13));
         for f in visible_tick_frames(first_vis, last_vis, lod.minor_step_frames) {
             let x = content_x0 + f as f32 * p;
             if (rect.left()..=rect.right()).contains(&x) {
-                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, minor_col));
+                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], if f <= scene_end { minor_in } else { minor_out });
             }
         }
     }
-    let major_col = t.card_border.gamma_multiply(0.48);
+    let major_in = Stroke::new(1.0, t.card_border.gamma_multiply(0.48));
+    let major_out = Stroke::new(1.0, t.card_border.gamma_multiply(0.26));
     for f in visible_tick_frames(first_vis, last_vis, lod.major_step_frames) {
         let x = content_x0 + f as f32 * p;
         if (rect.left()..=rect.right()).contains(&x) {
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, major_col));
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], if f <= scene_end { major_in } else { major_out });
         }
     }
 }
@@ -351,16 +386,20 @@ mod tests {
 
     #[test]
     fn log_zoom_slider_roundtrip_and_bounds() {
+        assert_eq!(MIN_TIMELINE_PITCH, 0.002);
         for (min_p, max_p) in [(MIN_TIMELINE_PITCH, MAX_STRIP_PITCH), (MIN_TIMELINE_PITCH, MAX_TIMELINE_PITCH)] {
             assert!((pitch_to_slider(min_p, min_p, max_p) - 0.0).abs() < 1e-5);
             assert!((pitch_to_slider(max_p, min_p, max_p) - 1.0).abs() < 1e-5);
-            for sample in [0.02_f32, 0.1, 0.5, 1.0, 4.0, 18.0, 48.0, max_p] {
+            for sample in [0.002_f32, 0.005, 0.02, 0.1, 0.5, 1.0, 4.0, 18.0, 48.0, max_p] {
                 let s = pitch_to_slider(sample, min_p, max_p);
                 let back = slider_to_pitch(s, min_p, max_p);
                 assert!((back - sample).abs() / sample < 1e-4, "roundtrip {sample} -> {s} -> {back}");
             }
             assert!(slider_to_pitch(f32::NAN, min_p, max_p).is_finite());
         }
+        assert_eq!(format_pitch(0.002), "0.002px");
+        assert_eq!(format_pitch(0.005), "0.005px");
+        assert_eq!(format_pitch(0.02), "0.02px");
     }
 
     #[test]
@@ -373,7 +412,7 @@ mod tests {
         let new_scroll = zoom_around_x(old_p, new_p, scroll_x, anchor_x);
         let frame_after = (new_scroll + anchor_x) / new_p;
         assert!((frame_before - frame_after).abs() < 1e-4);
-        assert_eq!(zoom_around_x(18.0, 0.02, 5.0, 100.0), 0.0);
+        assert_eq!(zoom_around_x(18.0, 0.002, 5.0, 100.0), 0.0);
     }
 
     #[test]
@@ -392,9 +431,21 @@ mod tests {
         assert_eq!(very_far.unit, RulerUnit::Minutes);
         assert_eq!(very_far.major_step_frames, 7200);
 
-        let extreme = compute_ruler_lod(0.02, 1.0, 84.0);
-        assert_eq!(extreme.unit, RulerUnit::Hours);
-        assert_eq!(extreme.major_step_frames, 3600);
+        let one_hr = compute_ruler_lod(0.002, 24.0, 84.0);
+        assert_eq!(one_hr.unit, RulerUnit::Hours);
+        assert_eq!(one_hr.major_step_frames, 86_400);
+
+        let two_hr = compute_ruler_lod(0.02, 1.0, 84.0);
+        assert_eq!(two_hr.unit, RulerUnit::Hours);
+        assert_eq!(two_hr.major_step_frames, 7200);
+
+        let four_hr = compute_ruler_lod(0.01, 1.0, 84.0);
+        assert_eq!(four_hr.unit, RulerUnit::Hours);
+        assert_eq!(four_hr.major_step_frames, 14_400);
+
+        let six_hr = compute_ruler_lod(0.004, 1.0, 84.0);
+        assert_eq!(six_hr.unit, RulerUnit::Hours);
+        assert_eq!(six_hr.major_step_frames, 21_600);
     }
 
     #[test]
@@ -420,5 +471,9 @@ mod tests {
         assert!(!ticks.is_empty() && ticks.len() <= 30, "got {} ticks", ticks.len());
         assert_eq!(ticks[0], 0);
         assert!(ticks.iter().all(|t| t.is_multiple_of(lod.major_step_frames)));
+
+        let ultra_far = compute_ruler_lod(MIN_TIMELINE_PITCH, 24.0, 84.0);
+        let far_ticks: Vec<usize> = visible_tick_frames(0, 600_000, ultra_far.major_step_frames).collect();
+        assert!(!far_ticks.is_empty() && far_ticks.len() <= 20, "got {} ticks", far_ticks.len());
     }
 }
