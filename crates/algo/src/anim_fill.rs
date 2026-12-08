@@ -3,11 +3,24 @@
 //! extraction, and Black-Light unfilled gap detection.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use photocraft_geom::Rect;
-use photocraft_raster::{Surface, from_rgba, to_rgba};
+use photocraft_raster::{Surface, from_rgba, from_rgba_into, to_rgba};
 
 use crate::square_dilate::dilate_square;
+
+const LINE_PAPER_LUMA_THRESH: f32 = 0.94;
+const BRIDGED_CACHE_CAP: usize = 4;
+
+/// How a computed fill mask is composited onto the destination surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FillPaintMode {
+    #[default]
+    Normal,
+    Behind,
+    Repaint,
+}
 
 /// Maximum gap-closing dilation radius in pixels.
 pub const MAX_GAP_RADIUS: u32 = 15;
@@ -87,8 +100,16 @@ fn rgba_pixels(surface: &Surface, area: Rect) -> Vec<[f32; 4]> {
 }
 
 fn line_barrier(line: &Surface, area: Rect, alpha_thresh: f32) -> Vec<bool> {
+    let Some((w, h)) = check_area(area) else {
+        return Vec::new();
+    };
     let thresh = alpha_thresh.clamp(0.01, 0.99);
-    rgba_pixels(line, area).into_iter().map(|c| c[3] >= thresh).collect()
+    let px = rgba_pixels(line, area);
+    if border_is_opaque_paper(&px, w, h, thresh, LINE_PAPER_LUMA_THRESH) {
+        px.into_iter().map(|c| !is_paper_pixel(c, thresh, LINE_PAPER_LUMA_THRESH)).collect()
+    } else {
+        px.into_iter().map(|c| c[3] >= thresh).collect()
+    }
 }
 
 pub fn combined_line_barrier(surfaces: &[&Surface], area: Rect, alpha_thresh: f32) -> Vec<bool> {
@@ -483,11 +504,79 @@ fn morphological_close_1px(w: usize, h: usize, barrier: &[bool]) -> Vec<bool> {
     out
 }
 
-fn build_bridged_barrier(w: usize, h: usize, area: Rect, orig_barrier: &[bool], gap_radius: u32) -> Vec<bool> {
-    let gap_r = gap_radius.min(MAX_GAP_RADIUS);
-    if gap_r == 0 {
-        return orig_barrier.to_vec();
+type BridgedBarrierKey = (u64, usize, usize, i32, i32, u32);
+
+#[derive(Default)]
+struct BridgedBarrierCache {
+    clock: u64,
+    entries: Vec<(BridgedBarrierKey, u64, Arc<Vec<bool>>)>,
+}
+
+impl BridgedBarrierCache {
+    fn get(&mut self, key: BridgedBarrierKey) -> Option<Arc<Vec<bool>>> {
+        self.clock = self.clock.saturating_add(1);
+        let stamp = self.clock;
+        let entry = self.entries.iter_mut().find(|(k, _, _)| *k == key)?;
+        entry.1 = stamp;
+        Some(Arc::clone(&entry.2))
     }
+
+    fn insert(&mut self, key: BridgedBarrierKey, barrier: Arc<Vec<bool>>) {
+        if let Some(existing) = self.entries.iter_mut().find(|(k, _, _)| *k == key) {
+            self.clock = self.clock.saturating_add(1);
+            existing.1 = self.clock;
+            existing.2 = barrier;
+            return;
+        }
+        while self.entries.len() >= BRIDGED_CACHE_CAP {
+            let Some((victim, _)) = self.entries.iter().enumerate().min_by_key(|(_, (_, stamp, _))| *stamp) else {
+                break;
+            };
+            self.entries.swap_remove(victim);
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.entries.push((key, self.clock, barrier));
+    }
+}
+
+fn bridged_barrier_cache() -> &'static Mutex<BridgedBarrierCache> {
+    static CACHE: OnceLock<Mutex<BridgedBarrierCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BridgedBarrierCache::default()))
+}
+
+#[cfg(test)]
+fn bridged_cache_hits() -> &'static std::sync::atomic::AtomicU64 {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &HITS
+}
+
+fn hash_barrier(barrier: &[bool]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (barrier.len() as u64);
+    let (chunks, rem) = barrier.as_chunks::<64>();
+    for chunk in chunks {
+        let mut word = 0u64;
+        for (bit, &val) in chunk.iter().enumerate() {
+            if val {
+                word |= 1u64 << bit;
+            }
+        }
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if !rem.is_empty() {
+        let mut word = 0u64;
+        for (bit, &val) in rem.iter().enumerate() {
+            if val {
+                word |= 1u64 << bit;
+            }
+        }
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn compute_bridged_barrier(w: usize, h: usize, area: Rect, orig_barrier: &[bool], gap_r: u32) -> Vec<bool> {
     let bridges = detect_endpoint_bridges_from_barrier(w, h, area, orig_barrier, gap_r);
     let mut bridged = orig_barrier.to_vec();
     for b in bridges {
@@ -500,12 +589,160 @@ fn build_bridged_barrier(w: usize, h: usize, area: Rect, orig_barrier: &[bool], 
     }
 }
 
+fn build_bridged_barrier_arc(w: usize, h: usize, area: Rect, orig_barrier: &[bool], gap_radius: u32) -> Arc<Vec<bool>> {
+    let gap_r = gap_radius.min(MAX_GAP_RADIUS);
+    if gap_r == 0 {
+        return Arc::new(orig_barrier.to_vec());
+    }
+    let key: BridgedBarrierKey = (hash_barrier(orig_barrier), w, h, area.x0, area.y0, gap_r);
+    if let Some(hit) = bridged_barrier_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key) {
+        #[cfg(test)]
+        bridged_cache_hits().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return hit;
+    }
+    let computed = Arc::new(compute_bridged_barrier(w, h, area, orig_barrier, gap_r));
+    bridged_barrier_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, Arc::clone(&computed));
+    computed
+}
+
 fn finalize_area_scale(w: usize, h: usize, mut filled: Vec<bool>, area_scale: usize) -> (Vec<bool>, usize) {
     if area_scale > 0 {
         filled = dilate_square(w, h, &filled, area_scale);
     }
     let count = filled.iter().filter(|&&v| v).count();
     (filled, count)
+}
+
+fn explore_tiny_corner(w: usize, h: usize, barrier: &[bool], visited: &mut [bool], start: usize, q: &mut VecDeque<usize>, raw_filled: &mut [bool]) {
+    visited[start] = true;
+    q.clear();
+    q.push_back(start);
+    let mut comp = Vec::new();
+    let mut touches_edge = false;
+    let mut too_big = false;
+    while let Some(idx) = q.pop_front() {
+        if !too_big {
+            if comp.len() >= 64 {
+                too_big = true;
+            } else {
+                comp.push(idx);
+            }
+        }
+        let (x, y) = (idx % w, idx / w);
+        if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+            touches_edge = true;
+        }
+        for nb in [
+            (x > 0).then(|| idx - 1),
+            (x + 1 < w).then(|| idx + 1),
+            (y > 0).then(|| idx - w),
+            (y + 1 < h).then(|| idx + w),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !barrier[nb] && !raw_filled[nb] && !visited[nb] {
+                visited[nb] = true;
+                q.push_back(nb);
+            }
+        }
+    }
+    if !touches_edge && !too_big {
+        for idx in comp {
+            raw_filled[idx] = true;
+        }
+    }
+}
+
+fn fill_tiny_adjacent_corners(w: usize, h: usize, barrier: &[bool], raw_filled: &mut [bool]) {
+    let n = w * h;
+    let mut visited = vec![false; n];
+    let mut q = VecDeque::new();
+    for idx in 0..n {
+        if !raw_filled[idx] {
+            continue;
+        }
+        let (x, y) = (idx % w, idx / w);
+        for nb in [
+            (x > 0).then(|| idx - 1),
+            (x + 1 < w).then(|| idx + 1),
+            (y > 0).then(|| idx - w),
+            (y + 1 < h).then(|| idx + w),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !barrier[nb] && !raw_filled[nb] && !visited[nb] {
+                explore_tiny_corner(w, h, barrier, &mut visited, nb, &mut q, raw_filled);
+            }
+        }
+    }
+}
+
+/// Computes a flood-fill mask from multiple `seeds` over a precomputed `orig_barrier`,
+/// reusing the cached gap-closing barrier once for the whole frame.
+pub fn smart_bucket_masks_with_barrier(
+    orig_barrier: &[bool],
+    area: Rect,
+    seeds: &[[i32; 2]],
+    opts: SmartFillOptions,
+    fill_tiny_gaps: bool,
+) -> SmartFillResult {
+    let Some((w, h)) = check_area(area) else {
+        return SmartFillResult::empty(area);
+    };
+    if orig_barrier.len() != w * h || seeds.is_empty() {
+        return SmartFillResult::empty(area);
+    }
+    let mut valid_indices = Vec::with_capacity(seeds.len());
+    for &[sx, sy] in seeds {
+        if area.contains(sx, sy) {
+            let idx = ((sy - area.y0) as usize) * w + ((sx - area.x0) as usize);
+            if !orig_barrier[idx] {
+                valid_indices.push(idx);
+            }
+        }
+    }
+    valid_indices.sort_unstable();
+    valid_indices.dedup();
+    if valid_indices.is_empty() {
+        return SmartFillResult::empty(area);
+    }
+
+    let gap_r = opts.gap_radius.min(MAX_GAP_RADIUS);
+    let area_scale = opts.area_scale.min(MAX_AREA_SCALE) as usize;
+    let bridged = build_bridged_barrier_arc(w, h, area, orig_barrier, gap_r);
+
+    let mut bridged_seeds = Vec::with_capacity(valid_indices.len());
+    let mut fallback_seeds = Vec::new();
+    for idx in valid_indices {
+        if bridged[idx] {
+            fallback_seeds.push(idx);
+        } else {
+            bridged_seeds.push(idx);
+        }
+    }
+
+    let (mut raw_filled, mut touched_border) = if bridged_seeds.is_empty() {
+        (vec![false; w * h], false)
+    } else {
+        flood_from_seeds(w, h, &bridged, &bridged_seeds)
+    };
+    if !fallback_seeds.is_empty() {
+        let (extra, tb2) = flood_from_seeds(w, h, orig_barrier, &fallback_seeds);
+        touched_border |= tb2;
+        for (dst, add) in raw_filled.iter_mut().zip(extra) {
+            *dst |= add;
+        }
+    }
+    if fill_tiny_gaps {
+        fill_tiny_adjacent_corners(w, h, orig_barrier, &mut raw_filled);
+    }
+    let (mask, pixel_count) = finalize_area_scale(w, h, raw_filled, area_scale);
+    SmartFillResult { area, mask, pixel_count, touched_border }
 }
 
 /// Computes a flood-fill mask from `(seed_x, seed_y)` over a precomputed `orig_barrier`,
@@ -517,29 +754,7 @@ pub fn smart_bucket_mask_with_barrier(
     seed_y: i32,
     opts: SmartFillOptions,
 ) -> SmartFillResult {
-    let Some((w, h)) = check_area(area) else {
-        return SmartFillResult::empty(area);
-    };
-    if !area.contains(seed_x, seed_y) || orig_barrier.len() != w * h {
-        return SmartFillResult::empty(area);
-    }
-    let sx = (seed_x - area.x0) as usize;
-    let sy = (seed_y - area.y0) as usize;
-    let seed_idx = sy * w + sx;
-    if orig_barrier[seed_idx] {
-        return SmartFillResult::empty(area);
-    }
-    let gap_r = opts.gap_radius.min(MAX_GAP_RADIUS);
-    let area_scale = opts.area_scale.min(MAX_AREA_SCALE) as usize;
-
-    let mut active_barrier = build_bridged_barrier(w, h, area, orig_barrier, gap_r);
-    if active_barrier[seed_idx] {
-        active_barrier = orig_barrier.to_vec();
-    }
-
-    let (raw_filled, touched_border) = flood_from_seeds(w, h, &active_barrier, &[seed_idx]);
-    let (mask, pixel_count) = finalize_area_scale(w, h, raw_filled, area_scale);
-    SmartFillResult { area, mask, pixel_count, touched_border }
+    smart_bucket_masks_with_barrier(orig_barrier, area, &[[seed_x, seed_y]], opts, false)
 }
 
 /// Computes a flood-fill mask from `(seed_x, seed_y)` respecting `line_surface` (or `target_surface`
@@ -578,6 +793,48 @@ pub fn polygon_mask(area: Rect, lasso_pts: &[[f64; 2]]) -> SmartFillResult {
     SmartFillResult { area, mask, pixel_count, touched_border: false }
 }
 
+fn lasso_roi(area: Rect, lasso_pts: &[[f64; 2]], pad: i32) -> Option<Rect> {
+    if lasso_pts.len() < 3 {
+        return None;
+    }
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in lasso_pts {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return None;
+    }
+    let x0 = (min_x.floor() as i32).saturating_sub(pad).max(area.x0);
+    let y0 = (min_y.floor() as i32).saturating_sub(pad).max(area.y0);
+    let x1 = (max_x.ceil() as i32).saturating_add(pad + 1).min(area.x1);
+    let y1 = (max_y.ceil() as i32).saturating_add(pad + 1).min(area.y1);
+    let roi = Rect::new(x0, y0, x1, y1);
+    (!roi.is_empty()).then_some(roi)
+}
+
+fn scanline_intersections(py: f64, pts: &[[f64; 2]]) -> Vec<f64> {
+    let mut xs = Vec::new();
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+            continue;
+        }
+        if (a[1] <= py && b[1] > py) || (b[1] <= py && a[1] > py) {
+            let t = (py - a[1]) / (b[1] - a[1]);
+            xs.push(a[0] + t * (b[0] - a[0]));
+        }
+    }
+    xs.sort_by(|x, y| x.total_cmp(y));
+    xs
+}
+
 fn rasterize_polygon(w: usize, h: usize, area: Rect, pts: &[[f64; 2]]) -> Vec<bool> {
     let mut inside = vec![false; w * h];
     if pts.len() < 3 {
@@ -585,19 +842,7 @@ fn rasterize_polygon(w: usize, h: usize, area: Rect, pts: &[[f64; 2]]) -> Vec<bo
     }
     for row in 0..h {
         let py = f64::from(area.y0) + row as f64 + 0.5;
-        let mut xs = Vec::new();
-        for i in 0..pts.len() {
-            let a = pts[i];
-            let b = pts[(i + 1) % pts.len()];
-            if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
-                continue;
-            }
-            if (a[1] <= py && b[1] > py) || (b[1] <= py && a[1] > py) {
-                let t = (py - a[1]) / (b[1] - a[1]);
-                xs.push(a[0] + t * (b[0] - a[0]));
-            }
-        }
-        xs.sort_by(|x, y| x.total_cmp(y));
+        let xs = scanline_intersections(py, pts);
         for &[x0f, x1f] in xs.as_chunks::<2>().0 {
             let x0 = (x0f - f64::from(area.x0)).ceil().max(0.0) as usize;
             let x1 = (x1f - f64::from(area.x0)).floor().min((w.saturating_sub(1)) as f64) as usize;
@@ -613,7 +858,82 @@ fn rasterize_polygon(w: usize, h: usize, area: Rect, pts: &[[f64; 2]]) -> Vec<bo
     inside
 }
 
-/// Fills every closed interior region enclosed inside a freehand lasso loop against `line_surfaces`.
+fn sub_x_hits(col: usize, rel0: f64, rel1: f64) -> u8 {
+    let base = col as f64;
+    let mut hits = 0u8;
+    for sx in 0..4 {
+        let px = base + (f64::from(sx) + 0.5) * 0.25;
+        if (rel0..rel1).contains(&px) {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+fn rasterize_polygon_aa(w: usize, h: usize, area: Rect, pts: &[[f64; 2]]) -> Vec<f32> {
+    let mut out = vec![0.0f32; w * h];
+    if pts.len() < 3 {
+        return out;
+    }
+    let mut row_hits = vec![0u8; w];
+    for row in 0..h {
+        row_hits.fill(0);
+        for sy in 0..4 {
+            let py = f64::from(area.y0) + row as f64 + (f64::from(sy) + 0.5) * 0.25;
+            let xs = scanline_intersections(py, pts);
+            for &[x0f, x1f] in xs.as_chunks::<2>().0 {
+                let rel0 = x0f - f64::from(area.x0);
+                let rel1 = x1f - f64::from(area.x0);
+                if rel1 <= 0.0 || rel0 >= w as f64 {
+                    continue;
+                }
+                let span_start = (rel0.floor().max(0.0) as usize).min(w);
+                let span_end = (rel1.ceil().max(0.0) as usize).min(w);
+                let full_start = (rel0.ceil().max(0.0) as usize).clamp(span_start, span_end);
+                let full_end = (rel1.floor().max(0.0) as usize).clamp(full_start, span_end);
+                for (off, slot) in row_hits[span_start..full_start].iter_mut().enumerate() {
+                    *slot = slot.saturating_add(sub_x_hits(span_start + off, rel0, rel1));
+                }
+                for slot in &mut row_hits[full_start..full_end] {
+                    *slot = slot.saturating_add(4);
+                }
+                for (off, slot) in row_hits[full_end..span_end].iter_mut().enumerate() {
+                    *slot = slot.saturating_add(sub_x_hits(full_end + off, rel0, rel1));
+                }
+            }
+        }
+        let dst_row = &mut out[row * w..(row + 1) * w];
+        for (dst, &hits) in dst_row.iter_mut().zip(&row_hits) {
+            if hits > 0 {
+                *dst = (f32::from(hits) / 16.0).min(1.0);
+            }
+        }
+    }
+    out
+}
+
+/// Rasterizes a freehand lasso polygon inside its tight ROI, with optional 4x4 edge anti-aliasing.
+pub fn polygon_alpha_mask(area: Rect, lasso_pts: &[[f64; 2]], anti_alias: bool) -> (Rect, Vec<f32>, usize) {
+    let Some(roi) = lasso_roi(area, lasso_pts, 1) else {
+        return (Rect::EMPTY, Vec::new(), 0);
+    };
+    let Some((w, h)) = check_area(roi) else {
+        return (Rect::EMPTY, Vec::new(), 0);
+    };
+    let alphas = if anti_alias {
+        rasterize_polygon_aa(w, h, roi, lasso_pts)
+    } else {
+        rasterize_polygon(w, h, roi, lasso_pts)
+            .into_iter()
+            .map(|b| if b { 1.0 } else { 0.0 })
+            .collect()
+    };
+    let count = alphas.iter().filter(|&&a| a > 0.0).count();
+    (roi, alphas, count)
+}
+
+/// Fills every closed interior region enclosed inside a freehand lasso loop against `line_surfaces`,
+/// cropped tightly to the lasso ROI for fast 4K performance.
 pub fn enclose_and_fill_mask_from_surfaces(
     line_surfaces: &[&Surface],
     area: Rect,
@@ -621,14 +941,18 @@ pub fn enclose_and_fill_mask_from_surfaces(
     opts: SmartFillOptions,
     fill_tiny_gaps: bool,
 ) -> SmartFillResult {
-    let Some((w, h)) = check_area(area) else {
-        return SmartFillResult::empty(area);
-    };
-    let inside = rasterize_polygon(w, h, area, lasso_pts);
-    let orig_barrier = combined_line_barrier(line_surfaces, area, opts.line_alpha_threshold);
     let gap_r = opts.gap_radius.min(MAX_GAP_RADIUS);
     let area_scale = opts.area_scale.min(MAX_AREA_SCALE) as usize;
-    let barrier = build_bridged_barrier(w, h, area, &orig_barrier, gap_r);
+    let pad = (gap_r.max(area_scale as u32) as i32) + 6;
+    let Some(roi) = lasso_roi(area, lasso_pts, pad) else {
+        return SmartFillResult::empty(area);
+    };
+    let Some((w, h)) = check_area(roi) else {
+        return SmartFillResult::empty(area);
+    };
+    let inside = rasterize_polygon(w, h, roi, lasso_pts);
+    let orig_barrier = combined_line_barrier(line_surfaces, roi, opts.line_alpha_threshold);
+    let barrier = build_bridged_barrier_arc(w, h, roi, &orig_barrier, gap_r);
 
     let n = w * h;
     let mut ext_seeds = Vec::new();
@@ -654,7 +978,7 @@ pub fn enclose_and_fill_mask_from_surfaces(
         }
     }
     let (mask, pixel_count) = finalize_area_scale(w, h, raw_filled, area_scale);
-    SmartFillResult { area, mask, pixel_count, touched_border: false }
+    SmartFillResult { area: roi, mask, pixel_count, touched_border: false }
 }
 
 /// Fills every closed interior region enclosed inside a freehand lasso loop against `line_surface`.
@@ -711,20 +1035,174 @@ fn fill_small_interior_pockets(w: usize, h: usize, barrier: &[bool], inside: &[b
     extra
 }
 
-/// Writes `rgba` into every `true` pixel of `mask` inside `area` on `target`, returning written count.
-pub fn write_mask_to_surface(target: &mut Surface, area: Rect, mask: &[bool], rgba: [f32; 4]) -> usize {
-    let Some((w, _h)) = check_area(area) else {
+/// Writes `rgba` into `true` pixels of `mask` inside `area` on `target` using one tight `read_region` + `write_region` batch.
+pub fn write_mask_to_surface_opts(target: &mut Surface, area: Rect, mask: &[bool], rgba: [f32; 4], mode: FillPaintMode) -> usize {
+    let Some((w, h)) = check_area(area) else {
         return 0;
     };
-    let encoded = from_rgba(&target.format(), rgba);
+    if mask.len() != w * h {
+        return 0;
+    }
+    let Some((x0, y0, x1, y1)) = barrier_bbox(w, h, mask) else {
+        return 0;
+    };
+    let tight = Rect::new(area.x0 + x0 as i32, area.y0 + y0 as i32, area.x0 + x1 as i32 + 1, area.y0 + y1 as i32 + 1);
+    let tw = tight.width() as usize;
+    let ch = target.channels().max(1);
+    let fmt = target.format();
+    let mut buf = target.read_region(tight);
+    let encoded = from_rgba(&fmt, rgba);
     let mut written = 0usize;
-    for (idx, &set) in mask.iter().enumerate() {
-        if set {
-            let x = area.x0 + (idx % w) as i32;
-            let y = area.y0 + (idx / w) as i32;
-            target.write_pixel(x, y, &encoded);
-            written += 1;
+    for y in y0..=y1 {
+        let src_row = y * w;
+        let dst_row = (y - y0) * tw;
+        for x in x0..=x1 {
+            if !mask[src_row + x] {
+                continue;
+            }
+            let off = (dst_row + (x - x0)) * ch;
+            let Some(slot) = buf.get_mut(off..off + ch) else {
+                continue;
+            };
+            match mode {
+                FillPaintMode::Normal => {
+                    if encoded.len() == ch {
+                        slot.copy_from_slice(&encoded);
+                        written += 1;
+                    }
+                }
+                FillPaintMode::Behind => {
+                    let dst = to_rgba(&fmt, slot);
+                    if dst[3] <= 0.02 {
+                        from_rgba_into(&fmt, rgba, slot);
+                        written += 1;
+                    }
+                }
+                FillPaintMode::Repaint => {
+                    let dst = to_rgba(&fmt, slot);
+                    if dst[3] > 0.02 {
+                        from_rgba_into(&fmt, [rgba[0], rgba[1], rgba[2], (rgba[3] * dst[3]).clamp(0.0, 1.0)], slot);
+                        written += 1;
+                    }
+                }
+            }
         }
+    }
+    if written > 0 {
+        target.write_region(tight, &buf);
+    }
+    written
+}
+
+/// Writes `rgba` into every `true` pixel of `mask` inside `area` on `target`, returning written count.
+pub fn write_mask_to_surface(target: &mut Surface, area: Rect, mask: &[bool], rgba: [f32; 4]) -> usize {
+    write_mask_to_surface_opts(target, area, mask, rgba, FillPaintMode::Normal)
+}
+
+fn alpha_mask_bbox(w: usize, h: usize, mask: &[f32]) -> Option<(usize, usize, usize, usize)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    let mut any = false;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if mask[row + x] > 0.0 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                any = true;
+            }
+        }
+    }
+    any.then_some((x0, y0, x1, y1))
+}
+
+fn composite_alpha_pixel(dst: [f32; 4], rgba: [f32; 4], cov: f32, mode: FillPaintMode, erase: bool) -> Option<[f32; 4]> {
+    if erase {
+        if dst[3] <= 0.001 {
+            return None;
+        }
+        let new_a = (dst[3] * (1.0 - cov)).clamp(0.0, 1.0);
+        return Some(if new_a <= 0.001 { [0.0; 4] } else { [dst[0], dst[1], dst[2], new_a] });
+    }
+    match mode {
+        FillPaintMode::Normal => {
+            let sa = (rgba[3] * cov).clamp(0.0, 1.0);
+            if sa >= 0.999 {
+                return Some(rgba);
+            }
+            let inv = 1.0 - sa;
+            let out_a = (sa + dst[3] * inv).clamp(0.0, 1.0);
+            if out_a <= 0.001 {
+                return Some([0.0; 4]);
+            }
+            let r = (rgba[0] * sa + dst[0] * dst[3] * inv) / out_a;
+            let g = (rgba[1] * sa + dst[1] * dst[3] * inv) / out_a;
+            let b = (rgba[2] * sa + dst[2] * dst[3] * inv) / out_a;
+            Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), out_a])
+        }
+        FillPaintMode::Behind => (dst[3] <= 0.02).then_some([rgba[0], rgba[1], rgba[2], (rgba[3] * cov).clamp(0.0, 1.0)]),
+        FillPaintMode::Repaint => {
+            if dst[3] <= 0.02 {
+                return None;
+            }
+            let sa = (rgba[3] * cov).clamp(0.0, 1.0);
+            let inv = 1.0 - sa;
+            Some([
+                (dst[0] * inv + rgba[0] * sa).clamp(0.0, 1.0),
+                (dst[1] * inv + rgba[1] * sa).clamp(0.0, 1.0),
+                (dst[2] * inv + rgba[2] * sa).clamp(0.0, 1.0),
+                dst[3],
+            ])
+        }
+    }
+}
+
+/// Composites a fractional `[0.0..=1.0]` coverage mask onto `target` with `FillPaintMode` or `erase`.
+pub fn write_alpha_mask_to_surface_opts(
+    target: &mut Surface,
+    area: Rect,
+    mask: &[f32],
+    rgba: [f32; 4],
+    mode: FillPaintMode,
+    erase: bool,
+) -> usize {
+    let Some((w, h)) = check_area(area) else {
+        return 0;
+    };
+    if mask.len() != w * h {
+        return 0;
+    }
+    let Some((x0, y0, x1, y1)) = alpha_mask_bbox(w, h, mask) else {
+        return 0;
+    };
+    let tight = Rect::new(area.x0 + x0 as i32, area.y0 + y0 as i32, area.x0 + x1 as i32 + 1, area.y0 + y1 as i32 + 1);
+    let tw = tight.width() as usize;
+    let ch = target.channels().max(1);
+    let fmt = target.format();
+    let mut buf = target.read_region(tight);
+    let mut written = 0usize;
+    for y in y0..=y1 {
+        let src_row = y * w;
+        let dst_row = (y - y0) * tw;
+        for x in x0..=x1 {
+            let cov = mask[src_row + x].clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let off = (dst_row + (x - x0)) * ch;
+            let Some(slot) = buf.get_mut(off..off + ch) else {
+                continue;
+            };
+            let dst = to_rgba(&fmt, slot);
+            if let Some(out) = composite_alpha_pixel(dst, rgba, cov, mode, erase) {
+                from_rgba_into(&fmt, out, slot);
+                written += 1;
+            }
+        }
+    }
+    if written > 0 {
+        target.write_region(tight, &buf);
     }
     written
 }
@@ -1224,7 +1702,7 @@ pub fn match_region_in_barrier(
     }
     let gap_r = opts.gap_radius.min(MAX_GAP_RADIUS);
     let area_scale = opts.area_scale.min(MAX_AREA_SCALE) as usize;
-    let barrier = build_bridged_barrier(w, h, area, orig_barrier, gap_r);
+    let barrier = build_bridged_barrier_arc(w, h, area, orig_barrier, gap_r);
     let (rx0, ry0, rx1, ry1) = search_roi(area, prev, predicted_seed);
     let max_dist = ((rx1 - rx0 + 1) as f32).hypot((ry1 - ry0 + 1) as f32).max(32.0);
     let min_noise = if prev.area < 16 { 1 } else { 4 };
@@ -1335,7 +1813,10 @@ mod tests {
         let lasso = [[2.0, 2.0], [14.0, 2.0], [14.0, 14.0], [2.0, 14.0]];
         let enclosed = enclose_and_fill_mask(&line, area, &lasso, SmartFillOptions::default(), true);
         assert!(!enclosed.touched_border);
-        assert!(enclosed.mask[8 * 16 + 8]);
+        let lx = (8 - enclosed.area.x0) as usize;
+        let ly = (8 - enclosed.area.y0) as usize;
+        let rw = enclosed.area.width() as usize;
+        assert!(enclosed.mask[ly * rw + lx]);
     }
 
     #[test]
@@ -1469,5 +1950,87 @@ mod tests {
         assert!(gaps[8 * 16 + 8], "enclosed white interior must register as unfilled gap");
         assert!(!gaps[0], "outer white paper must not register as gap");
         assert!(!gaps[16 + 2], "1px speckle must be suppressed");
+    }
+
+    #[test]
+    fn write_mask_paint_modes_behind_and_repaint() {
+        let area = Rect::new(0, 0, 8, 8);
+        let mut s = Surface::new(PixelFormat::RGBA8);
+        let existing = [0.2, 0.4, 0.8, 1.0];
+        for y in 2..=5 {
+            for x in 2..=5 {
+                s.write_pixel(x, y, &existing);
+            }
+        }
+        let mask = vec![true; 64];
+        let red = [1.0, 0.1, 0.1, 1.0];
+        write_mask_to_surface_opts(&mut s, area, &mask, red, FillPaintMode::Behind);
+
+        let mut px = [0.0f32; 4];
+        s.read_pixel(0, 0, &mut px);
+        assert!(px[0] > 0.9 && px[1] < 0.2, "Behind must paint transparent pixels");
+        s.read_pixel(3, 3, &mut px);
+        assert!(px[2] > 0.7 && px[0] < 0.3, "Behind must not overwrite existing painted pixels");
+
+        let mut s2 = Surface::new(PixelFormat::RGBA8);
+        for y in 2..=5 {
+            for x in 2..=5 {
+                s2.write_pixel(x, y, &[0.2, 0.4, 0.8, 0.5]);
+            }
+        }
+        let green = [0.1, 0.9, 0.2, 1.0];
+        write_mask_to_surface_opts(&mut s2, area, &mask, green, FillPaintMode::Repaint);
+        s2.read_pixel(0, 0, &mut px);
+        assert!(px[3] < 0.01, "Repaint must leave transparent pixels empty");
+        s2.read_pixel(3, 3, &mut px);
+        assert!(px[1] > 0.8 && (px[3] - 0.5).abs() < 0.03, "Repaint must recolor existing pixels and preserve alpha");
+    }
+
+    #[test]
+    fn line_barrier_treats_opaque_white_paper_as_fillable_empty_space() {
+        let area = Rect::new(0, 0, 16, 16);
+        let mut line = Surface::new(PixelFormat::RGBA8);
+        let white = [1.0f32, 1.0, 1.0, 1.0];
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        for y in 0..16 {
+            for x in 0..16 {
+                line.write_pixel(x, y, &white);
+            }
+        }
+        for x in 4..=12 {
+            line.write_pixel(x, 4, &black);
+            line.write_pixel(x, 12, &black);
+        }
+        for y in 4..=12 {
+            line.write_pixel(4, y, &black);
+            line.write_pixel(12, y, &black);
+        }
+        let target = Surface::new(PixelFormat::RGBA8);
+        let res = smart_bucket_mask(Some(&line), &target, area, 8, 8, SmartFillOptions::default());
+        assert!(!res.touched_border, "dark box on opaque white paper must seal fill");
+        assert!(res.pixel_count > 30 && res.pixel_count <= 81, "white interior must be fillable");
+    }
+
+    #[test]
+    fn polygon_alpha_mask_anti_aliases_diagonal_edges() {
+        let area = Rect::new(0, 0, 16, 16);
+        let tri = [[2.0, 2.0], [13.0, 5.0], [5.0, 13.0]];
+        let (roi, alphas, count) = polygon_alpha_mask(area, &tri, true);
+        assert!(!roi.is_empty() && count > 0);
+        let has_fractional = alphas.iter().any(|&a| a > 0.01 && a < 0.99);
+        assert!(has_fractional, "4x4 anti-aliased polygon must emit fractional edge coverage");
+    }
+
+    #[test]
+    fn bridged_barrier_cache_hits_and_returns_identical_barrier() {
+        let area = Rect::new(0, 0, 24, 24);
+        let line = draw_box_with_gap(24, 24, Some(8));
+        let barrier = combined_line_barrier(&[&line], area, 0.15);
+        let before_hits = bridged_cache_hits().load(std::sync::atomic::Ordering::Relaxed);
+        let b1 = build_bridged_barrier_arc(24, 24, area, &barrier, 3);
+        let b2 = build_bridged_barrier_arc(24, 24, area, &barrier, 3);
+        let after_hits = bridged_cache_hits().load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after_hits > before_hits, "second identical call must hit BridgedBarrierCache");
+        assert_eq!(b1.as_slice(), b2.as_slice());
     }
 }

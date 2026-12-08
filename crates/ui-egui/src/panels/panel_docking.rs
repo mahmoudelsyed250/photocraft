@@ -656,6 +656,17 @@ fn ensure_timeline(app: &PhotocraftApp, workspace: &mut Workspace) -> Result<(),
     workspace.apply(action, permissions).map(drop).map_err(|e| e.to_string())
 }
 
+fn next_floating_window_id(layout: &Layout<String>) -> u64 {
+    layout
+        .floating
+        .iter()
+        .filter(|w| w.id != PROPERTIES_WINDOW)
+        .map(|w| w.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
 /// Show `panel` if it is not in the layout: a closed panel at its recorded place, one never laid
 /// out where the native dock puts it ([`default_place`]).
 fn ensure(app: &PhotocraftApp, workspace: &mut Workspace, panel: &str) -> Result<(), String> {
@@ -674,7 +685,8 @@ fn ensure(app: &PhotocraftApp, workspace: &mut Workspace, panel: &str) -> Result
     }
     if let Some(size) = default_aux_float_size(panel) {
         let rect = default_aux_float_rect(app, &workspace.layout, panel, size);
-        workspace.layout.floating.push(Floating::single(vec![panel.to_owned()], 0, rect));
+        let next_id = next_floating_window_id(&workspace.layout);
+        workspace.layout.floating.push(Floating::single(vec![panel.to_owned()], 0, rect).with_id(next_id));
         return workspace.validate().map_err(|e| e.to_string());
     }
     let action = default_place(app, &workspace.layout, panel);
@@ -771,6 +783,31 @@ fn any_tab_visible(app: &PhotocraftApp, layout: &Layout<String>, tabs: &[&str]) 
     tabs.iter().any(|p| layout.contains(&(*p).to_string()) && panel_active(layout, p) && !collapsed.contains(*p))
 }
 
+fn pick_seed_tab_to_open<'a>(w: &Workspace, tabs: &[&'a str]) -> Option<&'a str> {
+    tabs.iter()
+        .copied()
+        .find(|&p| w.hidden.iter().any(|(id, loc)| id == p && loc.floating.is_some()))
+        .or_else(|| {
+            tabs.iter()
+                .copied()
+                .find(|&p| w.hidden.iter().any(|(id, loc)| id == p && loc.anchor.as_ref().is_none_or(|a| w.layout.contains(a))))
+        })
+        .or_else(|| tabs.first().copied())
+}
+
+fn pick_next_closed_tab<'a>(w: &Workspace, tabs: &[&'a str]) -> Option<&'a str> {
+    let is_closed = |p: &&str| !w.layout.contains(&(**p).to_string());
+    tabs.iter()
+        .copied()
+        .filter(is_closed)
+        .find(|&p| {
+            w.hidden
+                .iter()
+                .any(|(id, loc)| id == p && (loc.floating.is_some() || loc.anchor.as_ref().is_some_and(|a| w.layout.contains(a))))
+        })
+        .or_else(|| tabs.iter().copied().find(is_closed))
+}
+
 fn open_panel_tab_group(app: &mut PhotocraftApp, tabs: &[&str], default_activate: &str) -> Result<Value, String> {
     let active_tab = app
         .ui
@@ -778,15 +815,16 @@ fn open_panel_tab_group(app: &mut PhotocraftApp, tabs: &[&str], default_activate
         .as_ref()
         .and_then(|w| tabs.iter().copied().find(|p| panel_active(&w.layout, p)))
         .unwrap_or(default_activate);
-    if let Some(first) = tabs.first()
-        && app.ui.docking.as_ref().is_none_or(|w| tabs.iter().all(|p| !w.layout.contains(&(*p).to_string())))
+    if app.ui.docking.as_ref().is_none_or(|w| tabs.iter().all(|p| !w.layout.contains(&(*p).to_string())))
+        && let Some(seed) = app.ui.docking.as_ref().and_then(|w| pick_seed_tab_to_open(w, tabs)).or_else(|| tabs.first().copied())
     {
-        dock_command(app, "window.panel.activate", &json!({"panel": first}))?;
+        dock_command(app, "window.panel.activate", &json!({"panel": seed}))?;
     }
-    for tab in tabs {
-        if app.ui.docking.as_ref().is_some_and(|w| !w.layout.contains(&(*tab).to_string())) {
-            dock_command(app, "window.panel.activate", &json!({"panel": tab}))?;
-        }
+    for _ in 0..tabs.len() {
+        let Some(next) = app.ui.docking.as_ref().and_then(|w| pick_next_closed_tab(w, tabs)) else {
+            break;
+        };
+        dock_command(app, "window.panel.activate", &json!({"panel": next}))?;
     }
     dock_command(app, "window.panel.activate", &json!({"panel": active_tab}))
 }

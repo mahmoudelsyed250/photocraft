@@ -2474,3 +2474,30 @@ fn auxiliary_studios_and_groups_open_floating_without_splitting_timeline() {
     assert!(ANIM_TOOLS_TABS.iter().all(|id| !lay(&app).contains(&(*id).to_owned())));
     assert_eq!(checked(&app, "window.panel.animTools"), Some(false));
 }
+
+#[test]
+fn reopening_closed_anim_tools_stays_floating_unified_with_unique_window_ids() {
+    let mut app = app();
+    app.last_canvas_rect = egui::Rect::from_min_size(pos2(0.0, 24.0), vec2(1200.0, 720.0));
+    app.run("window.panel.audioStudio", json!({ "show": true })).unwrap();
+    app.run("window.panel.cameraStudio", json!({ "show": true })).unwrap();
+    app.run("window.panel.cameraSettings", json!({ "show": true })).unwrap();
+    app.run("window.panel.animTools", json!({ "show": true })).unwrap();
+
+    let ids: std::collections::HashSet<u64> = lay(&app).floating.iter().map(|w| w.id).collect();
+    assert_eq!(ids.len(), lay(&app).floating.len(), "floating window IDs must be unique");
+    assert!(ids.iter().all(|&id| id > 0), "newly spawned floating windows must have nonzero IDs");
+
+    app.run("window.panel.animTools", json!({ "show": false })).unwrap();
+    assert!(ANIM_TOOLS_TABS.iter().all(|id| !lay(&app).contains(&(*id).to_owned())));
+
+    app.run("window.panel.animTools", json!({ "show": true })).unwrap();
+    let layout = lay(&app);
+    assert!(valid(layout));
+    assert!(ANIM_TOOLS_TABS.iter().all(|id| floats(layout, id)), "reopened Anim Tools must remain floating");
+    let anim_windows = layout.floating.iter().filter(|w| ANIM_TOOLS_TABS.iter().any(|id| w.contains(&(*id).to_owned()))).count();
+    assert_eq!(anim_windows, 1, "all Anim Tools tabs must reopen in one unified floating window");
+    assert_eq!(group_members(layout, "animColorSuite").len(), ANIM_TOOLS_TABS.len());
+    let ids_after: std::collections::HashSet<u64> = layout.floating.iter().map(|w| w.id).collect();
+    assert_eq!(ids_after.len(), layout.floating.len(), "floating window IDs must remain unique after reopen");
+}

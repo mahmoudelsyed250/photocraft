@@ -682,6 +682,13 @@ fn handle_lasso_vertex_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> boo
             return true;
         }
     }
+    if crate::canvas::anim_inspect_overlay::anim_polygonal_active(app) {
+        let mods = ctx.input(|i| i.modifiers);
+        if !mods.command && !mods.ctrl && !mods.shift && ctx.input_mut(|i| i.consume_key(mods, Key::Backspace) || i.consume_key(mods, Key::Delete)) {
+            crate::canvas::anim_inspect_overlay::anim_polygonal_retract(app);
+            return true;
+        }
+    }
     false
 }
 
@@ -966,6 +973,17 @@ fn handle_registry_and_tool_keys(app: &mut PhotocraftApp, ctx: &egui::Context, f
         crate::frame_tool::escape(app);
         return true;
     }
+    if crate::canvas::anim_inspect_overlay::anim_polygonal_active(app) {
+        let mods = ctx.input(|i| i.modifiers);
+        if ctx.input_mut(|i| i.consume_key(mods, Key::Escape)) {
+            crate::canvas::anim_inspect_overlay::anim_polygonal_cancel(app);
+            return true;
+        }
+        if ctx.input_mut(|i| i.consume_key(mods, Key::Enter)) {
+            crate::canvas::anim_inspect_overlay::anim_polygonal_commit(app);
+            return true;
+        }
+    }
     // Enter / Escape commit or cancel in-progress tool state (polygonal lasso, crop).
     if crate::lasso_ui::active(app) {
         let mods = ctx.input(|i| i.modifiers);
@@ -1022,6 +1040,7 @@ fn handle_escape_and_view_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
         // A Direct Selection drag (a Cmd-drag on an anchor) never reaches `app.drag`: Esc must not
         // leave full screen or deselect pixels while its release is still to come (#13072).
         || (app.ui.tool == Tool::DeleteAnchorPoint && app.ui.direct_selection.drag.is_some())
+        || crate::canvas::anim_inspect_overlay::anim_polygonal_active(app)
         || app.ui.palette_open
         || app.ui.canvas_tool_menu.is_some()
         || app.ui.layer_menu.is_some()

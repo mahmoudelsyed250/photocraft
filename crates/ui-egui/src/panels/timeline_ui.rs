@@ -5914,6 +5914,7 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || app.drag.is_some()
         || app.ui.transform.is_some()
         || crate::lasso_ui::active(app)
+        || crate::canvas::anim_inspect_overlay::anim_polygonal_active(app)
         || app.ui.crop_rect.is_some()
         || ctx.any_popup_open()
         || egui::Popup::is_any_open(ctx)

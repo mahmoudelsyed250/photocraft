@@ -47,6 +47,49 @@ fn default_inspector_sensitivity() -> u8 {
     50
 }
 
+fn default_tolerance() -> f32 {
+    0.12
+}
+
+fn default_one() -> u8 {
+    1
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EncloseShapeTool {
+    #[default]
+    Freehand,
+    Polygonal,
+    Rectangle,
+    Ellipse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FillPaintModeUi {
+    #[default]
+    Normal,
+    Behind,
+    Repaint,
+}
+
+impl FillPaintModeUi {
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Behind => "behind",
+            Self::Repaint => "repaint",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AutoNextStepMode {
+    #[default]
+    NextDrawing,
+    NextFrame,
+    TimelineStep,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnimColorMode {
     #[default]
@@ -113,6 +156,10 @@ pub struct AnimColorUiState {
     #[serde(default)]
     pub enclose_mode: EncloseSubMode,
     #[serde(default)]
+    pub enclose_shape: EncloseShapeTool,
+    #[serde(default)]
+    pub paint_mode: FillPaintModeUi,
+    #[serde(default)]
     pub line_source: FillLineSource,
     #[serde(default = "default_true")]
     pub gap_preview: bool,
@@ -120,10 +167,22 @@ pub struct AnimColorUiState {
     pub gap_radius: u8,
     #[serde(default = "default_expand")]
     pub area_scale: u8,
+    #[serde(default = "default_tolerance")]
+    pub tolerance: f32,
+    #[serde(default)]
+    pub anti_alias: bool,
+    #[serde(default)]
+    pub bucket_apply_selected: bool,
     #[serde(default = "default_true")]
     pub fill_tiny_gaps: bool,
     #[serde(default)]
     pub auto_next: bool,
+    #[serde(default = "default_one")]
+    pub auto_next_strokes: u8,
+    #[serde(default)]
+    pub auto_next_step: AutoNextStepMode,
+    #[serde(default)]
+    pub auto_next_reverse: bool,
     #[serde(default = "default_replace_src")]
     pub replace_src: [u8; 3],
     #[serde(default = "default_replace_dst")]
@@ -135,9 +194,27 @@ pub struct AnimColorUiState {
     #[serde(default)]
     pub swatches: Vec<String>,
     #[serde(default, skip)]
+    pub auto_next_counter: u8,
+    #[serde(default, skip)]
+    pub auto_next_last_frame: Option<usize>,
+    #[serde(default, skip)]
     pub lasso_pts: Vec<[f64; 2]>,
     #[serde(default, skip)]
     pub lasso_erasing: bool,
+    #[serde(default, skip)]
+    pub bucket_drag_pts: Vec<[f64; 2]>,
+    #[serde(default, skip)]
+    pub bucket_drag_erasing: bool,
+    #[serde(default, skip)]
+    pub bucket_dragging: bool,
+    #[serde(default, skip)]
+    pub shape_drag_origin: Option<[f64; 2]>,
+    #[serde(default, skip)]
+    pub shape_drag_current: Option<[f64; 2]>,
+    #[serde(default, skip)]
+    pub shape_shift: bool,
+    #[serde(default, skip)]
+    pub shape_alt_center: bool,
     #[serde(default, skip)]
     pub hover_doc_pos: Option<[f32; 2]>,
     #[serde(default, skip)]
@@ -155,19 +232,36 @@ impl Default for AnimColorUiState {
         Self {
             mode: AnimColorMode::Off,
             enclose_mode: EncloseSubMode::EncloseLineart,
+            enclose_shape: EncloseShapeTool::Freehand,
+            paint_mode: FillPaintModeUi::Normal,
             line_source: FillLineSource::AllVisible,
             gap_preview: true,
             gap_radius: default_gap(),
             area_scale: default_expand(),
+            tolerance: default_tolerance(),
+            anti_alias: false,
+            bucket_apply_selected: false,
             fill_tiny_gaps: true,
             auto_next: false,
+            auto_next_strokes: default_one(),
+            auto_next_step: AutoNextStepMode::NextDrawing,
+            auto_next_reverse: false,
             replace_src: default_replace_src(),
             replace_dst: default_replace_dst(),
             replace_tolerance: default_replace_tol(),
             line_layer_id: None,
             swatches: Vec::new(),
+            auto_next_counter: 0,
+            auto_next_last_frame: None,
             lasso_pts: Vec::new(),
             lasso_erasing: false,
+            bucket_drag_pts: Vec::new(),
+            bucket_drag_erasing: false,
+            bucket_dragging: false,
+            shape_drag_origin: None,
+            shape_drag_current: None,
+            shape_shift: false,
+            shape_alt_center: false,
             hover_doc_pos: None,
             range_start: None,
             range_end: None,
@@ -273,12 +367,21 @@ pub(crate) struct AnimToolsCollect {
     pub stop: bool,
     pub set_color_mode: Option<AnimColorMode>,
     pub set_enclose_mode: Option<EncloseSubMode>,
+    pub set_enclose_shape: Option<EncloseShapeTool>,
+    pub set_paint_mode: Option<FillPaintModeUi>,
     pub set_line_source: Option<FillLineSource>,
     pub set_gap_preview: Option<bool>,
     pub set_gap_radius: Option<u8>,
     pub set_area_scale: Option<u8>,
+    pub set_tolerance: Option<f32>,
+    pub set_anti_alias: Option<bool>,
+    pub set_bucket_apply_selected: Option<bool>,
     pub set_fill_tiny_gaps: Option<bool>,
     pub set_auto_next: Option<bool>,
+    pub set_auto_next_strokes: Option<u8>,
+    pub set_auto_next_step: Option<AutoNextStepMode>,
+    pub set_auto_next_reverse: Option<bool>,
+    pub reset_auto_next_counter: bool,
     pub set_replace_src: Option<[u8; 3]>,
     pub set_replace_dst: Option<[u8; 3]>,
     pub set_replace_tolerance: Option<u8>,
@@ -379,6 +482,37 @@ fn enclose_mode_pills(ui: &mut egui::Ui, cur: EncloseSubMode, out: &mut AnimTool
     });
 }
 
+fn enclose_shape_row(ui: &mut egui::Ui, cur: EncloseShapeTool, out: &mut AnimToolsCollect) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tl!("Shape:"));
+        for (shape, label) in [
+            (EncloseShapeTool::Freehand, tl!("Freehand")),
+            (EncloseShapeTool::Polygonal, tl!("Poly")),
+            (EncloseShapeTool::Rectangle, tl!("Rect")),
+            (EncloseShapeTool::Ellipse, tl!("Ellipse")),
+        ] {
+            if ui.selectable_label(cur == shape, label).clicked() {
+                out.set_enclose_shape = Some(shape);
+            }
+        }
+    });
+}
+
+fn paint_mode_row(ui: &mut egui::Ui, cur: FillPaintModeUi, out: &mut AnimToolsCollect) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tl!("Paint:"));
+        for (pm, label, tip) in [
+            (FillPaintModeUi::Normal, tl!("Normal"), tl!("Paint normally over target layer")),
+            (FillPaintModeUi::Behind, tl!("Behind"), tl!("Behind: transparent only")),
+            (FillPaintModeUi::Repaint, tl!("Repaint"), tl!("Repaint: inside painted color only")),
+        ] {
+            if ui.selectable_label(cur == pm, label).on_hover_text(tip).clicked() {
+                out.set_paint_mode = Some(pm);
+            }
+        }
+    });
+}
+
 fn ref_layer_combo(ui: &mut egui::Ui, doc: Option<&Document>, cur: Option<u64>, out: &mut AnimToolsCollect) {
     let selected_name = cur
         .and_then(|id| doc.and_then(|d| d.layer(photocraft_doc::LayerId(id))).map(|l| l.name.clone()))
@@ -421,11 +555,11 @@ fn line_source_buttons(ui: &mut egui::Ui, doc: Option<&Document>, state: &AnimCo
 fn color_mode_hint(state: &AnimColorUiState) -> &'static str {
     match state.mode {
         AnimColorMode::Off => "Choose Bucket, Enclose lasso, or Frame Range fill.",
-        AnimColorMode::SmartBucket => "Click inside closed lineart on canvas to fill.",
+        AnimColorMode::SmartBucket => "Drag: Continuous Fill | Alt: Unpaint Pocket",
         AnimColorMode::EncloseFill => match state.enclose_mode {
-            EncloseSubMode::FreehandFill => "Drag lasso to fill interior immediately (Alt+Drag erases).",
-            EncloseSubMode::FreehandErase => "Drag lasso to erase interior pixels.",
-            EncloseSubMode::EncloseLineart => "Drag lasso around lineart pockets to enclose & fill.",
+            EncloseSubMode::FreehandFill => "Draw shape to fill interior (Alt: Unpaint).",
+            EncloseSubMode::FreehandErase => "Draw shape to erase interior pixels.",
+            EncloseSubMode::EncloseLineart => "Enclose lineart pockets (Alt+Drag: Unpaint Pocket).",
         },
         AnimColorMode::RangeFill => "Click region at Frame A, scrub to Frame B & click, then Fill.",
     }
@@ -518,19 +652,77 @@ fn replace_color_section(
     }
 }
 
-fn auto_next_checkbox(ui: &mut egui::Ui, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
-    let eligible = state.mode == AnimColorMode::SmartBucket
-        || (state.mode == AnimColorMode::EncloseFill && state.enclose_mode != EncloseSubMode::FreehandErase);
+fn auto_next_section(ui: &mut egui::Ui, t: &Tokens, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
+    let eligible = matches!(state.mode, AnimColorMode::SmartBucket | AnimColorMode::EncloseFill);
     if !eligible {
         return;
     }
-    let mut auto_next = state.auto_next;
-    if ui
-        .checkbox(&mut auto_next, tl!("Auto-Next Drawing"))
-        .on_hover_text(tl!("Automatically advance playhead to next drawing after fill, skipping Holds"))
-        .changed()
-    {
-        out.set_auto_next = Some(auto_next);
+    ui.horizontal_wrapped(|ui| {
+        let mut auto_next = state.auto_next;
+        if ui
+            .checkbox(&mut auto_next, tl!("Auto-Next"))
+            .on_hover_text(tl!("Automatically advance playhead after completing strokes"))
+            .changed()
+        {
+            out.set_auto_next = Some(auto_next);
+        }
+        if state.auto_next {
+            ui.label(tl!("Every"));
+            let mut strokes = state.auto_next_strokes.clamp(1, 16);
+            if ui.add(egui::DragValue::new(&mut strokes).range(1..=16).speed(0.1)).changed() {
+                out.set_auto_next_strokes = Some(strokes);
+            }
+            let badge = format!("{}/{}", state.auto_next_counter.min(strokes), strokes);
+            ui.label(RichText::new(badge).monospace().color(t.accent_text));
+            if strokes > 1
+                && ui.small_button(tl!("Zero")).on_hover_text(tl!("Reset stroke counter")).clicked()
+            {
+                out.reset_auto_next_counter = true;
+            }
+        }
+    });
+    if !state.auto_next {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (step, label) in [
+            (AutoNextStepMode::NextDrawing, tl!("Drawing")),
+            (AutoNextStepMode::NextFrame, tl!("+1f")),
+            (AutoNextStepMode::TimelineStep, tl!("Step")),
+        ] {
+            if ui.selectable_label(state.auto_next_step == step, label).clicked() {
+                out.set_auto_next_step = Some(step);
+            }
+        }
+        ui.separator();
+        if ui.selectable_label(!state.auto_next_reverse, tl!("Fwd")).clicked() {
+            out.set_auto_next_reverse = Some(false);
+        }
+        if ui.selectable_label(state.auto_next_reverse, tl!("Rev")).clicked() {
+            out.set_auto_next_reverse = Some(true);
+        }
+    });
+}
+
+fn smart_bucket_options(ui: &mut egui::Ui, t: &Tokens, state: &AnimColorUiState, selected_frame_count: usize, out: &mut AnimToolsCollect) {
+    let mut tol = state.tolerance.clamp(0.0, 1.0);
+    if ui.add(egui::Slider::new(&mut tol, 0.0..=1.0).fixed_decimals(2).text(tl!("Tolerance"))).changed() {
+        out.set_tolerance = Some(tol);
+    }
+    let mut tiny = state.fill_tiny_gaps;
+    if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
+        out.set_fill_tiny_gaps = Some(tiny);
+    }
+    let mut preview = state.gap_preview;
+    if ui.checkbox(&mut preview, tl!("Gap Preview")).changed() {
+        out.set_gap_preview = Some(preview);
+    }
+    if selected_frame_count > 1 {
+        let mut apply_sel = state.bucket_apply_selected;
+        let label = format!("Apply to Selected Frames ({selected_frame_count})");
+        if ui.checkbox(&mut apply_sel, RichText::new(label).color(t.accent_text)).changed() {
+            out.set_bucket_apply_selected = Some(apply_sel);
+        }
     }
 }
 
@@ -570,9 +762,22 @@ pub(crate) fn color_suite_panel_ui(
     color_mode_pills(ui, state.mode, out);
     if state.mode == AnimColorMode::EncloseFill {
         enclose_mode_pills(ui, state.enclose_mode, out);
+        enclose_shape_row(ui, state.enclose_shape, out);
+    }
+    if state.mode == AnimColorMode::SmartBucket
+        || (state.mode == AnimColorMode::EncloseFill && state.enclose_mode != EncloseSubMode::FreehandErase)
+    {
+        paint_mode_row(ui, state.paint_mode, out);
     }
     ui.weak(tl!(color_mode_hint(state)));
-    auto_next_checkbox(ui, state, out);
+    auto_next_section(ui, t, state, out);
+
+    if state.mode == AnimColorMode::EncloseFill && state.enclose_mode != EncloseSubMode::EncloseLineart {
+        let mut aa = state.anti_alias;
+        if ui.checkbox(&mut aa, tl!("Anti-Alias")).changed() {
+            out.set_anti_alias = Some(aa);
+        }
+    }
 
     let uses_lineart = state.mode != AnimColorMode::EncloseFill || state.enclose_mode == EncloseSubMode::EncloseLineart;
     if uses_lineart {
@@ -586,12 +791,8 @@ pub(crate) fn color_suite_panel_ui(
             out.set_area_scale = Some(scale);
         }
         if state.mode == AnimColorMode::SmartBucket {
-            let mut preview = state.gap_preview;
-            if ui.checkbox(&mut preview, tl!("Gap Preview")).changed() {
-                out.set_gap_preview = Some(preview);
-            }
-        }
-        if state.mode == AnimColorMode::EncloseFill {
+            smart_bucket_options(ui, t, state, selected_frame_count, out);
+        } else if state.mode == AnimColorMode::EncloseFill {
             let mut tiny = state.fill_tiny_gaps;
             if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
                 out.set_fill_tiny_gaps = Some(tiny);
@@ -671,13 +872,25 @@ pub(crate) fn motion_guides_panel_ui(ui: &mut egui::Ui, t: &Tokens, tl: Option<&
     ui.weak(tl!("Hold Alt+Q on canvas to Flip-Book prev/cur/next frames."));
 }
 
+fn clear_transient_color_gestures(ac: &mut AnimColorUiState) {
+    ac.lasso_pts.clear();
+    ac.lasso_erasing = false;
+    ac.bucket_drag_pts.clear();
+    ac.bucket_drag_erasing = false;
+    ac.bucket_dragging = false;
+    ac.shape_drag_origin = None;
+    ac.shape_drag_current = None;
+    ac.shape_shift = false;
+    ac.shape_alt_center = false;
+    ac.hover_doc_pos = None;
+}
+
 fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     let ac = &mut app.ui.timeline.anim_color;
     if let Some(m) = c.set_color_mode {
         ac.mode = m;
-        ac.lasso_pts.clear();
-        ac.lasso_erasing = false;
-        ac.hover_doc_pos = None;
+        ac.auto_next_counter = 0;
+        clear_transient_color_gestures(ac);
         if m != AnimColorMode::RangeFill {
             ac.range_start = None;
             ac.range_end = None;
@@ -687,8 +900,15 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     }
     if let Some(em) = c.set_enclose_mode {
         ac.enclose_mode = em;
-        ac.lasso_pts.clear();
-        ac.lasso_erasing = false;
+        ac.auto_next_counter = 0;
+        clear_transient_color_gestures(ac);
+    }
+    if let Some(shape) = c.set_enclose_shape {
+        ac.enclose_shape = shape;
+        clear_transient_color_gestures(ac);
+    }
+    if let Some(pm) = c.set_paint_mode {
+        ac.paint_mode = pm;
     }
     if let Some(src) = c.set_line_source {
         ac.line_source = src;
@@ -705,11 +925,34 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
         ac.area_scale = s.min(3);
         ac.range_preview = None;
     }
+    if let Some(tol) = c.set_tolerance {
+        ac.tolerance = tol.clamp(0.0, 1.0);
+    }
+    if let Some(aa) = c.set_anti_alias {
+        ac.anti_alias = aa;
+    }
+    if let Some(sel) = c.set_bucket_apply_selected {
+        ac.bucket_apply_selected = sel;
+    }
     if let Some(b) = c.set_fill_tiny_gaps {
         ac.fill_tiny_gaps = b;
     }
     if let Some(b) = c.set_auto_next {
         ac.auto_next = b;
+        ac.auto_next_counter = 0;
+    }
+    if let Some(n) = c.set_auto_next_strokes {
+        ac.auto_next_strokes = n.clamp(1, 16);
+        ac.auto_next_counter = 0;
+    }
+    if let Some(step) = c.set_auto_next_step {
+        ac.auto_next_step = step;
+    }
+    if let Some(rev) = c.set_auto_next_reverse {
+        ac.auto_next_reverse = rev;
+    }
+    if c.reset_auto_next_counter {
+        ac.auto_next_counter = 0;
     }
     if let Some(src) = c.set_replace_src {
         ac.replace_src = src;

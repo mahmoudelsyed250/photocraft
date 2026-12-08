@@ -20,7 +20,8 @@ use super::paint::paint_mapped_image_at;
 use super::view_xform::ViewXform;
 use crate::PhotocraftApp;
 use crate::panels::timeline_anim_tools::{
-    AnimColorMode, CanvasInspectorMode, EncloseSubMode, FillLineSource, RangeFillPreview, RangePreviewEntry, SpacingArcState,
+    AnimColorMode, AutoNextStepMode, CanvasInspectorMode, EncloseShapeTool, EncloseSubMode, FillLineSource, RangeFillPreview, RangePreviewEntry,
+    SpacingArcState,
 };
 use crate::theme::Tokens;
 
@@ -574,22 +575,49 @@ fn video_has_holds(v: &VideoData) -> bool {
     v.exposure.windows(2).any(|w| !w[0].is_empty() && w[0] == w[1])
 }
 
-fn advance_to_next_drawing_if_enabled(app: &mut PhotocraftApp, current_frame: usize) {
-    if !app.ui.timeline.anim_color.auto_next {
-        return;
+fn sync_auto_next_frame_counter(app: &mut PhotocraftApp, current_frame: usize) {
+    let ac = &mut app.ui.timeline.anim_color;
+    if ac.auto_next_last_frame.is_some_and(|f| f != current_frame) {
+        ac.auto_next_counter = 0;
+        ac.auto_next_last_frame = Some(current_frame);
     }
-    let next_frame = {
-        let Some(st) = app.session.active() else {
-            return;
-        };
-        let active_id = st.active_layer;
-        let active_video = active_id.and_then(|id| st.doc.layer(id)).and_then(|l| l.video.as_ref());
-        if let Some(av) = active_video
-            && video_has_holds(av)
-        {
-            av.next_drawing(current_frame)
-        } else {
-            let ac = &app.ui.timeline.anim_color;
+}
+
+fn drawing_step_target(v: &VideoData, current_frame: usize, reverse: bool) -> Option<usize> {
+    if reverse { v.prev_drawing(current_frame) } else { v.next_drawing(current_frame) }
+}
+
+fn compute_auto_next_target(app: &PhotocraftApp, current_frame: usize) -> Option<usize> {
+    let st = app.session.active()?;
+    let tl = st.doc.timeline.as_ref()?;
+    let dur = tl.duration.max(1);
+    let ac = &app.ui.timeline.anim_color;
+    let rev = ac.auto_next_reverse;
+    match ac.auto_next_step {
+        AutoNextStepMode::NextFrame => {
+            if rev {
+                (current_frame > 0).then(|| current_frame - 1)
+            } else {
+                (current_frame + 1 < dur).then(|| current_frame + 1)
+            }
+        }
+        AutoNextStepMode::TimelineStep => {
+            let step = tl.step.max(1) as usize;
+            if rev {
+                (current_frame > 0).then(|| current_frame.saturating_sub(step))
+            } else {
+                let next = (current_frame + step).min(dur - 1);
+                (next != current_frame).then_some(next)
+            }
+        }
+        AutoNextStepMode::NextDrawing => {
+            let active_id = st.active_layer;
+            let active_video = active_id.and_then(|id| st.doc.layer(id)).and_then(|l| l.video.as_ref());
+            if let Some(av) = active_video
+                && video_has_holds(av)
+            {
+                return drawing_step_target(av, current_frame, rev);
+            }
             let line_id = match ac.line_source {
                 FillLineSource::RefLayer => ac.line_layer_id.map(LayerId),
                 _ => resolve_lineart_layer_id(&st.doc, active_id, ac.line_layer_id),
@@ -598,20 +626,82 @@ fn advance_to_next_drawing_if_enabled(app: &mut PhotocraftApp, current_frame: us
             if let Some(lv) = line_video
                 && video_has_holds(lv)
             {
-                lv.next_drawing(current_frame)
+                drawing_step_target(lv, current_frame, rev)
             } else {
-                active_video.and_then(|av| av.next_drawing(current_frame))
+                active_video.and_then(|av| drawing_step_target(av, current_frame, rev))
             }
         }
-    };
-    if let Some(next) = next_frame
+    }
+}
+
+fn advance_auto_next(app: &mut PhotocraftApp, current_frame: usize) {
+    if !app.ui.timeline.anim_color.auto_next {
+        return;
+    }
+    sync_auto_next_frame_counter(app, current_frame);
+    let strokes = app.ui.timeline.anim_color.auto_next_strokes.clamp(1, 16);
+    app.ui.timeline.anim_color.auto_next_counter = app.ui.timeline.anim_color.auto_next_counter.saturating_add(1);
+    if app.ui.timeline.anim_color.auto_next_counter < strokes {
+        app.ui.timeline.anim_color.auto_next_last_frame = Some(current_frame);
+        return;
+    }
+    app.ui.timeline.anim_color.auto_next_counter = 0;
+    if let Some(next) = compute_auto_next_target(app, current_frame)
         && next != current_frame
     {
+        app.ui.timeline.anim_color.auto_next_last_frame = Some(next);
         let _ = app.run("timeline.setFrame", json!({ "frame": next as u64 }));
     }
 }
 
-fn handle_smart_bucket_input(app: &mut PhotocraftApp, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
+fn commit_smart_bucket_stroke(app: &mut PhotocraftApp, pts: &[[f64; 2]], erasing: bool, frame: usize) {
+    let mut seeds: Vec<[i32; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        let s = [p[0].round() as i32, p[1].round() as i32];
+        if seeds.last().copied() != Some(s) {
+            seeds.push(s);
+        }
+    }
+    if seeds.is_empty() {
+        return;
+    }
+    let active_id = app.session.active().and_then(|st| st.active_layer);
+    let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
+    let ac = &app.ui.timeline.anim_color;
+    let apply_multi = ac.bucket_apply_selected && selected_frames.len() > 1;
+    let mut params = json!({
+        "gapRadius": ac.gap_radius,
+        "areaScale": ac.area_scale,
+        "tolerance": ac.tolerance,
+        "fillTinyGaps": ac.fill_tiny_gaps,
+        "paintMode": ac.paint_mode.as_param(),
+        "erase": erasing,
+        "lineSource": ac.line_source.as_param(),
+        "frame": frame
+    });
+    if seeds.len() == 1 {
+        params["x"] = json!(seeds[0][0]);
+        params["y"] = json!(seeds[0][1]);
+    } else {
+        params["seeds"] = json!(seeds);
+    }
+    if apply_multi {
+        params["frames"] = json!(selected_frames);
+    }
+    if ac.line_source == FillLineSource::RefLayer
+        && let Some(lid) = ac.line_layer_id
+    {
+        params["lineLayer"] = json!(lid);
+    }
+    if let Ok(val) = app.run("animation.fill.smart", params)
+        && !apply_multi
+        && val.get("filled").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0
+    {
+        advance_auto_next(app, frame);
+    }
+}
+
+fn handle_smart_bucket_input(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
     let hover = if response.hovered() {
         response.hover_pos().map(|p| {
             let d = xf.to_doc(p);
@@ -622,40 +712,145 @@ fn handle_smart_bucket_input(app: &mut PhotocraftApp, response: &egui::Response,
     };
     app.ui.timeline.anim_color.hover_doc_pos = hover;
 
+    let (primary_down, primary_released, alt_held, latest_pos) = ctx.input(|i| {
+        (
+            i.pointer.button_down(PointerButton::Primary),
+            i.pointer.button_released(PointerButton::Primary),
+            i.modifiers.alt,
+            i.pointer.latest_pos(),
+        )
+    });
+
+    if !app.ui.timeline.anim_color.bucket_dragging
+        && primary_down
+        && (response.is_pointer_button_down_on() || response.drag_started_by(PointerButton::Primary))
+        && let Some(pos) = response.interact_pointer_pos().or(latest_pos)
+    {
+        app.ui.timeline.anim_color.bucket_dragging = true;
+        app.ui.timeline.anim_color.bucket_drag_erasing = alt_held;
+        app.ui.timeline.anim_color.bucket_drag_pts.clear();
+        app.ui.timeline.anim_color.bucket_drag_pts.push(xf.to_doc(pos));
+        ctx.request_repaint();
+        return true;
+    }
+
+    if app.ui.timeline.anim_color.bucket_dragging {
+        if primary_down && !primary_released {
+            if let Some(pos) = response.interact_pointer_pos().or(latest_pos) {
+                let pt = xf.to_doc(pos);
+                let pts = &mut app.ui.timeline.anim_color.bucket_drag_pts;
+                if pts.last().is_none_or(|p| (p[0] - pt[0]).hypot(p[1] - pt[1]) >= 4.0) && pts.len() < 4096 {
+                    pts.push(pt);
+                }
+            }
+            ctx.request_repaint();
+            return true;
+        }
+        app.ui.timeline.anim_color.bucket_dragging = false;
+        let pts = std::mem::take(&mut app.ui.timeline.anim_color.bucket_drag_pts);
+        let erasing = std::mem::take(&mut app.ui.timeline.anim_color.bucket_drag_erasing);
+        commit_smart_bucket_stroke(app, &pts, erasing, frame);
+        return true;
+    }
+
     if response.clicked_by(PointerButton::Primary)
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let ac = &app.ui.timeline.anim_color;
-        let d = xf.to_doc(pos);
-        let mut params = json!({
-            "x": d[0].round() as i32,
-            "y": d[1].round() as i32,
-            "gapRadius": ac.gap_radius,
-            "areaScale": ac.area_scale,
-            "lineSource": ac.line_source.as_param(),
-            "frame": frame
-        });
-        if ac.line_source == FillLineSource::RefLayer
-            && let Some(lid) = ac.line_layer_id
-        {
-            params["lineLayer"] = json!(lid);
-        }
-        if let Ok(val) = app.run("animation.fill.smart", params)
-            && val.get("filled").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0
-        {
-            advance_to_next_drawing_if_enabled(app, frame);
-        }
+        commit_smart_bucket_stroke(app, &[xf.to_doc(pos)], alt_held, frame);
         return true;
     }
     false
 }
 
-fn handle_enclose_input(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
-    app.ui.timeline.anim_color.hover_doc_pos = None;
+fn commit_enclose_polygon(app: &mut PhotocraftApp, pts: Vec<[f64; 2]>, was_erasing: bool, frame: usize) {
+    if pts.len() < 3 {
+        return;
+    }
     let enclose_mode = app.ui.timeline.anim_color.enclose_mode;
-    let erasing = enclose_mode == EncloseSubMode::FreehandErase
-        || (enclose_mode == EncloseSubMode::FreehandFill && ctx.input(|i| i.modifiers.alt));
+    let mode_str = match enclose_mode {
+        EncloseSubMode::FreehandFill if was_erasing => "freehandErase",
+        EncloseSubMode::FreehandFill => "freehandFill",
+        EncloseSubMode::FreehandErase => "freehandErase",
+        EncloseSubMode::EncloseLineart => "lineart",
+    };
+    let active_id = app.session.active().and_then(|st| st.active_layer);
+    let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
+    let ac = &app.ui.timeline.anim_color;
+    let mut params = json!({
+        "points": pts,
+        "mode": mode_str,
+        "paintMode": ac.paint_mode.as_param(),
+        "antiAlias": ac.anti_alias,
+        "erase": was_erasing || enclose_mode == EncloseSubMode::FreehandErase,
+        "gapRadius": ac.gap_radius,
+        "areaScale": ac.area_scale,
+        "fillTinyGaps": ac.fill_tiny_gaps,
+        "lineSource": ac.line_source.as_param(),
+        "frame": frame
+    });
+    if selected_frames.len() > 1 {
+        params["frames"] = json!(selected_frames);
+    }
+    if ac.line_source == FillLineSource::RefLayer
+        && let Some(lid) = ac.line_layer_id
+    {
+        params["lineLayer"] = json!(lid);
+    }
+    if let Ok(val) = app.run("animation.fill.enclose", params) {
+        let filled = val.get("filled").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if enclose_mode == EncloseSubMode::EncloseLineart && filled == 0 {
+            app.ui.status = tl!("Enclose Lineart: no closed pocket found inside lasso.").to_string();
+            app.ui.status_error = false;
+        }
+        if filled > 0 && selected_frames.len() <= 1 {
+            advance_auto_next(app, frame);
+        }
+    }
+}
 
+fn compute_shape_rect(origin: [f64; 2], current: [f64; 2], shift_equal: bool, alt_center: bool) -> [f64; 4] {
+    let mut dx = current[0] - origin[0];
+    let mut dy = current[1] - origin[1];
+    if shift_equal {
+        let side = dx.abs().max(dy.abs());
+        dx = if dx < 0.0 { -side } else { side };
+        dy = if dy < 0.0 { -side } else { side };
+    }
+    if alt_center {
+        let rx = dx.abs();
+        let ry = dy.abs();
+        [origin[0] - rx, origin[1] - ry, origin[0] + rx, origin[1] + ry]
+    } else {
+        let x0 = origin[0].min(origin[0] + dx);
+        let y0 = origin[1].min(origin[1] + dy);
+        let x1 = origin[0].max(origin[0] + dx);
+        let y1 = origin[1].max(origin[1] + dy);
+        [x0, y0, x1, y1]
+    }
+}
+
+fn shape_polygon_points(shape: EncloseShapeTool, r: [f64; 4]) -> Vec<[f64; 2]> {
+    let [x0, y0, x1, y1] = r;
+    match shape {
+        EncloseShapeTool::Rectangle => vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+        EncloseShapeTool::Ellipse => {
+            let cx = (x0 + x1) * 0.5;
+            let cy = (y0 + y1) * 0.5;
+            let rx = (x1 - x0) * 0.5;
+            let ry = (y1 - y0) * 0.5;
+            let steps = 48usize;
+            (0..steps)
+                .map(|i| {
+                    let theta = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                    [cx + rx * theta.cos(), cy + ry * theta.sin()]
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn handle_enclose_freehand(app: &mut PhotocraftApp, response: &egui::Response, xf: &ViewXform, erasing: bool, frame: usize) -> bool {
     if response.dragged_by(PointerButton::Primary)
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -670,48 +865,137 @@ fn handle_enclose_input(app: &mut PhotocraftApp, ctx: &egui::Context, response: 
     if response.drag_stopped() && !app.ui.timeline.anim_color.lasso_pts.is_empty() {
         let pts = std::mem::take(&mut app.ui.timeline.anim_color.lasso_pts);
         let was_erasing = std::mem::take(&mut app.ui.timeline.anim_color.lasso_erasing);
-        if pts.len() >= 3 {
-            let ac = &app.ui.timeline.anim_color;
-            let mode_str = if was_erasing {
-                "freehandErase"
-            } else {
-                match enclose_mode {
-                    EncloseSubMode::FreehandFill => "freehandFill",
-                    EncloseSubMode::FreehandErase => "freehandErase",
-                    EncloseSubMode::EncloseLineart => "lineart",
-                }
-            };
-            let active_id = app.session.active().and_then(|st| st.active_layer);
-            let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
-            let mut params = json!({
-                "points": pts,
-                "mode": mode_str,
-                "gapRadius": ac.gap_radius,
-                "areaScale": ac.area_scale,
-                "fillTinyGaps": ac.fill_tiny_gaps,
-                "lineSource": ac.line_source.as_param(),
-                "frame": frame
-            });
-            if selected_frames.len() > 1 {
-                params["frames"] = json!(selected_frames);
-            }
-            if ac.line_source == FillLineSource::RefLayer
-                && let Some(lid) = ac.line_layer_id
-            {
-                params["lineLayer"] = json!(lid);
-            }
-            if let Ok(val) = app.run("animation.fill.enclose", params)
-                && !was_erasing
-                && enclose_mode != EncloseSubMode::FreehandErase
-                && selected_frames.len() <= 1
-                && val.get("filled").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0
-            {
-                advance_to_next_drawing_if_enabled(app, frame);
+        commit_enclose_polygon(app, pts, was_erasing, frame);
+        return true;
+    }
+    false
+}
+
+fn handle_enclose_polygonal(app: &mut PhotocraftApp, response: &egui::Response, xf: &ViewXform, erasing: bool, frame: usize) -> bool {
+    app.ui.timeline.anim_color.hover_doc_pos = if response.hovered() {
+        response.hover_pos().map(|p| {
+            let d = xf.to_doc(p);
+            [d[0] as f32, d[1] as f32]
+        })
+    } else {
+        None
+    };
+    if response.double_clicked_by(PointerButton::Primary) && app.ui.timeline.anim_color.lasso_pts.len() >= 3 {
+        let pts = std::mem::take(&mut app.ui.timeline.anim_color.lasso_pts);
+        let was_erasing = std::mem::take(&mut app.ui.timeline.anim_color.lasso_erasing);
+        commit_enclose_polygon(app, pts, was_erasing, frame);
+        return true;
+    }
+    if response.clicked_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let pt = xf.to_doc(pos);
+        if app.ui.timeline.anim_color.lasso_pts.len() >= 3
+            && let Some(first) = app.ui.timeline.anim_color.lasso_pts.first()
+            && xf.to_screen(first[0] as f32, first[1] as f32).distance(pos) <= 8.0
+        {
+            let pts = std::mem::take(&mut app.ui.timeline.anim_color.lasso_pts);
+            let was_erasing = std::mem::take(&mut app.ui.timeline.anim_color.lasso_erasing);
+            commit_enclose_polygon(app, pts, was_erasing, frame);
+            return true;
+        }
+        if app.ui.timeline.anim_color.lasso_pts.is_empty() {
+            app.ui.timeline.anim_color.lasso_erasing = erasing;
+        }
+        if app.ui.timeline.anim_color.lasso_pts.len() < 4096 {
+            app.ui.timeline.anim_color.lasso_pts.push(pt);
+        }
+        return true;
+    }
+    false
+}
+
+fn handle_enclose_shape_drag(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    response: &egui::Response,
+    xf: &ViewXform,
+    erasing: bool,
+    frame: usize,
+) -> bool {
+    let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
+    if response.dragged_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let pt = xf.to_doc(pos);
+        let ac = &mut app.ui.timeline.anim_color;
+        if ac.shape_drag_origin.is_none() {
+            ac.shape_drag_origin = Some(pt);
+            ac.lasso_erasing = erasing;
+        }
+        ac.shape_drag_current = Some(pt);
+        ac.shape_shift = shift;
+        ac.shape_alt_center = alt;
+        return true;
+    }
+    if response.drag_stopped() && app.ui.timeline.anim_color.shape_drag_origin.is_some() {
+        let ac = &mut app.ui.timeline.anim_color;
+        let origin = ac.shape_drag_origin.take();
+        let current = ac.shape_drag_current.take();
+        let shift_eq = std::mem::take(&mut ac.shape_shift);
+        let alt_ctr = std::mem::take(&mut ac.shape_alt_center);
+        let was_erasing = std::mem::take(&mut ac.lasso_erasing);
+        let shape = ac.enclose_shape;
+        if let (Some(o), Some(c)) = (origin, current) {
+            let r = compute_shape_rect(o, c, shift_eq, alt_ctr);
+            if (r[2] - r[0]).abs() >= 1.0 && (r[3] - r[1]).abs() >= 1.0 {
+                let pts = shape_polygon_points(shape, r);
+                commit_enclose_polygon(app, pts, was_erasing, frame);
             }
         }
         return true;
     }
     false
+}
+
+fn handle_enclose_input(app: &mut PhotocraftApp, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform, frame: usize) -> bool {
+    let enclose_mode = app.ui.timeline.anim_color.enclose_mode;
+    let shape = app.ui.timeline.anim_color.enclose_shape;
+    if shape != EncloseShapeTool::Polygonal {
+        app.ui.timeline.anim_color.hover_doc_pos = None;
+    }
+    let erasing = enclose_mode == EncloseSubMode::FreehandErase
+        || ((enclose_mode == EncloseSubMode::FreehandFill || enclose_mode == EncloseSubMode::EncloseLineart)
+            && ctx.input(|i| i.modifiers.alt));
+    match shape {
+        EncloseShapeTool::Freehand => handle_enclose_freehand(app, response, xf, erasing, frame),
+        EncloseShapeTool::Polygonal => handle_enclose_polygonal(app, response, xf, erasing, frame),
+        EncloseShapeTool::Rectangle | EncloseShapeTool::Ellipse => handle_enclose_shape_drag(app, ctx, response, xf, erasing, frame),
+    }
+}
+
+pub(crate) fn anim_polygonal_active(app: &PhotocraftApp) -> bool {
+    let ac = &app.ui.timeline.anim_color;
+    ac.mode == AnimColorMode::EncloseFill && ac.enclose_shape == EncloseShapeTool::Polygonal && !ac.lasso_pts.is_empty()
+}
+
+pub(crate) fn anim_polygonal_retract(app: &mut PhotocraftApp) {
+    let ac = &mut app.ui.timeline.anim_color;
+    ac.lasso_pts.pop();
+    if ac.lasso_pts.is_empty() {
+        ac.lasso_erasing = false;
+    }
+}
+
+pub(crate) fn anim_polygonal_cancel(app: &mut PhotocraftApp) {
+    let ac = &mut app.ui.timeline.anim_color;
+    ac.lasso_pts.clear();
+    ac.lasso_erasing = false;
+}
+
+pub(crate) fn anim_polygonal_commit(app: &mut PhotocraftApp) {
+    if app.ui.timeline.anim_color.lasso_pts.len() < 3 {
+        return;
+    }
+    let frame = active_doc_size_or_none(app).map_or(0, |(_, _, f)| f);
+    let pts = std::mem::take(&mut app.ui.timeline.anim_color.lasso_pts);
+    let was_erasing = std::mem::take(&mut app.ui.timeline.anim_color.lasso_erasing);
+    commit_enclose_polygon(app, pts, was_erasing, frame);
 }
 
 struct PreviewBarrierReq {
@@ -902,18 +1186,23 @@ fn handle_color_suite_input(app: &mut PhotocraftApp, ctx: &egui::Context, respon
     if mode == AnimColorMode::Off {
         app.ui.timeline.anim_color.lasso_pts.clear();
         app.ui.timeline.anim_color.lasso_erasing = false;
+        app.ui.timeline.anim_color.bucket_drag_pts.clear();
+        app.ui.timeline.anim_color.bucket_dragging = false;
+        app.ui.timeline.anim_color.shape_drag_origin = None;
+        app.ui.timeline.anim_color.shape_drag_current = None;
         app.ui.timeline.anim_color.hover_doc_pos = None;
         return false;
     }
     let Some((_, _, frame)) = active_doc_size_or_none(app) else {
         return false;
     };
+    sync_auto_next_frame_counter(app, frame);
     if response.hovered() {
         ctx.set_cursor_icon(CursorIcon::Crosshair);
     }
     match mode {
         AnimColorMode::Off => false,
-        AnimColorMode::SmartBucket => handle_smart_bucket_input(app, response, xf, frame),
+        AnimColorMode::SmartBucket => handle_smart_bucket_input(app, ctx, response, xf, frame),
         AnimColorMode::EncloseFill => handle_enclose_input(app, ctx, response, xf, frame),
         AnimColorMode::RangeFill => handle_range_fill_input(app, response, xf, frame),
     }
@@ -992,7 +1281,7 @@ fn resolve_gap_preview_surfaces(
         FillLineSource::AllVisible => doc
             .walk()
             .into_iter()
-            .filter(|(_, _, l)| l.visible && !l.is_group())
+            .filter(|(_, _, l)| l.visible && !l.is_group() && !doc.is_background(l.id))
             .filter_map(|(_, _, l)| layer_surface_at(l, frame))
             .collect(),
         FillLineSource::RefLayer => ref_id
@@ -1144,6 +1433,80 @@ fn paint_range_preview_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf:
     }
 }
 
+fn paint_color_suite_gestures(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, t: &Tokens) {
+    let ac = &app.ui.timeline.anim_color;
+    if ac.mode == AnimColorMode::SmartBucket {
+        if !ac.bucket_drag_pts.is_empty() {
+            let col = if ac.bucket_drag_erasing { t.danger } else { t.accent };
+            let spts: Vec<Pos2> = ac.bucket_drag_pts.iter().map(|p| xf.to_screen(p[0] as f32, p[1] as f32)).collect();
+            if spts.len() >= 2 {
+                painter.add(egui::Shape::line(spts.clone(), Stroke::new(1.5, col)));
+            }
+            for sp in spts {
+                painter.circle_filled(sp, 2.5, col);
+            }
+        }
+        if let Some(hp) = ac.hover_doc_pos
+            && painter.ctx().input(|i| i.modifiers.alt)
+        {
+            let sp = xf.to_screen(hp[0], hp[1]);
+            painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.danger));
+        }
+    }
+    if let (Some(o), Some(c)) = (ac.shape_drag_origin, ac.shape_drag_current) {
+        let col = if ac.lasso_erasing { t.danger } else { t.accent };
+        let r = compute_shape_rect(o, c, ac.shape_shift, ac.shape_alt_center);
+        if ac.enclose_shape == EncloseShapeTool::Rectangle {
+            let p0 = xf.to_screen(r[0] as f32, r[1] as f32);
+            let p1 = xf.to_screen(r[2] as f32, r[3] as f32);
+            painter.rect_stroke(Rect::from_two_pos(p0, p1), 0.0, Stroke::new(1.5, col), egui::StrokeKind::Outside);
+        } else {
+            let mut pts: Vec<Pos2> = shape_polygon_points(EncloseShapeTool::Ellipse, r)
+                .into_iter()
+                .map(|p| xf.to_screen(p[0] as f32, p[1] as f32))
+                .collect();
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+        }
+    }
+    if !ac.lasso_pts.is_empty() {
+        let col = if ac.lasso_erasing { t.danger } else { t.accent };
+        let mut pts: Vec<Pos2> = ac.lasso_pts.iter().map(|p| xf.to_screen(p[0] as f32, p[1] as f32)).collect();
+        if ac.enclose_shape == EncloseShapeTool::Polygonal {
+            if let Some(hp) = ac.hover_doc_pos {
+                pts.push(xf.to_screen(hp[0], hp[1]));
+            }
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+            }
+            for (idx, p) in ac.lasso_pts.iter().enumerate() {
+                let sp = xf.to_screen(p[0] as f32, p[1] as f32);
+                painter.circle_filled(sp, 3.0, col);
+                if idx == 0 && ac.lasso_pts.len() >= 3 {
+                    painter.circle_stroke(sp, 6.0, Stroke::new(1.3, col));
+                }
+            }
+        } else {
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+        }
+    }
+    if let Some((f0, p0)) = ac.range_start {
+        let sp = xf.to_screen(p0[0] as f32, p0[1] as f32);
+        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.accent));
+        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("A:{}", f0 + 1), egui::FontId::monospace(10.0), t.accent_text);
+    }
+    if let Some((f1, p1)) = ac.range_end {
+        let sp = xf.to_screen(p1[0] as f32, p1[1] as f32);
+        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.warning));
+        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("B:{}", f1 + 1), egui::FontId::monospace(10.0), t.warning);
+    }
+}
+
 /// Paints interactive Spacing Arc ruler, Arc Tracker Pins, and Coloring Suite live guides over canvas.
 pub(crate) fn paint_motion_guides(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, doc: &Document, t: &Tokens) {
     paint_gap_preview_overlay(app, painter, xf, doc, t);
@@ -1201,22 +1564,5 @@ pub(crate) fn paint_motion_guides(app: &PhotocraftApp, painter: &egui::Painter, 
         }
     }
 
-    if !app.ui.timeline.anim_color.lasso_pts.is_empty() {
-        let mut pts: Vec<Pos2> = app.ui.timeline.anim_color.lasso_pts.iter().map(|p| xf.to_screen(p[0] as f32, p[1] as f32)).collect();
-        if let Some(&first) = pts.first() {
-            pts.push(first);
-        }
-        let lasso_col = if app.ui.timeline.anim_color.lasso_erasing { t.danger } else { t.accent };
-        painter.add(egui::Shape::line(pts, Stroke::new(1.5, lasso_col)));
-    }
-    if let Some((f0, p0)) = app.ui.timeline.anim_color.range_start {
-        let sp = xf.to_screen(p0[0] as f32, p0[1] as f32);
-        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.accent));
-        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("A:{}", f0 + 1), egui::FontId::monospace(10.0), t.accent_text);
-    }
-    if let Some((f1, p1)) = app.ui.timeline.anim_color.range_end {
-        let sp = xf.to_screen(p1[0] as f32, p1[1] as f32);
-        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.warning));
-        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("B:{}", f1 + 1), egui::FontId::monospace(10.0), t.warning);
-    }
+    paint_color_suite_gestures(app, painter, xf, t);
 }

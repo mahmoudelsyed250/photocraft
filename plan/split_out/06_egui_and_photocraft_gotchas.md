@@ -23,6 +23,7 @@
 5. **Clippy idioms:** Use `.is_multiple_of(n)` instead of `% n == 0`; use `(a..b).contains(&x)` instead of `x >= a && x < b`.  
 6. **Theme tokens:** Pull all UI colors/borders/radii from `theme::Tokens` (`Tokens::get(ctx)`), never hardcoded RGB (except user/track colors).  
 7. **Red line:** Avoid touching `crates/doc` unless explicitly required.
+8. **Rust 1.99 & docking pitfalls:** Use let-chains (`if cond && let Some(x) = opt`) to avoid `clippy::collapsible_if`, audit unused variables/params and distinguish `StripActions` vs `TimelineFrameCollect` before running `clippy`, and always pass `.with_id(next_unique_id)` with `Floating::single(...)`.
 
 ## 3\. Audio, Timeline & Multi-Panel Traps
 
