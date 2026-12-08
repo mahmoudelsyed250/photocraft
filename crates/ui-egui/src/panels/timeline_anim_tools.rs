@@ -51,6 +51,10 @@ fn default_tolerance() -> f32 {
     0.12
 }
 
+fn default_min_area_ratio() -> f32 {
+    0.12
+}
+
 fn default_one() -> u8 {
     1
 }
@@ -169,6 +173,8 @@ pub struct AnimColorUiState {
     pub area_scale: u8,
     #[serde(default = "default_tolerance")]
     pub tolerance: f32,
+    #[serde(default = "default_min_area_ratio")]
+    pub min_area_ratio: f32,
     #[serde(default)]
     pub anti_alias: bool,
     #[serde(default)]
@@ -222,6 +228,10 @@ pub struct AnimColorUiState {
     #[serde(default, skip)]
     pub range_end: Option<(usize, [f64; 2])>,
     #[serde(default, skip)]
+    pub range_waypoints: BTreeMap<usize, [f64; 2]>,
+    #[serde(default, skip)]
+    pub range_waypoint_order: Vec<usize>,
+    #[serde(default, skip)]
     pub range_overrides: BTreeMap<usize, [i32; 2]>,
     #[serde(default, skip)]
     pub range_preview: Option<RangeFillPreview>,
@@ -239,6 +249,7 @@ impl Default for AnimColorUiState {
             gap_radius: default_gap(),
             area_scale: default_expand(),
             tolerance: default_tolerance(),
+            min_area_ratio: default_min_area_ratio(),
             anti_alias: false,
             bucket_apply_selected: false,
             fill_tiny_gaps: true,
@@ -265,6 +276,8 @@ impl Default for AnimColorUiState {
             hover_doc_pos: None,
             range_start: None,
             range_end: None,
+            range_waypoints: BTreeMap::new(),
+            range_waypoint_order: Vec::new(),
             range_overrides: BTreeMap::new(),
             range_preview: None,
         }
@@ -374,6 +387,7 @@ pub(crate) struct AnimToolsCollect {
     pub set_gap_radius: Option<u8>,
     pub set_area_scale: Option<u8>,
     pub set_tolerance: Option<f32>,
+    pub set_min_area_ratio: Option<f32>,
     pub set_anti_alias: Option<bool>,
     pub set_bucket_apply_selected: Option<bool>,
     pub set_fill_tiny_gaps: Option<bool>,
@@ -392,6 +406,8 @@ pub(crate) struct AnimToolsCollect {
     pub preview_range: bool,
     pub commit_range: bool,
     pub clear_range: bool,
+    pub undo_range_waypoint: bool,
+    pub auto_track_dir: Option<&'static str>,
     pub extract_swatches: bool,
     pub set_inspector: Option<CanvasInspectorMode>,
     pub set_inspector_sensitivity: Option<u8>,
@@ -561,30 +577,97 @@ fn color_mode_hint(state: &AnimColorUiState) -> &'static str {
             EncloseSubMode::FreehandErase => "Draw shape to erase interior pixels.",
             EncloseSubMode::EncloseLineart => "Enclose lineart pockets (Alt+Drag: Unpaint Pocket).",
         },
-        AnimColorMode::RangeFill => "Click region at Frame A, scrub to Frame B & click, then Fill.",
+        AnimColorMode::RangeFill => "Click frames for Waypoints (1 pt: Auto-Track, 2+ pts: Preview/Fill Range).",
+    }
+}
+
+pub(crate) fn sync_range_endpoints(ac: &mut AnimColorUiState) {
+    ac.range_start = ac.range_waypoints.first_key_value().map(|(&f, &p)| (f, p));
+    ac.range_end = if ac.range_waypoints.len() >= 2 {
+        ac.range_waypoints.last_key_value().map(|(&f, &p)| (f, p))
+    } else {
+        None
+    };
+}
+
+pub(crate) fn clear_range_state(ac: &mut AnimColorUiState) {
+    ac.range_start = None;
+    ac.range_end = None;
+    ac.range_waypoints.clear();
+    ac.range_waypoint_order.clear();
+    ac.range_overrides.clear();
+    ac.range_preview = None;
+}
+
+fn format_waypoints_summary(wps: &BTreeMap<usize, [f64; 2]>) -> String {
+    let n = wps.len();
+    if n == 0 {
+        return "Points: 0".to_string();
+    }
+    let frames: Vec<String> = wps.keys().map(|f| format!("F{}", f + 1)).collect();
+    if frames.len() <= 4 {
+        format!("Points: {n} ({})", frames.join(" -> "))
+    } else {
+        format!("Points: {n} ({} -> ... -> {})", frames[0], frames[frames.len() - 1])
     }
 }
 
 fn range_fill_controls(ui: &mut egui::Ui, t: &Tokens, state: &AnimColorUiState, out: &mut AnimToolsCollect) {
     ui.separator();
-    let a_txt = state.range_start.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
-    let b_txt = state.range_end.map_or("--".into(), |(f, _)| format!("F{}", f + 1));
-    let ready = state.range_start.is_some() && state.range_end.is_some();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("A: {a_txt}  B: {b_txt}")).monospace().color(t.text_dim));
-        if ui.add_enabled(ready, egui::Button::new(tl!("Preview"))).clicked() {
-            out.preview_range = true;
+    let wp_count = state.range_waypoints.len();
+    let has_any = wp_count > 0 || state.range_start.is_some() || state.range_preview.is_some();
+    let can_track = wp_count >= 1 || state.range_start.is_some();
+    let can_range = wp_count >= 2 || (state.range_start.is_some() && state.range_end.is_some());
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format_waypoints_summary(&state.range_waypoints)).monospace().color(t.text_dim));
+        if ui.add_enabled(wp_count > 0, egui::Button::new(tl!("Undo Pt")).small()).clicked() {
+            out.undo_range_waypoint = true;
         }
-        if ui.add_enabled(ready, egui::Button::new(tl!("Apply Range"))).clicked() {
-            out.stop = true;
-            out.commit_range = true;
-        }
-        if (state.range_start.is_some() || state.range_end.is_some() || state.range_preview.is_some())
-            && ui.small_button(tl!("Clear")).clicked()
-        {
+        if has_any && ui.small_button(tl!("Clear")).clicked() {
             out.clear_range = true;
         }
     });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tl!("Auto-Track:"));
+        if ui
+            .add_enabled(can_track, egui::Button::new(tl!("< Track Back")).small())
+            .on_hover_text(tl!("Auto-track backward from current waypoint"))
+            .clicked()
+        {
+            out.stop = true;
+            out.auto_track_dir = Some("backward");
+        }
+        if ui
+            .add_enabled(can_track, egui::Button::new(tl!("Track Fwd >")).small())
+            .on_hover_text(tl!("Auto-track forward from current waypoint"))
+            .clicked()
+        {
+            out.stop = true;
+            out.auto_track_dir = Some("forward");
+        }
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(can_range, egui::Button::new(tl!("Preview Range"))).clicked() {
+            out.preview_range = true;
+        }
+        if ui.add_enabled(can_range, egui::Button::new(tl!("Fill Range"))).clicked() {
+            out.stop = true;
+            out.commit_range = true;
+        }
+    });
+
+    let mut ratio = state.min_area_ratio.clamp(0.02, 0.50);
+    if ui
+        .add(egui::Slider::new(&mut ratio, 0.02..=0.50).fixed_decimals(2).text(tl!("Size Flex (Min Area)")))
+        .on_hover_text(tl!("Lower values allow matching stronger squash and stretch"))
+        .changed()
+    {
+        out.set_min_area_ratio = Some(ratio);
+    }
+
     if let Some(prev) = &state.range_preview {
         let total = prev.entries.len();
         let matched = prev.entries.values().filter(|e| e.signature.is_some()).count();
@@ -764,7 +847,7 @@ pub(crate) fn color_suite_panel_ui(
         enclose_mode_pills(ui, state.enclose_mode, out);
         enclose_shape_row(ui, state.enclose_shape, out);
     }
-    if state.mode == AnimColorMode::SmartBucket
+    if matches!(state.mode, AnimColorMode::SmartBucket | AnimColorMode::RangeFill)
         || (state.mode == AnimColorMode::EncloseFill && state.enclose_mode != EncloseSubMode::FreehandErase)
     {
         paint_mode_row(ui, state.paint_mode, out);
@@ -792,7 +875,7 @@ pub(crate) fn color_suite_panel_ui(
         }
         if state.mode == AnimColorMode::SmartBucket {
             smart_bucket_options(ui, t, state, selected_frame_count, out);
-        } else if state.mode == AnimColorMode::EncloseFill {
+        } else if matches!(state.mode, AnimColorMode::EncloseFill | AnimColorMode::RangeFill) {
             let mut tiny = state.fill_tiny_gaps;
             if ui.checkbox(&mut tiny, tl!("Fill tiny unfilled corners")).changed() {
                 out.set_fill_tiny_gaps = Some(tiny);
@@ -885,6 +968,24 @@ fn clear_transient_color_gestures(ac: &mut AnimColorUiState) {
     ac.hover_doc_pos = None;
 }
 
+fn undo_last_range_waypoint(ac: &mut AnimColorUiState) {
+    let removed = loop {
+        match ac.range_waypoint_order.pop() {
+            Some(f) => {
+                if ac.range_waypoints.remove(&f).is_some() {
+                    break Some(f);
+                }
+            }
+            None => break ac.range_waypoints.pop_last().map(|(f, _)| f),
+        }
+    };
+    if let Some(f) = removed {
+        ac.range_overrides.remove(&f);
+    }
+    sync_range_endpoints(ac);
+    ac.range_preview = None;
+}
+
 fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     let ac = &mut app.ui.timeline.anim_color;
     if let Some(m) = c.set_color_mode {
@@ -892,10 +993,7 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
         ac.auto_next_counter = 0;
         clear_transient_color_gestures(ac);
         if m != AnimColorMode::RangeFill {
-            ac.range_start = None;
-            ac.range_end = None;
-            ac.range_overrides.clear();
-            ac.range_preview = None;
+            clear_range_state(ac);
         }
     }
     if let Some(em) = c.set_enclose_mode {
@@ -928,6 +1026,10 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     if let Some(tol) = c.set_tolerance {
         ac.tolerance = tol.clamp(0.0, 1.0);
     }
+    if let Some(ratio) = c.set_min_area_ratio {
+        ac.min_area_ratio = ratio.clamp(0.02, 0.50);
+        ac.range_preview = None;
+    }
     if let Some(aa) = c.set_anti_alias {
         ac.anti_alias = aa;
     }
@@ -936,6 +1038,7 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
     }
     if let Some(b) = c.set_fill_tiny_gaps {
         ac.fill_tiny_gaps = b;
+        ac.range_preview = None;
     }
     if let Some(b) = c.set_auto_next {
         ac.auto_next = b;
@@ -967,11 +1070,11 @@ fn apply_color_collect(app: &mut PhotocraftApp, c: &AnimToolsCollect) {
         ac.line_layer_id = lid;
         ac.range_preview = None;
     }
+    if c.undo_range_waypoint {
+        undo_last_range_waypoint(ac);
+    }
     if c.clear_range {
-        ac.range_start = None;
-        ac.range_end = None;
-        ac.range_overrides.clear();
-        ac.range_preview = None;
+        clear_range_state(ac);
     }
 }
 
@@ -1022,10 +1125,16 @@ fn fg_to_srgb_u8(fg: [f32; 4]) -> [u8; 3] {
 
 fn commit_range_fill_action(app: &mut PhotocraftApp) {
     let ac = &app.ui.timeline.anim_color;
-    let Some(((f0, p0), (f1, p1))) = ac.range_start.zip(ac.range_end) else {
+    let wps: Vec<(usize, [f64; 2])> = if ac.range_waypoints.len() >= 2 {
+        ac.range_waypoints.iter().map(|(&f, &p)| (f, p)).collect()
+    } else if let Some(((f0, p0), (f1, p1))) = ac.range_start.zip(ac.range_end) {
+        if f0 <= f1 { vec![(f0, p0), (f1, p1)] } else { vec![(f1, p1), (f0, p0)] }
+    } else {
         return;
     };
-    let ((from, pa), (to, pb)) = if f0 <= f1 { ((f0, p0), (f1, p1)) } else { ((f1, p1), (f0, p0)) };
+    let (from, pa) = wps[0];
+    let (to, pb) = wps[wps.len() - 1];
+    let wp_json: Vec<Value> = wps.iter().map(|&(f, p)| json!({ "frame": f, "x": p[0], "y": p[1] })).collect();
     let overrides: Vec<Value> = ac
         .range_overrides
         .iter()
@@ -1036,6 +1145,10 @@ fn commit_range_fill_action(app: &mut PhotocraftApp) {
         "x0": pa[0], "y0": pa[1],
         "x1": pb[0], "y1": pb[1],
         "fromFrame": from, "toFrame": to,
+        "waypoints": wp_json,
+        "paintMode": ac.paint_mode.as_param(),
+        "minAreaRatio": ac.min_area_ratio.clamp(0.02, 0.50),
+        "fillTinyGaps": ac.fill_tiny_gaps,
         "gapRadius": ac.gap_radius,
         "areaScale": ac.area_scale,
         "lineSource": ac.line_source.as_param()
@@ -1048,13 +1161,63 @@ fn commit_range_fill_action(app: &mut PhotocraftApp) {
     {
         params["lineLayer"] = json!(lid);
     }
-    if let Err(e) = app.run("animation.fill.multiFrame", params) {
-        app.ui.status = e.to_string();
-    } else {
-        app.ui.timeline.anim_color.range_start = None;
-        app.ui.timeline.anim_color.range_end = None;
-        app.ui.timeline.anim_color.range_overrides.clear();
-        app.ui.timeline.anim_color.range_preview = None;
+    match app.run("animation.fill.multiFrame", params) {
+        Err(e) => app.ui.status = e.to_string(),
+        Ok(val) => {
+            if !val.get("pending").and_then(Value::as_bool).unwrap_or(false) {
+                let updated = val.get("updated").and_then(Value::as_u64).unwrap_or(0);
+                app.ui.status = format!("Range Fill: filled {updated} frames");
+                app.ui.status_error = false;
+            }
+            clear_range_state(&mut app.ui.timeline.anim_color);
+        }
+    }
+}
+
+fn run_auto_track_action(app: &mut PhotocraftApp, dir: &str) {
+    let cur_frame = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |tl| tl.current);
+    let ac = &app.ui.timeline.anim_color;
+    let start = ac
+        .range_waypoints
+        .get(&cur_frame)
+        .map(|&p| (cur_frame, p))
+        .or_else(|| ac.range_waypoint_order.last().and_then(|&f| ac.range_waypoints.get(&f).map(|&p| (f, p))))
+        .or_else(|| ac.range_waypoints.iter().next().map(|(&f, &p)| (f, p)))
+        .or(ac.range_start);
+    let Some((from, pt)) = start else {
+        return;
+    };
+    let mut params = json!({
+        "fromFrame": from,
+        "x0": pt[0],
+        "y0": pt[1],
+        "autoTrack": dir,
+        "paintMode": ac.paint_mode.as_param(),
+        "minAreaRatio": ac.min_area_ratio.clamp(0.02, 0.50),
+        "fillTinyGaps": ac.fill_tiny_gaps,
+        "gapRadius": ac.gap_radius,
+        "areaScale": ac.area_scale,
+        "lineSource": ac.line_source.as_param()
+    });
+    if ac.line_source == FillLineSource::RefLayer
+        && let Some(lid) = ac.line_layer_id
+    {
+        params["lineLayer"] = json!(lid);
+    }
+    match app.run("animation.fill.multiFrame", params) {
+        Err(e) => app.ui.status = e.to_string(),
+        Ok(val) => {
+            if !val.get("pending").and_then(Value::as_bool).unwrap_or(false) {
+                let updated = val.get("updated").and_then(Value::as_u64).unwrap_or(0);
+                app.ui.status = if let Some(stopped) = val.get("stoppedAt").and_then(Value::as_u64) {
+                    format!("Range Fill: filled {updated} frames (stopped at F{})", stopped + 1)
+                } else {
+                    format!("Range Fill: filled {updated} frames")
+                };
+                app.ui.status_error = false;
+            }
+            clear_range_state(&mut app.ui.timeline.anim_color);
+        }
     }
 }
 
@@ -1087,6 +1250,9 @@ pub(crate) fn apply_anim_tools_collect(app: &mut PhotocraftApp, c: AnimToolsColl
     }
     if c.pick_replace_dst_fg {
         app.ui.timeline.anim_color.replace_dst = fg_to_srgb_u8(app.session.tools.foreground);
+    }
+    if let Some(dir) = c.auto_track_dir {
+        run_auto_track_action(app, dir);
     }
     if c.preview_range {
         crate::canvas::anim_inspect_overlay::recompute_range_preview(app);

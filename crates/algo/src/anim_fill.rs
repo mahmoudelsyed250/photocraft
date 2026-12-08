@@ -46,6 +46,7 @@ pub struct SmartFillOptions {
     pub area_scale: u32,
     pub line_alpha_threshold: f32,
     pub tolerance: f32,
+    pub min_area_ratio: f32,
 }
 
 impl Default for SmartFillOptions {
@@ -55,6 +56,7 @@ impl Default for SmartFillOptions {
             area_scale: 1,
             line_alpha_threshold: 0.15,
             tolerance: 0.12,
+            min_area_ratio: 0.12,
         }
     }
 }
@@ -69,7 +71,7 @@ pub struct SmartFillResult {
 }
 
 impl SmartFillResult {
-    fn empty(area: Rect) -> Self {
+    pub fn empty(area: Rect) -> Self {
         Self { area, mask: Vec::new(), pixel_count: 0, touched_border: false }
     }
 }
@@ -1081,7 +1083,15 @@ pub fn write_mask_to_surface_opts(target: &mut Surface, area: Rect, mask: &[bool
                 FillPaintMode::Repaint => {
                     let dst = to_rgba(&fmt, slot);
                     if dst[3] > 0.02 {
-                        from_rgba_into(&fmt, [rgba[0], rgba[1], rgba[2], (rgba[3] * dst[3]).clamp(0.0, 1.0)], slot);
+                        let sa = rgba[3].clamp(0.0, 1.0);
+                        let inv = 1.0 - sa;
+                        let out = [
+                            (dst[0] * inv + rgba[0] * sa).clamp(0.0, 1.0),
+                            (dst[1] * inv + rgba[1] * sa).clamp(0.0, 1.0),
+                            (dst[2] * inv + rgba[2] * sa).clamp(0.0, 1.0),
+                            dst[3],
+                        ];
+                        from_rgba_into(&fmt, out, slot);
                         written += 1;
                     }
                 }
@@ -1529,9 +1539,9 @@ fn rect_iou(a: [i32; 4], b: [i32; 4]) -> f32 {
     if union <= 0.0 { 0.0 } else { (inter / union) as f32 }
 }
 
-fn sig_iou_with_indices(prev: &RegionSignature, w: usize, area: Rect, indices: &[usize], cand_area: usize) -> f32 {
+fn sig_iou_with_indices(prev: &RegionSignature, w: usize, area: Rect, indices: &[usize], cand_area: usize) -> (f32, f32) {
     if prev.area == 0 || cand_area == 0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let pw = prev.mask_rect.width() as usize;
     let mut inter = 0usize;
@@ -1547,7 +1557,10 @@ fn sig_iou_with_indices(prev: &RegionSignature, w: usize, area: Rect, indices: &
         }
     }
     let union = prev.area + cand_area - inter;
-    if union == 0 { 0.0 } else { inter as f32 / union as f32 }
+    let min_a = prev.area.min(cand_area);
+    let iou = if union == 0 { 0.0 } else { inter as f32 / union as f32 };
+    let containment = if min_a == 0 { 0.0 } else { inter as f32 / min_a as f32 };
+    (iou, containment)
 }
 
 struct CandRegion {
@@ -1557,33 +1570,54 @@ struct CandRegion {
     score: f32,
 }
 
+#[derive(Clone, Copy)]
+struct CandStats {
+    area: usize,
+    bbox: [i32; 4],
+    centroid: [f32; 2],
+}
+
+struct MatchCtx<'a> {
+    w: usize,
+    h: usize,
+    area: Rect,
+    orig_barrier: &'a [bool],
+    barrier: &'a [bool],
+    prev: &'a RegionSignature,
+    max_dist: f32,
+    min_noise: usize,
+    min_area_ratio: f32,
+}
+
 fn score_candidate_region(
     prev: &RegionSignature,
-    cand_area: usize,
-    cand_bbox: [i32; 4],
-    cand_centroid: [f32; 2],
+    cand: CandStats,
     iou: f32,
+    containment: f32,
     max_dist: f32,
+    min_area_ratio: f32,
 ) -> Option<f32> {
-    let min_a = prev.area.min(cand_area) as f32;
-    let max_a = prev.area.max(cand_area) as f32;
+    let min_ratio = min_area_ratio.clamp(0.02, 0.50);
+    let min_a = prev.area.min(cand.area) as f32;
+    let max_a = prev.area.max(cand.area) as f32;
     let area_ratio = if max_a > 0.0 { min_a / max_a } else { 0.0 };
-    if prev.area >= 32 && area_ratio < 0.12 {
+    if prev.area >= 32 && area_ratio < min_ratio {
         return None;
     }
-    let bbox_iou = rect_iou(prev.bbox, cand_bbox);
-    let dist = (cand_centroid[0] - prev.centroid[0]).hypot(cand_centroid[1] - prev.centroid[1]);
+    let bbox_iou = rect_iou(prev.bbox, cand.bbox);
+    let dist = (cand.centroid[0] - prev.centroid[0]).hypot(cand.centroid[1] - prev.centroid[1]);
     let dist_score = (1.0 - dist / max_dist.max(1.0)).clamp(0.0, 1.0);
     let pw = (prev.bbox[2] - prev.bbox[0] + 1).max(1) as f32;
     let ph = (prev.bbox[3] - prev.bbox[1] + 1).max(1) as f32;
-    let cw = (cand_bbox[2] - cand_bbox[0] + 1).max(1) as f32;
-    let ch = (cand_bbox[3] - cand_bbox[1] + 1).max(1) as f32;
+    let cw = (cand.bbox[2] - cand.bbox[0] + 1).max(1) as f32;
+    let ch = (cand.bbox[3] - cand.bbox[1] + 1).max(1) as f32;
     let p_asp = pw / ph;
     let c_asp = cw / ch;
     let aspect_sim = p_asp.min(c_asp) / p_asp.max(c_asp);
 
     let score = if iou > 0.0 {
-        0.45 * iou + 0.25 * area_ratio + 0.15 * bbox_iou + 0.15 * dist_score
+        let overlap = iou.max(0.50 * containment);
+        0.45 * overlap + 0.25 * area_ratio + 0.15 * bbox_iou + 0.15 * dist_score
     } else {
         (0.45 * area_ratio + 0.35 * dist_score + 0.20 * aspect_sim) * 0.80
     };
@@ -1646,8 +1680,15 @@ fn pick_interior_seed(w: usize, area: Rect, indices: &[usize], centroid: [f32; 2
     best
 }
 
-fn build_compact_signature(area: Rect, indices: &[usize], bbox: [i32; 4], area_scale: usize) -> Option<RegionSignature> {
-    let pad = area_scale as i32;
+fn build_compact_signature_opts(
+    area: Rect,
+    orig_barrier: &[bool],
+    indices: &[usize],
+    bbox: [i32; 4],
+    area_scale: usize,
+    fill_tiny_gaps: bool,
+) -> Option<RegionSignature> {
+    let pad = if fill_tiny_gaps { (area_scale as i32).max(10) } else { area_scale as i32 };
     let rx0 = (bbox[0] - pad).max(area.x0);
     let ry0 = (bbox[1] - pad).max(area.y0);
     let rx1 = (bbox[2] + 1 + pad).min(area.x1);
@@ -1665,6 +1706,15 @@ fn build_compact_signature(area: Rect, indices: &[usize], bbox: [i32; 4], area_s
             mask[sy * sw + sx] = true;
         }
     }
+    if fill_tiny_gaps {
+        let mut sub_barrier = vec![false; sw * sh];
+        for sy in 0..sh {
+            let gy = (sub.y0 + sy as i32 - area.y0) as usize;
+            let gx0 = (sub.x0 - area.x0) as usize;
+            sub_barrier[sy * sw..(sy + 1) * sw].copy_from_slice(&orig_barrier[gy * w + gx0..gy * w + gx0 + sw]);
+        }
+        fill_tiny_adjacent_corners(sw, sh, &sub_barrier, &mut mask);
+    }
     let (scaled, _) = finalize_area_scale(sw, sh, mask, area_scale);
     extract_region_signature(sub, &scaled)
 }
@@ -1672,11 +1722,12 @@ fn build_compact_signature(area: Rect, indices: &[usize], bbox: [i32; 4], area_s
 fn search_roi(area: Rect, prev: &RegionSignature, predicted_seed: [i32; 2]) -> (usize, usize, usize, usize) {
     let prev_w = (prev.bbox[2] - prev.bbox[0] + 1).max(1);
     let prev_h = (prev.bbox[3] - prev.bbox[1] + 1).max(1);
-    let margin = (prev_w.max(prev_h) * 3 / 4).clamp(24, 180);
-    let gx0 = (prev.bbox[0] - margin).min(predicted_seed[0] - 24).max(area.x0);
-    let gy0 = (prev.bbox[1] - margin).min(predicted_seed[1] - 24).max(area.y0);
-    let gx1 = (prev.bbox[2] + margin).max(predicted_seed[0] + 24).min(area.x1 - 1);
-    let gy1 = (prev.bbox[3] + margin).max(predicted_seed[1] + 24).min(area.y1 - 1);
+    let prev_dim = prev_w.max(prev_h) as f32;
+    let margin = (prev_dim * 0.65).clamp(40.0, 240.0).round() as i32;
+    let gx0 = (prev.bbox[0] - margin).min(predicted_seed[0] - 40).max(area.x0);
+    let gy0 = (prev.bbox[1] - margin).min(predicted_seed[1] - 40).max(area.y0);
+    let gx1 = (prev.bbox[2] + margin).max(predicted_seed[0] + 40).min(area.x1 - 1);
+    let gy1 = (prev.bbox[3] + margin).max(predicted_seed[1] + 40).min(area.y1 - 1);
     (
         (gx0 - area.x0) as usize,
         (gy0 - area.y0) as usize,
@@ -1685,13 +1736,71 @@ fn search_roi(area: Rect, prev: &RegionSignature, predicted_seed: [i32; 2]) -> (
     )
 }
 
-/// Matches the region most consistent with `prev` (Area + BBox + IoU) inside a precomputed barrier.
-pub fn match_region_in_barrier(
+fn eval_candidate_start(mc: &MatchCtx<'_>, start: usize, visited: &mut [bool], q: &mut VecDeque<usize>) -> (Option<CandRegion>, bool) {
+    if mc.barrier[start] || visited[start] {
+        return (None, false);
+    }
+    let (comp, touched_border, bbox, centroid) = flood_component_at(mc.w, mc.h, mc.area, mc.barrier, visited, start, q);
+    if touched_border {
+        return (None, true);
+    }
+    if comp.len() < mc.min_noise {
+        return (None, false);
+    }
+    let (iou, containment) = sig_iou_with_indices(mc.prev, mc.w, mc.area, &comp, comp.len());
+    let cand = CandStats { area: comp.len(), bbox, centroid };
+    let Some(score) = score_candidate_region(mc.prev, cand, iou, containment, mc.max_dist, mc.min_area_ratio) else {
+        return (None, false);
+    };
+    let seed = pick_interior_seed(mc.w, mc.area, &comp, centroid);
+    (Some(CandRegion { indices: comp, bbox, seed, score }), false)
+}
+
+fn find_best_spiral_seed(
+    mc: &MatchCtx<'_>,
+    predicted_seed: [i32; 2],
+    visited: &mut [bool],
+    q: &mut VecDeque<usize>,
+    best: &mut Option<CandRegion>,
+) -> bool {
+    let mut any_leaked = false;
+    for r in 1..=6i32 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let px = predicted_seed[0] + dx;
+                let py = predicted_seed[1] + dy;
+                if !mc.area.contains(px, py) {
+                    continue;
+                }
+                let idx = ((py - mc.area.y0) as usize) * mc.w + ((px - mc.area.x0) as usize);
+                if mc.orig_barrier[idx] || mc.barrier[idx] || visited[idx] {
+                    continue;
+                }
+                let (cand, leaked) = eval_candidate_start(mc, idx, visited, q);
+                any_leaked |= leaked;
+                if let Some(c) = cand
+                    && best.as_ref().is_none_or(|b| c.score > b.score)
+                {
+                    *best = Some(c);
+                }
+            }
+        }
+    }
+    best.is_none() && any_leaked
+}
+
+/// Matches the region most consistent with `prev` (Area + BBox + IoU) inside a precomputed barrier,
+/// with Spiral Snap fallback when `predicted_seed` lands on a lineart stroke and optional corner cleanup.
+pub fn match_region_in_barrier_opts(
     orig_barrier: &[bool],
     area: Rect,
     prev: &RegionSignature,
     predicted_seed: [i32; 2],
     opts: SmartFillOptions,
+    fill_tiny_gaps: bool,
 ) -> RegionMatchResult {
     let empty = RegionMatchResult { seed: None, signature: None, full_mask: Vec::new(), score: 0.0, touched_border: false, matched: false };
     let Some((w, h)) = check_area(area) else {
@@ -1706,52 +1815,43 @@ pub fn match_region_in_barrier(
     let (rx0, ry0, rx1, ry1) = search_roi(area, prev, predicted_seed);
     let max_dist = ((rx1 - rx0 + 1) as f32).hypot((ry1 - ry0 + 1) as f32).max(32.0);
     let min_noise = if prev.area < 16 { 1 } else { 4 };
+    let mc = MatchCtx { w, h, area, orig_barrier, barrier: &barrier, prev, max_dist, min_noise, min_area_ratio: opts.min_area_ratio };
 
     let mut visited = vec![false; w * h];
     let mut q = VecDeque::new();
     let mut best: Option<CandRegion> = None;
     let mut seed_leaked = false;
 
-    let mut try_start = |start: usize, is_pred: bool| {
-        if barrier[start] || visited[start] {
-            return;
-        }
-        let (comp, touched_border, bbox, centroid) = flood_component_at(w, h, area, &barrier, &mut visited, start, &mut q);
-        if touched_border {
-            if is_pred {
-                seed_leaked = true;
-            }
-            return;
-        }
-        if comp.len() < min_noise {
-            return;
-        }
-        let iou = sig_iou_with_indices(prev, w, area, &comp, comp.len());
-        let Some(score) = score_candidate_region(prev, comp.len(), bbox, centroid, iou, max_dist) else {
-            return;
-        };
-        if best.as_ref().is_none_or(|b| score > b.score) {
-            let seed = pick_interior_seed(w, area, &comp, centroid);
-            best = Some(CandRegion { indices: comp, bbox, seed, score });
-        }
-    };
-
     if area.contains(predicted_seed[0], predicted_seed[1]) {
         let sx = (predicted_seed[0] - area.x0) as usize;
         let sy = (predicted_seed[1] - area.y0) as usize;
-        try_start(sy * w + sx, true);
+        let seed_idx = sy * w + sx;
+        if orig_barrier[seed_idx] || barrier[seed_idx] {
+            seed_leaked = find_best_spiral_seed(&mc, predicted_seed, &mut visited, &mut q, &mut best);
+        } else {
+            let (cand, leaked) = eval_candidate_start(&mc, seed_idx, &mut visited, &mut q);
+            seed_leaked = leaked;
+            if let Some(c) = cand {
+                best = Some(c);
+            }
+        }
     }
     for y in ry0..=ry1 {
         let row = y * w;
         for x in rx0..=rx1 {
-            try_start(row + x, false);
+            let (cand, _) = eval_candidate_start(&mc, row + x, &mut visited, &mut q);
+            if let Some(c) = cand
+                && best.as_ref().is_none_or(|b| c.score > b.score)
+            {
+                best = Some(c);
+            }
         }
     }
 
     let Some(win) = best else {
         return RegionMatchResult { touched_border: seed_leaked, ..empty };
     };
-    let sig = build_compact_signature(area, &win.indices, win.bbox, area_scale);
+    let sig = build_compact_signature_opts(area, orig_barrier, &win.indices, win.bbox, area_scale, fill_tiny_gaps);
     RegionMatchResult {
         seed: Some(win.seed),
         signature: sig,
@@ -1760,6 +1860,17 @@ pub fn match_region_in_barrier(
         touched_border: false,
         matched: true,
     }
+}
+
+/// Matches the region most consistent with `prev` (Area + BBox + IoU) inside a precomputed barrier.
+pub fn match_region_in_barrier(
+    orig_barrier: &[bool],
+    area: Rect,
+    prev: &RegionSignature,
+    predicted_seed: [i32; 2],
+    opts: SmartFillOptions,
+) -> RegionMatchResult {
+    match_region_in_barrier_opts(orig_barrier, area, prev, predicted_seed, opts, false)
 }
 
 #[cfg(test)]
@@ -1984,6 +2095,73 @@ mod tests {
         assert!(px[3] < 0.01, "Repaint must leave transparent pixels empty");
         s2.read_pixel(3, 3, &mut px);
         assert!(px[1] > 0.8 && (px[3] - 0.5).abs() < 0.03, "Repaint must recolor existing pixels and preserve alpha");
+
+        let mut s3 = Surface::new(PixelFormat::RGBA8);
+        for y in 2..=5 {
+            for x in 2..=5 {
+                s3.write_pixel(x, y, &[0.2, 0.4, 0.8, 1.0]);
+            }
+        }
+        let shade = [1.0, 0.0, 0.0, 0.5];
+        write_mask_to_surface_opts(&mut s3, area, &mask, shade, FillPaintMode::Repaint);
+        s3.read_pixel(0, 0, &mut px);
+        assert!(px[3] < 0.01, "Semi-transparent Repaint must leave transparent pixels empty");
+        s3.read_pixel(3, 3, &mut px);
+        assert!((px[0] - 0.6).abs() < 0.03 && (px[1] - 0.2).abs() < 0.03 && (px[2] - 0.4).abs() < 0.03, "Repaint alpha=0.5 must blend RGB cleanly");
+        assert!((px[3] - 1.0).abs() < 0.03, "Repaint alpha=0.5 over alpha=1.0 must preserve dst alpha=1.0");
+    }
+
+    #[test]
+    fn spiral_snap_and_min_area_ratio_squash_match() {
+        let area = Rect::new(0, 0, 32, 32);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        let mut s0 = Surface::new(PixelFormat::RGBA8);
+        let mut s1 = Surface::new(PixelFormat::RGBA8);
+        for x in 4..=25 {
+            s0.write_pixel(x, 4, &black);
+            s0.write_pixel(x, 25, &black);
+            s1.write_pixel(x, 4, &black);
+            s1.write_pixel(x, 25, &black);
+        }
+        for y in 4..=25 {
+            s0.write_pixel(4, y, &black);
+            s0.write_pixel(25, y, &black);
+            s1.write_pixel(4, y, &black);
+            s1.write_pixel(25, y, &black);
+        }
+        // Place a 1px horizontal line across y=14 on frame 1 so predicted_seed=[14,14] hits the barrier directly.
+        for x in 5..=17 {
+            s1.write_pixel(x, 14, &black);
+        }
+        let target = Surface::new(PixelFormat::RGBA8);
+        let opts = SmartFillOptions { gap_radius: 0, area_scale: 0, ..Default::default() };
+        let m0 = smart_bucket_mask(Some(&s0), &target, area, 14, 14, opts);
+        let sig0 = extract_region_signature(area, &m0.mask).unwrap();
+        let barrier1 = combined_line_barrier(&[&s1], area, opts.line_alpha_threshold);
+        assert!(barrier1[14 * 32 + 14], "predicted_seed must lie directly on barrier line");
+        let snapped = match_region_in_barrier(&barrier1, area, &sig0, [14, 14], opts);
+        assert!(snapped.matched, "Spiral Snap must recover when predicted_seed hits a barrier line");
+        let seed_snapped = snapped.seed.unwrap();
+        assert!(!barrier1[(seed_snapped[1] as usize) * 32 + (seed_snapped[0] as usize)]);
+        assert!(snapped.signature.is_some());
+
+        // Squash test: 20x20 interior (area=400) -> 5x5 interior (area=25, ratio=6.25%).
+        let mut s_small = Surface::new(PixelFormat::RGBA8);
+        for x in 11..=17 {
+            s_small.write_pixel(x, 11, &black);
+            s_small.write_pixel(x, 17, &black);
+        }
+        for y in 11..=17 {
+            s_small.write_pixel(11, y, &black);
+            s_small.write_pixel(17, y, &black);
+        }
+        let b_small = combined_line_barrier(&[&s_small], area, opts.line_alpha_threshold);
+        let strict = match_region_in_barrier(&b_small, area, &sig0, [14, 14], opts);
+        assert!(!strict.matched, "default min_area_ratio=0.12 must reject 6.25% squash");
+        let flex_opts = SmartFillOptions { min_area_ratio: 0.04, ..opts };
+        let flex = match_region_in_barrier(&b_small, area, &sig0, [14, 14], flex_opts);
+        assert!(flex.matched, "min_area_ratio=0.04 must match 6.25% squashed region");
+        assert_eq!(flex.signature.unwrap().area, 25);
     }
 
     #[test]

@@ -690,6 +690,9 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
         JobOutcome::Done(ref result) if matches!(e.command.as_str(), "animation.layer.importSequence" | "animation.cel.importSequence") => {
             finish_sequence_import(app, result, e.label);
         }
+        JobOutcome::Done(ref result) if matches!(e.command.as_str(), "animation.fill.multiFrame" | "animation.fill.enclose" | "animation.fill.smart") => {
+            finish_anim_fill_job(app, &e.command, result, e.label);
+        }
         JobOutcome::Done(_) if cancelled_batch => {
             app.ui.status = crate::i18n::fmt(tl!("Canceled {label}"), &[("label", &e.label)]);
             app.ui.status_error = false;
@@ -733,6 +736,29 @@ fn finish_sequence_import(app: &mut PhotocraftApp, result: &Value, label: String
         app.ui.status = label;
         app.ui.status_error = false;
     }
+}
+
+fn finish_anim_fill_job(app: &mut PhotocraftApp, cmd: &str, result: &Value, label: String) {
+    app.sync_views();
+    crate::timeline_ui::sync_timeline_selection_from_app(app);
+    let msg = if cmd == "animation.fill.multiFrame" {
+        let updated = result.get("updated").and_then(Value::as_u64).unwrap_or(0);
+        let leaked = result.get("leakedSkipped").and_then(Value::as_u64).unwrap_or(0);
+        let unmatched = result.get("unmatched").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(stopped) = result.get("stoppedAt").and_then(Value::as_u64) {
+            format!("Range Fill: filled {updated} frames (stopped at F{})", stopped + 1)
+        } else if leaked > 0 || unmatched > 0 {
+            format!("Range Fill: filled {updated} frames ({leaked} leaked, {unmatched} unmatched)")
+        } else {
+            format!("Range Fill: filled {updated} frames")
+        }
+    } else {
+        let updated_cels = result.get("updatedCels").and_then(Value::as_u64).unwrap_or(0);
+        let filled = result.get("filled").and_then(Value::as_u64).unwrap_or(0);
+        format!("{label}: updated {updated_cels} cels ({filled} px)")
+    };
+    app.ui.status = msg;
+    app.ui.status_error = false;
 }
 
 /// What [`crate::PhotocraftApp::open_bytes`] does after decoding, for a background open's result

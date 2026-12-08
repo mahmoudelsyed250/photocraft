@@ -24,6 +24,7 @@
 6. **Theme tokens:** Pull all UI colors/borders/radii from `theme::Tokens` (`Tokens::get(ctx)`), never hardcoded RGB (except user/track colors).  
 7. **Red line:** Avoid touching `crates/doc` unless explicitly required.
 8. **Rust 1.99 & docking pitfalls:** Use let-chains (`if cond && let Some(x) = opt`) to avoid `clippy::collapsible_if`, audit unused variables/params and distinguish `StripActions` vs `TimelineFrameCollect` before running `clippy`, and always pass `.with_id(next_unique_id)` with `Floating::single(...)`.
+9. **Rust 1.99 Clippy idioms & `jobs::run` closures:** Use `.clamp(lo, hi)` (not `.max(lo).min(hi)`), `map.contains_key(&k)` (not `.get(&k).is_some()`), group >7 params or complex return tuples into structs (`type_complexity` / `too_many_arguments`), and clone non-`Copy` structs before moving into both `work` and `apply` closures of `jobs::run`.
 
 ## 3\. Audio, Timeline & Multi-Panel Traps
 

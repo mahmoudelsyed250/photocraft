@@ -3,26 +3,27 @@
 //! `CelId`s in one Undo step, and dominant Character Color Swatch extraction.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use photocraft_algo::anim_fill::{
     FillPaintMode, MAX_AREA_SCALE, MAX_GAP_RADIUS, RegionSignature, SmartFillOptions, SmartFillResult, combined_line_barrier,
-    enclose_and_fill_mask_from_surfaces, extract_dominant_swatches, extract_region_signature, match_region_in_barrier, polygon_alpha_mask,
-    same_color_barrier, smart_bucket_mask_with_barrier, smart_bucket_masks_with_barrier, write_alpha_mask_to_surface_opts, write_mask_to_surface,
-    write_mask_to_surface_opts, write_signature_to_surface,
+    enclose_and_fill_mask_from_surfaces, extract_dominant_swatches, extract_region_signature, match_region_in_barrier_opts, polygon_alpha_mask,
+    same_color_barrier, smart_bucket_masks_with_barrier, write_alpha_mask_to_surface_opts, write_mask_to_surface_opts,
 };
-use photocraft_doc::{CelId, Document, LayerId};
+use photocraft_doc::{Cel, CelId, Document, LayerId};
 use photocraft_geom::Rect;
 use photocraft_raster::{Surface, to_rgba};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::adjust_cmds::replace_color_range::DirectLabReplacer;
-
 use crate::commands::{CommandSpec, parse_hex};
+use crate::jobs::JobCtx;
 use crate::{EngineError, Result, Session};
 
 const MAX_MULTI_FILL_FRAMES: usize = 500;
 const MAX_LASSO_POINTS: usize = 16_384;
+const BG_MULTI_FRAME_THRESHOLD: usize = 12;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -150,6 +151,34 @@ fn opt_tolerance(cmd: &str, p: &Value, default: f32) -> Result<f32> {
         .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
         .map(|x| x as f32)
         .ok_or_else(|| bad(cmd, "`tolerance` must be a finite number in 0.0..=1.0"))
+}
+
+fn opt_min_area_ratio(cmd: &str, p: &Value, default: f32) -> Result<f32> {
+    let Some(v) = p.get("minAreaRatio").filter(|v| !v.is_null()) else {
+        return Ok(default);
+    };
+    v.as_f64()
+        .filter(|x| x.is_finite() && (0.02..=0.50).contains(x))
+        .map(|x| x as f32)
+        .ok_or_else(|| bad(cmd, "`minAreaRatio` must be a finite number in 0.02..=0.50"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoTrackDir {
+    Forward,
+    Backward,
+}
+
+fn opt_auto_track(cmd: &str, p: &Value) -> Result<Option<AutoTrackDir>> {
+    let Some(v) = p.get("autoTrack").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let s = v.as_str().ok_or_else(|| bad(cmd, "`autoTrack` must be \"forward\" or \"backward\""))?;
+    match s {
+        "forward" => Ok(Some(AutoTrackDir::Forward)),
+        "backward" => Ok(Some(AutoTrackDir::Backward)),
+        _ => Err(bad(cmd, format!("invalid `autoTrack`: `{s}`"))),
+    }
 }
 
 fn parse_smart_seeds(cmd: &str, p: &Value) -> Result<(Vec<[i32; 2]>, bool)> {
@@ -339,6 +368,7 @@ fn check_unlocked_target(cmd: &str, doc: &Document, id: LayerId) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct SmartFillParams {
     seeds: Vec<[i32; 2]>,
     had_seeds_array: bool,
@@ -349,6 +379,70 @@ struct SmartFillParams {
     paint_mode: FillPaintMode,
     erase: bool,
     write_rgba: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+enum MultiCelTarget {
+    Existing { rep_frame: usize },
+    Empty { frame: usize },
+}
+
+impl MultiCelTarget {
+    fn frame(self) -> usize {
+        match self {
+            Self::Existing { rep_frame } => rep_frame,
+            Self::Empty { frame } => frame,
+        }
+    }
+}
+
+fn collect_multi_targets(
+    cmd: &str,
+    doc: &Document,
+    id: LayerId,
+    selected_frames: &BTreeSet<usize>,
+    include_empty: bool,
+) -> Result<Vec<MultiCelTarget>> {
+    let layer = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let v = layer.video.as_ref().ok_or_else(|| bad(cmd, "active layer has no animation frames"))?;
+    let v_len = v.len();
+    if let Some(&bad_f) = selected_frames.iter().find(|&&f| f >= v_len) {
+        return Err(bad(cmd, format!("frame {bad_f} exceeds layer length {v_len}")));
+    }
+    let mut seen_cels = BTreeSet::new();
+    let mut targets = Vec::with_capacity(selected_frames.len());
+    for &f in selected_frames {
+        let cid = v.cel_at(f).unwrap_or(CelId::EMPTY);
+        if cid.is_empty() {
+            if include_empty {
+                targets.push(MultiCelTarget::Empty { frame: f });
+            }
+        } else if seen_cels.insert(cid) {
+            targets.push(MultiCelTarget::Existing { rep_frame: f });
+        }
+    }
+    Ok(targets)
+}
+
+fn filter_seeds_by_paint_mode(cur_surf: &Surface, seeds: Vec<[i32; 2]>, paint_mode: FillPaintMode, erase: bool) -> Vec<[i32; 2]> {
+    if erase || paint_mode == FillPaintMode::Normal {
+        return seeds;
+    }
+    let fmt = cur_surf.format();
+    let ch = fmt.channels().clamp(1, 8);
+    let mut buf = [0.0f32; 8];
+    seeds
+        .into_iter()
+        .filter(|&[sx, sy]| {
+            cur_surf.read_pixel(sx, sy, &mut buf[..ch]);
+            let dst_alpha = to_rgba(&fmt, &buf[..ch])[3];
+            match paint_mode {
+                FillPaintMode::Normal => true,
+                FillPaintMode::Behind => dst_alpha <= 0.02,
+                FillPaintMode::Repaint => dst_alpha > 0.02,
+            }
+        })
+        .collect()
 }
 
 fn seed_color_groups(cur_surf: &Surface, seeds: &[[i32; 2]], tol: f32) -> Vec<Vec<[i32; 2]>> {
@@ -412,23 +506,27 @@ fn compute_smart_mask_at(cmd: &str, doc: &Document, id: LayerId, frame: usize, s
         return Err(bad(cmd, "seed point is outside canvas bounds"));
     }
     let cur_surf = surface_of_layer_at(doc, id, frame).ok_or_else(|| bad(cmd, "active layer has no raster surface"))?;
+    let filtered = filter_seeds_by_paint_mode(&cur_surf, in_bounds, sp.paint_mode, sp.erase);
+    if filtered.is_empty() {
+        return Ok((cur_surf, SmartFillResult::empty(bounds)));
+    }
     let res = match sp.line_source {
         LineSource::Ref => {
             let lid = sp.req_line.ok_or_else(|| bad(cmd, "no reference layer selected for `lineSource=\"ref\"`"))?;
             let surf = surface_of_layer_at(doc, lid, frame).ok_or_else(|| bad(cmd, "reference layer has no raster surface"))?;
             let barrier = combined_line_barrier(&[&surf], bounds, sp.opts.line_alpha_threshold);
-            smart_bucket_masks_with_barrier(&barrier, bounds, &in_bounds, sp.opts, sp.fill_tiny)
+            smart_bucket_masks_with_barrier(&barrier, bounds, &filtered, sp.opts, sp.fill_tiny)
         }
         LineSource::Auto => {
             let line_id = sp.req_line.or_else(|| auto_line_layer_id(doc, id)).filter(|lid| *lid != id);
             if let Some(surf) = line_id.and_then(|lid| surface_of_layer_at(doc, lid, frame)) {
                 let barrier = combined_line_barrier(&[&surf], bounds, sp.opts.line_alpha_threshold);
-                smart_bucket_masks_with_barrier(&barrier, bounds, &in_bounds, sp.opts, sp.fill_tiny)
+                smart_bucket_masks_with_barrier(&barrier, bounds, &filtered, sp.opts, sp.fill_tiny)
             } else {
-                smart_color_groups_fill(&cur_surf, bounds, &in_bounds, None, sp.opts, sp.fill_tiny)
+                smart_color_groups_fill(&cur_surf, bounds, &filtered, None, sp.opts, sp.fill_tiny)
             }
         }
-        LineSource::Current => smart_color_groups_fill(&cur_surf, bounds, &in_bounds, None, sp.opts, sp.fill_tiny),
+        LineSource::Current => smart_color_groups_fill(&cur_surf, bounds, &filtered, None, sp.opts, sp.fill_tiny),
         LineSource::AllVisible => {
             let other_surfs = all_visible_surfaces_at(doc, frame, Some(id));
             let extra = if other_surfs.is_empty() {
@@ -437,10 +535,94 @@ fn compute_smart_mask_at(cmd: &str, doc: &Document, id: LayerId, frame: usize, s
                 let refs: Vec<&Surface> = other_surfs.iter().collect();
                 Some(combined_line_barrier(&refs, bounds, sp.opts.line_alpha_threshold))
             };
-            smart_color_groups_fill(&cur_surf, bounds, &in_bounds, extra.as_deref(), sp.opts, sp.fill_tiny)
+            smart_color_groups_fill(&cur_surf, bounds, &filtered, extra.as_deref(), sp.opts, sp.fill_tiny)
         }
     };
     Ok((cur_surf, res))
+}
+
+fn compute_smart_multi_results(
+    cmd: &str,
+    doc: &Document,
+    id: LayerId,
+    targets: &[MultiCelTarget],
+    sp: &SmartFillParams,
+    ctx: Option<&JobCtx>,
+) -> Result<Vec<(MultiCelTarget, SmartFillResult)>> {
+    let total = targets.len().max(1);
+    let done = AtomicUsize::new(0);
+    targets
+        .par_iter()
+        .map(|&target| {
+            if let Some(c) = ctx {
+                c.check()?;
+            }
+            let (_, res) = compute_smart_mask_at(cmd, doc, id, target.frame(), sp)?;
+            if let Some(c) = ctx {
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                c.progress(n as f32 / total as f32, &format!("Smart Fill {n} / {total}..."));
+            }
+            Ok((target, res))
+        })
+        .collect()
+}
+
+fn apply_smart_multi_results(
+    doc: &mut Document,
+    id: LayerId,
+    selected_frames: &BTreeSet<usize>,
+    results: Vec<(MultiCelTarget, SmartFillResult)>,
+    sp: &SmartFillParams,
+) -> Value {
+    let fmt = doc.pixel_format();
+    let effective_mode = if sp.erase { FillPaintMode::Normal } else { sp.paint_mode };
+    let mut total_written = 0usize;
+    let mut updated_cels = 0usize;
+    let mut any_border = false;
+    if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
+        let _ = crate::video_cmds::unlink_selected_cels(v, selected_frames, false, fmt);
+        for (target, res) in results {
+            any_border |= res.touched_border;
+            if res.pixel_count == 0 {
+                continue;
+            }
+            match target {
+                MultiCelTarget::Existing { rep_frame } => {
+                    if let Some(cid) = v.cel_at(rep_frame).filter(|c| !c.is_empty())
+                        && let Some(cel) = v.cel_mut(cid)
+                    {
+                        let written = write_mask_to_surface_opts(&mut cel.surface, res.area, &res.mask, sp.write_rgba, effective_mode);
+                        if written > 0 {
+                            total_written += written;
+                            updated_cels += 1;
+                        }
+                    }
+                }
+                MultiCelTarget::Empty { frame } => {
+                    let mut filled_surf = Surface::new(fmt);
+                    let written = write_mask_to_surface_opts(&mut filled_surf, res.area, &res.mask, sp.write_rgba, effective_mode);
+                    if written > 0 {
+                        let new_cid = v.push_cel(Cel::from_surface(filled_surf));
+                        if let Some(slot) = v.exposure.get_mut(frame) {
+                            *slot = new_cid;
+                        }
+                        total_written += written;
+                        updated_cels += 1;
+                    }
+                }
+            }
+        }
+        if updated_cels > 0 {
+            v.touch();
+        }
+    }
+    crate::video_cmds::sync(doc);
+    json!({
+        "filled": total_written,
+        "updatedCels": updated_cels,
+        "frames": selected_frames.len(),
+        "touchedBorder": any_border
+    })
 }
 
 fn smart_multi_frames(
@@ -450,60 +632,13 @@ fn smart_multi_frames(
     selected_frames: &BTreeSet<usize>,
     sp: &SmartFillParams,
 ) -> Result<Value> {
-    let fmt = doc.pixel_format();
-    let rep_frames = {
-        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-        let v = layer.video.as_mut().ok_or_else(|| bad(cmd, "active layer has no animation frames"))?;
-        let v_len = v.len();
-        if let Some(&bad_f) = selected_frames.iter().find(|&&f| f >= v_len) {
-            return Err(bad(cmd, format!("frame {bad_f} exceeds layer length {v_len}")));
-        }
-        let target_cels = crate::video_cmds::unlink_selected_cels(v, selected_frames, false, fmt);
-        let mut reps = Vec::with_capacity(target_cels.len());
-        for cid in target_cels {
-            let rep = selected_frames.iter().copied().find(|&f| v.cel_at(f) == Some(cid)).unwrap_or(0);
-            reps.push((cid, rep));
-        }
-        reps
-    };
-    if rep_frames.is_empty() {
+    let targets = collect_multi_targets(cmd, doc, id, selected_frames, !sp.erase)?;
+    if targets.is_empty() {
         crate::video_cmds::sync(doc);
         return Ok(json!({ "filled": 0, "updatedCels": 0, "frames": selected_frames.len(), "touchedBorder": false }));
     }
-    let cel_results: Vec<(CelId, SmartFillResult)> = rep_frames
-        .par_iter()
-        .map(|&(cid, rep)| compute_smart_mask_at(cmd, &*doc, id, rep, sp).map(|(_, res)| (cid, res)))
-        .collect::<Result<Vec<_>>>()?;
-
-    let effective_mode = if sp.erase { FillPaintMode::Normal } else { sp.paint_mode };
-    let mut total_written = 0usize;
-    let mut updated_cels = 0usize;
-    let mut any_border = false;
-    if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
-        for (cid, res) in cel_results {
-            any_border |= res.touched_border;
-            if res.pixel_count == 0 {
-                continue;
-            }
-            if let Some(cel) = v.cel_mut(cid) {
-                let written = write_mask_to_surface_opts(&mut cel.surface, res.area, &res.mask, sp.write_rgba, effective_mode);
-                if written > 0 {
-                    total_written += written;
-                    updated_cels += 1;
-                }
-            }
-        }
-        if updated_cels > 0 {
-            v.touch();
-        }
-    }
-    crate::video_cmds::sync(doc);
-    Ok(json!({
-        "filled": total_written,
-        "updatedCels": updated_cels,
-        "frames": selected_frames.len(),
-        "touchedBorder": any_border
-    }))
+    let results = compute_smart_multi_results(cmd, doc, id, &targets, sp, None)?;
+    Ok(apply_smart_multi_results(doc, id, selected_frames, results, sp))
 }
 
 fn smart_single_frame(cmd: &str, doc: &mut Document, id: LayerId, frame: usize, sp: &SmartFillParams) -> Result<Value> {
@@ -554,6 +689,31 @@ fn smart_fill(s: &mut Session, p: &Value) -> Result<Value> {
         write_rgba: if erase { [0.0, 0.0, 0.0, 0.0] } else { rgba },
     };
     let label = if erase { "Smart Unpaint Pocket" } else { "Smart Animator Fill" };
+
+    if let Some(frames) = req_frames.as_ref().filter(|f| f.len() >= BG_MULTI_FRAME_THRESHOLD) {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let id = st.active_layer.ok_or(EngineError::NoDocument)?;
+        if st.doc.layer(id).is_some_and(|l| l.video.is_some()) {
+            check_unlocked_target(CMD, &st.doc, id)?;
+            let mut work_doc = (*st.doc).clone();
+            crate::video_cmds::store(&mut work_doc);
+            let targets = collect_multi_targets(CMD, &work_doc, id, frames, !sp.erase)?;
+            let frames_owned = frames.clone();
+            let sp_work = sp.clone();
+            return crate::jobs::run(
+                s,
+                label,
+                true,
+                move |ctx| compute_smart_multi_results(CMD, &work_doc, id, &targets, &sp_work, Some(ctx)),
+                move |s, results| {
+                    s.edit(label, move |doc, _| {
+                        crate::video_cmds::store(doc);
+                        Ok(apply_smart_multi_results(doc, id, &frames_owned, results, &sp))
+                    })
+                },
+            );
+        }
+    }
 
     s.edit(label, move |doc, active| {
         crate::video_cmds::store(doc);
@@ -651,64 +811,85 @@ fn compute_enclose_mask_at(
     }
 }
 
-fn enclose_multi_frames(
+fn compute_enclose_multi_results(
     cmd: &str,
+    doc: &Document,
+    id: LayerId,
+    targets: &[MultiCelTarget],
+    pts: &[[f64; 2]],
+    ep: EncloseParams,
+    ctx: Option<&JobCtx>,
+) -> Result<Vec<(MultiCelTarget, EncloseComputedMask)>> {
+    let bounds = doc.bounds();
+    match ep.mode {
+        EncloseMode::FreehandFill | EncloseMode::FreehandErase => {
+            if let Some(c) = ctx {
+                c.check()?;
+            }
+            let (roi, alphas, _) = polygon_alpha_mask(bounds, pts, ep.anti_alias);
+            let shared = EncloseComputedMask::Alpha(roi, alphas);
+            Ok(targets.iter().map(|&t| (t, shared.clone())).collect())
+        }
+        EncloseMode::Lineart => {
+            let total = targets.len().max(1);
+            let done = AtomicUsize::new(0);
+            targets
+                .par_iter()
+                .map(|&target| {
+                    if let Some(c) = ctx {
+                        c.check()?;
+                    }
+                    let mask = compute_enclose_mask_at(cmd, doc, id, target.frame(), pts, ep)?;
+                    if let Some(c) = ctx {
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        c.progress(n as f32 / total as f32, &format!("Enclose Fill {n} / {total}..."));
+                    }
+                    Ok((target, mask))
+                })
+                .collect()
+        }
+    }
+}
+
+fn apply_enclose_multi_results(
     doc: &mut Document,
     id: LayerId,
     selected_frames: &BTreeSet<usize>,
-    pts: &[[f64; 2]],
+    results: Vec<(MultiCelTarget, EncloseComputedMask)>,
     ep: EncloseParams,
-) -> Result<Value> {
+) -> Value {
     let fmt = doc.pixel_format();
-    let bounds = doc.bounds();
-    let (target_cels, rep_frames) = {
-        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-        let v = layer.video.as_mut().ok_or_else(|| bad(cmd, "active layer has no animation frames"))?;
-        let v_len = v.len();
-        if let Some(&bad_f) = selected_frames.iter().find(|&&f| f >= v_len) {
-            return Err(bad(cmd, format!("frame {bad_f} exceeds layer length {v_len}")));
-        }
-        let target_cels = crate::video_cmds::unlink_selected_cels(v, selected_frames, false, fmt);
-        let mut reps = Vec::with_capacity(target_cels.len());
-        for &cid in &target_cels {
-            let rep = selected_frames
-                .iter()
-                .copied()
-                .find(|&f| v.cel_at(f) == Some(cid))
-                .unwrap_or(0);
-            reps.push((cid, rep));
-        }
-        (target_cels, reps)
-    };
-    if target_cels.is_empty() {
-        crate::video_cmds::sync(doc);
-        return Ok(json!({ "filled": 0, "updatedCels": 0, "frames": selected_frames.len() }));
-    }
-
-    let cel_masks: Vec<(CelId, EncloseComputedMask)> = match ep.mode {
-        EncloseMode::FreehandFill | EncloseMode::FreehandErase => {
-            let (roi, alphas, _) = polygon_alpha_mask(bounds, pts, ep.anti_alias);
-            let shared = EncloseComputedMask::Alpha(roi, alphas);
-            rep_frames.into_iter().map(|(cid, _)| (cid, shared.clone())).collect()
-        }
-        EncloseMode::Lineart => rep_frames
-            .par_iter()
-            .map(|&(cid, rep)| compute_enclose_mask_at(cmd, &*doc, id, rep, pts, ep).map(|m| (cid, m)))
-            .collect::<Result<Vec<_>>>()?,
-    };
-
     let mut total_written = 0usize;
     let mut updated_cels = 0usize;
     if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
-        for (cid, mask) in cel_masks {
+        let _ = crate::video_cmds::unlink_selected_cels(v, selected_frames, false, fmt);
+        for (target, mask) in results {
             if mask.is_empty() {
                 continue;
             }
-            if let Some(cel) = v.cel_mut(cid) {
-                let written = write_enclose_mask(&mut cel.surface, &mask, ep);
-                if written > 0 {
-                    total_written += written;
-                    updated_cels += 1;
+            match target {
+                MultiCelTarget::Existing { rep_frame } => {
+                    if let Some(cid) = v.cel_at(rep_frame).filter(|c| !c.is_empty())
+                        && let Some(cel) = v.cel_mut(cid)
+                    {
+                        let written = write_enclose_mask(&mut cel.surface, &mask, ep);
+                        if written > 0 {
+                            total_written += written;
+                            updated_cels += 1;
+                        }
+                    }
+                }
+                MultiCelTarget::Empty { frame } => {
+                    let mut filled_surf = Surface::new(fmt);
+                    let written = write_enclose_mask(&mut filled_surf, &mask, ep);
+                    if written > 0 {
+                        let new_cid = v.push_cel(Cel::from_surface(filled_surf));
+                        if let Some(slot) = v.exposure.get_mut(frame) {
+                            *slot = new_cid;
+                        }
+                        total_written += written;
+                        updated_cels += 1;
+                    }
                 }
             }
         }
@@ -717,7 +898,25 @@ fn enclose_multi_frames(
         }
     }
     crate::video_cmds::sync(doc);
-    Ok(json!({ "filled": total_written, "updatedCels": updated_cels, "frames": selected_frames.len() }))
+    json!({ "filled": total_written, "updatedCels": updated_cels, "frames": selected_frames.len() })
+}
+
+fn enclose_multi_frames(
+    cmd: &str,
+    doc: &mut Document,
+    id: LayerId,
+    selected_frames: &BTreeSet<usize>,
+    pts: &[[f64; 2]],
+    ep: EncloseParams,
+) -> Result<Value> {
+    let include_empty = !ep.erase && ep.mode != EncloseMode::FreehandErase;
+    let targets = collect_multi_targets(cmd, doc, id, selected_frames, include_empty)?;
+    if targets.is_empty() {
+        crate::video_cmds::sync(doc);
+        return Ok(json!({ "filled": 0, "updatedCels": 0, "frames": selected_frames.len() }));
+    }
+    let cel_masks = compute_enclose_multi_results(cmd, doc, id, &targets, pts, ep, None)?;
+    Ok(apply_enclose_multi_results(doc, id, selected_frames, cel_masks, ep))
 }
 
 fn enclose_single_frame(cmd: &str, doc: &mut Document, id: LayerId, frame: usize, pts: &[[f64; 2]], ep: EncloseParams) -> Result<Value> {
@@ -780,6 +979,30 @@ fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
         write_rgba: if effective_erase { [0.0, 0.0, 0.0, 0.0] } else { rgba },
     };
 
+    if let Some(frames) = req_frames.as_ref().filter(|f| f.len() >= BG_MULTI_FRAME_THRESHOLD) {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let id = st.active_layer.ok_or(EngineError::NoDocument)?;
+        if st.doc.layer(id).is_some_and(|l| l.video.is_some()) {
+            check_unlocked_target(CMD, &st.doc, id)?;
+            let mut work_doc = (*st.doc).clone();
+            crate::video_cmds::store(&mut work_doc);
+            let targets = collect_multi_targets(CMD, &work_doc, id, frames, !effective_erase)?;
+            let frames_owned = frames.clone();
+            return crate::jobs::run(
+                s,
+                undo_label,
+                true,
+                move |ctx| compute_enclose_multi_results(CMD, &work_doc, id, &targets, &pts, ep, Some(ctx)),
+                move |s, results| {
+                    s.edit(undo_label, move |doc, _| {
+                        crate::video_cmds::store(doc);
+                        Ok(apply_enclose_multi_results(doc, id, &frames_owned, results, ep))
+                    })
+                },
+            );
+        }
+    }
+
     s.edit(undo_label, move |doc, active| {
         crate::video_cmds::store(doc);
         let id = active.ok_or(EngineError::NoDocument)?;
@@ -825,21 +1048,64 @@ fn parse_multi_overrides(cmd: &str, p: &Value) -> Result<BTreeMap<usize, [i32; 2
     Ok(map)
 }
 
-fn predict_seed_at(f: usize, from: usize, to: usize, p0: [f64; 2], p1: [f64; 2], prev: Option<&RegionSignature>, ov: Option<[i32; 2]>) -> [i32; 2] {
+fn parse_multi_waypoints(cmd: &str, p: &Value) -> Result<Vec<(usize, [f64; 2])>> {
+    let Some(v) = p.get("waypoints").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = v.as_array().ok_or_else(|| bad(cmd, "`waypoints` must be an array of {frame, x, y}"))?;
+    let mut map = BTreeMap::new();
+    for item in arr {
+        let f = item
+            .get("frame")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+            .ok_or_else(|| bad(cmd, "invalid `frame` in `waypoints`"))?;
+        let x = item.get("x").and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| bad(cmd, "invalid `x` in `waypoints`"))?;
+        let y = item.get("y").and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| bad(cmd, "invalid `y` in `waypoints`"))?;
+        map.insert(f, [x, y]);
+    }
+    Ok(map.into_iter().collect())
+}
+
+fn predict_seed_at(f: usize, waypoints: &[(usize, [f64; 2])], prev: Option<&RegionSignature>, ov: Option<[i32; 2]>) -> [i32; 2] {
     if let Some(seed) = ov {
         return seed;
     }
+    if waypoints.is_empty() {
+        return prev.map_or([0, 0], |s| [s.centroid[0].round() as i32, s.centroid[1].round() as i32]);
+    }
+    let first = waypoints[0];
+    let last = waypoints[waypoints.len() - 1];
+    if f <= first.0 {
+        return [first.1[0].round() as i32, first.1[1].round() as i32];
+    }
+    if f >= last.0 {
+        return [last.1[0].round() as i32, last.1[1].round() as i32];
+    }
+    let idx = waypoints.partition_point(|&(wf, _)| wf <= f);
+    let (wf0, p0) = waypoints[idx.saturating_sub(1)];
+    let (wf1, p1) = waypoints.get(idx).copied().unwrap_or((wf0, p0));
+    if wf0 == f || wf0 == wf1 {
+        return [p0[0].round() as i32, p0[1].round() as i32];
+    }
     if let Some(sig) = prev {
-        if f == to {
-            return [p1[0].round() as i32, p1[1].round() as i32];
-        }
-        let rem = (to - f).max(1) as f32;
+        let rem = (wf1 - f + 1).max(1) as f32;
         let px = sig.centroid[0] + (p1[0] as f32 - sig.centroid[0]) / rem;
         let py = sig.centroid[1] + (p1[1] as f32 - sig.centroid[1]) / rem;
         return [px.round() as i32, py.round() as i32];
     }
-    let t = if to == from { 0.0 } else { (f - from) as f64 / (to - from) as f64 };
+    let t = (f - wf0) as f64 / (wf1 - wf0) as f64;
     [(p0[0] + (p1[0] - p0[0]) * t).round() as i32, (p0[1] + (p1[1] - p0[1]) * t).round() as i32]
+}
+
+struct MultiStepConfig {
+    line_source: LineSource,
+    req_line: Option<LayerId>,
+    opts: SmartFillOptions,
+    fill_tiny: bool,
+    paint_mode: FillPaintMode,
+    rgba: [f32; 4],
 }
 
 struct MultiFrameStepOut {
@@ -848,35 +1114,34 @@ struct MultiFrameStepOut {
     unmatched: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct MultiStepInput {
+    frame: usize,
+    seed: [i32; 2],
+    has_override: bool,
+}
+
 fn compute_multi_frame_step(
     cmd: &str,
     doc: &Document,
     id: LayerId,
-    frame: usize,
-    seed: [i32; 2],
-    has_override: bool,
-    line_source: LineSource,
-    req_line: Option<LayerId>,
-    opts: SmartFillOptions,
-    rgba: [f32; 4],
+    input: MultiStepInput,
+    cfg: &MultiStepConfig,
     prev_sig: &mut Option<RegionSignature>,
 ) -> Result<MultiFrameStepOut> {
     let bounds = doc.bounds();
-    let Some(cur_surf) = surface_of_layer_at(doc, id, frame) else {
-        return Ok(MultiFrameStepOut { surface: None, leaked: false, unmatched: false });
-    };
-    let clamped_x = seed[0].clamp(bounds.x0, bounds.x1 - 1);
-    let clamped_y = seed[1].clamp(bounds.y0, bounds.y1 - 1);
+    let cur_surf = surface_of_layer_at(doc, id, input.frame).unwrap_or_else(|| Surface::new(doc.pixel_format()));
+    let clamped_x = input.seed[0].clamp(bounds.x0, bounds.x1 - 1);
+    let clamped_y = input.seed[1].clamp(bounds.y0, bounds.y1 - 1);
     let seed_idx = ((clamped_y - bounds.y0) as usize) * (bounds.width() as usize) + ((clamped_x - bounds.x0) as usize);
-    let req = SmartBarrierReq { active_id: id, frame, source: line_source, req_line, bounds, seed_idx, opts };
+    let req = SmartBarrierReq { active_id: id, frame: input.frame, source: cfg.line_source, req_line: cfg.req_line, bounds, seed_idx, opts: cfg.opts };
     let barrier = resolve_smart_barrier(cmd, doc, &cur_surf, req)?;
 
-    if has_override || prev_sig.is_none() {
-        if !bounds.contains(seed[0], seed[1]) {
+    if input.has_override || prev_sig.is_none() {
+        if !bounds.contains(input.seed[0], input.seed[1]) {
             return Ok(MultiFrameStepOut { surface: None, leaked: false, unmatched: true });
         }
-        let res = smart_bucket_mask_with_barrier(&barrier, bounds, seed[0], seed[1], opts);
+        let res = smart_bucket_masks_with_barrier(&barrier, bounds, &[input.seed], cfg.opts, cfg.fill_tiny);
         if res.touched_border {
             return Ok(MultiFrameStepOut { surface: None, leaked: true, unmatched: false });
         }
@@ -885,98 +1150,277 @@ fn compute_multi_frame_step(
         }
         *prev_sig = extract_region_signature(bounds, &res.mask);
         let mut next_surf = cur_surf;
-        write_mask_to_surface(&mut next_surf, bounds, &res.mask, rgba);
-        return Ok(MultiFrameStepOut { surface: Some(next_surf), leaked: false, unmatched: false });
+        let written = write_mask_to_surface_opts(&mut next_surf, bounds, &res.mask, cfg.rgba, cfg.paint_mode);
+        return Ok(MultiFrameStepOut { surface: (written > 0).then_some(next_surf), leaked: false, unmatched: false });
     }
 
     let Some(prev) = prev_sig.as_ref() else {
         return Ok(MultiFrameStepOut { surface: None, leaked: false, unmatched: true });
     };
-    let m = match_region_in_barrier(&barrier, bounds, prev, seed, opts);
+    let m = match_region_in_barrier_opts(&barrier, bounds, prev, input.seed, cfg.opts, cfg.fill_tiny);
     if m.matched
         && let Some(sig) = m.signature
     {
         let mut next_surf = cur_surf;
-        write_signature_to_surface(&mut next_surf, &sig, rgba);
+        let written = write_mask_to_surface_opts(&mut next_surf, sig.mask_rect, &sig.compact_mask, cfg.rgba, cfg.paint_mode);
         *prev_sig = Some(sig);
-        return Ok(MultiFrameStepOut { surface: Some(next_surf), leaked: false, unmatched: false });
+        return Ok(MultiFrameStepOut { surface: (written > 0).then_some(next_surf), leaked: false, unmatched: false });
     }
     Ok(MultiFrameStepOut { surface: None, leaked: m.touched_border, unmatched: !m.touched_border })
+}
+
+struct RangeFrameSpan {
+    from: usize,
+    to: usize,
+    frames: Vec<usize>,
+    waypoints: Vec<(usize, [f64; 2])>,
+}
+
+struct MultiFramePlan {
+    from: usize,
+    to: usize,
+    frames: Vec<usize>,
+    waypoints: Vec<(usize, [f64; 2])>,
+    overrides: BTreeMap<usize, [i32; 2]>,
+    auto_track: Option<AutoTrackDir>,
+    cfg: MultiStepConfig,
+}
+
+struct MultiFrameComputed {
+    from: usize,
+    to: usize,
+    updates: Vec<(usize, Surface)>,
+    leaked_frames: usize,
+    unmatched_frames: usize,
+    stopped_at: Option<usize>,
+}
+
+fn opt_finite_coord(p: &Value, key: &str) -> Option<f64> {
+    p.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
+}
+
+fn build_auto_track_plan(
+    cmd: &str,
+    p: &Value,
+    doc: &Document,
+    v_len: usize,
+    dir: AutoTrackDir,
+    waypoints: Vec<(usize, [f64; 2])>,
+) -> Result<RangeFrameSpan> {
+    let from = opt_frame(cmd, p, "fromFrame")?
+        .or_else(|| waypoints.first().map(|w| w.0))
+        .unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+    if from >= v_len {
+        return Err(bad(cmd, format!("`fromFrame` {from} exceeds layer length {v_len}")));
+    }
+    let sx = opt_finite_coord(p, "x0").or_else(|| waypoints.first().map(|w| w.1[0])).ok_or_else(|| bad(cmd, "`x0` finite number required"))?;
+    let sy = opt_finite_coord(p, "y0").or_else(|| waypoints.first().map(|w| w.1[1])).ok_or_else(|| bad(cmd, "`y0` finite number required"))?;
+    let req_to = opt_frame(cmd, p, "toFrame")?;
+    let tl = doc.timeline.as_ref();
+
+    let (end, frames): (usize, Vec<usize>) = match dir {
+        AutoTrackDir::Forward => {
+            let e = match req_to {
+                Some(t) if t < from => return Err(bad(cmd, "`toFrame` must be >= `fromFrame` for forward autoTrack")),
+                Some(t) if t >= v_len => return Err(bad(cmd, format!("frame {t} exceeds layer length {v_len}"))),
+                Some(t) => t,
+                None => tl
+                    .map(|t| t.work_end.saturating_sub(1))
+                    .filter(|&w| w >= from && w < v_len)
+                    .unwrap_or(v_len - 1)
+                    .min(from + MAX_MULTI_FILL_FRAMES - 1),
+            };
+            let span = e - from + 1;
+            if span > MAX_MULTI_FILL_FRAMES {
+                return Err(bad(cmd, format!("range {span} exceeds max {MAX_MULTI_FILL_FRAMES} frames")));
+            }
+            (e, (from..=e).collect())
+        }
+        AutoTrackDir::Backward => {
+            let e = match req_to {
+                Some(t) if t > from => return Err(bad(cmd, "`toFrame` must be <= `fromFrame` for backward autoTrack")),
+                Some(t) => t,
+                None => tl
+                    .map(|t| t.work_start)
+                    .filter(|&w| w <= from)
+                    .unwrap_or(0)
+                    .max(from.saturating_sub(MAX_MULTI_FILL_FRAMES - 1)),
+            };
+            let span = from - e + 1;
+            if span > MAX_MULTI_FILL_FRAMES {
+                return Err(bad(cmd, format!("range {span} exceeds max {MAX_MULTI_FILL_FRAMES} frames")));
+            }
+            (e, (e..=from).rev().collect())
+        }
+    };
+    Ok(RangeFrameSpan { from, to: end, frames, waypoints: vec![(from, [sx, sy])] })
+}
+
+fn build_waypoint_range_plan(
+    cmd: &str,
+    p: &Value,
+    v_len: usize,
+    mut waypoints: Vec<(usize, [f64; 2])>,
+) -> Result<RangeFrameSpan> {
+    let req_from = opt_frame(cmd, p, "fromFrame")?;
+    let req_to = opt_frame(cmd, p, "toFrame")?;
+    let (from, to) = if waypoints.len() >= 2 {
+        let f = req_from.unwrap_or(waypoints[0].0);
+        let t = req_to.unwrap_or(waypoints[waypoints.len() - 1].0);
+        (f, t)
+    } else {
+        let x0 = opt_finite_coord(p, "x0").or_else(|| waypoints.first().map(|w| w.1[0])).ok_or_else(|| bad(cmd, "`x0` finite number required"))?;
+        let y0 = opt_finite_coord(p, "y0").or_else(|| waypoints.first().map(|w| w.1[1])).ok_or_else(|| bad(cmd, "`y0` finite number required"))?;
+        let x1 = opt_finite_coord(p, "x1").unwrap_or(x0);
+        let y1 = opt_finite_coord(p, "y1").unwrap_or(y0);
+        let f = req_from.ok_or_else(|| bad(cmd, "`fromFrame` required"))?;
+        let t = req_to.ok_or_else(|| bad(cmd, "`toFrame` required"))?;
+        waypoints = if f == t { vec![(f, [x0, y0])] } else { vec![(f, [x0, y0]), (t, [x1, y1])] };
+        (f, t)
+    };
+    if from > to {
+        return Err(bad(cmd, "`fromFrame` must be <= `toFrame`"));
+    }
+    let span = to - from + 1;
+    if span > MAX_MULTI_FILL_FRAMES {
+        return Err(bad(cmd, format!("range {span} exceeds max {MAX_MULTI_FILL_FRAMES} frames")));
+    }
+    if to >= v_len {
+        return Err(bad(cmd, format!("frame range {from}..={to} exceeds layer length {v_len}")));
+    }
+    Ok(RangeFrameSpan { from, to, frames: (from..=to).collect(), waypoints })
+}
+
+fn build_multi_frame_plan(cmd: &str, s: &Session, p: &Value, doc: &Document, id: LayerId) -> Result<MultiFramePlan> {
+    let v_len = doc
+        .layer(id)
+        .and_then(|l| l.video.as_ref())
+        .map(|v| v.len())
+        .ok_or_else(|| bad(cmd, "active layer must be an animation layer for multi-frame fill"))?;
+    let auto_track = opt_auto_track(cmd, p)?;
+    let waypoints = parse_multi_waypoints(cmd, p)?;
+    let span = match auto_track {
+        Some(dir) => build_auto_track_plan(cmd, p, doc, v_len, dir, waypoints)?,
+        None => build_waypoint_range_plan(cmd, p, v_len, waypoints)?,
+    };
+    let overrides = parse_multi_overrides(cmd, p)?;
+    let rgba = fill_color_rgba(cmd, s, p)?;
+    let gap_radius = opt_u32_clamped(cmd, p, "gapRadius", 3, MAX_GAP_RADIUS)?;
+    let area_scale = opt_u32_clamped(cmd, p, "areaScale", 1, MAX_AREA_SCALE)?;
+    let min_area_ratio = opt_min_area_ratio(cmd, p, 0.12)?;
+    let fill_tiny = opt_bool(cmd, p, "fillTinyGaps", false)?;
+    let paint_mode = opt_paint_mode(cmd, p)?;
+    let req_line = opt_line_layer(cmd, p)?;
+    let line_source = opt_line_source(cmd, p)?;
+    let opts = SmartFillOptions { gap_radius, area_scale, min_area_ratio, ..Default::default() };
+    Ok(MultiFramePlan {
+        from: span.from,
+        to: span.to,
+        frames: span.frames,
+        waypoints: span.waypoints,
+        overrides,
+        auto_track,
+        cfg: MultiStepConfig { line_source, req_line, opts, fill_tiny, paint_mode, rgba },
+    })
+}
+
+fn predict_auto_track_seed(prev: Option<&RegionSignature>, prev_prev: Option<[f32; 2]>, fallback: [i32; 2], ov: Option<[i32; 2]>) -> [i32; 2] {
+    if let Some(seed) = ov {
+        return seed;
+    }
+    let Some(sig) = prev else {
+        return fallback;
+    };
+    let vel = prev_prev.map_or([0.0, 0.0], |pp| [sig.centroid[0] - pp[0], sig.centroid[1] - pp[1]]);
+    [(sig.centroid[0] + vel[0]).round() as i32, (sig.centroid[1] + vel[1]).round() as i32]
+}
+
+fn execute_multi_frame_plan(cmd: &str, doc: &Document, id: LayerId, plan: &MultiFramePlan, ctx: &JobCtx) -> Result<MultiFrameComputed> {
+    let mut seen_cels = BTreeSet::new();
+    let mut updates: Vec<(usize, Surface)> = Vec::new();
+    let mut leaked_frames = 0usize;
+    let mut unmatched_frames = 0usize;
+    let mut stopped_at: Option<usize> = None;
+    let mut prev_sig: Option<RegionSignature> = None;
+    let mut prev_prev_centroid: Option<[f32; 2]> = None;
+    let total = plan.frames.len().max(1);
+    let start_pt = plan.waypoints.first().map_or([0, 0], |w| [w.1[0].round() as i32, w.1[1].round() as i32]);
+
+    for (idx, &f) in plan.frames.iter().enumerate() {
+        ctx.check()?;
+        let done = idx + 1;
+        ctx.progress(done as f32 / total as f32, &format!("Range Fill {done} / {total}..."));
+        let cid = doc.layer(id).and_then(|l| l.video.as_ref()).and_then(|v| v.cel_at(f)).unwrap_or(CelId::EMPTY);
+        if !cid.is_empty() && !seen_cels.insert(cid) {
+            continue;
+        }
+        let ov = plan.overrides.get(&f).copied();
+        let seed = if plan.auto_track.is_some() {
+            predict_auto_track_seed(prev_sig.as_ref(), prev_prev_centroid, start_pt, ov)
+        } else {
+            predict_seed_at(f, &plan.waypoints, prev_sig.as_ref(), ov)
+        };
+        let prev_c = prev_sig.as_ref().map(|s| s.centroid);
+        let input = MultiStepInput { frame: f, seed, has_override: ov.is_some() };
+        let step = compute_multi_frame_step(cmd, doc, id, input, &plan.cfg, &mut prev_sig)?;
+        if step.leaked || step.unmatched {
+            if step.leaked {
+                leaked_frames += 1;
+            } else {
+                unmatched_frames += 1;
+            }
+            if plan.auto_track.is_some() {
+                stopped_at = Some(f);
+                break;
+            }
+        } else {
+            if let Some(c) = prev_c {
+                prev_prev_centroid = Some(c);
+            }
+            if let Some(next_surf) = step.surface {
+                updates.push((f, next_surf));
+            }
+        }
+    }
+    Ok(MultiFrameComputed { from: plan.from, to: plan.to, updates, leaked_frames, unmatched_frames, stopped_at })
 }
 
 fn multi_frame_fill(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "animation.fill.multiFrame";
     opt_obj(CMD, p)?;
-    let x0 = p.get("x0").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(CMD, "`x0` finite number required"))?;
-    let y0 = p.get("y0").and_then(Value::as_f64).filter(|y| y.is_finite()).ok_or_else(|| bad(CMD, "`y0` finite number required"))?;
-    let x1 = p.get("x1").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(x0);
-    let y1 = p.get("y1").and_then(Value::as_f64).filter(|y| y.is_finite()).unwrap_or(y0);
-    let from = opt_frame(CMD, p, "fromFrame")?.ok_or_else(|| bad(CMD, "`fromFrame` required"))?;
-    let to = opt_frame(CMD, p, "toFrame")?.ok_or_else(|| bad(CMD, "`toFrame` required"))?;
-    if from > to {
-        return Err(bad(CMD, "`fromFrame` must be <= `toFrame`"));
-    }
-    let span = to - from + 1;
-    if span > MAX_MULTI_FILL_FRAMES {
-        return Err(bad(CMD, format!("range {span} exceeds max {MAX_MULTI_FILL_FRAMES} frames")));
-    }
-    let overrides = parse_multi_overrides(CMD, p)?;
-    let rgba = fill_color_rgba(CMD, s, p)?;
-    let gap_radius = opt_u32_clamped(CMD, p, "gapRadius", 3, MAX_GAP_RADIUS)?;
-    let area_scale = opt_u32_clamped(CMD, p, "areaScale", 1, MAX_AREA_SCALE)?;
-    let req_line = opt_line_layer(CMD, p)?;
-    let line_source = opt_line_source(CMD, p)?;
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let id = st.active_layer.ok_or(EngineError::NoDocument)?;
+    check_unlocked_target(CMD, &st.doc, id)?;
+    let mut work_doc = (*st.doc).clone();
+    crate::video_cmds::store(&mut work_doc);
+    let plan = build_multi_frame_plan(CMD, s, p, &work_doc, id)?;
 
-    s.edit("Frame-Range Guided Fill", move |doc, active| {
-        crate::video_cmds::store(doc);
-        let id = active.ok_or(EngineError::NoDocument)?;
-        check_unlocked_target(CMD, doc, id)?;
-        let Some(v_len) = doc.layer(id).and_then(|l| l.video.as_ref()).map(|v| v.len()) else {
-            return Err(bad(CMD, "active layer must be an animation layer for multi-frame fill"));
-        };
-        if to >= v_len {
-            return Err(bad(CMD, format!("frame range {from}..={to} exceeds layer length {v_len}")));
-        }
-        let opts = SmartFillOptions { gap_radius, area_scale, ..Default::default() };
-
-        let mut seen_cels = BTreeSet::new();
-        let mut updates: Vec<(usize, Surface)> = Vec::new();
-        let mut leaked_frames = 0usize;
-        let mut unmatched_frames = 0usize;
-        let mut prev_sig: Option<RegionSignature> = None;
-
-        for f in from..=to {
-            let cid = doc.layer(id).and_then(|l| l.video.as_ref()).and_then(|v| v.cel_at(f)).unwrap_or(CelId::EMPTY);
-            if !cid.is_empty() && !seen_cels.insert(cid) {
-                continue;
-            }
-            let ov = overrides.get(&f).copied();
-            let seed = predict_seed_at(f, from, to, [x0, y0], [x1, y1], prev_sig.as_ref(), ov);
-            let step = compute_multi_frame_step(CMD, doc, id, f, seed, ov.is_some(), line_source, req_line, opts, rgba, &mut prev_sig)?;
-            if step.leaked {
-                leaked_frames += 1;
-            } else if step.unmatched {
-                unmatched_frames += 1;
-            } else if let Some(next_surf) = step.surface {
-                updates.push((f, next_surf));
-            }
-        }
-
-        let updated_count = updates.len();
-        if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
-            for (f, surf) in updates {
-                crate::video_cmds::set_frame_surface(v, f, surf);
-            }
-        }
-        crate::video_cmds::sync(doc);
-        Ok(json!({
-            "updated": updated_count,
-            "leakedSkipped": leaked_frames,
-            "unmatched": unmatched_frames,
-            "fromFrame": from,
-            "toFrame": to
-        }))
-    })
+    crate::jobs::run(
+        s,
+        "Range Fill",
+        true,
+        move |ctx| execute_multi_frame_plan(CMD, &work_doc, id, &plan, ctx),
+        move |s, computed| {
+            s.edit("Multi-Frame Range Fill", move |doc, _| {
+                crate::video_cmds::store(doc);
+                let updated_count = computed.updates.len();
+                if let Some(v) = doc.layer_mut(id).and_then(|l| l.video.as_mut()) {
+                    for (f, surf) in computed.updates {
+                        crate::video_cmds::set_frame_surface(v, f, surf);
+                    }
+                }
+                crate::video_cmds::sync(doc);
+                Ok(json!({
+                    "updated": updated_count,
+                    "leakedSkipped": computed.leaked_frames,
+                    "unmatched": computed.unmatched_frames,
+                    "fromFrame": computed.from,
+                    "toFrame": computed.to,
+                    "stoppedAt": computed.stopped_at
+                }))
+            })
+        },
+    )
 }
 
 fn parse_rgb_param(cmd: &str, p: &Value, key: &str) -> Result<[f32; 3]> {
@@ -1116,7 +1560,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Frame-Range Guided Fill",
             menu: &[],
             shortcut: None,
-            params: r#"{x0:f64, y0:f64, x1?:f64, y1?:f64, fromFrame:usize, toFrame:usize, overrides?:[{frame:usize,x:i32,y:i32}], color?:str, lineSource?:"auto"|"current"|"allVisible"|"ref", lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3} → {updated, leakedSkipped, unmatched}"#,
+            params: r#"{x0?:f64, y0?:f64, x1?:f64, y1?:f64, fromFrame?:usize, toFrame?:usize, waypoints?:[{frame:usize,x:f64,y:f64}], autoTrack?:"forward"|"backward", overrides?:[{frame:usize,x:i32,y:i32}], color?:str, paintMode?:"normal"|"behind"|"repaint", minAreaRatio?:0.02..=0.50, fillTinyGaps?:bool, lineSource?:"auto"|"current"|"allVisible"|"ref", lineLayer?:u64, gapRadius?:0..15, areaScale?:0..3} → {updated, leakedSkipped, unmatched, stoppedAt}"#,
             enabled: has_doc,
             journal: true,
             run: |s, p| multi_frame_fill(s, p),
@@ -1223,14 +1667,16 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert_eq!(res["updatedCels"], 2);
+        assert_eq!(res["updatedCels"], 3);
 
         let st = s.active().unwrap();
         let v = st.doc.layer(color_id).unwrap().video.as_ref().unwrap();
         let mut px = [0.0f32; 4];
         v.frame(0).unwrap().read_pixel(8, 8, &mut px);
         assert!(px[0] > 0.9 && px[3] > 0.9, "drawn frame 0 must be filled");
-        assert!(v.cel_at(1).unwrap().is_empty(), "empty slot 1 must remain empty");
+        assert!(!v.cel_at(1).unwrap().is_empty(), "selected empty slot 1 must be filled with a new cel");
+        v.frame(1).unwrap().read_pixel(8, 8, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "empty slot 1 pixels must be painted");
         v.frame(2).unwrap().read_pixel(8, 8, &mut px);
         assert!(px[0] > 0.9 && px[3] > 0.9, "drawn frame 2 must be filled");
         v.frame(3).unwrap().read_pixel(8, 8, &mut px);
@@ -1241,6 +1687,7 @@ mod tests {
         let v2 = st2.doc.layer(color_id).unwrap().video.as_ref().unwrap();
         v2.frame(0).unwrap().read_pixel(8, 8, &mut px);
         assert!(px[3] < 0.05, "one undo must revert all selected frames");
+        assert!(v2.cel_at(1).unwrap().is_empty(), "one undo must restore slot 1 back to CelId::EMPTY");
         v2.frame(2).unwrap().read_pixel(8, 8, &mut px);
         assert!(px[3] < 0.05, "one undo must revert frame 2 as well");
 
@@ -1610,12 +2057,14 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert_eq!(res["updatedCels"], 2);
+        assert_eq!(res["updatedCels"], 3);
         let mut px = [0.0f32; 4];
         let v = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
         v.frame(0).unwrap().read_pixel(9, 9, &mut px);
         assert!(px[0] > 0.9 && px[3] > 0.9);
-        assert!(v.cel_at(1).unwrap().is_empty());
+        assert!(!v.cel_at(1).unwrap().is_empty(), "selected empty slot 1 must become a filled cel");
+        v.frame(1).unwrap().read_pixel(9, 9, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "selected empty slot 1 must be painted");
         v.frame(2).unwrap().read_pixel(9, 9, &mut px);
         assert!(px[0] > 0.9 && px[3] > 0.9);
         v.frame(3).unwrap().read_pixel(9, 9, &mut px);
@@ -1625,7 +2074,206 @@ mod tests {
         let v2 = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
         v2.frame(0).unwrap().read_pixel(9, 9, &mut px);
         assert!(px[3] < 0.05);
+        assert!(v2.cel_at(1).unwrap().is_empty(), "one undo must restore slot 1 to empty");
         v2.frame(2).unwrap().read_pixel(9, 9, &mut px);
         assert!(px[3] < 0.05);
+    }
+
+    #[test]
+    fn multi_frame_fill_waypoints_curved_path_respects_behind_in_one_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 64, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 5, "fps": 12.0})).unwrap();
+        let color_id = LayerId(s.execute("layer.new.layer", json!({"name": "Color"})).unwrap()["layer"].as_u64().unwrap());
+        let line_id = LayerId(s.execute("layer.new.layer", json!({"name": "Line"})).unwrap()["layer"].as_u64().unwrap());
+
+        let draw_box = |x0: i32, y0: i32| -> Surface {
+            let mut surf = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            for x in x0..=(x0 + 10) {
+                surf.write_pixel(x, y0, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x, y0 + 10, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for y in y0..=(y0 + 10) {
+                surf.write_pixel(x0, y, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x0 + 10, y, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            surf
+        };
+
+        // L-shaped path: F0(6,6) -> F1(20,6) -> F2(34,6) -> F3(34,20) -> F4(34,34).
+        s.edit("Setup L-Shape Cels", |doc, _| {
+            let lv = doc.layer_mut(line_id).unwrap().video.as_mut().unwrap();
+            crate::video_cmds::set_frame_surface(lv, 0, draw_box(6, 6));
+            crate::video_cmds::set_frame_surface(lv, 1, draw_box(20, 6));
+            crate::video_cmds::set_frame_surface(lv, 2, draw_box(34, 6));
+            crate::video_cmds::set_frame_surface(lv, 3, draw_box(34, 20));
+            crate::video_cmds::set_frame_surface(lv, 4, draw_box(34, 34));
+
+            let cv = doc.layer_mut(color_id).unwrap().video.as_mut().unwrap();
+            let mut pre = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            pre.write_pixel(38, 10, &[0.1, 0.9, 0.2, 1.0]);
+            crate::video_cmds::set_frame_surface(cv, 2, pre);
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": color_id.0})).unwrap();
+        let res = s
+            .execute(
+                "animation.fill.multiFrame",
+                json!({
+                    "waypoints": [
+                        { "frame": 0, "x": 11.0, "y": 11.0 },
+                        { "frame": 2, "x": 39.0, "y": 11.0 },
+                        { "frame": 4, "x": 39.0, "y": 39.0 }
+                    ],
+                    "paintMode": "behind",
+                    "color": "#ff3020",
+                    "gapRadius": 0,
+                    "areaScale": 0
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["updated"], 5, "all 5 frames on L-shape waypoints must fill");
+
+        let mut px = [0.0f32; 4];
+        let cv = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        cv.frame(1).unwrap().read_pixel(25, 11, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "F1 interpolated between W1 and W2 must fill");
+        cv.frame(2).unwrap().read_pixel(38, 10, &mut px);
+        assert!(px[1] > 0.8 && px[0] < 0.2, "Behind mode must preserve pre-painted green pixel on F2");
+        cv.frame(2).unwrap().read_pixel(40, 11, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "Behind mode must fill unpainted interior on F2");
+        cv.frame(3).unwrap().read_pixel(39, 25, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "F3 interpolated between W2 and W3 must fill");
+        cv.frame(4).unwrap().read_pixel(39, 39, &mut px);
+        assert!(px[0] > 0.9 && px[3] > 0.9, "F4 at W3 must fill");
+
+        assert!(s.undo());
+        let cv2 = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        assert!(cv2.cel_at(1).unwrap().is_empty(), "single undo reverts F1");
+        assert!(cv2.cel_at(4).unwrap().is_empty(), "single undo reverts F4");
+        cv2.frame(2).unwrap().read_pixel(40, 11, &mut px);
+        assert!(px[3] < 0.05, "single undo reverts F2 fill while keeping pre-existing stroke");
+    }
+
+    #[test]
+    fn multi_frame_auto_track_forward_stops_cleanly_at_open_frame_and_undoes() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 32, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        let color_id = LayerId(s.execute("layer.new.layer", json!({"name": "Color"})).unwrap()["layer"].as_u64().unwrap());
+        let line_id = LayerId(s.execute("layer.new.layer", json!({"name": "Line"})).unwrap()["layer"].as_u64().unwrap());
+
+        let draw_box = |x0: i32, y0: i32| -> Surface {
+            let mut surf = Surface::new(photocraft_color::PixelFormat::RGBA8);
+            for x in x0..=(x0 + 8) {
+                surf.write_pixel(x, y0, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x, y0 + 8, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for y in y0..=(y0 + 8) {
+                surf.write_pixel(x0, y, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x0 + 8, y, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            surf
+        };
+
+        s.edit("Setup Moving Box and Open Frame 5", |doc, _| {
+            let lv = doc.layer_mut(line_id).unwrap().video.as_mut().unwrap();
+            for f in 0..5 {
+                crate::video_cmds::set_frame_surface(lv, f, draw_box(6 + (f as i32) * 4, 8));
+            }
+            // Frame 5 left open/empty so autoTrack stops cleanly there.
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": color_id.0})).unwrap();
+        let res = s
+            .execute(
+                "animation.fill.multiFrame",
+                json!({
+                    "fromFrame": 0,
+                    "x0": 10.0,
+                    "y0": 12.0,
+                    "autoTrack": "forward",
+                    "color": "#20a0ff",
+                    "gapRadius": 0,
+                    "areaScale": 0
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["updated"], 5);
+        assert_eq!(res["stoppedAt"], 5);
+
+        let mut px = [0.0f32; 4];
+        let cv = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        for f in 0..5 {
+            cv.frame(f).unwrap().read_pixel(10 + (f as i32) * 4, 12, &mut px);
+            assert!(px[2] > 0.9 && px[3] > 0.9, "autoTrack must fill frame {f}");
+        }
+        assert!(cv.cel_at(5).unwrap().is_empty(), "open frame 5 must remain untouched");
+
+        assert!(s.undo());
+        let cv2 = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        for f in 0..5 {
+            assert!(cv2.cel_at(f).unwrap().is_empty(), "single undo must revert frame {f}");
+        }
+    }
+
+    #[test]
+    fn enclose_multi_frame_fills_all_empty_cels_on_new_color_layer_in_one_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 24, "height": 24, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+        let color_id = LayerId(s.execute("layer.new.layer", json!({"name": "Color"})).unwrap()["layer"].as_u64().unwrap());
+        let line_id = LayerId(s.execute("layer.new.staticLayer", json!({"name": "Line"})).unwrap()["layer"].as_u64().unwrap());
+
+        s.edit("Draw Closed Box", |doc, _| {
+            let surf = doc.layer_mut(line_id).unwrap().surface_mut().unwrap();
+            for x in 6..=16 {
+                surf.write_pixel(x, 6, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(x, 16, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for y in 6..=16 {
+                surf.write_pixel(6, y, &[0.0, 0.0, 0.0, 1.0]);
+                surf.write_pixel(16, y, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute("layer.select", json!({"layer": color_id.0})).unwrap();
+        let lasso = json!([[3.0, 3.0], [19.0, 3.0], [19.0, 19.0], [3.0, 19.0]]);
+        let res = s
+            .execute(
+                "animation.fill.enclose",
+                json!({
+                    "points": lasso,
+                    "mode": "lineart",
+                    "lineSource": "allVisible",
+                    "frames": [0, 1, 2],
+                    "color": "#ff4080",
+                    "gapRadius": 0,
+                    "areaScale": 0
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["updatedCels"], 3, "all 3 empty frames must receive new cels");
+
+        let mut px = [0.0f32; 4];
+        let v = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        for f in 0..3 {
+            assert!(!v.cel_at(f).unwrap().is_empty(), "frame {f} must have a new cel");
+            v.frame(f).unwrap().read_pixel(11, 11, &mut px);
+            assert!(px[0] > 0.9 && px[3] > 0.9, "frame {f} interior must be filled");
+        }
+        assert!(v.cel_at(3).unwrap().is_empty(), "unselected frame 3 must stay CelId::EMPTY");
+
+        assert!(s.undo());
+        let v2 = s.active().unwrap().doc.layer(color_id).unwrap().video.as_ref().unwrap();
+        for f in 0..3 {
+            assert!(v2.cel_at(f).unwrap().is_empty(), "single undo must restore frame {f} to empty");
+        }
     }
 }

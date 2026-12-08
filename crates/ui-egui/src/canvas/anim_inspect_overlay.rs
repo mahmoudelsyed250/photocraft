@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use egui::{Color32, CursorIcon, PointerButton, Pos2, Rect, Stroke, pos2, vec2};
 use photocraft_algo::anim_fill::{
     GapBridge, MAX_FILL_PIXELS, RegionSignature, SmartFillOptions, combined_line_barrier, detect_endpoint_bridges,
-    detect_unfilled_gaps_grid, detect_unfilled_gaps_with_threshold, extract_region_signature, is_paper_pixel, match_region_in_barrier,
-    pixel_luma, same_color_barrier, smart_bucket_mask_with_barrier,
+    detect_unfilled_gaps_grid, detect_unfilled_gaps_with_threshold, extract_region_signature, is_paper_pixel, match_region_in_barrier_opts,
+    pixel_luma, same_color_barrier, smart_bucket_masks_with_barrier,
 };
 use photocraft_doc::{CelId, Document, Layer, LayerId, VideoData};
 use photocraft_geom::Rect as DRect;
@@ -20,8 +20,8 @@ use super::paint::paint_mapped_image_at;
 use super::view_xform::ViewXform;
 use crate::PhotocraftApp;
 use crate::panels::timeline_anim_tools::{
-    AnimColorMode, AutoNextStepMode, CanvasInspectorMode, EncloseShapeTool, EncloseSubMode, FillLineSource, RangeFillPreview, RangePreviewEntry,
-    SpacingArcState,
+    AnimColorMode, AnimColorUiState, AutoNextStepMode, CanvasInspectorMode, EncloseShapeTool, EncloseSubMode, FillLineSource, RangeFillPreview,
+    RangePreviewEntry, SpacingArcState, sync_range_endpoints,
 };
 use crate::theme::Tokens;
 
@@ -797,12 +797,13 @@ fn commit_enclose_polygon(app: &mut PhotocraftApp, pts: Vec<[f64; 2]>, was_erasi
         params["lineLayer"] = json!(lid);
     }
     if let Ok(val) = app.run("animation.fill.enclose", params) {
+        let pending = val.get("pending").and_then(serde_json::Value::as_bool).unwrap_or(false);
         let filled = val.get("filled").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        if enclose_mode == EncloseSubMode::EncloseLineart && filled == 0 {
+        if !pending && enclose_mode == EncloseSubMode::EncloseLineart && filled == 0 {
             app.ui.status = tl!("Enclose Lineart: no closed pocket found inside lasso.").to_string();
             app.ui.status_error = false;
         }
-        if filled > 0 && selected_frames.len() <= 1 {
+        if (pending || filled > 0) && selected_frames.len() <= 1 {
             advance_auto_next(app, frame);
         }
     }
@@ -1039,32 +1040,83 @@ fn resolve_preview_barrier(doc: &Document, req: PreviewBarrierReq) -> Option<Vec
     }
 }
 
-fn preview_seed_for_frame(
+fn preview_seed_for_waypoints(
     f: usize,
-    from: usize,
-    to: usize,
-    p0: [f64; 2],
-    p1: [f64; 2],
+    waypoints: &[(usize, [f64; 2])],
     prev: Option<&RegionSignature>,
     ov: Option<[i32; 2]>,
 ) -> [i32; 2] {
     if let Some(seed) = ov {
         return seed;
     }
+    if waypoints.is_empty() {
+        return prev.map_or([0, 0], |s| [s.centroid[0].round() as i32, s.centroid[1].round() as i32]);
+    }
+    let first = waypoints[0];
+    let last = waypoints[waypoints.len() - 1];
+    if f <= first.0 {
+        return [first.1[0].round() as i32, first.1[1].round() as i32];
+    }
+    if f >= last.0 {
+        return [last.1[0].round() as i32, last.1[1].round() as i32];
+    }
+    let idx = waypoints.partition_point(|&(wf, _)| wf <= f);
+    let (wf0, p0) = waypoints[idx.saturating_sub(1)];
+    let (wf1, p1) = waypoints.get(idx).copied().unwrap_or((wf0, p0));
+    if wf0 == f || wf0 == wf1 {
+        return [p0[0].round() as i32, p0[1].round() as i32];
+    }
     if let Some(sig) = prev {
-        if f == to {
-            return [p1[0].round() as i32, p1[1].round() as i32];
-        }
-        let rem = (to - f).max(1) as f32;
+        let rem = (wf1 - f + 1).max(1) as f32;
         let px = sig.centroid[0] + (p1[0] as f32 - sig.centroid[0]) / rem;
         let py = sig.centroid[1] + (p1[1] as f32 - sig.centroid[1]) / rem;
         return [px.round() as i32, py.round() as i32];
     }
-    let t = if to == from { 0.0 } else { (f - from) as f64 / (to - from) as f64 };
+    let t = (f - wf0) as f64 / (wf1 - wf0) as f64;
     [(p0[0] + (p1[0] - p0[0]) * t).round() as i32, (p0[1] + (p1[1] - p0[1]) * t).round() as i32]
 }
 
-/// Computes non-destructive Region Matching preview across consecutive unique cels in `[from..=to]`.
+fn collected_range_waypoints(ac: &AnimColorUiState) -> Vec<(usize, [f64; 2])> {
+    if ac.range_waypoints.len() >= 2 {
+        return ac.range_waypoints.iter().map(|(&f, &p)| (f, p)).collect();
+    }
+    if let Some(((f0, p0), (f1, p1))) = ac.range_start.zip(ac.range_end) {
+        return if f0 <= f1 { vec![(f0, p0), (f1, p1)] } else { vec![(f1, p1), (f0, p0)] };
+    }
+    Vec::new()
+}
+
+fn eval_range_preview_entry(
+    barrier: &[bool],
+    bounds: DRect,
+    seed: [i32; 2],
+    manual: bool,
+    opts: SmartFillOptions,
+    fill_tiny: bool,
+    prev_sig: &mut Option<RegionSignature>,
+) -> RangePreviewEntry {
+    if manual || prev_sig.is_none() {
+        let res = smart_bucket_masks_with_barrier(barrier, bounds, &[seed], opts, fill_tiny);
+        if res.touched_border || res.pixel_count == 0 {
+            return RangePreviewEntry { seed: Some(seed), signature: None, score: 0.0, leaked: res.touched_border, manual };
+        }
+        let sig = extract_region_signature(bounds, &res.mask);
+        *prev_sig = sig.clone();
+        return RangePreviewEntry { seed: Some(seed), signature: sig, score: 1.0, leaked: false, manual };
+    }
+    let Some(prev) = prev_sig.as_ref() else {
+        return RangePreviewEntry { seed: Some(seed), signature: None, score: 0.0, leaked: false, manual: false };
+    };
+    let m = match_region_in_barrier_opts(barrier, bounds, prev, seed, opts, fill_tiny);
+    if m.matched {
+        *prev_sig = m.signature.clone();
+        RangePreviewEntry { seed: m.seed, signature: m.signature, score: m.score, leaked: false, manual: false }
+    } else {
+        RangePreviewEntry { seed: Some(seed), signature: None, score: m.score, leaked: m.touched_border, manual: false }
+    }
+}
+
+/// Computes non-destructive Region Matching preview across consecutive unique cels along `range_waypoints`.
 pub(crate) fn recompute_range_preview(app: &mut PhotocraftApp) {
     let preview = {
         let Some(st) = app.session.active() else {
@@ -1074,10 +1126,12 @@ pub(crate) fn recompute_range_preview(app: &mut PhotocraftApp) {
             return;
         };
         let ac = &app.ui.timeline.anim_color;
-        let Some(((f0, p0), (f1, p1))) = ac.range_start.zip(ac.range_end) else {
+        let waypoints = collected_range_waypoints(ac);
+        if waypoints.len() < 2 {
             return;
-        };
-        let ((from, pa), (to, pb)) = if f0 <= f1 { ((f0, p0), (f1, p1)) } else { ((f1, p1), (f0, p0)) };
+        }
+        let from = waypoints[0].0;
+        let to = waypoints[waypoints.len() - 1].0;
         let Some(v_len) = st.doc.layer(active_id).and_then(|l| l.video.as_ref()).map(|v| v.len()) else {
             return;
         };
@@ -1088,6 +1142,7 @@ pub(crate) fn recompute_range_preview(app: &mut PhotocraftApp) {
         let opts = SmartFillOptions {
             gap_radius: u32::from(ac.gap_radius),
             area_scale: u32::from(ac.area_scale),
+            min_area_ratio: ac.min_area_ratio.clamp(0.02, 0.50),
             ..Default::default()
         };
         let mut seen_cels = BTreeSet::new();
@@ -1100,7 +1155,8 @@ pub(crate) fn recompute_range_preview(app: &mut PhotocraftApp) {
                 continue;
             }
             let ov = ac.range_overrides.get(&f).copied();
-            let seed = preview_seed_for_frame(f, from, to, pa, pb, prev_sig.as_ref(), ov);
+            let wp_exact = ac.range_waypoints.contains_key(&f);
+            let seed = preview_seed_for_waypoints(f, &waypoints, prev_sig.as_ref(), ov);
             let req = PreviewBarrierReq {
                 active_id,
                 frame: f,
@@ -1113,26 +1169,7 @@ pub(crate) fn recompute_range_preview(app: &mut PhotocraftApp) {
             let Some(barrier) = resolve_preview_barrier(&st.doc, req) else {
                 continue;
             };
-            let entry = if ov.is_some() || prev_sig.is_none() {
-                let res = smart_bucket_mask_with_barrier(&barrier, bounds, seed[0], seed[1], opts);
-                if res.touched_border || res.pixel_count == 0 {
-                    RangePreviewEntry { seed: Some(seed), signature: None, score: 0.0, leaked: res.touched_border, manual: ov.is_some() }
-                } else {
-                    let sig = extract_region_signature(bounds, &res.mask);
-                    prev_sig = sig.clone();
-                    RangePreviewEntry { seed: Some(seed), signature: sig, score: 1.0, leaked: false, manual: ov.is_some() }
-                }
-            } else if let Some(prev) = prev_sig.as_ref() {
-                let m = match_region_in_barrier(&barrier, bounds, prev, seed, opts);
-                if m.matched {
-                    prev_sig = m.signature.clone();
-                    RangePreviewEntry { seed: m.seed, signature: m.signature, score: m.score, leaked: false, manual: false }
-                } else {
-                    RangePreviewEntry { seed: Some(seed), signature: None, score: m.score, leaked: m.touched_border, manual: false }
-                }
-            } else {
-                RangePreviewEntry { seed: Some(seed), signature: None, score: 0.0, leaked: false, manual: false }
-            };
+            let entry = eval_range_preview_entry(&barrier, bounds, seed, ov.is_some() || wp_exact, opts, ac.fill_tiny_gaps, &mut prev_sig);
             entries.insert(f, entry);
         }
         RangeFillPreview { from, to, entries }
@@ -1159,21 +1196,15 @@ fn handle_range_fill_input(app: &mut PhotocraftApp, response: &egui::Response, x
         && let Some(pos) = response.interact_pointer_pos()
     {
         let pt = xf.to_doc(pos);
-        if let Some(prev) = app.ui.timeline.anim_color.range_preview.as_ref()
-            && (prev.from..=prev.to).contains(&frame)
-        {
-            let target_f = representative_frame_in_range(app, prev.from, prev.to, frame);
-            app.ui.timeline.anim_color.range_overrides.insert(target_f, [pt[0].round() as i32, pt[1].round() as i32]);
-            recompute_range_preview(app);
-            return true;
-        }
-        if app.ui.timeline.anim_color.range_start.is_none() || app.ui.timeline.anim_color.range_end.is_some() {
-            app.ui.timeline.anim_color.range_start = Some((frame, pt));
-            app.ui.timeline.anim_color.range_end = None;
-            app.ui.timeline.anim_color.range_overrides.clear();
-            app.ui.timeline.anim_color.range_preview = None;
-        } else {
-            app.ui.timeline.anim_color.range_end = Some((frame, pt));
+        let ac = &mut app.ui.timeline.anim_color;
+        let was_previewing = ac.range_preview.is_some();
+        ac.range_waypoints.insert(frame, pt);
+        ac.range_waypoint_order.retain(|&f| f != frame);
+        ac.range_waypoint_order.push(frame);
+        ac.range_overrides.remove(&frame);
+        sync_range_endpoints(ac);
+        ac.range_preview = None;
+        if was_previewing && ac.range_waypoints.len() >= 2 {
             recompute_range_preview(app);
         }
         return true;
@@ -1495,15 +1526,60 @@ fn paint_color_suite_gestures(app: &PhotocraftApp, painter: &egui::Painter, xf: 
             painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
         }
     }
-    if let Some((f0, p0)) = ac.range_start {
-        let sp = xf.to_screen(p0[0] as f32, p0[1] as f32);
-        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.accent));
-        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("A:{}", f0 + 1), egui::FontId::monospace(10.0), t.accent_text);
+    paint_range_waypoints(ac, painter, xf, t);
+}
+
+fn paint_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 0.5 {
+        return;
     }
-    if let Some((f1, p1)) = ac.range_end {
-        let sp = xf.to_screen(p1[0] as f32, p1[1] as f32);
-        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.warning));
-        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("B:{}", f1 + 1), egui::FontId::monospace(10.0), t.warning);
+    let dir = delta / len;
+    let step = (dash + gap).max(1.0);
+    let mut dist = 0.0;
+    while dist < len {
+        let end = (dist + dash).min(len);
+        painter.line_segment([a + dir * dist, a + dir * end], stroke);
+        dist += step;
+    }
+}
+
+fn paint_range_waypoints(ac: &AnimColorUiState, painter: &egui::Painter, xf: &ViewXform, t: &Tokens) {
+    if ac.mode != AnimColorMode::RangeFill {
+        return;
+    }
+    let wps: Vec<(usize, [f64; 2])> = if !ac.range_waypoints.is_empty() {
+        ac.range_waypoints.iter().map(|(&f, &p)| (f, p)).collect()
+    } else {
+        let mut fallback = Vec::new();
+        if let Some(a) = ac.range_start {
+            fallback.push(a);
+        }
+        if let Some(b) = ac.range_end {
+            fallback.push(b);
+        }
+        fallback
+    };
+    if wps.is_empty() {
+        return;
+    }
+    let screen_pts: Vec<(usize, Pos2)> = wps.iter().map(|&(f, p)| (f, xf.to_screen(p[0] as f32, p[1] as f32))).collect();
+    for pair in screen_pts.windows(2) {
+        paint_dashed_segment(painter, pair[0].1, pair[1].1, Stroke::new(1.5, t.accent), 6.0, 4.0);
+    }
+    let last_idx = screen_pts.len() - 1;
+    for (idx, &(f, sp)) in screen_pts.iter().enumerate() {
+        let col = if idx == 0 {
+            t.accent
+        } else if idx == last_idx {
+            t.warning
+        } else {
+            t.accent_text
+        };
+        painter.circle_filled(sp, 3.5, col);
+        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, col));
+        painter.text(sp + vec2(8.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("W{}:F{}", idx + 1, f + 1), egui::FontId::monospace(10.0), col);
     }
 }
 
