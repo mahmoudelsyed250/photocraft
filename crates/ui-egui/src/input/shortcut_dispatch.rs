@@ -146,6 +146,7 @@ impl Focus {
             || crate::layer_row_ui::rename_active(ctx)
             || crate::panels::timeline_audio::audio_rename_active(ctx)
             || crate::panels::timeline_stack::stack_rename_active(ctx)
+            || crate::panels::timeline_camera_graph::camera_rename_active(ctx)
             || crate::zoom_field::editing(ctx)
         {
             Focus::Text
@@ -367,13 +368,24 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
     ran
 }
 
-fn pointer_over_camera_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+pub(crate) fn pointer_over_camera_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
     crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
         && app
             .ui
             .timeline
             .fresh_camera_studio_rect(ctx.cumulative_frame_nr())
             .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))))
+}
+
+pub(crate) fn pointer_over_camera_graph(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    pointer_over_camera_studio(app, ctx)
+        || (app.ui.timeline.open
+            && app.ui.timeline.filter_tab == crate::timeline_ui::TimelineFilterTab::CameraGraph
+            && app
+                .ui
+                .timeline
+                .last_rect
+                .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)))))
 }
 
 fn pointer_over_audio_studio(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
@@ -582,18 +594,35 @@ pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, ctx: &egui::Con
 }
 
 fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, frames: &[usize]) -> bool {
-    let cur = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.current);
+    let (cur, cam_id) = app
+        .session
+        .active()
+        .map_or((0, None), |st| {
+            let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+            let cid = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc)
+                .or_else(|| st.doc.timeline.as_ref().and_then(|t| t.camera.as_ref()))
+                .map(|c| c.id.0);
+            (cur, cid)
+        });
+    let mut base_params = serde_json::Map::new();
+    if let Some(cid) = cam_id {
+        base_params.insert("cameraId".into(), json!(cid));
+    }
     match id {
         "edit.clear" => {
             if !frames.is_empty() {
-                run_timeline_cmd(app, ctx, "animation.camera.deleteKeys", json!({ "frames": frames }), true);
+                let mut p = base_params;
+                p.insert("frames".into(), json!(frames));
+                run_timeline_cmd(app, ctx, "animation.camera.deleteKeys", serde_json::Value::Object(p), true);
                 app.ui.timeline.selection.clear();
             }
             true
         }
         "edit.copy" => {
             if !frames.is_empty() {
-                run_timeline_cmd(app, ctx, "animation.camera.copyKeys", json!({ "frames": frames }), false);
+                let mut p = base_params;
+                p.insert("frames".into(), json!(frames));
+                run_timeline_cmd(app, ctx, "animation.camera.copyKeys", serde_json::Value::Object(p), false);
                 app.ui.status = tl!("Copied camera keyframes.").into();
                 app.ui.status_error = false;
             }
@@ -601,13 +630,19 @@ fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Contex
         }
         "edit.cut" => {
             if !frames.is_empty() {
-                run_timeline_cmd(app, ctx, "animation.camera.cutKeys", json!({ "frames": frames }), true);
+                let mut p = base_params;
+                p.insert("frames".into(), json!(frames));
+                run_timeline_cmd(app, ctx, "animation.camera.cutKeys", serde_json::Value::Object(p), true);
                 app.ui.timeline.selection.clear();
             }
             true
         }
         "edit.paste" | "edit.pasteSpecial.pasteInPlace" => {
-            run_timeline_cmd(app, ctx, "animation.camera.pasteKeys", json!({ "atFrame": cur }), true);
+            if app.session.camera_clipboard.as_ref().is_some_and(|c| !c.is_empty()) {
+                let mut p = base_params;
+                p.insert("atFrame".into(), json!(cur));
+                run_timeline_cmd(app, ctx, "animation.camera.pasteKeys", serde_json::Value::Object(p), true);
+            }
             true
         }
         _ => false,
@@ -615,11 +650,16 @@ fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Contex
 }
 
 /// Contextual Shift+Delete / Shift+Backspace on focused Timeline: Ripple Deletes selected audio clips,
-/// or deletes drawing frame slots.
+/// deletes selected camera keys in Camera & Graph context, or deletes drawing frame slots.
 pub(crate) fn dispatch_timeline_delete_slots(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let audio_ids: Vec<u64> = app.ui.timeline.selection.selected_audio_clips().into_iter().map(|c| c.0).collect();
     if !audio_ids.is_empty() {
         run_timeline_cmd(app, ctx, "animation.audio.deleteClips", json!({ "clipIds": audio_ids, "ripple": true }), true);
+        return;
+    }
+    if pointer_over_camera_graph(app, ctx) || matches!(app.ui.timeline.selection, crate::timeline_ui::TimelineSelection::Camera(_)) {
+        let frames: Vec<usize> = app.ui.timeline.selection.camera_frames().map(|s| s.iter().copied().collect()).unwrap_or_default();
+        let _ = dispatch_camera_timeline_shortcut(app, ctx, "edit.clear", &frames);
         return;
     }
     let Some(st) = app.session.active() else { return };
@@ -634,11 +674,11 @@ fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, al
     use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
     let Some(st) = app.session.active() else { return false };
     let Some(tl) = st.doc.timeline.as_ref() else { return false };
-    let over_cam_studio = pointer_over_camera_studio(app, ctx);
+    let over_cam_graph = pointer_over_camera_graph(app, ctx);
     let over_aud_studio = pointer_over_audio_studio(app, ctx);
     let hover_aud_track = ctx.input(|i| i.pointer.hover_pos()).and_then(|pos| app.ui.timeline.audio_track_at(pos));
 
-    if over_cam_studio || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
+    if over_cam_graph || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
         if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref())
             && !cam.keys.is_empty()
         {
@@ -695,7 +735,7 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
         return false;
     }
     use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
-    let over_cam_studio = pointer_over_camera_studio(app, ctx);
+    let over_cam_graph = pointer_over_camera_graph(app, ctx);
     let over_aud_studio = pointer_over_audio_studio(app, ctx);
     let over_aud_track = ctx
         .input(|i| i.pointer.hover_pos())
@@ -704,6 +744,16 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
 
     if id == "select.all" {
         return dispatch_timeline_select_all(app, ctx, false);
+    }
+    if over_cam_graph && !matches!(app.ui.timeline.selection, TimelineSelection::Audio { .. }) {
+        let frames: Vec<usize> = app
+            .ui
+            .timeline
+            .selection
+            .camera_frames()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        return dispatch_camera_timeline_shortcut(app, ctx, id, &frames);
     }
     match app.ui.timeline.selection.clone() {
         TimelineSelection::Audio { .. } => dispatch_audio_timeline_shortcut(app, ctx, id, shift),
@@ -722,7 +772,7 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
             dispatch_audio_timeline_shortcut(app, ctx, id, shift)
         }
         TimelineSelection::None
-            if (over_cam_studio || app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph)
+            if (over_cam_graph || app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph)
                 && matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace")
                 && app.session.camera_clipboard.as_ref().is_some_and(|c| !c.is_empty()) =>
         {

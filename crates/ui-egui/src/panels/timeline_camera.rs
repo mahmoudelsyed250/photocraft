@@ -48,6 +48,7 @@ pub(crate) struct CameraMenuResult {
     pub discard_free_preview: bool,
     pub fit_frame_range: Option<(usize, usize)>,
     pub scrubbed_frame: Option<usize>,
+    pub scrub_is_drag: bool,
     pub toggle_camera_popup: bool,
     pub camera_btn_rect: Option<Rect>,
     pub close_popup: bool,

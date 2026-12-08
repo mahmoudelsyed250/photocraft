@@ -102,14 +102,16 @@ pub(crate) fn is_included_in_bake(doc: &Document, path: &[usize], layer: &Layer,
 }
 
 /// Clone `doc` with any excluded or non-included layers hidden, returning `(bake_doc, source_ids)`.
-fn prepare_bake_doc(doc: &Document, exclude_target: Option<LayerId>) -> Result<(Document, Vec<LayerId>)> {
+fn prepare_bake_doc(doc: &Document, exclude_target: Option<LayerId>, animation_only: bool) -> Result<(Document, Vec<LayerId>)> {
+    let has_any_anim = animation_only && doc.walk().into_iter().any(|(_, _, l)| !l.is_group() && l.video.is_some());
     let mut source_ids = Vec::new();
     let mut hide_in_tmp = Vec::new();
     for (path, _, layer) in doc.walk() {
         if layer.is_group() {
             continue;
         }
-        if is_included_in_bake(doc, &path, layer, exclude_target) {
+        let excluded_by_anim_only = animation_only && (doc.is_background(layer.id) || (has_any_anim && layer.video.is_none()));
+        if !excluded_by_anim_only && is_included_in_bake(doc, &path, layer, exclude_target) {
             source_ids.push(layer.id);
         } else if layer.visible {
             hide_in_tmp.push(layer.id);
@@ -140,6 +142,7 @@ fn cel_bake(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "animation.cel.bake";
     object(p, CMD)?;
     let hide_sources = bool_param(CMD, p, "hideSources", false)?;
+    let animation_only = bool_param(CMD, p, "animationOnly", false)?;
     let (id, frame, cel) = s.edit("Record Visible into Frame", |doc, active| {
         crate::video_cmds::store(doc);
         let id = active.ok_or(EngineError::NoDocument)?;
@@ -151,7 +154,7 @@ fn cel_bake(s: &mut Session, p: &Value) -> Result<Value> {
         if locks.all || locks.pixels {
             return Err(EngineError::Other(format!("Could not complete your request because the layer \"{}\" is locked", target.name)));
         }
-        let (tmp, source_ids) = prepare_bake_doc(doc, Some(id))?;
+        let (tmp, source_ids) = prepare_bake_doc(doc, Some(id), animation_only)?;
         let fmt = with_alpha(doc);
         let surf = photocraft_compose::flatten_to_surface(&tmp, fmt, None);
         let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
@@ -180,6 +183,7 @@ fn layer_from_visible(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "animation.layer.fromVisible";
     object(p, CMD)?;
     let hide_sources = bool_param(CMD, p, "hideSources", false)?;
+    let animation_only = bool_param(CMD, p, "animationOnly", false)?;
     let name = match p.get("name") {
         None | Some(Value::Null) => None,
         Some(Value::String(n)) => Some(n.clone()),
@@ -192,7 +196,7 @@ fn layer_from_visible(s: &mut Session, p: &Value) -> Result<Value> {
             let frames = t.duration.clamp(1, photocraft_doc::video::MAX_FRAMES);
             (frames, t.current.min(frames - 1), t.fps)
         };
-        let (tmp, source_ids) = prepare_bake_doc(doc, None)?;
+        let (tmp, source_ids) = prepare_bake_doc(doc, None, animation_only)?;
         let fmt = with_alpha(doc);
         let surf = photocraft_compose::flatten_to_surface(&tmp, fmt, None);
         let mut exposure = vec![CelId::EMPTY; frames];
@@ -718,11 +722,17 @@ macro_rules! spec {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("animation.cel.bake", "Record Visible into Frame", r#"{"hideSources":bool=false} → {layer, frame, cel}"#, has_video, |s, p| cel_bake(s, p)),
+        spec!(
+            "animation.cel.bake",
+            "Record Visible into Frame",
+            r#"{"hideSources":bool=false, "animationOnly":bool=false} → {layer, frame, cel}"#,
+            has_video,
+            |s, p| cel_bake(s, p)
+        ),
         spec!(
             "animation.layer.fromVisible",
             "Layer from Visible",
-            r#"{"name":str?, "hideSources":bool=false} → {layer, frame}"#,
+            r#"{"name":str?, "hideSources":bool=false, "animationOnly":bool=false} → {layer, frame}"#,
             has_timeline,
             |s, p| layer_from_visible(s, p)
         ),
@@ -1036,5 +1046,60 @@ mod tests {
         assert!(s.undo());
         assert!(s.active().unwrap().doc.layer(l1).is_some());
         assert!(s.active().unwrap().doc.layer(l2).is_some());
+    }
+
+    #[test]
+    fn animation_only_bake_and_from_visible_single_undo_preserves_visibility() {
+        let (mut s, bg, anim1) = anim_session(8);
+        s.execute("layer.select", json!({"layer": bg.0})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+
+        s.execute("layer.new.staticLayer", json!({"name": "Static"})).unwrap();
+        let stat = s.active().unwrap().active_layer.unwrap();
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 16, "height": 16})).unwrap();
+        s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        s.execute("layer.select", json!({"layer": anim1.0})).unwrap();
+        s.execute("select.rect", json!({"x": 4, "y": 4, "width": 8, "height": 8})).unwrap();
+        s.execute("edit.fill", json!({"color": "#00ff00"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        s.execute("layer.new.layer", json!({"name": "Anim2"})).unwrap();
+        let anim2 = s.active().unwrap().active_layer.unwrap();
+        let past_before = s.active().unwrap().history.past_len();
+
+        s.execute("animation.cel.bake", json!({"hideSources": false, "animationOnly": true})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1, "single Undo step");
+        assert!(s.active().unwrap().doc.layer(bg).unwrap().visible);
+        assert!(s.active().unwrap().doc.layer(stat).unwrap().visible);
+        assert!(s.active().unwrap().doc.layer(anim1).unwrap().visible);
+        // Outside anim1 (e.g. x=1, y=1) must be transparent (no bg red, no static blue).
+        assert!(close(rgba(&s, anim2, 1, 1), [0.0, 0.0, 0.0, 0.0]));
+        assert!(close(rgba(&s, anim2, 6, 6), [0.0, 1.0, 0.0, 1.0]));
+
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        assert!(s.active().unwrap().doc.layer(anim2).unwrap().video.as_ref().unwrap().cel_at(0).unwrap().is_empty());
+
+        // Doc with NO animation layers + animationOnly=true hides only Background in tmp snapshot.
+        let mut s2 = Session::new();
+        s2.execute("file.new", json!({"width": 32, "height": 32, "background": "white"})).unwrap();
+        s2.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+        let bg2 = s2.active().unwrap().doc.layers[0].id;
+        s2.execute("layer.new.staticLayer", json!({"name": "Ink"})).unwrap();
+        s2.execute("select.rect", json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s2.execute("edit.fill", json!({"color": "#00ff00"})).unwrap();
+        s2.execute("select.deselect", json!({})).unwrap();
+
+        let past2 = s2.active().unwrap().history.past_len();
+        let res = s2.execute("animation.layer.fromVisible", json!({"hideSources": false, "animationOnly": true})).unwrap();
+        let cap_id = LayerId(res["layer"].as_u64().unwrap());
+        assert_eq!(s2.active().unwrap().history.past_len(), past2 + 1);
+        assert!(s2.active().unwrap().doc.layer(bg2).unwrap().visible);
+        assert!(close(rgba(&s2, cap_id, 20, 20), [0.0, 0.0, 0.0, 0.0]), "Background excluded");
+        assert!(close(rgba(&s2, cap_id, 4, 4), [0.0, 1.0, 0.0, 1.0]), "Static Ink kept");
+        assert!(s2.undo());
+        assert!(s2.active().unwrap().doc.layer(cap_id).is_none());
     }
 }

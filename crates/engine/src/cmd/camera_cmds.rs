@@ -1,6 +1,6 @@
 //! 2D animation camera rig, cut track, shake, motion blur, and HUD layer pinning commands.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use photocraft_doc::LabelColor;
@@ -255,6 +255,7 @@ fn key_json(k: &CameraKey) -> Value {
     obj.insert("zoom".into(), json!(k.zoom));
     obj.insert("rotation".into(), json!(k.rotation));
     obj.insert("interp".into(), interp_json(k.interp));
+    obj.insert("breakdown".into(), json!(k.breakdown));
     if let Some(ix) = k.interp_x {
         obj.insert("interpX".into(), interp_json(ix));
     }
@@ -315,6 +316,7 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
     let iy_opt = opt_interp(cmd, p, "interpY", false)?;
     let iz_opt = opt_interp(cmd, p, "interpZoom", false)?;
     let ir_opt = opt_interp(cmd, p, "interpRot", false)?;
+    let breakdown_opt = opt_bool(cmd, p, "breakdown")?;
     let clear_ch_interps = opt_bool(cmd, p, "clearChannelInterps")?.unwrap_or(false);
     let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
@@ -338,7 +340,7 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
             interp_y: iy_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_y)),
             interp_zoom: iz_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_zoom)),
             interp_rot: ir_opt.or_else(|| existing.as_ref().and_then(|k| k.interp_rot)),
-            breakdown: existing.as_ref().is_some_and(|k| k.breakdown),
+            breakdown: breakdown_opt.unwrap_or_else(|| existing.as_ref().is_some_and(|k| k.breakdown)),
         };
         if clear_ch_interps && let Some(i) = interp_opt {
             if ix_opt.is_none() {
@@ -368,6 +370,7 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
             "zoom": key.zoom,
             "rotation": key.rotation,
             "interp": interp_json(key.interp),
+            "breakdown": key.breakdown,
             "keyCount": key_count,
         }))
     })
@@ -1287,6 +1290,67 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn slide_proportional_breakdowns(
+    orig_keys: &[CameraKey],
+    direct_moves: &BTreeMap<u32, u32>,
+    direct_orig_set: &BTreeSet<u32>,
+    max_frame: u32,
+) -> BTreeMap<u32, u32> {
+    let mut slid = BTreeMap::new();
+    for (idx, k) in orig_keys.iter().enumerate() {
+        if !k.breakdown || direct_orig_set.contains(&k.frame) {
+            continue;
+        }
+        let Some(prev_n) = orig_keys[..idx].iter().rfind(|x| !x.breakdown) else { continue };
+        let Some(next_n) = orig_keys[idx + 1..].iter().find(|x| !x.breakdown) else { continue };
+        if next_n.frame <= prev_n.frame {
+            continue;
+        }
+        let p_new = direct_moves.get(&prev_n.frame).copied().unwrap_or(prev_n.frame);
+        let n_new = direct_moves.get(&next_n.frame).copied().unwrap_or(next_n.frame);
+        if p_new == prev_n.frame && n_new == next_n.frame {
+            continue;
+        }
+        let ratio = f64::from(k.frame - prev_n.frame) / f64::from(next_n.frame - prev_n.frame);
+        let raw = (f64::from(p_new) + ratio * (f64::from(n_new) - f64::from(p_new))).round().clamp(0.0, f64::from(max_frame)) as u32;
+        let target = if n_new > p_new.saturating_add(1) {
+            raw.clamp(p_new + 1, n_new - 1)
+        } else {
+            raw
+        };
+        slid.insert(k.frame, target);
+    }
+    slid
+}
+
+fn find_free_frame(preferred: u32, occupied: &BTreeSet<u32>, max_frame: u32) -> Option<u32> {
+    if !occupied.contains(&preferred) && preferred <= max_frame {
+        return Some(preferred);
+    }
+    for d in 1..=max_frame {
+        let up = preferred.saturating_add(d);
+        if up <= max_frame && !occupied.contains(&up) {
+            return Some(up);
+        }
+        if let Some(dn) = preferred.checked_sub(d)
+            && !occupied.contains(&dn)
+        {
+            return Some(dn);
+        }
+    }
+    None
+}
+
+fn place_slid_breakdowns(track: &mut CameraTrack, slid: Vec<(CameraKey, u32)>, occupied: &mut BTreeSet<u32>, max_frame: u32) {
+    for (mut k, target) in slid {
+        if let Some(free) = find_free_frame(target, occupied, max_frame) {
+            k.frame = free;
+            occupied.insert(free);
+            track.set_key(k);
+        }
+    }
+}
+
 fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.moveKeys";
     let obj = req_object(cmd, p)?;
@@ -1296,6 +1360,7 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cam_id = opt_camera_id(cmd, p)?;
     let frames = parse_frame_list(cmd, p, "frames", duration)?;
+    let slide_breakdowns = opt_bool(cmd, p, "slideBreakdowns")?.unwrap_or(true);
     let delta = obj
         .get("delta")
         .and_then(Value::as_i64)
@@ -1314,6 +1379,7 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
         if track.locked {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
+        let orig_keys = track.keys.clone();
         let mut moving: Vec<CameraKey> = Vec::new();
         track.keys.retain(|k| {
             if wanted.contains(&k.frame) {
@@ -1325,13 +1391,16 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
         });
         let moved = moving.len();
         let mut prev_frame: Option<u32> = None;
+        let mut direct_moves = BTreeMap::new();
         for k in &mut moving {
-            let shifted = (i64::from(k.frame) + i64::from(delta)).clamp(0, max_frame) as u32;
+            let orig_f = k.frame;
+            let shifted = (i64::from(orig_f) + i64::from(delta)).clamp(0, max_frame) as u32;
             k.frame = match prev_frame {
                 Some(prev) => shifted.max(prev.saturating_add(1)),
                 None => shifted,
             };
             prev_frame = Some(k.frame);
+            direct_moves.insert(orig_f, k.frame);
         }
         if moving.last().is_some_and(|k| i64::from(k.frame) > max_frame) {
             let mut limit = max_frame as u32;
@@ -1339,14 +1408,213 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
                 k.frame = k.frame.min(limit);
                 limit = k.frame.saturating_sub(1);
             }
+            direct_moves.clear();
+            for (src, dst) in orig_keys.iter().filter(|k| wanted.contains(&k.frame)).zip(moving.iter()) {
+                direct_moves.insert(src.frame, dst.frame);
+            }
+        }
+        let slid_map = if slide_breakdowns {
+            slide_proportional_breakdowns(&orig_keys, &direct_moves, &wanted, max_frame as u32)
+        } else {
+            BTreeMap::new()
+        };
+        let mut slid_keys = Vec::new();
+        if !slid_map.is_empty() {
+            track.keys.retain(|k| {
+                if let Some(&target) = slid_map.get(&k.frame) {
+                    slid_keys.push((k.clone(), target));
+                    false
+                } else {
+                    true
+                }
+            });
         }
         let out_frames: Vec<u32> = moving.iter().map(|k| k.frame).collect();
         for k in moving {
             track.set_key(k);
         }
+        let mut occupied: BTreeSet<u32> = track.keys.iter().map(|k| k.frame).collect();
+        place_slid_breakdowns(track, slid_keys, &mut occupied, max_frame as u32);
+        track.normalize();
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
         Ok(json!({ "moved": moved, "frames": out_frames, "keyCount": key_count }))
+    })
+}
+
+struct CameraKeyEditSpec {
+    orig_frame: u32,
+    new_frame: u32,
+    x: Option<f32>,
+    y: Option<f32>,
+    zoom: Option<f32>,
+    rotation: Option<f32>,
+    breakdown: Option<bool>,
+    interp: Option<CameraInterp>,
+    interp_x: Option<CameraInterp>,
+    interp_y: Option<CameraInterp>,
+    interp_zoom: Option<CameraInterp>,
+    interp_rot: Option<CameraInterp>,
+    clear_channel_interps: bool,
+}
+
+fn parse_edit_key_spec(cmd: &str, v: &Value, duration: usize) -> Result<CameraKeyEditSpec> {
+    req_object(cmd, v)?;
+    let orig_frame = req_u32_frame(cmd, v, "origFrame", duration)?;
+    let new_frame = if v.get("newFrame").is_some_and(|n| !n.is_null()) {
+        req_u32_frame(cmd, v, "newFrame", duration)?
+    } else {
+        orig_frame
+    };
+    Ok(CameraKeyEditSpec {
+        orig_frame,
+        new_frame,
+        x: opt_f32(cmd, v, "x", -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)?,
+        y: opt_f32(cmd, v, "y", -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)?,
+        zoom: opt_f32(cmd, v, "zoom", MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM)?,
+        rotation: opt_f32(cmd, v, "rotation", -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION)?,
+        breakdown: opt_bool(cmd, v, "breakdown")?,
+        interp: opt_interp(cmd, v, "interp", true)?,
+        interp_x: opt_interp(cmd, v, "interpX", false)?,
+        interp_y: opt_interp(cmd, v, "interpY", false)?,
+        interp_zoom: opt_interp(cmd, v, "interpZoom", false)?,
+        interp_rot: opt_interp(cmd, v, "interpRot", false)?,
+        clear_channel_interps: opt_bool(cmd, v, "clearChannelInterps")?.unwrap_or(false),
+    })
+}
+
+fn build_edited_key(track: &CameraTrack, spec: &CameraKeyEditSpec, fps: f32, locks: CameraChannelLocks) -> CameraKey {
+    let mut key = track.key_at(spec.orig_frame).cloned().unwrap_or_else(|| {
+        let base = track.eval_base_at(spec.orig_frame as usize, fps);
+        CameraKey { frame: spec.orig_frame, x: base.x, y: base.y, zoom: base.zoom, rotation: base.rotation, ..CameraKey::default() }
+    });
+    key.frame = spec.new_frame;
+    if !locks.x && let Some(v) = spec.x {
+        key.x = v;
+    }
+    if !locks.y && let Some(v) = spec.y {
+        key.y = v;
+    }
+    if !locks.zoom && let Some(v) = spec.zoom {
+        key.zoom = v;
+    }
+    if !locks.rotation && let Some(v) = spec.rotation {
+        key.rotation = v;
+    }
+    if let Some(bd) = spec.breakdown {
+        key.breakdown = bd;
+    }
+    if spec.clear_channel_interps {
+        key.interp_x = None;
+        key.interp_y = None;
+        key.interp_zoom = None;
+        key.interp_rot = None;
+    }
+    if let Some(i) = spec.interp {
+        key.interp = i;
+    }
+    if let Some(i) = spec.interp_x {
+        key.interp_x = Some(i);
+    }
+    if let Some(i) = spec.interp_y {
+        key.interp_y = Some(i);
+    }
+    if let Some(i) = spec.interp_zoom {
+        key.interp_zoom = Some(i);
+    }
+    if let Some(i) = spec.interp_rot {
+        key.interp_rot = Some(i);
+    }
+    key.sanitize();
+    key
+}
+
+fn decollide_edited_frames(edited: &mut [(u32, CameraKey)], max_frame: u32) {
+    edited.sort_by_key(|(orig, k)| (k.frame, *orig));
+    let mut prev: Option<u32> = None;
+    for (_, k) in edited.iter_mut() {
+        k.frame = match prev {
+            Some(p) => k.frame.max(p.saturating_add(1)),
+            None => k.frame,
+        };
+        prev = Some(k.frame);
+    }
+    if edited.last().is_some_and(|(_, k)| k.frame > max_frame) {
+        let mut limit = max_frame;
+        for (_, k) in edited.iter_mut().rev() {
+            k.frame = k.frame.min(limit);
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+}
+
+fn edit_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.editKeys";
+    let obj = req_object(cmd, p)?;
+    let (duration, fps) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.fps)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let slide_breakdowns = opt_bool(cmd, p, "slideBreakdowns")?.unwrap_or(true);
+    let arr = obj.get("edits").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edits` must be a JSON array"))?;
+    if arr.is_empty() {
+        return Err(bad(cmd, "`edits` cannot be empty"));
+    }
+    if arr.len() > MAX_REPORTED_KEYS {
+        return Err(bad(cmd, format!("cannot edit more than {MAX_REPORTED_KEYS} keys at once")));
+    }
+    let mut specs_vec = Vec::with_capacity(arr.len());
+    for item in arr {
+        specs_vec.push(parse_edit_key_spec(cmd, item, duration)?);
+    }
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+    let max_frame = (duration - 1) as u32;
+
+    s.edit("Edit Camera Keys", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let orig_keys = track.keys.clone();
+        let mut edited: Vec<(u32, CameraKey)> = specs_vec
+            .iter()
+            .map(|sp| (sp.orig_frame, build_edited_key(track, sp, fps, locks)))
+            .collect();
+        decollide_edited_frames(&mut edited, max_frame);
+
+        let direct_orig_set: BTreeSet<u32> = edited.iter().map(|(orig, _)| *orig).collect();
+        let direct_moves: BTreeMap<u32, u32> = edited.iter().map(|(orig, k)| (*orig, k.frame)).collect();
+        let slid_map = if slide_breakdowns {
+            slide_proportional_breakdowns(&orig_keys, &direct_moves, &direct_orig_set, max_frame)
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut slid_keys = Vec::new();
+        track.keys.retain(|k| {
+            if direct_orig_set.contains(&k.frame) {
+                false
+            } else if let Some(&target) = slid_map.get(&k.frame) {
+                slid_keys.push((k.clone(), target));
+                false
+            } else {
+                true
+            }
+        });
+
+        let out_frames: Vec<u32> = edited.iter().map(|(_, k)| k.frame).collect();
+        for (_, k) in edited {
+            track.set_key(k);
+        }
+        let mut occupied: BTreeSet<u32> = track.keys.iter().map(|k| k.frame).collect();
+        place_slid_breakdowns(track, slid_keys, &mut occupied, max_frame);
+        track.normalize();
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "edited": out_frames.len(), "frames": out_frames, "keyCount": key_count }))
     })
 }
 
@@ -1554,7 +1822,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Camera Keyframe",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, frame?:current, x?:f32, y?:f32, zoom?:0.05..20, rotation?:-3600..3600, interp?, interpX?, interpY?, interpZoom?, interpRot?, clearChannelInterps?:bool} → {cameraId, frame, x, y, zoom, rotation, interp, keyCount}"#,
+            params: r#"{cameraId?:u64, frame?:current, x?:f32, y?:f32, zoom?:0.05..20, rotation?:-3600..3600, breakdown?:bool, interp?, interpX?, interpY?, interpZoom?, interpRot?, clearChannelInterps?:bool} → {cameraId, frame, x, y, zoom, rotation, interp, breakdown, keyCount}"#,
             enabled: has_timeline,
             journal: true,
             run: set_key,
@@ -1774,10 +2042,20 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Move Camera Keyframes",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, frames:[u32], delta:i32} → {moved, frames, keyCount}"#,
+            params: r#"{cameraId?:u64, frames:[u32], delta:i32, slideBreakdowns?:bool} → {moved, frames, keyCount}"#,
             enabled: has_timeline,
             journal: true,
             run: move_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.editKeys",
+            label: "Edit Camera Keys",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, edits:[{origFrame:u32, newFrame?:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, breakdown?:bool, interp?, interpX?, interpY?, interpZoom?, interpRot?, clearChannelInterps?:bool}], slideBreakdowns?:bool} → {edited, frames, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: edit_keys,
         },
         CommandSpec {
             id: "animation.camera.deleteKeys",
@@ -2037,5 +2315,104 @@ mod tests {
         let imp_id = imp["impact"]["id"].as_u64().unwrap();
         let upd = s.execute("animation.camera.shake.updateImpact", json!({"id": imp_id, "durationFrames": 12, "intensity": 40.0})).unwrap();
         assert_eq!(upd["impact"]["durationFrames"], 12);
+    }
+
+    #[test]
+    fn camera_edit_keys_atomic_single_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+        s.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 2, "x": 10.0, "y": 5.0, "zoom": 1.0, "rotation": 0.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 8, "x": 40.0, "y": -5.0, "zoom": 1.5, "rotation": 10.0})).unwrap();
+
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.camera.editKeys",
+                json!({
+                    "edits": [
+                        { "origFrame": 2, "newFrame": 4, "x": 25.0, "interpX": "easeInOut", "breakdown": true },
+                        { "origFrame": 8, "newFrame": 14, "zoom": 2.5, "interpZoom": { "bezier": { "cp1": [0.33, 0.0], "cp2": [0.67, 1.0] } } }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["edited"], 2);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1, "must commit in 1 Undo step");
+
+        let info = s.execute("animation.camera.info", json!({})).unwrap();
+        let keys = info["keys"].as_array().unwrap();
+        let k4 = keys.iter().find(|k| k["frame"] == 4).unwrap();
+        assert!((k4["x"].as_f64().unwrap() - 25.0).abs() < 1e-4);
+        assert_eq!(k4["breakdown"], true);
+        assert_eq!(k4["interpX"], "easeInOut");
+        let k14 = keys.iter().find(|k| k["frame"] == 14).unwrap();
+        assert!((k14["zoom"].as_f64().unwrap() - 2.5).abs() < 1e-4);
+
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        let keys_after = s.execute("animation.camera.info", json!({})).unwrap()["keys"].as_array().unwrap().clone();
+        assert!(keys_after.iter().any(|k| k["frame"] == 2 && (k["x"].as_f64().unwrap() - 10.0).abs() < 1e-4 && k["breakdown"] == false));
+        assert!(keys_after.iter().any(|k| k["frame"] == 8 && (k["zoom"].as_f64().unwrap() - 1.5).abs() < 1e-4));
+    }
+
+    #[test]
+    fn camera_breakdown_proportional_slide_and_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+        s.execute("timeline.create", json!({"duration": 40, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 0, "x": 0.0, "breakdown": false})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 4, "x": 50.0, "breakdown": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 10, "x": 100.0, "breakdown": false})).unwrap();
+
+        // Moving normal key 10 -> 20 slides breakdown 4 -> 8 (4/10 * 20 = 8).
+        s.execute("animation.camera.moveKeys", json!({"frames": [10], "delta": 10})).unwrap();
+        let frames_after_move: Vec<(u64, bool)> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["frame"].as_u64().unwrap(), k["breakdown"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(frames_after_move, vec![(0, false), (8, true), (20, false)]);
+
+        assert!(s.undo());
+        let frames_restored: Vec<(u64, bool)> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["frame"].as_u64().unwrap(), k["breakdown"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(frames_restored, vec![(0, false), (4, true), (10, false)]);
+
+        // Atomic editKeys moving 10 -> 20 also slides breakdown 4 -> 8 in 1 Undo step.
+        s.execute("animation.camera.editKeys", json!({"edits": [{"origFrame": 10, "newFrame": 20, "x": 120.0}]})).unwrap();
+        let frames_after_edit: Vec<(u64, bool)> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["frame"].as_u64().unwrap(), k["breakdown"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(frames_after_edit, vec![(0, false), (8, true), (20, false)]);
+
+        assert!(s.undo());
+        let frames_restored2: Vec<(u64, bool)> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["frame"].as_u64().unwrap(), k["breakdown"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(frames_restored2, vec![(0, false), (4, true), (10, false)]);
+
+        // slideBreakdowns: false keeps breakdown pinned at 4.
+        s.execute("animation.camera.editKeys", json!({"edits": [{"origFrame": 10, "newFrame": 20}], "slideBreakdowns": false})).unwrap();
+        let frames_no_slide: Vec<u64> = s.execute("animation.camera.info", json!({})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["frame"].as_u64().unwrap())
+            .collect();
+        assert_eq!(frames_no_slide, vec![0, 4, 20]);
     }
 }

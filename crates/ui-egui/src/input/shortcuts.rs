@@ -799,10 +799,12 @@ fn consume_plain_key(ctx: &egui::Context, target_key: Key) -> bool {
 
 /// Handles Timeline-specific keys that are contextually gated from Canvas:
 /// - Plain Space (non-repeat) toggles Play/Pause when Timeline owns Space, consuming the key so Hand/Pan never activates.
-/// - Shift+Delete / Shift+Backspace deletes selected frame slots when Timeline has focus.
+/// - Plain `F` over Camera & Graph fits selected keys (or all keys) without toggling Screen Mode.
+/// - Plain `Left` / `Right` arrows over Camera & Graph step frames instead of nudging canvas layers.
+/// - Shift+Delete / Shift+Backspace deletes selected frame slots / camera keys when Timeline has focus.
 /// - `S` when Audio range is selected hooks into Batch 3 Audio Split.
 /// - `Alt+Shift+1/2/3` classifies selected cel(s) as Key / Breakdown / In-Between.
-fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
+fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context, focus: crate::shortcut_dispatch::Focus) -> bool {
     if crate::shortcut_dispatch::timeline_owns_space(app, ctx) {
         let mut saw_space = false;
         let mut non_repeat = false;
@@ -827,6 +829,20 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) ->
             return true;
         }
     }
+    if focus == crate::shortcut_dispatch::Focus::None && crate::shortcut_dispatch::pointer_over_camera_graph(app, ctx) {
+        if consume_plain_key(ctx, Key::F) {
+            crate::timeline_ui::trigger_camera_graph_frame_fit(app, ctx);
+            return true;
+        }
+        if consume_plain_key(ctx, Key::ArrowLeft) {
+            crate::shortcut_dispatch::dispatch(app, ctx, "timeline.previousFrame");
+            return true;
+        }
+        if consume_plain_key(ctx, Key::ArrowRight) {
+            crate::shortcut_dispatch::dispatch(app, ctx, "timeline.nextFrame");
+            return true;
+        }
+    }
     if !crate::shortcut_dispatch::timeline_has_focus(app, ctx) {
         return false;
     }
@@ -838,7 +854,7 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context) ->
         app.ui.timeline.selection,
         crate::timeline_ui::TimelineSelection::Audio { ref clips, .. } if !clips.is_empty()
     ) || crate::shortcut_dispatch::resolve_audio_split_targets(app, ctx).is_some();
-    if has_audio_split && consume_plain_key(ctx, Key::S) {
+    if focus == crate::shortcut_dispatch::Focus::None && has_audio_split && consume_plain_key(ctx, Key::S) {
         crate::shortcut_dispatch::dispatch_audio_split_hook(app, ctx);
         return true;
     }
@@ -907,8 +923,8 @@ fn handle_registry_and_tool_keys(app: &mut PhotocraftApp, ctx: &egui::Context, f
     }
     // Inline type editing eats text and navigation keys; ⌘-shortcuts still reach the menus.
     let editing = crate::type_tool::handle_keys(app, ctx);
-    // Context-aware Timeline shortcuts (Space Play/Pause, Shift+Delete slots, Audio S split, Alt+Shift+1/2/3 CelKind).
-    if !editing && focus != crate::shortcut_dispatch::Focus::Text && handle_timeline_context_keys(app, ctx) {
+    // Context-aware Timeline shortcuts (Space Play/Pause, Camera Graph F/Left/Right, Shift+Delete slots, Audio S split, Alt+Shift+1/2/3 CelKind).
+    if !editing && focus != crate::shortcut_dispatch::Focus::Text && handle_timeline_context_keys(app, ctx, focus) {
         return true;
     }
     // ⌥⇧⌘N: a new layer at once, without the New Layer dialog ⇧⌘N opens (#4794).

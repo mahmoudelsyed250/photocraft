@@ -77,7 +77,7 @@ impl Group {
             Group::History => 200.0,
             Group::Layers => 320.0,
             Group::Brushes => 200.0,
-            Group::Timeline => 240.0,
+            Group::Timeline => 280.0,
             Group::CameraStudio => 340.0,
             Group::CameraSettings => 260.0,
             Group::AudioStudio => 220.0,

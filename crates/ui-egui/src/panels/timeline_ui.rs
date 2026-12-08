@@ -20,7 +20,7 @@ pub(crate) const SUBHEADER_H: f32 = 14.0;
 pub(crate) const MIN_CELL_PITCH: f32 = crate::panels::timeline_ruler::MIN_TIMELINE_PITCH;
 pub(crate) const MAX_CELL_PITCH: f32 = crate::panels::timeline_ruler::MAX_STRIP_PITCH;
 const DEFAULT_CELL_PITCH: f32 = 18.0;
-const DEFAULT_DOCKED_HEIGHT: f32 = 172.0;
+const DEFAULT_DOCKED_HEIGHT: f32 = 250.0;
 const DEFAULT_FLOAT_SIZE: [f32; 2] = [740.0, 195.0];
 const FLOAT_MIN_W: f32 = 460.0;
 const FLOAT_MAX_W: f32 = 1600.0;
@@ -889,6 +889,10 @@ pub struct TimelineUi {
     #[serde(default, skip)]
     pub(crate) camera_graph: crate::panels::timeline_camera_graph::CameraGraphState,
     #[serde(default, skip)]
+    pub camera_studio_pitch: f32,
+    #[serde(default, skip)]
+    pub camera_studio_scroll_x: f32,
+    #[serde(default, skip)]
     pub last_camera_studio_rect: Option<Rect>,
     #[serde(default, skip)]
     pub last_camera_studio_frame: u64,
@@ -1035,6 +1039,8 @@ impl Default for TimelineUi {
             camera_key_anchor: None,
             camera_key_drag: None,
             camera_graph: crate::panels::timeline_camera_graph::CameraGraphState::default(),
+            camera_studio_pitch: 24.0,
+            camera_studio_scroll_x: 0.0,
             last_camera_studio_rect: None,
             last_camera_studio_frame: 0,
             last_audio_studio_rect: None,
@@ -1870,7 +1876,28 @@ fn audio_studio_id() -> egui::Id {
     egui::Id::unique("tl-audio-studio-open")
 }
 
-fn apply_camera_studio_result(app: &mut PhotocraftApp, res: crate::panels::timeline_camera::CameraMenuResult) {
+pub(crate) fn collect_camera_locks(app: &PhotocraftApp, doc: &Document) -> Vec<(u64, photocraft_engine::CameraChannelLocks)> {
+    let mut out = Vec::new();
+    if let Some(rig) = doc.cameras.as_ref() {
+        for tr in &rig.tracks {
+            out.push((tr.id.0, app.session.camera_channel_locks(doc.id, tr.id)));
+        }
+    } else if let Some(cam) = doc.timeline.as_ref().and_then(|t| t.camera.as_ref()) {
+        out.push((cam.id.0, app.session.camera_channel_locks(doc.id, cam.id)));
+    }
+    out
+}
+
+pub(crate) fn trigger_camera_graph_frame_fit(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let has_sel = app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty());
+    app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::Auto);
+    app.ui.timeline.camera_graph.y_frame_selected = has_sel;
+    app.ui.timeline.camera_graph.y_zoom = 1.0;
+    app.ui.timeline.camera_graph.y_pan = 0.0;
+    ctx.request_repaint();
+}
+
+fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res: crate::panels::timeline_camera::CameraMenuResult) {
     if res.toggle_camera_view {
         app.ui.timeline.camera_view_active = !app.ui.timeline.camera_view_active;
     }
@@ -1894,11 +1921,36 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, res: crate::panels::timel
         app.audio_player.stop();
     }
     for (cmd, params) in res.actions {
-        let _ = app.run(cmd, params);
+        if let Err(e) = app.run(cmd, params) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
     }
     if let Some(sf) = res.scrubbed_frame {
-        let _ = app.run("timeline.setFrame", json!({ "frame": sf as u64 }));
+        if !app.ui.timeline.playing
+            && app.ui.timeline.audio_scrub_enabled
+            && (!res.scrub_is_drag || app.ui.timeline.last_scrub_audio_frame != Some(sf))
+            && let Some(st) = app.session.active()
+            && let (Some(audio), Some(t)) = (st.doc.audio.as_ref(), st.doc.timeline.as_ref())
+            && app.audio_player.play_scrub_frame(
+                audio,
+                t,
+                sf,
+                crate::panels::timeline_audio::ScrubOptions {
+                    exact_frame: app.ui.timeline.audio_scrub_exact_frame,
+                    window_ms: app.ui.timeline.audio_scrub_window_ms,
+                    volume: app.ui.timeline.audio_scrub_volume,
+                    is_drag: res.scrub_is_drag,
+                    mute_backward_drag: app.ui.timeline.audio_scrub_mute_backward,
+                },
+            )
+        {
+            app.ui.timeline.last_scrub_audio_frame = Some(sf);
+        }
+    } else if !ctx.input(|i| i.pointer.any_down()) {
+        app.ui.timeline.last_scrub_audio_frame = None;
     }
+    sync_timeline_selection_from_app(app);
 }
 
 pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -1909,6 +1961,7 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         return;
     };
     let t = Tokens::get(ui.ctx());
+    let locks_by_cam = collect_camera_locks(app, &doc);
     let mut selection = app.ui.timeline.selection.clone();
     let mut cam_key_anchor = app.ui.timeline.camera_key_anchor;
     let mut cam_key_drag = None;
@@ -1919,51 +1972,21 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut res = crate::panels::timeline_camera::CameraMenuResult::default();
 
     let cam_opt = crate::canvas::camera_overlay::active_camera_for_edit(&doc).or(tl.camera.as_ref());
-    let mut scroll_x = app.ui.timeline.stack_scroll.x;
-    let p = clamp_pitch(app.ui.timeline.cell_pitch);
-    let len = tl.duration.max(1);
-    let cur = tl.current.min(len - 1);
-    let mut scrub_f = cur + 1;
-
+    let mut scroll_x = app.ui.timeline.camera_studio_scroll_x;
+    let mut pitch = crate::panels::timeline_ruler::clamp_pitch_range(
+        app.ui.timeline.camera_studio_pitch,
+        crate::panels::timeline_ruler::MIN_TIMELINE_PITCH,
+        crate::panels::timeline_ruler::MAX_TIMELINE_PITCH,
+        24.0,
+    );
     let cam_state_auto_key = app.ui.timeline.camera_auto_key;
     let cam_state_free_preview = app.ui.timeline.camera_free_preview;
+    let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
 
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         let win_w = ui.available_width().max(180.0);
-        let win_h = ui.available_height();
-        let graph_h = (win_h - 32.0).max(140.0);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tl!("Frame")).small().color(t.text_dim));
-            if ui.add(egui::Slider::new(&mut scrub_f, 1..=len).show_value(true)).changed() {
-                res.stop = true;
-                res.scrubbed_frame = Some(scrub_f.saturating_sub(1));
-            }
-            let max_sx = ((len as f32 * p) - (win_w - 110.0)).max(0.0);
-            if max_sx > 1.0 {
-                ui.label(RichText::new(tl!("Pan")).small().color(t.text_dim));
-                ui.add(egui::Slider::new(&mut scroll_x, 0.0..=max_sx).show_value(false));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
-                let btn = crate::icons::button(
-                    ui,
-                    "sliders-horizontal",
-                    20.0,
-                    settings_open,
-                    tl!("Camera Settings Panel (Left-click: Open/Focus | Right-click: Close)"),
-                );
-                if btn.clicked() {
-                    ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(camera_settings_id(), Some(true)));
-                } else if btn.secondary_clicked() {
-                    ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(camera_settings_id(), Some(false)));
-                }
-            });
-        });
-
-        let (full_r, _) = ui.allocate_exact_size(vec2(win_w, graph_h), Sense::hover());
-        let left_r = Rect::from_min_size(full_r.min, vec2(104.0_f32.min(win_w * 0.35), graph_h));
-        let grid_r = Rect::from_min_max(pos2(left_r.right() + 4.0, full_r.top()), full_r.max);
+        let win_h = ui.available_height().max(140.0);
+        let (full_r, _) = ui.allocate_exact_size(vec2(win_w, win_h), Sense::hover());
         let mut cam_ui = crate::panels::timeline_camera::CameraUiState {
             key_anchor: &mut cam_key_anchor,
             key_drag: &mut cam_key_drag,
@@ -1972,19 +1995,35 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             stretch_factor: &mut cam_stretch_factor,
             has_clipboard: has_cam_cb,
         };
-        crate::panels::timeline_camera_graph::paint_camera_graph_editor(
-            ui, &t, Some(&doc), cam_opt, left_r, grid_r, scroll_x, p, len, cur,
-            cam_state_auto_key, cam_state_free_preview, &mut selection, &mut cam_ui, &mut res,
-        );
+        let mut params = crate::panels::timeline_camera_graph::CameraGraphParams {
+            doc: Some(&doc),
+            tl: &tl,
+            cam: cam_opt,
+            full_rect: full_r,
+            scroll_x: &mut scroll_x,
+            pitch: &mut pitch,
+            max_pitch: crate::panels::timeline_ruler::MAX_TIMELINE_PITCH,
+            outliner_w_override: None,
+            show_ruler: true,
+            show_settings_btn: true,
+            settings_open,
+            settings_id: camera_settings_id(),
+            auto_key: cam_state_auto_key,
+            free_preview: cam_state_free_preview,
+            locks_by_cam: &locks_by_cam,
+        };
+        crate::panels::timeline_camera_graph::paint_camera_graph_editor(ui, &t, &mut params, &mut selection, &mut cam_ui, &mut res);
     });
 
-    app.ui.timeline.stack_scroll.x = scroll_x;
+    app.ui.timeline.camera_studio_scroll_x = scroll_x;
+    app.ui.timeline.camera_studio_pitch = pitch;
     app.ui.timeline.selection = selection;
     app.ui.timeline.camera_key_anchor = cam_key_anchor;
     app.ui.timeline.camera_graph = cam_graph;
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     app.ui.timeline.camera_stretch_factor = cam_stretch_factor;
-    apply_camera_studio_result(app, res);
+    let ctx = ui.ctx().clone();
+    apply_camera_studio_result(app, &ctx, res);
 }
 
 fn camera_settings_id() -> egui::Id {
@@ -2022,13 +2061,17 @@ pub fn camera_settings_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab:
         _ => crate::panels::timeline_camera::paint_camera_shake_tab(ui, &t, &cam_state, &mut cam_rename_buf, &mut res),
     });
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
-    apply_camera_studio_result(app, res);
+    let ctx = ui.ctx().clone();
+    apply_camera_studio_result(app, &ctx, res);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let doc_cloned = app.session.active().map(|st| st.doc.clone());
-    let selected_frame_count = app.ui.timeline.selected_frames.len();
+    let (doc_cloned, active_id) = match app.session.active() {
+        Some(st) => (Some(st.doc.clone()), st.active_layer),
+        None => (None, None),
+    };
+    let selected_frame_count = app.ui.timeline.selection.active_layer_frames(active_id).len();
     let mut anim_out = crate::panels::timeline_anim_tools::AnimToolsCollect::default();
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         crate::panels::timeline_anim_tools::color_suite_panel_ui(
@@ -2243,7 +2286,7 @@ fn camera_quick_popup_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     app.ui.timeline.camera_popup = pop;
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
-    apply_camera_studio_result(app, res);
+    apply_camera_studio_result(app, ctx, res);
 }
 
 fn cel_kind_popup_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -2344,45 +2387,25 @@ fn run_smart_capture(app: &mut PhotocraftApp, with_background: bool) {
     app.ui.timeline.playing = false;
     app.audio_player.stop();
     let hide_sources = app.ui.timeline.hide_sources;
-    let Some((active_is_anim, other_visible_count, other_anim_visible_count, to_hide)) = app.session.active().map(|st| {
+    let Some((active_is_anim, other_visible_count, other_anim_visible_count)) = app.session.active().map(|st| {
         let active_id = st.active_layer;
         let active_is_anim = active_id.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.video.is_some());
         let mut other_visible = 0usize;
         let mut other_anim_visible = 0usize;
-        let mut non_anim_visible = Vec::new();
-        let mut bg_visible = Vec::new();
         for (_, _, l) in st.doc.walk() {
-            if l.is_group() || !l.visible {
+            if l.is_group() || !l.visible || Some(l.id) == active_id {
                 continue;
             }
-            if Some(l.id) != active_id {
-                other_visible += 1;
-                if l.video.is_some() {
-                    other_anim_visible += 1;
-                }
-            }
-            if l.video.is_none() {
-                non_anim_visible.push(l.id);
-                if st.doc.is_background(l.id) {
-                    bg_visible.push(l.id);
-                }
+            other_visible += 1;
+            if l.video.is_some() {
+                other_anim_visible += 1;
             }
         }
-        let hide_list = if with_background {
-            Vec::new()
-        } else if active_is_anim || other_anim_visible > 0 {
-            non_anim_visible
-        } else {
-            bg_visible
-        };
-        (active_is_anim, other_visible, other_anim_visible, hide_list)
+        (active_is_anim, other_visible, other_anim_visible)
     }) else {
         return;
     };
 
-    for lid in &to_hide {
-        let _ = app.run("layer.setProps", json!({ "layer": lid.0, "visible": false }));
-    }
     let cmd = if with_background {
         if active_is_anim && other_visible_count > 0 { "animation.cel.bake" } else { "animation.layer.fromVisible" }
     } else if active_is_anim && other_anim_visible_count > 0 {
@@ -2390,11 +2413,7 @@ fn run_smart_capture(app: &mut PhotocraftApp, with_background: bool) {
     } else {
         "animation.layer.fromVisible"
     };
-    let res = app.run(cmd, json!({ "hideSources": hide_sources }));
-    for lid in &to_hide {
-        let _ = app.run("layer.setProps", json!({ "layer": lid.0, "visible": true }));
-    }
-    if let Err(e) = res {
+    if let Err(e) = app.run(cmd, json!({ "hideSources": hide_sources, "animationOnly": !with_background })) {
         app.ui.status = e;
         app.ui.status_error = true;
     }
@@ -2590,6 +2609,7 @@ impl StripActions {
         }
         if let Some(cf) = c.scrubbed_frame {
             self.scrubbed_frame = Some(cf);
+            self.scrub_is_drag = c.scrub_is_drag;
         }
     }
 }
@@ -4069,6 +4089,7 @@ impl TimelineFrameCollect {
         }
         if let Some(cf) = c.scrubbed_frame {
             self.scrubbed_frame = Some(cf);
+            self.scrub_is_drag = c.scrub_is_drag;
         }
     }
 }
@@ -5180,36 +5201,36 @@ fn render_timeline_contents(
         return;
     };
 
-    let row1_rect = {
-        let mut hdr = HeaderRowState {
-            app,
-            t,
-            tl,
-            active_is_anim,
-            active_layer,
-            active_video: active_video_ref,
-            seq_opts,
-            pitch,
-            frame_input,
-            step_input,
-            selection,
-            collected,
-        };
-        let r1 = render_header_row1_transport(ui, &mut hdr);
-        ui.add_space(2.0);
-        render_header_row2_view_studios(ui, &mut hdr);
-        ui.add_space(2.0);
-        render_header_row3_cels_files(ui, &mut hdr);
-        ui.add_space(2.0);
-        render_header_row4_anim_tools(ui, &mut hdr);
-        r1
-    };
+    let row1_rect = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut hdr = HeaderRowState {
+                app,
+                t,
+                tl,
+                active_is_anim,
+                active_layer,
+                active_video: active_video_ref,
+                seq_opts,
+                pitch,
+                frame_input,
+                step_input,
+                selection,
+                collected,
+            };
+            let r1 = render_header_row1_transport(ui, &mut hdr);
+            render_header_row2_view_studios(ui, &mut hdr);
+            render_header_row3_cels_files(ui, &mut hdr);
+            render_header_row4_anim_tools(ui, &mut hdr);
+            r1
+        })
+        .inner;
     if app.ui.docking.is_none() && !docked && !locked && app.ui.timeline.float_resize.is_none() {
         let drag_rect = Rect::from_min_max(row1_rect.min, pos2((row1_rect.right() - 230.0).max(row1_rect.left() + 20.0), row1_rect.bottom()));
         apply_floating_titlebar_drag(ui, drag_rect, collected);
     }
     *last_header_rect = Some(row1_rect);
-    ui.add_space(2.0);
+    ui.add_space(1.0);
     ui.separator();
 
     let mut strip_out = StripActions::default();
@@ -5957,6 +5978,10 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.audio_rename = None;
     tl_ui.camera_drag = None;
     tl_ui.camera_free_preview = None;
+    tl_ui.camera_graph.key_drag = None;
+    tl_ui.camera_graph.bezier_drag = None;
+    tl_ui.camera_graph.box_select = None;
+    tl_ui.camera_graph.playhead_drag = false;
     tl_ui.float_resize = None;
     tl_ui.stack_layer_drag = None;
     tl_ui.stack_rename = None;
@@ -5969,14 +5994,23 @@ fn close_top_timeline_popover(tl_ui: &mut TimelineUi) {
         tl_ui.pending_audio_drop = None;
     } else if tl_ui.popover_frame.is_some() {
         tl_ui.popover_frame = None;
-    } else if tl_ui.capture_popup.open && !tl_ui.capture_popup.pinned {
-        tl_ui.capture_popup.open = false;
-    } else if tl_ui.cel_kind_popup.open && !tl_ui.cel_kind_popup.pinned {
-        tl_ui.cel_kind_popup.open = false;
-    } else if tl_ui.camera_popup.open && !tl_ui.camera_popup.pinned {
-        tl_ui.camera_popup.open = false;
-    } else if tl_ui.onion.popup_open && !tl_ui.onion.pinned {
-        tl_ui.onion.popup_open = false;
+    } else if (tl_ui.onion.popup_open && !tl_ui.onion.pinned)
+        || (tl_ui.camera_popup.open && !tl_ui.camera_popup.pinned)
+        || (tl_ui.cel_kind_popup.open && !tl_ui.cel_kind_popup.pinned)
+        || (tl_ui.capture_popup.open && !tl_ui.capture_popup.pinned)
+    {
+        if !tl_ui.onion.pinned {
+            tl_ui.onion.popup_open = false;
+        }
+        if !tl_ui.camera_popup.pinned {
+            tl_ui.camera_popup.open = false;
+        }
+        if !tl_ui.cel_kind_popup.pinned {
+            tl_ui.cel_kind_popup.open = false;
+        }
+        if !tl_ui.capture_popup.pinned {
+            tl_ui.capture_popup.open = false;
+        }
     } else if tl_ui.scene.open {
         tl_ui.scene.open = false;
     }
@@ -5992,6 +6026,10 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.audio_clip_drag.is_some()
         || tl_ui.audio_rename.is_some()
         || tl_ui.camera_drag.is_some()
+        || tl_ui.camera_graph.key_drag.is_some()
+        || tl_ui.camera_graph.bezier_drag.is_some()
+        || tl_ui.camera_graph.box_select.is_some()
+        || tl_ui.camera_graph.playhead_drag
         || tl_ui.float_resize.is_some()
         || tl_ui.stack_layer_drag.is_some()
         || tl_ui.stack_rename.is_some()

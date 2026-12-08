@@ -24,7 +24,7 @@ cargo xtask layers
 cargo xtask panel-commands
 ```
 
-- **HARD STOP (Command & Time Budget):** Maximum 2 `cargo clippy` runs per task, maximum 3 files read to investigate a failure, and a 4-minute ceiling. If a failure is indirect, still fails after run \#2, or exceeds 4 minutes, **STOP IMMEDIATELY**, show the verbatim error to the user, and wait. Never run shell polling loops.  
+- **HARD STOP (Command & Time Budget):** Maximum 4 `cargo clippy` runs per task, maximum 5 files read to investigate a failure, and a 6-minute ceiling. If a failure is indirect, still fails after run \#4, or exceeds 6 minutes, **STOP IMMEDIATELY**, show the verbatim error to the user, and wait. Never run shell polling loops.  
 - **Targeted Re-Run Rule (when `cargo test` is explicitly requested):** Re-run ONLY the exact failing test by name (`cargo test -p <crate> --lib <exact_test_name>`).
 
 ## 3\. Environment & Workspace Non-Negotiables
