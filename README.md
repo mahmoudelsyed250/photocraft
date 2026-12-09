@@ -6,14 +6,14 @@
 
 <p align="center">
   <b>A native Rust 2D frame-by-frame animation studio built on top of PhotoCraft.</b><br>
-  X-Sheet Timeline · Linked Image Sequences · Multi-Track Audio Studio · 2D Camera & Graph Editor · Fast Cel Color Suite
+  Timeline · Linked Sequences · Audio Studio · 2D Camera &amp; Graph · Cel Color Suite
 </p>
 
 <p align="center">
-  <img alt="100% Rust" src="[https://img.shields.io/badge/100%25-Rust-b7410e?style=flat-square&logo=rust](https://img.shields.io/badge/100%25-Rust-b7410e?style=flat-square&logo=rust)">
-  <img alt="Branch: frame-by-frame-animation" src="[https://img.shields.io/badge/branch-frame--by--frame--animation-2f7bf5?style=flat-square](https://img.shields.io/badge/branch-frame--by--frame--animation-2f7bf5?style=flat-square)">
-  <img alt="Base: PhotoCraft v0.23.1" src="[https://img.shields.io/badge/base-PhotoCraft%20v0.23.1-555?style=flat-square](https://img.shields.io/badge/base-PhotoCraft%20v0.23.1-555?style=flat-square)">
-  <img alt="License: MIT OR Apache-2.0" src="[https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3a3a3a?style=flat-square](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3a3a3a?style=flat-square)">
+  <code>100% Rust</code> ·
+  <code>Branch: frame-by-frame-animation</code> ·
+  <code>Base: PhotoCraft v0.23.1</code> ·
+  <code>License: MIT / Apache-2.0</code>
 </p>
 
 > **Note:** This is an **unofficial personal fork & branch** (`frame-by-frame-animation`) extending **[PhotoCraft v0.23.1](https://github.com/storytold/photocraft/releases/tag/v0.23.1)** with a complete 2D frame-by-frame animation workflow while keeping PhotoCraft's painting, layers, and PSD engine intact. Looking for the official app and latest upstream releases? Visit **[storytold/photocraft](https://github.com/storytold/photocraft)**.
@@ -31,14 +31,14 @@
 | **🔊 Multi-Track Audio Studio** | Multi-track WASAPI playback & scrubbing, per-clip gain envelopes, `Shift+Drag` ruler & clip loop regions, continuous shared playhead, and responsive clipped toolbar. |
 | **🎥 2D Camera & Graph Editor** | Hierarchical 2D camera rigs, Maya-style Bezier/Linear/Stepped curve editor with unified/broken tangents, plus dockable/floating `2D Camera` & `Camera Settings` panels. |
 | **🎨 Color Suite & Clean-Up** | Fast ROI-cropped & parallel `Enclose Lineart`, `Smart Bucket` (`Drag-to-Fill`, `Alt` unpaint), `Freehand`/`Polygonal`/`Shape` fill & erase, `Normal`/`Behind`/`Repaint` modes, `Range Fill` (`Multi-Waypoints`, `Auto-Track`, `Spiral Snap`), plus `Black Light` & `Silhouette` inspection. |
-| **🧭 Motion Guides, Pose Bank & Sync** | Arc/spacing motion guides, virtualized `Pose Bank` with thumbnail cache, `Motion Blueprint`, and **shared logarithmic zoom & scroll sync** across Timeline, Audio Studio, and Camera Graph. |
+| **🧩 Pose Bank, Static ↔ Animation Parity & Sync** | Virtualized `Pose Bank` with thumbnail cache, seamless `Static ↔ Animation` layer parity (all PhotoCraft brushes, gradients, selections, and transforms work directly on animation frames), and **shared logarithmic zoom & scroll sync** across Timeline, Audio Studio, and Camera Graph. |
 
 ---
 
 ## 🚀 Quick Start & Guides
 
 ```sh
-git clone -b frame-by-frame-animation https://github.com/mahmoudelsyed250/photocraft.git
+git clone -b frame-by-frame-animation [https://github.com/mahmoudelsyed250/photocraft.git](https://github.com/mahmoudelsyed250/photocraft.git)
 cd photocraft
 cargo run --release -p photocraft
 ```
