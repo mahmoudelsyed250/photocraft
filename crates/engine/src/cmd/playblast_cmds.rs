@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use photocraft_compose::camera::CameraResampleQuality;
 use photocraft_doc::{CameraAspectPreset, Document};
-use photocraft_geom::Size;
+use photocraft_geom::{Rect, Size};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -82,31 +82,52 @@ impl PlayblastFormat {
 #[derive(Clone, Copy, PartialEq)]
 pub enum PlayblastQuality {
     Draft720p,
+    Fit1080p,
     Full,
     Scale(f32),
 }
 
-impl PlayblastQuality {
-    fn resample_quality(self) -> CameraResampleQuality {
-        match self {
-            Self::Draft720p => CameraResampleQuality::Bilinear,
-            Self::Full => CameraResampleQuality::Bicubic,
-            Self::Scale(s) => {
-                if s >= 0.999 {
-                    CameraResampleQuality::Bicubic
-                } else {
-                    CameraResampleQuality::Bilinear
-                }
-            }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayblastVideoPreset {
+    Fast,
+    Balanced,
+    High,
+}
+
+impl PlayblastVideoPreset {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "balanced" => Some(Self::Balanced),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    fn from_quality_default(quality: PlayblastQuality) -> Self {
+        match quality {
+            PlayblastQuality::Draft720p => Self::Fast,
+            PlayblastQuality::Full => Self::High,
+            PlayblastQuality::Fit1080p | PlayblastQuality::Scale(_) => Self::Balanced,
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn ffmpeg_preset_and_crf(self) -> (&'static str, u8) {
         match self {
-            Self::Draft720p => ("veryfast", 23),
-            Self::Full => ("medium", 18),
-            Self::Scale(_) => ("veryfast", 20),
+            Self::Fast => ("veryfast", 22),
+            Self::Balanced => ("faster", 19),
+            Self::High => ("medium", 17),
+        }
+    }
+}
+
+impl PlayblastQuality {
+    fn resample_quality(self, video_preset: PlayblastVideoPreset) -> CameraResampleQuality {
+        if matches!(self, Self::Full) || video_preset == PlayblastVideoPreset::High {
+            CameraResampleQuality::Bicubic
+        } else {
+            CameraResampleQuality::Bilinear
         }
     }
 }
@@ -136,6 +157,13 @@ pub fn playblast_output_dimensions(
     let bh = base_size.height.max(1);
     let (raw_w, raw_h) = match quality {
         PlayblastQuality::Full => (bw, bh),
+        PlayblastQuality::Fit1080p => {
+            let s = (1920.0 / f64::from(bw)).min(1080.0 / f64::from(bh)).min(1.0);
+            (
+                ((f64::from(bw) * s).round() as u32).clamp(1, bw),
+                ((f64::from(bh) * s).round() as u32).clamp(1, bh),
+            )
+        }
         PlayblastQuality::Draft720p => {
             let s = (1280.0 / f64::from(bw)).min(720.0 / f64::from(bh)).min(1.0);
             (
@@ -178,11 +206,20 @@ fn quality_param(cmd: &str, p: &Value) -> Result<PlayblastQuality> {
         let raw = v.as_str().ok_or_else(|| bad(cmd, format!("`quality` must be a string, got {v}")))?;
         return match raw.to_ascii_lowercase().as_str() {
             "draft720p" | "draft" | "720p" => Ok(PlayblastQuality::Draft720p),
+            "1080p" | "hd1080p" | "fit1080p" => Ok(PlayblastQuality::Fit1080p),
             "full" | "fullresolution" | "full_resolution" => Ok(PlayblastQuality::Full),
             _ => Err(bad(cmd, format!("unsupported playblast `quality`: `{raw}`"))),
         };
     }
     Ok(PlayblastQuality::Scale(scale_param(cmd, p)?))
+}
+
+fn video_preset_param(cmd: &str, p: &Value, quality: PlayblastQuality) -> Result<PlayblastVideoPreset> {
+    let Some(v) = p.get("videoPreset").filter(|v| !v.is_null()) else {
+        return Ok(PlayblastVideoPreset::from_quality_default(quality));
+    };
+    let raw = v.as_str().ok_or_else(|| bad(cmd, format!("`videoPreset` must be a string, got {v}")))?;
+    PlayblastVideoPreset::parse(raw).ok_or_else(|| bad(cmd, format!("unsupported playblast `videoPreset`: `{raw}`")))
 }
 
 fn bool_param(cmd: &str, p: &Value, key: &str, default: bool) -> Result<bool> {
@@ -211,6 +248,43 @@ fn hide_background_layer(doc: &mut Document) {
     }
 }
 
+/// Matches a rendered buffer's dimensions exactly to `(out_w, out_h)` via edge-replicate padding.
+fn fit_buffer_to_dimensions(buf: photocraft_compose::Buffer, out_w: u32, out_h: u32) -> photocraft_compose::Buffer {
+    let target_w = out_w.max(1);
+    let target_h = out_h.max(1);
+    let expected_px = (target_w as usize).saturating_mul(target_h as usize);
+    if buf.rect.width() == target_w && buf.rect.height() == target_h && buf.px.len() == expected_px {
+        return buf;
+    }
+    let mut dst = photocraft_compose::Buffer::transparent(Rect::from_size(Size::new(target_w, target_h)));
+    let sw = buf.rect.width() as usize;
+    let sh = buf.rect.height() as usize;
+    let dw = target_w as usize;
+    let dh = target_h as usize;
+    if sw == 0 || sh == 0 || buf.px.len() < sw.saturating_mul(sh) {
+        return dst;
+    }
+    let copy_w = sw.min(dw);
+    for y in 0..dh {
+        let sy = y.min(sh - 1);
+        let Some(src_row) = buf.px.get(sy * sw..(sy + 1) * sw) else {
+            continue;
+        };
+        let Some(dst_row) = dst.px.get_mut(y * dw..(y + 1) * dw) else {
+            continue;
+        };
+        if let (Some(dst_head), Some(src_head)) = (dst_row.get_mut(..copy_w), src_row.get(..copy_w)) {
+            dst_head.copy_from_slice(src_head);
+        }
+        if dw > copy_w
+            && let (Some(edge), Some(dst_tail)) = (src_row.last().copied(), dst_row.get_mut(copy_w..))
+        {
+            dst_tail.fill(edge);
+        }
+    }
+    dst
+}
+
 fn render_playblast_frame(
     base: &Document,
     frame: usize,
@@ -225,17 +299,21 @@ fn render_playblast_frame(
     }
     let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
     let cam = if use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
-    let Some(track) = cam else {
-        return photocraft_compose::render_reduced(resolved.doc(), out_w, out_h);
+    let buf = match cam {
+        None => photocraft_compose::render_reduced(resolved.doc(), out_w, out_h),
+        Some(track) => {
+            let is_trivial = !track.has_shake()
+                && !track.motion_blur.enabled
+                && track.aspect_preset == CameraAspectPreset::MatchCanvas
+                && track.eval_base_at(frame, fps).is_identity();
+            if is_trivial && (quality == CameraResampleQuality::Bilinear || (out_w == base.size.width && out_h == base.size.height)) {
+                photocraft_compose::render_reduced(resolved.doc(), out_w, out_h)
+            } else {
+                photocraft_compose::camera::render_camera_frame_with_quality(resolved.doc(), track, frame, fps, out_w, out_h, quality)
+            }
+        }
     };
-    let is_trivial = !track.has_shake()
-        && !track.motion_blur.enabled
-        && track.aspect_preset == CameraAspectPreset::MatchCanvas
-        && track.eval_base_at(frame, fps).is_identity();
-    if is_trivial && (quality == CameraResampleQuality::Bilinear || (out_w == base.size.width && out_h == base.size.height)) {
-        return photocraft_compose::render_reduced(resolved.doc(), out_w, out_h);
-    }
-    photocraft_compose::camera::render_camera_frame_with_quality(resolved.doc(), track, frame, fps, out_w, out_h, quality)
+    fit_buffer_to_dimensions(buf, out_w, out_h)
 }
 
 fn buffer_to_rgb24(buf: &photocraft_compose::Buffer) -> Vec<u8> {
@@ -277,6 +355,7 @@ struct PlayblastJobConfig {
     path: String,
     fmt: PlayblastFormat,
     quality: PlayblastQuality,
+    video_preset: PlayblastVideoPreset,
     from: usize,
     to: usize,
     out_w: u32,
@@ -292,7 +371,7 @@ fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize>
     crate::video_cmds::check_gif_frame_limits(u64::from(cfg.out_w), u64::from(cfg.out_h)).map_err(EngineError::Other)?;
     let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
     let total = cfg.to - cfg.from + 1;
-    let resample = cfg.quality.resample_quality();
+    let resample = cfg.quality.resample_quality(cfg.video_preset);
     let mut unique_rendered = 0usize;
     let res = crate::video_cmds::stream_gif_to_file(&cfg.path, cfg.out_w, cfg.out_h, true, |enc| {
         let mut last: Option<(u64, crate::video_cmds::EncodedGifFrame)> = None;
@@ -348,7 +427,7 @@ fn spawn_render_producer(
     let out_h = cfg.out_h;
     let use_camera = cfg.use_camera;
     let transparent_bg = cfg.transparent_bg;
-    let quality = cfg.quality.resample_quality();
+    let quality = cfg.quality.resample_quality(cfg.video_preset);
     let rctx = ctx.clone();
 
     let handle = std::thread::Builder::new()
@@ -479,7 +558,7 @@ fn export_playblast_sequence_inline(cfg: &PlayblastJobConfig, dir: &Path, seq_fm
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", dir.display())))?;
     let stem = crate::video_cmds::safe_stem(&cfg.base.name);
     let ext = seq_fmt.ext();
-    let resample = cfg.quality.resample_quality();
+    let resample = cfg.quality.resample_quality(cfg.video_preset);
     let mut unique_rendered = 0usize;
     let mut last: Option<(u64, Vec<u8>)> = None;
     let total = cfg.to - cfg.from + 1;
@@ -566,7 +645,7 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
     };
 
     let RenderProducer { rx, unique_count, handle: render_handle } = spawn_render_producer(cfg, true, PlayblastFormat::Png, ctx)?;
-    let (preset, crf) = cfg.quality.ffmpeg_preset_and_crf();
+    let (preset, crf) = cfg.video_preset.ffmpeg_preset_and_crf();
     let out_path = Path::new(&cfg.path);
     let spec = ffmpeg::native::VideoEncodeSpec {
         ffmpeg_exe: &ffmpeg_exe,
@@ -652,6 +731,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     let fmt_str = p.get("format").and_then(Value::as_str).unwrap_or("gif");
     let fmt = PlayblastFormat::parse(fmt_str).ok_or_else(|| bad(CMD, format!("unsupported playblast `format`: `{fmt_str}`")))?;
     let quality = quality_param(CMD, p)?;
+    let video_preset = video_preset_param(CMD, p, quality)?;
     let use_camera = bool_param(CMD, p, "useCamera", true)?;
     let transparent_bg = bool_param(CMD, p, "transparentBackground", false)?;
     let include_audio = bool_param(CMD, p, "includeAudio", fmt.is_video())?;
@@ -683,6 +763,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         path,
         fmt,
         quality,
+        video_preset,
         from,
         to,
         out_w,
@@ -703,7 +784,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"full", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -924,6 +1005,7 @@ mod tests {
             path: out_dir.to_string_lossy().into_owned(),
             fmt: PlayblastFormat::Png,
             quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::High,
             from: 0,
             to: 4,
             out_w: 16,
@@ -940,5 +1022,69 @@ mod tests {
         assert!(matches!(res, Err(EngineError::Cancelled)));
         let entries = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
         assert_eq!(entries, 0, "partial files must be cleaned up on Cancel");
+    }
+
+    #[test]
+    fn odd_canvas_dimensions_pad_to_even_rgb24_frame_size() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 17, "height": 15, "background": "white"})).unwrap();
+        let doc = s.active().unwrap().doc.clone();
+        let (out_w, out_h) = playblast_output_dimensions(&doc, 0, false, PlayblastQuality::Full, true);
+        assert_eq!((out_w, out_h), (18, 16));
+
+        let buf = render_playblast_frame(&doc, 0, out_w, out_h, false, CameraResampleQuality::Bicubic);
+        assert_eq!((buf.rect.width(), buf.rect.height()), (18, 16));
+        let rgb = buffer_to_rgb24(&buf);
+        assert_eq!(rgb.len(), 18 * 16 * 3);
+        let last_px = &rgb[rgb.len() - 3..];
+        assert_eq!(last_px, &[255, 255, 255], "edge-replicate padding must repeat edge pixel");
+    }
+
+    #[test]
+    fn fit1080p_scales_down_4k_without_upscaling_720p() {
+        let doc_4k = Document::new("4k", Size::new(3840, 2160), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        assert_eq!(playblast_output_dimensions(&doc_4k, 0, false, PlayblastQuality::Fit1080p, true), (1920, 1080));
+
+        let doc_720 = Document::new("720", Size::new(1280, 720), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        assert_eq!(playblast_output_dimensions(&doc_720, 0, false, PlayblastQuality::Fit1080p, true), (1280, 720));
+
+        assert!(matches!(quality_param("t", &json!({"quality": "1080p"})), Ok(PlayblastQuality::Fit1080p)));
+        assert!(matches!(quality_param("t", &json!({"quality": "hd1080p"})), Ok(PlayblastQuality::Fit1080p)));
+        assert!(matches!(quality_param("t", &json!({"quality": "fit1080p"})), Ok(PlayblastQuality::Fit1080p)));
+        assert!(quality_param("t", &json!({"quality": "4k"})).is_err());
+    }
+
+    #[test]
+    fn video_preset_param_accepts_valid_and_rejects_invalid() {
+        assert_eq!(video_preset_param("t", &json!({"videoPreset": "fast"}), PlayblastQuality::Full).unwrap(), PlayblastVideoPreset::Fast);
+        assert_eq!(
+            video_preset_param("t", &json!({"videoPreset": "balanced"}), PlayblastQuality::Full).unwrap(),
+            PlayblastVideoPreset::Balanced
+        );
+        assert_eq!(
+            video_preset_param("t", &json!({"videoPreset": "HIGH"}), PlayblastQuality::Draft720p).unwrap(),
+            PlayblastVideoPreset::High
+        );
+        assert_eq!(video_preset_param("t", &json!({}), PlayblastQuality::Draft720p).unwrap(), PlayblastVideoPreset::Fast);
+        assert_eq!(video_preset_param("t", &json!({"videoPreset": null}), PlayblastQuality::Full).unwrap(), PlayblastVideoPreset::High);
+        assert_eq!(
+            video_preset_param("t", &json!({}), PlayblastQuality::Fit1080p).unwrap(),
+            PlayblastVideoPreset::Balanced
+        );
+        assert!(video_preset_param("t", &json!({"videoPreset": "ultra"}), PlayblastQuality::Full).is_err());
+        assert!(video_preset_param("t", &json!({"videoPreset": 42}), PlayblastQuality::Full).is_err());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(PlayblastVideoPreset::Fast.ffmpeg_preset_and_crf(), ("veryfast", 22));
+            assert_eq!(PlayblastVideoPreset::Balanced.ffmpeg_preset_and_crf(), ("faster", 19));
+            assert_eq!(PlayblastVideoPreset::High.ffmpeg_preset_and_crf(), ("medium", 17));
+        }
+        assert_eq!(PlayblastQuality::Draft720p.resample_quality(PlayblastVideoPreset::High), CameraResampleQuality::Bicubic);
+        assert_eq!(PlayblastQuality::Full.resample_quality(PlayblastVideoPreset::Fast), CameraResampleQuality::Bicubic);
+        assert_eq!(
+            PlayblastQuality::Fit1080p.resample_quality(PlayblastVideoPreset::Balanced),
+            CameraResampleQuality::Bilinear
+        );
     }
 }

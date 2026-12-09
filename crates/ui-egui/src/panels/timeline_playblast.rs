@@ -6,13 +6,14 @@ use photocraft_engine::jobs::{JobId, JobInfo};
 use photocraft_engine::playblast_cmds::{
     PlayblastQuality, build_ffmpeg_fallback_command, playblast_output_dimensions, rational_fps, resolve_ffmpeg_path,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 use crate::file_dialog::{FileDialogAnswer, FileDialogRequest};
 use crate::theme::Tokens;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayblastFormatChoice {
     #[default]
     Mp4,
@@ -47,22 +48,26 @@ impl PlayblastFormatChoice {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayblastQualityChoice {
     #[default]
-    Draft720p,
-    Full,
+    #[serde(alias = "Full")]
+    Original,
+    Hd1080p,
+    #[serde(alias = "Draft720p")]
+    Hd720p,
     Half50,
     Quarter25,
 }
 
 impl PlayblastQualityChoice {
-    const ALL: [Self; 4] = [Self::Draft720p, Self::Full, Self::Half50, Self::Quarter25];
+    const ALL: [Self; 5] = [Self::Original, Self::Hd1080p, Self::Hd720p, Self::Half50, Self::Quarter25];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Draft720p => "Draft 720p (Bilinear)",
-            Self::Full => "Full Resolution (Bicubic)",
+            Self::Original => "Original (100%)",
+            Self::Hd1080p => "1080p (Fit)",
+            Self::Hd720p => "720p (Fit)",
             Self::Half50 => "Half (50%)",
             Self::Quarter25 => "Quarter (25%)",
         }
@@ -70,42 +75,84 @@ impl PlayblastQualityChoice {
 
     fn to_engine_quality(self) -> PlayblastQuality {
         match self {
-            Self::Draft720p => PlayblastQuality::Draft720p,
-            Self::Full => PlayblastQuality::Full,
+            Self::Original => PlayblastQuality::Full,
+            Self::Hd1080p => PlayblastQuality::Fit1080p,
+            Self::Hd720p => PlayblastQuality::Draft720p,
             Self::Half50 => PlayblastQuality::Scale(0.5),
             Self::Quarter25 => PlayblastQuality::Scale(0.25),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayblastVideoPresetChoice {
+    Fast,
+    #[default]
+    Balanced,
+    High,
+}
+
+impl PlayblastVideoPresetChoice {
+    const ALL: [Self; 3] = [Self::Fast, Self::Balanced, Self::High];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+        }
+    }
+
+    fn api_preset(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayblastRangeChoice {
     #[default]
     WorkArea,
+    SelectedFrames,
+    CustomRange,
     FullScene,
 }
 
 impl PlayblastRangeChoice {
-    const ALL: [Self; 2] = [Self::WorkArea, Self::FullScene];
+    const ALL: [Self; 4] = [Self::WorkArea, Self::SelectedFrames, Self::CustomRange, Self::FullScene];
 
     fn label(self) -> &'static str {
         match self {
             Self::WorkArea => "Work Area",
+            Self::SelectedFrames => "Selected Frames",
+            Self::CustomRange => "Custom Range",
             Self::FullScene => "Full Scene",
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayblastDialogState {
+    #[serde(default, skip)]
     pub open: bool,
     pub format: PlayblastFormatChoice,
     pub quality: PlayblastQualityChoice,
+    pub video_preset: PlayblastVideoPresetChoice,
     pub range: PlayblastRangeChoice,
+    #[serde(default, skip)]
+    pub custom_from_1: usize,
+    #[serde(default, skip)]
+    pub custom_to_1: usize,
     pub use_camera: bool,
     pub include_audio: bool,
     pub transparent_bg: bool,
+    #[serde(default, skip)]
     pub ffmpeg_input: String,
+    #[serde(default, skip)]
     pub cached_ffmpeg: Option<Option<String>>,
 }
 
@@ -114,8 +161,11 @@ impl Default for PlayblastDialogState {
         Self {
             open: false,
             format: PlayblastFormatChoice::Mp4,
-            quality: PlayblastQualityChoice::Draft720p,
+            quality: PlayblastQualityChoice::Original,
+            video_preset: PlayblastVideoPresetChoice::Balanced,
             range: PlayblastRangeChoice::WorkArea,
+            custom_from_1: 1,
+            custom_to_1: 1,
             use_camera: true,
             include_audio: true,
             transparent_bg: false,
@@ -130,6 +180,15 @@ impl PlayblastDialogState {
         self.open = true;
         self.ffmpeg_input = configured_ffmpeg.to_string();
         self.refresh_ffmpeg_cache(configured_ffmpeg);
+    }
+
+    pub fn open_for_selection(&mut self, configured_ffmpeg: &str, from_0: usize, to_0: usize) {
+        let lo = from_0.min(to_0);
+        let hi = from_0.max(to_0);
+        self.range = PlayblastRangeChoice::SelectedFrames;
+        self.custom_from_1 = lo + 1;
+        self.custom_to_1 = hi + 1;
+        self.open_and_sync(configured_ffmpeg);
     }
 
     pub fn refresh_ffmpeg_cache(&mut self, configured_ffmpeg: &str) {
@@ -152,14 +211,104 @@ struct ExportPreviewInfo {
     stem: String,
     has_doc: bool,
     has_audio: bool,
+    has_camera: bool,
+    duration: usize,
     from: usize,
     to: usize,
+    effective_range: PlayblastRangeChoice,
+    selection_missing: bool,
+    work_cropped: bool,
     out_w: u32,
     out_h: u32,
     fps_num: u32,
     fps_den: u32,
     running_job: Option<JobInfo>,
     configured_ffmpeg: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangeResolveInput {
+    duration: usize,
+    work_start: usize,
+    work_end: usize,
+    selection_bounds: Option<(usize, usize)>,
+    custom_from_1: usize,
+    custom_to_1: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedPlayblastRange {
+    from: usize,
+    to: usize,
+    effective: PlayblastRangeChoice,
+    selection_missing: bool,
+    work_cropped: bool,
+}
+
+fn resolve_playblast_range(choice: PlayblastRangeChoice, input: RangeResolveInput) -> ResolvedPlayblastRange {
+    let dur = input.duration.max(1);
+    let max_idx = dur - 1;
+    let ws = input.work_start.min(max_idx);
+    let we = input.work_end.saturating_sub(1).clamp(ws, max_idx);
+    let work_cropped = ws > 0 || we < max_idx;
+
+    match choice {
+        PlayblastRangeChoice::WorkArea => ResolvedPlayblastRange {
+            from: ws,
+            to: we,
+            effective: PlayblastRangeChoice::WorkArea,
+            selection_missing: false,
+            work_cropped,
+        },
+        PlayblastRangeChoice::SelectedFrames => match input.selection_bounds {
+            Some((s0, s1)) => {
+                let lo = s0.min(s1).min(max_idx);
+                let hi = s0.max(s1).clamp(lo, max_idx);
+                ResolvedPlayblastRange {
+                    from: lo,
+                    to: hi,
+                    effective: PlayblastRangeChoice::SelectedFrames,
+                    selection_missing: false,
+                    work_cropped,
+                }
+            }
+            None => ResolvedPlayblastRange {
+                from: ws,
+                to: we,
+                effective: PlayblastRangeChoice::WorkArea,
+                selection_missing: true,
+                work_cropped,
+            },
+        },
+        PlayblastRangeChoice::CustomRange => {
+            let lo_1 = input.custom_from_1.clamp(1, dur);
+            let hi_1 = input.custom_to_1.clamp(lo_1, dur);
+            ResolvedPlayblastRange {
+                from: lo_1 - 1,
+                to: hi_1 - 1,
+                effective: PlayblastRangeChoice::CustomRange,
+                selection_missing: false,
+                work_cropped,
+            }
+        }
+        PlayblastRangeChoice::FullScene => ResolvedPlayblastRange {
+            from: 0,
+            to: max_idx,
+            effective: PlayblastRangeChoice::FullScene,
+            selection_missing: false,
+            work_cropped,
+        },
+    }
+}
+
+fn format_frames_summary(from: usize, to: usize, effective: PlayblastRangeChoice, work_cropped: bool) -> String {
+    let frames = to.saturating_sub(from) + 1;
+    let badge = match effective {
+        PlayblastRangeChoice::SelectedFrames => " [Selected Frames]",
+        PlayblastRangeChoice::WorkArea if work_cropped => " [Work Area]",
+        _ => "",
+    };
+    format!("Frames {}..={} ({frames} frames){badge}", from + 1, to + 1)
 }
 
 #[derive(Default)]
@@ -180,8 +329,13 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
             stem: "playblast".into(),
             has_doc: false,
             has_audio: false,
+            has_camera: false,
+            duration: 1,
             from: 0,
             to: 0,
+            effective_range: dlg.range,
+            selection_missing: false,
+            work_cropped: false,
             out_w: 0,
             out_h: 0,
             fps_num: 24,
@@ -198,32 +352,87 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
         .unwrap_or("playblast")
         .to_string();
     let duration = doc.timeline.as_ref().map_or(1, |t| t.duration).max(1);
-    let max_idx = duration - 1;
-    let (from, to) = match dlg.range {
-        PlayblastRangeChoice::WorkArea => {
-            let ws = doc.timeline.as_ref().map_or(0, |t| t.work_start.min(max_idx));
-            let we = doc.timeline.as_ref().map_or(max_idx, |t| t.work_end.saturating_sub(1).clamp(ws, max_idx));
-            (ws, we)
-        }
-        PlayblastRangeChoice::FullScene => (0, max_idx),
-    };
-    let (out_w, out_h) = playblast_output_dimensions(doc, from, dlg.use_camera, dlg.quality.to_engine_quality(), dlg.format.is_video());
+    let work_start = doc.timeline.as_ref().map_or(0, |t| t.work_start);
+    let work_end = doc.timeline.as_ref().map_or(duration, |t| t.work_end);
+    let selection_bounds = app.ui.timeline.selection.frame_bounds();
+    let resolved = resolve_playblast_range(
+        dlg.range,
+        RangeResolveInput {
+            duration,
+            work_start,
+            work_end,
+            selection_bounds,
+            custom_from_1: dlg.custom_from_1,
+            custom_to_1: dlg.custom_to_1,
+        },
+    );
+    let (out_w, out_h) = playblast_output_dimensions(doc, resolved.from, dlg.use_camera, dlg.quality.to_engine_quality(), dlg.format.is_video());
     let fps = doc.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(24.0);
     let (fps_num, fps_den) = rational_fps(fps);
     let has_audio = doc.audio.as_ref().is_some_and(|a| !a.is_empty());
+    let has_camera = doc.active_camera_at(resolved.from).is_some_and(|c| c.enabled)
+        || doc.cameras.as_ref().is_some_and(|rig| rig.tracks.iter().any(|c| c.enabled));
     ExportPreviewInfo {
         doc_id: Some(doc.id),
         stem,
         has_doc: true,
         has_audio,
-        from,
-        to,
+        has_camera,
+        duration,
+        from: resolved.from,
+        to: resolved.to,
+        effective_range: resolved.effective,
+        selection_missing: resolved.selection_missing,
+        work_cropped: resolved.work_cropped,
         out_w,
         out_h,
         fps_num,
         fps_den,
         running_job,
         configured_ffmpeg,
+    }
+}
+
+fn draw_custom_range_controls(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, duration: usize) {
+    let max_dur = duration.max(1);
+    dlg.custom_from_1 = dlg.custom_from_1.clamp(1, max_dur);
+    dlg.custom_to_1 = dlg.custom_to_1.clamp(dlg.custom_from_1, max_dur);
+    ui.horizontal(|ui| {
+        let from_lbl = ui.label(RichText::new(tl!("From")).size(11.5).color(t.text_dim));
+        let from_resp = ui
+            .add(egui::DragValue::new(&mut dlg.custom_from_1).range(1..=max_dur).speed(0.25))
+            .labelled_by(from_lbl.id);
+        let to_lbl = ui.label(RichText::new(tl!("To")).size(11.5).color(t.text_dim));
+        let to_resp = ui
+            .add(egui::DragValue::new(&mut dlg.custom_to_1).range(1..=max_dur).speed(0.25))
+            .labelled_by(to_lbl.id);
+        if from_resp.changed() && dlg.custom_from_1 > dlg.custom_to_1 {
+            dlg.custom_to_1 = dlg.custom_from_1;
+        }
+        if to_resp.changed() && dlg.custom_to_1 < dlg.custom_from_1 {
+            dlg.custom_from_1 = dlg.custom_to_1;
+        }
+    });
+}
+
+fn draw_range_selector_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
+    let prev_range = dlg.range;
+    ui.horizontal(|ui| {
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-range"))
+            .selected_text(tl!(dlg.range.label()))
+            .width(175.0)
+            .show_ui(ui, |ui| {
+                for r in PlayblastRangeChoice::ALL {
+                    ui.selectable_value(&mut dlg.range, r, tl!(r.label()));
+                }
+            });
+        if dlg.range == PlayblastRangeChoice::SelectedFrames && info.selection_missing {
+            ui.label(RichText::new(tl!("(no selection; using Work Area)")).size(11.0).color(t.text_faint));
+        }
+    });
+    if prev_range != PlayblastRangeChoice::CustomRange && dlg.range == PlayblastRangeChoice::CustomRange {
+        dlg.custom_from_1 = info.from + 1;
+        dlg.custom_to_1 = info.to + 1;
     }
 }
 
@@ -243,7 +452,7 @@ fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogSta
                 });
             ui.end_row();
 
-            ui.label(RichText::new(tl!("Quality")).color(t.text_dim));
+            ui.label(RichText::new(tl!("Resolution")).color(t.text_dim));
             craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-quality"))
                 .selected_text(tl!(dlg.quality.label()))
                 .width(240.0)
@@ -254,34 +463,51 @@ fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogSta
                 });
             ui.end_row();
 
+            if dlg.format.is_video() {
+                ui.label(RichText::new(tl!("Video Quality")).color(t.text_dim));
+                craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-video-preset"))
+                    .selected_text(tl!(dlg.video_preset.label()))
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for preset in PlayblastVideoPresetChoice::ALL {
+                            ui.selectable_value(&mut dlg.video_preset, preset, tl!(preset.label()));
+                        }
+                    });
+                ui.end_row();
+            }
+
             ui.label(RichText::new(tl!("Range")).color(t.text_dim));
-            craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-range"))
-                .selected_text(tl!(dlg.range.label()))
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    for r in PlayblastRangeChoice::ALL {
-                        ui.selectable_value(&mut dlg.range, r, tl!(r.label()));
-                    }
-                });
+            draw_range_selector_row(ui, t, dlg, info);
             ui.end_row();
+
+            if dlg.range == PlayblastRangeChoice::CustomRange {
+                ui.label(RichText::new(tl!("Custom Frames")).color(t.text_dim));
+                draw_custom_range_controls(ui, t, dlg, info.duration);
+                ui.end_row();
+            }
         });
 
-    let frames = info.to.saturating_sub(info.from) + 1;
     let fps_str = if info.fps_den == 1 {
         format!("{} fps", info.fps_num)
     } else {
         format!("{:.3} fps ({}/{})", f64::from(info.fps_num) / f64::from(info.fps_den), info.fps_num, info.fps_den)
     };
+    let summary = format_frames_summary(info.from, info.to, info.effective_range, info.work_cropped);
     ui.add_space(4.0);
     ui.label(
-        RichText::new(format!("Frames {}..={} ({frames} frames) | {} x {} px | {fps_str}", info.from, info.to, info.out_w, info.out_h))
+        RichText::new(format!("{summary} | {} x {} px | {fps_str}", info.out_w, info.out_h))
             .size(11.5)
             .color(t.text_faint),
     );
 }
 
 fn draw_options_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
-    ui.checkbox(&mut dlg.use_camera, tl!("Use 2D Camera (Cuts, Shake, Motion Blur)"));
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut dlg.use_camera, tl!("Use 2D Camera (Cuts, Shake, Motion Blur)"));
+        if !info.has_camera {
+            ui.label(RichText::new(tl!("(no active camera)")).size(11.0).color(t.text_faint));
+        }
+    });
     ui.horizontal(|ui| {
         ui.checkbox(&mut dlg.include_audio, tl!("Include Audio"));
         if !info.has_audio {
@@ -435,8 +661,9 @@ fn execute_playblast_command(app: &mut PhotocraftApp, doc_id: Option<photocraft_
 
 fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, info: &ExportPreviewInfo, has_ffmpeg: bool) {
     let quality = match dlg.quality {
-        PlayblastQualityChoice::Draft720p => json!("draft720p"),
-        PlayblastQualityChoice::Full => json!("full"),
+        PlayblastQualityChoice::Original => json!("full"),
+        PlayblastQualityChoice::Hd1080p => json!("1080p"),
+        PlayblastQualityChoice::Hd720p => json!("draft720p"),
         PlayblastQualityChoice::Half50 | PlayblastQualityChoice::Quarter25 => Value::Null,
     };
     let scale = match dlg.quality {
@@ -445,11 +672,13 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
         _ => 1.0,
     };
     let fmt = dlg.format.api_format();
+    let is_video = dlg.format.is_video();
+    let video_preset = dlg.video_preset.api_preset();
     let from = info.from;
     let to = info.to;
     let use_camera = dlg.use_camera;
     let include_audio = dlg.include_audio;
-    let transparent_bg = dlg.transparent_bg && !dlg.format.is_video();
+    let transparent_bg = dlg.transparent_bg && !is_video;
     let ffmpeg_path = dlg.ffmpeg_input.trim().to_string();
     let doc_id = info.doc_id;
     let build_params = move |path: String| {
@@ -465,6 +694,9 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
         });
         if !quality.is_null() {
             obj["quality"] = quality;
+        }
+        if is_video {
+            obj["videoPreset"] = json!(video_preset);
         }
         if !ffmpeg_path.is_empty() {
             obj["ffmpegPath"] = Value::String(ffmpeg_path);
@@ -602,4 +834,99 @@ pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
     }
     show_fallback_modal(app, ctx, &t);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_all_four_playblast_ranges_and_selection_fallback() {
+        let base = RangeResolveInput {
+            duration: 48,
+            work_start: 10,
+            work_end: 30,
+            selection_bounds: Some((14, 23)),
+            custom_from_1: 5,
+            custom_to_1: 12,
+        };
+
+        let wa = resolve_playblast_range(PlayblastRangeChoice::WorkArea, base);
+        assert_eq!((wa.from, wa.to), (10, 29));
+        assert!(wa.work_cropped);
+        assert!(!wa.selection_missing);
+
+        let sel = resolve_playblast_range(PlayblastRangeChoice::SelectedFrames, base);
+        assert_eq!((sel.from, sel.to), (14, 23));
+        assert_eq!(sel.effective, PlayblastRangeChoice::SelectedFrames);
+        assert!(!sel.selection_missing);
+
+        let no_sel = resolve_playblast_range(PlayblastRangeChoice::SelectedFrames, RangeResolveInput { selection_bounds: None, ..base });
+        assert_eq!((no_sel.from, no_sel.to), (10, 29));
+        assert_eq!(no_sel.effective, PlayblastRangeChoice::WorkArea);
+        assert!(no_sel.selection_missing);
+
+        let custom = resolve_playblast_range(
+            PlayblastRangeChoice::CustomRange,
+            RangeResolveInput { custom_from_1: 40, custom_to_1: 12, ..base },
+        );
+        assert_eq!((custom.from, custom.to), (39, 39));
+
+        let full = resolve_playblast_range(PlayblastRangeChoice::FullScene, base);
+        assert_eq!((full.from, full.to), (0, 47));
+    }
+
+    #[test]
+    fn summary_uses_1_based_frame_numbers_and_open_for_selection_sets_bounds() {
+        assert_eq!(
+            format_frames_summary(0, 23, PlayblastRangeChoice::FullScene, false),
+            "Frames 1..=24 (24 frames)"
+        );
+        assert_eq!(
+            format_frames_summary(9, 19, PlayblastRangeChoice::WorkArea, true),
+            "Frames 10..=20 (11 frames) [Work Area]"
+        );
+        assert_eq!(
+            format_frames_summary(14, 43, PlayblastRangeChoice::SelectedFrames, false),
+            "Frames 15..=44 (30 frames) [Selected Frames]"
+        );
+
+        let mut dlg = PlayblastDialogState::default();
+        dlg.open_for_selection("", 4, 15);
+        assert!(dlg.open);
+        assert_eq!(dlg.range, PlayblastRangeChoice::SelectedFrames);
+        assert_eq!((dlg.custom_from_1, dlg.custom_to_1), (5, 16));
+    }
+
+    #[test]
+    fn playblast_dialog_state_persists_user_choices_and_skips_transient_fields() {
+        let mut dlg = PlayblastDialogState {
+            open: true,
+            format: PlayblastFormatChoice::Mov,
+            quality: PlayblastQualityChoice::Hd1080p,
+            video_preset: PlayblastVideoPresetChoice::High,
+            range: PlayblastRangeChoice::CustomRange,
+            custom_from_1: 12,
+            custom_to_1: 24,
+            use_camera: false,
+            include_audio: false,
+            transparent_bg: true,
+            ffmpeg_input: "C:/ffmpeg/bin/ffmpeg.exe".into(),
+            cached_ffmpeg: Some(Some("C:/ffmpeg/bin/ffmpeg.exe".into())),
+        };
+        let raw = serde_json::to_string(&dlg).unwrap();
+        let restored: PlayblastDialogState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.format, PlayblastFormatChoice::Mov);
+        assert_eq!(restored.quality, PlayblastQualityChoice::Hd1080p);
+        assert_eq!(restored.video_preset, PlayblastVideoPresetChoice::High);
+        assert_eq!(restored.range, PlayblastRangeChoice::CustomRange);
+        assert!(!restored.use_camera);
+        assert!(!restored.include_audio);
+        assert!(restored.transparent_bg);
+        assert!(!restored.open);
+        assert!(restored.ffmpeg_input.is_empty());
+        assert!(restored.cached_ffmpeg.is_none());
+        assert_eq!((restored.custom_from_1, restored.custom_to_1), (1, 1));
+        dlg.open = false;
+    }
 }

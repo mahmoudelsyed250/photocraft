@@ -66,10 +66,6 @@ fn default_stretch_factor() -> f32 {
     1.5
 }
 
-fn default_playblast_scale() -> f32 {
-    1.0
-}
-
 fn default_before_on() -> [bool; 10] {
     [true, true, false, false, false, false, false, false, false, false]
 }
@@ -794,12 +790,6 @@ pub struct TimelineUi {
     /// Active floating editor for creating or modifying an audio/dialogue marker.
     #[serde(default, skip)]
     pub marker_editor: Option<crate::panels::timeline_audio::MarkerEditorState>,
-    /// Default Playblast output scale (`0.25`, `0.5`, or `1.0`).
-    #[serde(default = "default_playblast_scale")]
-    pub playblast_scale: f32,
-    /// Export Playblast with transparent background (hiding opaque Background layer on export).
-    #[serde(default)]
-    pub playblast_transparent_bg: bool,
     /// Visual-only waveform display zoom (`0.25..=4.0`, never modifies PCM or mix gain).
     #[serde(default = "default_one_f32")]
     pub audio_waveform_gain: f32,
@@ -947,7 +937,7 @@ pub struct TimelineUi {
     #[serde(default, skip)]
     pub(crate) stack_layer_drag: Option<StackLayerDrag>,
     /// Production Playblast export dialog state.
-    #[serde(default, skip)]
+    #[serde(default)]
     pub playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState,
     /// Fallback PNG Sequence + WAV notice when `ffmpeg` is unavailable.
     #[serde(default, skip)]
@@ -1023,8 +1013,6 @@ impl Default for TimelineUi {
             audio_scrub_window_ms: crate::panels::timeline_audio::DEFAULT_SCRUB_WINDOW_MS,
             playback_speed: 1.0,
             marker_editor: None,
-            playblast_scale: 1.0,
-            playblast_transparent_bg: false,
             audio_waveform_gain: 1.0,
             audio_clip_drag: None,
             audio_rename: None,
@@ -2693,6 +2681,7 @@ pub(crate) struct StripActions {
     pub(crate) set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     pub(crate) discard_camera_free_preview: bool,
     pub(crate) camera_fit_range: Option<(usize, usize)>,
+    pub(crate) open_playblast_selected: Option<(usize, usize)>,
 }
 
 impl StripActions {
@@ -3309,6 +3298,12 @@ pub(crate) fn show_cell_context_menu(
         }
         if work_cropped && ui.button(tl!("Reset Loop Range")).clicked() {
             out.actions.push(("timeline.setProps", json!({ "workStart": 0, "workEnd": len })));
+            ui.close();
+        }
+        let (sel_from, sel_to) = selection.frame_bounds().unwrap_or((loop_from, loop_to));
+        if ui.button(tl!("Export Selected Frames (Playblast)...")).clicked() {
+            out.stop = true;
+            out.open_playblast_selected = Some((sel_from, sel_to));
             ui.close();
         }
         ui.separator();
@@ -4196,6 +4191,7 @@ struct TimelineFrameCollect {
     discard_camera_free_preview: bool,
     camera_fit_range: Option<(usize, usize)>,
     open_playblast_dialog: bool,
+    open_playblast_selected: Option<(usize, usize)>,
     clear_playback_cache: bool,
     open_delete_confirm: bool,
     toggle_cel_kind_popup: bool,
@@ -4330,6 +4326,43 @@ fn view_mode_dropdown_button(ui: &mut egui::Ui, t: &Tokens, current_mode: Timeli
     });
 }
 
+fn settings_work_area_menu_items(
+    ui: &mut egui::Ui,
+    tl: &photocraft_doc::Timeline,
+    selection: &TimelineSelection,
+    collected: &mut TimelineFrameCollect,
+) {
+    let bounds = selection.frame_bounds();
+    let sel_label = match bounds {
+        Some((ws, we)) => format!("{} ({}..{})", tl!("Set Work Area to Selection"), ws + 1, we + 1),
+        None => tl!("Set Work Area to Selection").to_string(),
+    };
+    if ui.add_enabled(bounds.is_some(), egui::Button::new(sel_label)).clicked()
+        && let Some((ws, we)) = bounds
+    {
+        collected.actions.push(("timeline.setProps", json!({ "workStart": ws, "workEnd": (we + 1).min(tl.duration) })));
+        ui.close();
+    }
+    let max_end = tl.duration.max(1);
+    let cur = tl.current.min(max_end - 1);
+    if ui.button(tl!("Set Work Area Start at Playhead")).clicked() {
+        let min_end = (cur + 1).min(max_end);
+        let new_end = tl.work_end.clamp(min_end, max_end);
+        collected.actions.push(("timeline.setProps", json!({ "workStart": cur, "workEnd": new_end })));
+        ui.close();
+    }
+    if ui.button(tl!("Set Work Area End at Playhead")).clicked() {
+        let new_end = (cur + 1).min(max_end);
+        let new_start = tl.work_start.min(cur);
+        collected.actions.push(("timeline.setProps", json!({ "workStart": new_start, "workEnd": new_end })));
+        ui.close();
+    }
+    if ui.button(tl!("Reset Work Area to Full Scene")).clicked() {
+        collected.actions.push(("timeline.setProps", json!({ "workStart": 0, "workEnd": tl.duration })));
+        ui.close();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn timeline_settings_menu(
     app: &PhotocraftApp,
@@ -4356,20 +4389,12 @@ fn timeline_settings_menu(
             collected.auto_classify_toggle = Some(auto_cls);
         }
         ui.separator();
-        let bounds = selection.frame_bounds();
-        if ui.add_enabled(bounds.is_some(), egui::Button::new(tl!("Set Work Area to Selection"))).clicked()
-            && let Some((ws, we)) = bounds
-        {
-            collected.actions.push(("timeline.setProps", json!({ "workStart": ws, "workEnd": (we + 1).min(tl.duration) })));
-            ui.close();
+        settings_work_area_menu_items(ui, tl, selection, collected);
+        if app.session.active().is_some_and(|st| photocraft_engine::video_cmds::doc_has_linked_video(&st.doc)) {
+            ui.separator();
+            ui.label(RichText::new(tl!("Linked Preview Quality")).color(t.text_dim));
+            preview_quality_menu_row(ui, t, collected);
         }
-        if ui.button(tl!("Reset Work Area to Full Scene")).clicked() {
-            collected.actions.push(("timeline.setProps", json!({ "workStart": 0, "workEnd": tl.duration })));
-            ui.close();
-        }
-        ui.separator();
-        ui.label(RichText::new(tl!("Linked Preview Quality")).color(t.text_dim));
-        preview_quality_menu_row(ui, t, collected);
         ui.separator();
         let mb = app.playback_cache.total_bytes() as f64 / (1024.0 * 1024.0);
         ui.label(RichText::new(format!("Playback Cache: {mb:.1} MB ({} frames)", app.playback_cache.len())).color(t.text_dim));
@@ -5317,6 +5342,7 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
     collected.set_camera_free_preview = collected.set_camera_free_preview.or(strip_out.set_camera_free_preview);
     collected.discard_camera_free_preview |= strip_out.discard_camera_free_preview;
     collected.camera_fit_range = collected.camera_fit_range.or(strip_out.camera_fit_range);
+    collected.open_playblast_selected = collected.open_playblast_selected.or(strip_out.open_playblast_selected);
     collected.open_seq_import = collected.open_seq_import.take().or(strip_out.open_seq_import);
     collected.open_popover = collected.open_popover.or(strip_out.open_popover);
     collected.toggle_onion_mute = collected.toggle_onion_mute.or(strip_out.toggle_onion_mute);
@@ -5688,7 +5714,12 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if c.clear_playback_cache {
         app.playback_cache.clear();
     }
-    if c.open_playblast_dialog {
+    if let Some((from_0, to_0)) = c.open_playblast_selected {
+        app.ui.timeline.playing = false;
+        app.audio_player.stop();
+        let cfg_ffmpeg = app.session.prefs().export.ffmpeg_path.clone();
+        app.ui.timeline.playblast_dialog.open_for_selection(&cfg_ffmpeg, from_0, to_0);
+    } else if c.open_playblast_dialog {
         let cfg_ffmpeg = app.session.prefs().export.ffmpeg_path.clone();
         app.ui.timeline.playblast_dialog.open_and_sync(&cfg_ffmpeg);
     }

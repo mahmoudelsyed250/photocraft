@@ -187,12 +187,62 @@ pub(super) mod native {
         let _ = std::fs::remove_file(out_path);
     }
 
+    fn finalize_ffmpeg(
+        mut writer: BufWriter<ChildStdin>,
+        mut child: Child,
+        stderr_handle: JoinHandle<String>,
+        render_handle: JoinHandle<()>,
+        out_path: &Path,
+        rx: Receiver<Result<Arc<Vec<u8>>>>,
+        ctx: &JobCtx,
+    ) -> Result<()> {
+        if let Err(e) = writer.flush() {
+            let err_msg = format!("flush ffmpeg pipe failed: {e}");
+            abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, out_path);
+            return Err(EngineError::Other(err_msg));
+        }
+        drop(writer);
+        drop(rx);
+        let _ = render_handle.join();
+        ctx.progress(0.96, "Finalizing video...");
+
+        let status = child
+            .wait()
+            .map_err(|e| EngineError::Other(format!("wait for ffmpeg failed: {e}")))?;
+        let stderr_text = stderr_handle.join().unwrap_or_default();
+        if ctx.cancelled() {
+            let _ = std::fs::remove_file(out_path);
+            return Err(EngineError::Cancelled);
+        }
+        if !status.success() {
+            let _ = std::fs::remove_file(out_path);
+            let detail = if stderr_text.is_empty() {
+                format!("ffmpeg exited with status {status}")
+            } else {
+                format!("ffmpeg failed ({status}): {stderr_text}")
+            };
+            return Err(EngineError::Other(detail));
+        }
+        Ok(())
+    }
+
     pub(in crate::cmd::playblast_cmds) fn stream_frames_to_ffmpeg(
         spec: &VideoEncodeSpec<'_>,
         rx: Receiver<Result<Arc<Vec<u8>>>>,
         render_handle: JoinHandle<()>,
         ctx: &JobCtx,
     ) -> Result<()> {
+        let Some(expected_rgb24_len) = (spec.width as usize)
+            .checked_mul(spec.height as usize)
+            .and_then(|px| px.checked_mul(3))
+        else {
+            drop(rx);
+            let _ = render_handle.join();
+            return Err(EngineError::Other(format!(
+                "playblast RGB24 frame size overflow for {}x{}",
+                spec.width, spec.height
+            )));
+        };
         if let Some(parent) = spec.out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", parent.display())))?;
         }
@@ -211,9 +261,8 @@ pub(super) mod native {
                 abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, spec.out_path);
                 return Err(EngineError::Cancelled);
             }
-            let frame_res = match rx.recv() {
-                Ok(r) => r,
-                Err(_) => break,
+            let Ok(frame_res) = rx.recv() else {
+                break;
             };
             let bytes = match frame_res {
                 Ok(b) => b,
@@ -222,6 +271,17 @@ pub(super) mod native {
                     return Err(err);
                 }
             };
+            if bytes.len() != expected_rgb24_len {
+                let err_msg = format!(
+                    "playblast RGB24 frame size mismatch: got {} bytes, expected {} ({}x{}x3)",
+                    bytes.len(),
+                    expected_rgb24_len,
+                    spec.width,
+                    spec.height
+                );
+                abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, spec.out_path);
+                return Err(EngineError::Other(err_msg));
+            }
             if let Err(e) = writer.write_all(&bytes) {
                 let err_msg = format!("write frame to ffmpeg failed: {e}");
                 abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, spec.out_path);
@@ -232,32 +292,6 @@ pub(super) mod native {
             ctx.progress(frac, &format!("Encoding frame {written} / {total}..."));
         }
 
-        if let Err(e) = writer.flush() {
-            let err_msg = format!("flush ffmpeg pipe failed: {e}");
-            abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, spec.out_path);
-            return Err(EngineError::Other(err_msg));
-        }
-        drop(writer);
-        let _ = render_handle.join();
-        ctx.progress(0.96, "Finalizing video...");
-
-        let status = child
-            .wait()
-            .map_err(|e| EngineError::Other(format!("wait for ffmpeg failed: {e}")))?;
-        let stderr_text = stderr_handle.join().unwrap_or_default();
-        if ctx.cancelled() {
-            let _ = std::fs::remove_file(spec.out_path);
-            return Err(EngineError::Cancelled);
-        }
-        if !status.success() {
-            let _ = std::fs::remove_file(spec.out_path);
-            let detail = if stderr_text.is_empty() {
-                format!("ffmpeg exited with status {status}")
-            } else {
-                format!("ffmpeg failed ({status}): {stderr_text}")
-            };
-            return Err(EngineError::Other(detail));
-        }
-        Ok(())
+        finalize_ffmpeg(writer, child, stderr_handle, render_handle, spec.out_path, rx, ctx)
     }
 }
