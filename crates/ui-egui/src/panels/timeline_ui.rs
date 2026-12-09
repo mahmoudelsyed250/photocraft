@@ -819,6 +819,10 @@ pub struct TimelineUi {
     pub audio_studio_track_rects: Vec<(AudioTrackId, Rect)>,
     #[serde(default, skip)]
     pub audio_studio_track_rects_frame: u64,
+    #[serde(default, skip)]
+    pub audio_studio_lane_rect: Option<Rect>,
+    #[serde(default, skip)]
+    pub audio_studio_content_x0: Option<f32>,
     /// Independent horizontal frame pitch (zoom) for Audio Studio.
     #[serde(default, skip)]
     pub audio_studio_pitch: f32,
@@ -1028,6 +1032,8 @@ impl Default for TimelineUi {
             audio_track_rects_frame: 0,
             audio_studio_track_rects: Vec::new(),
             audio_studio_track_rects_frame: 0,
+            audio_studio_lane_rect: None,
+            audio_studio_content_x0: None,
             audio_studio_pitch: 24.0,
             audio_studio_scroll: egui::Vec2::ZERO,
             audio_studio_row_scale: 1.0,
@@ -1149,6 +1155,17 @@ impl TimelineUi {
     /// then current Playhead).
     pub fn drop_target_frame(&self, doc: &Document, at: Option<egui::Pos2>) -> usize {
         let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
+        if let (Some(pos), Some(lane_r), Some(x0)) = (at, self.audio_studio_lane_rect, self.audio_studio_content_x0)
+            && lane_r.contains(pos)
+        {
+            let p = crate::panels::timeline_ruler::clamp_pitch_range(
+                self.audio_studio_pitch,
+                crate::panels::timeline_ruler::MIN_TIMELINE_PITCH,
+                crate::panels::timeline_ruler::MAX_TIMELINE_PITCH,
+                24.0,
+            );
+            return (((pos.x - x0) / p).floor().max(0.0) as usize).min(max_f);
+        }
         if let (Some(pos), Some(strip_r), Some(x0)) = (at, self.last_strip_rect, self.last_strip_content_x0)
             && strip_r.contains(pos)
         {
@@ -3000,6 +3017,15 @@ pub(crate) fn start_cell_drag(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ScrubDragState {
+    pub vis_left: f32,
+    pub vis_right: f32,
+    pub max_scroll_x: f32,
+    pub target: Option<usize>,
+    pub edge_scroll_x: Option<f32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_cell_drag(
     ui: &egui::Ui,
@@ -3011,12 +3037,31 @@ pub(crate) fn update_cell_drag(
     selection: &mut TimelineSelection,
     drag_base: Option<&TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
 ) {
     let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())).unwrap_or(cell_rect.center());
     let hovered = (((pos.x - strip_rect.left()) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
     match strip_drag {
-        Some(StripDrag::Scrub) => *scrub_target = Some(hovered),
+        Some(StripDrag::Scrub) => {
+            let scroll_x = (scrub.vis_left - strip_rect.left()).max(0.0);
+            let dt = ui.input(|i| i.unstable_dt);
+            let (target, edge_sx) = crate::panels::timeline_ruler::scrub_frame_with_edge_scroll(
+                crate::panels::timeline_ruler::ScrubEdgeParams {
+                    pointer_x: pos.x,
+                    vis_left: scrub.vis_left,
+                    vis_right: scrub.vis_right,
+                    scroll_x,
+                    max_scroll_x: scrub.max_scroll_x,
+                    pitch: p,
+                    duration: len,
+                    dt,
+                },
+            );
+            scrub.target = Some(target);
+            if let Some(esx) = edge_sx {
+                scrub.edge_scroll_x = Some(esx);
+            }
+        }
         Some(StripDrag::Stretch { start_x, delta, .. }) => {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             *delta = ((pos.x - *start_x) / p).round() as i32;
@@ -3060,6 +3105,7 @@ pub(crate) fn finish_or_click_cell(
     context_frame: &mut Option<usize>,
     allow_alt_popover: bool,
     link_tracks: bool,
+    scrub: &ScrubDragState,
     out: &mut StripActions,
 ) {
     if resp.drag_stopped() {
@@ -3070,7 +3116,11 @@ pub(crate) fn finish_or_click_cell(
                     let target = resp
                         .interact_pointer_pos()
                         .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
-                        .map_or(cur, |pos| (((pos.x - strip_rect.left()) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize);
+                        .map_or(cur, |pos| {
+                            let clamped_x = pos.x.clamp(scrub.vis_left, scrub.vis_right);
+                            (((clamped_x - strip_rect.left()) / p).floor() as isize)
+                                .clamp(0, (len.saturating_sub(1)) as isize) as usize
+                        });
                     out.scrubbed_frame = Some(target);
                     out.scrub_is_drag = false;
                     if target != cur {
@@ -3349,7 +3399,7 @@ fn interact_strip_zoomed_out(
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     if vis_strip.width() <= 0.0 {
@@ -3371,7 +3421,7 @@ fn interact_strip_zoomed_out(
             out.stop = true;
         }
         let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p.max(1.0), CELL_H));
-        update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub_target);
+        update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub);
     }
     finish_or_click_cell(
         ui,
@@ -3389,6 +3439,7 @@ fn interact_strip_zoomed_out(
         context_frame,
         false,
         app.ui.timeline.link_tracks,
+        scrub,
         out,
     );
     if v.is_some() {
@@ -3434,7 +3485,7 @@ fn interact_strip_cells(
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
@@ -3492,7 +3543,7 @@ fn interact_strip_cells(
             if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
                 out.stop = true;
             }
-            update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub_target);
+            update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub);
         }
         finish_or_click_cell(
             ui,
@@ -3510,6 +3561,7 @@ fn interact_strip_cells(
             context_frame,
             true,
             link_tracks,
+            scrub,
             out,
         );
 
@@ -3562,10 +3614,27 @@ fn unified_frame_strip(
     let layer_id = app.session.active().and_then(|s| s.active_layer).unwrap_or(LayerId(0));
     *pitch = clamp_pitch(*pitch);
 
+    let last_sx_id = egui::Id::unique("tl-strip-last-sx");
+    let vis_w_id = egui::Id::unique("tl-strip-last-vis-w");
+    let edge_sx_id = egui::Id::unique("tl-strip-edge-sx");
+    let prev_applied_x = ui.ctx().data(|d| d.get_temp::<f32>(last_sx_id)).unwrap_or(0.0);
+    let edge_override = ui.ctx().data_mut(|d| {
+        let val = d.get_temp::<f32>(edge_sx_id);
+        if val.is_some() {
+            d.remove::<f32>(edge_sx_id);
+        }
+        val
+    });
+
     let filter_tab = app.ui.timeline.filter_tab;
     let audio_opt = app.session.active().and_then(|s| s.doc.audio.as_ref()).filter(|a| !a.is_empty());
     let audio_scroll_len = crate::panels::timeline_audio::audio_scroll_frames(tl.duration.max(len), audio_opt, tl.fps);
-    let est_vis_w = last_strip_rect.map_or_else(|| ui.available_width().max(1.0), |r| r.width().max(1.0));
+    let est_vis_w = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(vis_w_id))
+        .or_else(|| last_strip_rect.map(|r| r.width()))
+        .unwrap_or_else(|| ui.available_width())
+        .max(1.0);
     let est_max_sx_before = ((audio_scroll_len as f32 * *pitch) - est_vis_w).max(0.0);
     let prev_sx = crate::panels::timeline_ruler::clamp_render_scroll_x(*timeline_scroll_x, est_max_sx_before);
     let zoom_sx = if let Some(prev_rect) = *last_strip_rect {
@@ -3583,16 +3652,45 @@ fn unified_frame_strip(
     let p = *pitch;
     let has_clip = app.session.frame_clipboard.is_some();
     let est_max_sx = ((audio_scroll_len as f32 * p) - est_vis_w).max(0.0);
-    let applied_scroll_x = crate::panels::timeline_ruler::clamp_render_scroll_x(zoom_sx.unwrap_or(*timeline_scroll_x), est_max_sx);
+    let mut follow_sx: Option<f32> = None;
+    if *last_scrolled_frame != Some(cur) && strip_drag.is_none() {
+        let cur_clamped = crate::panels::timeline_ruler::clamp_render_scroll_x(
+            zoom_sx.unwrap_or(*timeline_scroll_x),
+            est_max_sx,
+        );
+        if let Some(fx) = crate::panels::timeline_ruler::compute_follow_scroll_x(cur, p, cur_clamped, est_vis_w, est_max_sx) {
+            *timeline_scroll_x = fx;
+            out.scroll_changed_by_user = true;
+            follow_sx = Some(fx);
+        }
+        *last_scrolled_frame = Some(cur);
+    }
+    let desired_x = crate::panels::timeline_ruler::clamp_render_scroll_x(
+        follow_sx.or(zoom_sx).or(edge_override).unwrap_or(*timeline_scroll_x),
+        est_max_sx,
+    );
+    let external_override = follow_sx.is_some()
+        || zoom_sx.is_some()
+        || edge_override.is_some()
+        || (desired_x - prev_applied_x).abs() > 0.5;
 
     let strip_area_h = ui.available_height().max(CELL_H + 14.0);
-    let area = egui::ScrollArea::both()
+    let mut area = egui::ScrollArea::both()
         .id_salt("timeline-strip-scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .auto_shrink([false, false])
         .min_scrolled_height(strip_area_h)
-        .max_height(strip_area_h)
-        .horizontal_scroll_offset(applied_scroll_x);
+        .max_height(strip_area_h);
+    if external_override {
+        area = area.horizontal_scroll_offset(desired_x);
+    }
+    let mut scrub = ScrubDragState {
+        vis_left: 0.0,
+        vis_right: 0.0,
+        max_scroll_x: est_max_sx,
+        target: None,
+        edge_scroll_x: None,
+    };
     let scroll_out = area.show(ui, |ui| {
         let vis = ui.clip_rect();
         *last_strip_rect = Some(vis);
@@ -3605,14 +3703,6 @@ fn unified_frame_strip(
         {
             let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
             out.hovered_frame = Some((((pos.x - strip_rect.left()) / p).floor().max(0.0) as usize).min(max_f));
-        }
-
-        let playhead_rect = Rect::from_min_size(pos2(strip_rect.left() + cur as f32 * p, strip_rect.top()), vec2(p, CELL_H));
-        if *last_scrolled_frame != Some(cur) && strip_drag.is_none() {
-            if playhead_rect.left() < vis.left() || playhead_rect.right() > vis.right() {
-                ui.scroll_to_rect(playhead_rect, None);
-            }
-            *last_scrolled_frame = Some(cur);
         }
 
         let clipped = vis.intersect(strip_rect);
@@ -3689,17 +3779,19 @@ fn unified_frame_strip(
                 );
             }
         }
-        let mut scrub_target: Option<usize> = None;
+        scrub.vis_left = vis.left();
+        scrub.vis_right = vis.right();
+        scrub.max_scroll_x = (total_w - vis.width()).max(0.0);
         if p < 4.0 {
             let vis_len_rect = Rect::from_min_max(clipped.min, pos2((strip_rect.left() + len as f32 * p).min(clipped.right()), clipped.bottom()));
             interact_strip_zoomed_out(
                 app, ui, strip_rect, vis_len_rect, p, len, cur, layer_id, v, work_cropped, has_clip, &row_sel,
-                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub_target, out,
+                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub, out,
             );
         } else {
             interact_strip_cells(
                 app, ui, t, doc_opt, strip_rect, p, len, cur, first_vis, last_vis, layer_id, v, work_cropped, has_clip, &row_sel,
-                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub_target, out,
+                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub, out,
             );
         }
         let used_w = len as f32 * p;
@@ -3749,7 +3841,7 @@ fn unified_frame_strip(
         }
 
         if !hit_marker
-            && let Some(target) = scrub_target
+            && let Some(target) = scrub.target
             && target != cur
             && out.actions.is_empty()
         {
@@ -3778,10 +3870,22 @@ fn unified_frame_strip(
     });
     let actual_max_sx = (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
     let new_x = scroll_out.state.clamped_offset().x;
-    if crate::panels::timeline_ruler::scroll_offset_changed_by_user(new_x, applied_scroll_x, actual_max_sx) {
+    let inner_w = scroll_out.inner_rect.width().max(1.0);
+    if let Some(esx) = scrub.edge_scroll_x {
+        *timeline_scroll_x = esx.max(0.0);
+        out.scroll_changed_by_user = true;
+        ui.ctx().data_mut(|d| d.insert_temp(edge_sx_id, *timeline_scroll_x));
+        ui.ctx().request_repaint();
+    } else if !external_override
+        && crate::panels::timeline_ruler::scroll_offset_changed_by_user(new_x, prev_applied_x, actual_max_sx)
+    {
         *timeline_scroll_x = new_x.max(0.0);
         out.scroll_changed_by_user = true;
     }
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(last_sx_id, new_x);
+        d.insert_temp(vis_w_id, inner_w);
+    });
 
     let _ = cam_ui;
 }
@@ -4100,6 +4204,7 @@ struct TimelineFrameCollect {
     capture_btn_rect: Option<Rect>,
     quick_capture: Option<bool>,
     panel_commands: Vec<(&'static str, bool)>,
+    force_scroll_to_playhead: bool,
     anim_tools: crate::panels::timeline_anim_tools::AnimToolsCollect,
     anim_3b: crate::panels::timeline_anim_3b::Anim3bCollect,
 }
@@ -4562,17 +4667,30 @@ fn render_frame_jump_input(
             .add(egui::TextEdit::singleline(frame_input).id(frame_id).desired_width(38.0))
             .on_hover_text(tl!("Type a frame number and press Enter to jump"));
         f_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Current frame")));
-        let enter = f_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if f_resp.lost_focus() || enter {
+        if f_resp.changed() {
+            collected.stop_play = true;
+        }
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if esc && (f_resp.has_focus() || f_resp.lost_focus()) {
+            *frame_input = (tl.current + 1).to_string();
+            ui.ctx().memory_mut(|m| m.surrender_focus(frame_id));
+        } else if (f_resp.has_focus() && enter) || (f_resp.lost_focus() && !esc) {
             if let Ok(n) = frame_input.trim().parse::<usize>() {
                 let target = n.clamp(1, tl.duration.max(1)) - 1;
                 if target != tl.current {
                     collected.stop_play = true;
+                    collected.force_scroll_to_playhead = true;
                     collected.actions.push(("timeline.setFrame", json!({ "frame": target })));
+                } else if enter {
+                    collected.force_scroll_to_playhead = true;
                 }
                 *frame_input = (target + 1).to_string();
             } else {
                 *frame_input = (tl.current + 1).to_string();
+            }
+            if enter {
+                ui.ctx().memory_mut(|m| m.surrender_focus(frame_id));
             }
         }
     }
@@ -5676,6 +5794,10 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if c.toggle_link_tracks {
         app.ui.timeline.link_tracks = !app.ui.timeline.link_tracks;
     }
+    if c.force_scroll_to_playhead {
+        app.ui.timeline.last_scrolled_frame = None;
+        ctx.request_repaint();
+    }
 }
 
 pub(crate) fn start_playback_audio_at_current(app: &mut PhotocraftApp, now: f64) {
@@ -6347,6 +6469,8 @@ fn clear_stale_studio_rects(app: &mut PhotocraftApp, cur_frame: u64) {
         || app.ui.timeline.last_audio_studio_frame.saturating_add(1) < cur_frame
     {
         app.ui.timeline.last_audio_studio_rect = None;
+        app.ui.timeline.audio_studio_lane_rect = None;
+        app.ui.timeline.audio_studio_content_x0 = None;
         app.ui.timeline.audio_studio_track_rects.clear();
     } else if app.ui.timeline.audio_studio_track_rects_frame.saturating_add(1) < cur_frame {
         app.ui.timeline.audio_studio_track_rects.clear();
@@ -6878,29 +7002,33 @@ fn prefetch_linked_layer(ctx: &LinkedPrefetchCtx<'_>, layer: &photocraft_doc::La
 
 #[cfg(not(target_arch = "wasm32"))]
 fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
-    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return };
-    if !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
-        return;
-    }
-    let Some(tl) = &doc.timeline else { return };
     let playing = app.ui.timeline.playing;
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let key = (doc.id, tl.current, playing, div);
+    let key = {
+        let Some(st) = app.session.active() else { return };
+        if !photocraft_engine::video_cmds::doc_has_linked_video(&st.doc) {
+            return;
+        }
+        let Some(tl) = &st.doc.timeline else { return };
+        (st.doc.id, tl.current, playing, div)
+    };
     if app.ui.timeline.last_linked_prefetch_key == Some(key) {
         return;
     }
     app.ui.timeline.last_linked_prefetch_key = Some(key);
 
-    let f = doc.pixel_format();
+    let Some(st) = app.session.active() else { return };
+    let Some(tl) = &st.doc.timeline else { return };
+    let f = st.doc.pixel_format();
     let ctx = LinkedPrefetchCtx {
         app,
-        doc: &doc,
+        doc: &st.doc,
         tl,
         target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
         div,
         playing,
     };
-    for (_, _, layer) in doc.walk() {
+    for (_, _, layer) in st.doc.walk() {
         prefetch_linked_layer(&ctx, layer);
     }
 }
@@ -8089,6 +8217,32 @@ mod tests {
         // No hovered_frame -> falls back to Playhead (7).
         tl_ui.hovered_frame = None;
         assert_eq!(tl_ui.drop_target_frame(doc, None), 7);
+    }
+
+    #[test]
+    fn drop_target_frame_uses_audio_studio_lane_rect() {
+        let mut s = photocraft_engine::Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 60, "fps": 24.0})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 2})).unwrap();
+        let doc = &s.active().unwrap().doc;
+
+        let tl_ui = TimelineUi {
+            cell_pitch: 20.0,
+            last_strip_rect: Some(Rect::from_min_size(pos2(100.0, 10.0), vec2(400.0, 40.0))),
+            last_strip_content_x0: Some(100.0),
+            audio_studio_pitch: 10.0,
+            audio_studio_lane_rect: Some(Rect::from_min_size(pos2(200.0, 200.0), vec2(500.0, 120.0))),
+            audio_studio_content_x0: Some(150.0),
+            ..Default::default()
+        };
+
+        // Drop at x=305, y=240 inside audio_studio_lane_rect -> (305 - 150) / 10 = 15.5 -> frame 15.
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(305.0, 240.0))), 15);
+        // Drop inside strip rect instead -> (145 - 100) / 20 = 2.25 -> frame 2.
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(145.0, 25.0))), 2);
+        // Drop outside both -> falls back to Playhead (2).
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(50.0, 50.0))), 2);
     }
 
     #[test]

@@ -172,6 +172,71 @@ pub(crate) fn scroll_offset_changed_by_user(new_x: f32, applied_x: f32, actual_m
     new_x.is_finite() && (new_x - expected).abs() > 0.5
 }
 
+pub(crate) fn compute_follow_scroll_x(
+    cur_frame: usize,
+    pitch: f32,
+    cur_scroll_x: f32,
+    visible_w: f32,
+    max_scroll_x: f32,
+) -> Option<f32> {
+    if !pitch.is_finite() || pitch <= 0.0 || !visible_w.is_finite() || visible_w <= 0.0 {
+        return None;
+    }
+    let sx = if cur_scroll_x.is_finite() { cur_scroll_x.max(0.0) } else { 0.0 };
+    let max_sx = if max_scroll_x.is_finite() { max_scroll_x.max(0.0) } else { 0.0 };
+    let ph_x = (cur_frame as f32 + 0.5) * pitch;
+    let safe_lo = sx + 16.0;
+    let safe_hi = sx + (visible_w - 16.0).max(16.0);
+    if (safe_lo..=safe_hi).contains(&ph_x) {
+        return None;
+    }
+    let target = (ph_x - 48.0).clamp(0.0, max_sx);
+    ((target - sx).abs() > 0.5).then_some(target)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrubEdgeParams {
+    pub pointer_x: f32,
+    pub vis_left: f32,
+    pub vis_right: f32,
+    pub scroll_x: f32,
+    pub max_scroll_x: f32,
+    pub pitch: f32,
+    pub duration: usize,
+    pub dt: f32,
+}
+
+pub(crate) fn scrub_frame_with_edge_scroll(p: ScrubEdgeParams) -> (usize, Option<f32>) {
+    let safe_dur = p.duration.max(1);
+    let safe_pitch = if p.pitch.is_finite() && p.pitch > 0.0 { p.pitch } else { 1.0 };
+    let lo_x = if p.vis_left.is_finite() { p.vis_left } else { 0.0 };
+    let hi_x = if p.vis_right.is_finite() { p.vis_right.max(lo_x) } else { lo_x };
+    let cur_sx = if p.scroll_x.is_finite() { p.scroll_x.max(0.0) } else { 0.0 };
+    let max_sx = if p.max_scroll_x.is_finite() { p.max_scroll_x.max(0.0) } else { 0.0 };
+    let dt = if p.dt.is_finite() { p.dt.clamp(0.001, 0.05) } else { 0.016 };
+    let ptr_x = if p.pointer_x.is_finite() { p.pointer_x } else { lo_x };
+
+    let clamped_x = ptr_x.clamp(lo_x, hi_x);
+    let edge_scrolled = if ptr_x > hi_x - 12.0 && cur_sx < max_sx {
+        let overshoot = (ptr_x - (hi_x - 12.0)).max(0.0);
+        let speed = (overshoot * 6.0).clamp(60.0, 720.0);
+        let next = (cur_sx + speed * dt).clamp(0.0, max_sx);
+        ((next - cur_sx).abs() > 1e-3).then_some(next)
+    } else if ptr_x < lo_x + 12.0 && cur_sx > 0.0 {
+        let overshoot = ((lo_x + 12.0) - ptr_x).max(0.0);
+        let speed = (overshoot * 6.0).clamp(60.0, 720.0);
+        let next = (cur_sx - speed * dt).clamp(0.0, max_sx);
+        ((next - cur_sx).abs() > 1e-3).then_some(next)
+    } else {
+        None
+    };
+
+    let final_sx = edge_scrolled.unwrap_or(cur_sx);
+    let target_frame = (((clamped_x - lo_x + final_sx) / safe_pitch).floor() as isize)
+        .clamp(0, (safe_dur - 1) as isize) as usize;
+    (target_frame, edge_scrolled)
+}
+
 pub(crate) fn paint_log_zoom_slider(
     ui: &mut egui::Ui,
     pitch: &mut f32,
@@ -514,5 +579,71 @@ mod tests {
         let ultra_far = compute_ruler_lod(MIN_TIMELINE_PITCH, 24.0, 84.0);
         let far_ticks: Vec<usize> = visible_tick_frames(0, 600_000, ultra_far.major_step_frames).collect();
         assert!(!far_ticks.is_empty() && far_ticks.len() <= 20, "got {} ticks", far_ticks.len());
+    }
+
+    #[test]
+    fn follow_scroll_is_width_independent_and_clamped() {
+        // Inside safe visible margin -> None.
+        assert_eq!(compute_follow_scroll_x(5, 20.0, 0.0, 420.0, 2000.0), None);
+        // Offscreen frame produces identical deterministic offset regardless of panel width.
+        let narrow = compute_follow_scroll_x(40, 20.0, 0.0, 420.0, 2000.0);
+        let wide = compute_follow_scroll_x(40, 20.0, 0.0, 960.0, 2000.0);
+        let expected = Some((40.5 * 20.0) - 48.0);
+        assert_eq!(narrow, expected);
+        assert_eq!(wide, expected);
+        // Clamped to 0.0 and max_scroll_x, and returns None when already clamped at target.
+        assert_eq!(compute_follow_scroll_x(0, 20.0, 100.0, 400.0, 2000.0), Some(0.0));
+        assert_eq!(compute_follow_scroll_x(0, 20.0, 0.0, 400.0, 2000.0), None);
+        assert_eq!(compute_follow_scroll_x(200, 20.0, 0.0, 400.0, 1200.0), Some(1200.0));
+        assert_eq!(compute_follow_scroll_x(200, 20.0, 1200.0, 400.0, 1200.0), None);
+        // Invalid inputs return None safely.
+        assert_eq!(compute_follow_scroll_x(10, 0.0, 0.0, 400.0, 1000.0), None);
+        assert_eq!(compute_follow_scroll_x(10, 20.0, 0.0, 0.0, 1000.0), None);
+    }
+
+    #[test]
+    fn scrub_frame_clamps_pointer_and_edge_scrolls_with_dt() {
+        // Interior pointer: no edge scroll, exact frame under pointer.
+        let (f_mid, sx_mid) = scrub_frame_with_edge_scroll(ScrubEdgeParams {
+            pointer_x: 250.0,
+            vis_left: 100.0,
+            vis_right: 500.0,
+            scroll_x: 0.0,
+            max_scroll_x: 2000.0,
+            pitch: 20.0,
+            duration: 500,
+            dt: 0.016,
+        });
+        assert_eq!(f_mid, 7);
+        assert_eq!(sx_mid, None);
+
+        // Far past right edge: pointer is clamped to vis_right (no 200 -> 320 jump) + dt clamped to 0.05.
+        let (f_right, sx_right) = scrub_frame_with_edge_scroll(ScrubEdgeParams {
+            pointer_x: 1200.0,
+            vis_left: 100.0,
+            vis_right: 500.0,
+            scroll_x: 100.0,
+            max_scroll_x: 2000.0,
+            pitch: 20.0,
+            duration: 500,
+            dt: 0.5,
+        });
+        let expected_sx = 100.0 + 720.0 * 0.05;
+        assert_eq!(sx_right, Some(expected_sx));
+        assert_eq!(f_right, ((400.0 + expected_sx) / 20.0).floor() as usize);
+
+        // Left edge overshoot scrolls left and clamps at 0.0.
+        let (f_left, sx_left) = scrub_frame_with_edge_scroll(ScrubEdgeParams {
+            pointer_x: 0.0,
+            vis_left: 100.0,
+            vis_right: 500.0,
+            scroll_x: 10.0,
+            max_scroll_x: 2000.0,
+            pitch: 20.0,
+            duration: 500,
+            dt: 0.05,
+        });
+        assert_eq!(sx_left, Some(0.0));
+        assert_eq!(f_left, 0);
     }
 }

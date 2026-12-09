@@ -22,7 +22,7 @@ const CURVE_SUBSTEPS: usize = 20;
 const GRAPH_PAD_Y: f32 = 12.0;
 const HANDLE_HIT_PX: f32 = 8.0;
 const KEY_HIT_PX: f32 = 8.0;
-const PLAYHEAD_HIT_PX: f32 = 4.5;
+const PLAYHEAD_HIT_PX: f32 = 6.0;
 const RULER_H: f32 = 22.0;
 const OUTLINER_W: f32 = 156.0;
 const PLAYHEAD_YELLOW: Color32 = Color32::from_rgb(245, 200, 66);
@@ -577,10 +577,14 @@ fn paint_frame_value_fields(
     let mut val_edit = ui.ctx().data(|d| d.get_temp::<f32>(v_draft_id)).unwrap_or(base_val);
 
     ui.label(RichText::new("F").small().color(t.text_dim));
-    let f_resp = ui.add_enabled(
-        sel_key.is_some() && !cam.locked,
-        egui::DragValue::new(&mut f_1based).range(1..=(tl.duration.max(1) as u32)).speed(0.25),
-    );
+    let f_resp = ui
+        .add_enabled_ui(sel_key.is_some() && !cam.locked, |ui| {
+            ui.add_sized(
+                vec2(46.0, 20.0),
+                egui::DragValue::new(&mut f_1based).range(1..=(tl.duration.max(1) as u32)).speed(0.25),
+            )
+        })
+        .inner;
     if f_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(f_draft_id, f_1based));
     }
@@ -601,10 +605,14 @@ fn paint_frame_value_fields(
         GraphChannel::Zoom => (MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM, 0.01, 2),
         GraphChannel::Rotation => (-MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION, 0.25, 1),
     };
-    let v_resp = ui.add_enabled(
-        !cam.locked && !ch.is_locked(locks),
-        egui::DragValue::new(&mut val_edit).range(v_min..=v_max).speed(spd).fixed_decimals(dec).suffix(ch.unit()),
-    );
+    let v_resp = ui
+        .add_enabled_ui(!cam.locked && !ch.is_locked(locks), |ui| {
+            ui.add_sized(
+                vec2(72.0, 20.0),
+                egui::DragValue::new(&mut val_edit).range(v_min..=v_max).speed(spd).fixed_decimals(dec).suffix(ch.unit()),
+            )
+        })
+        .inner;
     if v_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(v_draft_id, val_edit));
     }
@@ -658,7 +666,7 @@ fn paint_tangent_and_mode_buttons(
     }
 }
 
-fn paint_top_toolbar(
+fn paint_toolbar_primary_row(
     ui: &mut egui::Ui,
     t: &Tokens,
     params: &mut CameraGraphParams<'_>,
@@ -668,75 +676,112 @@ fn paint_top_toolbar(
 ) {
     let cur = params.tl.current.min(params.tl.duration.max(1) - 1);
     let has_sel = selection.camera_frames().is_some_and(|s| !s.is_empty());
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-        if let Some(c) = params.cam {
-            paint_frame_value_fields(ui, t, c, params, selection, graph, res);
-            ui.separator();
-            if ui.small_button("Fit All").on_hover_text("Fit all camera keys (F when none selected)").clicked() {
-                graph.pending_fit = Some(GraphFitRequest::All);
-            }
-            if ui.add_enabled(has_sel, egui::Button::new(RichText::new("Fit Sel").small())).on_hover_text("Fit selected camera keys (F)").clicked() {
-                graph.pending_fit = Some(GraphFitRequest::Selected);
-            }
-            ui.separator();
-            paint_tangent_and_mode_buttons(ui, c, cur, selection, graph, res);
-            ui.separator();
-            if ui.small_button("+ Cam").on_hover_text("Add a new 2D Camera").clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.add", json!({ "select": true })));
-            }
-            if ui.small_button("Cut Here").on_hover_text("Insert Camera Cut to active camera at Playhead").clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.cut.add", json!({ "frame": cur, "cameraId": c.id.0 })));
-            }
-            if ui.small_button("< Key").on_hover_text("Previous Camera Keyframe (Ctrl+Alt+Left)").clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.prevKey", json!({ "cameraId": c.id.0 })));
-            }
-            if ui.small_button("Key >").on_hover_text("Next Camera Keyframe (Ctrl+Alt+Right)").clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.nextKey", json!({ "cameraId": c.id.0 })));
-            }
-            let mut ak = params.auto_key;
-            if ui.checkbox(&mut ak, RichText::new("Auto-Key").small()).clicked() {
-                res.set_auto_key = Some(ak);
-            }
-            paint_camera_dirty_banner(ui, t, c, cur, params.auto_key, params.free_preview, res);
-        } else {
-            ui.weak("Enable 2D Camera to edit speed curves.");
-            if crate::widgets::secondary_button(ui, "Add 2D Camera", 0.0).clicked() {
-                res.stop = true;
-                res.actions.push(("animation.camera.enable", json!({ "enabled": true })));
-            }
+    if let Some(c) = params.cam {
+        paint_frame_value_fields(ui, t, c, params, selection, graph, res);
+        ui.separator();
+        if ui.small_button("Fit All").on_hover_text("Fit all camera keys (F when none selected)").clicked() {
+            graph.pending_fit = Some(GraphFitRequest::All);
+        }
+        if ui.add_enabled(has_sel, egui::Button::new(RichText::new("Fit Sel").small())).on_hover_text("Fit selected camera keys (F)").clicked() {
+            graph.pending_fit = Some(GraphFitRequest::Selected);
         }
         ui.separator();
-        let was_linked = *params.sync_zoom_scroll;
-        let link_resp = timeline_ruler::paint_zoom_link_button(ui, params.sync_zoom_scroll);
-        if link_resp.clicked() && !was_linked && *params.sync_zoom_scroll {
-            *params.sync_reenabled = true;
+        paint_tangent_and_mode_buttons(ui, c, cur, selection, graph, res);
+    } else {
+        ui.weak("Enable 2D Camera to edit speed curves.");
+        if crate::widgets::secondary_button(ui, "Add 2D Camera", 0.0).clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.enable", json!({ "enabled": true })));
         }
-        ui.label(RichText::new("Zoom").small().color(t.text_dim));
-        let z_resp = timeline_ruler::paint_log_zoom_slider(ui, params.pitch, timeline_ruler::MIN_TIMELINE_PITCH, params.max_pitch, Some(82.0));
-        if z_resp.changed() {
-            *params.zoom_scroll_changed = true;
+    }
+}
+
+fn paint_toolbar_secondary_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    params: &mut CameraGraphParams<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let cur = params.tl.current.min(params.tl.duration.max(1) - 1);
+    if let Some(c) = params.cam {
+        if ui.small_button("+ Cam").on_hover_text("Add a new 2D Camera").clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.add", json!({ "select": true })));
         }
-        let _ = z_resp.on_hover_text(format!("Graph Zoom: {}", timeline_ruler::format_pitch(*params.pitch)));
-        if params.show_settings_btn {
-            let btn = crate::icons::button(
-                ui,
-                "sliders-horizontal",
-                20.0,
-                params.settings_open,
-                tl!("Camera Settings Panel (Left-click: Open/Focus | Right-click: Close)"),
-            );
-            if btn.clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(true)));
-            } else if btn.secondary_clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(false)));
-            }
+        if ui.small_button("Cut Here").on_hover_text("Insert Camera Cut to active camera at Playhead").clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.cut.add", json!({ "frame": cur, "cameraId": c.id.0 })));
         }
-    });
+        if ui.small_button("< Key").on_hover_text("Previous Camera Keyframe (Ctrl+Alt+Left)").clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.prevKey", json!({ "cameraId": c.id.0 })));
+        }
+        if ui.small_button("Key >").on_hover_text("Next Camera Keyframe (Ctrl+Alt+Right)").clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.nextKey", json!({ "cameraId": c.id.0 })));
+        }
+        let mut ak = params.auto_key;
+        if ui.checkbox(&mut ak, RichText::new("Auto-Key").small()).clicked() {
+            res.set_auto_key = Some(ak);
+        }
+        paint_camera_dirty_banner(ui, t, c, cur, params.auto_key, params.free_preview, res);
+        ui.separator();
+    }
+    let was_linked = *params.sync_zoom_scroll;
+    let link_resp = timeline_ruler::paint_zoom_link_button(ui, params.sync_zoom_scroll);
+    if link_resp.clicked() && !was_linked && *params.sync_zoom_scroll {
+        *params.sync_reenabled = true;
+    }
+    ui.label(RichText::new("Zoom").small().color(t.text_dim));
+    let z_resp = timeline_ruler::paint_log_zoom_slider(ui, params.pitch, timeline_ruler::MIN_TIMELINE_PITCH, params.max_pitch, Some(82.0));
+    if z_resp.changed() {
+        *params.zoom_scroll_changed = true;
+    }
+    let _ = z_resp.on_hover_text(format!("Graph Zoom: {}", timeline_ruler::format_pitch(*params.pitch)));
+    if params.show_settings_btn {
+        let btn = crate::icons::button(
+            ui,
+            "sliders-horizontal",
+            20.0,
+            params.settings_open,
+            tl!("Camera Settings Panel (Left-click: Open/Focus | Right-click: Close)"),
+        );
+        if btn.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(true)));
+        } else if btn.secondary_clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(false)));
+        }
+    }
+}
+
+fn paint_top_toolbar(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    params: &mut CameraGraphParams<'_>,
+    selection: &mut TimelineSelection,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    if params.full_rect.width() >= 980.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            paint_toolbar_primary_row(ui, t, params, selection, graph, res);
+            ui.separator();
+            paint_toolbar_secondary_row(ui, t, params, res);
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                paint_toolbar_primary_row(ui, t, params, selection, graph, res);
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                paint_toolbar_secondary_row(ui, t, params, res);
+            });
+        });
+    }
 }
 
 fn paint_outliner_camera_row(
@@ -936,18 +981,25 @@ fn paint_yellow_playhead_head(painter: &egui::Painter, ruler_rect: Rect, cur_x: 
     ));
 }
 
+struct GraphRulerScroll<'a> {
+    scroll_x: &'a mut f32,
+    max_sx: f32,
+    zoom_scroll_changed: &'a mut bool,
+}
+
 fn paint_graph_ruler(
     ui: &mut egui::Ui,
     t: &Tokens,
     tl: &Timeline,
     ruler_rect: Rect,
-    scroll_x: f32,
+    scroll: &mut GraphRulerScroll<'_>,
     p: f32,
     res: &mut CameraMenuResult,
 ) {
     let len = tl.duration.max(1);
     let cur = tl.current.min(len - 1);
-    let content_x0 = ruler_rect.left() - scroll_x;
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
+    let content_x0 = ruler_rect.left() - cur_sx;
     timeline_ruler::paint_adaptive_ruler(
         ui.painter(),
         t,
@@ -967,13 +1019,32 @@ fn paint_graph_ruler(
     paint_yellow_playhead_head(ui.painter(), ruler_rect, cur_x, p);
 
     let resp = ui.interact(ruler_rect, egui::Id::unique("cg-adaptive-ruler"), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
     if resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged() {
         res.stop = true;
         if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
-            let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
+            let is_drag = resp.dragged() && !resp.clicked();
+            let dt = ui.input(|i| i.unstable_dt);
+            let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+                pointer_x: pos.x,
+                vis_left: ruler_rect.left(),
+                vis_right: ruler_rect.right(),
+                scroll_x: cur_sx,
+                max_scroll_x: scroll.max_sx,
+                pitch: p,
+                duration: len,
+                dt,
+            });
+            if is_drag && let Some(new_sx) = edge_sx {
+                *scroll.scroll_x = new_sx;
+                *scroll.zoom_scroll_changed = true;
+                ui.ctx().request_repaint();
+            }
             if target != cur || resp.clicked() || resp.drag_started() {
                 res.scrubbed_frame = Some(target);
-                res.scrub_is_drag = resp.dragged() && !resp.clicked();
+                res.scrub_is_drag = is_drag;
             }
             if target != cur {
                 res.actions.push(("timeline.setFrame", json!({ "frame": target })));
@@ -1673,13 +1744,38 @@ fn handle_graph_click(
     }
 }
 
+fn apply_graph_playhead_follow(
+    ui: &egui::Ui,
+    params: &mut CameraGraphParams<'_>,
+    plot_rect: Rect,
+    graph: &CameraGraphState,
+) {
+    let len = params.tl.duration.max(1);
+    let cur = params.tl.current.min(len - 1);
+    let last_cur_id = egui::Id::unique(("cg-last-cur", params.show_ruler));
+    let prev_cur = ui.ctx().data(|d| d.get_temp::<usize>(last_cur_id));
+    ui.ctx().data_mut(|d| d.insert_temp(last_cur_id, cur));
+    let any_drag = graph.playhead_drag
+        || graph.key_drag.is_some()
+        || graph.bezier_drag.is_some()
+        || ui.input(|i| i.pointer.primary_down());
+    if prev_cur.is_some_and(|p_cur| p_cur != cur) && !any_drag {
+        let max_sx = ((len as f32 * *params.pitch) - plot_rect.width().max(1.0)).max(0.0);
+        let cur_sx = timeline_ruler::clamp_render_scroll_x(*params.scroll_x, max_sx);
+        if let Some(fx) = timeline_ruler::compute_follow_scroll_x(cur, *params.pitch, cur_sx, plot_rect.width(), max_sx) {
+            *params.scroll_x = fx;
+            *params.zoom_scroll_changed = true;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_graph_interaction(
     ui: &mut egui::Ui,
     t: &Tokens,
     plot_rect: Rect,
     cam: &CameraTrack,
-    content_x0: f32,
+    scroll: &mut GraphRulerScroll<'_>,
     p: f32,
     len: usize,
     cur: usize,
@@ -1690,8 +1786,19 @@ fn handle_graph_interaction(
     cam_ui: &mut CameraUiState<'_>,
     res: &mut CameraMenuResult,
 ) {
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
+    let content_x0 = plot_rect.left() - cur_sx;
     let resp = ui.interact(plot_rect, egui::Id::unique("tl-cam-graph-plot"), Sense::click_and_drag());
-    let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+    let ph_x = content_x0 + (cur as f32 + 0.5) * p;
+    let no_other_drag = cam_ui.graph.key_drag.is_none() && cam_ui.graph.bezier_drag.is_none() && cam_ui.graph.box_select.is_none();
+    if cam_ui.graph.playhead_drag
+        || (no_other_drag && resp.hover_pos().is_some_and(|hp| (hp.x - ph_x).abs() <= PLAYHEAD_HIT_PX))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let pointer = resp
+        .interact_pointer_pos()
+        .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())));
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(pointer)
     {
@@ -1706,8 +1813,23 @@ fn handle_graph_interaction(
         } else if cam_ui.graph.key_drag.is_some() {
             update_key_drag(ui, pos, p, scales, locks, cam_ui.graph);
         } else if cam_ui.graph.playhead_drag {
-            let target = (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len.max(1) - 1) as isize) as usize;
+            let dt = ui.input(|i| i.unstable_dt);
+            let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+                pointer_x: pos.x,
+                vis_left: plot_rect.left(),
+                vis_right: plot_rect.right(),
+                scroll_x: cur_sx,
+                max_scroll_x: scroll.max_sx,
+                pitch: p,
+                duration: len,
+                dt,
+            });
             res.stop = true;
+            if let Some(new_sx) = edge_sx {
+                *scroll.scroll_x = new_sx;
+                *scroll.zoom_scroll_changed = true;
+                ui.ctx().request_repaint();
+            }
             if target != cur {
                 res.scrubbed_frame = Some(target);
                 res.scrub_is_drag = true;
@@ -1743,12 +1865,13 @@ pub(crate) fn paint_camera_graph_editor(
         return;
     }
     ui.set_clip_rect(full.intersect(ui.clip_rect()));
-    let toolbar_resp = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
-            paint_top_toolbar(ui, t, params, selection, cam_ui.graph, res);
-        })
-        .response;
-    let bar_bottom = (toolbar_resp.rect.bottom() + 3.0).min(full.bottom());
+    let toolbar_h = if full.width() >= 980.0 { 26.0 } else { 50.0 };
+    let toolbar_rect = Rect::from_min_max(full.min, pos2(full.right(), (full.top() + toolbar_h).min(full.bottom())));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
+        ui.set_clip_rect(toolbar_rect.intersect(ui.clip_rect()));
+        paint_top_toolbar(ui, t, params, selection, cam_ui.graph, res);
+    });
+    let bar_bottom = toolbar_rect.bottom();
     ui.painter().line_segment([pos2(full.left(), bar_bottom), pos2(full.right(), bar_bottom)], Stroke::new(1.0, t.card_border));
 
     let body_rect = Rect::from_min_max(pos2(full.left(), bar_bottom + 1.0), full.max);
@@ -1791,13 +1914,19 @@ pub(crate) fn paint_camera_graph_editor(
             zoom_scroll_changed: params.zoom_scroll_changed,
         };
         handle_graph_navigation(ui, plot_rect, &mut nav, cam_ui.graph);
+        apply_graph_playhead_follow(ui, params, plot_rect, cam_ui.graph);
     }
     let p = *params.pitch;
     let render_max_sx = ((len as f32 * p) - plot_rect.width().max(1.0)).max(0.0);
-    let render_scroll_x = timeline_ruler::clamp_render_scroll_x(*params.scroll_x, render_max_sx);
     if let Some(rr) = ruler_rect_opt {
-        paint_graph_ruler(ui, t, params.tl, rr, render_scroll_x, p, res);
+        let mut ruler_scroll = GraphRulerScroll {
+            scroll_x: params.scroll_x,
+            max_sx: render_max_sx,
+            zoom_scroll_changed: params.zoom_scroll_changed,
+        };
+        paint_graph_ruler(ui, t, params.tl, rr, &mut ruler_scroll, p, res);
     }
+    let render_scroll_x = timeline_ruler::clamp_render_scroll_x(*params.scroll_x, render_max_sx);
     if plot_rect.height() < 16.0 || plot_rect.width() < 16.0 {
         return;
     }
@@ -1853,7 +1982,12 @@ pub(crate) fn paint_camera_graph_editor(
     paint_bezier_handles(&painter, t, active_ch, &handles);
 
     let locks = locks_for_cam(params.locks_by_cam, c.id.0);
-    handle_graph_interaction(ui, t, plot_rect, c, content_x0, p, len, cur, &scales, &handles, locks, selection, cam_ui, res);
+    let mut interact_scroll = GraphRulerScroll {
+        scroll_x: params.scroll_x,
+        max_sx: render_max_sx,
+        zoom_scroll_changed: params.zoom_scroll_changed,
+    };
+    handle_graph_interaction(ui, t, plot_rect, c, &mut interact_scroll, p, len, cur, &scales, &handles, locks, selection, cam_ui, res);
 }
 
 #[cfg(test)]

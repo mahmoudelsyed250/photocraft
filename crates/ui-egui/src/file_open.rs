@@ -421,13 +421,15 @@ impl PhotocraftApp {
     }
 
     fn try_drop_on_timeline(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>) -> bool {
-        let on_timeline = self.ui.timeline.open
+        let hit_timeline = self.ui.timeline.open
+            && at.is_some_and(|p| self.ui.timeline.last_rect.is_some_and(|r| r.contains(p)));
+        let hit_audio_studio = at.is_some_and(|p| self.ui.timeline.last_audio_studio_rect.is_some_and(|r| r.contains(p)));
+        let on_target = (hit_timeline || hit_audio_studio)
             && !self.ui.timeline.scene.open
             && !self.file_dialog_open()
             && self.session.active().is_some()
-            && !files.is_empty()
-            && at.is_some_and(|p| self.ui.timeline.last_rect.is_some_and(|r| r.contains(p)));
-        if !on_timeline {
+            && !files.is_empty();
+        if !on_target {
             return false;
         }
         let ext_lower = |p: &std::path::Path| p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
@@ -456,6 +458,9 @@ impl PhotocraftApp {
             } else {
                 return false;
             }
+        }
+        if !hit_timeline && hit_audio_studio && (audio_paths.is_empty() || !image_paths.is_empty() || !folder_paths.is_empty()) {
+            return false;
         }
         let Some((target_frame, target_track_id)) = self.session.active().map(|st| {
             (

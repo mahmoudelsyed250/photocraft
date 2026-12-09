@@ -21,10 +21,10 @@ use crate::panels::timeline_camera::{
 use crate::panels::timeline_ruler;
 use crate::theme::Tokens;
 use crate::timeline_ui::{
-    CELL_H, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection, TimelineViewMode,
-    clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill, paint_coalesced_cel_blocks,
-    paint_hidden_frame_badge, paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range, selection_targets_value,
-    shift_selection_frames, show_cell_context_menu, start_cell_drag, update_cell_drag,
+    CELL_H, ScrubDragState, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection,
+    TimelineViewMode, clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill,
+    paint_coalesced_cel_blocks, paint_hidden_frame_badge, paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range,
+    selection_targets_value, shift_selection_frames, show_cell_context_menu, start_cell_drag, update_cell_drag,
 };
 
 const RULER_H: f32 = 18.0;
@@ -604,6 +604,46 @@ fn paint_stack_row_cells(
     paint_selection_runs(painter, t, row_rect.left(), row_rect.top() + 1.5, row_rect.bottom() - 1.5, p, draw_start, draw_end, &visual_sel);
 }
 
+struct StackRulerScroll<'a> {
+    scroll_x: &'a mut f32,
+    max_sx: f32,
+}
+
+struct StackScrubArgs {
+    vis_rect: Rect,
+    pos: egui::Pos2,
+    p: f32,
+    len: usize,
+    allow_edge_scroll: bool,
+}
+
+fn stack_scrub_with_edge(
+    ui: &egui::Ui,
+    args: StackScrubArgs,
+    scroll: &mut StackRulerScroll<'_>,
+    out: &mut StripActions,
+) -> usize {
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
+    let dt = ui.input(|i| i.unstable_dt);
+    let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+        pointer_x: args.pos.x,
+        vis_left: args.vis_rect.left(),
+        vis_right: args.vis_rect.right(),
+        scroll_x: cur_sx,
+        max_scroll_x: scroll.max_sx,
+        pitch: args.p,
+        duration: args.len,
+        dt,
+    });
+    if args.allow_edge_scroll && let Some(new_sx) = edge_sx {
+        *scroll.scroll_x = new_sx;
+        out.scroll_changed_by_user = true;
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tl-stack-edge-sx"), new_sx));
+        ui.ctx().request_repaint();
+    }
+    target
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_sticky_top_ruler(
     ui: &mut egui::Ui,
@@ -611,7 +651,7 @@ fn paint_sticky_top_ruler(
     tl: &Timeline,
     audio: Option<&photocraft_doc::AudioTimeline>,
     ruler_rect: Rect,
-    scroll_x: f32,
+    ruler_scroll: &mut StackRulerScroll<'_>,
     p: f32,
     len: usize,
     vis_len: usize,
@@ -620,7 +660,8 @@ fn paint_sticky_top_ruler(
     strip_drag: &mut Option<StripDrag>,
     out: &mut StripActions,
 ) {
-    let content_x0 = ruler_rect.left() - scroll_x;
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(*ruler_scroll.scroll_x, ruler_scroll.max_sx);
+    let content_x0 = ruler_rect.left() - cur_sx;
     let vis_len = vis_len.max(len).max(1);
     let first = (((ruler_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(vis_len - 1);
     let last = (((ruler_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(vis_len - 1);
@@ -658,7 +699,6 @@ fn paint_sticky_top_ruler(
     if hit_marker {
         return;
     }
-    let frame_at_pos = |pos: egui::Pos2| (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
     if resp.drag_started() || resp.dragged() {
         *strip_drag = Some(StripDrag::Scrub);
     }
@@ -667,10 +707,16 @@ fn paint_sticky_top_ruler(
             out.stop = true;
         }
         if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
-            let target = frame_at_pos(pos);
+            let is_drag = resp.dragged() || !resp.clicked();
+            let target = stack_scrub_with_edge(
+                ui,
+                StackScrubArgs { vis_rect: ruler_rect, pos, p, len, allow_edge_scroll: is_drag },
+                ruler_scroll,
+                out,
+            );
             if target != cur {
                 out.scrubbed_frame = Some(target);
-                out.scrub_is_drag = resp.dragged() || !resp.clicked();
+                out.scrub_is_drag = is_drag;
                 out.actions.push(("timeline.setFrame", json!({ "frame": target })));
             } else if resp.clicked() {
                 out.scrubbed_frame = Some(target);
@@ -685,7 +731,14 @@ fn paint_sticky_top_ruler(
         let target = resp
             .interact_pointer_pos()
             .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
-            .map_or(cur, frame_at_pos);
+            .map_or(cur, |pos| {
+                stack_scrub_with_edge(
+                    ui,
+                    StackScrubArgs { vis_rect: ruler_rect, pos, p, len, allow_edge_scroll: false },
+                    ruler_scroll,
+                    out,
+                )
+            });
         if playing {
             out.stop = true;
         }
@@ -1094,14 +1147,17 @@ fn interact_group_summary_row(
     cur: usize,
     active_layer: Option<LayerId>,
     strip_drag: &mut Option<StripDrag>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     let resp = ui.interact(row_rect, ui.make_persistent_id(("tl-stack-group-row", row.id.0)), Sense::click_and_drag());
     if resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur))) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    let frame_at = |pos: egui::Pos2| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+    let clamped_frame_at = |pos: egui::Pos2| {
+        let cx = pos.x.clamp(scrub.vis_left, scrub.vis_right);
+        (((cx - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize
+    };
     if resp.drag_started() {
         *strip_drag = Some(StripDrag::Scrub);
     }
@@ -1109,14 +1165,29 @@ fn interact_group_summary_row(
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
     {
         out.stop = true;
-        *scrub_target = Some(frame_at(pos));
+        let scroll_x = (scrub.vis_left - grid_origin_x).max(0.0);
+        let dt = ui.input(|i| i.unstable_dt);
+        let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+            pointer_x: pos.x,
+            vis_left: scrub.vis_left,
+            vis_right: scrub.vis_right,
+            scroll_x,
+            max_scroll_x: scrub.max_scroll_x,
+            pitch: p,
+            duration: len,
+            dt,
+        });
+        scrub.target = Some(target);
+        if let Some(esx) = edge_sx {
+            scrub.edge_scroll_x = Some(esx);
+        }
     }
     if resp.drag_stopped() {
         if matches!(*strip_drag, Some(StripDrag::Scrub)) {
             *strip_drag = None;
         }
         if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
-            let target = frame_at(pos);
+            let target = clamped_frame_at(pos);
             out.stop = true;
             out.scrubbed_frame = Some(target);
             out.scrub_is_drag = false;
@@ -1128,7 +1199,7 @@ fn interact_group_summary_row(
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())))
     {
-        let target = frame_at(pos);
+        let target = clamped_frame_at(pos);
         out.stop = true;
         out.scrubbed_frame = Some(target);
         out.scrub_is_drag = false;
@@ -1172,7 +1243,7 @@ fn handle_stack_cell_drag(
     selection_anchor: &mut Option<SelectionAnchor>,
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     link_tracks: bool,
     out: &mut StripActions,
 ) {
@@ -1257,7 +1328,7 @@ fn handle_stack_cell_drag(
                 None
             };
         } else {
-            update_cell_drag(ui, cell_rect, row_rect, p, len, row.id, selection, drag_base.as_ref(), strip_drag, scrub_target);
+            update_cell_drag(ui, cell_rect, row_rect, p, len, row.id, selection, drag_base.as_ref(), strip_drag, scrub);
         }
     }
     if resp.drag_stopped() {
@@ -1268,7 +1339,10 @@ fn handle_stack_cell_drag(
                     let target = resp
                         .interact_pointer_pos()
                         .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
-                        .map_or(cur, |pos| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize);
+                        .map_or(cur, |pos| {
+                            let cx = pos.x.clamp(scrub.vis_left, scrub.vis_right);
+                            (((cx - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize
+                        });
                     out.scrubbed_frame = Some(target);
                     out.scrub_is_drag = false;
                     if target != cur {
@@ -1375,14 +1449,17 @@ fn interact_stack_static_row(
     cur: usize,
     is_active_row: bool,
     strip_drag: &mut Option<StripDrag>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     let resp = ui.interact(vis_rect, ui.make_persistent_id(("tl-stack-static-row", row.id.0)), Sense::click_and_drag());
     if resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur))) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    let frame_at = |pos: egui::Pos2| (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+    let clamped_frame_at = |pos: egui::Pos2| {
+        let cx = pos.x.clamp(scrub.vis_left, scrub.vis_right);
+        (((cx - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize
+    };
     if resp.drag_started() {
         *strip_drag = Some(StripDrag::Scrub);
     }
@@ -1390,14 +1467,29 @@ fn interact_stack_static_row(
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
     {
         out.stop = true;
-        *scrub_target = Some(frame_at(pos));
+        let scroll_x = (scrub.vis_left - grid_origin_x).max(0.0);
+        let dt = ui.input(|i| i.unstable_dt);
+        let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+            pointer_x: pos.x,
+            vis_left: scrub.vis_left,
+            vis_right: scrub.vis_right,
+            scroll_x,
+            max_scroll_x: scrub.max_scroll_x,
+            pitch: p,
+            duration: len,
+            dt,
+        });
+        scrub.target = Some(target);
+        if let Some(esx) = edge_sx {
+            scrub.edge_scroll_x = Some(esx);
+        }
     }
     if resp.drag_stopped() {
         if matches!(*strip_drag, Some(StripDrag::Scrub)) {
             *strip_drag = None;
         }
         if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
-            let target = frame_at(pos);
+            let target = clamped_frame_at(pos);
             out.stop = true;
             out.scrubbed_frame = Some(target);
             out.scrub_is_drag = false;
@@ -1409,7 +1501,7 @@ fn interact_stack_static_row(
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
-        let target = frame_at(pos);
+        let target = clamped_frame_at(pos);
         out.stop = true;
         out.scrubbed_frame = Some(target);
         out.scrub_is_drag = false;
@@ -1444,7 +1536,7 @@ fn interact_stack_row_zoomed_out(
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     if vis_rect.width() <= 0.0 {
@@ -1480,7 +1572,7 @@ fn interact_stack_row_zoomed_out(
         selection_anchor,
         drag_base,
         strip_drag,
-        scrub_target,
+        scrub,
         link_tracks,
         out,
     );
@@ -1530,11 +1622,11 @@ fn interact_stack_row(
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     if row.is_group {
-        interact_group_summary_row(ui, row, row_rect, grid_origin_x, p, len, cur, active_layer, strip_drag, scrub_target, out);
+        interact_group_summary_row(ui, row, row_rect, grid_origin_x, p, len, cur, active_layer, strip_drag, scrub, out);
         return;
     }
     let is_active_row = active_layer == Some(row.id);
@@ -1543,13 +1635,13 @@ fn interact_stack_row(
     let vis_row_rect = Rect::from_min_max(pos2(vis_x0, row_rect.top()), pos2(vis_x1, row_rect.bottom()));
 
     if !row.is_video {
-        interact_stack_static_row(ui, row, vis_row_rect, grid_origin_x, p, len, cur, is_active_row, strip_drag, scrub_target, out);
+        interact_stack_static_row(ui, row, vis_row_rect, grid_origin_x, p, len, cur, is_active_row, strip_drag, scrub, out);
         return;
     }
     if p < 4.0 {
         interact_stack_row_zoomed_out(
             ui, rows, row, row_rect, vis_row_rect, grid_origin_x, canvas_top, p, len, cur, is_active_row, v,
-            work_cropped, has_clip, link_tracks, selection, selection_anchor, drag_base, strip_drag, context_frame, scrub_target, out,
+            work_cropped, has_clip, link_tracks, selection, selection_anchor, drag_base, strip_drag, context_frame, scrub, out,
         );
         return;
     }
@@ -1594,7 +1686,7 @@ fn interact_stack_row(
             selection_anchor,
             drag_base,
             strip_drag,
-            scrub_target,
+            scrub,
             link_tracks,
             out,
         );
@@ -1798,7 +1890,7 @@ fn render_pinned_active_layer_strip(
     row: &StackRowInfo,
     left_rect: Rect,
     track_rect: Rect,
-    scroll_x: f32,
+    ruler_scroll: &mut StackRulerScroll<'_>,
     p: f32,
     fps: f32,
     len: usize,
@@ -1831,7 +1923,8 @@ fn render_pinned_active_layer_strip(
     });
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(track_rect), |ui| {
-        let content_x0 = track_rect.left() - scroll_x;
+        let cur_sx = timeline_ruler::clamp_render_scroll_x(*ruler_scroll.scroll_x, ruler_scroll.max_sx);
+        let content_x0 = track_rect.left() - cur_sx;
         let full_row_rect = Rect::from_min_size(pos2(content_x0, track_rect.top()), vec2(len as f32 * p, ROW_H));
         let v = doc.layer(row.id).and_then(|l| l.video.as_ref());
         let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
@@ -1844,7 +1937,6 @@ fn render_pinned_active_layer_strip(
             clipped.line_segment([pos2(ph_x, track_rect.top()), pos2(ph_x, track_rect.bottom())], Stroke::new(1.5, playhead_color(t)));
         }
         let resp = ui.interact(track_rect, ui.make_persistent_id(("tl-pinned-active", row.id.0)), Sense::click_and_drag());
-        let frame_at_pos = |pos: egui::Pos2| (((pos.x - content_x0) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
         if resp.drag_started() || resp.dragged() {
             *strip_drag = Some(StripDrag::Scrub);
         }
@@ -1854,10 +1946,16 @@ fn render_pinned_active_layer_strip(
             if app.ui.timeline.playing {
                 out.stop = true;
             }
-            let target = frame_at_pos(pos);
+            let is_drag = resp.dragged() || !resp.clicked();
+            let target = stack_scrub_with_edge(
+                ui,
+                StackScrubArgs { vis_rect: track_rect, pos, p, len, allow_edge_scroll: is_drag },
+                ruler_scroll,
+                out,
+            );
             if target != cur {
                 out.scrubbed_frame = Some(target);
-                out.scrub_is_drag = resp.dragged() || !resp.clicked();
+                out.scrub_is_drag = is_drag;
                 out.actions.push(("timeline.setFrame", json!({ "frame": target })));
             } else if resp.clicked() {
                 out.scrubbed_frame = Some(target);
@@ -1871,7 +1969,14 @@ fn render_pinned_active_layer_strip(
             let target = resp
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
-                .map_or(cur, frame_at_pos);
+                .map_or(cur, |pos| {
+                    stack_scrub_with_edge(
+                        ui,
+                        StackScrubArgs { vis_rect: track_rect, pos, p, len, allow_edge_scroll: false },
+                        ruler_scroll,
+                        out,
+                    )
+                });
             if app.ui.timeline.playing {
                 out.stop = true;
             }
@@ -2088,7 +2193,7 @@ fn render_stack_grid_rows(
     drag_base: &mut Option<TimelineSelection>,
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
-    scrub_target: &mut Option<usize>,
+    scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
     let row_count = rows.len().max(1);
@@ -2121,7 +2226,7 @@ fn render_stack_grid_rows(
             drag_base,
             strip_drag,
             context_frame,
-            scrub_target,
+            scrub,
             out,
         );
     }
@@ -2220,6 +2325,201 @@ fn render_stack_cam_graph_body(
         out.scroll_changed_by_user = true;
     }
     out.merge_camera(graph_res);
+}
+
+struct StackScrollQuery {
+    grid_w: f32,
+    scroll_len: usize,
+    p: f32,
+    cur: usize,
+    horiz_override: Option<f32>,
+    has_strip_drag: bool,
+}
+
+struct StackScrollSetup {
+    prev_applied_x: f32,
+    edge_override: Option<f32>,
+    est_vis_w: f32,
+    est_max_sx: f32,
+    follow_sx: Option<f32>,
+}
+
+fn resolve_stack_scroll_setup(
+    ui: &egui::Ui,
+    q: StackScrollQuery,
+    last_scrolled_frame: &mut Option<usize>,
+    stack_scroll: &mut egui::Vec2,
+    out: &mut StripActions,
+) -> StackScrollSetup {
+    let last_sx_id = egui::Id::unique("tl-stack-last-sx");
+    let vis_w_id = egui::Id::unique("tl-stack-last-vis-w");
+    let edge_sx_id = egui::Id::unique("tl-stack-edge-sx");
+    let prev_applied_x = ui.ctx().data(|d| d.get_temp::<f32>(last_sx_id)).unwrap_or(0.0);
+    let edge_override = ui.ctx().data_mut(|d| {
+        let val = d.get_temp::<f32>(edge_sx_id);
+        if val.is_some() {
+            d.remove::<f32>(edge_sx_id);
+        }
+        val
+    });
+    let saved_vis_w = ui.ctx().data(|d| d.get_temp::<f32>(vis_w_id));
+    let est_vis_w = saved_vis_w
+        .filter(|w| (*w - q.grid_w).abs() < 32.0)
+        .unwrap_or(q.grid_w)
+        .max(1.0);
+    let est_max_sx = ((q.scroll_len as f32 * q.p) - est_vis_w).max(0.0);
+    let mut follow_sx: Option<f32> = None;
+    if *last_scrolled_frame != Some(q.cur) && !q.has_strip_drag {
+        let cur_clamped = timeline_ruler::clamp_render_scroll_x(q.horiz_override.unwrap_or(stack_scroll.x), est_max_sx);
+        if let Some(fx) = timeline_ruler::compute_follow_scroll_x(q.cur, q.p, cur_clamped, est_vis_w, est_max_sx) {
+            stack_scroll.x = fx;
+            out.scroll_changed_by_user = true;
+            follow_sx = Some(fx);
+        }
+        *last_scrolled_frame = Some(q.cur);
+    }
+    StackScrollSetup {
+        prev_applied_x,
+        edge_override,
+        est_vis_w,
+        est_max_sx,
+        follow_sx,
+    }
+}
+
+struct StackScrollCommit {
+    prev_applied_x: f32,
+    actual_max_sx: f32,
+    inner_w: f32,
+    external_override: bool,
+    edge_scroll_x: Option<f32>,
+    horiz_override: Option<f32>,
+    scroll_now_x: f32,
+}
+
+fn commit_stack_scroll_x(
+    ui: &egui::Ui,
+    c: StackScrollCommit,
+    stack_scroll: &mut egui::Vec2,
+    out: &mut StripActions,
+) {
+    let last_sx_id = egui::Id::unique("tl-stack-last-sx");
+    let vis_w_id = egui::Id::unique("tl-stack-last-vis-w");
+    let edge_sx_id = egui::Id::unique("tl-stack-edge-sx");
+    if let Some(esx) = c.edge_scroll_x {
+        stack_scroll.x = esx.max(0.0);
+        out.scroll_changed_by_user = true;
+        ui.ctx().data_mut(|d| d.insert_temp(edge_sx_id, stack_scroll.x));
+        ui.ctx().request_repaint();
+    } else if !c.external_override && timeline_ruler::scroll_offset_changed_by_user(c.scroll_now_x, c.prev_applied_x, c.actual_max_sx) {
+        stack_scroll.x = c.scroll_now_x.max(0.0);
+        out.scroll_changed_by_user = true;
+    } else if let Some(hx) = c.horiz_override {
+        stack_scroll.x = hx.max(0.0);
+        out.scroll_changed_by_user = true;
+    }
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(last_sx_id, c.scroll_now_x);
+        d.insert_temp(vis_w_id, c.inner_w);
+    });
+}
+
+struct StackOverlayCtx<'a> {
+    t: &'a Tokens,
+    doc: &'a Document,
+    tl: &'a Timeline,
+    outer_rect: Rect,
+    body_rect: Rect,
+    header_w: f32,
+    scroll_now: egui::Vec2,
+    p: f32,
+    len: usize,
+    scroll_len: usize,
+    cur: usize,
+    visible_frames: (usize, usize),
+    names_collapsed: bool,
+    is_cam_graph: bool,
+    show_camera: bool,
+    show_cuts: bool,
+    show_audio_empty: bool,
+    cam_h: f32,
+    cuts_h: f32,
+    pinned_h: f32,
+    body_top: f32,
+    visible_audio_tracks: &'a [&'a photocraft_doc::AudioTrack],
+}
+
+fn render_stack_tracks_overlay(
+    ui: &mut egui::Ui,
+    ctx: &StackOverlayCtx<'_>,
+    selection: &mut TimelineSelection,
+    audio_ui: &mut AudioUiState<'_>,
+    cam_ui: &mut CameraUiState<'_>,
+    out: &mut StripActions,
+) {
+    let cam_top = if ctx.is_cam_graph { ctx.outer_rect.top() + RULER_H + ctx.pinned_h } else { ctx.body_top - ctx.scroll_now.y };
+    let cam_left_rect = Rect::from_min_size(pos2(ctx.outer_rect.left(), cam_top), vec2(ctx.header_w, ctx.cam_h));
+    let cam_track_rect = Rect::from_min_size(
+        pos2(ctx.outer_rect.left() + ctx.header_w, cam_top),
+        vec2((ctx.outer_rect.width() - ctx.header_w).max(1.0), ctx.cam_h),
+    );
+    let cuts_top = cam_top + ctx.cam_h;
+    let cuts_left_rect = Rect::from_min_size(pos2(ctx.outer_rect.left(), cuts_top), vec2(ctx.header_w, ctx.cuts_h));
+    let cuts_track_rect = Rect::from_min_size(
+        pos2(ctx.outer_rect.left() + ctx.header_w, cuts_top),
+        vec2((ctx.outer_rect.width() - ctx.header_w).max(1.0), ctx.cuts_h),
+    );
+    let aud_top = cuts_top + ctx.cuts_h;
+    let tracks_clip = if ctx.is_cam_graph { ctx.outer_rect } else { ctx.body_rect };
+    let tracks_clip_rect = tracks_clip.intersect(ui.clip_rect());
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(tracks_clip), |ui| {
+        ui.set_clip_rect(tracks_clip_rect);
+        if ctx.show_camera {
+            render_camera_section(
+                ui, ctx.t, ctx.doc, ctx.tl, cam_left_rect, cam_track_rect, ctx.scroll_now.x, ctx.p, ctx.visible_frames,
+                ctx.len, ctx.cur, ctx.names_collapsed, selection, cam_ui, out,
+            );
+        }
+        if ctx.show_cuts {
+            let mut cuts_res = CameraMenuResult::default();
+            let active_cam = crate::canvas::camera_overlay::active_camera_for_edit(ctx.doc).or(ctx.tl.camera.as_ref());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_left_rect), |ui| {
+                ui.set_clip_rect(cuts_left_rect.intersect(tracks_clip_rect));
+                paint_camera_cuts_stack_header(ui, ctx.t, cuts_left_rect, active_cam, ctx.cur, ctx.names_collapsed, &mut cuts_res);
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_track_rect), |ui| {
+                ui.set_clip_rect(cuts_track_rect.intersect(tracks_clip_rect));
+                let content_x0 = cuts_track_rect.left() - ctx.scroll_now.x;
+                paint_camera_cuts_track_row(ui, ctx.t, ctx.doc, cuts_track_rect, content_x0, ctx.p, ctx.len, ctx.cur, &mut cuts_res);
+            });
+            out.merge_camera(cuts_res);
+        }
+        if ctx.show_audio_empty || !ctx.visible_audio_tracks.is_empty() {
+            render_audio_tracks_section(
+                ui,
+                ctx.t,
+                ctx.tl,
+                ctx.doc.audio.as_ref(),
+                ctx.visible_audio_tracks,
+                ctx.header_w,
+                ctx.outer_rect,
+                aud_top,
+                ctx.scroll_now.x,
+                ctx.p,
+                ctx.scroll_len,
+                ctx.cur,
+                ctx.visible_frames,
+                ctx.names_collapsed,
+                audio_ui,
+                selection,
+                out,
+            );
+        } else {
+            audio_ui.track_rects.clear();
+            audio_ui.new_track_drop_rect = None;
+        }
+    });
 }
 
 /// Renders the On-Demand 2D Virtualized Multi-Track Stack View (`StackAll` / `StackAtFrame`)
@@ -2353,22 +2653,54 @@ pub(crate) fn multi_track_stack_view(
     let mut visible_rows = (0usize, row_count - 1);
     let mut visible_frames = (0usize, (len - 1).min(64));
     let mut scroll_now = *stack_scroll;
-    let mut scrub_target: Option<usize> = None;
     let active_stretch = match *strip_drag {
         Some(StripDrag::Stretch { head, delta, .. }) => Some((head, delta)),
         _ => None,
     };
 
-    let est_max_sx = ((scroll_len as f32 * p) - grid_rect.width().max(1.0)).max(0.0);
+    let setup = resolve_stack_scroll_setup(
+        ui,
+        StackScrollQuery {
+            grid_w: grid_rect.width(),
+            scroll_len,
+            p,
+            cur,
+            horiz_override,
+            has_strip_drag: strip_drag.is_some(),
+        },
+        last_scrolled_frame,
+        stack_scroll,
+        out,
+    );
+    let est_max_sx = setup.est_max_sx;
+
+    let mut scrub = ScrubDragState {
+        vis_left: grid_rect.left(),
+        vis_right: grid_rect.right(),
+        max_scroll_x: est_max_sx,
+        target: None,
+        edge_scroll_x: None,
+    };
+
     if !is_cam_graph {
-        let applied_scroll_x = timeline_ruler::clamp_render_scroll_x(horiz_override.unwrap_or(stack_scroll.x), est_max_sx);
+        let desired_x = timeline_ruler::clamp_render_scroll_x(
+            setup.follow_sx.or(horiz_override).or(setup.edge_override).unwrap_or(stack_scroll.x),
+            est_max_sx,
+        );
+        let external_override = setup.follow_sx.is_some()
+            || horiz_override.is_some()
+            || setup.edge_override.is_some()
+            || (desired_x - setup.prev_applied_x).abs() > 0.5;
         let mut actual_max_sx = est_max_sx;
+        let mut inner_w = setup.est_vis_w;
         ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
             let mut area = egui::ScrollArea::both()
                 .id_salt("timeline-stack-grid")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .auto_shrink([false, false])
-                .horizontal_scroll_offset(applied_scroll_x);
+                .auto_shrink([false, false]);
+            if external_override {
+                area = area.horizontal_scroll_offset(desired_x);
+            }
             if let Some(vy) = vert_override {
                 area = area.vertical_scroll_offset(vy);
             }
@@ -2378,19 +2710,14 @@ pub(crate) fn multi_track_stack_view(
                 let content_h = total_tracks_h.max(grid_rect.height().max(ROW_H));
                 let (canvas_rect, _) = ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
                 out.strip_content_x0 = Some(canvas_rect.left());
+                scrub.vis_left = vis.left();
+                scrub.vis_right = vis.right();
+                scrub.max_scroll_x = (content_w - vis.width()).max(0.0);
                 if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
                     && outer_rect.contains(pos)
                 {
                     let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
                     out.hovered_frame = Some((((pos.x - canvas_rect.left()) / p).floor().max(0.0) as usize).min(max_f));
-                }
-
-                if *last_scrolled_frame != Some(cur) && strip_drag.is_none() {
-                    let ph_rect = Rect::from_min_size(pos2(canvas_rect.left() + cur as f32 * p, vis.top()), vec2(p, vis.height().min(ROW_H)));
-                    if ph_rect.left() < vis.left() || ph_rect.right() > vis.right() {
-                        ui.scroll_to_rect(ph_rect, None);
-                    }
-                    *last_scrolled_frame = Some(cur);
                 }
 
                 let clipped = vis.intersect(canvas_rect);
@@ -2441,21 +2768,29 @@ pub(crate) fn multi_track_stack_view(
                     drag_base,
                     strip_drag,
                     context_frame,
-                    &mut scrub_target,
+                    &mut scrub,
                     out,
                 );
             });
             actual_max_sx = (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
+            inner_w = scroll_out.inner_rect.width().max(1.0);
             scroll_now = scroll_out.state.clamped_offset();
         });
         stack_scroll.y = scroll_now.y;
-        if timeline_ruler::scroll_offset_changed_by_user(scroll_now.x, applied_scroll_x, actual_max_sx) {
-            stack_scroll.x = scroll_now.x.max(0.0);
-            out.scroll_changed_by_user = true;
-        } else if let Some(hx) = horiz_override {
-            stack_scroll.x = hx.max(0.0);
-            out.scroll_changed_by_user = true;
-        }
+        commit_stack_scroll_x(
+            ui,
+            StackScrollCommit {
+                prev_applied_x: setup.prev_applied_x,
+                actual_max_sx,
+                inner_w,
+                external_override,
+                edge_scroll_x: scrub.edge_scroll_x,
+                horiz_override,
+                scroll_now_x: scroll_now.x,
+            },
+            stack_scroll,
+            out,
+        );
     } else {
         if let Some(hx) = horiz_override {
             stack_scroll.x = hx.max(0.0);
@@ -2468,9 +2803,11 @@ pub(crate) fn multi_track_stack_view(
         render_stack_corner(ui, t, corner_rect, names_collapsed, rows.len(), out);
     });
     ui.scope_builder(egui::UiBuilder::new().max_rect(ruler_rect), |ui| {
-        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, scroll_now.x, p, len, scroll_len, cur, app.ui.timeline.playing, strip_drag, out);
+        let mut ruler_scroll = StackRulerScroll { scroll_x: &mut stack_scroll.x, max_sx: est_max_sx };
+        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, &mut ruler_scroll, p, len, scroll_len, cur, app.ui.timeline.playing, strip_drag, out);
     });
     if let Some(p_row) = pinned_layer.as_ref() {
+        let mut pinned_scroll = StackRulerScroll { scroll_x: &mut stack_scroll.x, max_sx: est_max_sx };
         render_pinned_active_layer_strip(
             app,
             ui,
@@ -2479,7 +2816,7 @@ pub(crate) fn multi_track_stack_view(
             p_row,
             pinned_left_rect,
             pinned_track_rect,
-            scroll_now.x,
+            &mut pinned_scroll,
             p,
             tl.fps,
             len,
@@ -2515,67 +2852,44 @@ pub(crate) fn multi_track_stack_view(
         });
     }
 
-    let cam_top = if is_cam_graph { outer_rect.top() + RULER_H + pinned_h } else { body_top - scroll_now.y };
-    let cam_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cam_top), vec2(header_w, cam_h));
-    let cam_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cam_top), vec2((outer_rect.width() - header_w).max(1.0), cam_h));
-    let cuts_top = cam_top + cam_h;
-    let cuts_left_rect = Rect::from_min_size(pos2(outer_rect.left(), cuts_top), vec2(header_w, cuts_h));
-    let cuts_track_rect = Rect::from_min_size(pos2(outer_rect.left() + header_w, cuts_top), vec2((outer_rect.width() - header_w).max(1.0), cuts_h));
-    let aud_top = cuts_top + cuts_h;
-    let tracks_clip = if is_cam_graph { outer_rect } else { body_rect };
-    let tracks_clip_rect = tracks_clip.intersect(ui.clip_rect());
-
-    ui.scope_builder(egui::UiBuilder::new().max_rect(tracks_clip), |ui| {
-        ui.set_clip_rect(tracks_clip_rect);
-        if show_camera {
-            render_camera_section(ui, t, doc, tl, cam_left_rect, cam_track_rect, scroll_now.x, p, visible_frames, len, cur, names_collapsed, selection, cam_ui, out);
-        }
-        if show_cuts {
-            let mut cuts_res = CameraMenuResult::default();
-            let active_cam = crate::canvas::camera_overlay::active_camera_for_edit(doc).or(tl.camera.as_ref());
-            ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_left_rect), |ui| {
-                ui.set_clip_rect(cuts_left_rect.intersect(tracks_clip_rect));
-                paint_camera_cuts_stack_header(ui, t, cuts_left_rect, active_cam, cur, names_collapsed, &mut cuts_res);
-            });
-            ui.scope_builder(egui::UiBuilder::new().max_rect(cuts_track_rect), |ui| {
-                ui.set_clip_rect(cuts_track_rect.intersect(tracks_clip_rect));
-                let content_x0 = cuts_track_rect.left() - scroll_now.x;
-                paint_camera_cuts_track_row(ui, t, doc, cuts_track_rect, content_x0, p, len, cur, &mut cuts_res);
-            });
-            out.merge_camera(cuts_res);
-        }
-        if show_audio_empty || !visible_audio_tracks.is_empty() {
-            render_audio_tracks_section(
-                ui,
-                t,
-                tl,
-                doc.audio.as_ref(),
-                &visible_audio_tracks,
-                header_w,
-                outer_rect,
-                aud_top,
-                scroll_now.x,
-                p,
-                scroll_len,
-                cur,
-                visible_frames,
-                names_collapsed,
-                audio_ui,
-                selection,
-                out,
-            );
-        } else {
-            audio_ui.track_rects.clear();
-            audio_ui.new_track_drop_rect = None;
-        }
-    });
+    render_stack_tracks_overlay(
+        ui,
+        &StackOverlayCtx {
+            t,
+            doc,
+            tl,
+            outer_rect,
+            body_rect,
+            header_w,
+            scroll_now,
+            p,
+            len,
+            scroll_len,
+            cur,
+            visible_frames,
+            names_collapsed,
+            is_cam_graph,
+            show_camera,
+            show_cuts,
+            show_audio_empty,
+            cam_h,
+            cuts_h,
+            pinned_h,
+            body_top,
+            visible_audio_tracks: &visible_audio_tracks,
+        },
+        selection,
+        audio_ui,
+        cam_ui,
+        out,
+    );
 
     if is_cam_graph {
         let graph_ctx = StackCamGraphCtx { app, t, doc, tl, body_rect, header_w };
         render_stack_cam_graph_body(ui, &graph_ctx, pitch, stack_scroll, selection, cam_ui, out);
     }
 
-    if let Some(target) = scrub_target
+    if let Some(target) = scrub.target
         && target != cur
         && out.actions.is_empty()
     {

@@ -1253,14 +1253,7 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
             } else {
                 // The native group's smallest height, tab strip included.
                 let height = PANELS.iter().find(|p| p.0 == id).map_or(80.0, |p| p.2.min_height() - strip);
-                let min_w = if matches!(id.as_str(), "audioStudio" | "cameraStudio")
-                    && (floats(&layout, id) || !in_dock_column(&layout, id))
-                {
-                    440.0
-                } else {
-                    220.0
-                };
-                craft_ui::docking::PanelLimits { min: egui::vec2(min_w, height), ..Default::default() }
+                craft_ui::docking::PanelLimits { min: egui::vec2(220.0, height), ..Default::default() }
             }
         },
         &mut PanelContent { app, collapsed: &collapsed, fillers: &fillers, card: &card, strip, commands: &mut commands },
