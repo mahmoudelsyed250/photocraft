@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <img alt="100% Rust" src="https://img.shields.io/badge/100%25-Rust-b7410e?style=flat-square&logo=rust">
-  <img alt="Branch: frame-by-frame-animation" src="https://img.shields.io/badge/branch-frame--by--frame--animation-2f7bf5?style=flat-square">
-  <img alt="Base: PhotoCraft v0.23.1" src="https://img.shields.io/badge/base-PhotoCraft%20v0.23.1-555?style=flat-square">
-  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3a3a3a?style=flat-square">
+  <img alt="100% Rust" src="[https://img.shields.io/badge/100%25-Rust-b7410e?style=flat-square&logo=rust](https://img.shields.io/badge/100%25-Rust-b7410e?style=flat-square&logo=rust)">
+  <img alt="Branch: frame-by-frame-animation" src="[https://img.shields.io/badge/branch-frame--by--frame--animation-2f7bf5?style=flat-square](https://img.shields.io/badge/branch-frame--by--frame--animation-2f7bf5?style=flat-square)">
+  <img alt="Base: PhotoCraft v0.23.1" src="[https://img.shields.io/badge/base-PhotoCraft%20v0.23.1-555?style=flat-square](https://img.shields.io/badge/base-PhotoCraft%20v0.23.1-555?style=flat-square)">
+  <img alt="License: MIT OR Apache-2.0" src="[https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3a3a3a?style=flat-square](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3a3a3a?style=flat-square)">
 </p>
 
 > **Note:** This is an **unofficial personal fork & branch** (`frame-by-frame-animation`) extending **[PhotoCraft v0.23.1](https://github.com/storytold/photocraft/releases/tag/v0.23.1)** with a complete 2D frame-by-frame animation workflow while keeping PhotoCraft's painting, layers, and PSD engine intact. Looking for the official app and latest upstream releases? Visit **[storytold/photocraft](https://github.com/storytold/photocraft)**.
@@ -38,6 +38,20 @@
 ## 🚀 Quick Start & Guides
 
 ```sh
-git clone -b frame-by-frame-animation [https://github.com/mahmoudelsyed250/photocraft.git](https://github.com/mahmoudelsyed250/photocraft.git)
+git clone -b frame-by-frame-animation https://github.com/mahmoudelsyed250/photocraft.git
 cd photocraft
 cargo run --release -p photocraft
+```
+
+Want to build, tweak, or continue development? Everything is organized for you:
+
+* **Contributor & Setup Guide:** [`ANIMATION_GUIDE_EN.md`](help%20you%20for%20ai/ANIMATION_GUIDE_EN.md) · [`ANIMATION_GUIDE_AR.md`](help%20you%20for%20ai/ANIMATION_GUIDE_AR.md) *(عربي)*
+* **Drop-in AI Assistant Prompt:** [`DROP_TO_AI_EN.md`](help%20you%20for%20ai/DROP_TO_AI_EN.md) · [`DROP_TO_AI_AR.md`](help%20you%20for%20ai/DROP_TO_AI_AR.md) *(ارميه لأي نموذج ذكاء اصطناعي وهيفهم المشروع فوراً بدون هدر كريديت)*
+* **Architecture & Branch Status:** [`AGENTS.md`](AGENTS.md) · [`ROADMAP.md`](ROADMAP.md)
+
+---
+
+## 📜 License & Credits
+
+* PhotoCraft is dual-licensed under **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)**, at your option. Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors. See [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md).
+* Official ArtCraft trademarks and brand logos (`docs/brand/`) have been removed from this unofficial fork in accordance with upstream trademark guidelines.
