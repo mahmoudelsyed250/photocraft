@@ -448,7 +448,6 @@ fn affine_to_homography(m: [f64; 6]) -> Homography {
     Homography([m[0], m[2], m[4], m[1], m[3], m[5], 0.0, 0.0, 1.0])
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn has_non_identity_transform(seq: &LinkedSequence) -> bool {
     seq.transform.iter().zip(LinkedSequence::IDENTITY_TRANSFORM).any(|(a, b)| (a - b).abs() > 1e-9)
 }
@@ -1078,6 +1077,52 @@ pub fn resolve_linked_surface_with_quality(
         let surface = decode_linked_bytes(&bytes, &path, seq, spec)?;
         global_cache().insert(key, surface.clone());
         Ok(surface)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Err(EngineError::Other("reading linked image sequences from disk is unavailable on the web".into()))
+    }
+}
+
+/// Decodes a linked frame for Playblast / export without inserting into the live playback LRU cache.
+///
+/// Reuses any already-cached frame (including a cached full-resolution `div = 1` surface when
+/// `div > 1 && !high_quality`), and otherwise decodes directly from disk without evicting live
+/// timeline playback entries.
+pub fn resolve_linked_surface_for_export(
+    seq: &LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+    high_quality: bool,
+) -> Result<Surface> {
+    let div = if high_quality { 1 } else { normalize_divisor(preview_divisor) };
+    let hq_key = high_quality && div == 1 && has_non_identity_transform(seq) && is_pure_translation(seq.transform).is_none();
+    let key = LinkedFrameKey::from_seq_with_quality(seq, file_index, doc_size, target_fmt, div, hq_key);
+    if let Some(hit) = global_cache().get(&key) {
+        return Ok(hit);
+    }
+    if div > 1 && !high_quality {
+        let full_key = LinkedFrameKey::from_seq_with_quality(seq, file_index, doc_size, target_fmt, 1, false);
+        if let Some(hit) = global_cache().get(&full_key) {
+            return Ok(hit);
+        }
+    }
+    let rel = seq
+        .files
+        .get(file_index as usize)
+        .ok_or_else(|| EngineError::Other(format!("linked frame index {file_index} out of bounds")))?;
+    let path = resolve_linked_path(&seq.base_dir, rel);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bytes = crate::allocation::read_file_within(&path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
+            .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
+        let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality };
+        decode_linked_bytes(&bytes, &path, seq, spec)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1736,5 +1781,40 @@ mod tests {
         assert!(async_decode_suppressed());
         set_suppress_async_decode(false);
         assert!(!async_decode_suppressed());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_linked_surface_for_export_does_not_pollute_global_cache() {
+        let dir = std::env::temp_dir().join(format!("photocraft-linked-export-nocache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "frame_001.png", [40, 180, 220, 255]);
+
+        let seq = LinkedSequence {
+            base_dir: dir.to_string_lossy().into_owned(),
+            files: vec!["frame_001.png".into()],
+            center_align: false,
+            scale: 1.0,
+            transform: [1.0, 0.0, 0.0, 1.0, 4.0, 6.0],
+        };
+        let doc_sz = Size::new(64, 64);
+        let key_full = LinkedFrameKey::from_seq_with_quality(&seq, 0, doc_sz, PixelFormat::RGBA8, 1, false);
+        let key_half = LinkedFrameKey::from_seq_with_quality(&seq, 0, doc_sz, PixelFormat::RGBA8, 2, false);
+        assert!(!global_cache().contains(&key_full));
+        assert!(!global_cache().contains(&key_half));
+
+        let exported = resolve_linked_surface_for_export(&seq, 0, doc_sz, PixelFormat::RGBA8, 1, false).unwrap();
+        assert_eq!(exported.content_bounds(), Rect::new(4, 6, 12, 14));
+        assert!(!global_cache().contains(&key_full), "export decode must not insert into global playback cache");
+
+        // When a full-res div=1 surface is already in global_cache, div=2 export reuses it without disk IO or inserting div=2.
+        insert_cached(key_full, exported.clone());
+        let _ = std::fs::remove_file(dir.join("frame_001.png"));
+        let reused = resolve_linked_surface_for_export(&seq, 0, doc_sz, PixelFormat::RGBA8, 2, false).unwrap();
+        assert!(same_surface_tiles(&reused, &exported));
+        assert!(!global_cache().contains(&key_half), "div=2 export must not pollute global cache when reusing div=1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

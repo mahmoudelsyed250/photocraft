@@ -54,6 +54,12 @@ pub(crate) struct EncodedGifFrame {
     lzw: Vec<u8>,
 }
 
+impl EncodedGifFrame {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.palette.len() * 3 + self.lzw.len() + 64
+    }
+}
+
 /// Quantized indices and local palette compressed with GIF LZW so the caller can drop all raw
 /// RGBA / index buffers before moving to the next frame.
 pub(crate) fn encode_gif_frame_lzw(frame: photocraft_codecs::web::GifFrame, w: usize, h: usize) -> Result<EncodedGifFrame> {
@@ -278,6 +284,7 @@ pub(crate) fn sync_layer_linked_now(
 }
 
 /// Resolves any linked video layers in `doc` at `frame` with `blocking = true` and `Full` quality.
+#[allow(dead_code)]
 pub(crate) fn resolve_linked_layers_at_blocking(doc: &mut Document, frame: usize) {
     fn walk(
         layers: &mut [Layer],
@@ -311,6 +318,74 @@ pub(crate) fn resolve_linked_layers_at_blocking(doc: &mut Document, frame: usize
     let doc_size = doc.size;
     let fmt = doc.pixel_format();
     walk(&mut doc.layers, frame, doc_size, fmt, 0);
+}
+
+#[derive(Clone, Copy)]
+struct ExportResolveCtx {
+    frame: usize,
+    doc_size: photocraft_geom::Size,
+    target_fmt: photocraft_color::PixelFormat,
+    divisor: u8,
+    high_quality: bool,
+}
+
+fn resolve_layer_linked_for_export(l: &mut Layer, ctx: ExportResolveCtx) {
+    let Some(v) = &l.video else { return };
+    let Some(seq) = &v.linked else { return };
+    if v.is_empty() {
+        return;
+    }
+    let at = ctx.frame.min(v.len().saturating_sub(1));
+    let resolved = if !v.show_altered && v.original_frames.is_some() {
+        v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
+    } else {
+        let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) else {
+            return;
+        };
+        crate::linked_seq_cache::resolve_linked_surface_for_export(
+            seq,
+            idx,
+            ctx.doc_size,
+            ctx.target_fmt,
+            ctx.divisor,
+            ctx.high_quality,
+        )
+        .ok()
+    };
+    if let Some(surf) = resolved
+        && let LayerContent::Raster(s) = &mut l.content
+    {
+        *s = surf;
+    }
+}
+
+fn resolve_linked_layers_for_export_walk(layers: &mut [Layer], ctx: ExportResolveCtx, depth: usize) {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    for l in layers.iter_mut() {
+        if !l.visible {
+            continue;
+        }
+        resolve_layer_linked_for_export(l, ctx);
+        if let Some(ch) = l.children_mut() {
+            resolve_linked_layers_for_export_walk(ch, ctx, depth + 1);
+        }
+    }
+}
+
+/// Resolves visible linked video layers in `doc` at `frame` for export/Playblast, skipping hidden
+/// layers and groups and avoiding eviction of the live playback cache.
+pub(crate) fn resolve_linked_layers_for_export(doc: &mut Document, frame: usize, divisor: u8, high_quality: bool) {
+    let f = doc.pixel_format();
+    let ctx = ExportResolveCtx {
+        frame,
+        doc_size: doc.size,
+        target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
+        divisor: crate::linked_seq_cache::normalize_divisor(divisor),
+        high_quality,
+    };
+    resolve_linked_layers_for_export_walk(&mut doc.layers, ctx, 0);
 }
 
 /// Returns `true` if any visible layer in `doc` holds a `LinkedSequence` whose current cel is

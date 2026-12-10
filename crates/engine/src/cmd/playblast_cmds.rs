@@ -1,5 +1,6 @@
 //! Production animation preview export (`file.export.playblast`):
-//! - Bounded-memory render -> encode streaming pipeline (`sync_channel(3)`)
+//! - Bounded-memory render -> encode streaming pipeline (`sync_channel(4)`) with LRU frame dedupe
+//!   and dynamic RAM-budgeted batch parallelism (zero nested Rayon)
 //! - Full 2D camera composition (`CameraCutTrack`, `eval_final_at` + Shake, Motion Blur, `ignore_camera`)
 //!   with Bilinear (`Draft 720p`) and Bicubic (`Full Resolution`) resampling
 //! - Streaming `f32` stereo audio mixdown with headroom, soft limiter, constant-power pan, and
@@ -13,7 +14,6 @@ mod ffmpeg;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 use photocraft_compose::camera::CameraResampleQuality;
@@ -26,11 +26,18 @@ use crate::jobs::JobCtx;
 use crate::{EngineError, Result, Session};
 
 pub use audio_mix::{cumulative_sample_at_frame, rational_fps, soft_limit_sample, stereo_pan_gains};
-pub use ffmpeg::{build_ffmpeg_fallback_command, resolve_ffmpeg_path};
+pub use ffmpeg::{
+    ResolvedVideoEncoder, VideoEncoderChoice, build_ffmpeg_fallback_command, ffmpeg_video_encoder_args,
+    hw_encoder_dimensions_supported, resolve_ffmpeg_path,
+};
 
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
 #[cfg(not(target_arch = "wasm32"))]
-const STREAM_CHANNEL_CAPACITY: usize = 3;
+const STREAM_CHANNEL_CAPACITY: usize = 4;
+const DEDUPE_MAX_ENTRIES: usize = 24;
+const DEDUPE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const BATCH_BUFFER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BATCH_FRAMES: usize = 8;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -112,7 +119,6 @@ impl PlayblastVideoPreset {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn ffmpeg_preset_and_crf(self) -> (&'static str, u8) {
         match self {
             Self::Fast => ("veryfast", 22),
@@ -222,6 +228,14 @@ fn video_preset_param(cmd: &str, p: &Value, quality: PlayblastQuality) -> Result
     PlayblastVideoPreset::parse(raw).ok_or_else(|| bad(cmd, format!("unsupported playblast `videoPreset`: `{raw}`")))
 }
 
+fn encoder_param(cmd: &str, p: &Value) -> Result<VideoEncoderChoice> {
+    let Some(v) = p.get("encoder").filter(|v| !v.is_null()) else {
+        return Ok(VideoEncoderChoice::Auto);
+    };
+    let raw = v.as_str().ok_or_else(|| bad(cmd, format!("`encoder` must be a string, got {v}")))?;
+    VideoEncoderChoice::parse(raw).ok_or_else(|| bad(cmd, format!("unsupported playblast `encoder`: `{raw}`")))
+}
+
 fn bool_param(cmd: &str, p: &Value, key: &str, default: bool) -> Result<bool> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -285,6 +299,110 @@ fn fit_buffer_to_dimensions(buf: photocraft_compose::Buffer, out_w: u32, out_h: 
     dst
 }
 
+#[derive(Clone, Copy)]
+struct FrameRenderOpts {
+    out_w: u32,
+    out_h: u32,
+    use_camera: bool,
+    resample: CameraResampleQuality,
+    fmt: PlayblastFormat,
+    quality: PlayblastQuality,
+    video_preset: PlayblastVideoPreset,
+}
+
+impl FrameRenderOpts {
+    fn from_cfg(cfg: &PlayblastJobConfig) -> Self {
+        Self {
+            out_w: cfg.out_w,
+            out_h: cfg.out_h,
+            use_camera: cfg.use_camera,
+            resample: cfg.quality.resample_quality(cfg.video_preset),
+            fmt: cfg.fmt,
+            quality: cfg.quality,
+            video_preset: cfg.video_preset,
+        }
+    }
+}
+
+fn export_linked_divisor(doc: &Document, frame: usize, out_w: u32, out_h: u32, use_camera: bool) -> u8 {
+    let doc_w = f64::from(doc.size.width.max(1));
+    let doc_h = f64::from(doc.size.height.max(1));
+    let fps = doc.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(24.0);
+    let cam_zoom = if use_camera
+        && let Some(cam) = doc.active_camera_at(frame).filter(|c| c.enabled)
+    {
+        let z = f64::from(cam.eval_final_at(frame, fps).zoom);
+        if z.is_finite() && z > 0.0 { z } else { 1.0 }
+    } else {
+        1.0
+    };
+    let effective_scale = (f64::from(out_w) / doc_w).max(f64::from(out_h) / doc_h) * cam_zoom;
+    if effective_scale <= 0.28 {
+        4
+    } else if effective_scale <= 0.55 {
+        2
+    } else {
+        1
+    }
+}
+
+fn export_linked_high_quality(div: u8, fmt: PlayblastFormat, quality: PlayblastQuality, video_preset: PlayblastVideoPreset) -> bool {
+    div == 1 && (video_preset == PlayblastVideoPreset::High || (!fmt.is_video() && matches!(quality, PlayblastQuality::Full)))
+}
+
+fn prepare_playblast_doc(base: &Document, frame: usize, opts: FrameRenderOpts) -> photocraft_doc::FrameAt<'_> {
+    let mut resolved = base.frame_at(frame);
+    if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
+        let div = export_linked_divisor(base, frame, opts.out_w, opts.out_h, opts.use_camera);
+        let hq = export_linked_high_quality(div, opts.fmt, opts.quality, opts.video_preset);
+        crate::video_cmds::resolve_linked_layers_for_export(doc, frame, div, hq);
+    }
+    resolved
+}
+
+fn compose_playblast_frame(
+    base: &Document,
+    resolved_doc: &Document,
+    frame: usize,
+    opts: FrameRenderOpts,
+) -> photocraft_compose::Buffer {
+    let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
+    let cam = if opts.use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
+    let buf = match cam {
+        None => photocraft_compose::render_reduced(resolved_doc, opts.out_w, opts.out_h),
+        Some(track) => {
+            let is_trivial = !track.has_shake()
+                && !track.motion_blur.enabled
+                && track.aspect_preset == CameraAspectPreset::MatchCanvas
+                && track.eval_base_at(frame, fps).is_identity();
+            if is_trivial
+                && (opts.resample == CameraResampleQuality::Bilinear
+                    || (opts.out_w == base.size.width && opts.out_h == base.size.height))
+            {
+                photocraft_compose::render_reduced(resolved_doc, opts.out_w, opts.out_h)
+            } else {
+                photocraft_compose::camera::render_camera_frame_with_quality(
+                    resolved_doc,
+                    track,
+                    frame,
+                    fps,
+                    opts.out_w,
+                    opts.out_h,
+                    opts.resample,
+                )
+            }
+        }
+    };
+    fit_buffer_to_dimensions(buf, opts.out_w, opts.out_h)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn render_playblast_frame_with_opts(base: &Document, frame: usize, opts: FrameRenderOpts) -> photocraft_compose::Buffer {
+    let resolved = prepare_playblast_doc(base, frame, opts);
+    compose_playblast_frame(base, resolved.doc(), frame, opts)
+}
+
+#[cfg(test)]
 fn render_playblast_frame(
     base: &Document,
     frame: usize,
@@ -293,53 +411,140 @@ fn render_playblast_frame(
     use_camera: bool,
     quality: CameraResampleQuality,
 ) -> photocraft_compose::Buffer {
-    let mut resolved = base.frame_at(frame);
-    if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
-        crate::video_cmds::resolve_linked_layers_at_blocking(doc, frame);
-    }
-    let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
-    let cam = if use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
-    let buf = match cam {
-        None => photocraft_compose::render_reduced(resolved.doc(), out_w, out_h),
-        Some(track) => {
-            let is_trivial = !track.has_shake()
-                && !track.motion_blur.enabled
-                && track.aspect_preset == CameraAspectPreset::MatchCanvas
-                && track.eval_base_at(frame, fps).is_identity();
-            if is_trivial && (quality == CameraResampleQuality::Bilinear || (out_w == base.size.width && out_h == base.size.height)) {
-                photocraft_compose::render_reduced(resolved.doc(), out_w, out_h)
-            } else {
-                photocraft_compose::camera::render_camera_frame_with_quality(resolved.doc(), track, frame, fps, out_w, out_h, quality)
-            }
-        }
+    let opts = FrameRenderOpts {
+        out_w,
+        out_h,
+        use_camera,
+        resample: quality,
+        fmt: PlayblastFormat::Png,
+        quality: PlayblastQuality::Full,
+        video_preset: PlayblastVideoPreset::High,
     };
-    fit_buffer_to_dimensions(buf, out_w, out_h)
+    render_playblast_frame_with_opts(base, frame, opts)
+}
+
+#[inline]
+fn quantize_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn over_white_rgb_u8(p: [f32; 4]) -> [u8; 3] {
+    let a = if p[3].is_finite() { p[3].clamp(0.0, 1.0) } else { 0.0 };
+    let inv_a = 1.0 - a;
+    [
+        quantize_u8(p[0] * a + inv_a),
+        quantize_u8(p[1] * a + inv_a),
+        quantize_u8(p[2] * a + inv_a),
+    ]
+}
+
+fn write_rgb24_over_white_slice(out: &mut [[u8; 3]], src: &[[f32; 4]]) {
+    for (dst, &p) in out.iter_mut().zip(src) {
+        *dst = over_white_rgb_u8(p);
+    }
+}
+
+fn write_rgba8_over_white_slice(out: &mut [[u8; 4]], src: &[[f32; 4]]) {
+    for (dst, &p) in out.iter_mut().zip(src) {
+        let [r, g, b] = over_white_rgb_u8(p);
+        *dst = [r, g, b, 255];
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn buffer_to_rgb24_serial(buf: &photocraft_compose::Buffer) -> Vec<u8> {
+    let mut rgb = vec![0u8; buf.px.len().saturating_mul(3)];
+    write_rgb24_over_white_slice(rgb.as_chunks_mut::<3>().0, &buf.px);
+    rgb
 }
 
 fn buffer_to_rgb24(buf: &photocraft_compose::Buffer) -> Vec<u8> {
-    let opaque = buf.over_background([1.0, 1.0, 1.0]).to_rgba8();
-    let mut rgb = Vec::with_capacity(opaque.pixels.len() / 4 * 3);
-    for &[r, g, b, _] in opaque.pixels.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&[r, g, b]);
+    let mut rgb = vec![0u8; buf.px.len().saturating_mul(3)];
+    let out_triples = rgb.as_chunks_mut::<3>().0;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        out_triples
+            .par_chunks_mut(16 * 1024)
+            .zip(buf.px.par_chunks(16 * 1024))
+            .for_each(|(o, s)| write_rgb24_over_white_slice(o, s));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        write_rgb24_over_white_slice(out_triples, &buf.px);
     }
     rgb
 }
 
-fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: PlayblastFormat, transparent_bg: bool) -> Result<Vec<u8>> {
+#[cfg(not(target_arch = "wasm32"))]
+fn buffer_to_rgba8_over_white_serial(buf: &photocraft_compose::Buffer) -> Vec<u8> {
+    let mut rgba = vec![0u8; buf.px.len().saturating_mul(4)];
+    write_rgba8_over_white_slice(rgba.as_chunks_mut::<4>().0, &buf.px);
+    rgba
+}
+
+fn buffer_to_rgba8_over_white(buf: &photocraft_compose::Buffer) -> Vec<u8> {
+    let mut rgba = vec![0u8; buf.px.len().saturating_mul(4)];
+    let out_quads = rgba.as_chunks_mut::<4>().0;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        out_quads
+            .par_chunks_mut(16 * 1024)
+            .zip(buf.px.par_chunks(16 * 1024))
+            .for_each(|(o, s)| write_rgba8_over_white_slice(o, s));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        write_rgba8_over_white_slice(out_quads, &buf.px);
+    }
+    rgba
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn buffer_to_rgba8_serial(buf: &photocraft_compose::Buffer) -> Vec<u8> {
+    let mut rgba = vec![0u8; buf.px.len().saturating_mul(4)];
+    for (dst, &p) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&buf.px) {
+        *dst = [quantize_u8(p[0]), quantize_u8(p[1]), quantize_u8(p[2]), quantize_u8(p[3])];
+    }
+    rgba
+}
+
+fn encode_frame_bytes_impl(
+    buf: &photocraft_compose::Buffer,
+    w: u32,
+    h: u32,
+    fmt: PlayblastFormat,
+    transparent_bg: bool,
+    parallel_px: bool,
+) -> Result<Vec<u8>> {
     use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image, PngCompression};
+    #[cfg(target_arch = "wasm32")]
+    let _ = parallel_px;
+    let rgba_pixels = |transparent: bool| -> Vec<u8> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !parallel_px {
+            return if transparent { buffer_to_rgba8_serial(buf) } else { buffer_to_rgba8_over_white_serial(buf) };
+        }
+        if transparent { buf.to_rgba8().pixels } else { buffer_to_rgba8_over_white(buf) }
+    };
     match fmt {
         PlayblastFormat::Png => {
-            let rgba = if transparent_bg { buf.to_rgba8() } else { buf.over_background([1.0, 1.0, 1.0]).to_rgba8() };
-            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba.pixels).map_err(|e| EngineError::Other(e.to_string()))?;
+            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba_pixels(transparent_bg))
+                .map_err(|e| EngineError::Other(e.to_string()))?;
             let opts = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
             photocraft_codecs::encode(&img, Format::Png, &opts).map_err(|e| EngineError::Other(e.to_string()))
         }
         PlayblastFormat::Webp => {
-            let rgba = if transparent_bg { buf.to_rgba8() } else { buf.over_background([1.0, 1.0, 1.0]).to_rgba8() };
-            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba.pixels).map_err(|e| EngineError::Other(e.to_string()))?;
+            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba_pixels(transparent_bg))
+                .map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_codecs::encode(&img, Format::WebP, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
         }
         PlayblastFormat::Jpg => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let rgb = if parallel_px { buffer_to_rgb24(buf) } else { buffer_to_rgb24_serial(buf) };
+            #[cfg(target_arch = "wasm32")]
             let rgb = buffer_to_rgb24(buf);
             let img = Image::from_u8(w, h, ChannelLayout::Rgb, rgb).map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_codecs::encode(&img, Format::Jpeg, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
@@ -350,12 +555,194 @@ fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: Pla
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn encode_frame_bytes(buf: &photocraft_compose::Buffer, w: u32, h: u32, fmt: PlayblastFormat, transparent_bg: bool) -> Result<Vec<u8>> {
+    encode_frame_bytes_impl(buf, w, h, fmt, transparent_bg, true)
+}
+
+struct FrameDedupeCache<T> {
+    entries: Vec<(u64, T, usize)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<T: Clone> FrameDedupeCache<T> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(max_entries.min(32)),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn get(&mut self, stamp: u64) -> Option<T> {
+        let pos = self.entries.iter().position(|(k, _, _)| *k == stamp)?;
+        let entry = self.entries.remove(pos);
+        let val = entry.1.clone();
+        self.entries.push(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, stamp: u64, value: T, bytes: usize) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == stamp) {
+            let old = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.2);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let oldest = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(oldest.2);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push((stamp, value, bytes));
+    }
+}
+
+fn dynamic_batch_size(out_w: u32, out_h: u32) -> usize {
+    let px_bytes = (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(std::mem::size_of::<[f32; 4]>())
+        .max(1);
+    (BATCH_BUFFER_BUDGET_BYTES / px_bytes).clamp(1, MAX_BATCH_FRAMES)
+}
+
+struct BatchFramePlan<T> {
+    batch_stamps: Vec<(usize, u64, Option<T>)>,
+    unique_misses: Vec<(usize, u64)>,
+}
+
+fn collect_batch_stamps<T: Clone>(
+    base: &Document,
+    batch_start: usize,
+    batch_end: usize,
+    cache: &mut FrameDedupeCache<T>,
+) -> BatchFramePlan<T> {
+    let count = batch_end.saturating_sub(batch_start) + 1;
+    let mut batch_stamps = Vec::with_capacity(count);
+    let mut unique_misses = Vec::with_capacity(count);
+    let mut seen = Vec::with_capacity(count);
+    for f in batch_start..=batch_end {
+        let stamp = base.content_stamp(f);
+        let cached = cache.get(stamp);
+        if cached.is_none() && !seen.contains(&stamp) {
+            seen.push(stamp);
+            unique_misses.push((f, stamp));
+        }
+        batch_stamps.push((f, stamp, cached));
+    }
+    BatchFramePlan { batch_stamps, unique_misses }
+}
+
+fn resolve_batch_docs<'a>(
+    base: &'a Document,
+    misses: &[(usize, u64)],
+    opts: FrameRenderOpts,
+    has_linked: bool,
+) -> Vec<(usize, u64, photocraft_doc::FrameAt<'a>)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if has_linked && misses.len() > 1 {
+        use rayon::prelude::*;
+        return misses
+            .par_iter()
+            .map(|&(f, stamp)| (f, stamp, prepare_playblast_doc(base, f, opts)))
+            .collect();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = has_linked;
+    misses.iter().map(|&(f, stamp)| (f, stamp, prepare_playblast_doc(base, f, opts))).collect()
+}
+
+fn compose_batch_buffers(
+    base: &Document,
+    misses: &[(usize, u64)],
+    opts: FrameRenderOpts,
+    has_linked: bool,
+    ctx: &JobCtx,
+) -> Result<Vec<(u64, photocraft_compose::Buffer)>> {
+    let resolved_docs = resolve_batch_docs(base, misses, opts, has_linked);
+    let mut out = Vec::with_capacity(resolved_docs.len());
+    for (f, stamp, resolved) in resolved_docs {
+        ctx.check()?;
+        let buf = compose_playblast_frame(base, resolved.doc(), f, opts);
+        drop(resolved);
+        out.push((stamp, buf));
+    }
+    Ok(out)
+}
+
+fn resolve_batch_payload<T: Clone>(
+    stamp: u64,
+    cached: Option<T>,
+    cache: &mut FrameDedupeCache<T>,
+    batch_produced: &[(u64, T)],
+) -> Result<T> {
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+    if let Some(hit) = cache.get(stamp) {
+        return Ok(hit);
+    }
+    batch_produced
+        .iter()
+        .find(|(s, _)| *s == stamp)
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| EngineError::Other("internal playblast dedupe cache miss".into()))
+}
+
+fn encode_gif_buffer(
+    buf: photocraft_compose::Buffer,
+    out_w: u32,
+    out_h: u32,
+    delay: u16,
+    transparent_bg: bool,
+) -> Result<Arc<crate::video_cmds::EncodedGifFrame>> {
+    let mut px = buf.into_px();
+    if !transparent_bg {
+        for p in &mut px {
+            let a = p[3];
+            let inv_a = 1.0 - a;
+            p[0] = p[0] * a + inv_a;
+            p[1] = p[1] * a + inv_a;
+            p[2] = p[2] * a + inv_a;
+            p[3] = 1.0;
+        }
+    }
+    let gf = crate::video_cmds::gif_frame(px, out_w as usize, delay)?;
+    let encoded = crate::video_cmds::encode_gif_frame_lzw(gf, out_w as usize, out_h as usize)?;
+    Ok(Arc::new(encoded))
+}
+
+fn encode_gif_batch(
+    buffers: Vec<(u64, photocraft_compose::Buffer)>,
+    out_w: u32,
+    out_h: u32,
+    delay: u16,
+    transparent_bg: bool,
+) -> Result<Vec<(u64, Arc<crate::video_cmds::EncodedGifFrame>)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if buffers.len() > 1 {
+        use rayon::prelude::*;
+        return buffers
+            .into_par_iter()
+            .map(|(stamp, buf)| Ok((stamp, encode_gif_buffer(buf, out_w, out_h, delay, transparent_bg)?)))
+            .collect();
+    }
+    buffers
+        .into_iter()
+        .map(|(stamp, buf)| Ok((stamp, encode_gif_buffer(buf, out_w, out_h, delay, transparent_bg)?)))
+        .collect()
+}
+
 struct PlayblastJobConfig {
     base: Document,
     path: String,
     fmt: PlayblastFormat,
     quality: PlayblastQuality,
     video_preset: PlayblastVideoPreset,
+    encoder: VideoEncoderChoice,
     from: usize,
     to: usize,
     out_w: u32,
@@ -371,28 +758,39 @@ fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize>
     crate::video_cmds::check_gif_frame_limits(u64::from(cfg.out_w), u64::from(cfg.out_h)).map_err(EngineError::Other)?;
     let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
     let total = cfg.to - cfg.from + 1;
-    let resample = cfg.quality.resample_quality(cfg.video_preset);
+    let opts = FrameRenderOpts::from_cfg(cfg);
+    let batch_size = dynamic_batch_size(cfg.out_w, cfg.out_h);
+    let has_linked = crate::video_cmds::doc_has_linked_video(&cfg.base);
     let mut unique_rendered = 0usize;
     let res = crate::video_cmds::stream_gif_to_file(&cfg.path, cfg.out_w, cfg.out_h, true, |enc| {
-        let mut last: Option<(u64, crate::video_cmds::EncodedGifFrame)> = None;
-        for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+        let mut cache: FrameDedupeCache<Arc<crate::video_cmds::EncodedGifFrame>> =
+            FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
+        let mut written = 0usize;
+        let mut batch_start = cfg.from;
+        while batch_start <= cfg.to {
             ctx.check()?;
-            let stamp = cfg.base.content_stamp(f);
-            if let Some((prev_stamp, prev)) = &last
-                && *prev_stamp == stamp
-            {
-                enc.write_encoded_frame(prev, delay)?;
+            let batch_end = batch_start.saturating_add(batch_size - 1).min(cfg.to);
+            let BatchFramePlan { batch_stamps, unique_misses } =
+                collect_batch_stamps(&cfg.base, batch_start, batch_end, &mut cache);
+            let produced = if unique_misses.is_empty() {
+                Vec::new()
             } else {
-                let buf = render_playblast_frame(&cfg.base, f, cfg.out_w, cfg.out_h, cfg.use_camera, resample);
-                unique_rendered += 1;
-                let px = if cfg.transparent_bg { buf.into_px() } else { buf.over_background([1.0, 1.0, 1.0]).into_px() };
-                let gf = crate::video_cmds::gif_frame(px, cfg.out_w as usize, delay)?;
-                let encoded = crate::video_cmds::encode_gif_frame_lzw(gf, cfg.out_w as usize, cfg.out_h as usize)?;
-                enc.write_encoded_frame(&encoded, delay)?;
-                last = Some((stamp, encoded));
+                let buffers = compose_batch_buffers(&cfg.base, &unique_misses, opts, has_linked, ctx)?;
+                let encoded = encode_gif_batch(buffers, cfg.out_w, cfg.out_h, delay, cfg.transparent_bg)?;
+                unique_rendered += encoded.len();
+                for (stamp, frame) in &encoded {
+                    cache.insert(*stamp, Arc::clone(frame), frame.approx_bytes());
+                }
+                encoded
+            };
+            for (_, stamp, cached) in batch_stamps {
+                ctx.check()?;
+                let frame = resolve_batch_payload(stamp, cached, &mut cache, &produced)?;
+                enc.write_encoded_frame(&frame, delay)?;
+                written += 1;
+                ctx.progress(written as f32 / total.max(1) as f32, &format!("Encoding GIF frame {written} / {total}..."));
             }
-            let done = idx + 1;
-            ctx.progress(done as f32 / total.max(1) as f32, &format!("Encoding GIF frame {done} / {total}..."));
+            batch_start = batch_end.saturating_add(1);
         }
         Ok(())
     });
@@ -410,65 +808,180 @@ struct RenderProducer {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct ProducerSpec {
+    opts: FrameRenderOpts,
+    as_rgb24: bool,
+    seq_fmt: PlayblastFormat,
+    transparent_bg: bool,
+    has_linked: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn produce_rgb24_batch(
+    base: &Document,
+    misses: &[(usize, u64)],
+    spec: ProducerSpec,
+    ctx: &JobCtx,
+) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
+    let resolved_docs = resolve_batch_docs(base, misses, spec.opts, spec.has_linked);
+    let mut out = Vec::with_capacity(resolved_docs.len());
+    for (f, stamp, resolved) in resolved_docs {
+        ctx.check()?;
+        let buf = compose_playblast_frame(base, resolved.doc(), f, spec.opts);
+        drop(resolved);
+        let rgb = buffer_to_rgb24(&buf);
+        drop(buf);
+        out.push((stamp, Arc::new(rgb)));
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn produce_image_batch(
+    base: &Document,
+    misses: &[(usize, u64)],
+    spec: ProducerSpec,
+    ctx: &JobCtx,
+) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
+    let buffers = compose_batch_buffers(base, misses, spec.opts, spec.has_linked, ctx)?;
+    if buffers.len() > 1 {
+        use rayon::prelude::*;
+        return buffers
+            .into_par_iter()
+            .map(|(stamp, buf)| {
+                let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt, spec.transparent_bg, false)?;
+                Ok((stamp, Arc::new(bytes)))
+            })
+            .collect();
+    }
+    buffers
+        .into_iter()
+        .map(|(stamp, buf)| {
+            let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt, spec.transparent_bg, true)?;
+            Ok((stamp, Arc::new(bytes)))
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn produce_and_cache_batch(
+    base: &Document,
+    unique_misses: &[(usize, u64)],
+    spec: ProducerSpec,
+    cache: &mut FrameDedupeCache<Arc<Vec<u8>>>,
+    unique_ref: &std::sync::atomic::AtomicUsize,
+    rctx: &JobCtx,
+) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
+    use std::sync::atomic::Ordering;
+
+    if unique_misses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items = if spec.as_rgb24 {
+        produce_rgb24_batch(base, unique_misses, spec, rctx)?
+    } else {
+        produce_image_batch(base, unique_misses, spec, rctx)?
+    };
+    unique_ref.fetch_add(items.len(), Ordering::Relaxed);
+    for (stamp, bytes) in &items {
+        cache.insert(*stamp, Arc::clone(bytes), bytes.len());
+    }
+    Ok(items)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type FrameBytes = Arc<Vec<u8>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn emit_batch_frames(
+    batch_stamps: Vec<(usize, u64, Option<FrameBytes>)>,
+    produced: &[(u64, FrameBytes)],
+    cache: &mut FrameDedupeCache<FrameBytes>,
+    tx: &std::sync::mpsc::SyncSender<Result<FrameBytes>>,
+    rctx: &JobCtx,
+) -> bool {
+    for (_, stamp, cached) in batch_stamps {
+        if rctx.cancelled() {
+            let _ = tx.send(Err(EngineError::Cancelled));
+            return false;
+        }
+        let payload = match resolve_batch_payload(stamp, cached, cache, produced) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                return false;
+            }
+        };
+        if tx.send(Ok(payload)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_render_producer_loop(
+    base: &Document,
+    from: usize,
+    to: usize,
+    spec: ProducerSpec,
+    tx: &std::sync::mpsc::SyncSender<Result<Arc<Vec<u8>>>>,
+    unique_ref: &std::sync::atomic::AtomicUsize,
+    rctx: &JobCtx,
+) {
+    let batch_size = dynamic_batch_size(spec.opts.out_w, spec.opts.out_h);
+    let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
+    let mut batch_start = from;
+    while batch_start <= to {
+        if rctx.cancelled() {
+            let _ = tx.send(Err(EngineError::Cancelled));
+            return;
+        }
+        let batch_end = batch_start.saturating_add(batch_size - 1).min(to);
+        let BatchFramePlan { batch_stamps, unique_misses } =
+            collect_batch_stamps(base, batch_start, batch_end, &mut cache);
+        let produced = match produce_and_cache_batch(base, &unique_misses, spec, &mut cache, unique_ref, rctx) {
+            Ok(items) => items,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                return;
+            }
+        };
+        if !emit_batch_frames(batch_stamps, &produced, &mut cache, tx, rctx) {
+            return;
+        }
+        batch_start = batch_end.saturating_add(1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_render_producer(
     cfg: &PlayblastJobConfig,
     as_rgb24: bool,
     seq_fmt: PlayblastFormat,
     ctx: &JobCtx,
 ) -> Result<RenderProducer> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Arc<Vec<u8>>>>(STREAM_CHANNEL_CAPACITY);
     let unique_count = Arc::new(AtomicUsize::new(0));
     let unique_ref = Arc::clone(&unique_count);
     let base = cfg.base.clone();
     let from = cfg.from;
     let to = cfg.to;
-    let out_w = cfg.out_w;
-    let out_h = cfg.out_h;
-    let use_camera = cfg.use_camera;
-    let transparent_bg = cfg.transparent_bg;
-    let quality = cfg.quality.resample_quality(cfg.video_preset);
+    let spec = ProducerSpec {
+        opts: FrameRenderOpts::from_cfg(cfg),
+        as_rgb24,
+        seq_fmt,
+        transparent_bg: cfg.transparent_bg,
+        has_linked: crate::video_cmds::doc_has_linked_video(&base),
+    };
     let rctx = ctx.clone();
 
     let handle = std::thread::Builder::new()
         .name("pc-playblast-render".into())
         .spawn(move || {
-            let mut last: Option<(u64, Arc<Vec<u8>>)> = None;
-            for f in from..=to {
-                if rctx.cancelled() {
-                    let _ = tx.send(Err(EngineError::Cancelled));
-                    return;
-                }
-                let stamp = base.content_stamp(f);
-                let payload = if let Some((prev_stamp, prev_bytes)) = &last
-                    && *prev_stamp == stamp
-                {
-                    Arc::clone(prev_bytes)
-                } else {
-                    let buf = render_playblast_frame(&base, f, out_w, out_h, use_camera, quality);
-                    let encoded = if as_rgb24 {
-                        Ok(buffer_to_rgb24(&buf))
-                    } else {
-                        encode_frame_bytes(&buf, out_w, out_h, seq_fmt, transparent_bg)
-                    };
-                    drop(buf);
-                    match encoded {
-                        Ok(bytes) => {
-                            unique_ref.fetch_add(1, Ordering::Relaxed);
-                            let arc = Arc::new(bytes);
-                            last = Some((stamp, Arc::clone(&arc)));
-                            arc
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(err));
-                            return;
-                        }
-                    }
-                };
-                if tx.send(Ok(payload)).is_err() {
-                    return;
-                }
-            }
+            run_render_producer_loop(&base, from, to, spec, &tx, &unique_ref, &rctx);
         })
         .map_err(|e| EngineError::Other(format!("failed to start playblast render thread: {e}")))?;
     Ok(RenderProducer { rx, unique_count, handle })
@@ -558,25 +1071,24 @@ fn export_playblast_sequence_inline(cfg: &PlayblastJobConfig, dir: &Path, seq_fm
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", dir.display())))?;
     let stem = crate::video_cmds::safe_stem(&cfg.base.name);
     let ext = seq_fmt.ext();
-    let resample = cfg.quality.resample_quality(cfg.video_preset);
+    let opts = FrameRenderOpts::from_cfg(cfg);
     let mut unique_rendered = 0usize;
-    let mut last: Option<(u64, Vec<u8>)> = None;
+    let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
     let total = cfg.to - cfg.from + 1;
     for (idx, f) in (cfg.from..=cfg.to).enumerate() {
         ctx.check()?;
         let stamp = cfg.base.content_stamp(f);
         let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
-        if let Some((prev_stamp, prev_bytes)) = &last
-            && *prev_stamp == stamp
-        {
-            crate::file_cmds::write_file(&file_path.to_string_lossy(), prev_bytes)?;
+        if let Some(prev_bytes) = cache.get(stamp) {
+            crate::file_cmds::write_file(&file_path.to_string_lossy(), &prev_bytes)?;
         } else {
-            let buf = render_playblast_frame(&cfg.base, f, cfg.out_w, cfg.out_h, cfg.use_camera, resample);
+            let buf = render_playblast_frame_with_opts(&cfg.base, f, opts);
             let bytes = encode_frame_bytes(&buf, cfg.out_w, cfg.out_h, seq_fmt, cfg.transparent_bg)?;
             drop(buf);
             unique_rendered += 1;
             crate::file_cmds::write_file(&file_path.to_string_lossy(), &bytes)?;
-            last = Some((stamp, bytes));
+            let byte_len = bytes.len();
+            cache.insert(stamp, Arc::new(bytes), byte_len);
         }
         ctx.progress((idx + 1) as f32 / total.max(1) as f32, "Exporting frames...");
     }
@@ -605,9 +1117,37 @@ fn fallback_dir_for_video_path(raw_path: &str, doc_name: &str) -> PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+fn encode_video_attempt(
+    cfg: &PlayblastJobConfig,
+    ffmpeg_exe: &Path,
+    wav_path: Option<&Path>,
+    fps: (u32, u32),
+    encoder: ResolvedVideoEncoder,
+    ctx: &JobCtx,
+) -> Result<usize> {
     use std::sync::atomic::Ordering;
 
+    let count = cfg.to - cfg.from + 1;
+    let RenderProducer { rx, unique_count, handle: render_handle } =
+        spawn_render_producer(cfg, true, PlayblastFormat::Png, ctx)?;
+    let spec = ffmpeg::native::VideoEncodeSpec {
+        ffmpeg_exe,
+        out_path: Path::new(&cfg.path),
+        wav_path,
+        width: cfg.out_w,
+        height: cfg.out_h,
+        fps_num: fps.0,
+        fps_den: fps.1,
+        encoder,
+        video_preset: cfg.video_preset,
+        total_frames: count,
+    };
+    ffmpeg::native::stream_frames_to_ffmpeg(&spec, rx, render_handle, ctx)?;
+    Ok(unique_count.load(Ordering::Relaxed))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
     let count = cfg.to - cfg.from + 1;
     let (fps_num, fps_den) = rational_fps(cfg.fps);
     let Some(ffmpeg_exe) = resolve_ffmpeg_path(&cfg.configured_ffmpeg) else {
@@ -632,6 +1172,10 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
     };
 
     ctx.check()?;
+    let (mut active_encoder, mut encoder_fallback) =
+        ffmpeg::native::select_video_encoder(&ffmpeg_exe, cfg.encoder, cfg.out_w, cfg.out_h);
+    ctx.check()?;
+
     let temp_wav = if cfg.include_audio && let Some(audio) = cfg.base.audio.as_ref() {
         let tmp = tempfile::Builder::new()
             .prefix("pc-playblast-")
@@ -644,28 +1188,24 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
         None
     };
 
-    let RenderProducer { rx, unique_count, handle: render_handle } = spawn_render_producer(cfg, true, PlayblastFormat::Png, ctx)?;
-    let (preset, crf) = cfg.video_preset.ffmpeg_preset_and_crf();
-    let out_path = Path::new(&cfg.path);
-    let spec = ffmpeg::native::VideoEncodeSpec {
-        ffmpeg_exe: &ffmpeg_exe,
-        out_path,
-        wav_path: temp_wav.as_ref().map(|t| t.path()),
-        width: cfg.out_w,
-        height: cfg.out_h,
-        fps_num,
-        fps_den,
-        preset,
-        crf,
-        total_frames: count,
+    let wav_path = temp_wav.as_ref().map(|t| t.path());
+    let unique_rendered = match encode_video_attempt(cfg, &ffmpeg_exe, wav_path, (fps_num, fps_den), active_encoder, ctx) {
+        Ok(unique) => unique,
+        Err(err) if active_encoder != ResolvedVideoEncoder::Cpu && !matches!(err, EngineError::Cancelled) && !ctx.cancelled() => {
+            let _ = std::fs::remove_file(&cfg.path);
+            active_encoder = ResolvedVideoEncoder::Cpu;
+            encoder_fallback = true;
+            ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
+            encode_video_attempt(cfg, &ffmpeg_exe, wav_path, (fps_num, fps_den), active_encoder, ctx)?
+        }
+        Err(err) => return Err(err),
     };
-    ffmpeg::native::stream_frames_to_ffmpeg(&spec, rx, render_handle, ctx)?;
     drop(temp_wav);
     ctx.progress(1.0, "Export complete");
 
     Ok(json!({
         "frames": count,
-        "uniqueRendered": unique_count.load(Ordering::Relaxed),
+        "uniqueRendered": unique_rendered,
         "width": cfg.out_w,
         "height": cfg.out_h,
         "format": cfg.fmt.ext(),
@@ -673,6 +1213,8 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
         "fallback": false,
         "audioIncluded": cfg.include_audio && cfg.base.audio.is_some(),
         "ffmpegPath": ffmpeg_exe.to_string_lossy(),
+        "encoderUsed": active_encoder.codec_name(),
+        "encoderFallback": encoder_fallback,
     }))
 }
 
@@ -732,6 +1274,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     let fmt = PlayblastFormat::parse(fmt_str).ok_or_else(|| bad(CMD, format!("unsupported playblast `format`: `{fmt_str}`")))?;
     let quality = quality_param(CMD, p)?;
     let video_preset = video_preset_param(CMD, p, quality)?;
+    let encoder = encoder_param(CMD, p)?;
     let use_camera = bool_param(CMD, p, "useCamera", true)?;
     let transparent_bg = bool_param(CMD, p, "transparentBackground", false)?;
     let include_audio = bool_param(CMD, p, "includeAudio", fmt.is_video())?;
@@ -764,6 +1307,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         fmt,
         quality,
         video_preset,
+        encoder,
         from,
         to,
         out_w,
@@ -784,7 +1328,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -1006,6 +1550,7 @@ mod tests {
             fmt: PlayblastFormat::Png,
             quality: PlayblastQuality::Full,
             video_preset: PlayblastVideoPreset::High,
+            encoder: VideoEncoderChoice::Auto,
             from: 0,
             to: 4,
             out_w: 16,
@@ -1086,5 +1631,198 @@ mod tests {
             PlayblastQuality::Fit1080p.resample_quality(PlayblastVideoPreset::Balanced),
             CameraResampleQuality::Bilinear
         );
+    }
+
+    #[test]
+    fn buffer_to_rgb24_matches_reference_for_transparent_semitransparent_and_opaque() {
+        let mut buf = photocraft_compose::Buffer::transparent(Rect::from_size(Size::new(4, 2)));
+        buf.px = vec![
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.2, 0.6, 0.9, 0.5],
+            [0.75, 0.25, 0.1, 0.25],
+            [0.0, 1.0, 0.0, 0.75],
+            [1.0, 1.0, 1.0, 1.0],
+            [0.33, 0.66, 0.99, 0.0],
+            [0.125, 0.875, 0.5, 0.9],
+        ];
+        let ref_rgba = buf.over_background([1.0, 1.0, 1.0]).to_rgba8();
+        let mut ref_rgb = Vec::with_capacity(ref_rgba.pixels.len() / 4 * 3);
+        for &[r, g, b, _] in ref_rgba.pixels.as_chunks::<4>().0 {
+            ref_rgb.extend_from_slice(&[r, g, b]);
+        }
+        assert_eq!(buffer_to_rgb24(&buf), ref_rgb);
+        assert_eq!(buffer_to_rgba8_over_white(&buf), ref_rgba.pixels);
+    }
+
+    #[test]
+    fn frame_dedupe_cache_reuses_non_adjacent_cycle() {
+        let mut cache: FrameDedupeCache<u32> = FrameDedupeCache::new(4, 1024);
+        let sequence = [101u64, 202, 101, 202];
+        let mut unique = 0usize;
+        for &stamp in &sequence {
+            if cache.get(stamp).is_none() {
+                unique += 1;
+                cache.insert(stamp, stamp as u32, 64);
+            }
+        }
+        assert_eq!(unique, 2, "A, B, A, B must reuse non-adjacent entries");
+
+        // End-to-end verification on playblast export with A, B, A, B cel cycle.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 4, "fps": 12.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        s.edit("setup ABAB cycle", |doc, _| {
+            let fmt = photocraft_color::PixelFormat::RGBA8;
+            let layer = doc.layers.last_mut().expect("video layer");
+            let v = layer.video.as_mut().expect("video data");
+            let mut cel_a = photocraft_doc::Cel::blank(fmt);
+            cel_a.surface.fill_rect(Rect::from_xywh(0, 0, 8, 8), &[1.0, 0.0, 0.0, 1.0]);
+            let mut cel_b = photocraft_doc::Cel::blank(fmt);
+            cel_b.surface.fill_rect(Rect::from_xywh(8, 8, 8, 8), &[0.0, 0.0, 1.0, 1.0]);
+            let id_a = v.push_cel(cel_a);
+            let id_b = v.push_cel(cel_b);
+            v.exposure = vec![id_a, id_b, id_a, id_b];
+            v.touch();
+            crate::video_cmds::sync(doc);
+            Ok(())
+        })
+        .unwrap();
+
+        let seq_dir = dir.path().join("abab_png");
+        let r = s
+            .execute(
+                "file.export.playblast",
+                json!({"path": seq_dir.to_string_lossy(), "format": "png", "from": 0, "to": 3}),
+            )
+            .expect("abab png playblast");
+        assert_eq!(r["frames"], 4);
+        assert_eq!(r["uniqueRendered"], 2);
+
+        let gif_path = dir.path().join("abab.gif");
+        let r_gif = s
+            .execute(
+                "file.export.playblast",
+                json!({"path": gif_path.to_string_lossy(), "format": "gif", "from": 0, "to": 3}),
+            )
+            .expect("abab gif playblast");
+        assert_eq!(r_gif["frames"], 4);
+        assert_eq!(r_gif["uniqueRendered"], 2);
+    }
+
+    #[test]
+    fn export_linked_divisor_adapts_to_720p_and_camera_zoom() {
+        let mut doc = Document::new("4k-cam", Size::new(3840, 2160), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(10, 24.0));
+        let mut cam = photocraft_doc::CameraTrack::default();
+        cam.set_key(photocraft_doc::CameraKey { frame: 0, zoom: 1.0, ..Default::default() });
+        cam.set_key(photocraft_doc::CameraKey { frame: 5, zoom: 2.5, ..Default::default() });
+        doc.cameras = Some(photocraft_doc::CameraRig::from_single(cam));
+
+        // 720p from 4K without zoom (effective_scale = 0.333 <= 0.55) -> div = 2.
+        assert_eq!(export_linked_divisor(&doc, 0, 1280, 720, false), 2);
+        assert_eq!(export_linked_divisor(&doc, 0, 1280, 720, true), 2);
+
+        // 720p from 4K with 2.5x camera zoom (effective_scale = 0.833 > 0.55) -> div = 1.
+        assert_eq!(export_linked_divisor(&doc, 5, 1280, 720, true), 1);
+        // With camera disabled, zoom is ignored -> div = 2.
+        assert_eq!(export_linked_divisor(&doc, 5, 1280, 720, false), 2);
+
+        // Quarter scale (effective_scale = 0.25 <= 0.28) -> div = 4.
+        assert_eq!(export_linked_divisor(&doc, 0, 960, 540, false), 4);
+
+        // high_quality rule: High video or Full non-video when div == 1; Fast/Balanced video stay fast.
+        assert!(!export_linked_high_quality(1, PlayblastFormat::Mp4, PlayblastQuality::Full, PlayblastVideoPreset::Fast));
+        assert!(!export_linked_high_quality(1, PlayblastFormat::Mp4, PlayblastQuality::Full, PlayblastVideoPreset::Balanced));
+        assert!(export_linked_high_quality(1, PlayblastFormat::Mp4, PlayblastQuality::Full, PlayblastVideoPreset::High));
+        assert!(!export_linked_high_quality(2, PlayblastFormat::Mp4, PlayblastQuality::Draft720p, PlayblastVideoPreset::High));
+        assert!(export_linked_high_quality(1, PlayblastFormat::Png, PlayblastQuality::Full, PlayblastVideoPreset::Balanced));
+        assert!(!export_linked_high_quality(1, PlayblastFormat::Png, PlayblastQuality::Draft720p, PlayblastVideoPreset::Balanced));
+    }
+
+    #[test]
+    fn frame_dedupe_cache_survives_in_batch_lru_eviction() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
+        s.execute("timeline.create", json!({"duration": 5, "fps": 12.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        s.edit("setup S0, S1, S0, S2, S3 cels", |doc, _| {
+            let fmt = photocraft_color::PixelFormat::RGBA8;
+            let layer = doc.layers.last_mut().expect("video layer");
+            let v = layer.video.as_mut().expect("video data");
+            let mut ids = Vec::new();
+            for i in 0..4u8 {
+                let mut cel = photocraft_doc::Cel::blank(fmt);
+                let c = f32::from(i + 1) * 0.2;
+                cel.surface.fill_rect(Rect::from_xywh(i32::from(i), 0, 2, 2), &[c, 0.1, 0.2, 1.0]);
+                ids.push(v.push_cel(cel));
+            }
+            v.exposure = vec![ids[0], ids[1], ids[0], ids[2], ids[3]];
+            v.touch();
+            crate::video_cmds::sync(doc);
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.active().unwrap().doc;
+        let s0 = doc.content_stamp(0);
+        let s1 = doc.content_stamp(1);
+        let s2 = doc.content_stamp(3);
+        let s3 = doc.content_stamp(4);
+        assert_eq!(doc.content_stamp(2), s0);
+        assert_ne!(s0, s1);
+        assert_ne!(s0, s2);
+        assert_ne!(s0, s3);
+        assert_ne!(s2, s3);
+
+        // Capacity-2 cache initially holds [S0, S1].
+        let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(2, 1024);
+        let v0 = Arc::new(vec![10u8; 4]);
+        let v1 = Arc::new(vec![11u8; 4]);
+        cache.insert(s0, Arc::clone(&v0), 4);
+        cache.insert(s1, Arc::clone(&v1), 4);
+
+        // Batch frames 2..=4 have stamps [S0, S2, S3].
+        let BatchFramePlan { batch_stamps, unique_misses } = collect_batch_stamps(doc, 2, 4, &mut cache);
+        assert_eq!(unique_misses, vec![(3, s2), (4, s3)]);
+
+        // Inserting S2 and S3 evicts both S1 and S0 from the capacity-2 cache.
+        let v2 = Arc::new(vec![12u8; 4]);
+        let v3 = Arc::new(vec![13u8; 4]);
+        let produced = vec![(s2, Arc::clone(&v2)), (s3, Arc::clone(&v3))];
+        for (stamp, payload) in &produced {
+            cache.insert(*stamp, Arc::clone(payload), payload.len());
+        }
+        assert!(cache.get(s0).is_none(), "S0 must have been evicted by S2 and S3");
+
+        // All 3 frames in the batch must still resolve cleanly without any cache miss error.
+        let mut out = Vec::new();
+        for (_, stamp, cached) in batch_stamps {
+            out.push(resolve_batch_payload(stamp, cached, &mut cache, &produced).expect("no cache miss"));
+        }
+        assert_eq!(out, vec![v0, v2, v3]);
+    }
+
+    #[test]
+    fn encoder_param_accepts_valid_and_rejects_hostile() {
+        assert_eq!(encoder_param("t", &json!({})).unwrap(), VideoEncoderChoice::Auto);
+        assert_eq!(encoder_param("t", &json!({"encoder": null})).unwrap(), VideoEncoderChoice::Auto);
+        assert_eq!(encoder_param("t", &json!({"encoder": "auto"})).unwrap(), VideoEncoderChoice::Auto);
+        assert_eq!(encoder_param("t", &json!({"encoder": "cpu"})).unwrap(), VideoEncoderChoice::Cpu);
+        assert_eq!(encoder_param("t", &json!({"encoder": "nvenc"})).unwrap(), VideoEncoderChoice::Nvenc);
+        assert_eq!(encoder_param("t", &json!({"encoder": "AMF"})).unwrap(), VideoEncoderChoice::Amf);
+        assert_eq!(encoder_param("t", &json!({"encoder": "Qsv"})).unwrap(), VideoEncoderChoice::Qsv);
+
+        assert!(matches!(encoder_param("t", &json!({"encoder": "vaapi"})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(encoder_param("t", &json!({"encoder": ""})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(encoder_param("t", &json!({"encoder": 42})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(encoder_param("t", &json!({"encoder": true})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(encoder_param("t", &json!({"encoder": "h264_nvenc"})), Err(EngineError::BadParams { .. })));
+
+        // Out-of-range / NaN alpha pixels stay safe in over_white_rgb_u8.
+        assert_eq!(over_white_rgb_u8([0.5, 0.5, 0.5, f32::NAN]), [255, 255, 255]);
+        assert_eq!(over_white_rgb_u8([0.0, 0.0, 0.0, 2.0]), [0, 0, 0]);
+        assert_eq!(over_white_rgb_u8([0.0, 0.0, 0.0, -1.0]), [255, 255, 255]);
     }
 }

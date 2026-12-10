@@ -44,7 +44,45 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
     ]
 }
 
-fn sample_bicubic_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
+#[derive(Clone, Copy)]
+struct PremulGrid<'a> {
+    rect: Rect,
+    stride: usize,
+    px: &'a [[f32; 4]],
+}
+
+impl PremulGrid<'_> {
+    #[inline]
+    fn read(self, x: i32, y: i32) -> [f32; 4] {
+        if x < self.rect.x0 || x >= self.rect.x1 || y < self.rect.y0 || y >= self.rect.y1 {
+            return [0.0; 4];
+        }
+        let idx = (y - self.rect.y0) as usize * self.stride + (x - self.rect.x0) as usize;
+        self.px.get(idx).copied().unwrap_or([0.0; 4])
+    }
+}
+
+fn precompute_premul(px: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        let mut out = vec![[0.0f32; 4]; px.len()];
+        out.par_chunks_mut(16 * 1024)
+            .zip(px.par_chunks(16 * 1024))
+            .for_each(|(dst, src)| {
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = px_to_premul(s);
+                }
+            });
+        out
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        px.iter().copied().map(px_to_premul).collect()
+    }
+}
+
+fn sample_bicubic_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4] {
     if !sx.is_finite() || !sy.is_finite() {
         return [0.0; 4];
     }
@@ -58,19 +96,17 @@ fn sample_bicubic_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
     let wy = catmull_rom_weights(fy);
 
     let mut acc = [0.0f32; 4];
-    let interior = ix > src.rect.x0 && ix + 2 < src.rect.x1 && iy > src.rect.y0 && iy + 2 < src.rect.y1;
+    let interior = ix > grid.rect.x0 && ix + 2 < grid.rect.x1 && iy > grid.rect.y0 && iy + 2 < grid.rect.y1;
     if interior {
-        let stride = src.rect.width() as usize;
-        let x_start = (ix - 1 - src.rect.x0) as usize;
-        let y_start = (iy - 1 - src.rect.y0) as usize;
+        let x_start = (ix - 1 - grid.rect.x0) as usize;
+        let y_start = (iy - 1 - grid.rect.y0) as usize;
         for (ry, &wy_val) in wy.iter().enumerate() {
-            let row_off = (y_start + ry) * stride + x_start;
-            let Some(row_slice) = src.px.get(row_off..row_off + 4) else {
+            let row_off = (y_start + ry) * grid.stride + x_start;
+            let Some(row_slice) = grid.px.get(row_off..row_off + 4) else {
                 continue;
             };
             let mut row_acc = [0.0f32; 4];
-            for (&px, &wx_val) in row_slice.iter().zip(&wx) {
-                let p = px_to_premul(px);
+            for (&p, &wx_val) in row_slice.iter().zip(&wx) {
                 row_acc[0] += p[0] * wx_val;
                 row_acc[1] += p[1] * wx_val;
                 row_acc[2] += p[2] * wx_val;
@@ -86,7 +122,7 @@ fn sample_bicubic_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
             let sy_i = iy - 1 + ry as i32;
             let mut row_acc = [0.0f32; 4];
             for (rx, &wx_val) in wx.iter().enumerate() {
-                let p = read_premul(src, ix - 1 + rx as i32, sy_i);
+                let p = grid.read(ix - 1 + rx as i32, sy_i);
                 row_acc[0] += p[0] * wx_val;
                 row_acc[1] += p[1] * wx_val;
                 row_acc[2] += p[2] * wx_val;
@@ -100,6 +136,43 @@ fn sample_bicubic_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
     }
     let a = acc[3].clamp(0.0, 1.0);
     [acc[0].clamp(0.0, a), acc[1].clamp(0.0, a), acc[2].clamp(0.0, a), a]
+}
+
+fn sample_bilinear_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4] {
+    if !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let x0 = sx.floor();
+    let y0 = sy.floor();
+    let fx = (sx - x0) as f32;
+    let fy = (sy - y0) as f32;
+    let ix = x0.clamp(f64::from(i32::MIN + 2), f64::from(i32::MAX - 2)) as i32;
+    let iy = y0.clamp(f64::from(i32::MIN + 2), f64::from(i32::MAX - 2)) as i32;
+
+    let (p00, p10, p01, p11) = if ix >= grid.rect.x0 && ix + 1 < grid.rect.x1 && iy >= grid.rect.y0 && iy + 1 < grid.rect.y1 {
+        let off0 = (iy - grid.rect.y0) as usize * grid.stride + (ix - grid.rect.x0) as usize;
+        let off1 = off0 + grid.stride;
+        (
+            grid.px.get(off0).copied().unwrap_or([0.0; 4]),
+            grid.px.get(off0 + 1).copied().unwrap_or([0.0; 4]),
+            grid.px.get(off1).copied().unwrap_or([0.0; 4]),
+            grid.px.get(off1 + 1).copied().unwrap_or([0.0; 4]),
+        )
+    } else {
+        (grid.read(ix, iy), grid.read(ix + 1, iy), grid.read(ix, iy + 1), grid.read(ix + 1, iy + 1))
+    };
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    [
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+        p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+    ]
 }
 
 fn sample_bilinear_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
@@ -163,6 +236,16 @@ fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32
     };
     let inv_samples = 1.0 / affines.len() as f32;
     let ow = out_w as usize;
+    let premul_buf = if quality == CameraResampleQuality::Bicubic || affines.len() > 1 {
+        Some(precompute_premul(&src.px))
+    } else {
+        None
+    };
+    let premul_grid = premul_buf.as_deref().map(|px| PremulGrid {
+        rect: src.rect,
+        stride: src.rect.width() as usize,
+        px,
+    });
 
     let render_row = |oy: usize, row: &mut [[f32; 4]]| {
         let py = oy as f64 + 0.5;
@@ -173,9 +256,10 @@ fn resample_poses(src: &Buffer, doc_size: Size, poses: &[CameraPose], out_w: u32
                 let doc_pt = aff.apply(vp_pt);
                 let sx = src_x0 + doc_pt.x * scale_x - 0.5;
                 let sy = src_y0 + doc_pt.y * scale_y - 0.5;
-                let s = match quality {
-                    CameraResampleQuality::Bilinear => sample_bilinear_premul(src, sx, sy),
-                    CameraResampleQuality::Bicubic => sample_bicubic_premul(src, sx, sy),
+                let s = match (quality, premul_grid) {
+                    (CameraResampleQuality::Bicubic, Some(grid)) => sample_bicubic_premul_grid(grid, sx, sy),
+                    (CameraResampleQuality::Bilinear, Some(grid)) => sample_bilinear_premul_grid(grid, sx, sy),
+                    (_, None) => sample_bilinear_premul(src, sx, sy),
                 };
                 acc[0] += s[0];
                 acc[1] += s[1];
@@ -276,8 +360,8 @@ fn split_scene_and_hud(doc: &Document) -> (Document, Document) {
     (scene, hud)
 }
 
-fn composite_straight_over(dst: &mut Buffer, over: &Buffer) {
-    for (d, s) in dst.px.iter_mut().zip(over.px.iter()) {
+fn composite_straight_over_slice(dst: &mut [[f32; 4]], over: &[[f32; 4]]) {
+    for (d, s) in dst.iter_mut().zip(over.iter()) {
         let sa = clamp_px(s[3]);
         if sa <= 1e-6 {
             continue;
@@ -295,6 +379,25 @@ fn composite_straight_over(dst: &mut Buffer, over: &Buffer) {
             d[c] = (premul * inv_out).clamp(0.0, 1.0);
         }
         d[3] = out_a.clamp(0.0, 1.0);
+    }
+}
+
+fn composite_straight_over(dst: &mut Buffer, over: &Buffer) {
+    let len = dst.px.len().min(over.px.len());
+    let (Some(dst_px), Some(over_px)) = (dst.px.get_mut(..len), over.px.get(..len)) else {
+        return;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        dst_px
+            .par_chunks_mut(16 * 1024)
+            .zip(over_px.par_chunks(16 * 1024))
+            .for_each(|(d, o)| composite_straight_over_slice(d, o));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        composite_straight_over_slice(dst_px, over_px);
     }
 }
 

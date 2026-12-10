@@ -113,6 +113,40 @@ impl PlayblastVideoPresetChoice {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayblastEncoderChoice {
+    #[default]
+    Auto,
+    Cpu,
+    Nvenc,
+    Amf,
+    Qsv,
+}
+
+impl PlayblastEncoderChoice {
+    const ALL: [Self; 5] = [Self::Auto, Self::Cpu, Self::Nvenc, Self::Amf, Self::Qsv];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU if available)",
+            Self::Cpu => "CPU (libx264)",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Amf => "AMD AMF",
+            Self::Qsv => "Intel QSV",
+        }
+    }
+
+    fn api_encoder(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Nvenc => "nvenc",
+            Self::Amf => "amf",
+            Self::Qsv => "qsv",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayblastRangeChoice {
     #[default]
     WorkArea,
@@ -134,6 +168,10 @@ impl PlayblastRangeChoice {
     }
 }
 
+fn default_one_usize() -> usize {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayblastDialogState {
@@ -142,10 +180,11 @@ pub struct PlayblastDialogState {
     pub format: PlayblastFormatChoice,
     pub quality: PlayblastQualityChoice,
     pub video_preset: PlayblastVideoPresetChoice,
+    pub encoder: PlayblastEncoderChoice,
     pub range: PlayblastRangeChoice,
-    #[serde(default, skip)]
+    #[serde(skip, default = "default_one_usize")]
     pub custom_from_1: usize,
-    #[serde(default, skip)]
+    #[serde(skip, default = "default_one_usize")]
     pub custom_to_1: usize,
     pub use_camera: bool,
     pub include_audio: bool,
@@ -163,6 +202,7 @@ impl Default for PlayblastDialogState {
             format: PlayblastFormatChoice::Mp4,
             quality: PlayblastQualityChoice::Original,
             video_preset: PlayblastVideoPresetChoice::Balanced,
+            encoder: PlayblastEncoderChoice::Auto,
             range: PlayblastRangeChoice::WorkArea,
             custom_from_1: 1,
             custom_to_1: 1,
@@ -436,6 +476,30 @@ fn draw_range_selector_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDia
     }
 }
 
+fn draw_video_dropdown_rows(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState) {
+    ui.label(RichText::new(tl!("Video Quality")).color(t.text_dim));
+    craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-video-preset"))
+        .selected_text(tl!(dlg.video_preset.label()))
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            for preset in PlayblastVideoPresetChoice::ALL {
+                ui.selectable_value(&mut dlg.video_preset, preset, tl!(preset.label()));
+            }
+        });
+    ui.end_row();
+
+    ui.label(RichText::new(tl!("Encoder")).color(t.text_dim));
+    craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-encoder"))
+        .selected_text(tl!(dlg.encoder.label()))
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            for enc in PlayblastEncoderChoice::ALL {
+                ui.selectable_value(&mut dlg.encoder, enc, tl!(enc.label()));
+            }
+        });
+    ui.end_row();
+}
+
 fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
     egui::Grid::new(egui::Id::unique("playblast-settings-grid"))
         .num_columns(2)
@@ -464,16 +528,7 @@ fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogSta
             ui.end_row();
 
             if dlg.format.is_video() {
-                ui.label(RichText::new(tl!("Video Quality")).color(t.text_dim));
-                craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-video-preset"))
-                    .selected_text(tl!(dlg.video_preset.label()))
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for preset in PlayblastVideoPresetChoice::ALL {
-                            ui.selectable_value(&mut dlg.video_preset, preset, tl!(preset.label()));
-                        }
-                    });
-                ui.end_row();
+                draw_video_dropdown_rows(ui, t, dlg);
             }
 
             ui.label(RichText::new(tl!("Range")).color(t.text_dim));
@@ -642,6 +697,8 @@ pub fn handle_playblast_result(app: &mut PhotocraftApp, v: &Value) {
             copied: false,
         });
         app.ui.status = format!("FFmpeg not found: exported {frames} PNG frames + WAV to {out_path}");
+    } else if let Some(enc) = v.get("encoderUsed").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        app.ui.status = format!("Exported playblast ({frames} frames, {enc}) to {out_path}");
     } else {
         app.ui.status = format!("Exported playblast ({frames} frames) to {out_path}");
     }
@@ -674,6 +731,7 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
     let fmt = dlg.format.api_format();
     let is_video = dlg.format.is_video();
     let video_preset = dlg.video_preset.api_preset();
+    let encoder = dlg.encoder.api_encoder();
     let from = info.from;
     let to = info.to;
     let use_camera = dlg.use_camera;
@@ -697,6 +755,7 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
         }
         if is_video {
             obj["videoPreset"] = json!(video_preset);
+            obj["encoder"] = json!(encoder);
         }
         if !ffmpeg_path.is_empty() {
             obj["ffmpegPath"] = Value::String(ffmpeg_path);
@@ -905,6 +964,7 @@ mod tests {
             format: PlayblastFormatChoice::Mov,
             quality: PlayblastQualityChoice::Hd1080p,
             video_preset: PlayblastVideoPresetChoice::High,
+            encoder: PlayblastEncoderChoice::Nvenc,
             range: PlayblastRangeChoice::CustomRange,
             custom_from_1: 12,
             custom_to_1: 24,
@@ -919,6 +979,7 @@ mod tests {
         assert_eq!(restored.format, PlayblastFormatChoice::Mov);
         assert_eq!(restored.quality, PlayblastQualityChoice::Hd1080p);
         assert_eq!(restored.video_preset, PlayblastVideoPresetChoice::High);
+        assert_eq!(restored.encoder, PlayblastEncoderChoice::Nvenc);
         assert_eq!(restored.range, PlayblastRangeChoice::CustomRange);
         assert!(!restored.use_camera);
         assert!(!restored.include_audio);
