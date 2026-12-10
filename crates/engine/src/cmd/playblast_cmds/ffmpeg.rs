@@ -1,5 +1,5 @@
 //! FFmpeg discovery, Windows-hardened process spawning (`CREATE_NO_WINDOW`), bounded-channel
-//! raw RGB24 streaming, stderr draining, and clean partial-file teardown on Cancel.
+//! raw NV12 streaming, stderr draining, and clean partial-file teardown on Cancel.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,8 @@ pub enum VideoEncoderChoice {
     Nvenc,
     Amf,
     Qsv,
+    MediaFoundation,
+    VideoToolbox,
 }
 
 impl VideoEncoderChoice {
@@ -23,6 +25,8 @@ impl VideoEncoderChoice {
             "nvenc" => Some(Self::Nvenc),
             "amf" => Some(Self::Amf),
             "qsv" => Some(Self::Qsv),
+            "mf" | "mediafoundation" => Some(Self::MediaFoundation),
+            "videotoolbox" | "vt" => Some(Self::VideoToolbox),
             _ => None,
         }
     }
@@ -34,6 +38,8 @@ pub enum ResolvedVideoEncoder {
     Nvenc,
     Amf,
     Qsv,
+    MediaFoundation,
+    VideoToolbox,
 }
 
 impl ResolvedVideoEncoder {
@@ -43,22 +49,19 @@ impl ResolvedVideoEncoder {
             Self::Nvenc => "h264_nvenc",
             Self::Amf => "h264_amf",
             Self::Qsv => "h264_qsv",
+            Self::MediaFoundation => "h264_mf",
+            Self::VideoToolbox => "h264_videotoolbox",
         }
     }
 }
 
 /// Returns FFmpeg video encoder CLI arguments (after `-i` inputs) for `encoder` and `preset`.
 pub fn ffmpeg_video_encoder_args(encoder: ResolvedVideoEncoder, preset: PlayblastVideoPreset) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "-c:v".into(),
-        encoder.codec_name().into(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
-    ];
+    let mut args: Vec<String> = vec!["-c:v".into(), encoder.codec_name().into()];
     match encoder {
         ResolvedVideoEncoder::Cpu => {
             let (p, crf) = preset.ffmpeg_preset_and_crf();
-            args.extend(["-preset", p, "-crf"].into_iter().map(str::to_string));
+            args.extend(["-pix_fmt", "yuv420p", "-preset", p, "-crf"].into_iter().map(str::to_string));
             args.push(crf.to_string());
         }
         ResolvedVideoEncoder::Nvenc => {
@@ -67,7 +70,7 @@ pub fn ffmpeg_video_encoder_args(encoder: ResolvedVideoEncoder, preset: Playblas
                 PlayblastVideoPreset::Balanced => ("p4", "20"),
                 PlayblastVideoPreset::High => ("p6", "17"),
             };
-            args.extend(["-preset", p, "-rc", "vbr", "-cq", cq, "-b:v", "0"].into_iter().map(str::to_string));
+            args.extend(["-pix_fmt", "nv12", "-preset", p, "-rc", "vbr", "-cq", cq, "-b:v", "0"].into_iter().map(str::to_string));
         }
         ResolvedVideoEncoder::Amf => {
             let (q, qp) = match preset {
@@ -75,7 +78,11 @@ pub fn ffmpeg_video_encoder_args(encoder: ResolvedVideoEncoder, preset: Playblas
                 PlayblastVideoPreset::Balanced => ("balanced", "20"),
                 PlayblastVideoPreset::High => ("quality", "17"),
             };
-            args.extend(["-quality", q, "-rc", "cqp", "-qp_i", qp, "-qp_p", qp].into_iter().map(str::to_string));
+            args.extend(
+                ["-pix_fmt", "nv12", "-quality", q, "-rc", "cqp", "-qp_i", qp, "-qp_p", qp]
+                    .into_iter()
+                    .map(str::to_string),
+            );
         }
         ResolvedVideoEncoder::Qsv => {
             let (p, gq) = match preset {
@@ -83,7 +90,27 @@ pub fn ffmpeg_video_encoder_args(encoder: ResolvedVideoEncoder, preset: Playblas
                 PlayblastVideoPreset::Balanced => ("faster", "20"),
                 PlayblastVideoPreset::High => ("medium", "17"),
             };
-            args.extend(["-preset", p, "-global_quality", gq].into_iter().map(str::to_string));
+            args.extend(["-pix_fmt", "nv12", "-preset", p, "-global_quality", gq].into_iter().map(str::to_string));
+        }
+        ResolvedVideoEncoder::MediaFoundation => {
+            let quality = match preset {
+                PlayblastVideoPreset::Fast => "65",
+                PlayblastVideoPreset::Balanced => "80",
+                PlayblastVideoPreset::High => "92",
+            };
+            args.extend(
+                ["-hw_encoding", "1", "-pix_fmt", "nv12", "-rate_control", "quality", "-quality", quality]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+        ResolvedVideoEncoder::VideoToolbox => {
+            let qv = match preset {
+                PlayblastVideoPreset::Fast => "55",
+                PlayblastVideoPreset::Balanced => "70",
+                PlayblastVideoPreset::High => "85",
+            };
+            args.extend(["-pix_fmt", "nv12", "-q:v", qv].into_iter().map(str::to_string));
         }
     }
     args
@@ -188,19 +215,63 @@ pub(super) mod native {
     use crate::{EngineError, Result};
 
     const MAX_STDERR_BYTES: usize = 8192;
+    const MAX_NOTE_CHARS: usize = 120;
     const PROBE_FRAME_W: u32 = 256;
     const PROBE_FRAME_H: u32 = 256;
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
     const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(15);
-    const HW_CANDIDATES: [ResolvedVideoEncoder; 3] = [
+    const BT709_COLOR_ARGS: [&str; 8] = [
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+    ];
+
+    #[cfg(windows)]
+    const HW_CANDIDATES: &[ResolvedVideoEncoder] = &[
         ResolvedVideoEncoder::Nvenc,
         ResolvedVideoEncoder::Amf,
         ResolvedVideoEncoder::Qsv,
+        ResolvedVideoEncoder::MediaFoundation,
     ];
+    #[cfg(target_os = "macos")]
+    const HW_CANDIDATES: &[ResolvedVideoEncoder] = &[ResolvedVideoEncoder::VideoToolbox];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    const HW_CANDIDATES: &[ResolvedVideoEncoder] = &[ResolvedVideoEncoder::Nvenc, ResolvedVideoEncoder::Qsv];
 
-    static HW_ENCODER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<ResolvedVideoEncoder>>>> = OnceLock::new();
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct ProbeReport {
+        available: Vec<ResolvedVideoEncoder>,
+        failures: Vec<(ResolvedVideoEncoder, String)>,
+    }
 
-    fn hw_encoder_cache() -> &'static Mutex<HashMap<PathBuf, Vec<ResolvedVideoEncoder>>> {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(in crate::cmd::playblast_cmds) struct EncoderSelection {
+        pub encoder: ResolvedVideoEncoder,
+        pub fallback: bool,
+        pub note: Option<String>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProbeWait {
+        Success,
+        Failed,
+        TimedOut,
+    }
+
+    enum ProbeOutcome {
+        Ok,
+        Failed(String),
+        TimedOut,
+    }
+
+    static HW_ENCODER_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProbeReport>>> = OnceLock::new();
+
+    fn hw_encoder_cache() -> &'static Mutex<HashMap<PathBuf, ProbeReport>> {
         HW_ENCODER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -217,7 +288,8 @@ pub(super) mod native {
 
     fn parse_compiled_hw_encoders(stdout: &str) -> Vec<ResolvedVideoEncoder> {
         HW_CANDIDATES
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|enc| {
                 let codec = enc.codec_name();
                 stdout.lines().any(|line| line.split_whitespace().nth(1) == Some(codec))
@@ -241,64 +313,134 @@ pub(super) mod native {
         parse_compiled_hw_encoders(&stdout)
     }
 
-    fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> bool {
+    fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> ProbeWait {
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) => {
+                    return if status.success() { ProbeWait::Success } else { ProbeWait::Failed };
+                }
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return false;
+                        return ProbeWait::TimedOut;
                     }
                     std::thread::sleep(PROBE_POLL_INTERVAL);
                 }
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return ProbeWait::Failed;
                 }
             }
         }
     }
 
-    fn probe_hw_encoder(ffmpeg_exe: &Path, encoder: ResolvedVideoEncoder) -> bool {
+    fn strip_ffmpeg_log_prefix(line: &str) -> &str {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some((_, tail)) = rest.split_once(']')
+        {
+            return tail.trim();
+        }
+        trimmed
+    }
+
+    pub(super) fn summarize_probe_stderr(stderr: &str) -> String {
+        let mut first_clean: Option<&str> = None;
+        for raw in stderr.lines() {
+            let clean = strip_ffmpeg_log_prefix(raw);
+            if clean.is_empty() {
+                continue;
+            }
+            if first_clean.is_none() {
+                first_clean = Some(clean);
+            }
+            let low = clean.to_ascii_lowercase();
+            let is_generic = low.starts_with("error while opening encoder")
+                || low.starts_with("error initializing output")
+                || low.starts_with("conversion failed");
+            if !is_generic {
+                return truncate_chars(clean, MAX_NOTE_CHARS);
+            }
+        }
+        first_clean.map_or_else(|| "encoder probe failed".into(), |s| truncate_chars(s, MAX_NOTE_CHARS))
+    }
+
+    fn truncate_chars(s: &str, max_chars: usize) -> String {
+        let count = s.chars().count();
+        if count <= max_chars {
+            return s.to_string();
+        }
+        let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+
+    fn nv12_frame_byte_len(width: u32, height: u32) -> Option<usize> {
+        let w = usize::try_from(width).ok()?;
+        let h = usize::try_from(height).ok()?;
+        let y_len = w.checked_mul(h)?;
+        let uv_len = (w / 2).checked_mul(h / 2)?.checked_mul(2)?;
+        y_len.checked_add(uv_len)
+    }
+
+    fn build_probe_nv12_black_frame() -> Vec<u8> {
+        let y_len = (PROBE_FRAME_W as usize) * (PROBE_FRAME_H as usize);
+        let uv_len = (PROBE_FRAME_W as usize / 2) * (PROBE_FRAME_H as usize / 2) * 2;
+        let mut frame = vec![16u8; y_len + uv_len];
+        if let Some(uv) = frame.get_mut(y_len..) {
+            uv.fill(128u8);
+        }
+        frame
+    }
+
+    fn probe_hw_encoder(ffmpeg_exe: &Path, encoder: ResolvedVideoEncoder) -> ProbeOutcome {
         let mut cmd = new_ffmpeg_command(ffmpeg_exe);
         cmd.args(["-hide_banner", "-loglevel", "error"])
-            .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
+            .args(["-f", "rawvideo", "-pix_fmt", "nv12"])
             .args(["-video_size", &format!("{PROBE_FRAME_W}x{PROBE_FRAME_H}")])
             .args(["-framerate", "24", "-i", "pipe:0"])
-            .args(["-frames:v", "1", "-c:v", encoder.codec_name(), "-pix_fmt", "yuv420p"])
+            .args(["-frames:v", "1"])
+            .args(ffmpeg_video_encoder_args(encoder, PlayblastVideoPreset::Balanced))
             .args(["-f", "null", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         let Ok(mut child) = cmd.spawn() else {
-            return false;
+            return ProbeOutcome::Failed("failed to spawn ffmpeg".into());
         };
+        let stderr_handle = spawn_stderr_drainer(child.stderr.take());
         let Some(mut stdin) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return false;
+            let _ = stderr_handle.join();
+            return ProbeOutcome::Failed("ffmpeg stdin unavailable".into());
         };
         let writer_handle = std::thread::Builder::new().name("pc-ffmpeg-probe".into()).spawn(move || {
-            let frame = vec![0u8; (PROBE_FRAME_W as usize) * (PROBE_FRAME_H as usize) * 3];
+            let frame = build_probe_nv12_black_frame();
             let _ = stdin.write_all(&frame);
             let _ = stdin.flush();
         });
         let Ok(writer_handle) = writer_handle else {
             let _ = child.kill();
             let _ = child.wait();
-            return false;
+            let _ = stderr_handle.join();
+            return ProbeOutcome::Failed("probe writer thread failed".into());
         };
-        let ok = wait_child_with_timeout(&mut child, PROBE_TIMEOUT);
+        let wait_res = wait_child_with_timeout(&mut child, PROBE_TIMEOUT);
         let _ = writer_handle.join();
-        ok
+        let stderr_text = stderr_handle.join().unwrap_or_default();
+        match wait_res {
+            ProbeWait::Success => ProbeOutcome::Ok,
+            ProbeWait::TimedOut => ProbeOutcome::TimedOut,
+            ProbeWait::Failed => ProbeOutcome::Failed(summarize_probe_stderr(&stderr_text)),
+        }
     }
 
-    fn detect_available_hw_encoders(ffmpeg_exe: &Path) -> Vec<ResolvedVideoEncoder> {
+    fn detect_available_hw_encoders(ffmpeg_exe: &Path) -> ProbeReport {
         let key = ffmpeg_exe.to_path_buf();
         {
             let cache = hw_encoder_cache().lock().unwrap_or_else(PoisonError::into_inner);
@@ -307,21 +449,64 @@ pub(super) mod native {
             }
         }
         let candidates = list_compiled_hw_encoders(ffmpeg_exe);
-        let available: Vec<ResolvedVideoEncoder> = candidates
-            .into_iter()
-            .filter(|&enc| probe_hw_encoder(ffmpeg_exe, enc))
-            .collect();
-        let mut cache = hw_encoder_cache().lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(key, available.clone());
-        available
+        let mut report = ProbeReport::default();
+        let mut any_timed_out = false;
+        for enc in candidates {
+            match probe_hw_encoder(ffmpeg_exe, enc) {
+                ProbeOutcome::Ok => report.available.push(enc),
+                ProbeOutcome::Failed(reason) => report.failures.push((enc, reason)),
+                ProbeOutcome::TimedOut => {
+                    any_timed_out = true;
+                    report.failures.push((enc, "probe timed out".into()));
+                }
+            }
+        }
+        if !(report.available.is_empty() && any_timed_out) {
+            let mut cache = hw_encoder_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            cache.insert(key, report.clone());
+        }
+        report
     }
 
-    fn pick_explicit_hw(available: &[ResolvedVideoEncoder], target: ResolvedVideoEncoder) -> (ResolvedVideoEncoder, bool) {
-        if available.contains(&target) {
-            (target, false)
-        } else {
-            (ResolvedVideoEncoder::Cpu, true)
+    fn is_driver_version_reason(reason: &str) -> bool {
+        let low = reason.to_ascii_lowercase();
+        low.contains("driver") || low.contains("api version") || low.contains("minimum required")
+    }
+
+    pub(super) fn auto_selection_note(
+        chosen: ResolvedVideoEncoder,
+        failures: &[(ResolvedVideoEncoder, String)],
+    ) -> Option<String> {
+        if chosen == ResolvedVideoEncoder::MediaFoundation
+            && let Some((_, reason)) = failures
+                .iter()
+                .find(|(enc, reason)| *enc == ResolvedVideoEncoder::Nvenc && is_driver_version_reason(reason))
+        {
+            return Some(format!("NVENC skipped ({reason}); using Media Foundation"));
         }
+        None
+    }
+
+    fn auto_cpu_fallback_note(failures: &[(ResolvedVideoEncoder, String)]) -> Option<String> {
+        if let Some((enc, reason)) = failures
+            .iter()
+            .find(|(_, reason)| is_driver_version_reason(reason))
+            .or_else(|| failures.first())
+        {
+            return Some(format!("GPU unavailable ({}: {reason}); using CPU", enc.codec_name()));
+        }
+        Some("no GPU encoder available; using CPU".into())
+    }
+
+    fn pick_explicit_hw(report: &ProbeReport, target: ResolvedVideoEncoder) -> EncoderSelection {
+        if report.available.contains(&target) {
+            return EncoderSelection { encoder: target, fallback: false, note: None };
+        }
+        let note = match report.failures.iter().find(|(enc, _)| *enc == target) {
+            Some((_, reason)) => format!("{} unavailable ({reason}); using CPU", target.codec_name()),
+            None => format!("{} not available in FFmpeg; using CPU", target.codec_name()),
+        };
+        EncoderSelection { encoder: ResolvedVideoEncoder::Cpu, fallback: true, note: Some(note) }
     }
 
     pub(in crate::cmd::playblast_cmds) fn select_video_encoder(
@@ -329,23 +514,37 @@ pub(super) mod native {
         requested: VideoEncoderChoice,
         width: u32,
         height: u32,
-    ) -> (ResolvedVideoEncoder, bool) {
+    ) -> EncoderSelection {
         if requested == VideoEncoderChoice::Cpu {
-            return (ResolvedVideoEncoder::Cpu, false);
+            return EncoderSelection { encoder: ResolvedVideoEncoder::Cpu, fallback: false, note: None };
         }
         if !hw_encoder_dimensions_supported(width, height) {
-            return (ResolvedVideoEncoder::Cpu, requested != VideoEncoderChoice::Cpu);
+            return EncoderSelection {
+                encoder: ResolvedVideoEncoder::Cpu,
+                fallback: true,
+                note: Some(format!("{width}x{height} outside GPU limits (160..=4096); using CPU")),
+            };
         }
-        let available = detect_available_hw_encoders(ffmpeg_exe);
+        let report = detect_available_hw_encoders(ffmpeg_exe);
         match requested {
-            VideoEncoderChoice::Cpu => (ResolvedVideoEncoder::Cpu, false),
-            VideoEncoderChoice::Auto => available
-                .first()
-                .copied()
-                .map_or((ResolvedVideoEncoder::Cpu, false), |enc| (enc, false)),
-            VideoEncoderChoice::Nvenc => pick_explicit_hw(&available, ResolvedVideoEncoder::Nvenc),
-            VideoEncoderChoice::Amf => pick_explicit_hw(&available, ResolvedVideoEncoder::Amf),
-            VideoEncoderChoice::Qsv => pick_explicit_hw(&available, ResolvedVideoEncoder::Qsv),
+            VideoEncoderChoice::Cpu => EncoderSelection { encoder: ResolvedVideoEncoder::Cpu, fallback: false, note: None },
+            VideoEncoderChoice::Auto => match report.available.first().copied() {
+                Some(enc) => EncoderSelection {
+                    encoder: enc,
+                    fallback: false,
+                    note: auto_selection_note(enc, &report.failures),
+                },
+                None => EncoderSelection {
+                    encoder: ResolvedVideoEncoder::Cpu,
+                    fallback: !report.failures.is_empty(),
+                    note: auto_cpu_fallback_note(&report.failures),
+                },
+            },
+            VideoEncoderChoice::Nvenc => pick_explicit_hw(&report, ResolvedVideoEncoder::Nvenc),
+            VideoEncoderChoice::Amf => pick_explicit_hw(&report, ResolvedVideoEncoder::Amf),
+            VideoEncoderChoice::Qsv => pick_explicit_hw(&report, ResolvedVideoEncoder::Qsv),
+            VideoEncoderChoice::MediaFoundation => pick_explicit_hw(&report, ResolvedVideoEncoder::MediaFoundation),
+            VideoEncoderChoice::VideoToolbox => pick_explicit_hw(&report, ResolvedVideoEncoder::VideoToolbox),
         }
     }
 
@@ -371,7 +570,8 @@ pub(super) mod native {
         };
         cmd.arg("-y")
             .args(["-f", "rawvideo"])
-            .args(["-pix_fmt", "rgb24"])
+            .args(["-pix_fmt", "nv12"])
+            .args(BT709_COLOR_ARGS)
             .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
             .args(["-framerate", &fps_arg])
             .args(["-i", "pipe:0"]);
@@ -383,7 +583,8 @@ pub(super) mod native {
         if spec.wav_path.is_some() {
             cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
         }
-        cmd.arg(spec.out_path)
+        cmd.args(BT709_COLOR_ARGS)
+            .arg(spec.out_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -480,14 +681,19 @@ pub(super) mod native {
         render_handle: JoinHandle<()>,
         ctx: &JobCtx,
     ) -> Result<()> {
-        let Some(expected_rgb24_len) = (spec.width as usize)
-            .checked_mul(spec.height as usize)
-            .and_then(|px| px.checked_mul(3))
-        else {
+        if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
             drop(rx);
             let _ = render_handle.join();
             return Err(EngineError::Other(format!(
-                "playblast RGB24 frame size overflow for {}x{}",
+                "playblast NV12 requires even dimensions, got {}x{}",
+                spec.width, spec.height
+            )));
+        }
+        let Some(expected_nv12_len) = nv12_frame_byte_len(spec.width, spec.height) else {
+            drop(rx);
+            let _ = render_handle.join();
+            return Err(EngineError::Other(format!(
+                "playblast NV12 frame size overflow for {}x{}",
                 spec.width, spec.height
             )));
         };
@@ -519,11 +725,11 @@ pub(super) mod native {
                     return Err(err);
                 }
             };
-            if bytes.len() != expected_rgb24_len {
+            if bytes.len() != expected_nv12_len {
                 let err_msg = format!(
-                    "playblast RGB24 frame size mismatch: got {} bytes, expected {} ({}x{}x3)",
+                    "playblast NV12 frame size mismatch: got {} bytes, expected {} ({}x{} NV12)",
                     bytes.len(),
-                    expected_rgb24_len,
+                    expected_nv12_len,
                     spec.width,
                     spec.height
                 );
@@ -558,6 +764,8 @@ mod tests {
         assert_eq!(ResolvedVideoEncoder::Nvenc.codec_name(), "h264_nvenc");
         assert_eq!(ResolvedVideoEncoder::Amf.codec_name(), "h264_amf");
         assert_eq!(ResolvedVideoEncoder::Qsv.codec_name(), "h264_qsv");
+        assert_eq!(ResolvedVideoEncoder::MediaFoundation.codec_name(), "h264_mf");
+        assert_eq!(ResolvedVideoEncoder::VideoToolbox.codec_name(), "h264_videotoolbox");
 
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Cpu, PlayblastVideoPreset::Fast),
@@ -574,41 +782,67 @@ mod tests {
 
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Nvenc, PlayblastVideoPreset::Fast),
-            s(&["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-preset", "p2", "-rc", "vbr", "-cq", "24", "-b:v", "0"])
+            s(&["-c:v", "h264_nvenc", "-pix_fmt", "nv12", "-preset", "p2", "-rc", "vbr", "-cq", "24", "-b:v", "0"])
         );
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Nvenc, PlayblastVideoPreset::Balanced),
-            s(&["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0"])
+            s(&["-c:v", "h264_nvenc", "-pix_fmt", "nv12", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0"])
         );
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Nvenc, PlayblastVideoPreset::High),
-            s(&["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-preset", "p6", "-rc", "vbr", "-cq", "17", "-b:v", "0"])
+            s(&["-c:v", "h264_nvenc", "-pix_fmt", "nv12", "-preset", "p6", "-rc", "vbr", "-cq", "17", "-b:v", "0"])
         );
 
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Amf, PlayblastVideoPreset::Fast),
-            s(&["-c:v", "h264_amf", "-pix_fmt", "yuv420p", "-quality", "speed", "-rc", "cqp", "-qp_i", "24", "-qp_p", "24"])
+            s(&["-c:v", "h264_amf", "-pix_fmt", "nv12", "-quality", "speed", "-rc", "cqp", "-qp_i", "24", "-qp_p", "24"])
         );
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Amf, PlayblastVideoPreset::Balanced),
-            s(&["-c:v", "h264_amf", "-pix_fmt", "yuv420p", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"])
+            s(&["-c:v", "h264_amf", "-pix_fmt", "nv12", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"])
         );
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Amf, PlayblastVideoPreset::High),
-            s(&["-c:v", "h264_amf", "-pix_fmt", "yuv420p", "-quality", "quality", "-rc", "cqp", "-qp_i", "17", "-qp_p", "17"])
+            s(&["-c:v", "h264_amf", "-pix_fmt", "nv12", "-quality", "quality", "-rc", "cqp", "-qp_i", "17", "-qp_p", "17"])
         );
 
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Qsv, PlayblastVideoPreset::Fast),
-            s(&["-c:v", "h264_qsv", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-global_quality", "24"])
+            s(&["-c:v", "h264_qsv", "-pix_fmt", "nv12", "-preset", "veryfast", "-global_quality", "24"])
         );
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Qsv, PlayblastVideoPreset::Balanced),
-            s(&["-c:v", "h264_qsv", "-pix_fmt", "yuv420p", "-preset", "faster", "-global_quality", "20"])
+            s(&["-c:v", "h264_qsv", "-pix_fmt", "nv12", "-preset", "faster", "-global_quality", "20"])
         );
         assert_eq!(
             ffmpeg_video_encoder_args(ResolvedVideoEncoder::Qsv, PlayblastVideoPreset::High),
-            s(&["-c:v", "h264_qsv", "-pix_fmt", "yuv420p", "-preset", "medium", "-global_quality", "17"])
+            s(&["-c:v", "h264_qsv", "-pix_fmt", "nv12", "-preset", "medium", "-global_quality", "17"])
+        );
+
+        assert_eq!(
+            ffmpeg_video_encoder_args(ResolvedVideoEncoder::MediaFoundation, PlayblastVideoPreset::Fast),
+            s(&["-c:v", "h264_mf", "-hw_encoding", "1", "-pix_fmt", "nv12", "-rate_control", "quality", "-quality", "65"])
+        );
+        assert_eq!(
+            ffmpeg_video_encoder_args(ResolvedVideoEncoder::MediaFoundation, PlayblastVideoPreset::Balanced),
+            s(&["-c:v", "h264_mf", "-hw_encoding", "1", "-pix_fmt", "nv12", "-rate_control", "quality", "-quality", "80"])
+        );
+        assert_eq!(
+            ffmpeg_video_encoder_args(ResolvedVideoEncoder::MediaFoundation, PlayblastVideoPreset::High),
+            s(&["-c:v", "h264_mf", "-hw_encoding", "1", "-pix_fmt", "nv12", "-rate_control", "quality", "-quality", "92"])
+        );
+
+        assert_eq!(
+            ffmpeg_video_encoder_args(ResolvedVideoEncoder::VideoToolbox, PlayblastVideoPreset::Fast),
+            s(&["-c:v", "h264_videotoolbox", "-pix_fmt", "nv12", "-q:v", "55"])
+        );
+        assert_eq!(
+            ffmpeg_video_encoder_args(ResolvedVideoEncoder::VideoToolbox, PlayblastVideoPreset::Balanced),
+            s(&["-c:v", "h264_videotoolbox", "-pix_fmt", "nv12", "-q:v", "70"])
+        );
+        assert_eq!(
+            ffmpeg_video_encoder_args(ResolvedVideoEncoder::VideoToolbox, PlayblastVideoPreset::High),
+            s(&["-c:v", "h264_videotoolbox", "-pix_fmt", "nv12", "-q:v", "85"])
         );
     }
 
@@ -627,10 +861,30 @@ mod tests {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let bogus = Path::new("nonexistent-ffmpeg-binary");
-            assert_eq!(native::select_video_encoder(bogus, VideoEncoderChoice::Cpu, 1920, 1080), (ResolvedVideoEncoder::Cpu, false));
-            assert_eq!(native::select_video_encoder(bogus, VideoEncoderChoice::Cpu, 18, 16), (ResolvedVideoEncoder::Cpu, false));
-            assert_eq!(native::select_video_encoder(bogus, VideoEncoderChoice::Auto, 18, 16), (ResolvedVideoEncoder::Cpu, true));
-            assert_eq!(native::select_video_encoder(bogus, VideoEncoderChoice::Nvenc, 8192, 4320), (ResolvedVideoEncoder::Cpu, true));
+            let cpu_ok = native::select_video_encoder(bogus, VideoEncoderChoice::Cpu, 1920, 1080);
+            assert_eq!((cpu_ok.encoder, cpu_ok.fallback, cpu_ok.note), (ResolvedVideoEncoder::Cpu, false, None));
+
+            let cpu_small = native::select_video_encoder(bogus, VideoEncoderChoice::Cpu, 18, 16);
+            assert_eq!((cpu_small.encoder, cpu_small.fallback, cpu_small.note), (ResolvedVideoEncoder::Cpu, false, None));
+
+            let auto_small = native::select_video_encoder(bogus, VideoEncoderChoice::Auto, 18, 16);
+            assert_eq!((auto_small.encoder, auto_small.fallback), (ResolvedVideoEncoder::Cpu, true));
+            assert!(auto_small.note.is_some());
+
+            let nvenc_8k = native::select_video_encoder(bogus, VideoEncoderChoice::Nvenc, 8192, 4320);
+            assert_eq!((nvenc_8k.encoder, nvenc_8k.fallback), (ResolvedVideoEncoder::Cpu, true));
+            assert!(nvenc_8k.note.is_some());
+
+            let reason = native::summarize_probe_stderr(
+                "[h264_nvenc @ 0x123] Driver does not support the required nvenc API version. Required: 12.2 Found: 12.1\n\
+                 [vost#0:0/h264_nvenc @ 0x456] Error while opening encoder",
+            );
+            assert!(reason.contains("Driver does not support"));
+            let mf_note = native::auto_selection_note(
+                ResolvedVideoEncoder::MediaFoundation,
+                &[(ResolvedVideoEncoder::Nvenc, reason)],
+            );
+            assert!(mf_note.as_deref().is_some_and(|n| n.contains("Media Foundation")));
         }
     }
 }

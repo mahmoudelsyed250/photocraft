@@ -5,7 +5,7 @@
 //!   with Bilinear (`Draft 720p`) and Bicubic (`Full Resolution`) resampling
 //! - Streaming `f32` stereo audio mixdown with headroom, soft limiter, constant-power pan, and
 //!   zero-drift cumulative sample timing for fractional FPS (`23.976`, `29.97`, `59.94`)
-//! - Windows-hardened `ffmpeg` muxing (`CREATE_NO_WINDOW`, even dimensions for `yuv420p`) with
+//! - Windows-hardened `ffmpeg` muxing (`CREATE_NO_WINDOW`, even dimensions for `nv12`/`yuv420p`) with
 //!   clean `PNG Sequence + WAV` fallback when `ffmpeg` is absent, and partial-file cleanup on Cancel.
 
 mod audio_mix;
@@ -32,6 +32,7 @@ pub use ffmpeg::{
 };
 
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
+const MAX_STATIC_FLATTEN_AREA: u64 = 64_000_000;
 #[cfg(not(target_arch = "wasm32"))]
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 const DEDUPE_MAX_ENTRIES: usize = 24;
@@ -262,6 +263,257 @@ fn hide_background_layer(doc: &mut Document) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IgnoreCameraState {
+    Unset,
+    Uniform(bool),
+    Mixed,
+}
+
+#[derive(Clone, Copy)]
+struct UnitSummary {
+    is_static: bool,
+    has_artboard: bool,
+    has_knockout: bool,
+    ignore_camera: IgnoreCameraState,
+    upper_flattenable: bool,
+    depth_exceeded: bool,
+}
+
+impl UnitSummary {
+    fn new() -> Self {
+        Self {
+            is_static: true,
+            has_artboard: false,
+            has_knockout: false,
+            ignore_camera: IgnoreCameraState::Unset,
+            upper_flattenable: true,
+            depth_exceeded: false,
+        }
+    }
+
+    fn record_ignore_camera(&mut self, value: bool) {
+        self.ignore_camera = match self.ignore_camera {
+            IgnoreCameraState::Unset => IgnoreCameraState::Uniform(value),
+            IgnoreCameraState::Uniform(prev) if prev == value => IgnoreCameraState::Uniform(prev),
+            _ => IgnoreCameraState::Mixed,
+        };
+    }
+
+    fn uniform_ignore_camera(&self) -> Option<bool> {
+        match self.ignore_camera {
+            IgnoreCameraState::Uniform(v) => Some(v),
+            IgnoreCameraState::Unset | IgnoreCameraState::Mixed => None,
+        }
+    }
+
+    fn is_bottom_candidate(&self) -> bool {
+        self.is_static
+            && !self.has_artboard
+            && !self.has_knockout
+            && !self.depth_exceeded
+            && self.uniform_ignore_camera() == Some(false)
+    }
+
+    fn upper_candidate_ignore_camera(&self) -> Option<bool> {
+        if self.is_static && !self.has_artboard && !self.has_knockout && !self.depth_exceeded && self.upper_flattenable {
+            self.uniform_ignore_camera()
+        } else {
+            None
+        }
+    }
+}
+
+fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut UnitSummary) {
+    use photocraft_doc::{AdvancedBlending, BlendIf, BlendMode, Knockout, LayerContent, MAX_GROUP_DEPTH};
+
+    if depth > MAX_GROUP_DEPTH {
+        acc.depth_exceeded = true;
+        acc.is_static = false;
+        acc.upper_flattenable = false;
+        return;
+    }
+    if layer.video.is_some() {
+        acc.is_static = false;
+    }
+    if layer.advanced.knockout != Knockout::None {
+        acc.has_knockout = true;
+    }
+    acc.record_ignore_camera(layer.ignore_camera);
+
+    let layer_upper_ok = layer.blend == BlendMode::Normal
+        && !matches!(layer.content, LayerContent::Adjustment(_))
+        && layer.excluded_channels == 0
+        && layer.blend_if == BlendIf::default()
+        && layer.advanced == AdvancedBlending::default();
+    if !layer_upper_ok {
+        acc.upper_flattenable = false;
+    }
+
+    if let LayerContent::Group(g) = &layer.content {
+        if g.artboard.is_some() {
+            acc.has_artboard = true;
+        }
+        for child in &g.children {
+            inspect_layer_tree(child, depth + 1, acc);
+        }
+    }
+}
+
+fn partition_visible_clipping_units(layers: &[photocraft_doc::Layer]) -> Vec<(std::ops::Range<usize>, UnitSummary)> {
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < layers.len() {
+        let mut end = i + 1;
+        while end < layers.len() && layers.get(end).is_some_and(|l| l.clipped) {
+            end += 1;
+        }
+        if layers.get(i).is_some_and(|l| l.visible) {
+            let mut summary = UnitSummary::new();
+            if let Some(slice) = layers.get(i..end) {
+                for l in slice {
+                    inspect_layer_tree(l, 0, &mut summary);
+                }
+            }
+            units.push((i..end, summary));
+        }
+        i = end;
+    }
+    units
+}
+
+enum SpanAction {
+    Keep(std::ops::Range<usize>),
+    Flatten {
+        unit_start: usize,
+        unit_end: usize,
+        ignore_camera: bool,
+        is_bottom: bool,
+    },
+}
+
+fn plan_static_spans(units: &[(std::ops::Range<usize>, UnitSummary)]) -> (Vec<SpanAction>, bool) {
+    let mut plan = Vec::with_capacity(units.len());
+    let mut i = 0;
+    let mut emitted_any = false;
+    let mut any_flattened = false;
+
+    while i < units.len() {
+        if !emitted_any {
+            let mut end = i;
+            while end < units.len() && units.get(end).is_some_and(|u| u.1.is_bottom_candidate()) {
+                end += 1;
+            }
+            let above_has_knockout = units.get(end..).is_some_and(|rest| rest.iter().any(|u| u.1.has_knockout));
+            if end - i >= 2 && !above_has_knockout {
+                plan.push(SpanAction::Flatten { unit_start: i, unit_end: end, ignore_camera: false, is_bottom: true });
+                any_flattened = true;
+                emitted_any = true;
+                i = end;
+                continue;
+            }
+        } else if let Some(ic) = units.get(i).and_then(|u| u.1.upper_candidate_ignore_camera()) {
+            let mut end = i + 1;
+            while end < units.len() && units.get(end).and_then(|u| u.1.upper_candidate_ignore_camera()) == Some(ic) {
+                end += 1;
+            }
+            if end - i >= 2 {
+                plan.push(SpanAction::Flatten { unit_start: i, unit_end: end, ignore_camera: ic, is_bottom: false });
+                any_flattened = true;
+                i = end;
+                continue;
+            }
+        }
+
+        if let Some((range, _)) = units.get(i) {
+            plan.push(SpanAction::Keep(range.clone()));
+            emitted_any = true;
+        }
+        i += 1;
+    }
+    (plan, any_flattened)
+}
+
+fn flatten_span_layers(
+    doc: &Document,
+    span_layers: Vec<photocraft_doc::Layer>,
+    name: &str,
+    ignore_camera: bool,
+) -> photocraft_doc::Layer {
+    let fmt = doc.pixel_format();
+    let mut sub_doc = Document::new("__playblast_span", doc.size, doc.mode, doc.depth);
+    sub_doc.icc_profile = doc.icc_profile.clone();
+    sub_doc.global_light = doc.global_light;
+    sub_doc.patterns = doc.patterns.clone();
+    sub_doc.layers = span_layers;
+
+    let surf = photocraft_compose::flatten_to_surface(&sub_doc, fmt, None);
+    let mut flat = photocraft_doc::Layer::raster(name, fmt);
+    flat.content = photocraft_doc::LayerContent::Raster(surf);
+    flat.ignore_camera = ignore_camera;
+    flat
+}
+
+/// Pre-flattens eligible contiguous static layer spans on an export snapshot once before rendering.
+fn flatten_static_spans_for_export(doc: &mut Document) {
+    if doc.mode != photocraft_doc::ColorMode::Rgb
+        || !doc.channels.is_empty()
+        || doc.size.area() > MAX_STATIC_FLATTEN_AREA
+        || doc.layers.len() < 2
+    {
+        return;
+    }
+    let units = partition_visible_clipping_units(&doc.layers);
+    let (plan, any_flattened) = plan_static_spans(&units);
+    if !any_flattened {
+        return;
+    }
+
+    let mut slots: Vec<Option<photocraft_doc::Layer>> = std::mem::take(&mut doc.layers).into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(plan.len());
+    for action in plan {
+        match action {
+            SpanAction::Keep(range) => {
+                for idx in range {
+                    if let Some(layer) = slots.get_mut(idx).and_then(Option::take) {
+                        out.push(layer);
+                    }
+                }
+            }
+            SpanAction::Flatten { unit_start, unit_end, ignore_camera, is_bottom } => {
+                let mut span_layers = Vec::new();
+                if let Some(slice) = units.get(unit_start..unit_end) {
+                    for (range, _) in slice {
+                        for idx in range.clone() {
+                            if let Some(layer) = slots.get_mut(idx).and_then(Option::take) {
+                                span_layers.push(layer);
+                            }
+                        }
+                    }
+                }
+                let name = if is_bottom { "__playblast_static_bg" } else { "__playblast_static_fg" };
+                out.push(flatten_span_layers(doc, span_layers, name, ignore_camera));
+            }
+        }
+    }
+    doc.layers = out;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn playblast_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+        let threads = if avail >= 8 { avail - 2 } else { avail.saturating_sub(1).max(1) };
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("pc-playblast-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 /// Matches a rendered buffer's dimensions exactly to `(out_w, out_h)` via edge-replicate padding.
 fn fit_buffer_to_dimensions(buf: photocraft_compose::Buffer, out_w: u32, out_h: u32) -> photocraft_compose::Buffer {
     let target_w = out_w.max(1);
@@ -450,6 +702,117 @@ fn write_rgba8_over_white_slice(out: &mut [[u8; 4]], src: &[[f32; 4]]) {
         let [r, g, b] = over_white_rgb_u8(p);
         *dst = [r, g, b, 255];
     }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn over_white_rgb_f32(p: [f32; 4]) -> [f32; 3] {
+    let a = clamp01(p[3]);
+    let inv_a = 1.0 - a;
+    [
+        clamp01(p[0]) * a + inv_a,
+        clamp01(p[1]) * a + inv_a,
+        clamp01(p[2]) * a + inv_a,
+    ]
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn rgb_to_y_bt709(r: f32, g: f32, b: f32) -> u8 {
+    (16.0 + 46.559 * r + 156.629 * g + 15.812 * b + 0.5).clamp(16.0, 235.0) as u8
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn rgb_to_uv_bt709(r: f32, g: f32, b: f32) -> [u8; 2] {
+    let u = (128.0 - 25.664 * r - 86.336 * g + 112.0 * b + 0.5).clamp(16.0, 240.0) as u8;
+    let v = (128.0 + 112.0 * r - 101.730 * g - 10.270 * b + 0.5).clamp(16.0, 240.0) as u8;
+    [u, v]
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn write_nv12_row_pair(y_pair: &mut [u8], uv_row: &mut [u8], src_pair: &[[f32; 4]], w: usize) {
+    let Some((y_top, y_bot)) = y_pair.split_at_mut_checked(w) else {
+        return;
+    };
+    let Some((src_top, src_bot)) = src_pair.split_at_checked(w) else {
+        return;
+    };
+    for ((((yt, yb), uv), st), sb) in y_top
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(y_bot.as_chunks_mut::<2>().0)
+        .zip(uv_row.as_chunks_mut::<2>().0)
+        .zip(src_top.as_chunks::<2>().0)
+        .zip(src_bot.as_chunks::<2>().0)
+    {
+        let p00 = over_white_rgb_f32(st[0]);
+        let p01 = over_white_rgb_f32(st[1]);
+        let p10 = over_white_rgb_f32(sb[0]);
+        let p11 = over_white_rgb_f32(sb[1]);
+        yt[0] = rgb_to_y_bt709(p00[0], p00[1], p00[2]);
+        yt[1] = rgb_to_y_bt709(p01[0], p01[1], p01[2]);
+        yb[0] = rgb_to_y_bt709(p10[0], p10[1], p10[2]);
+        yb[1] = rgb_to_y_bt709(p11[0], p11[1], p11[2]);
+        let r_avg = 0.25 * (p00[0] + p01[0] + p10[0] + p11[0]);
+        let g_avg = 0.25 * (p00[1] + p01[1] + p10[1] + p11[1]);
+        let b_avg = 0.25 * (p00[2] + p01[2] + p10[2] + p11[2]);
+        *uv = rgb_to_uv_bt709(r_avg, g_avg, b_avg);
+    }
+}
+
+/// Converts a composited linear/sRGB float buffer (even `width`, `height`) directly into BT.709
+/// limited-range NV12 bytes (`Y` plane `[16..=235]` followed by interleaved `UV` plane `[16..=240]`),
+/// composited over opaque white without any intermediate allocations.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn buffer_to_nv12(buf: &photocraft_compose::Buffer, width: u32, height: u32) -> Vec<u8> {
+    let w = (width as usize) & !1;
+    let h = (height as usize) & !1;
+    let y_len = w.saturating_mul(h);
+    let uv_len = (w / 2).saturating_mul(h / 2).saturating_mul(2);
+    let mut out = vec![0u8; y_len.saturating_add(uv_len)];
+    if w == 0 || h == 0 || buf.px.len() < y_len {
+        if let Some((y_plane, uv_plane)) = out.split_at_mut_checked(y_len) {
+            y_plane.fill(16);
+            uv_plane.fill(128);
+        }
+        return out;
+    }
+    let Some((y_plane, uv_plane)) = out.split_at_mut_checked(y_len) else {
+        return out;
+    };
+    let Some(src_px) = buf.px.get(..y_len) else {
+        return out;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        y_plane
+            .par_chunks_exact_mut(2 * w)
+            .zip(uv_plane.par_chunks_exact_mut(w))
+            .zip(src_px.par_chunks_exact(2 * w))
+            .for_each(|((y_pair, uv_row), src_pair)| {
+                write_nv12_row_pair(y_pair, uv_row, src_pair, w);
+            });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for ((y_pair, uv_row), src_pair) in y_plane
+            .chunks_exact_mut(2 * w)
+            .zip(uv_plane.chunks_exact_mut(w))
+            .zip(src_px.chunks_exact(2 * w))
+        {
+            write_nv12_row_pair(y_pair, uv_row, src_pair, w);
+        }
+    }
+    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -755,6 +1118,14 @@ struct PlayblastJobConfig {
 }
 
 fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pool) = playblast_pool() {
+        return pool.install(|| export_playblast_gif_inner(cfg, ctx));
+    }
+    export_playblast_gif_inner(cfg, ctx)
+}
+
+fn export_playblast_gif_inner(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
     crate::video_cmds::check_gif_frame_limits(u64::from(cfg.out_w), u64::from(cfg.out_h)).map_err(EngineError::Other)?;
     let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
     let total = cfg.to - cfg.from + 1;
@@ -811,14 +1182,14 @@ struct RenderProducer {
 #[derive(Clone, Copy)]
 struct ProducerSpec {
     opts: FrameRenderOpts,
-    as_rgb24: bool,
+    as_video_nv12: bool,
     seq_fmt: PlayblastFormat,
     transparent_bg: bool,
     has_linked: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn produce_rgb24_batch(
+fn produce_video_frame_batch(
     base: &Document,
     misses: &[(usize, u64)],
     spec: ProducerSpec,
@@ -830,9 +1201,9 @@ fn produce_rgb24_batch(
         ctx.check()?;
         let buf = compose_playblast_frame(base, resolved.doc(), f, spec.opts);
         drop(resolved);
-        let rgb = buffer_to_rgb24(&buf);
+        let nv12 = buffer_to_nv12(&buf, spec.opts.out_w, spec.opts.out_h);
         drop(buf);
-        out.push((stamp, Arc::new(rgb)));
+        out.push((stamp, Arc::new(nv12)));
     }
     Ok(out)
 }
@@ -878,8 +1249,8 @@ fn produce_and_cache_batch(
     if unique_misses.is_empty() {
         return Ok(Vec::new());
     }
-    let items = if spec.as_rgb24 {
-        produce_rgb24_batch(base, unique_misses, spec, rctx)?
+    let items = if spec.as_video_nv12 {
+        produce_video_frame_batch(base, unique_misses, spec, rctx)?
     } else {
         produce_image_batch(base, unique_misses, spec, rctx)?
     };
@@ -958,7 +1329,7 @@ fn run_render_producer_loop(
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_render_producer(
     cfg: &PlayblastJobConfig,
-    as_rgb24: bool,
+    as_video_nv12: bool,
     seq_fmt: PlayblastFormat,
     ctx: &JobCtx,
 ) -> Result<RenderProducer> {
@@ -971,7 +1342,7 @@ fn spawn_render_producer(
     let to = cfg.to;
     let spec = ProducerSpec {
         opts: FrameRenderOpts::from_cfg(cfg),
-        as_rgb24,
+        as_video_nv12,
         seq_fmt,
         transparent_bg: cfg.transparent_bg,
         has_linked: crate::video_cmds::doc_has_linked_video(&base),
@@ -981,7 +1352,11 @@ fn spawn_render_producer(
     let handle = std::thread::Builder::new()
         .name("pc-playblast-render".into())
         .spawn(move || {
-            run_render_producer_loop(&base, from, to, spec, &tx, &unique_ref, &rctx);
+            if let Some(pool) = playblast_pool() {
+                pool.install(|| run_render_producer_loop(&base, from, to, spec, &tx, &unique_ref, &rctx));
+            } else {
+                run_render_producer_loop(&base, from, to, spec, &tx, &unique_ref, &rctx);
+            }
         })
         .map_err(|e| EngineError::Other(format!("failed to start playblast render thread: {e}")))?;
     Ok(RenderProducer { rx, unique_count, handle })
@@ -1172,8 +1547,10 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
     };
 
     ctx.check()?;
-    let (mut active_encoder, mut encoder_fallback) =
-        ffmpeg::native::select_video_encoder(&ffmpeg_exe, cfg.encoder, cfg.out_w, cfg.out_h);
+    let selection = ffmpeg::native::select_video_encoder(&ffmpeg_exe, cfg.encoder, cfg.out_w, cfg.out_h);
+    let mut active_encoder = selection.encoder;
+    let mut encoder_fallback = selection.fallback;
+    let mut encoder_note = selection.note;
     ctx.check()?;
 
     let temp_wav = if cfg.include_audio && let Some(audio) = cfg.base.audio.as_ref() {
@@ -1193,8 +1570,10 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
         Ok(unique) => unique,
         Err(err) if active_encoder != ResolvedVideoEncoder::Cpu && !matches!(err, EngineError::Cancelled) && !ctx.cancelled() => {
             let _ = std::fs::remove_file(&cfg.path);
+            let failed_codec = active_encoder.codec_name();
             active_encoder = ResolvedVideoEncoder::Cpu;
             encoder_fallback = true;
+            encoder_note = Some(format!("{failed_codec} failed at runtime; using CPU"));
             ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
             encode_video_attempt(cfg, &ffmpeg_exe, wav_path, (fps_num, fps_den), active_encoder, ctx)?
         }
@@ -1203,7 +1582,7 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
     drop(temp_wav);
     ctx.progress(1.0, "Export complete");
 
-    Ok(json!({
+    let mut out = json!({
         "frames": count,
         "uniqueRendered": unique_rendered,
         "width": cfg.out_w,
@@ -1215,10 +1594,24 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
         "ffmpegPath": ffmpeg_exe.to_string_lossy(),
         "encoderUsed": active_encoder.codec_name(),
         "encoderFallback": encoder_fallback,
-    }))
+    });
+    if let Some(note) = encoder_note.filter(|s| !s.is_empty()) {
+        out["encoderNote"] = Value::String(note);
+    }
+    Ok(out)
 }
 
-fn execute_playblast(cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+    ctx.check()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pool) = playblast_pool() {
+        pool.install(|| flatten_static_spans_for_export(&mut cfg.base));
+    } else {
+        flatten_static_spans_for_export(&mut cfg.base);
+    }
+    #[cfg(target_arch = "wasm32")]
+    flatten_static_spans_for_export(&mut cfg.base);
+
     let count = cfg.to - cfg.from + 1;
     if cfg.fmt == PlayblastFormat::Gif {
         let unique_rendered = export_playblast_gif(&cfg, ctx)?;
@@ -1328,7 +1721,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?, encoderNote?}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -1813,6 +2206,10 @@ mod tests {
         assert_eq!(encoder_param("t", &json!({"encoder": "nvenc"})).unwrap(), VideoEncoderChoice::Nvenc);
         assert_eq!(encoder_param("t", &json!({"encoder": "AMF"})).unwrap(), VideoEncoderChoice::Amf);
         assert_eq!(encoder_param("t", &json!({"encoder": "Qsv"})).unwrap(), VideoEncoderChoice::Qsv);
+        assert_eq!(encoder_param("t", &json!({"encoder": "mf"})).unwrap(), VideoEncoderChoice::MediaFoundation);
+        assert_eq!(encoder_param("t", &json!({"encoder": "MediaFoundation"})).unwrap(), VideoEncoderChoice::MediaFoundation);
+        assert_eq!(encoder_param("t", &json!({"encoder": "videotoolbox"})).unwrap(), VideoEncoderChoice::VideoToolbox);
+        assert_eq!(encoder_param("t", &json!({"encoder": "VT"})).unwrap(), VideoEncoderChoice::VideoToolbox);
 
         assert!(matches!(encoder_param("t", &json!({"encoder": "vaapi"})), Err(EngineError::BadParams { .. })));
         assert!(matches!(encoder_param("t", &json!({"encoder": ""})), Err(EngineError::BadParams { .. })));
@@ -1824,5 +2221,127 @@ mod tests {
         assert_eq!(over_white_rgb_u8([0.5, 0.5, 0.5, f32::NAN]), [255, 255, 255]);
         assert_eq!(over_white_rgb_u8([0.0, 0.0, 0.0, 2.0]), [0, 0, 0]);
         assert_eq!(over_white_rgb_u8([0.0, 0.0, 0.0, -1.0]), [255, 255, 255]);
+    }
+
+    #[test]
+    fn buffer_to_nv12_matches_bt709_limited_range_and_exact_size() {
+        // 10x2 buffer = five 2x2 uniform blocks: Black, White, Transparent, Pure Red, Pure Blue.
+        let w = 10u32;
+        let h = 2u32;
+        let blocks: [[f32; 4]; 5] = [
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [0.2, 0.4, 0.8, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let mut buf = photocraft_compose::Buffer::transparent(Rect::from_size(Size::new(w, h)));
+        for y in 0..2usize {
+            for (bi, &px) in blocks.iter().enumerate() {
+                buf.px[y * (w as usize) + bi * 2] = px;
+                buf.px[y * (w as usize) + bi * 2 + 1] = px;
+            }
+        }
+
+        let nv12 = buffer_to_nv12(&buf, w, h);
+        let y_len = (w as usize) * (h as usize);
+        let uv_len = (w as usize / 2) * (h as usize / 2) * 2;
+        assert_eq!(nv12.len(), y_len + uv_len);
+        assert_eq!(nv12.len(), (w as usize) * (h as usize) * 3 / 2);
+
+        let y_plane = &nv12[..y_len];
+        let uv_plane = &nv12[y_len..];
+
+        // Expected (Y, U, V) in BT.709 limited range:
+        let expected: [(u8, u8, u8); 5] = [
+            (16, 128, 128),  // Black
+            (235, 128, 128), // White
+            (235, 128, 128), // Transparent over white
+            (63, 102, 240),  // Pure red
+            (32, 240, 118),  // Pure blue
+        ];
+        for (bi, &(ey, eu, ev)) in expected.iter().enumerate() {
+            for row in 0..2usize {
+                assert_eq!(y_plane[row * (w as usize) + bi * 2], ey);
+                assert_eq!(y_plane[row * (w as usize) + bi * 2 + 1], ey);
+            }
+            assert_eq!(uv_plane[bi * 2], eu);
+            assert_eq!(uv_plane[bi * 2 + 1], ev);
+        }
+    }
+
+    #[test]
+    fn flatten_static_spans_preserves_pixels_and_respects_adjustments_and_clipping() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{Adjustment, BlendMode, Layer, LayerContent, Surface, VideoData};
+
+        let size = Size::new(16, 16);
+        let fmt = PixelFormat::RGBA8;
+
+        // (a) 3 static background layers beneath a video layer collapse to 1 static bg + 1 video,
+        // producing bit-exact composited pixels.
+        let mut doc = Document::new("static-bg", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+        let mut bg1 = Layer::raster("bg1", fmt);
+        bg1.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 16, 16), &[0.9, 0.85, 0.8, 1.0]);
+        let mut bg2 = Layer::raster("bg2", fmt);
+        bg2.surface_mut().unwrap().fill_rect(Rect::from_xywh(2, 2, 12, 12), &[0.2, 0.5, 0.8, 0.6]);
+        let mut bg3 = Layer::raster("bg3", fmt);
+        bg3.blend = BlendMode::Multiply;
+        bg3.surface_mut().unwrap().fill_rect(Rect::from_xywh(4, 4, 8, 8), &[0.8, 0.4, 0.6, 1.0]);
+
+        let mut vid_surf = Surface::new(fmt);
+        vid_surf.fill_rect(Rect::from_xywh(6, 6, 4, 4), &[1.0, 0.1, 0.1, 1.0]);
+        let mut vid = Layer::raster("anim", fmt);
+        vid.content = LayerContent::Raster(vid_surf.clone());
+        vid.video = Some(VideoData::new(vec![vid_surf], 24.0));
+        doc.layers = vec![bg1, bg2, bg3, vid];
+
+        let bounds = Rect::from_size(size);
+        let before_px = photocraft_compose::render(&doc, bounds).to_rgba8().pixels;
+        let mut flattened = doc.clone();
+        flatten_static_spans_for_export(&mut flattened);
+        assert_eq!(flattened.layers.len(), 2, "3 static bg layers must collapse into 1 + video layer");
+        let after_px = photocraft_compose::render(&flattened, bounds).to_rgba8().pixels;
+        assert_eq!(before_px, after_px, "pre-flattened bottom span must preserve pixels exactly");
+
+        // (b) Adjustment and BlendMode::Multiply above a video layer must NOT be merged.
+        let mut doc_upper = doc.clone();
+        doc_upper.layers.drain(0..2); // leave 1 static bg + 1 video so bottom does not flatten
+        let adj = Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
+        let mut mul = Layer::raster("mul", fmt);
+        mul.blend = BlendMode::Multiply;
+        mul.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 16, 16), &[0.5, 0.7, 0.9, 1.0]);
+        let mut norm = Layer::raster("norm", fmt);
+        norm.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 4, 4), &[0.1, 0.9, 0.2, 1.0]);
+        doc_upper.layers.push(adj);
+        doc_upper.layers.push(mul);
+        doc_upper.layers.push(norm);
+        let before_upper = photocraft_compose::render(&doc_upper, bounds).to_rgba8().pixels;
+        let count_before = doc_upper.layers.len();
+        flatten_static_spans_for_export(&mut doc_upper);
+        assert_eq!(doc_upper.layers.len(), count_before, "Adjustment and Multiply above video must not merge");
+        assert_eq!(before_upper, photocraft_compose::render(&doc_upper, bounds).to_rgba8().pixels);
+
+        // (c) A layer with clipped = true attached to a video base must stay attached to its base.
+        let mut doc_clip = Document::new("clip", size, ColorMode::Rgb, SampleType::U8);
+        doc_clip.layers.clear();
+        let mut vid_surf2 = Surface::new(fmt);
+        vid_surf2.fill_rect(Rect::from_xywh(2, 2, 10, 10), &[0.3, 0.6, 0.9, 1.0]);
+        let mut vid_base = Layer::raster("vid_base", fmt);
+        vid_base.content = LayerContent::Raster(vid_surf2.clone());
+        vid_base.video = Some(VideoData::new(vec![vid_surf2], 24.0));
+        let mut clipped_top = Layer::raster("clipped_shade", fmt);
+        clipped_top.clipped = true;
+        clipped_top.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 16, 16), &[0.9, 0.2, 0.2, 0.5]);
+        let mut fg_static = Layer::raster("fg_static", fmt);
+        fg_static.surface_mut().unwrap().fill_rect(Rect::from_xywh(12, 12, 4, 4), &[0.2, 0.8, 0.3, 1.0]);
+        doc_clip.layers = vec![vid_base, clipped_top, fg_static];
+
+        let before_clip = photocraft_compose::render(&doc_clip, bounds).to_rgba8().pixels;
+        flatten_static_spans_for_export(&mut doc_clip);
+        assert_eq!(doc_clip.layers.len(), 3, "clipped layer must not detach from video base or merge with fg");
+        assert!(doc_clip.layers[1].clipped, "clipped flag must remain intact");
+        assert_eq!(before_clip, photocraft_compose::render(&doc_clip, bounds).to_rgba8().pixels);
     }
 }

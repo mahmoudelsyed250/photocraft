@@ -120,10 +120,20 @@ pub enum PlayblastEncoderChoice {
     Nvenc,
     Amf,
     Qsv,
+    MediaFoundation,
+    VideoToolbox,
 }
 
 impl PlayblastEncoderChoice {
-    const ALL: [Self; 5] = [Self::Auto, Self::Cpu, Self::Nvenc, Self::Amf, Self::Qsv];
+    fn visible_choices() -> &'static [Self] {
+        if cfg!(windows) {
+            &[Self::Auto, Self::Cpu, Self::Nvenc, Self::Amf, Self::Qsv, Self::MediaFoundation]
+        } else if cfg!(target_os = "macos") {
+            &[Self::Auto, Self::Cpu, Self::VideoToolbox]
+        } else {
+            &[Self::Auto, Self::Cpu, Self::Nvenc, Self::Qsv]
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -132,6 +142,8 @@ impl PlayblastEncoderChoice {
             Self::Nvenc => "NVIDIA NVENC",
             Self::Amf => "AMD AMF",
             Self::Qsv => "Intel QSV",
+            Self::MediaFoundation => "Windows Media Foundation (GPU)",
+            Self::VideoToolbox => "Apple VideoToolbox",
         }
     }
 
@@ -142,6 +154,8 @@ impl PlayblastEncoderChoice {
             Self::Nvenc => "nvenc",
             Self::Amf => "amf",
             Self::Qsv => "qsv",
+            Self::MediaFoundation => "mf",
+            Self::VideoToolbox => "videotoolbox",
         }
     }
 }
@@ -493,7 +507,7 @@ fn draw_video_dropdown_rows(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDi
         .selected_text(tl!(dlg.encoder.label()))
         .width(240.0)
         .show_ui(ui, |ui| {
-            for enc in PlayblastEncoderChoice::ALL {
+            for &enc in PlayblastEncoderChoice::visible_choices() {
                 ui.selectable_value(&mut dlg.encoder, enc, tl!(enc.label()));
             }
         });
@@ -698,7 +712,11 @@ pub fn handle_playblast_result(app: &mut PhotocraftApp, v: &Value) {
         });
         app.ui.status = format!("FFmpeg not found: exported {frames} PNG frames + WAV to {out_path}");
     } else if let Some(enc) = v.get("encoderUsed").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        app.ui.status = format!("Exported playblast ({frames} frames, {enc}) to {out_path}");
+        if let Some(note) = v.get("encoderNote").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            app.ui.status = format!("Exported playblast ({frames} frames, {enc} - {note}) to {out_path}");
+        } else {
+            app.ui.status = format!("Exported playblast ({frames} frames, {enc}) to {out_path}");
+        }
     } else {
         app.ui.status = format!("Exported playblast ({frames} frames) to {out_path}");
     }
@@ -989,5 +1007,11 @@ mod tests {
         assert!(restored.cached_ffmpeg.is_none());
         assert_eq!((restored.custom_from_1, restored.custom_to_1), (1, 1));
         dlg.open = false;
+
+        for enc in [PlayblastEncoderChoice::MediaFoundation, PlayblastEncoderChoice::VideoToolbox] {
+            let enc_json = serde_json::to_string(&enc).unwrap();
+            let back: PlayblastEncoderChoice = serde_json::from_str(&enc_json).unwrap();
+            assert_eq!(back, enc);
+        }
     }
 }
