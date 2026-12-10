@@ -689,6 +689,29 @@ fn draw_dialog_contents(
     });
 }
 
+fn format_resumed_chunks_tag(v: &Value) -> Option<String> {
+    let resumed = v.get("resumedChunks").and_then(Value::as_u64).filter(|&n| n > 0)?;
+    match v.get("totalChunks").and_then(Value::as_u64).filter(|&t| t >= resumed) {
+        Some(total) => Some(format!("resumed {resumed}/{total} chunks")),
+        None => Some(format!("resumed {resumed} chunks")),
+    }
+}
+
+fn format_playblast_status(v: &Value, frames: u64, out_path: &str) -> String {
+    let mut details = vec![format!("{frames} frames")];
+    if let Some(enc) = v.get("encoderUsed").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(note) = v.get("encoderNote").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            details.push(format!("{enc} - {note}"));
+        } else {
+            details.push(enc.to_string());
+        }
+    }
+    if let Some(resumed_tag) = format_resumed_chunks_tag(v) {
+        details.push(resumed_tag);
+    }
+    format!("Exported playblast ({}) to {out_path}", details.join(", "))
+}
+
 /// Handles a completed `file.export.playblast` response (from background job or inline run).
 pub fn handle_playblast_result(app: &mut PhotocraftApp, v: &Value) {
     app.ui.timeline.playblast_dialog.open = false;
@@ -711,14 +734,8 @@ pub fn handle_playblast_result(app: &mut PhotocraftApp, v: &Value) {
             copied: false,
         });
         app.ui.status = format!("FFmpeg not found: exported {frames} PNG frames + WAV to {out_path}");
-    } else if let Some(enc) = v.get("encoderUsed").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        if let Some(note) = v.get("encoderNote").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            app.ui.status = format!("Exported playblast ({frames} frames, {enc} - {note}) to {out_path}");
-        } else {
-            app.ui.status = format!("Exported playblast ({frames} frames, {enc}) to {out_path}");
-        }
     } else {
-        app.ui.status = format!("Exported playblast ({frames} frames) to {out_path}");
+        app.ui.status = format_playblast_status(v, frames, &out_path);
     }
     app.ui.status_error = false;
 }
@@ -1013,5 +1030,30 @@ mod tests {
             let back: PlayblastEncoderChoice = serde_json::from_str(&enc_json).unwrap();
             assert_eq!(back, enc);
         }
+    }
+
+    #[test]
+    fn playblast_status_shows_resumed_chunks_when_nonzero() {
+        let resumed = json!({
+            "encoderUsed": "h264_nvenc",
+            "chunked": true,
+            "resumedChunks": 3,
+            "totalChunks": 10
+        });
+        assert_eq!(
+            format_playblast_status(&resumed, 2500, "shot.mp4"),
+            "Exported playblast (2500 frames, h264_nvenc, resumed 3/10 chunks) to shot.mp4"
+        );
+
+        let fresh = json!({
+            "encoderUsed": "libx264",
+            "chunked": true,
+            "resumedChunks": 0,
+            "totalChunks": 4
+        });
+        assert_eq!(
+            format_playblast_status(&fresh, 1000, "shot.mp4"),
+            "Exported playblast (1000 frames, libx264) to shot.mp4"
+        );
     }
 }

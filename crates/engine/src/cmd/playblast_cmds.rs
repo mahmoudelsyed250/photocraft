@@ -12,7 +12,7 @@ mod audio_mix;
 mod ffmpeg;
 
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,6 +32,13 @@ pub use ffmpeg::{
 };
 
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const CHUNKED_EXPORT_THRESHOLD_FRAMES: usize = 500;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const DEFAULT_EXPORT_CHUNK_FRAMES: usize = 250;
+const MAX_EXPORT_CHUNK_FRAMES: usize = 2_000;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const CHUNK_MANIFEST_VERSION: u32 = 1;
 const MAX_STATIC_FLATTEN_AREA: u64 = 64_000_000;
 #[cfg(not(target_arch = "wasm32"))]
 const STREAM_CHANNEL_CAPACITY: usize = 4;
@@ -131,6 +138,15 @@ impl PlayblastVideoPreset {
             Self::Fast => ("veryfast", 22),
             Self::Balanced => ("faster", 19),
             Self::High => ("medium", 17),
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::High => "high",
         }
     }
 }
@@ -241,6 +257,18 @@ fn encoder_param(cmd: &str, p: &Value) -> Result<VideoEncoderChoice> {
     };
     let raw = v.as_str().ok_or_else(|| bad(cmd, format!("`encoder` must be a string, got {v}")))?;
     VideoEncoderChoice::parse(raw).ok_or_else(|| bad(cmd, format!("unsupported playblast `encoder`: `{raw}`")))
+}
+
+fn chunk_size_param(cmd: &str, p: &Value) -> Result<Option<usize>> {
+    let Some(v) = p.get("chunkSize").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let size = v
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n <= MAX_EXPORT_CHUNK_FRAMES)
+        .ok_or_else(|| bad(cmd, format!("`chunkSize` must be an integer in 0..={MAX_EXPORT_CHUNK_FRAMES}, got {v}")))?;
+    Ok(Some(size))
 }
 
 fn bool_param(cmd: &str, p: &Value, key: &str, default: bool) -> Result<bool> {
@@ -1961,6 +1989,7 @@ struct PlayblastJobConfig {
     transparent_bg: bool,
     include_audio: bool,
     configured_ffmpeg: String,
+    chunk_size: Option<usize>,
 }
 
 fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
@@ -2265,8 +2294,9 @@ fn run_render_producer_loop(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_render_producer(
+fn spawn_render_producer_range(
     cfg: &PlayblastJobConfig,
+    range: (usize, usize),
     as_video_nv12: bool,
     seq_fmt: PlayblastFormat,
     ctx: &JobCtx,
@@ -2276,8 +2306,7 @@ fn spawn_render_producer(
     let unique_count = Arc::new(AtomicUsize::new(0));
     let unique_ref = Arc::clone(&unique_count);
     let base = cfg.base.clone();
-    let from = cfg.from;
-    let to = cfg.to;
+    let (from, to) = range;
     let opts = FrameRenderOpts::from_cfg(cfg);
     let spec = ProducerSpec {
         opts,
@@ -2300,6 +2329,16 @@ fn spawn_render_producer(
         })
         .map_err(|e| EngineError::Other(format!("failed to start playblast render thread: {e}")))?;
     Ok(RenderProducer { rx, unique_count, handle })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_render_producer(
+    cfg: &PlayblastJobConfig,
+    as_video_nv12: bool,
+    seq_fmt: PlayblastFormat,
+    ctx: &JobCtx,
+) -> Result<RenderProducer> {
+    spawn_render_producer_range(cfg, (cfg.from, cfg.to), as_video_nv12, seq_fmt, ctx)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2431,6 +2470,250 @@ fn fallback_dir_for_video_path(raw_path: &str, doc_name: &str) -> PathBuf {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ChunkManifest {
+    version: u32,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    format: String,
+    encoder: String,
+    video_preset: String,
+    from: usize,
+    to: usize,
+    chunk_size: usize,
+    chunk_stamps: Vec<u64>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl ChunkManifest {
+    fn settings_match(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.width == other.width
+            && self.height == other.height
+            && self.fps_num == other.fps_num
+            && self.fps_den == other.fps_den
+            && self.format == other.format
+            && self.encoder == other.encoder
+            && self.video_preset == other.video_preset
+            && self.from == other.from
+            && self.to == other.to
+            && self.chunk_size == other.chunk_size
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkRange {
+    index: usize,
+    from: usize,
+    to: usize,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl ChunkRange {
+    fn len(self) -> usize {
+        self.to.saturating_sub(self.from).saturating_add(1)
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChunkResumePlan {
+    invalidate_all: bool,
+    resumed: Vec<bool>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn resolve_export_chunk_size(requested: Option<usize>, count: usize) -> Option<usize> {
+    match requested {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None if count >= CHUNKED_EXPORT_THRESHOLD_FRAMES => Some(DEFAULT_EXPORT_CHUNK_FRAMES),
+        None => None,
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn compute_chunk_ranges(from: usize, to: usize, chunk_size: usize) -> Vec<ChunkRange> {
+    let step = chunk_size.max(1);
+    let mut ranges = Vec::new();
+    let mut cur = from;
+    let mut index = 0usize;
+    while cur <= to {
+        let end = cur.saturating_add(step - 1).min(to);
+        ranges.push(ChunkRange { index, from: cur, to: end });
+        cur = end.saturating_add(1);
+        index += 1;
+    }
+    ranges
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn hash_u64_mix(acc: u64, value: u64) -> u64 {
+    let mut h = acc;
+    for b in value.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn compute_chunk_stamp(doc: &Document, chunk_from: usize, chunk_to: usize, use_camera: bool) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    h = hash_u64_mix(h, u64::from(use_camera));
+    h = hash_u64_mix(h, chunk_from as u64);
+    h = hash_u64_mix(h, chunk_to as u64);
+    for f in chunk_from..=chunk_to {
+        h = hash_u64_mix(h, doc.content_stamp(f));
+    }
+    h
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn compute_all_chunk_stamps(doc: &Document, ranges: &[ChunkRange], use_camera: bool) -> Vec<u64> {
+    ranges
+        .iter()
+        .map(|r| compute_chunk_stamp(doc, r.from, r.to, use_camera))
+        .collect()
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn chunk_dir_for_output(out_path: &Path) -> PathBuf {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("playblast");
+    parent.join(format!(".{file_name}.playblast_chunks"))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn chunk_file_path(chunk_dir: &Path, index: usize, ext: &str) -> PathBuf {
+    chunk_dir.join(format!("chunk_{index:04}.{ext}"))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn chunk_part_path(chunk_dir: &Path, index: usize, ext: &str) -> PathBuf {
+    chunk_dir.join(format!("chunk_{index:04}.part.{ext}"))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn plan_chunk_resume(chunk_dir: &Path, desired: &ChunkManifest, existing: Option<&ChunkManifest>) -> ChunkResumePlan {
+    let Some(prev) = existing.filter(|prev| prev.settings_match(desired)) else {
+        return ChunkResumePlan {
+            invalidate_all: true,
+            resumed: vec![false; desired.chunk_stamps.len()],
+        };
+    };
+    let resumed = desired
+        .chunk_stamps
+        .iter()
+        .enumerate()
+        .map(|(idx, &stamp)| {
+            if prev.chunk_stamps.get(idx).copied() != Some(stamp) {
+                return false;
+            }
+            let path = chunk_file_path(chunk_dir, idx, &desired.format);
+            std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+        .collect();
+    ChunkResumePlan { invalidate_all: false, resumed }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn read_chunk_manifest(chunk_dir: &Path) -> Option<ChunkManifest> {
+    let raw = std::fs::read_to_string(chunk_dir.join("manifest.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn write_chunk_manifest(chunk_dir: &Path, manifest: &ChunkManifest) -> Result<()> {
+    let manifest_path = chunk_dir.join("manifest.json");
+    let tmp_path = chunk_dir.join("manifest.json.tmp");
+    let json_bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| EngineError::Other(format!("serialize chunk manifest: {e}")))?;
+    std::fs::write(&tmp_path, json_bytes)
+        .map_err(|e| EngineError::Other(format!("write `{}`: {e}", tmp_path.display())))?;
+    std::fs::rename(&tmp_path, &manifest_path)
+        .map_err(|e| EngineError::Other(format!("commit `{}`: {e}", manifest_path.display())))?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_chunk_dir(chunk_dir: &Path, desired: &ChunkManifest) -> Result<ChunkResumePlan> {
+    let existing = read_chunk_manifest(chunk_dir);
+    let plan = plan_chunk_resume(chunk_dir, desired, existing.as_ref());
+    if plan.invalidate_all && chunk_dir.exists() {
+        let _ = std::fs::remove_dir_all(chunk_dir);
+    }
+    std::fs::create_dir_all(chunk_dir)
+        .map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", chunk_dir.display())))?;
+    if let Ok(entries) = std::fs::read_dir(chunk_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().contains(".part.") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    for (idx, &is_resumed) in plan.resumed.iter().enumerate() {
+        if !is_resumed {
+            let stale = chunk_file_path(chunk_dir, idx, &desired.format);
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+    write_chunk_manifest(chunk_dir, desired)?;
+    Ok(plan)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct VideoRangeTarget<'a> {
+    ffmpeg_exe: &'a Path,
+    out_path: &'a Path,
+    wav_path: Option<&'a Path>,
+    fps: (u32, u32),
+    encoder: ResolvedVideoEncoder,
+    range: (usize, usize),
+    progress: Option<ffmpeg::native::EncodeProgressRange>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_video_range(cfg: &PlayblastJobConfig, target: &VideoRangeTarget<'_>, ctx: &JobCtx) -> Result<usize> {
+    use std::sync::atomic::Ordering;
+
+    let (from, to) = target.range;
+    let count = to.saturating_sub(from).saturating_add(1);
+    let RenderProducer { rx, unique_count, handle: render_handle } =
+        spawn_render_producer_range(cfg, (from, to), true, PlayblastFormat::Png, ctx)?;
+    let spec = ffmpeg::native::VideoEncodeSpec {
+        ffmpeg_exe: target.ffmpeg_exe,
+        out_path: target.out_path,
+        wav_path: target.wav_path,
+        width: cfg.out_w,
+        height: cfg.out_h,
+        fps_num: target.fps.0,
+        fps_den: target.fps.1,
+        encoder: target.encoder,
+        video_preset: cfg.video_preset,
+        total_frames: count,
+        progress: target.progress,
+    };
+    ffmpeg::native::stream_frames_to_ffmpeg(&spec, rx, render_handle, ctx)?;
+    Ok(unique_count.load(Ordering::Relaxed))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_video_attempt(
     cfg: &PlayblastJobConfig,
@@ -2440,84 +2723,310 @@ fn encode_video_attempt(
     encoder: ResolvedVideoEncoder,
     ctx: &JobCtx,
 ) -> Result<usize> {
-    use std::sync::atomic::Ordering;
-
-    let count = cfg.to - cfg.from + 1;
-    let RenderProducer { rx, unique_count, handle: render_handle } =
-        spawn_render_producer(cfg, true, PlayblastFormat::Png, ctx)?;
-    let spec = ffmpeg::native::VideoEncodeSpec {
+    let target = VideoRangeTarget {
         ffmpeg_exe,
         out_path: Path::new(&cfg.path),
         wav_path,
-        width: cfg.out_w,
-        height: cfg.out_h,
-        fps_num: fps.0,
-        fps_den: fps.1,
+        fps,
         encoder,
-        video_preset: cfg.video_preset,
-        total_frames: count,
+        range: (cfg.from, cfg.to),
+        progress: None,
     };
-    ffmpeg::native::stream_frames_to_ffmpeg(&spec, rx, render_handle, ctx)?;
-    Ok(unique_count.load(Ordering::Relaxed))
+    encode_video_range(cfg, &target, ctx)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+struct PrecomputedChunks {
+    chunk_size: usize,
+    ranges: Vec<ChunkRange>,
+    stamps: Vec<u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ChunkedExportCtx<'a> {
+    cfg: &'a PlayblastJobConfig,
+    ffmpeg_exe: &'a Path,
+    wav_path: Option<&'a Path>,
+    fps: (u32, u32),
+    chunks: &'a PrecomputedChunks,
+    chunk_dir: &'a Path,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ChunkedPassOutcome {
+    unique_rendered: usize,
+    resumed_chunks: usize,
+    total_chunks: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ChunkedPassResult {
+    Done(ChunkedPassOutcome),
+    RetryOnCpu,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cleanup_chunked_cancel(chunk_dir: &Path, out_path: &Path) {
+    let _ = std::fs::remove_dir_all(chunk_dir);
+    let _ = std::fs::remove_file(out_path);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVideoEncoder) -> ChunkManifest {
+    ChunkManifest {
+        version: CHUNK_MANIFEST_VERSION,
+        width: ec.cfg.out_w,
+        height: ec.cfg.out_h,
+        fps_num: ec.fps.0,
+        fps_den: ec.fps.1,
+        format: ec.cfg.fmt.ext().to_string(),
+        encoder: encoder.codec_name().to_string(),
+        video_preset: ec.cfg.video_preset.as_str().to_string(),
+        from: ec.cfg.from,
+        to: ec.cfg.to,
+        chunk_size: ec.chunks.chunk_size,
+        chunk_stamps: ec.chunks.stamps.clone(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_and_commit_chunk(
+    ec: &ChunkedExportCtx<'_>,
+    chunk: ChunkRange,
+    encoder: ResolvedVideoEncoder,
+    completed_frames: usize,
+    ctx: &JobCtx,
+) -> Result<usize> {
+    let ext = ec.cfg.fmt.ext();
+    let part_path = chunk_part_path(ec.chunk_dir, chunk.index, ext);
+    let final_path = chunk_file_path(ec.chunk_dir, chunk.index, ext);
+    let total_frames = ec.cfg.to.saturating_sub(ec.cfg.from).saturating_add(1).max(1);
+    let total_chunks = ec.chunks.ranges.len().max(1);
+    let start_frac = 0.05 + 0.90 * (completed_frames as f32 / total_frames as f32);
+    let end_frac = 0.05 + 0.90 * ((completed_frames + chunk.len()) as f32 / total_frames as f32);
+    let target = VideoRangeTarget {
+        ffmpeg_exe: ec.ffmpeg_exe,
+        out_path: &part_path,
+        wav_path: None,
+        fps: ec.fps,
+        encoder,
+        range: (chunk.from, chunk.to),
+        progress: Some(ffmpeg::native::EncodeProgressRange {
+            start_frac,
+            end_frac,
+            global_offset: completed_frames,
+            global_total: total_frames,
+            chunk_index: Some((chunk.index + 1, total_chunks)),
+        }),
+    };
+    let unique = match encode_video_range(ec.cfg, &target, ctx) {
+        Ok(u) => u,
+        Err(err) => {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+    if ctx.cancelled() {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(EngineError::Cancelled);
+    }
+    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(EngineError::Other(format!("commit chunk `{}`: {e}", final_path.display())));
+    }
+    Ok(unique)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_chunked_video_pass(
+    ec: &ChunkedExportCtx<'_>,
+    encoder: ResolvedVideoEncoder,
+    ctx: &JobCtx,
+) -> Result<ChunkedPassResult> {
+    let out_path = Path::new(&ec.cfg.path);
+    let manifest = build_chunk_manifest_for_ctx(ec, encoder);
+    let plan = prepare_chunk_dir(ec.chunk_dir, &manifest)?;
+    let total_frames = ec.cfg.to.saturating_sub(ec.cfg.from).saturating_add(1).max(1);
+    let total_chunks = ec.chunks.ranges.len();
+    let mut completed_frames = 0usize;
+    let mut resumed_chunks = 0usize;
+    let mut unique_rendered = 0usize;
+    let mut any_encoded_ok = false;
+
+    for &chunk in &ec.chunks.ranges {
+        if ctx.cancelled() {
+            cleanup_chunked_cancel(ec.chunk_dir, out_path);
+            return Err(EngineError::Cancelled);
+        }
+        if plan.resumed.get(chunk.index).copied().unwrap_or(false) {
+            resumed_chunks += 1;
+            completed_frames += chunk.len();
+            let frac = 0.05 + 0.90 * (completed_frames as f32 / total_frames as f32);
+            ctx.progress(frac, &format!("Resumed chunk {} / {}...", chunk.index + 1, total_chunks));
+            continue;
+        }
+        match encode_and_commit_chunk(ec, chunk, encoder, completed_frames, ctx) {
+            Ok(unique) => {
+                any_encoded_ok = true;
+                unique_rendered += unique;
+                completed_frames += chunk.len();
+            }
+            Err(err) if matches!(err, EngineError::Cancelled) || ctx.cancelled() => {
+                cleanup_chunked_cancel(ec.chunk_dir, out_path);
+                return Err(EngineError::Cancelled);
+            }
+            Err(_) if !any_encoded_ok && encoder != ResolvedVideoEncoder::Cpu => {
+                return Ok(ChunkedPassResult::RetryOnCpu);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if ctx.cancelled() {
+        cleanup_chunked_cancel(ec.chunk_dir, out_path);
+        return Err(EngineError::Cancelled);
+    }
+    ctx.progress(0.95, &format!("Merging {total_chunks} video chunks..."));
+    let ext = ec.cfg.fmt.ext();
+    let chunk_paths: Vec<PathBuf> = ec.chunks.ranges.iter().map(|c| chunk_file_path(ec.chunk_dir, c.index, ext)).collect();
+    if let Err(err) = ffmpeg::native::concat_video_chunks(ec.ffmpeg_exe, &chunk_paths, ec.wav_path, out_path, ctx) {
+        if matches!(err, EngineError::Cancelled) || ctx.cancelled() {
+            cleanup_chunked_cancel(ec.chunk_dir, out_path);
+            return Err(EngineError::Cancelled);
+        }
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(ec.chunk_dir);
+    Ok(ChunkedPassResult::Done(ChunkedPassOutcome { unique_rendered, resumed_chunks, total_chunks }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ActiveEncoderState {
+    encoder: ResolvedVideoEncoder,
+    fallback: bool,
+    note: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_video_chunked(
+    ec: &ChunkedExportCtx<'_>,
+    enc: &mut ActiveEncoderState,
+    ctx: &JobCtx,
+) -> Result<ChunkedPassOutcome> {
+    match run_chunked_video_pass(ec, enc.encoder, ctx)? {
+        ChunkedPassResult::Done(outcome) => Ok(outcome),
+        ChunkedPassResult::RetryOnCpu => {
+            let _ = std::fs::remove_dir_all(ec.chunk_dir);
+            let failed_codec = enc.encoder.codec_name();
+            enc.encoder = ResolvedVideoEncoder::Cpu;
+            enc.fallback = true;
+            enc.note = Some(format!("{failed_codec} failed at runtime; using CPU"));
+            ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
+            match run_chunked_video_pass(ec, enc.encoder, ctx)? {
+                ChunkedPassResult::Done(outcome) => Ok(outcome),
+                ChunkedPassResult::RetryOnCpu => Err(EngineError::Other("CPU video chunk export failed".into())),
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_video_single(
+    cfg: &PlayblastJobConfig,
+    ffmpeg_exe: &Path,
+    wav_path: Option<&Path>,
+    fps: (u32, u32),
+    enc: &mut ActiveEncoderState,
+    ctx: &JobCtx,
+) -> Result<usize> {
+    match encode_video_attempt(cfg, ffmpeg_exe, wav_path, fps, enc.encoder, ctx) {
+        Ok(unique) => Ok(unique),
+        Err(err) if enc.encoder != ResolvedVideoEncoder::Cpu && !matches!(err, EngineError::Cancelled) && !ctx.cancelled() => {
+            let _ = std::fs::remove_file(&cfg.path);
+            let failed_codec = enc.encoder.codec_name();
+            enc.encoder = ResolvedVideoEncoder::Cpu;
+            enc.fallback = true;
+            enc.note = Some(format!("{failed_codec} failed at runtime; using CPU"));
+            ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
+            encode_video_attempt(cfg, ffmpeg_exe, wav_path, fps, enc.encoder, ctx)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_video_fallback_png(cfg: &PlayblastJobConfig, fps: (u32, u32), ctx: &JobCtx) -> Result<Value> {
     let count = cfg.to - cfg.from + 1;
-    let (fps_num, fps_den) = rational_fps(cfg.fps);
+    let dir = fallback_dir_for_video_path(&cfg.path, &cfg.base.name);
+    let (unique_rendered, audio_path) =
+        export_playblast_sequence_streaming(cfg, &dir, PlayblastFormat::Png, cfg.include_audio, ctx)?;
+    let stem = crate::video_cmds::safe_stem(&cfg.base.name);
+    let audio_str = audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let out_name = format!("{stem}_playblast.{}", cfg.fmt.ext());
+    let ffmpeg_cmd = build_ffmpeg_fallback_command(&dir, &stem, cfg.from, fps.0, fps.1, audio_str.as_deref(), &out_name);
+    Ok(json!({
+        "frames": count,
+        "uniqueRendered": unique_rendered,
+        "width": cfg.out_w,
+        "height": cfg.out_h,
+        "format": "png+wav",
+        "path": dir.to_string_lossy(),
+        "audioPath": audio_str,
+        "fallback": true,
+        "ffmpegCommand": ffmpeg_cmd,
+        "notice": "FFmpeg was not found. Exported PNG Sequence + WAV instead.",
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mix_temp_wav(cfg: &PlayblastJobConfig, fps: (u32, u32), ctx: &JobCtx) -> Result<Option<tempfile::NamedTempFile>> {
+    if !cfg.include_audio {
+        return Ok(None);
+    }
+    let Some(audio) = cfg.base.audio.as_ref() else {
+        return Ok(None);
+    };
+    let tmp = tempfile::Builder::new()
+        .prefix("pc-playblast-")
+        .suffix(".wav")
+        .tempfile()
+        .map_err(|e| EngineError::Other(format!("create temp WAV: {e}")))?;
+    let has_audio = audio_mix::write_mixed_wav_to_path(audio, cfg.from, cfg.to, fps.0, fps.1, tmp.path(), ctx)?;
+    Ok(if has_audio { Some(tmp) } else { None })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_playblast_video_or_fallback(
+    cfg: &PlayblastJobConfig,
+    precomputed_chunks: Option<&PrecomputedChunks>,
+    ctx: &JobCtx,
+) -> Result<Value> {
+    let count = cfg.to - cfg.from + 1;
+    let fps = rational_fps(cfg.fps);
     let Some(ffmpeg_exe) = resolve_ffmpeg_path(&cfg.configured_ffmpeg) else {
-        let dir = fallback_dir_for_video_path(&cfg.path, &cfg.base.name);
-        let (unique_rendered, audio_path) = export_playblast_sequence_streaming(cfg, &dir, PlayblastFormat::Png, cfg.include_audio, ctx)?;
-        let stem = crate::video_cmds::safe_stem(&cfg.base.name);
-        let audio_str = audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-        let out_name = format!("{stem}_playblast.{}", cfg.fmt.ext());
-        let ffmpeg_cmd = build_ffmpeg_fallback_command(&dir, &stem, cfg.from, fps_num, fps_den, audio_str.as_deref(), &out_name);
-        return Ok(json!({
-            "frames": count,
-            "uniqueRendered": unique_rendered,
-            "width": cfg.out_w,
-            "height": cfg.out_h,
-            "format": "png+wav",
-            "path": dir.to_string_lossy(),
-            "audioPath": audio_str,
-            "fallback": true,
-            "ffmpegCommand": ffmpeg_cmd,
-            "notice": "FFmpeg was not found. Exported PNG Sequence + WAV instead.",
-        }));
+        return export_playblast_video_fallback_png(cfg, fps, ctx);
     };
 
     ctx.check()?;
     let selection = ffmpeg::native::select_video_encoder(&ffmpeg_exe, cfg.encoder, cfg.out_w, cfg.out_h);
-    let mut active_encoder = selection.encoder;
-    let mut encoder_fallback = selection.fallback;
-    let mut encoder_note = selection.note;
+    let mut enc = ActiveEncoderState {
+        encoder: selection.encoder,
+        fallback: selection.fallback,
+        note: selection.note,
+    };
     ctx.check()?;
 
-    let temp_wav = if cfg.include_audio && let Some(audio) = cfg.base.audio.as_ref() {
-        let tmp = tempfile::Builder::new()
-            .prefix("pc-playblast-")
-            .suffix(".wav")
-            .tempfile()
-            .map_err(|e| EngineError::Other(format!("create temp WAV: {e}")))?;
-        let has_audio = audio_mix::write_mixed_wav_to_path(audio, cfg.from, cfg.to, fps_num, fps_den, tmp.path(), ctx)?;
-        if has_audio { Some(tmp) } else { None }
-    } else {
-        None
-    };
-
+    let temp_wav = mix_temp_wav(cfg, fps, ctx)?;
     let wav_path = temp_wav.as_ref().map(|t| t.path());
-    let unique_rendered = match encode_video_attempt(cfg, &ffmpeg_exe, wav_path, (fps_num, fps_den), active_encoder, ctx) {
-        Ok(unique) => unique,
-        Err(err) if active_encoder != ResolvedVideoEncoder::Cpu && !matches!(err, EngineError::Cancelled) && !ctx.cancelled() => {
-            let _ = std::fs::remove_file(&cfg.path);
-            let failed_codec = active_encoder.codec_name();
-            active_encoder = ResolvedVideoEncoder::Cpu;
-            encoder_fallback = true;
-            encoder_note = Some(format!("{failed_codec} failed at runtime; using CPU"));
-            ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
-            encode_video_attempt(cfg, &ffmpeg_exe, wav_path, (fps_num, fps_den), active_encoder, ctx)?
-        }
-        Err(err) => return Err(err),
+
+    let (unique_rendered, chunk_stats) = if let Some(chunks) = precomputed_chunks {
+        let chunk_dir = chunk_dir_for_output(Path::new(&cfg.path));
+        let ec = ChunkedExportCtx { cfg, ffmpeg_exe: &ffmpeg_exe, wav_path, fps, chunks, chunk_dir: &chunk_dir };
+        let outcome = export_playblast_video_chunked(&ec, &mut enc, ctx)?;
+        (outcome.unique_rendered, Some((outcome.resumed_chunks, outcome.total_chunks)))
+    } else {
+        let unique = export_playblast_video_single(cfg, &ffmpeg_exe, wav_path, fps, &mut enc, ctx)?;
+        (unique, None)
     };
     drop(temp_wav);
     ctx.progress(1.0, "Export complete");
@@ -2532,17 +3041,36 @@ fn export_playblast_video_or_fallback(cfg: &PlayblastJobConfig, ctx: &JobCtx) ->
         "fallback": false,
         "audioIncluded": cfg.include_audio && cfg.base.audio.is_some(),
         "ffmpegPath": ffmpeg_exe.to_string_lossy(),
-        "encoderUsed": active_encoder.codec_name(),
-        "encoderFallback": encoder_fallback,
+        "encoderUsed": enc.encoder.codec_name(),
+        "encoderFallback": enc.fallback,
     });
-    if let Some(note) = encoder_note.filter(|s| !s.is_empty()) {
+    if let Some(note) = enc.note.filter(|s| !s.is_empty()) {
         out["encoderNote"] = Value::String(note);
+    }
+    if let Some((resumed_chunks, total_chunks)) = chunk_stats {
+        out["chunked"] = Value::Bool(true);
+        out["resumedChunks"] = json!(resumed_chunks);
+        out["totalChunks"] = json!(total_chunks);
     }
     Ok(out)
 }
 
 fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
     ctx.check()?;
+    let count = cfg.to - cfg.from + 1;
+    // Precompute chunk stamps before `flatten_static_spans_for_export` allocates fresh layer IDs
+    // so repeated exports of an unmodified scene produce deterministic, resumable chunk stamps.
+    #[cfg(not(target_arch = "wasm32"))]
+    let precomputed_chunks = if cfg.fmt.is_video()
+        && let Some(chunk_size) = resolve_export_chunk_size(cfg.chunk_size, count)
+    {
+        let ranges = compute_chunk_ranges(cfg.from, cfg.to, chunk_size);
+        let stamps = compute_all_chunk_stamps(&cfg.base, &ranges, cfg.use_camera);
+        Some(PrecomputedChunks { chunk_size, ranges, stamps })
+    } else {
+        None
+    };
+
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(pool) = playblast_pool() {
         pool.install(|| flatten_static_spans_for_export(&mut cfg.base));
@@ -2552,7 +3080,6 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     #[cfg(target_arch = "wasm32")]
     flatten_static_spans_for_export(&mut cfg.base);
 
-    let count = cfg.to - cfg.from + 1;
     if cfg.fmt == PlayblastFormat::Gif {
         let unique_rendered = export_playblast_gif(&cfg, ctx)?;
         return Ok(json!({
@@ -2568,7 +3095,7 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     if cfg.fmt.is_video() {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            return export_playblast_video_or_fallback(&cfg, ctx);
+            return export_playblast_video_or_fallback(&cfg, precomputed_chunks.as_ref(), ctx);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2608,6 +3135,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     let quality = quality_param(CMD, p)?;
     let video_preset = video_preset_param(CMD, p, quality)?;
     let encoder = encoder_param(CMD, p)?;
+    let chunk_size = chunk_size_param(CMD, p)?;
     let use_camera = bool_param(CMD, p, "useCamera", true)?;
     let transparent_bg = bool_param(CMD, p, "transparentBackground", false)?;
     let include_audio = bool_param(CMD, p, "includeAudio", fmt.is_video())?;
@@ -2650,6 +3178,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         transparent_bg,
         include_audio,
         configured_ffmpeg,
+        chunk_size,
     };
 
     crate::jobs::run(s, "Export Playblast", true, move |ctx| execute_playblast(cfg, ctx), |_s, val| Ok(val))
@@ -2661,7 +3190,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?, encoderNote?}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string, chunkSize?:number} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?, encoderNote?, chunked?, resumedChunks?, totalChunks?}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -2893,6 +3422,7 @@ mod tests {
             transparent_bg: false,
             include_audio: false,
             configured_ffmpeg: String::new(),
+            chunk_size: None,
         };
         let ctx = JobCtx::new();
         ctx.cancel();
@@ -3478,5 +4008,93 @@ mod tests {
         for (i, (&f, &r)) in fast.iter().zip(&reference).enumerate() {
             assert!(f.abs_diff(r) <= 1, "NV12 mismatch at byte {i}: fast={f} ref={r}");
         }
+    }
+
+    #[test]
+    fn chunk_size_param_accepts_valid_and_rejects_hostile() {
+        assert_eq!(chunk_size_param("t", &json!({})).unwrap(), None);
+        assert_eq!(chunk_size_param("t", &json!({"chunkSize": null})).unwrap(), None);
+        assert_eq!(chunk_size_param("t", &json!({"chunkSize": 0})).unwrap(), Some(0));
+        assert_eq!(chunk_size_param("t", &json!({"chunkSize": 1})).unwrap(), Some(1));
+        assert_eq!(chunk_size_param("t", &json!({"chunkSize": 250})).unwrap(), Some(250));
+        assert_eq!(chunk_size_param("t", &json!({"chunkSize": 2000})).unwrap(), Some(2000));
+
+        assert!(matches!(chunk_size_param("t", &json!({"chunkSize": -1})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(chunk_size_param("t", &json!({"chunkSize": 2001})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(chunk_size_param("t", &json!({"chunkSize": "250"})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(chunk_size_param("t", &json!({"chunkSize": true})), Err(EngineError::BadParams { .. })));
+        assert!(matches!(chunk_size_param("t", &json!({"chunkSize": 12.5})), Err(EngineError::BadParams { .. })));
+
+        assert_eq!(resolve_export_chunk_size(None, CHUNKED_EXPORT_THRESHOLD_FRAMES - 1), None);
+        assert_eq!(
+            resolve_export_chunk_size(None, CHUNKED_EXPORT_THRESHOLD_FRAMES),
+            Some(DEFAULT_EXPORT_CHUNK_FRAMES)
+        );
+        assert_eq!(resolve_export_chunk_size(Some(0), 2_000), None);
+        assert_eq!(resolve_export_chunk_size(Some(120), 600), Some(120));
+    }
+
+    #[test]
+    fn chunk_manifest_plan_resumes_valid_chunks_and_invalidates_modified_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chunk_dir = chunk_dir_for_output(&dir.path().join("scene01.mp4"));
+        std::fs::create_dir_all(&chunk_dir).expect("mkdir");
+
+        // Build a 10-frame animated document split into 5 chunks of 2 frames.
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+        s.execute("timeline.create", json!({"duration": 10, "fps": 24.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let ranges = compute_chunk_ranges(0, 9, 2);
+        assert_eq!(ranges.len(), 5);
+        let base_stamps = compute_all_chunk_stamps(&s.active().unwrap().doc, &ranges, true);
+
+        let initial_manifest = ChunkManifest {
+            version: CHUNK_MANIFEST_VERSION,
+            width: 1920,
+            height: 1080,
+            fps_num: 24,
+            fps_den: 1,
+            format: "mp4".into(),
+            encoder: "h264_nvenc".into(),
+            video_preset: PlayblastVideoPreset::Balanced.as_str().into(),
+            from: 0,
+            to: 9,
+            chunk_size: 2,
+            chunk_stamps: base_stamps.clone(),
+        };
+        write_chunk_manifest(&chunk_dir, &initial_manifest).expect("write manifest");
+
+        // Write valid non-empty chunk files for chunks 0, 1, 2; leave chunk 3 empty (0 bytes); omit chunk 4.
+        std::fs::write(chunk_file_path(&chunk_dir, 0, "mp4"), b"fake-mp4-chunk-0").unwrap();
+        std::fs::write(chunk_file_path(&chunk_dir, 1, "mp4"), b"fake-mp4-chunk-1").unwrap();
+        std::fs::write(chunk_file_path(&chunk_dir, 2, "mp4"), b"fake-mp4-chunk-2").unwrap();
+        std::fs::write(chunk_file_path(&chunk_dir, 3, "mp4"), b"").unwrap();
+
+        let loaded = read_chunk_manifest(&chunk_dir).expect("read manifest");
+        assert_eq!(loaded, initial_manifest);
+
+        // (a) & (b): Modify stamp of chunk 1; chunks 0 & 2 match and are non-empty -> resumed;
+        // chunk 1 (modified stamp), chunk 3 (0 bytes), and chunk 4 (missing) must re-render.
+        let mut modified_manifest = initial_manifest.clone();
+        modified_manifest.chunk_stamps[1] ^= 0xdead_beef;
+        let plan = plan_chunk_resume(&chunk_dir, &modified_manifest, Some(&loaded));
+        assert!(!plan.invalidate_all);
+        assert_eq!(plan.resumed, vec![true, false, true, false, false]);
+
+        // (c1) Changing dimensions invalidates the entire old manifest.
+        let mut resized = initial_manifest.clone();
+        resized.width = 1280;
+        resized.height = 720;
+        let resize_plan = plan_chunk_resume(&chunk_dir, &resized, Some(&loaded));
+        assert!(resize_plan.invalidate_all);
+        assert_eq!(resize_plan.resumed, vec![false; 5]);
+
+        // (c2) Changing encoder invalidates the entire old manifest.
+        let mut diff_enc = initial_manifest.clone();
+        diff_enc.encoder = "libx264".into();
+        let enc_plan = plan_chunk_resume(&chunk_dir, &diff_enc, Some(&loaded));
+        assert!(enc_plan.invalidate_all);
+        assert_eq!(enc_plan.resumed, vec![false; 5]);
     }
 }

@@ -196,6 +196,15 @@ pub fn build_ffmpeg_fallback_command(
     }
 }
 
+/// Formats a single FFmpeg concat demuxer `file '...'` line with Windows backslashes
+/// normalized to `/` and single quotes safely escaped as `'\''`.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn format_ffmpeg_concat_entry(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let escaped = normalized.replace('\'', r"'\''");
+    format!("file '{escaped}'")
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod native {
     use std::collections::HashMap;
@@ -548,6 +557,15 @@ pub(super) mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(in crate::cmd::playblast_cmds) struct EncodeProgressRange {
+        pub start_frac: f32,
+        pub end_frac: f32,
+        pub global_offset: usize,
+        pub global_total: usize,
+        pub chunk_index: Option<(usize, usize)>,
+    }
+
     pub(in crate::cmd::playblast_cmds) struct VideoEncodeSpec<'a> {
         pub ffmpeg_exe: &'a Path,
         pub out_path: &'a Path,
@@ -559,6 +577,7 @@ pub(super) mod native {
         pub encoder: ResolvedVideoEncoder,
         pub video_preset: PlayblastVideoPreset,
         pub total_frames: usize,
+        pub progress: Option<EncodeProgressRange>,
     }
 
     fn spawn_ffmpeg(spec: &VideoEncodeSpec<'_>) -> Result<Child> {
@@ -636,35 +655,64 @@ pub(super) mod native {
         let _ = std::fs::remove_file(out_path);
     }
 
+    fn report_encode_progress(spec: &VideoEncodeSpec<'_>, written: usize, total: usize, ctx: &JobCtx) {
+        if let Some(range) = spec.progress {
+            let local = written as f32 / total.max(1) as f32;
+            let frac = (range.start_frac + (range.end_frac - range.start_frac) * local).clamp(0.0, 0.99);
+            let done = range.global_offset.saturating_add(written);
+            let gtotal = range.global_total.max(1);
+            let msg = match range.chunk_index {
+                Some((ci, ct)) => format!("Chunk {ci} / {ct}: encoding frame {done} / {gtotal}..."),
+                None => format!("Encoding frame {done} / {gtotal}..."),
+            };
+            ctx.progress(frac, &msg);
+        } else {
+            let frac = 0.10 + 0.85 * (written as f32 / total.max(1) as f32);
+            ctx.progress(frac, &format!("Encoding frame {written} / {total}..."));
+        }
+    }
+
+    fn report_finalize_progress(spec: &VideoEncodeSpec<'_>, ctx: &JobCtx) {
+        if let Some(range) = spec.progress {
+            let msg = match range.chunk_index {
+                Some((ci, ct)) => format!("Finalizing chunk {ci} / {ct}..."),
+                None => "Finalizing video...".to_string(),
+            };
+            ctx.progress(range.end_frac.clamp(0.0, 0.99), &msg);
+        } else {
+            ctx.progress(0.96, "Finalizing video...");
+        }
+    }
+
     fn finalize_ffmpeg(
         mut writer: BufWriter<ChildStdin>,
         mut child: Child,
         stderr_handle: JoinHandle<String>,
         render_handle: JoinHandle<()>,
-        out_path: &Path,
+        spec: &VideoEncodeSpec<'_>,
         rx: Receiver<Result<Arc<Vec<u8>>>>,
         ctx: &JobCtx,
     ) -> Result<()> {
         if let Err(e) = writer.flush() {
             let err_msg = format!("flush ffmpeg pipe failed: {e}");
-            abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, out_path);
+            abort_ffmpeg(Some(writer), rx, child, stderr_handle, render_handle, spec.out_path);
             return Err(EngineError::Other(err_msg));
         }
         drop(writer);
         drop(rx);
         let _ = render_handle.join();
-        ctx.progress(0.96, "Finalizing video...");
+        report_finalize_progress(spec, ctx);
 
         let status = child
             .wait()
             .map_err(|e| EngineError::Other(format!("wait for ffmpeg failed: {e}")))?;
         let stderr_text = stderr_handle.join().unwrap_or_default();
         if ctx.cancelled() {
-            let _ = std::fs::remove_file(out_path);
+            let _ = std::fs::remove_file(spec.out_path);
             return Err(EngineError::Cancelled);
         }
         if !status.success() {
-            let _ = std::fs::remove_file(out_path);
+            let _ = std::fs::remove_file(spec.out_path);
             let detail = if stderr_text.is_empty() {
                 format!("ffmpeg exited with status {status}")
             } else {
@@ -742,11 +790,121 @@ pub(super) mod native {
                 return Err(EngineError::Other(err_msg));
             }
             written += 1;
-            let frac = 0.10 + 0.85 * (written as f32 / total as f32);
-            ctx.progress(frac, &format!("Encoding frame {written} / {total}..."));
+            report_encode_progress(spec, written, total, ctx);
         }
 
-        finalize_ffmpeg(writer, child, stderr_handle, render_handle, spec.out_path, rx, ctx)
+        finalize_ffmpeg(writer, child, stderr_handle, render_handle, spec, rx, ctx)
+    }
+
+    fn write_concat_list_file(chunk_paths: &[PathBuf]) -> Result<PathBuf> {
+        let chunk_dir = chunk_paths
+            .first()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let list_path = chunk_dir.join("concat_list.txt");
+        let cwd = std::env::current_dir().ok();
+        let mut content = String::new();
+        for p in chunk_paths {
+            let resolved = if p.is_absolute() {
+                p.clone()
+            } else if let Some(base) = cwd.as_ref() {
+                base.join(p)
+            } else {
+                p.clone()
+            };
+            content.push_str(&super::format_ffmpeg_concat_entry(&resolved));
+            content.push('\n');
+        }
+        std::fs::write(&list_path, content)
+            .map_err(|e| EngineError::Other(format!("write `{}`: {e}", list_path.display())))?;
+        Ok(list_path)
+    }
+
+    fn wait_concat_child(
+        mut child: Child,
+        stderr_handle: JoinHandle<String>,
+        out_path: &Path,
+        ctx: &JobCtx,
+    ) -> Result<()> {
+        let status = loop {
+            if ctx.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                let _ = std::fs::remove_file(out_path);
+                return Err(EngineError::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_handle.join();
+                    let _ = std::fs::remove_file(out_path);
+                    return Err(EngineError::Other(format!("wait for ffmpeg concat failed: {e}")));
+                }
+            }
+        };
+        let stderr_text = stderr_handle.join().unwrap_or_default();
+        if ctx.cancelled() {
+            let _ = std::fs::remove_file(out_path);
+            return Err(EngineError::Cancelled);
+        }
+        if !status.success() {
+            let _ = std::fs::remove_file(out_path);
+            let detail = if stderr_text.is_empty() {
+                format!("ffmpeg concat exited with status {status}")
+            } else {
+                format!("ffmpeg concat failed ({status}): {stderr_text}")
+            };
+            return Err(EngineError::Other(detail));
+        }
+        Ok(())
+    }
+
+    /// Stream-copies ordered video chunks into `out_path` via FFmpeg's concat demuxer without
+    /// re-encoding video, optionally muxing `wav_path` into AAC audio.
+    pub(in crate::cmd::playblast_cmds) fn concat_video_chunks(
+        ffmpeg_exe: &Path,
+        chunk_paths: &[PathBuf],
+        wav_path: Option<&Path>,
+        out_path: &Path,
+        ctx: &JobCtx,
+    ) -> Result<()> {
+        if chunk_paths.is_empty() {
+            return Err(EngineError::Other("no video chunks to concatenate".into()));
+        }
+        ctx.check()?;
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", parent.display())))?;
+        }
+        let list_path = write_concat_list_file(chunk_paths)?;
+
+        let mut cmd = new_ffmpeg_command(ffmpeg_exe);
+        cmd.arg("-y")
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(&list_path);
+        if let Some(wav) = wav_path {
+            cmd.arg("-i").arg(wav);
+        }
+        cmd.args(["-c:v", "copy"]);
+        if wav_path.is_some() {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        }
+        cmd.args(["-movflags", "+faststart"])
+            .arg(out_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| EngineError::Other(format!("failed to start ffmpeg concat (`{}`): {e}", ffmpeg_exe.display())))?;
+        let stderr_handle = spawn_stderr_drainer(child.stderr.take());
+        wait_concat_child(child, stderr_handle, out_path, ctx)
     }
 }
 
@@ -886,5 +1044,26 @@ mod tests {
             );
             assert!(mf_note.as_deref().is_some_and(|n| n.contains("Media Foundation")));
         }
+    }
+
+    #[test]
+    fn format_ffmpeg_concat_entry_escapes_windows_paths_and_quotes() {
+        let win_path = Path::new(r"D:\My Projects\Director's Cut\shot 01\chunk_0000.mp4");
+        assert_eq!(
+            format_ffmpeg_concat_entry(win_path),
+            r"file 'D:/My Projects/Director'\''s Cut/shot 01/chunk_0000.mp4'"
+        );
+
+        let multi_quote = Path::new(r"C:\a'b'c\chunk_0001.mov");
+        assert_eq!(
+            format_ffmpeg_concat_entry(multi_quote),
+            r"file 'C:/a'\''b'\''c/chunk_0001.mov'"
+        );
+
+        let unix_path = Path::new("/tmp/renders/chunk 0002.mp4");
+        assert_eq!(
+            format_ffmpeg_concat_entry(unix_path),
+            "file '/tmp/renders/chunk 0002.mp4'"
+        );
     }
 }
