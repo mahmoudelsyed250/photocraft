@@ -442,6 +442,13 @@ pub fn resolve_linked_path(base_dir: &str, rel: &str) -> PathBuf {
     }
 }
 
+/// Returns the full on-disk path for `file_index` in `seq`, or `None` if out of bounds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn linked_frame_path(seq: &LinkedSequence, file_index: u32) -> Option<PathBuf> {
+    let rel = seq.files.get(file_index as usize)?;
+    Some(resolve_linked_path(&seq.base_dir, rel))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn affine_to_homography(m: [f64; 6]) -> Homography {
     // Affine [a, b, c, d, e, f] -> Homography [a, c, e, b, d, f, 0, 0, 1].
@@ -947,6 +954,73 @@ fn finish_fast_rgba8_reduced(seq: &LinkedSequence, base_px: &[u8], pl: FastPlace
     warp_linked_surface(&small, small_rect, &total_h, pl.spec.doc_size, pl.spec.div, false)
 }
 
+/// Decoded, scaled, and positioned linked frame stored as flat RGBA8 bytes without surface tiling.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct FlatRgba8Frame {
+    pub width: u32,
+    pub height: u32,
+    pub ox: i32,
+    pub oy: i32,
+    pub has_alpha: bool,
+    pub pixels: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_skipped_fast_ext(path: &Path) -> bool {
+    path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("tga") || e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")
+    })
+}
+
+/// Decodes a linked image directly into a flat RGBA8 frame buffer without allocating or tiling a
+/// `Surface`, when `seq.transform` is an integer-aligned pure translation, the extension is not
+/// `tga`/`tif`/`tiff`, and no embedded ICC profile is present.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_linked_flat_rgba8_from_bytes(
+    bytes: &[u8],
+    path: &Path,
+    seq: &LinkedSequence,
+    doc_size: Size,
+    div: u8,
+) -> Result<Option<FlatRgba8Frame>> {
+    let Some((tx, ty)) = is_pure_translation(seq.transform) else {
+        return Ok(None);
+    };
+    if has_skipped_fast_ext(path) {
+        return Ok(None);
+    }
+    let Ok(img) = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()) else {
+        return Ok(None);
+    };
+    if img.icc.is_some() {
+        return Ok(None);
+    }
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > photocraft_compose::MAX_RENDER_PIXELS {
+        return Ok(None);
+    }
+    let has_alpha = matches!(img.layout(), photocraft_codecs::ChannelLayout::Rgba | photocraft_codecs::ChannelLayout::GrayA);
+    let Some(rgba) = crate::animation_sequence_cmds::img_to_rgba8(&img) else {
+        return Ok(None);
+    };
+    let scale = if seq.scale.is_finite() { seq.scale.clamp(0.05, 1.0) } else { 1.0 };
+    let (fw, fh, base_px) = if scale < 0.999 {
+        crate::animation_sequence_cmds::downscale_rgba8(w, h, &rgba, scale)
+    } else {
+        (w, h, rgba)
+    };
+    let (dx, dy) = crate::animation_sequence_cmds::center_offset(fw, fh, doc_size, seq.center_align);
+    let ox = dx.saturating_add(tx);
+    let oy = dy.saturating_add(ty);
+    let eff_div = normalize_divisor(div);
+    let (width, height, pixels) = if eff_div > 1 {
+        downscale_rgba8_fast_div(fw, fh, &base_px, eff_div)
+    } else {
+        (fw, fh, base_px)
+    };
+    Ok(Some(FlatRgba8Frame { width, height, ox, oy, has_alpha, pixels }))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_linked_fast_rgba8(
     bytes: &[u8],
@@ -954,13 +1028,7 @@ fn decode_linked_fast_rgba8(
     seq: &LinkedSequence,
     spec: FastDecodeSpec,
 ) -> Result<Option<Surface>> {
-    if spec.target_fmt != PixelFormat::RGBA8 {
-        return Ok(None);
-    }
-    let skip_ext = path.extension().is_some_and(|e| {
-        e.eq_ignore_ascii_case("tga") || e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")
-    });
-    if skip_ext {
+    if spec.target_fmt != PixelFormat::RGBA8 || has_skipped_fast_ext(path) {
         return Ok(None);
     }
     let Ok(img) = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()) else {
@@ -1086,6 +1154,47 @@ pub fn resolve_linked_surface_with_quality(
     }
 }
 
+/// Options for decoding a linked frame surface during export / Playblast.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ExportSurfaceOpts {
+    pub doc_size: Size,
+    pub target_fmt: PixelFormat,
+    pub preview_divisor: u8,
+    pub high_quality: bool,
+}
+
+/// Like [`resolve_linked_surface_for_export`], reading encoded bytes via `read_bytes` (e.g. from an
+/// async SSD prefetcher) when the frame is not already present in the live playback LRU cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_linked_surface_for_export_with<F>(
+    seq: &LinkedSequence,
+    file_index: u32,
+    opts: ExportSurfaceOpts,
+    read_bytes: F,
+) -> Result<Surface>
+where
+    F: FnOnce(&Path) -> Result<Vec<u8>>,
+{
+    let div = if opts.high_quality { 1 } else { normalize_divisor(opts.preview_divisor) };
+    let hq_key = opts.high_quality && div == 1 && has_non_identity_transform(seq) && is_pure_translation(seq.transform).is_none();
+    let key = LinkedFrameKey::from_seq_with_quality(seq, file_index, opts.doc_size, opts.target_fmt, div, hq_key);
+    if let Some(hit) = global_cache().get(&key) {
+        return Ok(hit);
+    }
+    if div > 1 && !opts.high_quality {
+        let full_key = LinkedFrameKey::from_seq_with_quality(seq, file_index, opts.doc_size, opts.target_fmt, 1, false);
+        if let Some(hit) = global_cache().get(&full_key) {
+            return Ok(hit);
+        }
+    }
+    let path = linked_frame_path(seq, file_index)
+        .ok_or_else(|| EngineError::Other(format!("linked frame index {file_index} out of bounds")))?;
+    let bytes = read_bytes(&path)?;
+    let spec = FastDecodeSpec { doc_size: opts.doc_size, target_fmt: opts.target_fmt, div, high_quality: opts.high_quality };
+    decode_linked_bytes(&bytes, &path, seq, spec)
+}
+
 /// Decodes a linked frame for Playblast / export without inserting into the live playback LRU cache.
 ///
 /// Reuses any already-cached frame (including a cached full-resolution `div = 1` surface when
@@ -1099,35 +1208,18 @@ pub fn resolve_linked_surface_for_export(
     preview_divisor: u8,
     high_quality: bool,
 ) -> Result<Surface> {
-    let div = if high_quality { 1 } else { normalize_divisor(preview_divisor) };
-    let hq_key = high_quality && div == 1 && has_non_identity_transform(seq) && is_pure_translation(seq.transform).is_none();
-    let key = LinkedFrameKey::from_seq_with_quality(seq, file_index, doc_size, target_fmt, div, hq_key);
-    if let Some(hit) = global_cache().get(&key) {
-        return Ok(hit);
-    }
-    if div > 1 && !high_quality {
-        let full_key = LinkedFrameKey::from_seq_with_quality(seq, file_index, doc_size, target_fmt, 1, false);
-        if let Some(hit) = global_cache().get(&full_key) {
-            return Ok(hit);
-        }
-    }
-    let rel = seq
-        .files
-        .get(file_index as usize)
-        .ok_or_else(|| EngineError::Other(format!("linked frame index {file_index} out of bounds")))?;
-    let path = resolve_linked_path(&seq.base_dir, rel);
-
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let bytes = crate::allocation::read_file_within(&path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
-            .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
-        let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality };
-        decode_linked_bytes(&bytes, &path, seq, spec)
+        let opts = ExportSurfaceOpts { doc_size, target_fmt, preview_divisor, high_quality };
+        resolve_linked_surface_for_export_with(seq, file_index, opts, |path| {
+            crate::allocation::read_file_within(path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
+                .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))
+        })
     }
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = path;
+        let _ = (seq, file_index, doc_size, target_fmt, preview_divisor, high_quality);
         Err(EngineError::Other("reading linked image sequences from disk is unavailable on the web".into()))
     }
 }
@@ -1814,6 +1906,57 @@ mod tests {
         let reused = resolve_linked_surface_for_export(&seq, 0, doc_sz, PixelFormat::RGBA8, 2, false).unwrap();
         assert!(same_surface_tiles(&reused, &exported));
         assert!(!global_cache().contains(&key_half), "div=2 export must not pollute global cache when reusing div=1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decode_linked_flat_rgba8_skips_surface_tiling_for_pure_translation() {
+        let dir = std::env::temp_dir().join(format!("photocraft-linked-flat-rgba8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "frame_001.png", [72, 164, 230, 255]);
+
+        let seq = LinkedSequence {
+            base_dir: dir.to_string_lossy().into_owned(),
+            files: vec!["frame_001.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: [1.0, 0.0, 0.0, 1.0, 11.0, -5.0],
+        };
+        let path = linked_frame_path(&seq, 0).expect("valid index");
+        assert_eq!(path, dir.join("frame_001.png"));
+        assert!(linked_frame_path(&seq, 1).is_none());
+
+        let doc_sz = Size::new(64, 48);
+        let bytes = std::fs::read(&path).unwrap();
+        let flat = decode_linked_flat_rgba8_from_bytes(&bytes, &path, &seq, doc_sz, 1)
+            .unwrap()
+            .expect("pure translation must decode flat RGBA8");
+        let surf = resolve_linked_surface_for_export(&seq, 0, doc_sz, PixelFormat::RGBA8, 1, false).unwrap();
+        let bounds = surf.content_bounds();
+        assert_eq!((flat.ox, flat.oy), (bounds.x0, bounds.y0));
+        assert_eq!((flat.width, flat.height), (bounds.width(), bounds.height()));
+
+        let ref_f32 = surf.read_region(bounds);
+        let ref_u8: Vec<u8> = ref_f32.iter().map(|&v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+        assert_eq!(flat.pixels, ref_u8);
+
+        let flat_half = decode_linked_flat_rgba8_from_bytes(&bytes, &path, &seq, doc_sz, 2)
+            .unwrap()
+            .expect("div=2 pure translation must decode reduced flat RGBA8");
+        assert_eq!((flat_half.width, flat_half.height), (4, 4));
+        assert_eq!((flat_half.ox, flat_half.oy), (flat.ox, flat.oy));
+        assert_eq!(&flat_half.pixels[..4], &[72, 164, 230, 255]);
+
+        let mut rotated = seq.clone();
+        rotated.transform = [0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
+        assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &rotated, doc_sz, 1).unwrap().is_none());
+
+        let mut scaled = seq;
+        scaled.transform = [1.5, 0.0, 0.0, 1.5, 0.0, 0.0];
+        assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &scaled, doc_sz, 1).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

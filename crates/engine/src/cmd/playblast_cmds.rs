@@ -35,6 +35,12 @@ const MAX_PLAYBLAST_FRAMES: usize = 10_000;
 const MAX_STATIC_FLATTEN_AREA: u64 = 64_000_000;
 #[cfg(not(target_arch = "wasm32"))]
 const STREAM_CHANNEL_CAPACITY: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const PREFETCH_CHANNEL_CAPACITY: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const PREFETCH_READY_LIMIT: usize = 32;
 const DEDUPE_MAX_ENTRIES: usize = 24;
 const DEDUPE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_BUFFER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
@@ -602,6 +608,694 @@ fn export_linked_high_quality(div: u8, fmt: PlayblastFormat, quality: PlayblastQ
     div == 1 && (video_preset == PlayblastVideoPreset::High || (!fmt.is_video() && matches!(quality, PlayblastQuality::Full)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_layer_linked_paths_at(
+    doc: &Document,
+    layers: &[photocraft_doc::Layer],
+    frame: usize,
+    depth: usize,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    for l in layers {
+        if !doc.props_at(l, frame).visible {
+            continue;
+        }
+        if let Some(v) = &l.video
+            && let Some(seq) = &v.linked
+            && !v.is_empty()
+            && (v.show_altered || v.original_frames.is_none())
+        {
+            let at = frame.min(v.len().saturating_sub(1));
+            if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && let Some(path) = crate::linked_seq_cache::linked_frame_path(seq, idx)
+                && seen.insert(path.clone())
+            {
+                out.push(path);
+            }
+        }
+        if let Some(ch) = l.children() {
+            collect_layer_linked_paths_at(doc, ch, frame, depth + 1, seen, out);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_linked_prefetch_paths(doc: &Document, from: usize, to: usize) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for f in from..=to {
+        collect_layer_linked_paths_at(doc, &doc.layers, f, 0, &mut seen, &mut out);
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PrefetchConsumerState {
+    rx: Option<std::sync::mpsc::Receiver<(PathBuf, Vec<u8>)>>,
+    ready: std::collections::HashMap<PathBuf, Vec<u8>>,
+    order: std::collections::VecDeque<PathBuf>,
+    ready_bytes: usize,
+}
+
+/// Bounded single-thread SSD prefetcher (`pc-playblast-io`) that reads upcoming linked sequence
+/// frame bytes ahead of decoding while keeping buffered memory capped at ~64 MiB.
+#[cfg(not(target_arch = "wasm32"))]
+struct LinkedFilePrefetcher {
+    consumer: std::sync::Mutex<PrefetchConsumerState>,
+    budget: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LinkedFilePrefetcher {
+    fn read_disk_file(path: &Path) -> Result<Vec<u8>> {
+        crate::allocation::read_file_within(path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
+            .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))
+    }
+
+    fn release_budget(budget: &(std::sync::Mutex<usize>, std::sync::Condvar), bytes: usize) {
+        let (lock, cvar) = budget;
+        let mut used = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *used = used.saturating_sub(bytes);
+        cvar.notify_all();
+    }
+
+    fn wait_for_budget(
+        budget: &(std::sync::Mutex<usize>, std::sync::Condvar),
+        stop: &std::sync::atomic::AtomicBool,
+        ctx: &JobCtx,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let (lock, cvar) = budget;
+        let mut used = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *used >= PREFETCH_MAX_BYTES {
+            if stop.load(Ordering::Acquire) || ctx.cancelled() {
+                return false;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(used, std::time::Duration::from_millis(25))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            used = guard;
+        }
+        !stop.load(Ordering::Acquire) && !ctx.cancelled()
+    }
+
+    fn io_worker_loop(
+        paths: Vec<PathBuf>,
+        tx: &std::sync::mpsc::SyncSender<(PathBuf, Vec<u8>)>,
+        budget: &(std::sync::Mutex<usize>, std::sync::Condvar),
+        stop: &std::sync::atomic::AtomicBool,
+        ctx: &JobCtx,
+    ) {
+        for path in paths {
+            if !Self::wait_for_budget(budget, stop, ctx) {
+                break;
+            }
+            let Ok(bytes) = Self::read_disk_file(&path) else {
+                continue;
+            };
+            let len = bytes.len();
+            {
+                let (lock, _) = budget;
+                let mut used = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *used = used.saturating_add(len);
+            }
+            if tx.send((path, bytes)).is_err() {
+                Self::release_budget(budget, len);
+                break;
+            }
+        }
+    }
+
+    fn start(doc: &Document, from: usize, to: usize, ctx: &JobCtx) -> Option<Self> {
+        let paths = collect_linked_prefetch_paths(doc, from, to);
+        if paths.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(PREFETCH_CHANNEL_CAPACITY);
+        let budget = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bg_budget = Arc::clone(&budget);
+        let bg_stop = Arc::clone(&stop);
+        let bg_ctx = ctx.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("pc-playblast-io".into())
+            .spawn(move || Self::io_worker_loop(paths, &tx, &bg_budget, &bg_stop, &bg_ctx))
+            .ok();
+        let rx_opt = if handle.is_some() { Some(rx) } else { None };
+        Some(Self {
+            consumer: std::sync::Mutex::new(PrefetchConsumerState {
+                rx: rx_opt,
+                ready: std::collections::HashMap::new(),
+                order: std::collections::VecDeque::new(),
+                ready_bytes: 0,
+            }),
+            budget,
+            stop,
+            handle,
+        })
+    }
+
+    fn evict_excess_ready(state: &mut PrefetchConsumerState, budget: &(std::sync::Mutex<usize>, std::sync::Condvar)) {
+        let mut freed = 0usize;
+        while state.ready.len() > PREFETCH_READY_LIMIT
+            || (state.ready.len() > 1 && state.ready_bytes > PREFETCH_MAX_BYTES / 2)
+        {
+            let Some(old_path) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(old_bytes) = state.ready.remove(&old_path) {
+                let len = old_bytes.len();
+                state.ready_bytes = state.ready_bytes.saturating_sub(len);
+                freed = freed.saturating_add(len);
+            }
+        }
+        if freed > 0 {
+            Self::release_budget(budget, freed);
+        }
+    }
+
+    fn take_ready(&self, path: &Path) -> Option<Vec<u8>> {
+        let mut state = self.consumer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bytes) = state.ready.remove(path) {
+            let len = bytes.len();
+            state.ready_bytes = state.ready_bytes.saturating_sub(len);
+            Self::release_budget(&self.budget, len);
+            return Some(bytes);
+        }
+        let mut drained = Vec::new();
+        if let Some(rx) = state.rx.as_ref() {
+            while let Ok(item) = rx.try_recv() {
+                drained.push(item);
+            }
+        }
+        let mut found = None;
+        for (p, data) in drained {
+            if found.is_none() && p == path {
+                Self::release_budget(&self.budget, data.len());
+                found = Some(data);
+            } else {
+                let len = data.len();
+                if let Some(prev) = state.ready.insert(p.clone(), data) {
+                    state.ready_bytes = state.ready_bytes.saturating_sub(prev.len());
+                    Self::release_budget(&self.budget, prev.len());
+                }
+                state.ready_bytes = state.ready_bytes.saturating_add(len);
+                state.order.push_back(p);
+            }
+        }
+        Self::evict_excess_ready(&mut state, &self.budget);
+        found
+    }
+
+    fn take_or_read(&self, path: &Path) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.take_ready(path) {
+            return Ok(bytes);
+        }
+        Self::read_disk_file(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LinkedFilePrefetcher {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut state = self.consumer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.rx.take();
+            state.ready.clear();
+            state.order.clear();
+            state.ready_bytes = 0;
+        }
+        {
+            let (lock, cvar) = &*self.budget;
+            let mut used = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *used = 0;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn camera_track_is_trivial_always(track: &photocraft_doc::CameraTrack) -> bool {
+    if !track.enabled {
+        return true;
+    }
+    if track.has_shake() || track.motion_blur.enabled || track.aspect_preset != CameraAspectPreset::MatchCanvas {
+        return false;
+    }
+    track.keys.iter().all(|k| {
+        k.x.abs() < 1e-4 && k.y.abs() < 1e-4 && (k.zoom - 1.0).abs() < 1e-4 && k.rotation.abs() < 1e-4
+    })
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn layer_video_is_fast_rgba8_eligible(v: &photocraft_doc::VideoData) -> bool {
+    use photocraft_color::PixelFormat;
+    use photocraft_doc::BlendMode;
+
+    if v.overrides.frames.values().any(|ov| ov.blend.is_some_and(|b| b != BlendMode::Normal)) {
+        return false;
+    }
+    if !v.cels.iter().all(|c| c.surface.format() == PixelFormat::RGBA8) {
+        return false;
+    }
+    if v.original_frames.as_ref().is_some_and(|fs| fs.iter().any(|s| s.format() != PixelFormat::RGBA8)) {
+        return false;
+    }
+    if let Some(seq) = &v.linked
+        && crate::linked_seq_cache::is_pure_translation(seq.transform).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn layer_is_fast_rgba8_eligible(layer: &photocraft_doc::Layer) -> bool {
+    use photocraft_color::PixelFormat;
+    use photocraft_doc::{AdvancedBlending, BlendIf, BlendMode, LayerContent};
+
+    let could_be_visible = layer.visible
+        || layer
+            .video
+            .as_ref()
+            .is_some_and(|v| v.overrides.frames.values().any(|ov| ov.visible == Some(true)));
+    if !could_be_visible {
+        return true;
+    }
+    let LayerContent::Raster(surf) = &layer.content else {
+        return false;
+    };
+    if surf.format() != PixelFormat::RGBA8 {
+        return false;
+    }
+    if layer.blend != BlendMode::Normal
+        || layer.clipped
+        || layer.mask.is_some()
+        || layer.vector_mask.is_some()
+        || (layer.effects.enabled && !layer.effects.items.is_empty())
+        || layer.excluded_channels != 0
+        || layer.blend_if != BlendIf::default()
+        || layer.advanced != AdvancedBlending::default()
+    {
+        return false;
+    }
+    layer.video.as_ref().is_none_or(layer_video_is_fast_rgba8_eligible)
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn is_fast_rgba8_eligible(doc: &Document, opts: FrameRenderOpts) -> bool {
+    use photocraft_color::{ColorMode, SampleType};
+
+    if doc.mode != ColorMode::Rgb || doc.depth != SampleType::U8 || !doc.channels.is_empty() {
+        return false;
+    }
+    if doc.size.width == 0 || doc.size.height == 0 {
+        return false;
+    }
+    if opts.out_w < doc.size.width
+        || opts.out_h < doc.size.height
+        || opts.out_w.saturating_sub(doc.size.width) > 1
+        || opts.out_h.saturating_sub(doc.size.height) > 1
+    {
+        return false;
+    }
+    if opts.use_camera
+        && doc.cameras.as_ref().is_some_and(|rig| !rig.tracks.iter().all(camera_track_is_trivial_always))
+    {
+        return false;
+    }
+    doc.layers.iter().all(layer_is_fast_rgba8_eligible)
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn blend_pixel_rgba8(dst: &mut [u8; 4], src: [u8; 4], op_q16: u32) {
+    let sa = if op_q16 >= 65_536 {
+        u32::from(src[3])
+    } else {
+        (u32::from(src[3]) * op_q16 + 32_768) >> 16
+    };
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        *dst = [src[0], src[1], src[2], 255];
+        return;
+    }
+    let da = u32::from(dst[3]);
+    if da == 255 {
+        let inv = 255 - sa;
+        dst[0] = div255_round(u32::from(src[0]) * sa + u32::from(dst[0]) * inv) as u8;
+        dst[1] = div255_round(u32::from(src[1]) * sa + u32::from(dst[1]) * inv) as u8;
+        dst[2] = div255_round(u32::from(src[2]) * sa + u32::from(dst[2]) * inv) as u8;
+        return;
+    }
+    if da == 0 {
+        *dst = [src[0], src[1], src[2], sa as u8];
+        return;
+    }
+    let sa_w = sa * 255;
+    let da_w = da * (255 - sa);
+    let out_a_w = sa_w + da_w;
+    let half = out_a_w >> 1;
+    dst[0] = ((u32::from(src[0]) * sa_w + u32::from(dst[0]) * da_w + half) / out_a_w).min(255) as u8;
+    dst[1] = ((u32::from(src[1]) * sa_w + u32::from(dst[1]) * da_w + half) / out_a_w).min(255) as u8;
+    dst[2] = ((u32::from(src[2]) * sa_w + u32::from(dst[2]) * da_w + half) / out_a_w).min(255) as u8;
+    dst[3] = div255_round(out_a_w).min(255) as u8;
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+struct FastRgba8Canvas<'a> {
+    pixels: &'a mut [u8],
+    out_w: usize,
+    doc_w: i32,
+    doc_h: i32,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn blend_row_rgba8(dst_row: &mut [u8], src_row: &[u8], op_q16: u32, opaque_src: bool) {
+    if opaque_src && op_q16 >= 65_536 {
+        let len = dst_row.len().min(src_row.len());
+        if let (Some(d), Some(s)) = (dst_row.get_mut(..len), src_row.get(..len)) {
+            d.copy_from_slice(s);
+        }
+        return;
+    }
+    for (dst_px, &src_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0) {
+        blend_pixel_rgba8(dst_px, src_px, op_q16);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composite_flat_rgba8_frame(
+    canvas: &mut FastRgba8Canvas<'_>,
+    flat: &crate::linked_seq_cache::FlatRgba8Frame,
+    eff_op: f32,
+) {
+    let fw = i32::try_from(flat.width).unwrap_or(0);
+    let fh = i32::try_from(flat.height).unwrap_or(0);
+    if fw <= 0 || fh <= 0 {
+        return;
+    }
+    let x0 = flat.ox.max(0);
+    let y0 = flat.oy.max(0);
+    let x1 = flat.ox.saturating_add(fw).min(canvas.doc_w);
+    let y1 = flat.oy.saturating_add(fh).min(canvas.doc_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let op_q16 = if eff_op >= 0.999 { 65_536 } else { (eff_op * 65_536.0 + 0.5) as u32 };
+    let opaque_src = !flat.has_alpha;
+    let span_bytes = (x1 - x0) as usize * 4;
+    let src_stride = flat.width as usize * 4;
+    let dst_stride = canvas.out_w * 4;
+    let src_x_off = (x0 - flat.ox) as usize * 4;
+    let dst_x_off = x0 as usize * 4;
+
+    for y in y0..y1 {
+        let sy = (y - flat.oy) as usize;
+        let src_start = sy * src_stride + src_x_off;
+        let dst_start = y as usize * dst_stride + dst_x_off;
+        if let (Some(src_row), Some(dst_row)) = (
+            flat.pixels.get(src_start..src_start + span_bytes),
+            canvas.pixels.get_mut(dst_start..dst_start + span_bytes),
+        ) {
+            blend_row_rgba8(dst_row, src_row, op_q16, opaque_src);
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn composite_tile_bytes(canvas: &mut FastRgba8Canvas<'_>, tx0: i32, ty0: i32, tile_bytes: &[u8], op_q16: u32) {
+    let ts = photocraft_geom::TILE_SIZE;
+    let x0 = tx0.max(0);
+    let y0 = ty0.max(0);
+    let x1 = tx0.saturating_add(ts).min(canvas.doc_w);
+    let y1 = ty0.saturating_add(ts).min(canvas.doc_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span_bytes = (x1 - x0) as usize * 4;
+    let tile_stride = ts as usize * 4;
+    let dst_stride = canvas.out_w * 4;
+    let src_x_off = (x0 - tx0) as usize * 4;
+    let dst_x_off = x0 as usize * 4;
+
+    for y in y0..y1 {
+        let sy = (y - ty0) as usize;
+        let src_start = sy * tile_stride + src_x_off;
+        let dst_start = y as usize * dst_stride + dst_x_off;
+        if let (Some(src_row), Some(dst_row)) = (
+            tile_bytes.get(src_start..src_start + span_bytes),
+            canvas.pixels.get_mut(dst_start..dst_start + span_bytes),
+        ) {
+            blend_row_rgba8(dst_row, src_row, op_q16, false);
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn composite_solid_tile(canvas: &mut FastRgba8Canvas<'_>, tx0: i32, ty0: i32, px: [u8; 4], op_q16: u32) {
+    let ts = photocraft_geom::TILE_SIZE;
+    let x0 = tx0.max(0);
+    let y0 = ty0.max(0);
+    let x1 = tx0.saturating_add(ts).min(canvas.doc_w);
+    let y1 = ty0.saturating_add(ts).min(canvas.doc_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span_bytes = (x1 - x0) as usize * 4;
+    let dst_stride = canvas.out_w * 4;
+    let dst_x_off = x0 as usize * 4;
+
+    for y in y0..y1 {
+        let dst_start = y as usize * dst_stride + dst_x_off;
+        if let Some(dst_row) = canvas.pixels.get_mut(dst_start..dst_start + span_bytes) {
+            for dst_px in dst_row.as_chunks_mut::<4>().0 {
+                blend_pixel_rgba8(dst_px, px, op_q16);
+            }
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn composite_surface_rgba8(canvas: &mut FastRgba8Canvas<'_>, surf: &photocraft_raster::Surface, eff_op: f32) {
+    let op_q16 = if eff_op >= 0.999 { 65_536 } else { (eff_op * 65_536.0 + 0.5) as u32 };
+    let ts = photocraft_geom::TILE_SIZE;
+    let default_opaque_px = match surf.default_bytes() {
+        &[r, g, b, a] if a > 0 => Some([r, g, b, a]),
+        _ => None,
+    };
+    if let Some(def_px) = default_opaque_px {
+        let stored: std::collections::HashMap<photocraft_geom::TileCoord, &Arc<photocraft_raster::Tile>> =
+            surf.tiles().map(|(&c, t)| (c, t)).collect();
+        let tiles_x = (canvas.doc_w.max(0) as u32).div_ceil(ts as u32) as i32;
+        let tiles_y = (canvas.doc_h.max(0) as u32).div_ceil(ts as u32) as i32;
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let tc = photocraft_geom::TileCoord::new(tx, ty);
+                if let Some(tile) = stored.get(&tc) {
+                    let bytes = tile.bytes();
+                    composite_tile_bytes(canvas, tx * ts, ty * ts, &bytes, op_q16);
+                } else {
+                    composite_solid_tile(canvas, tx * ts, ty * ts, def_px, op_q16);
+                }
+            }
+        }
+        return;
+    }
+    for (tc, tile) in surf.tiles() {
+        let tx0 = tc.tx.saturating_mul(ts);
+        let ty0 = tc.ty.saturating_mul(ts);
+        if tx0 >= canvas.doc_w || ty0 >= canvas.doc_h || tx0 + ts <= 0 || ty0 + ts <= 0 {
+            continue;
+        }
+        let bytes = tile.bytes();
+        composite_tile_bytes(canvas, tx0, ty0, &bytes, op_q16);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn edge_replicate_rgba8(pixels: &mut [u8], doc_w: u32, doc_h: u32, out_w: u32, out_h: u32) {
+    let dw = doc_w as usize;
+    let dh = doc_h as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    if dw == 0 || dh == 0 || (dw >= ow && dh >= oh) {
+        return;
+    }
+    let row_bytes = ow * 4;
+    if ow > dw {
+        for y in 0..dh.min(oh) {
+            let row_start = y * row_bytes;
+            let edge_start = row_start + (dw - 1) * 4;
+            let edge = match pixels.get(edge_start..edge_start + 4) {
+                Some(&[r, g, b, a]) => [r, g, b, a],
+                _ => continue,
+            };
+            if let Some(tail) = pixels.get_mut(row_start + dw * 4..row_start + row_bytes) {
+                for px in tail.as_chunks_mut::<4>().0 {
+                    *px = edge;
+                }
+            }
+        }
+    }
+    if oh > dh {
+        let src_start = (dh - 1) * row_bytes;
+        for y in dh..oh {
+            let dst_start = y * row_bytes;
+            if dst_start + row_bytes <= pixels.len() && src_start + row_bytes <= pixels.len() {
+                pixels.copy_within(src_start..src_start + row_bytes, dst_start);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composite_linked_flat_layer(
+    canvas: &mut FastRgba8Canvas<'_>,
+    seq: &photocraft_doc::LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    eff_op: f32,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+) -> bool {
+    let Some(path) = crate::linked_seq_cache::linked_frame_path(seq, file_index) else {
+        return false;
+    };
+    let bytes_res = match prefetcher {
+        Some(pf) => pf.take_or_read(&path),
+        None => LinkedFilePrefetcher::read_disk_file(&path),
+    };
+    let Ok(bytes) = bytes_res else {
+        return false;
+    };
+    let Ok(Some(flat)) = crate::linked_seq_cache::decode_linked_flat_rgba8_from_bytes(&bytes, &path, seq, doc_size, 1) else {
+        return false;
+    };
+    composite_flat_rgba8_frame(canvas, &flat, eff_op);
+    true
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn composite_fast_layer(
+    canvas: &mut FastRgba8Canvas<'_>,
+    doc: &Document,
+    layer: &photocraft_doc::Layer,
+    frame: usize,
+    #[cfg(not(target_arch = "wasm32"))] prefetcher: Option<&LinkedFilePrefetcher>,
+) -> bool {
+    let props = doc.props_at(layer, frame);
+    if !props.visible {
+        return true;
+    }
+    let fill_op = if layer.fill_opacity.is_finite() { layer.fill_opacity.clamp(0.0, 1.0) } else { 1.0 };
+    let eff_op = (props.opacity * fill_op).clamp(0.0, 1.0);
+    if eff_op <= 0.0 {
+        return true;
+    }
+    if let Some(v) = &layer.video
+        && !v.is_empty()
+    {
+        let at = frame.min(v.len().saturating_sub(1));
+        if !v.show_altered && v.original_frames.is_some() {
+            if let Some(surf) = v.original_frames.as_ref().and_then(|fs| fs.get(at)) {
+                composite_surface_rgba8(canvas, surf, eff_op);
+            }
+            return true;
+        }
+        let Some(cel) = v.cel_at(at).and_then(|cid| v.cel(cid)) else {
+            return true;
+        };
+        if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
+            #[cfg(not(target_arch = "wasm32"))]
+            return composite_linked_flat_layer(canvas, seq, idx, doc.size, eff_op, prefetcher);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (idx, seq);
+                return false;
+            }
+        }
+        composite_surface_rgba8(canvas, &cel.surface, eff_op);
+        return true;
+    }
+    if let photocraft_doc::LayerContent::Raster(surf) = &layer.content {
+        composite_surface_rgba8(canvas, surf, eff_op);
+        return true;
+    }
+    false
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn try_composite_fast_rgba8(
+    doc: &Document,
+    frame: usize,
+    opts: FrameRenderOpts,
+    opaque_white_bg: bool,
+    #[cfg(not(target_arch = "wasm32"))] prefetcher: Option<&LinkedFilePrefetcher>,
+) -> Option<Vec<u8>> {
+    let total_bytes = (opts.out_w as usize).checked_mul(opts.out_h as usize)?.checked_mul(4)?;
+    let fill = if opaque_white_bg { 255u8 } else { 0u8 };
+    let mut pixels = vec![fill; total_bytes];
+    let mut canvas = FastRgba8Canvas {
+        pixels: &mut pixels,
+        out_w: opts.out_w as usize,
+        doc_w: i32::try_from(doc.size.width).ok()?,
+        doc_h: i32::try_from(doc.size.height).ok()?,
+    };
+    for layer in &doc.layers {
+        #[cfg(not(target_arch = "wasm32"))]
+        let ok = composite_fast_layer(&mut canvas, doc, layer, frame, prefetcher);
+        #[cfg(target_arch = "wasm32")]
+        let ok = composite_fast_layer(&mut canvas, doc, layer, frame);
+        if !ok {
+            return None;
+        }
+    }
+    edge_replicate_rgba8(&mut pixels, doc.size.width, doc.size.height, opts.out_w, opts.out_h);
+    Some(pixels)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_playblast_doc_with_prefetch<'a>(
+    base: &'a Document,
+    frame: usize,
+    opts: FrameRenderOpts,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+) -> photocraft_doc::FrameAt<'a> {
+    let mut resolved = base.frame_at(frame);
+    if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
+        let div = export_linked_divisor(base, frame, opts.out_w, opts.out_h, opts.use_camera);
+        let hq = export_linked_high_quality(div, opts.fmt, opts.quality, opts.video_preset);
+        if let Some(pf) = prefetcher {
+            crate::video_cmds::resolve_linked_layers_for_export_with_reader(doc, frame, div, hq, &|p| pf.take_or_read(p));
+        } else {
+            crate::video_cmds::resolve_linked_layers_for_export(doc, frame, div, hq);
+        }
+    }
+    resolved
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn prepare_playblast_doc(base: &Document, frame: usize, opts: FrameRenderOpts) -> photocraft_doc::FrameAt<'_> {
     let mut resolved = base.frame_at(frame);
     if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
@@ -815,6 +1509,145 @@ fn buffer_to_nv12(buf: &photocraft_compose::Buffer, width: u32, height: u32) -> 
     out
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn rgba8_over_white_i32(px: [u8; 4]) -> [i32; 3] {
+    let a = u32::from(px[3]);
+    if a == 255 {
+        [i32::from(px[0]), i32::from(px[1]), i32::from(px[2])]
+    } else {
+        let inv = 255 - a;
+        let mix = |c: u8| -> i32 { div255_round(u32::from(c) * a + 255 * inv) as i32 };
+        [mix(px[0]), mix(px[1]), mix(px[2])]
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn rgb_i32_to_y_bt709(rgb: [i32; 3]) -> u8 {
+    let y = 16 + ((11_966 * rgb[0] + 40_254 * rgb[1] + 4_064 * rgb[2] + 32_768) >> 16);
+    y.clamp(16, 235) as u8
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+fn rgb4_sum_to_uv_bt709(r4: i32, g4: i32, b4: i32) -> [u8; 2] {
+    let u = (((128 << 16) - 1_649 * r4 - 5_547 * g4 + 7_196 * b4 + 32_768) >> 16).clamp(16, 240) as u8;
+    let v = (((128 << 16) + 7_196 * r4 - 6_536 * g4 - 660 * b4 + 32_768) >> 16).clamp(16, 240) as u8;
+    [u, v]
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn write_rgba8_nv12_row_pair(y_pair: &mut [u8], uv_row: &mut [u8], src_pair: &[[u8; 4]], w: usize) {
+    let Some((y_top, y_bot)) = y_pair.split_at_mut_checked(w) else {
+        return;
+    };
+    let Some((src_top, src_bot)) = src_pair.split_at_checked(w) else {
+        return;
+    };
+    for ((((yt, yb), uv), st), sb) in y_top
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(y_bot.as_chunks_mut::<2>().0)
+        .zip(uv_row.as_chunks_mut::<2>().0)
+        .zip(src_top.as_chunks::<2>().0)
+        .zip(src_bot.as_chunks::<2>().0)
+    {
+        let p00 = rgba8_over_white_i32(st[0]);
+        let p01 = rgba8_over_white_i32(st[1]);
+        let p10 = rgba8_over_white_i32(sb[0]);
+        let p11 = rgba8_over_white_i32(sb[1]);
+        yt[0] = rgb_i32_to_y_bt709(p00);
+        yt[1] = rgb_i32_to_y_bt709(p01);
+        yb[0] = rgb_i32_to_y_bt709(p10);
+        yb[1] = rgb_i32_to_y_bt709(p11);
+        let r4 = p00[0] + p01[0] + p10[0] + p11[0];
+        let g4 = p00[1] + p01[1] + p10[1] + p11[1];
+        let b4 = p00[2] + p01[2] + p10[2] + p11[2];
+        *uv = rgb4_sum_to_uv_bt709(r4, g4, b4);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn rgba8_to_nv12_impl(rgba: &[u8], width: u32, height: u32, parallel: bool) -> Vec<u8> {
+    let w = (width as usize) & !1;
+    let h = (height as usize) & !1;
+    let y_len = w.saturating_mul(h);
+    let uv_len = (w / 2).saturating_mul(h / 2).saturating_mul(2);
+    let mut out = vec![0u8; y_len.saturating_add(uv_len)];
+    let src_quads = rgba.as_chunks::<4>().0;
+    if w == 0 || h == 0 || src_quads.len() < y_len {
+        if let Some((y_plane, uv_plane)) = out.split_at_mut_checked(y_len) {
+            y_plane.fill(16);
+            uv_plane.fill(128);
+        }
+        return out;
+    }
+    let Some((y_plane, uv_plane)) = out.split_at_mut_checked(y_len) else {
+        return out;
+    };
+    let Some(src_px) = src_quads.get(..y_len) else {
+        return out;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel {
+        use rayon::prelude::*;
+        y_plane
+            .par_chunks_exact_mut(2 * w)
+            .zip(uv_plane.par_chunks_exact_mut(w))
+            .zip(src_px.par_chunks_exact(2 * w))
+            .for_each(|((y_pair, uv_row), src_pair)| {
+                write_rgba8_nv12_row_pair(y_pair, uv_row, src_pair, w);
+            });
+        return out;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = parallel;
+    for ((y_pair, uv_row), src_pair) in y_plane
+        .chunks_exact_mut(2 * w)
+        .zip(uv_plane.chunks_exact_mut(w))
+        .zip(src_px.chunks_exact(2 * w))
+    {
+        write_rgba8_nv12_row_pair(y_pair, uv_row, src_pair, w);
+    }
+    out
+}
+
+/// Converts a flat RGBA8 buffer directly into BT.709 limited-range NV12 bytes (`Y` in `[16..=235]`,
+/// interleaved `UV` in `[16..=240]`) in parallel via `rayon` without any `f32` conversion.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn rgba8_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    rgba8_to_nv12_impl(rgba, width, height, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_rgba8_frame_bytes(rgba: Vec<u8>, w: u32, h: u32, fmt: PlayblastFormat) -> Result<Vec<u8>> {
+    use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image, PngCompression};
+    match fmt {
+        PlayblastFormat::Png => {
+            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba).map_err(|e| EngineError::Other(e.to_string()))?;
+            let opts = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
+            photocraft_codecs::encode(&img, Format::Png, &opts).map_err(|e| EngineError::Other(e.to_string()))
+        }
+        PlayblastFormat::Webp => {
+            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba).map_err(|e| EngineError::Other(e.to_string()))?;
+            photocraft_codecs::encode(&img, Format::WebP, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
+        }
+        PlayblastFormat::Jpg => {
+            let mut rgb = Vec::with_capacity((rgba.len() / 4).saturating_mul(3));
+            for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+            let img = Image::from_u8(w, h, ChannelLayout::Rgb, rgb).map_err(|e| EngineError::Other(e.to_string()))?;
+            photocraft_codecs::encode(&img, Format::Jpeg, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
+        }
+        PlayblastFormat::Gif | PlayblastFormat::Mp4 | PlayblastFormat::Mov => {
+            Err(EngineError::Other("internal frame dispatch error".into()))
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn buffer_to_rgb24_serial(buf: &photocraft_compose::Buffer) -> Vec<u8> {
     let mut rgb = vec![0u8; buf.px.len().saturating_mul(3)];
@@ -1004,18 +1837,27 @@ fn resolve_batch_docs<'a>(
     misses: &[(usize, u64)],
     opts: FrameRenderOpts,
     has_linked: bool,
+    #[cfg(not(target_arch = "wasm32"))] prefetcher: Option<&LinkedFilePrefetcher>,
 ) -> Vec<(usize, u64, photocraft_doc::FrameAt<'a>)> {
     #[cfg(not(target_arch = "wasm32"))]
-    if has_linked && misses.len() > 1 {
-        use rayon::prelude::*;
-        return misses
-            .par_iter()
-            .map(|&(f, stamp)| (f, stamp, prepare_playblast_doc(base, f, opts)))
-            .collect();
+    {
+        if has_linked && misses.len() > 1 {
+            use rayon::prelude::*;
+            return misses
+                .par_iter()
+                .map(|&(f, stamp)| (f, stamp, prepare_playblast_doc_with_prefetch(base, f, opts, prefetcher)))
+                .collect();
+        }
+        misses
+            .iter()
+            .map(|&(f, stamp)| (f, stamp, prepare_playblast_doc_with_prefetch(base, f, opts, prefetcher)))
+            .collect()
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = has_linked;
-    misses.iter().map(|&(f, stamp)| (f, stamp, prepare_playblast_doc(base, f, opts))).collect()
+    {
+        let _ = has_linked;
+        misses.iter().map(|&(f, stamp)| (f, stamp, prepare_playblast_doc(base, f, opts))).collect()
+    }
 }
 
 fn compose_batch_buffers(
@@ -1023,8 +1865,12 @@ fn compose_batch_buffers(
     misses: &[(usize, u64)],
     opts: FrameRenderOpts,
     has_linked: bool,
+    #[cfg(not(target_arch = "wasm32"))] prefetcher: Option<&LinkedFilePrefetcher>,
     ctx: &JobCtx,
 ) -> Result<Vec<(u64, photocraft_compose::Buffer)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let resolved_docs = resolve_batch_docs(base, misses, opts, has_linked, prefetcher);
+    #[cfg(target_arch = "wasm32")]
     let resolved_docs = resolve_batch_docs(base, misses, opts, has_linked);
     let mut out = Vec::with_capacity(resolved_docs.len());
     for (f, stamp, resolved) in resolved_docs {
@@ -1132,6 +1978,8 @@ fn export_playblast_gif_inner(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<
     let opts = FrameRenderOpts::from_cfg(cfg);
     let batch_size = dynamic_batch_size(cfg.out_w, cfg.out_h);
     let has_linked = crate::video_cmds::doc_has_linked_video(&cfg.base);
+    #[cfg(not(target_arch = "wasm32"))]
+    let prefetcher = if has_linked { LinkedFilePrefetcher::start(&cfg.base, cfg.from, cfg.to, ctx) } else { None };
     let mut unique_rendered = 0usize;
     let res = crate::video_cmds::stream_gif_to_file(&cfg.path, cfg.out_w, cfg.out_h, true, |enc| {
         let mut cache: FrameDedupeCache<Arc<crate::video_cmds::EncodedGifFrame>> =
@@ -1146,6 +1994,9 @@ fn export_playblast_gif_inner(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<
             let produced = if unique_misses.is_empty() {
                 Vec::new()
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                let buffers = compose_batch_buffers(&cfg.base, &unique_misses, opts, has_linked, prefetcher.as_ref(), ctx)?;
+                #[cfg(target_arch = "wasm32")]
                 let buffers = compose_batch_buffers(&cfg.base, &unique_misses, opts, has_linked, ctx)?;
                 let encoded = encode_gif_batch(buffers, cfg.out_w, cfg.out_h, delay, cfg.transparent_bg)?;
                 unique_rendered += encoded.len();
@@ -1186,6 +2037,31 @@ struct ProducerSpec {
     seq_fmt: PlayblastFormat,
     transparent_bg: bool,
     has_linked: bool,
+    fast_rgba8: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_one_video_frame_nv12(
+    base: &Document,
+    frame: usize,
+    spec: ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+    parallel_nv12: bool,
+) -> Arc<Vec<u8>> {
+    if spec.fast_rgba8
+        && let Some(rgba) = try_composite_fast_rgba8(base, frame, spec.opts, true, prefetcher)
+    {
+        let nv12 = if parallel_nv12 {
+            rgba8_to_nv12(&rgba, spec.opts.out_w, spec.opts.out_h)
+        } else {
+            rgba8_to_nv12_impl(&rgba, spec.opts.out_w, spec.opts.out_h, false)
+        };
+        return Arc::new(nv12);
+    }
+    let resolved = prepare_playblast_doc_with_prefetch(base, frame, spec.opts, prefetcher);
+    let buf = compose_playblast_frame(base, resolved.doc(), frame, spec.opts);
+    drop(resolved);
+    Arc::new(buffer_to_nv12(&buf, spec.opts.out_w, spec.opts.out_h))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1193,9 +2069,28 @@ fn produce_video_frame_batch(
     base: &Document,
     misses: &[(usize, u64)],
     spec: ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
     ctx: &JobCtx,
 ) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
-    let resolved_docs = resolve_batch_docs(base, misses, spec.opts, spec.has_linked);
+    if spec.fast_rgba8 {
+        if misses.len() > 1 {
+            use rayon::prelude::*;
+            return misses
+                .par_iter()
+                .map(|&(f, stamp)| {
+                    ctx.check()?;
+                    Ok((stamp, render_one_video_frame_nv12(base, f, spec, prefetcher, false)))
+                })
+                .collect();
+        }
+        let mut out = Vec::with_capacity(misses.len());
+        for &(f, stamp) in misses {
+            ctx.check()?;
+            out.push((stamp, render_one_video_frame_nv12(base, f, spec, prefetcher, true)));
+        }
+        return Ok(out);
+    }
+    let resolved_docs = resolve_batch_docs(base, misses, spec.opts, spec.has_linked, prefetcher);
     let mut out = Vec::with_capacity(resolved_docs.len());
     for (f, stamp, resolved) in resolved_docs {
         ctx.check()?;
@@ -1209,13 +2104,54 @@ fn produce_video_frame_batch(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn render_one_image_frame(
+    base: &Document,
+    frame: usize,
+    spec: ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+    parallel_px: bool,
+) -> Result<Arc<Vec<u8>>> {
+    let opaque_bg = spec.seq_fmt == PlayblastFormat::Jpg || !spec.transparent_bg;
+    if spec.fast_rgba8
+        && let Some(rgba) = try_composite_fast_rgba8(base, frame, spec.opts, opaque_bg, prefetcher)
+    {
+        let bytes = encode_rgba8_frame_bytes(rgba, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt)?;
+        return Ok(Arc::new(bytes));
+    }
+    let resolved = prepare_playblast_doc_with_prefetch(base, frame, spec.opts, prefetcher);
+    let buf = compose_playblast_frame(base, resolved.doc(), frame, spec.opts);
+    drop(resolved);
+    let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt, spec.transparent_bg, parallel_px)?;
+    Ok(Arc::new(bytes))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn produce_image_batch(
     base: &Document,
     misses: &[(usize, u64)],
     spec: ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
     ctx: &JobCtx,
 ) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
-    let buffers = compose_batch_buffers(base, misses, spec.opts, spec.has_linked, ctx)?;
+    if spec.fast_rgba8 {
+        if misses.len() > 1 {
+            use rayon::prelude::*;
+            return misses
+                .par_iter()
+                .map(|&(f, stamp)| {
+                    ctx.check()?;
+                    Ok((stamp, render_one_image_frame(base, f, spec, prefetcher, false)?))
+                })
+                .collect();
+        }
+        let mut out = Vec::with_capacity(misses.len());
+        for &(f, stamp) in misses {
+            ctx.check()?;
+            out.push((stamp, render_one_image_frame(base, f, spec, prefetcher, true)?));
+        }
+        return Ok(out);
+    }
+    let buffers = compose_batch_buffers(base, misses, spec.opts, spec.has_linked, prefetcher, ctx)?;
     if buffers.len() > 1 {
         use rayon::prelude::*;
         return buffers
@@ -1240,6 +2176,7 @@ fn produce_and_cache_batch(
     base: &Document,
     unique_misses: &[(usize, u64)],
     spec: ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
     cache: &mut FrameDedupeCache<Arc<Vec<u8>>>,
     unique_ref: &std::sync::atomic::AtomicUsize,
     rctx: &JobCtx,
@@ -1250,9 +2187,9 @@ fn produce_and_cache_batch(
         return Ok(Vec::new());
     }
     let items = if spec.as_video_nv12 {
-        produce_video_frame_batch(base, unique_misses, spec, rctx)?
+        produce_video_frame_batch(base, unique_misses, spec, prefetcher, rctx)?
     } else {
-        produce_image_batch(base, unique_misses, spec, rctx)?
+        produce_image_batch(base, unique_misses, spec, prefetcher, rctx)?
     };
     unique_ref.fetch_add(items.len(), Ordering::Relaxed);
     for (stamp, bytes) in &items {
@@ -1302,6 +2239,7 @@ fn run_render_producer_loop(
     rctx: &JobCtx,
 ) {
     let batch_size = dynamic_batch_size(spec.opts.out_w, spec.opts.out_h);
+    let prefetcher = if spec.has_linked { LinkedFilePrefetcher::start(base, from, to, rctx) } else { None };
     let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
     let mut batch_start = from;
     while batch_start <= to {
@@ -1312,7 +2250,7 @@ fn run_render_producer_loop(
         let batch_end = batch_start.saturating_add(batch_size - 1).min(to);
         let BatchFramePlan { batch_stamps, unique_misses } =
             collect_batch_stamps(base, batch_start, batch_end, &mut cache);
-        let produced = match produce_and_cache_batch(base, &unique_misses, spec, &mut cache, unique_ref, rctx) {
+        let produced = match produce_and_cache_batch(base, &unique_misses, spec, prefetcher.as_ref(), &mut cache, unique_ref, rctx) {
             Ok(items) => items,
             Err(err) => {
                 let _ = tx.send(Err(err));
@@ -1340,12 +2278,14 @@ fn spawn_render_producer(
     let base = cfg.base.clone();
     let from = cfg.from;
     let to = cfg.to;
+    let opts = FrameRenderOpts::from_cfg(cfg);
     let spec = ProducerSpec {
-        opts: FrameRenderOpts::from_cfg(cfg),
+        opts,
         as_video_nv12,
         seq_fmt,
         transparent_bg: cfg.transparent_bg,
         has_linked: crate::video_cmds::doc_has_linked_video(&base),
+        fast_rgba8: is_fast_rgba8_eligible(&base, opts),
     };
     let rctx = ctx.clone();
 
@@ -2343,5 +3283,200 @@ mod tests {
         assert_eq!(doc_clip.layers.len(), 3, "clipped layer must not detach from video base or merge with fg");
         assert!(doc_clip.layers[1].clipped, "clipped flag must remain intact");
         assert_eq!(before_clip, photocraft_compose::render(&doc_clip, bounds).to_rgba8().pixels);
+    }
+
+    #[test]
+    fn fast_rgba8_composite_matches_cpu_compositor_within_1_lsb() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::Layer;
+
+        let size = Size::new(16, 12);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("fast-rgba8", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+
+        let mut bg = Layer::raster("bg", fmt);
+        bg.surface_mut().unwrap().fill_rect(Rect::from_size(size), &[0.92, 0.88, 0.80, 1.0]);
+
+        let mut semi = Layer::raster("semi", fmt);
+        semi.opacity = 0.65;
+        semi.fill_opacity = 0.8;
+        semi.surface_mut().unwrap().fill_rect(Rect::from_xywh(2, 1, 12, 9), &[0.15, 0.55, 0.85, 0.75]);
+
+        let mut grad = Layer::raster("grad", fmt);
+        grad.opacity = 0.9;
+        {
+            let surf = grad.surface_mut().unwrap();
+            for y in 0..12i32 {
+                for x in 0..16i32 {
+                    let r = x as f32 / 15.0;
+                    let g = y as f32 / 11.0;
+                    let b = ((x + y) as f32) / 26.0;
+                    let a = ((x * 13 + y * 7) % 256) as f32 / 255.0;
+                    surf.write_pixel(x, y, &[r, g, b, a]);
+                }
+            }
+        }
+        doc.layers = vec![bg, semi, grad];
+
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: false,
+            resample: CameraResampleQuality::Bicubic,
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::High,
+        };
+        assert!(is_fast_rgba8_eligible(&doc, opts));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let fast = try_composite_fast_rgba8(&doc, 0, opts, true, None).expect("fast composite");
+        #[cfg(target_arch = "wasm32")]
+        let fast = try_composite_fast_rgba8(&doc, 0, opts, true).expect("fast composite");
+
+        let ref_px = photocraft_compose::render(&doc, Rect::from_size(size)).to_rgba8().pixels;
+        assert_eq!(fast.len(), ref_px.len());
+        for (i, (&f, &r)) in fast.iter().zip(&ref_px).enumerate() {
+            assert!(f.abs_diff(r) <= 1, "opaque canvas mismatch at byte {i}: fast={f} ref={r}");
+        }
+
+        // Transparent canvas (semi-transparent over semi-transparent over transparent) must also match within 1 LSB.
+        doc.layers.remove(0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let fast_t = try_composite_fast_rgba8(&doc, 0, opts, false, None).expect("transparent fast composite");
+        #[cfg(target_arch = "wasm32")]
+        let fast_t = try_composite_fast_rgba8(&doc, 0, opts, false).expect("transparent fast composite");
+        let ref_t = photocraft_compose::render(&doc, Rect::from_size(size)).to_rgba8().pixels;
+        assert_eq!(fast_t.len(), ref_t.len());
+        for (i, (&f, &r)) in fast_t.iter().zip(&ref_t).enumerate() {
+            assert!(f.abs_diff(r) <= 1, "transparent canvas mismatch at byte {i}: fast={f} ref={r}");
+        }
+
+        // Odd canvas dimensions padded by +1 via even_dimension must edge-replicate identically.
+        let mut odd_doc = Document::new("odd", Size::new(17, 15), ColorMode::Rgb, SampleType::U8);
+        odd_doc.layers.clear();
+        let mut odd_layer = Layer::raster("l", fmt);
+        odd_layer.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 17, 15), &[0.4, 0.7, 0.2, 1.0]);
+        odd_doc.layers.push(odd_layer);
+        let odd_opts = FrameRenderOpts { out_w: 18, out_h: 16, ..opts };
+        assert!(is_fast_rgba8_eligible(&odd_doc, odd_opts));
+        #[cfg(not(target_arch = "wasm32"))]
+        let odd_fast = try_composite_fast_rgba8(&odd_doc, 0, odd_opts, true, None).expect("odd fast composite");
+        #[cfg(target_arch = "wasm32")]
+        let odd_fast = try_composite_fast_rgba8(&odd_doc, 0, odd_opts, true).expect("odd fast composite");
+        let odd_ref = fit_buffer_to_dimensions(photocraft_compose::render(&odd_doc, Rect::from_size(odd_doc.size)), 18, 16)
+            .to_rgba8()
+            .pixels;
+        assert_eq!(odd_fast.len(), odd_ref.len());
+        for (i, (&f, &r)) in odd_fast.iter().zip(&odd_ref).enumerate() {
+            assert!(f.abs_diff(r) <= 1, "odd edge-replicate mismatch at byte {i}: fast={f} ref={r}");
+        }
+    }
+
+    #[test]
+    fn fast_rgba8_eligibility_rejects_multiply_masks_and_effects() {
+        use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{BlendMode, Effect, FxCommon, Layer, LayerMask, LinkedSequence, VideoData};
+
+        let size = Size::new(32, 24);
+        let base_doc = || {
+            let mut d = Document::new("elig", size, ColorMode::Rgb, SampleType::U8);
+            d.layers.clear();
+            d.layers.push(Layer::raster("base", PixelFormat::RGBA8));
+            d
+        };
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: true,
+            resample: CameraResampleQuality::Bicubic,
+            fmt: PlayblastFormat::Mp4,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::Balanced,
+        };
+
+        assert!(is_fast_rgba8_eligible(&base_doc(), opts));
+
+        // Reject BlendMode::Multiply.
+        let mut mul_doc = base_doc();
+        mul_doc.layers[0].blend = BlendMode::Multiply;
+        assert!(!is_fast_rgba8_eligible(&mul_doc, opts));
+
+        // Reject LayerMask.
+        let mut mask_doc = base_doc();
+        mask_doc.layers[0].mask = Some(LayerMask::reveal_all());
+        assert!(!is_fast_rgba8_eligible(&mask_doc, opts));
+
+        // Reject enabled Layer Effect, but allow when effects.enabled == false.
+        let mut fx_doc = base_doc();
+        fx_doc.layers[0].effects.enabled = true;
+        fx_doc.layers[0].effects.items.push(Effect::ColorOverlay {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::BLACK,
+        });
+        assert!(!is_fast_rgba8_eligible(&fx_doc, opts));
+        fx_doc.layers[0].effects.enabled = false;
+        assert!(is_fast_rgba8_eligible(&fx_doc, opts));
+
+        // Reject clipped layers and non-pure-translation linked sequences.
+        let mut clip_doc = base_doc();
+        clip_doc.layers[0].clipped = true;
+        assert!(!is_fast_rgba8_eligible(&clip_doc, opts));
+
+        let mut rot_linked = base_doc();
+        let mut vid = VideoData::new(vec![photocraft_raster::Surface::new(PixelFormat::RGBA8)], 24.0);
+        vid.linked = Some(Arc::new(LinkedSequence {
+            transform: [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        }));
+        rot_linked.layers[0].video = Some(vid);
+        assert!(!is_fast_rgba8_eligible(&rot_linked, opts));
+
+        // Reject downscaled output and non-trivial camera.
+        let scaled_opts = FrameRenderOpts { out_w: 16, out_h: 12, ..opts };
+        assert!(!is_fast_rgba8_eligible(&base_doc(), scaled_opts));
+
+        let mut cam_doc = base_doc();
+        let mut cam = photocraft_doc::CameraTrack::default();
+        cam.set_key(photocraft_doc::CameraKey { frame: 0, zoom: 1.5, ..Default::default() });
+        cam_doc.cameras = Some(photocraft_doc::CameraRig::from_single(cam));
+        assert!(!is_fast_rgba8_eligible(&cam_doc, opts));
+        assert!(is_fast_rgba8_eligible(&cam_doc, FrameRenderOpts { use_camera: false, ..opts }));
+    }
+
+    #[test]
+    fn rgba8_to_nv12_matches_buffer_to_nv12_for_primary_colors() {
+        let colors: [[u8; 4]; 10] = [
+            [0, 0, 0, 255],       // Black
+            [255, 255, 255, 255], // White
+            [255, 0, 0, 255],     // Red
+            [0, 255, 0, 255],     // Green
+            [0, 0, 255, 255],     // Blue
+            [255, 255, 0, 255],   // Yellow
+            [0, 255, 255, 255],   // Cyan
+            [255, 0, 255, 255],   // Magenta
+            [128, 128, 128, 255], // Mid-gray
+            [255, 0, 0, 128],     // Semi-transparent red over white
+        ];
+        let w = (colors.len() * 2) as u32;
+        let h = 2u32;
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut buf = photocraft_compose::Buffer::transparent(Rect::from_size(Size::new(w, h)));
+        for y in 0..2usize {
+            for (bi, &px) in colors.iter().enumerate() {
+                for dx in 0..2usize {
+                    let idx = y * (w as usize) + bi * 2 + dx;
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                    buf.px[idx] = px.map(|c| f32::from(c) / 255.0);
+                }
+            }
+        }
+        let fast = rgba8_to_nv12(&rgba, w, h);
+        let reference = buffer_to_nv12(&buf, w, h);
+        assert_eq!(fast.len(), reference.len());
+        for (i, (&f, &r)) in fast.iter().zip(&reference).enumerate() {
+            assert!(f.abs_diff(r) <= 1, "NV12 mismatch at byte {i}: fast={f} ref={r}");
+        }
     }
 }

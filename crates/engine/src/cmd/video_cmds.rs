@@ -329,6 +329,81 @@ struct ExportResolveCtx {
     high_quality: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_layer_linked_for_export_with<F>(l: &mut Layer, ctx: ExportResolveCtx, read_bytes: &F)
+where
+    F: Fn(&std::path::Path) -> Result<Vec<u8>>,
+{
+    let Some(v) = &l.video else { return };
+    let Some(seq) = &v.linked else { return };
+    if v.is_empty() {
+        return;
+    }
+    let at = ctx.frame.min(v.len().saturating_sub(1));
+    let resolved = if !v.show_altered && v.original_frames.is_some() {
+        v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
+    } else {
+        let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) else {
+            return;
+        };
+        let opts = crate::linked_seq_cache::ExportSurfaceOpts {
+            doc_size: ctx.doc_size,
+            target_fmt: ctx.target_fmt,
+            preview_divisor: ctx.divisor,
+            high_quality: ctx.high_quality,
+        };
+        crate::linked_seq_cache::resolve_linked_surface_for_export_with(seq, idx, opts, read_bytes).ok()
+    };
+    if let Some(surf) = resolved
+        && let LayerContent::Raster(s) = &mut l.content
+    {
+        *s = surf;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_linked_layers_for_export_walk_with<F>(layers: &mut [Layer], ctx: ExportResolveCtx, depth: usize, read_bytes: &F)
+where
+    F: Fn(&std::path::Path) -> Result<Vec<u8>>,
+{
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    for l in layers.iter_mut() {
+        if !l.visible {
+            continue;
+        }
+        resolve_layer_linked_for_export_with(l, ctx, read_bytes);
+        if let Some(ch) = l.children_mut() {
+            resolve_linked_layers_for_export_walk_with(ch, ctx, depth + 1, read_bytes);
+        }
+    }
+}
+
+/// Like [`resolve_linked_layers_for_export`], reading encoded bytes through `read_bytes` so
+/// Playblast can reuse files prefetched asynchronously by `LinkedFilePrefetcher`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_linked_layers_for_export_with_reader<F>(
+    doc: &mut Document,
+    frame: usize,
+    divisor: u8,
+    high_quality: bool,
+    read_bytes: &F,
+) where
+    F: Fn(&std::path::Path) -> Result<Vec<u8>>,
+{
+    let f = doc.pixel_format();
+    let ctx = ExportResolveCtx {
+        frame,
+        doc_size: doc.size,
+        target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
+        divisor: crate::linked_seq_cache::normalize_divisor(divisor),
+        high_quality,
+    };
+    resolve_linked_layers_for_export_walk_with(&mut doc.layers, ctx, 0, read_bytes);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn resolve_layer_linked_for_export(l: &mut Layer, ctx: ExportResolveCtx) {
     let Some(v) = &l.video else { return };
     let Some(seq) = &v.linked else { return };
@@ -359,6 +434,7 @@ fn resolve_layer_linked_for_export(l: &mut Layer, ctx: ExportResolveCtx) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn resolve_linked_layers_for_export_walk(layers: &mut [Layer], ctx: ExportResolveCtx, depth: usize) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return;
@@ -377,15 +453,25 @@ fn resolve_linked_layers_for_export_walk(layers: &mut [Layer], ctx: ExportResolv
 /// Resolves visible linked video layers in `doc` at `frame` for export/Playblast, skipping hidden
 /// layers and groups and avoiding eviction of the live playback cache.
 pub(crate) fn resolve_linked_layers_for_export(doc: &mut Document, frame: usize, divisor: u8, high_quality: bool) {
-    let f = doc.pixel_format();
-    let ctx = ExportResolveCtx {
-        frame,
-        doc_size: doc.size,
-        target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
-        divisor: crate::linked_seq_cache::normalize_divisor(divisor),
-        high_quality,
-    };
-    resolve_linked_layers_for_export_walk(&mut doc.layers, ctx, 0);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        resolve_linked_layers_for_export_with_reader(doc, frame, divisor, high_quality, &|path| {
+            crate::allocation::read_file_within(path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
+                .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let f = doc.pixel_format();
+        let ctx = ExportResolveCtx {
+            frame,
+            doc_size: doc.size,
+            target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
+            divisor: crate::linked_seq_cache::normalize_divisor(divisor),
+            high_quality,
+        };
+        resolve_linked_layers_for_export_walk(&mut doc.layers, ctx, 0);
+    }
 }
 
 /// Returns `true` if any visible layer in `doc` holds a `LinkedSequence` whose current cel is
