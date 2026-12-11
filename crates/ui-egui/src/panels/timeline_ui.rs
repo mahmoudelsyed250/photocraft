@@ -921,6 +921,12 @@ pub struct TimelineUi {
     /// Active Drag-to-Frame box corners in document space `(start_doc, cur_doc)`.
     #[serde(skip)]
     pub camera_frame_box_drag: Option<([f64; 2], [f64; 2])>,
+    /// Live lightweight GPU-only camera preset preview (Hover / Select in Camera Presets panel).
+    #[serde(skip)]
+    pub camera_preset_preview: Option<crate::panels::timeline_camera_presets::CameraPresetPreview>,
+    /// Camera Presets panel UI options, filters, and custom presets.
+    #[serde(default)]
+    pub camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState,
     /// Stage 3A Animator Coloring Suite UI state (mode, gap closing, area scaling, swatches).
     #[serde(default)]
     pub anim_color: crate::panels::timeline_anim_tools::AnimColorUiState,
@@ -1072,6 +1078,8 @@ impl Default for TimelineUi {
             camera_ghost_frames: false,
             camera_drag_to_frame: false,
             camera_frame_box_drag: None,
+            camera_preset_preview: None,
+            camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState::default(),
             anim_color: crate::panels::timeline_anim_tools::AnimColorUiState::default(),
             guides: crate::panels::timeline_anim_tools::AnimGuidesUiState::default(),
             anim_3b: crate::panels::timeline_anim_3b::Anim3bUiState::default(),
@@ -2327,6 +2335,10 @@ pub fn camera_quick_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     let ctx = ui.ctx().clone();
     apply_camera_studio_result(app, &ctx, res);
+}
+
+pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    crate::panels::timeline_camera_presets::camera_presets_panel_body(app, ui);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -5131,6 +5143,18 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
         let cam_state = build_camera_dropdown_state(s.app, doc_ref_cam, s.tl, cam_locks, cam_popup_open);
         crate::panels::timeline_camera::camera_toolbar_dropdown(ui, s.t, &cam_state, &mut cam_out);
         s.collected.merge_camera(cam_out);
+
+        let presets_open = crate::panel_docking::checked(s.app, "window.panel.cameraPresets").unwrap_or(false);
+        render_compact_panel_icon_button(
+            ui,
+            s.t,
+            "wand-sparkles",
+            tl!("Camera Presets"),
+            tl!("Camera Presets (Left-click: Open/Focus | Right-click: Close)"),
+            presets_open,
+            "window.panel.cameraPresets",
+            s.collected,
+        );
     });
 }
 
@@ -6378,17 +6402,21 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || (tl_ui.camera_popup.open && !tl_ui.camera_popup.pinned)
         || (tl_ui.onion.popup_open && !tl_ui.onion.pinned)
         || tl_ui.scene.open;
+    let has_preset_preview = tl_ui.camera_preset_preview.is_some();
     let can_clear_sel = tl_ui.selection.is_multi()
         || (!tl_ui.selection.is_empty()
             && app.ui.view.screen_mode == "standard"
             && app.session.active().is_none_or(|st| st.doc.selection.is_none()));
-    if !has_drag && !has_popover && !can_clear_sel {
+    if !has_drag && !has_popover && !has_preset_preview && !can_clear_sel {
         return false;
     }
     if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         return false;
     }
-    if has_drag {
+    if has_preset_preview {
+        app.ui.timeline.camera_preset_preview = None;
+        app.ui.timeline.camera_presets_ui.selected_preset = None;
+    } else if has_drag {
         if app.ui.timeline.camera_drag_to_frame {
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
@@ -6983,11 +7011,17 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     clear_stale_studio_rects(app, ctx.cumulative_frame_nr());
 
+    let presets_visible = crate::panel_docking::is_visible(app, "window.panel.cameraPresets");
+    if !presets_visible || app.ui.timeline.playing {
+        app.ui.timeline.camera_preset_preview = None;
+    }
+
     let any_studio_open = app.ui.timeline.open
         || crate::panel_docking::checked(app, "window.panel.audioStudio").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraStudio").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraQuick").unwrap_or(false)
+        || crate::panel_docking::checked(app, "window.panel.cameraPresets").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.animTools").unwrap_or(false);
 
     if any_studio_open {

@@ -143,6 +143,9 @@ fn pose_with_camera_shake(cam: &CameraTrack, base: CameraPose, frame: usize, fps
 /// Effective final camera pose at `frame` for live preview, honoring active `camera_free_preview`
 /// (with deterministic shake preserved on top).
 pub(crate) fn effective_preview_pose(app: &PhotocraftApp, cam: &CameraTrack, frame: usize, fps: f32) -> CameraPose {
+    if let Some(preview) = &app.ui.timeline.camera_preset_preview {
+        return preview.pose;
+    }
     if let Some((cid, f, preview_base)) = app.ui.timeline.camera_free_preview
         && cid == cam.id.0
         && f == frame
@@ -174,11 +177,17 @@ pub(crate) fn effective_camera_view(
     ppp: f32,
     aspect: f32,
 ) -> Option<(View, CameraViewFrameState)> {
-    if !app.ui.timeline.camera_view_active {
+    let lens_preview = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| p.lens_preview);
+    if !app.ui.timeline.camera_view_active && !lens_preview {
         return None;
     }
     let tl = doc.timeline.as_ref()?;
-    let cam = active_camera_for_preview(doc, tl.current).filter(|c| c.enabled)?;
+    let default_cam = CameraTrack::default();
+    let cam = if lens_preview {
+        active_camera_for_preview(doc, tl.current).unwrap_or(&default_cam)
+    } else {
+        active_camera_for_preview(doc, tl.current).filter(|c| c.enabled)?
+    };
     let pose = effective_preview_pose(app, cam, tl.current, tl.fps);
     let (ap_doc_w, ap_doc_h) = aperture_base_doc_size(doc, cam);
     let base_fit_zoom = fit_zoom_for_aperture(ap_doc_w, ap_doc_h, rect, ppp, aspect);
@@ -435,6 +444,9 @@ fn paint_live_camera_frame_preview(
     idx: usize,
     st_cam: &CameraViewFrameState,
 ) {
+    if app.ui.timeline.camera_preset_preview.is_some() {
+        return;
+    }
     let aperture = st_cam.aperture;
     let cam_id = st_cam.camera_id;
     let frame = st_cam.frame;
@@ -537,7 +549,8 @@ pub(crate) fn finish_camera_view(
         guides.matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ctx, cam);
         Some((guides, cam.motion_blur))
     });
-    paint_camera_aperture_matte(painter, rect, st_cam.aperture, cam_meta, &Tokens::get(ctx));
+    let preset_preview = app.ui.timeline.camera_preset_preview.is_some();
+    paint_camera_aperture_matte(painter, rect, st_cam.aperture, cam_meta, preset_preview, &Tokens::get(ctx));
     if primary && let Some(slot) = app.ui.views.get_mut(idx) {
         *slot = saved.clone();
     }
@@ -576,6 +589,7 @@ pub(crate) fn paint_camera_aperture_matte(
     canvas_rect: Rect,
     aperture: Rect,
     cam_meta: Option<(photocraft_doc::CameraSafeGuides, photocraft_doc::CameraMotionBlur)>,
+    preset_preview: bool,
     t: &Tokens,
 ) {
     let ap = aperture.intersect(canvas_rect);
@@ -603,8 +617,17 @@ pub(crate) fn paint_camera_aperture_matte(
     clipped.rect_filled(tag_rect, CornerRadius::from(3.0), t.accent_soft);
     clipped.text(tag_rect.center(), egui::Align2::CENTER_CENTER, "CAM VIEW", egui::FontId::monospace(9.5), t.accent_text);
 
+    let mut next_x = tag_rect.right() + 4.0;
+    if preset_preview {
+        let prev_rect = Rect::from_min_size(pos2(next_x, tag_rect.top()), vec2(58.0, 16.0));
+        clipped.rect_filled(prev_rect, CornerRadius::from(3.0), t.card);
+        clipped.rect_stroke(prev_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
+        clipped.text(prev_rect.center(), egui::Align2::CENTER_CENTER, "PREVIEW", egui::FontId::monospace(9.0), t.warning);
+        next_x = prev_rect.right() + 4.0;
+    }
+
     if mb.enabled {
-        let mb_rect = Rect::from_min_size(pos2(tag_rect.right() + 4.0, tag_rect.top()), vec2(52.0, 16.0));
+        let mb_rect = Rect::from_min_size(pos2(next_x, tag_rect.top()), vec2(52.0, 16.0));
         clipped.rect_filled(mb_rect, CornerRadius::from(3.0), t.card);
         clipped.rect_stroke(mb_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
         clipped.text(

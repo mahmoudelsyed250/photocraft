@@ -1911,6 +1911,129 @@ fn set_locks(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "cameraId": resolved_cam_id.0, "locks": locks }))
 }
 
+fn parse_preset_impact_shake(cmd: &str, p: &Value, duration: usize) -> Result<Option<ImpactShake>> {
+    let Some(v) = p.get("impactShake").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    req_object(cmd, v)?;
+    let start_frame = req_u32_frame(cmd, v, "startFrame", duration)?;
+    let duration_frames = v
+        .get("durationFrames")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=10_000).contains(n))
+        .ok_or_else(|| bad(cmd, "`impactShake.durationFrames` must be 1..=10000"))?;
+    let intensity = opt_f32(cmd, v, "intensity", 0.0, 5_000.0)?.ok_or_else(|| bad(cmd, "missing `impactShake.intensity`"))?;
+    let decay = opt_f32(cmd, v, "decay", 0.0, 20.0)?.ok_or_else(|| bad(cmd, "missing `impactShake.decay`"))?;
+    let seed = match v.get("seed").filter(|x| !x.is_null()) {
+        Some(x) => x.as_u64().ok_or_else(|| bad(cmd, "`impactShake.seed` must be an unsigned integer"))?,
+        None => 7,
+    };
+    let mut imp = ImpactShake { id: 0, start_frame, duration_frames, intensity, decay, seed };
+    imp.sanitize();
+    Ok(Some(imp))
+}
+
+fn parse_preset_keys(cmd: &str, obj: &serde_json::Map<String, Value>, max_frame: u32) -> Result<Vec<CameraKey>> {
+    let arr = obj.get("keys").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`keys` must be a JSON array"))?;
+    if arr.is_empty() {
+        return Err(bad(cmd, "`keys` cannot be empty"));
+    }
+    if arr.len() > MAX_REPORTED_KEYS {
+        return Err(bad(cmd, format!("cannot apply more than {MAX_REPORTED_KEYS} keys at once")));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_key_object(cmd, item, max_frame)?);
+    }
+    Ok(out)
+}
+
+fn apply_locks_for_preset(track: &CameraTrack, keys: &[CameraKey], fps: f32, locks: CameraChannelLocks) -> Vec<CameraKey> {
+    let mut out = Vec::with_capacity(keys.len());
+    for src in keys {
+        let mut k = src.clone();
+        if locks.any() {
+            let base = track.eval_base_at(k.frame as usize, fps);
+            if locks.x {
+                k.x = base.x;
+            }
+            if locks.y {
+                k.y = base.y;
+            }
+            if locks.zoom {
+                k.zoom = base.zoom;
+            }
+            if locks.rotation {
+                k.rotation = base.rotation;
+            }
+        }
+        k.sanitize();
+        out.push(k);
+    }
+    out
+}
+
+fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.applyPreset";
+    let obj = req_object(cmd, p)?;
+    let (duration, fps) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.fps)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let start_frame = req_u32_frame(cmd, p, "startFrame", duration)?;
+    let end_frame = req_u32_frame(cmd, p, "endFrame", duration)?;
+    if end_frame < start_frame {
+        return Err(bad(cmd, "`endFrame` must be >= `startFrame`"));
+    }
+    let replace_range = opt_bool(cmd, p, "replaceRange")?.unwrap_or(true);
+    let enable_camera = opt_bool(cmd, p, "enableCamera")?.unwrap_or(true);
+    let max_frame = (duration - 1) as u32;
+    let parsed_keys = parse_preset_keys(cmd, obj, max_frame)?;
+    let impact_opt = parse_preset_impact_shake(cmd, p, duration)?;
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+
+    s.edit("Apply Camera Preset", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let prepared = apply_locks_for_preset(track, &parsed_keys, fps, locks);
+        if enable_camera {
+            track.enabled = true;
+        }
+        if replace_range {
+            track.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
+        }
+        let applied_keys = prepared.len();
+        for k in prepared {
+            track.set_key(k);
+        }
+        if let Some(mut imp) = impact_opt
+            && track.impact_shakes.len() < MAX_IMPACT_SHAKES
+        {
+            let next_id = track.impact_shakes.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
+            imp.id = next_id;
+            imp.sanitize();
+            track.impact_shakes.push(imp);
+        }
+        track.normalize();
+        let id = track.id.0;
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({
+            "cameraId": id,
+            "appliedKeys": applied_keys,
+            "startFrame": start_frame,
+            "endFrame": end_frame,
+            "keyCount": key_count,
+        }))
+    })
+}
+
 fn set_ignore_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "layer.setIgnoreCamera";
     let obj = req_object(cmd, p)?;
@@ -2250,6 +2373,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_timeline,
             journal: false,
             run: |s, p| jump_camera_key(s, p, true),
+        },
+        CommandSpec {
+            id: "animation.camera.applyPreset",
+            label: "Apply Camera Preset",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, replaceRange?:bool, keys:[{frame:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, interp?, interpX?, interpY?, interpZoom?, interpRot?, breakdown?:bool}], impactShake?:{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}, enableCamera?:bool} → {cameraId, appliedKeys, startFrame, endFrame, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: apply_preset,
         },
         CommandSpec {
             id: "layer.setIgnoreCamera",
@@ -2695,5 +2828,119 @@ mod tests {
         let dup_id = assert_duplicate_camera_atomic(&mut s, src_id);
         assert_hold_pose_atomic(&mut s, src_id, dup_id);
         assert_duplicate_and_hold_reject_hostile(&mut s);
+    }
+
+    fn assert_apply_preset_rejects_hostile(s: &mut Session) {
+        for bad_preset in [
+            json!("bad"),
+            json!({}),
+            json!({"startFrame": 10, "endFrame": 5, "keys": [{"frame": 5, "x": 1.0}]}),
+            json!({"startFrame": 0, "endFrame": 999, "keys": [{"frame": 0}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": []}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": "nope"}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 999}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5, "zoom": 0.0}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5, "rotation": 9999.0}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "replaceRange": "yes"}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "enableCamera": 1}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShake": "bad"}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShake": {"startFrame": 5, "durationFrames": 0, "intensity": 10.0, "decay": 3.0}}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShake": {"startFrame": 5, "durationFrames": 6, "intensity": -1.0, "decay": 3.0}}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShake": {"startFrame": 5, "durationFrames": 6, "intensity": 10.0, "decay": 99.0}}),
+        ] {
+            assert!(
+                s.execute("animation.camera.applyPreset", bad_preset.clone()).is_err(),
+                "applyPreset accepted hostile payload: {bad_preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_preset_command_is_atomic_replaces_range_honors_locks_and_rejects_hostile() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+
+        // Seed keys before (F2), inside (F8, F12), and after (F25) the target range 5..=15.
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.deleteKey", json!({"frame": 0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 2, "x": 10.0, "y": -5.0, "zoom": 1.2, "rotation": 4.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 8, "x": 30.0, "y": 15.0, "zoom": 1.5, "rotation": 10.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 12, "x": 50.0, "y": 25.0, "zoom": 1.8, "rotation": 15.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 25, "x": 90.0, "y": 40.0, "zoom": 2.0, "rotation": 20.0})).unwrap();
+
+        let res = s
+            .execute(
+                "animation.camera.applyPreset",
+                json!({
+                    "startFrame": 5,
+                    "endFrame": 15,
+                    "replaceRange": true,
+                    "keys": [
+                        {"frame": 5, "x": 100.0, "y": 0.0, "zoom": 1.0, "rotation": 0.0, "interp": "easeInOut"},
+                        {"frame": 10, "x": 150.0, "y": -20.0, "zoom": 1.6, "rotation": -8.0, "interp": "easeOut"},
+                        {"frame": 15, "x": 200.0, "y": 0.0, "zoom": 2.2, "rotation": 0.0, "interp": "linear"}
+                    ],
+                    "impactShake": {
+                        "startFrame": 10,
+                        "durationFrames": 6,
+                        "intensity": 18.0,
+                        "decay": 3.5,
+                        "seed": 42
+                    },
+                    "enableCamera": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["appliedKeys"], 3);
+        assert_eq!(res["startFrame"], 5);
+        assert_eq!(res["endFrame"], 15);
+        assert_eq!(res["keyCount"], 5);
+
+        let info = s.execute("animation.camera.info", json!({})).unwrap();
+        let frames: Vec<u64> = info["keys"].as_array().unwrap().iter().map(|k| k["frame"].as_u64().unwrap()).collect();
+        assert_eq!(frames, vec![2, 5, 10, 15, 25], "interior F8/F12 replaced while F2 and F25 preserved");
+        assert_eq!(info["impactShakes"].as_array().unwrap().len(), 1);
+
+        // Single undo restores both interior keys and removes the impact shake atomically.
+        assert!(s.undo());
+        let undone = s.execute("animation.camera.info", json!({})).unwrap();
+        let undone_frames: Vec<u64> = undone["keys"].as_array().unwrap().iter().map(|k| k["frame"].as_u64().unwrap()).collect();
+        assert_eq!(undone_frames, vec![2, 8, 12, 25]);
+        assert!(undone["impactShakes"].as_array().unwrap().is_empty());
+
+        // Channel locks preserve pre-deletion base values on locked channels (X and Rotation).
+        s.execute("animation.camera.setLocks", json!({"lockX": true, "lockRot": true})).unwrap();
+        let orig_f8 = s.execute("animation.camera.info", json!({"frame": 8})).unwrap()["pose"].clone();
+        s.execute(
+            "animation.camera.applyPreset",
+            json!({
+                "startFrame": 5,
+                "endFrame": 15,
+                "replaceRange": true,
+                "keys": [
+                    {"frame": 8, "x": -400.0, "y": 77.0, "zoom": 2.4, "rotation": 45.0, "interp": "linear"}
+                ]
+            }),
+        )
+        .unwrap();
+        let locked_f8 = s.execute("animation.camera.info", json!({"frame": 8})).unwrap()["pose"].clone();
+        assert!((locked_f8["x"].as_f64().unwrap() - orig_f8["x"].as_f64().unwrap()).abs() < 1e-4, "locked X kept original base");
+        assert!((locked_f8["rotation"].as_f64().unwrap() - orig_f8["rotation"].as_f64().unwrap()).abs() < 1e-4, "locked Rotation kept original base");
+        assert!((locked_f8["y"].as_f64().unwrap() - 77.0).abs() < 1e-4, "unlocked Y updated");
+        assert!((locked_f8["zoom"].as_f64().unwrap() - 2.4).abs() < 1e-4, "unlocked Zoom updated");
+
+        // Locked camera track must reject applyPreset.
+        s.execute("animation.camera.setSettings", json!({"locked": true})).unwrap();
+        assert!(
+            s.execute(
+                "animation.camera.applyPreset",
+                json!({"startFrame": 0, "endFrame": 5, "keys": [{"frame": 0, "x": 1.0}]})
+            )
+            .is_err()
+        );
+        s.execute("animation.camera.setSettings", json!({"locked": false})).unwrap();
+
+        assert_apply_preset_rejects_hostile(&mut s);
     }
 }

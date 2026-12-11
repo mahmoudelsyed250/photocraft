@@ -943,6 +943,7 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     p.camera_studio = false;
     p.camera_settings = false;
     p.camera_quick = false;
+    p.camera_presets = false;
     p.audio_studio = false;
     app.ui.timeline.open = is_motion;
     if is_motion {

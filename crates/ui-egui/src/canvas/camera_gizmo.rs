@@ -637,6 +637,55 @@ fn paint_drag_to_frame_preview(painter: &egui::Painter, xf: &ViewXform, pctx: &D
     }
 }
 
+fn paint_preset_preview_if_any(
+    app: &PhotocraftApp,
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    doc: &Document,
+    frame: usize,
+    t: &Tokens,
+) {
+    let Some(preview) = app.ui.timeline.camera_preset_preview.as_ref().filter(|p| !p.lens_preview) else {
+        return;
+    };
+    let default_cam = CameraTrack::default();
+    let cam = active_camera_for_preview(doc, frame).unwrap_or(&default_cam);
+    let out_size = cam.output_size(doc.size);
+    let pts: [Pos2; 4] = preview
+        .pose
+        .viewport_corners_for_output(doc.size, out_size)
+        .map(|[x, y]| xf.to_screen(x as f32, y as f32));
+
+    let quad_stroke = Stroke::new(2.0, t.warning);
+    for i in 0..4 {
+        painter.line_segment([pts[i], pts[(i + 1) % 4]], quad_stroke);
+    }
+
+    if preview.path_doc.len() >= 2 {
+        let scr: Vec<Pos2> = preview.path_doc.iter().map(|&[x, y]| xf.to_screen(x, y)).collect();
+        let path_stroke = Stroke::new(1.5, t.warning);
+        for win in scr.windows(2) {
+            paint_dashed_line(painter, win[0], win[1], path_stroke);
+        }
+        if let Some(&first) = scr.first() {
+            painter.circle_filled(first, 3.0, t.warning);
+        }
+        if let Some(&last) = scr.last() {
+            painter.circle_stroke(last, 4.0, Stroke::new(1.4, t.warning));
+        }
+    }
+
+    let tag = format!("PREVIEW: {}", preview.label);
+    let g = painter.layout_no_wrap(tag, egui::FontId::monospace(9.0), t.warning);
+    let chip_w = (g.size().x + 10.0).clamp(64.0, 220.0);
+    let chip = Rect::from_min_size(pts[0] + vec2(4.0, -18.0), vec2(chip_w, 15.0));
+    painter.rect_filled(chip, CornerRadius::from(3.0), t.card);
+    painter.rect_stroke(chip, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
+    painter
+        .with_clip_rect(chip.shrink2(vec2(3.0, 1.0)))
+        .galley(pos2(chip.left() + 5.0, chip.center().y - g.size().y * 0.5), g, t.warning);
+}
+
 /// Paints the 2D Camera Viewfinder rectangle, safe guides, and interactive Edit Mode gizmos.
 pub(crate) fn paint_viewfinder_overlay(
     app: &mut PhotocraftApp,
@@ -648,68 +697,68 @@ pub(crate) fn paint_viewfinder_overlay(
     t: &Tokens,
 ) {
     app.ui.timeline.camera_banner_rect = None;
-    if app.ui.timeline.camera_view_active {
+    let lens_preview = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| p.lens_preview);
+    if app.ui.timeline.camera_view_active || lens_preview {
         return;
     }
     let Some(tl) = &doc.timeline else { return };
     let edit_mode = app.ui.timeline.camera_edit_on_canvas;
-    if !edit_mode && !app.ui.timeline.camera_overlay_visible {
-        return;
-    }
-    let cam = if edit_mode { active_camera_for_edit(doc) } else { active_camera_for_preview(doc, tl.current) };
-    let Some(cam) = cam.filter(|c| c.enabled || edit_mode) else {
-        return;
-    };
-    let pose = if edit_mode {
-        effective_edit_pose(app, cam, tl.current, tl.fps)
-    } else {
-        effective_preview_pose(app, cam, tl.current, tl.fps)
-    };
-    let out_size = cam.output_size(doc.size);
-    let pts: [Pos2; 4] = pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
-    let locks = app.session.camera_channel_locks(doc.id, cam.id);
-
-    let matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ui.ctx(), cam);
-    paint_viewfinder_matte(painter, pts, rect, matte_opacity);
-
-    if app.ui.timeline.camera_ghost_frames {
-        paint_camera_ghost_frames(painter, xf, doc, cam, tl.current, t);
-    }
-
-    let stroke_col = if edit_mode { t.accent_text } else { t.accent };
-    let stroke = Stroke::new(if edit_mode { 1.75 } else { 1.35 }, stroke_col);
-    for i in 0..4 {
-        if edit_mode && locks.x && locks.y {
-            paint_dashed_line(painter, pts[i], pts[(i + 1) % 4], stroke);
+    let cam = if edit_mode { active_camera_for_edit(doc) } else { active_camera_for_preview(doc, tl.current) }
+        .filter(|c| c.enabled || edit_mode);
+    if (edit_mode || app.ui.timeline.camera_overlay_visible)
+        && let Some(cam) = cam
+    {
+        let pose = if edit_mode {
+            effective_edit_pose(app, cam, tl.current, tl.fps)
         } else {
-            painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
+            effective_preview_pose(app, cam, tl.current, tl.fps)
+        };
+        let out_size = cam.output_size(doc.size);
+        let pts: [Pos2; 4] = pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
+        let locks = app.session.camera_channel_locks(doc.id, cam.id);
+
+        let matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ui.ctx(), cam);
+        paint_viewfinder_matte(painter, pts, rect, matte_opacity);
+
+        if app.ui.timeline.camera_ghost_frames {
+            paint_camera_ghost_frames(painter, xf, doc, cam, tl.current, t);
+        }
+
+        let stroke_col = if edit_mode { t.accent_text } else { t.accent };
+        let stroke = Stroke::new(if edit_mode { 1.75 } else { 1.35 }, stroke_col);
+        for i in 0..4 {
+            if edit_mode && locks.x && locks.y {
+                paint_dashed_line(painter, pts[i], pts[(i + 1) % 4], stroke);
+            } else {
+                painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
+            }
+        }
+        paint_quad_safe_guides(painter, pts, cam.safe_guides, t);
+        paint_motion_path(app, painter, xf, doc, cam, tl.current, tl.fps, rect, edit_mode, t);
+
+        let badge = Rect::from_min_size(pts[0] + vec2(4.0, 4.0), vec2(74.0, 15.0));
+        painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
+        painter.rect_stroke(badge, CornerRadius::from(3.0), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+        painter.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("CAM {:.2}x", pose.zoom),
+            egui::FontId::monospace(9.0),
+            t.accent_text,
+        );
+
+        if edit_mode {
+            if let Some(box_drag) = app.ui.timeline.camera_frame_box_drag {
+                let pctx = DragFramePreviewCtx { doc, cam, base_pose: pose, locks, box_drag };
+                paint_drag_to_frame_preview(painter, xf, &pctx, t);
+            }
+            let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(doc, pose));
+            let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
+            paint_gizmo_handles(painter, pts, piv_scr, app.ui.timeline.camera_pivot_doc.is_some(), locks, t);
+            paint_camera_edit_banner(app, ui, painter, rect, cam, locks, t);
         }
     }
-    paint_quad_safe_guides(painter, pts, cam.safe_guides, t);
-    paint_motion_path(app, painter, xf, doc, cam, tl.current, tl.fps, rect, edit_mode, t);
-
-    let badge = Rect::from_min_size(pts[0] + vec2(4.0, 4.0), vec2(74.0, 15.0));
-    painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
-    painter.rect_stroke(badge, CornerRadius::from(3.0), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
-    painter.text(
-        badge.center(),
-        egui::Align2::CENTER_CENTER,
-        format!("CAM {:.2}x", pose.zoom),
-        egui::FontId::monospace(9.0),
-        t.accent_text,
-    );
-
-    if !edit_mode {
-        return;
-    }
-    if let Some(box_drag) = app.ui.timeline.camera_frame_box_drag {
-        let pctx = DragFramePreviewCtx { doc, cam, base_pose: pose, locks, box_drag };
-        paint_drag_to_frame_preview(painter, xf, &pctx, t);
-    }
-    let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(doc, pose));
-    let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
-    paint_gizmo_handles(painter, pts, piv_scr, app.ui.timeline.camera_pivot_doc.is_some(), locks, t);
-    paint_camera_edit_banner(app, ui, painter, rect, cam, locks, t);
+    paint_preset_preview_if_any(app, painter, xf, doc, tl.current, t);
 }
 
 fn handle_is_locked(handle: CameraGizmoHandle, locks: CameraChannelLocks) -> bool {
