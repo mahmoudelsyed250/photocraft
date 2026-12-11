@@ -6407,7 +6407,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_free_preview = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
-    tl_ui.camera_pip_drag = None;
+    crate::canvas::camera_overlay::cancel_pip_drag(tl_ui);
     tl_ui.camera_graph.key_drag = None;
     tl_ui.camera_graph.bezier_drag = None;
     tl_ui.camera_graph.box_select = None;
@@ -6466,6 +6466,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.stack_rename.is_some()
         || tl_ui.onion.shift_trace_editing
         || tl_ui.camera_drag_to_frame
+        || tl_ui.camera_pip_drag.is_some()
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
         || tl_ui.popover_frame.is_some()

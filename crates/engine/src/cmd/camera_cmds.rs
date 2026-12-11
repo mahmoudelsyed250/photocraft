@@ -1911,27 +1911,41 @@ fn set_locks(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "cameraId": resolved_cam_id.0, "locks": locks }))
 }
 
-fn parse_preset_impact_shake(cmd: &str, p: &Value, duration: usize) -> Result<Option<ImpactShake>> {
-    let Some(v) = p.get("impactShake").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    req_object(cmd, v)?;
+fn parse_single_impact_shake(cmd: &str, v: &Value, duration: usize, label: &str) -> Result<ImpactShake> {
+    v.as_object().ok_or_else(|| bad(cmd, format!("`{label}` must be a JSON object")))?;
     let start_frame = req_u32_frame(cmd, v, "startFrame", duration)?;
     let duration_frames = v
         .get("durationFrames")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| (1..=10_000).contains(n))
-        .ok_or_else(|| bad(cmd, "`impactShake.durationFrames` must be 1..=10000"))?;
-    let intensity = opt_f32(cmd, v, "intensity", 0.0, 5_000.0)?.ok_or_else(|| bad(cmd, "missing `impactShake.intensity`"))?;
-    let decay = opt_f32(cmd, v, "decay", 0.0, 20.0)?.ok_or_else(|| bad(cmd, "missing `impactShake.decay`"))?;
+        .ok_or_else(|| bad(cmd, format!("`{label}.durationFrames` must be 1..=10000")))?;
+    let intensity = opt_f32(cmd, v, "intensity", 0.0, 5_000.0)?.ok_or_else(|| bad(cmd, format!("missing `{label}.intensity`")))?;
+    let decay = opt_f32(cmd, v, "decay", 0.0, 20.0)?.ok_or_else(|| bad(cmd, format!("missing `{label}.decay`")))?;
     let seed = match v.get("seed").filter(|x| !x.is_null()) {
-        Some(x) => x.as_u64().ok_or_else(|| bad(cmd, "`impactShake.seed` must be an unsigned integer"))?,
+        Some(x) => x.as_u64().ok_or_else(|| bad(cmd, format!("`{label}.seed` must be an unsigned integer")))?,
         None => 7,
     };
     let mut imp = ImpactShake { id: 0, start_frame, duration_frames, intensity, decay, seed };
     imp.sanitize();
-    Ok(Some(imp))
+    Ok(imp)
+}
+
+fn parse_preset_impact_shakes(cmd: &str, p: &Value, duration: usize) -> Result<Vec<ImpactShake>> {
+    let mut out = Vec::new();
+    if let Some(v) = p.get("impactShake").filter(|v| !v.is_null()) {
+        out.push(parse_single_impact_shake(cmd, v, duration, "impactShake")?);
+    }
+    if let Some(v) = p.get("impactShakes").filter(|v| !v.is_null()) {
+        let arr = v.as_array().ok_or_else(|| bad(cmd, "`impactShakes` must be a JSON array"))?;
+        if arr.len().saturating_add(out.len()) > MAX_IMPACT_SHAKES {
+            return Err(bad(cmd, format!("cannot apply more than {MAX_IMPACT_SHAKES} impact shakes at once")));
+        }
+        for item in arr {
+            out.push(parse_single_impact_shake(cmd, item, duration, "impactShakes[]")?);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_preset_keys(cmd: &str, obj: &serde_json::Map<String, Value>, max_frame: u32) -> Result<Vec<CameraKey>> {
@@ -1992,7 +2006,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let enable_camera = opt_bool(cmd, p, "enableCamera")?.unwrap_or(true);
     let max_frame = (duration - 1) as u32;
     let parsed_keys = parse_preset_keys(cmd, obj, max_frame)?;
-    let impact_opt = parse_preset_impact_shake(cmd, p, duration)?;
+    let parsed_shakes = parse_preset_impact_shakes(cmd, p, duration)?;
     let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
     s.edit("Apply Camera Preset", move |doc, _| {
@@ -2007,15 +2021,18 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if replace_range {
             track.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
+            track.impact_shakes.retain(|imp| !(start_frame..=end_frame).contains(&imp.start_frame));
         }
         let applied_keys = prepared.len();
         for k in prepared {
             track.set_key(k);
         }
-        if let Some(mut imp) = impact_opt
-            && track.impact_shakes.len() < MAX_IMPACT_SHAKES
-        {
-            let next_id = track.impact_shakes.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
+        let mut next_id = track.impact_shakes.iter().map(|i| i.id).max().unwrap_or(0);
+        for mut imp in parsed_shakes {
+            if track.impact_shakes.len() >= MAX_IMPACT_SHAKES {
+                break;
+            }
+            next_id = next_id.saturating_add(1);
             imp.id = next_id;
             imp.sanitize();
             track.impact_shakes.push(imp);
@@ -2889,7 +2906,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Apply Camera Preset",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, replaceRange?:bool, keys:[{frame:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, interp?, interpX?, interpY?, interpZoom?, interpRot?, breakdown?:bool}], impactShake?:{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}, enableCamera?:bool} → {cameraId, appliedKeys, startFrame, endFrame, keyCount}"#,
+            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, replaceRange?:bool, keys:[{frame:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, interp?, interpX?, interpY?, interpZoom?, interpRot?, breakdown?:bool}], impactShake?:{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}, impactShakes?:[{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}], enableCamera?:bool} → {cameraId, appliedKeys, startFrame, endFrame, keyCount}"#,
             enabled: has_timeline,
             journal: true,
             run: apply_preset,
@@ -3482,6 +3499,108 @@ mod tests {
         s.execute("animation.camera.setSettings", json!({"locked": false})).unwrap();
 
         assert_apply_preset_rejects_hostile(&mut s);
+    }
+
+    #[test]
+    fn apply_preset_supports_multiple_impact_shakes_and_replaces_in_range() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 40, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+
+        // Seed outside-range impact shakes at F2 and F35 that must survive range 5..=25 replacement.
+        s.execute(
+            "animation.camera.shake.addImpact",
+            json!({"startFrame": 2, "durationFrames": 4, "intensity": 10.0, "decay": 3.0, "seed": 1}),
+        )
+        .unwrap();
+        s.execute(
+            "animation.camera.shake.addImpact",
+            json!({"startFrame": 35, "durationFrames": 4, "intensity": 10.0, "decay": 3.0, "seed": 2}),
+        )
+        .unwrap();
+
+        // Apply preset with 2 impact shakes in one atomic Undo step.
+        s.execute(
+            "animation.camera.applyPreset",
+            json!({
+                "startFrame": 5,
+                "endFrame": 25,
+                "replaceRange": true,
+                "keys": [
+                    {"frame": 5, "x": 0.0, "y": 0.0, "zoom": 1.0, "rotation": 0.0},
+                    {"frame": 25, "x": 40.0, "y": 0.0, "zoom": 1.3, "rotation": 0.0}
+                ],
+                "impactShakes": [
+                    {"startFrame": 6, "durationFrames": 5, "intensity": 14.0, "decay": 3.0, "seed": 42},
+                    {"startFrame": 18, "durationFrames": 6, "intensity": 18.0, "decay": 3.5, "seed": 43}
+                ]
+            }),
+        )
+        .unwrap();
+
+        let info1 = s.execute("animation.camera.info", json!({})).unwrap();
+        let shakes1 = info1["impactShakes"].as_array().unwrap();
+        assert_eq!(shakes1.len(), 4);
+        let frames1: Vec<u64> = shakes1.iter().map(|v| v["startFrame"].as_u64().unwrap()).collect();
+        assert_eq!(frames1, vec![2, 35, 6, 18]);
+        let ids1: BTreeSet<u64> = shakes1.iter().map(|v| v["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids1.len(), 4, "all impact shake ids must be unique");
+
+        // Re-applying with replaceRange: true must replace in-range shakes (F6, F18) instead of stacking.
+        s.execute(
+            "animation.camera.applyPreset",
+            json!({
+                "startFrame": 5,
+                "endFrame": 25,
+                "replaceRange": true,
+                "keys": [
+                    {"frame": 5, "x": 0.0, "y": 0.0, "zoom": 1.0, "rotation": 0.0},
+                    {"frame": 25, "x": 80.0, "y": 0.0, "zoom": 1.5, "rotation": 0.0}
+                ],
+                "impactShakes": [
+                    {"startFrame": 8, "durationFrames": 5, "intensity": 16.0, "decay": 3.0, "seed": 100},
+                    {"startFrame": 20, "durationFrames": 6, "intensity": 20.0, "decay": 3.5, "seed": 101}
+                ]
+            }),
+        )
+        .unwrap();
+
+        let info2 = s.execute("animation.camera.info", json!({})).unwrap();
+        let shakes2 = info2["impactShakes"].as_array().unwrap();
+        assert_eq!(shakes2.len(), 4, "re-apply with replaceRange must not stack in-range shakes");
+        let frames2: Vec<u64> = shakes2.iter().map(|v| v["startFrame"].as_u64().unwrap()).collect();
+        assert_eq!(frames2, vec![2, 35, 8, 20]);
+
+        // Single undo restores previous in-range shakes; second undo removes first batch atomically.
+        assert!(s.undo());
+        let after_undo1 = s.execute("animation.camera.info", json!({})).unwrap();
+        let frames_u1: Vec<u64> = after_undo1["impactShakes"].as_array().unwrap().iter().map(|v| v["startFrame"].as_u64().unwrap()).collect();
+        assert_eq!(frames_u1, vec![2, 35, 6, 18]);
+
+        assert!(s.undo());
+        let after_undo2 = s.execute("animation.camera.info", json!({})).unwrap();
+        let frames_u2: Vec<u64> = after_undo2["impactShakes"].as_array().unwrap().iter().map(|v| v["startFrame"].as_u64().unwrap()).collect();
+        assert_eq!(frames_u2, vec![2, 35]);
+
+        // Hostile / invalid impactShakes payloads must be rejected with Err.
+        let too_many: Vec<Value> = (0..=MAX_IMPACT_SHAKES)
+            .map(|i| json!({"startFrame": (i % 20) as u32, "durationFrames": 4, "intensity": 10.0, "decay": 3.0, "seed": i as u64}))
+            .collect();
+        for bad_payload in [
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShakes": "bad"}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShakes": ["bad"]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShakes": [{"startFrame": 5, "durationFrames": 0, "intensity": 10.0, "decay": 3.0}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShakes": [{"startFrame": 5, "durationFrames": 6, "intensity": -1.0, "decay": 3.0}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShakes": [{"startFrame": 5, "durationFrames": 6, "intensity": 10.0, "decay": 99.0}]}),
+            json!({"startFrame": 0, "endFrame": 10, "keys": [{"frame": 5}], "impactShakes": [{"startFrame": 5, "durationFrames": 6, "intensity": 10.0, "decay": 3.0, "seed": "bad"}]}),
+            json!({"startFrame": 0, "endFrame": 20, "keys": [{"frame": 5}], "impactShakes": too_many}),
+        ] {
+            assert!(
+                s.execute("animation.camera.applyPreset", bad_payload.clone()).is_err(),
+                "applyPreset accepted invalid impactShakes payload: {bad_payload}"
+            );
+        }
     }
 
     #[test]

@@ -345,7 +345,7 @@ struct BuiltInPresetDef {
 #[derive(Clone, Debug)]
 pub(crate) struct BuiltPresetResult {
     pub keys: Vec<CameraKey>,
-    pub impact_shake: Option<ImpactShake>,
+    pub impact_shakes: Vec<ImpactShake>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1079,7 +1079,7 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
     let is_framing = BUILTIN_PRESETS.iter().find(|d| d.id == preset_id).is_some_and(|d| d.is_framing);
     if is_framing {
         let keys = build_framing_keys(preset_id, ctx.start_frame, ctx.end_frame, origin, doc_w, doc_h, opts);
-        return BuiltPresetResult { keys, impact_shake: None };
+        return BuiltPresetResult { keys, impact_shakes: Vec::new() };
     }
     let mut samples = builtin_motion_samples(preset_id);
     if opts.ending == PresetEndingMode::Return {
@@ -1090,7 +1090,8 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
     if step > 1 {
         keys = resample_stepped_hold(keys, ctx.start_frame, ctx.end_frame, step, ctx.fps);
     }
-    let impact_shake = if preset_id == "action.impact_hit" {
+    let mut impact_shakes = Vec::new();
+    if preset_id == "action.impact_hit" {
         let span = ctx.end_frame.saturating_sub(ctx.start_frame);
         let hit_offset = ((f64::from(span) * 0.18).round() as u32).min(span);
         let dur = (span.saturating_sub(hit_offset)).clamp(4, 18);
@@ -1104,11 +1105,9 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
             seed: 42,
         };
         imp.sanitize();
-        Some(imp)
-    } else {
-        None
-    };
-    BuiltPresetResult { keys, impact_shake }
+        impact_shakes.push(imp);
+    }
+    BuiltPresetResult { keys, impact_shakes }
 }
 
 pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildCtx, opts: &PresetBuildOptions) -> BuiltPresetResult {
@@ -1157,7 +1156,7 @@ pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildC
     if step > 1 {
         keys = resample_stepped_hold(keys, ctx.start_frame, ctx.end_frame, step, ctx.fps);
     }
-    BuiltPresetResult { keys, impact_shake: None }
+    BuiltPresetResult { keys, impact_shakes: Vec::new() }
 }
 
 fn eval_track_preview_pose(track: &CameraTrack, f_cont: f64, fps: f32, stepped: bool) -> CameraPose {
@@ -1247,9 +1246,7 @@ fn build_cached_preview_track(
     label: String,
 ) -> CachedPreviewTrack {
     let mut track = CameraTrack { enabled: true, keys: built.keys.clone(), ..CameraTrack::default() };
-    if let Some(imp) = built.impact_shake {
-        track.impact_shakes.push(imp);
-    }
+    track.impact_shakes.extend(built.impact_shakes.iter().copied());
     track.normalize();
     let span = f64::from(range.end.saturating_sub(range.start));
     let cx = bctx.doc_size.width as f32 * 0.5;
@@ -1301,17 +1298,21 @@ fn build_apply_payload(built: &BuiltPresetResult, range: ResolvedTargetRange, re
     obj.insert("replaceRange".into(), json!(replace_range));
     obj.insert("enableCamera".into(), json!(true));
     obj.insert("keys".into(), Value::Array(keys_json));
-    if let Some(imp) = built.impact_shake {
-        obj.insert(
-            "impactShake".into(),
-            json!({
-                "startFrame": imp.start_frame,
-                "durationFrames": imp.duration_frames,
-                "intensity": imp.intensity,
-                "decay": imp.decay,
-                "seed": imp.seed,
-            }),
-        );
+    if !built.impact_shakes.is_empty() {
+        let shakes_json: Vec<Value> = built
+            .impact_shakes
+            .iter()
+            .map(|imp| {
+                json!({
+                    "startFrame": imp.start_frame,
+                    "durationFrames": imp.duration_frames,
+                    "intensity": imp.intensity,
+                    "decay": imp.decay,
+                    "seed": imp.seed,
+                })
+            })
+            .collect();
+        obj.insert("impactShakes".into(), Value::Array(shakes_json));
     }
     Value::Object(obj)
 }
@@ -1472,6 +1473,27 @@ struct BeatSyncOptions {
     beats_only: bool,
 }
 
+fn append_beat_shakes(all_shakes: &mut Vec<ImpactShake>, shakes: Vec<ImpactShake>, beat_idx: usize) {
+    for mut imp in shakes {
+        if all_shakes.len() >= photocraft_doc::camera::MAX_IMPACT_SHAKES {
+            break;
+        }
+        imp.seed = imp.seed.wrapping_add(beat_idx as u64);
+        imp.sanitize();
+        all_shakes.push(imp);
+    }
+}
+
+fn append_beat_keys(all_keys: &mut Vec<CameraKey>, keys: Vec<CameraKey>) {
+    for k in keys {
+        if let Some(last) = all_keys.last_mut().filter(|prev| prev.frame == k.frame) {
+            *last = k;
+        } else if all_keys.len() < MAX_SYNC_BEAT_KEYS {
+            all_keys.push(k);
+        }
+    }
+}
+
 fn build_sync_to_beats_preset(
     sel: &PresetSelectionId,
     custom_presets: &[CustomCameraPreset],
@@ -1488,41 +1510,38 @@ fn build_sync_to_beats_preset(
     let track = crate::canvas::camera_overlay::active_camera_for_edit(doc).unwrap_or(&default_cam);
     let max_len = sync.playhead_len.clamp(1, 10_000);
     let mut all_keys: Vec<CameraKey> = Vec::new();
-    let mut first_shake: Option<ImpactShake> = None;
+    let mut all_shakes: Vec<ImpactShake> = Vec::new();
+    let mut running_pose = track.eval_base_at(beat_frames[0] as usize, bctx.fps);
 
     for (i, &bf) in beat_frames.iter().enumerate() {
         if all_keys.len() >= MAX_SYNC_BEAT_KEYS {
             break;
         }
-        let next_limit = beat_frames
-            .get(i + 1)
-            .map_or(bctx.end_frame, |&nf| nf.saturating_sub(1))
-            .min(bctx.end_frame);
+        let next_bf_opt = beat_frames.get(i + 1).copied();
+        let next_limit = next_bf_opt.map_or(bctx.end_frame, |nf| nf.saturating_sub(1)).min(bctx.end_frame);
         let gap_len = next_limit.saturating_sub(bf).saturating_add(1);
         let win_len = max_len.min(gap_len).max(1);
         let beat_end = bf.saturating_add(win_len.saturating_sub(1)).min(next_limit);
         let win_ctx = PresetBuildCtx {
             start_frame: bf,
             end_frame: beat_end,
-            current_start_pose: track.eval_base_at(bf as usize, bctx.fps),
+            current_start_pose: running_pose,
             ..bctx
         };
-        let (built, _) = build_for_selection(sel, custom_presets, win_ctx, opts)?;
-        if first_shake.is_none() && built.impact_shake.is_some() {
-            first_shake = built.impact_shake;
-        }
-        for k in built.keys {
-            if let Some(last) = all_keys.last_mut().filter(|prev| prev.frame == k.frame) {
-                *last = k;
-            } else if all_keys.len() < MAX_SYNC_BEAT_KEYS {
-                all_keys.push(k);
+        let (mut built, _) = build_for_selection(sel, custom_presets, win_ctx, opts)?;
+        append_beat_shakes(&mut all_shakes, built.impact_shakes, i);
+        if let Some(last_key) = built.keys.last_mut() {
+            if next_bf_opt.is_some_and(|next_bf| beat_end < next_bf) {
+                last_key.interp = CameraInterp::Hold;
             }
+            running_pose = last_key.pose();
         }
+        append_beat_keys(&mut all_keys, built.keys);
     }
     if all_keys.is_empty() {
         return None;
     }
-    Some(BuiltPresetResult { keys: all_keys, impact_shake: first_shake })
+    Some(BuiltPresetResult { keys: all_keys, impact_shakes: all_shakes })
 }
 
 #[derive(Default)]
@@ -2403,7 +2422,8 @@ mod tests {
             timeline_step: 1,
         };
         let impact = build_builtin_preset("action.impact_hit", imp_ctx, &PresetBuildOptions::default());
-        let imp = impact.impact_shake.expect("Impact Hit must emit ImpactShake");
+        assert_eq!(impact.impact_shakes.len(), 1, "Impact Hit must emit 1 ImpactShake");
+        let imp = impact.impact_shakes[0];
         assert!((10..=30).contains(&imp.start_frame));
         assert!(imp.duration_frames >= 4 && imp.intensity > 0.0);
     }
@@ -2589,6 +2609,38 @@ mod tests {
         for win in all_markers.keys.windows(2) {
             assert!(win[0].frame < win[1].frame, "all-marker keys must not overlap");
         }
+
+        // action.impact_hit across 2+ beats emits >= 2 ImpactShakes with distinct seeds and serializes to impactShakes.
+        let hit_sel = PresetSelectionId::BuiltIn("action.impact_hit".into());
+        let hit_built = build_sync_to_beats_preset(&hit_sel, &[], &doc, bctx, &opts, BeatSyncOptions { playhead_len: 8, beats_only: true })
+            .expect("impact_hit sync must produce keys and shakes");
+        assert!(hit_built.impact_shakes.len() >= 2, "expected >= 2 impact shakes across 2 beats, got {}", hit_built.impact_shakes.len());
+        assert_ne!(
+            hit_built.impact_shakes[0].seed, hit_built.impact_shakes[1].seed,
+            "consecutive beat impact shakes must use distinct seeds"
+        );
+        let payload = build_apply_payload(&hit_built, ResolvedTargetRange { start: 0, end: 32, source_label: "Custom" }, true, None);
+        assert_eq!(payload["impactShakes"].as_array().map(Vec::len), Some(hit_built.impact_shakes.len()));
+
+        // Stay mode with a gap between beats sets Hold on beat 1's end key and continues beat 2 seamlessly without drift.
+        let stay_opts = PresetBuildOptions {
+            origin: PresetOriginMode::FromCurrent,
+            ending: PresetEndingMode::Stay,
+            ..PresetBuildOptions::default()
+        };
+        let pan_sel = PresetSelectionId::BuiltIn("pan.right".into());
+        let pan_built = build_sync_to_beats_preset(&pan_sel, &[], &doc, bctx, &stay_opts, BeatSyncOptions { playhead_len: 8, beats_only: true })
+            .expect("pan.right sync must produce keys");
+        let beat1_end = pan_built.keys.iter().find(|k| k.frame == 11).expect("beat 1 ends at F11");
+        let beat2_start = pan_built.keys.iter().find(|k| k.frame == 24).expect("beat 2 starts at F24");
+        let beat2_end = pan_built.keys.last().expect("beat 2 has end key");
+        assert_eq!(beat1_end.interp, CameraInterp::Hold, "beat 1 end key must hold across the gap before beat 2");
+        assert!((beat2_start.x - beat1_end.x).abs() < 1e-3, "beat 2 must continue from beat 1's end pose without sliding back");
+        assert!(beat2_end.x > beat1_end.x + 100.0, "beat 2 must continue advancing from running_pose");
+        let mut preview_track = CameraTrack { enabled: true, keys: pan_built.keys.clone(), ..CameraTrack::default() };
+        preview_track.normalize();
+        let mid_gap = preview_track.eval_base_at(17, 24.0);
+        assert!((mid_gap.x - beat1_end.x).abs() < 1e-3, "mid-gap frame must stay held at beat 1 end pose");
     }
 
     #[test]

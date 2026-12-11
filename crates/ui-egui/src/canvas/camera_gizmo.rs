@@ -1049,15 +1049,7 @@ pub(crate) fn handle_camera_canvas_drag(
     xf: &ViewXform,
     mods: Modifiers,
 ) -> bool {
-    let over_pip = app.ui.timeline.camera_pip_drag.is_some()
-        || app.ui.timeline.camera_pip_rect.is_some_and(|pip_r| {
-            response
-                .hover_pos()
-                .or_else(|| response.interact_pointer_pos())
-                .or_else(|| ctx.input(|i| i.pointer.press_origin()))
-                .is_some_and(|p| pip_r.contains(p))
-        });
-    if over_pip {
+    if super::camera_overlay::pip_owns_pointer(app, ctx, response) {
         return true;
     }
     if !app.ui.timeline.camera_edit_on_canvas || app.ui.timeline.camera_view_active {

@@ -626,6 +626,7 @@ struct CanvasNavigationInput<'a> {
     ctx: &'a egui::Context,
     response: &'a egui::Response,
     free_hover: bool,
+    pip_owns: bool,
     wheel_owner: egui::Id,
     xf: ViewXform,
     ppp: f32,
@@ -633,6 +634,9 @@ struct CanvasNavigationInput<'a> {
 }
 
 fn update_canvas_navigation(app: &mut PhotocraftApp, view: &mut View, input: CanvasNavigationInput<'_>) {
+    if input.pip_owns {
+        return;
+    }
     // Navigation (wheel_nav.rs): scroll pans (⇧ or ⌘/Ctrl sideways); pinch and ⌥-scroll zoom around the pointer.
     // The wheel also scrolls over the scrollbars drawn on top of the canvas (last frame's hover).
     let bars_id = egui::Id::unique(("pc-canvas-bars-hover", input.idx));
@@ -1869,9 +1873,7 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
         // The fist set with the pan above stays (#2196).
     } else if !input.lent && app.ui.timeline.camera_edit_on_canvas && !app.ui.timeline.camera_view_active {
         // Camera Edit Mode gizmos manage their own cursor and hide brush outlines.
-    } else if app.ui.timeline.camera_pip_drag.is_some()
-        || response.hover_pos().is_some_and(|p| app.ui.timeline.camera_pip_rect.is_some_and(|r| r.contains(p)))
-    {
+    } else if crate::canvas::camera_overlay::pip_owns_pointer(app, ctx, response) {
         // Floating PiP Camera Monitor manages its own cursor and hides tool/brush outlines.
     } else if !input.lent
         && let Some(icon) = crate::canvas::anim_inspect_overlay::arc_handle_owns_cursor(app, xf, response)
@@ -2495,6 +2497,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let xf = ViewXform { zoom: display_view.zoom / ppp, center: display_view.center, ..target_xf }.pixel_aligned_for(app, ppp);
     let pixel_grid = app.ui.view.shows(app.ui.view.show.pixel_grid);
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    let pip_owns = primary && crate::canvas::camera_overlay::pip_owns_pointer(app, &ctx, &response);
     crate::paint_mouse::track_right_press(&response);
     let stroke_dismissal = primary && crate::shape_stroke_ui::dismiss_from_canvas(app, &response);
     let painter = ui.painter_at(rect);
@@ -2536,11 +2539,11 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let under_dialog = !app.ui.dialogs.is_empty();
     let free_hover = under_dialog && crate::dialogs::free_pointer_over(&ctx, rect).is_some();
     // A press on the canvas while a tool letter is held makes that tool temporary (#2672).
-    if !under_dialog && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+    if !under_dialog && !pip_owns && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
         crate::spring_tools::note_canvas_press(app);
     }
     let bars_id = egui::Id::unique(("pc-canvas-bars-hover", idx));
-    update_canvas_navigation(app, &mut view, CanvasNavigationInput { ctx: &ctx, response: &response, free_hover, wheel_owner, xf, ppp, idx });
+    update_canvas_navigation(app, &mut view, CanvasNavigationInput { ctx: &ctx, response: &response, free_hover, pip_owns, wheel_owner, xf, ppp, idx });
 
     // Pen pressure/tilt for this frame's tool events (mouse = 1.0), unless Preferences › Tools ›
     // Use Tablet Pressure is off; the pen's eraser end selects the Eraser.
@@ -2657,7 +2660,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let right_held = ctx.input(|i| i.pointer.secondary_down());
     let right_space_pan = space_pan || (right_held && ctx.data(|d| d.get_temp::<bool>(right_pan_id)).unwrap_or(false));
     let right_click = right_alone && crate::paint_mouse::right_click_pending(&response);
-    let hand_drag = hand_pan && response.dragged() && !(app.ui.tool == Tool::Hand && !right_space_pan && right_click);
+    let hand_drag = !pip_owns && hand_pan && response.dragged() && !(app.ui.tool == Tool::Hand && !right_space_pan && right_click);
     ctx.data_mut(|d| d.insert_temp(right_pan_id, right_held && right_space_pan && hand_drag));
     // A pan the right button took part in used it: its release is no right-click.
     if hand_drag && right_held {
@@ -2701,9 +2704,9 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         crate::scroll_all_windows::follow_step(app, scroll_all, scroll_source, before, &view, geometry);
         // The tool cursors below are skipped while panning: the fist is set here (#2196).
         ctx.set_cursor_icon(crate::tool_cursor::hand(&ctx, true));
-    } else if primary && !stroke_dismissal && temporary.is_none() && !middle && crate::layer_picker::armed(app).is_some() {
+    } else if !pip_owns && primary && !stroke_dismissal && temporary.is_none() && !middle && crate::layer_picker::armed(app).is_some() {
         layer_picker_eyedropper(app, ui, &ctx, &response, &xf);
-    } else if primary && !stroke_dismissal {
+    } else if !pip_owns && primary && !stroke_dismissal {
         let input = CanvasToolInput {
             ctx: &ctx,
             response: &response,

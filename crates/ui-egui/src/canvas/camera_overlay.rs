@@ -705,12 +705,50 @@ fn compute_pip_geometry(canvas_rect: Rect, out_size: photocraft_geom::Size, req_
     Some(PipGeometry { card_rect, header_rect, monitor_rect, resize_rect, clamped_offset: [x - anchor_x, y - anchor_y] })
 }
 
+/// Returns whether the floating PiP Camera Monitor owns the current pointer or wheel interaction.
+/// Preserves active strokes or drags that started outside the PiP and crossed over it.
+pub(crate) fn pip_owns_pointer(app: &PhotocraftApp, ctx: &egui::Context, response: &egui::Response) -> bool {
+    if !app.ui.timeline.camera_pip_monitor {
+        return false;
+    }
+    if app.ui.timeline.camera_pip_drag.is_some() {
+        return true;
+    }
+    let Some(pip_r) = app.ui.timeline.camera_pip_rect else {
+        return false;
+    };
+    let down_or_pressed = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed());
+    if down_or_pressed {
+        ctx.input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos())
+            .is_some_and(|p| pip_r.contains(p))
+    } else {
+        response
+            .hover_pos()
+            .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+            .is_some_and(|p| pip_r.contains(p))
+    }
+}
+
+/// Cancels any active PiP move/resize drag and restores its pre-drag offset or width.
+pub(crate) fn cancel_pip_drag(tl_ui: &mut crate::panels::timeline_ui::TimelineUi) {
+    if let Some(drag) = tl_ui.camera_pip_drag.take() {
+        match drag {
+            CameraPipDrag::Move { start_offset, .. } => tl_ui.camera_pip_offset = start_offset,
+            CameraPipDrag::Resize { start_width, .. } => tl_ui.camera_pip_width = start_width,
+        }
+    }
+}
+
 fn update_active_pip_drag(app: &mut PhotocraftApp, ctx: &egui::Context, aspect: f32) {
     let Some(drag) = app.ui.timeline.camera_pip_drag else {
         return;
     };
-    let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.pointer.primary_down());
-    if cancel {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        cancel_pip_drag(&mut app.ui.timeline);
+        return;
+    }
+    if ctx.input(|i| !i.pointer.primary_down()) {
         app.ui.timeline.camera_pip_drag = None;
         return;
     }
@@ -788,6 +826,12 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
     }
 }
 
+#[derive(Default)]
+struct PipHeaderCollect {
+    close: bool,
+    enter_view: bool,
+}
+
 fn paint_pip_header_and_handles(
     app: &mut PhotocraftApp,
     ui: &mut egui::Ui,
@@ -795,6 +839,7 @@ fn paint_pip_header_and_handles(
     geom: PipGeometry,
     cam_name: &str,
     t: &Tokens,
+    out: &mut PipHeaderCollect,
 ) {
     let hr = geom.header_rect;
     painter.rect_filled(hr, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, t.field);
@@ -838,14 +883,7 @@ fn paint_pip_header_and_handles(
     );
     view_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Look Through Camera from PiP")));
     if view_resp.on_hover_text(tl!("Switch to Look Through Camera view")).clicked() {
-        app.ui.timeline.camera_view_active = true;
-        app.ui.timeline.camera_edit_on_canvas = false;
-        app.ui.timeline.camera_drag = None;
-        app.ui.timeline.camera_free_preview = None;
-        app.ui.timeline.camera_drag_to_frame = false;
-        app.ui.timeline.camera_frame_box_drag = None;
-        app.ui.timeline.camera_pip_drag = None;
-        app.ui.timeline.camera_view_nav = CameraViewWorkspaceNav::default();
+        out.enter_view = true;
     }
 
     let close_resp = ui.interact(close_rect, ui.make_persistent_id("cam-pip-close"), egui::Sense::click());
@@ -853,8 +891,7 @@ fn paint_pip_header_and_handles(
     crate::icons::paint(ui, close_rect, "x", 10.0, close_tint);
     close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Close PiP Camera Monitor")));
     if close_resp.on_hover_text(tl!("Close PiP Camera Monitor")).clicked() {
-        app.ui.timeline.camera_pip_monitor = false;
-        app.ui.timeline.camera_pip_drag = None;
+        out.close = true;
     }
 
     // Draggable header title strip.
@@ -874,6 +911,46 @@ fn paint_pip_header_and_handles(
             start_pointer,
             start_offset: geom.clamped_offset,
         });
+    }
+}
+
+fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, existing_cam: Option<(u64, bool)>) {
+    if collect.close {
+        app.ui.timeline.camera_pip_monitor = false;
+        app.ui.timeline.camera_pip_drag = None;
+        app.ui.timeline.camera_pip_rect = None;
+        return;
+    }
+    if !collect.enter_view {
+        return;
+    }
+    let has_enabled_cam = existing_cam.is_some_and(|(_, enabled)| enabled);
+    let can_enter = if has_enabled_cam {
+        true
+    } else {
+        let payload = match existing_cam {
+            Some((cid, _)) => serde_json::json!({ "cameraId": cid, "enabled": true }),
+            None => serde_json::json!({ "enabled": true }),
+        };
+        match app.run("animation.camera.enable", payload) {
+            Ok(_) => true,
+            Err(err) => {
+                app.ui.status = err;
+                app.ui.status_error = true;
+                false
+            }
+        }
+    };
+    if can_enter {
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.camera_edit_on_canvas = false;
+        app.ui.timeline.camera_drag = None;
+        app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
+        app.ui.timeline.camera_pip_drag = None;
+        app.ui.timeline.camera_pip_rect = None;
+        app.ui.timeline.camera_view_nav = CameraViewWorkspaceNav::default();
     }
 }
 
@@ -899,7 +976,9 @@ pub(crate) fn paint_camera_pip_monitor(
     };
     let preset_preview = app.ui.timeline.camera_preset_preview.is_some();
     let default_cam = CameraTrack::default();
-    let cam = if let Some(c) = active_camera_for_preview(doc, tl.current) {
+    let preview_cam = active_camera_for_preview(doc, tl.current);
+    let existing_cam = preview_cam.map(|c| (c.id.0, c.enabled));
+    let cam = if let Some(c) = preview_cam {
         c
     } else if preset_preview {
         &default_cam
@@ -931,6 +1010,8 @@ pub(crate) fn paint_camera_pip_monitor(
 
     let (badge_txt, badge_col, badge_w) = if preset_preview {
         ("PREVIEW", t.warning, 52.0)
+    } else if !cam.enabled {
+        ("OFF", t.text_dim, 34.0)
     } else {
         ("LIVE", t.accent_text, 36.0)
     };
@@ -939,8 +1020,10 @@ pub(crate) fn paint_camera_pip_monitor(
     mon_clipped.rect_stroke(badge_r, CornerRadius::from(2.5), Stroke::new(1.0, badge_col), egui::StrokeKind::Inside);
     mon_clipped.text(badge_r.center(), egui::Align2::CENTER_CENTER, badge_txt, egui::FontId::monospace(8.5), badge_col);
 
-    paint_pip_header_and_handles(app, ui, painter, geom, &cam.name, t);
+    let mut collect = PipHeaderCollect::default();
+    paint_pip_header_and_handles(app, ui, painter, geom, &cam.name, t, &mut collect);
     painter.rect_stroke(geom.card_rect, CornerRadius::from(4.0), Stroke::new(1.2, border_col), egui::StrokeKind::Inside);
+    apply_pip_header_actions(app, collect, existing_cam);
 }
 
 #[cfg(test)]
@@ -972,5 +1055,36 @@ mod tests {
         // Too-small canvas returns None cleanly.
         let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 120.0));
         assert!(compute_pip_geometry(tiny, wide, 240.0, [0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn cancel_pip_drag_restores_start_offset_and_width() {
+        // Cancelling a Move drag restores start_offset and clears camera_pip_drag.
+        let mut tl = crate::panels::timeline_ui::TimelineUi {
+            camera_pip_offset: [-140.0, -65.0],
+            camera_pip_drag: Some(CameraPipDrag::Move {
+                start_pointer: pos2(600.0, 400.0),
+                start_offset: [-24.0, -12.0],
+            }),
+            ..Default::default()
+        };
+        cancel_pip_drag(&mut tl);
+        assert!(tl.camera_pip_drag.is_none());
+        assert_eq!(tl.camera_pip_offset, [-24.0, -12.0]);
+
+        // Cancelling a Resize drag restores start_width and clears camera_pip_drag.
+        tl.camera_pip_width = 420.0;
+        tl.camera_pip_drag = Some(CameraPipDrag::Resize {
+            start_pointer: pos2(300.0, 300.0),
+            start_width: 240.0,
+        });
+        cancel_pip_drag(&mut tl);
+        assert!(tl.camera_pip_drag.is_none());
+        assert!((tl.camera_pip_width - 240.0).abs() < 1e-4);
+
+        // No active drag leaves offset and width unchanged.
+        cancel_pip_drag(&mut tl);
+        assert_eq!(tl.camera_pip_offset, [-24.0, -12.0]);
+        assert!((tl.camera_pip_width - 240.0).abs() < 1e-4);
     }
 }
