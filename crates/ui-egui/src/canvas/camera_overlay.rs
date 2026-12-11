@@ -108,6 +108,64 @@ fn fit_zoom_for_aperture(ap_doc_w: f64, ap_doc_h: f64, rect: Rect, ppp: f32, asp
     zw.min(zh).clamp(0.01, 256.0)
 }
 
+/// Adds deterministic handheld + impact shake offsets on top of `base` pose at `frame`.
+fn pose_with_camera_shake(cam: &CameraTrack, base: CameraPose, frame: usize, fps: f32) -> CameraPose {
+    if !cam.has_shake() {
+        return base;
+    }
+    let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
+    let f = frame as f64;
+    let t_sec = f / safe_fps;
+    let (mut dx, mut dy, mut drot) = cam.handheld.eval_offset(t_sec);
+    for imp in &cam.impact_shakes {
+        let (ix, iy, ir) = imp.eval_offset(f, safe_fps);
+        dx += ix;
+        dy += iy;
+        drot += ir;
+    }
+    let clamp_f = |v: f64, fallback: f32, lo: f32, hi: f32| -> f32 {
+        let f32v = v as f32;
+        if f32v.is_finite() { f32v.clamp(lo, hi) } else { fallback }
+    };
+    CameraPose {
+        x: clamp_f(f64::from(base.x) + dx, base.x, -photocraft_doc::camera::MAX_CAMERA_OFFSET, photocraft_doc::camera::MAX_CAMERA_OFFSET),
+        y: clamp_f(f64::from(base.y) + dy, base.y, -photocraft_doc::camera::MAX_CAMERA_OFFSET, photocraft_doc::camera::MAX_CAMERA_OFFSET),
+        zoom: base.zoom,
+        rotation: clamp_f(
+            f64::from(base.rotation) + drot,
+            base.rotation,
+            -photocraft_doc::camera::MAX_CAMERA_ROTATION,
+            photocraft_doc::camera::MAX_CAMERA_ROTATION,
+        ),
+    }
+}
+
+/// Effective final camera pose at `frame` for live preview, honoring active `camera_free_preview`
+/// (with deterministic shake preserved on top).
+pub(crate) fn effective_preview_pose(app: &PhotocraftApp, cam: &CameraTrack, frame: usize, fps: f32) -> CameraPose {
+    if let Some((cid, f, preview_base)) = app.ui.timeline.camera_free_preview
+        && cid == cam.id.0
+        && f == frame
+    {
+        return pose_with_camera_shake(cam, preview_base, frame, fps);
+    }
+    cam.eval_final_at(frame, fps)
+}
+
+fn camera_track_with_preview(cam: &CameraTrack, frame: usize, preview_base: CameraPose) -> CameraTrack {
+    let mut tmp = cam.clone();
+    let mut key = tmp.key_at(frame as u32).cloned().unwrap_or_else(|| photocraft_doc::CameraKey {
+        frame: frame as u32,
+        ..photocraft_doc::CameraKey::default()
+    });
+    key.x = preview_base.x;
+    key.y = preview_base.y;
+    key.zoom = preview_base.zoom;
+    key.rotation = preview_base.rotation;
+    tmp.set_key(key);
+    tmp
+}
+
 /// Computes the temporary Camera View viewport and aperture rect when `camera_view_active` is on.
 pub(crate) fn effective_camera_view(
     app: &PhotocraftApp,
@@ -121,7 +179,7 @@ pub(crate) fn effective_camera_view(
     }
     let tl = doc.timeline.as_ref()?;
     let cam = active_camera_for_preview(doc, tl.current).filter(|c| c.enabled)?;
-    let pose = cam.eval_final_at(tl.current, tl.fps);
+    let pose = effective_preview_pose(app, cam, tl.current, tl.fps);
     let (ap_doc_w, ap_doc_h) = aperture_base_doc_size(doc, cam);
     let base_fit_zoom = fit_zoom_for_aperture(ap_doc_w, ap_doc_h, rect, ppp, aspect);
     let sx = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
@@ -269,6 +327,7 @@ fn update_camera_view_workspace_nav(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn live_preview_fingerprint(
     doc: &Document,
     revision: u64,
@@ -277,6 +336,8 @@ fn live_preview_fingerprint(
     pose: CameraPose,
     out_w: u32,
     out_h: u32,
+    preview_divisor: u8,
+    linked_state_hash: u64,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc.id.0.hash(&mut h);
@@ -288,8 +349,69 @@ fn live_preview_fingerprint(
     cam.aspect_preset.hash(&mut h);
     out_w.hash(&mut h);
     out_h.hash(&mut h);
+    preview_divisor.hash(&mut h);
+    linked_state_hash.hash(&mut h);
     doc.has_camera_ignored_layers().hash(&mut h);
     h.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_linked_layers_walk(
+    layers: &mut [photocraft_doc::Layer],
+    source_doc: &Document,
+    frame: usize,
+    cur_frame: usize,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+    div: u8,
+    depth: usize,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    for layer in layers.iter_mut() {
+        if let Some(v) = &layer.video
+            && v.linked.is_some()
+            && !v.is_empty()
+        {
+            let at = frame.min(v.len().saturating_sub(1));
+            if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) {
+                layer.id.0.hash(hasher);
+                idx.hash(hasher);
+                if let Some(surf) = photocraft_engine::video_cmds::resolve_video_frame_surface(v, frame, doc_size, fmt, div, false) {
+                    true.hash(hasher);
+                    if let photocraft_doc::LayerContent::Raster(s) = &mut layer.content {
+                        *s = surf;
+                    }
+                } else {
+                    false.hash(hasher);
+                    if frame == cur_frame
+                        && let Some(src_layer) = source_doc.layer(layer.id)
+                        && let photocraft_doc::LayerContent::Raster(src_surf) = &src_layer.content
+                        && let photocraft_doc::LayerContent::Raster(dst_surf) = &mut layer.content
+                    {
+                        *dst_surf = src_surf.clone();
+                    }
+                }
+            }
+        }
+        if let Some(children) = layer.children_mut() {
+            resolve_linked_layers_walk(children, source_doc, frame, cur_frame, doc_size, fmt, div, depth + 1, hasher);
+        }
+    }
+}
+
+fn resolve_preview_document(doc: &Document, frame: usize, cur_frame: usize, div: u8) -> (photocraft_doc::FrameAt<'_>, u64) {
+    if !photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+        return (doc.frame_at(frame), 0);
+    }
+    let mut owned = doc.frame_at(frame).into_owned();
+    let doc_size = doc.size;
+    let fmt = doc.pixel_format();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    resolve_linked_layers_walk(&mut owned.layers, doc, frame, cur_frame, doc_size, fmt, div, 0, &mut h);
+    (photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish())
 }
 
 fn buffer_to_color_image(buf: &photocraft_compose::Buffer) -> egui::ColorImage {
@@ -330,7 +452,8 @@ fn paint_live_camera_frame_preview(
         return;
     }
 
-    let frame_doc = doc.frame_at(frame);
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let (frame_doc, linked_state_hash) = resolve_preview_document(doc, frame, tl.current, div);
     let resolved = frame_doc.doc();
     let out_spec = cam.output_size(doc.size);
     let max_side = if app.ui.timeline.playing { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
@@ -349,11 +472,22 @@ fn paint_live_camera_frame_preview(
         out_h = ((f64::from(out_h) * down).round() as u32).max(16);
     }
 
-    let pose = cam.eval_final_at(frame, tl.fps);
-    let fp = live_preview_fingerprint(resolved, st.revision, frame, cam, pose, out_w, out_h);
+    let free_preview_base = app
+        .ui
+        .timeline
+        .camera_free_preview
+        .filter(|(cid, f, _)| *cid == cam.id.0 && *f == frame)
+        .map(|(_, _, p)| p);
+    let pose = match free_preview_base {
+        Some(base) => pose_with_camera_shake(cam, base, frame, tl.fps),
+        None => cam.eval_final_at(frame, tl.fps),
+    };
+    let fp = live_preview_fingerprint(resolved, st.revision, frame, cam, pose, out_w, out_h, div, linked_state_hash);
     let needs_render = app.ui.timeline.camera_preview_cache.as_ref().is_none_or(|c| c.fingerprint != fp);
     if needs_render {
-        let buf = photocraft_compose::camera::render_camera_frame(resolved, cam, frame, tl.fps, out_w, out_h);
+        let temp_cam = free_preview_base.map(|base| camera_track_with_preview(cam, frame, base));
+        let render_cam = temp_cam.as_ref().unwrap_or(cam);
+        let buf = photocraft_compose::camera::render_camera_frame(resolved, render_cam, frame, tl.fps, out_w, out_h);
         let img = buffer_to_color_image(&buf);
         if let Some(cache) = &mut app.ui.timeline.camera_preview_cache {
             cache.fingerprint = fp;
@@ -399,7 +533,9 @@ pub(crate) fn finish_camera_view(
     paint_live_camera_frame_preview(app, painter, ctx, rect, idx, &st_cam);
     let cam_meta = app.session.documents().get(idx).and_then(|st| {
         let cam = st.doc.cameras.as_ref().and_then(|r| r.camera(st_cam.camera_id)).or_else(|| active_camera_for_preview(&st.doc, st_cam.frame))?;
-        Some((cam.safe_guides, cam.motion_blur))
+        let mut guides = cam.safe_guides;
+        guides.matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ctx, cam);
+        Some((guides, cam.motion_blur))
     });
     paint_camera_aperture_matte(painter, rect, st_cam.aperture, cam_meta, &Tokens::get(ctx));
     if primary && let Some(slot) = app.ui.views.get_mut(idx) {

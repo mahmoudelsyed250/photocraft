@@ -1963,39 +1963,85 @@ pub(crate) fn trigger_camera_graph_frame_fit(app: &mut PhotocraftApp, ctx: &egui
     ctx.request_repaint();
 }
 
-fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res: crate::panels::timeline_camera::CameraMenuResult) {
-    if res.toggle_camera_view {
+struct CameraModeFlags {
+    toggle_camera_view: bool,
+    set_overlay_visible: Option<bool>,
+    toggle_edit_on_canvas: bool,
+    set_auto_key: Option<bool>,
+    reset_pivot: bool,
+    fit_camera_to_view: bool,
+    set_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
+    discard_free_preview: bool,
+}
+
+fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
+    if flags.toggle_camera_view {
         app.ui.timeline.camera_view_active = !app.ui.timeline.camera_view_active;
+        if app.ui.timeline.camera_view_active {
+            app.ui.timeline.camera_edit_on_canvas = false;
+            app.ui.timeline.camera_drag = None;
+            app.ui.timeline.camera_free_preview = None;
+            app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
+        }
     }
-    if let Some(vis) = res.set_overlay_visible {
+    if let Some(vis) = flags.set_overlay_visible {
         app.ui.timeline.camera_overlay_visible = vis;
     }
-    if res.toggle_edit_on_canvas {
+    if flags.toggle_edit_on_canvas {
         app.ui.timeline.camera_edit_on_canvas = !app.ui.timeline.camera_edit_on_canvas;
+        if app.ui.timeline.camera_edit_on_canvas {
+            app.ui.timeline.camera_view_active = false;
+            app.ui.timeline.camera_overlay_visible = true;
+        } else {
+            app.ui.timeline.camera_drag = None;
+            app.ui.timeline.camera_free_preview = None;
+        }
     }
-    if let Some(ak) = res.set_auto_key {
+    if let Some(ak) = flags.set_auto_key {
         app.ui.timeline.camera_auto_key = ak;
+        if ak {
+            app.ui.timeline.camera_free_preview = None;
+        }
     }
-    if let Some(fp) = res.set_free_preview {
-        app.ui.timeline.camera_free_preview = Some(fp);
-    }
-    if res.discard_free_preview {
-        app.ui.timeline.camera_free_preview = None;
-    }
-    if res.reset_pivot {
+    if flags.reset_pivot {
         app.ui.timeline.camera_pivot_doc = None;
     }
-    if res.fit_camera_to_view {
+    if flags.fit_camera_to_view {
         app.ui.timeline.camera_fit_requested = true;
     }
+    if let Some(fp) = flags.set_free_preview {
+        app.ui.timeline.camera_free_preview = Some(fp);
+    }
+    if flags.discard_free_preview {
+        app.ui.timeline.camera_free_preview = None;
+    }
+}
+
+fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res: crate::panels::timeline_camera::CameraMenuResult) {
+    apply_camera_mode_flags(
+        app,
+        CameraModeFlags {
+            toggle_camera_view: res.toggle_camera_view,
+            set_overlay_visible: res.set_overlay_visible,
+            toggle_edit_on_canvas: res.toggle_edit_on_canvas,
+            set_auto_key: res.set_auto_key,
+            reset_pivot: res.reset_pivot,
+            fit_camera_to_view: res.fit_camera_to_view,
+            set_free_preview: res.set_free_preview,
+            discard_free_preview: res.discard_free_preview,
+        },
+    );
     if res.stop && app.ui.timeline.playing {
         app.ui.timeline.playing = false;
         app.audio_player.stop();
     }
     for (cmd, params) in res.actions {
-        if let Err(e) = app.run(cmd, params) {
-            app.ui.status = e;
-            app.ui.status_error = true;
+        match app.run(cmd, params) {
+            Ok(reply) => select_audio_clips_from_reply(app, cmd, &reply),
+            Err(e) => {
+                app.ui.status = e;
+                app.ui.status_error = true;
+            }
         }
     }
     if let Some(sf) = res.scrubbed_frame {
@@ -5766,46 +5812,19 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.popover_frame = None;
     }
     apply_onion_and_stack_toggles(app, ctx, c);
-    if c.toggle_camera_view {
-        app.ui.timeline.camera_view_active = !app.ui.timeline.camera_view_active;
-        if app.ui.timeline.camera_view_active {
-            app.ui.timeline.camera_edit_on_canvas = false;
-            app.ui.timeline.camera_drag = None;
-            app.ui.timeline.camera_free_preview = None;
-            app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
-        }
-    }
-    if let Some(ov) = c.set_camera_overlay_visible {
-        app.ui.timeline.camera_overlay_visible = ov;
-    }
-    if c.toggle_camera_edit_on_canvas {
-        app.ui.timeline.camera_edit_on_canvas = !app.ui.timeline.camera_edit_on_canvas;
-        if app.ui.timeline.camera_edit_on_canvas {
-            app.ui.timeline.camera_view_active = false;
-            app.ui.timeline.camera_overlay_visible = true;
-        } else {
-            app.ui.timeline.camera_drag = None;
-            app.ui.timeline.camera_free_preview = None;
-        }
-    }
-    if let Some(ak) = c.set_camera_auto_key {
-        app.ui.timeline.camera_auto_key = ak;
-        if ak {
-            app.ui.timeline.camera_free_preview = None;
-        }
-    }
-    if c.reset_camera_pivot {
-        app.ui.timeline.camera_pivot_doc = None;
-    }
-    if c.fit_camera_to_view {
-        app.ui.timeline.camera_fit_requested = true;
-    }
-    if let Some(fp) = c.set_camera_free_preview {
-        app.ui.timeline.camera_free_preview = Some(fp);
-    }
-    if c.discard_camera_free_preview {
-        app.ui.timeline.camera_free_preview = None;
-    }
+    apply_camera_mode_flags(
+        app,
+        CameraModeFlags {
+            toggle_camera_view: c.toggle_camera_view,
+            set_overlay_visible: c.set_camera_overlay_visible,
+            toggle_edit_on_canvas: c.toggle_camera_edit_on_canvas,
+            set_auto_key: c.set_camera_auto_key,
+            reset_pivot: c.reset_camera_pivot,
+            fit_camera_to_view: c.fit_camera_to_view,
+            set_free_preview: c.set_camera_free_preview,
+            discard_free_preview: c.discard_camera_free_preview,
+        },
+    );
     if let Some((a, b)) = c.camera_fit_range {
         let span = (b.saturating_sub(a) + 2).max(4) as f32;
         let strip_w = app.ui.timeline.last_strip_rect.map_or(420.0, |r| (r.width() - 160.0).max(160.0));
@@ -5885,6 +5904,7 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
         return;
     }
     if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
+        app.ui.timeline.camera_free_preview = None;
         if let Some(arr) = reply.get("frames").and_then(Value::as_array) {
             let frames: Vec<usize> = arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect();
             if !frames.is_empty() {
@@ -8432,5 +8452,91 @@ mod tests {
         assert!(!crate::panels::timeline_ruler::scroll_offset_changed_by_user(220.0, render_sx, 220.0));
         assert_eq!(tl_ui.timeline_scroll_x, 640.0);
         assert!(crate::panels::timeline_ruler::scroll_offset_changed_by_user(180.0, render_sx, 220.0));
+    }
+
+    #[test]
+    fn camera_studio_result_enforces_mode_mutual_exclusion_and_clears_free_preview() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 128, "height": 72})).unwrap();
+        app.run("timeline.create", json!({"duration": 12, "fps": 24.0})).unwrap();
+        app.run("animation.camera.enable", json!({"enabled": true})).unwrap();
+        let cam_id = crate::canvas::camera_overlay::active_camera_for_edit(&app.session.active().unwrap().doc)
+            .unwrap()
+            .id
+            .0;
+        let ctx = egui::Context::default();
+        let preview = Some((cam_id, 0usize, photocraft_doc::CameraPose { x: 42.0, y: -15.0, zoom: 1.5, rotation: 10.0 }));
+
+        // Entering Camera Edit Mode disables Look Through Camera and turns on Viewfinder overlay.
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.camera_overlay_visible = false;
+        app.ui.timeline.camera_free_preview = preview;
+        apply_camera_studio_result(
+            &mut app,
+            &ctx,
+            crate::panels::timeline_camera::CameraMenuResult {
+                toggle_edit_on_canvas: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.ui.timeline.camera_edit_on_canvas);
+        assert!(!app.ui.timeline.camera_view_active);
+        assert!(app.ui.timeline.camera_overlay_visible);
+
+        // Exiting Camera Edit Mode clears camera_drag and camera_free_preview.
+        apply_camera_studio_result(
+            &mut app,
+            &ctx,
+            crate::panels::timeline_camera::CameraMenuResult {
+                toggle_edit_on_canvas: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.ui.timeline.camera_edit_on_canvas);
+        assert!(app.ui.timeline.camera_drag.is_none());
+        assert!(app.ui.timeline.camera_free_preview.is_none());
+
+        // Entering Look Through Camera disables Camera Edit Mode, clears preview/drag, and resets nav.
+        app.ui.timeline.camera_edit_on_canvas = true;
+        app.ui.timeline.camera_free_preview = preview;
+        app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav { zoom_mul: 2.0, pan_pts: [30.0, -20.0] };
+        apply_camera_studio_result(
+            &mut app,
+            &ctx,
+            crate::panels::timeline_camera::CameraMenuResult {
+                toggle_camera_view: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.ui.timeline.camera_view_active);
+        assert!(!app.ui.timeline.camera_edit_on_canvas);
+        assert!(app.ui.timeline.camera_drag.is_none());
+        assert!(app.ui.timeline.camera_free_preview.is_none());
+        assert_eq!(app.ui.timeline.camera_view_nav, crate::canvas::camera_overlay::CameraViewWorkspaceNav::default());
+
+        // Enabling Auto-Key clears any lingering camera_free_preview.
+        app.ui.timeline.camera_free_preview = preview;
+        apply_camera_studio_result(
+            &mut app,
+            &ctx,
+            crate::panels::timeline_camera::CameraMenuResult {
+                set_auto_key: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(app.ui.timeline.camera_auto_key);
+        assert!(app.ui.timeline.camera_free_preview.is_none());
+
+        // Running animation.camera.setKey via res.actions clears camera_free_preview via reply handler.
+        app.ui.timeline.camera_free_preview = preview;
+        apply_camera_studio_result(
+            &mut app,
+            &ctx,
+            crate::panels::timeline_camera::CameraMenuResult {
+                actions: vec![("animation.camera.setKey", json!({ "cameraId": cam_id, "frame": 0, "x": 42.0 }))],
+                ..Default::default()
+            },
+        );
+        assert!(app.ui.timeline.camera_free_preview.is_none());
     }
 }

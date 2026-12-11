@@ -9,7 +9,7 @@ use photocraft_doc::{CameraInterp, CameraPose, CameraSafeGuides, CameraTrack, Do
 use photocraft_engine::CameraChannelLocks;
 use serde_json::json;
 
-use super::camera_overlay::{active_camera_for_edit, active_camera_for_preview, effective_edit_pose};
+use super::camera_overlay::{active_camera_for_edit, active_camera_for_preview, effective_edit_pose, effective_preview_pose};
 use crate::PhotocraftApp;
 use crate::canvas::ViewXform;
 use crate::theme::Tokens;
@@ -50,6 +50,83 @@ fn bilerp_quad(pts: [Pos2; 4], u: f32, v: f32) -> Pos2 {
     let top = pts[0].lerp(pts[1], u);
     let bot = pts[3].lerp(pts[2], u);
     top.lerp(bot, v)
+}
+
+/// Builds 4 disjoint exterior quads around `pts` covering `rect` with zero double-alpha overlap.
+/// Returns `None` if `pts` is degenerate/non-finite or `rect` is empty.
+pub(crate) fn build_exterior_matte_quads(pts: [Pos2; 4], rect: Rect) -> Option<[[Pos2; 4]; 4]> {
+    if !rect.is_positive() || !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let area2 = ((pts[1].x - pts[0].x) * (pts[3].y - pts[0].y) - (pts[1].y - pts[0].y) * (pts[3].x - pts[0].x)).abs();
+    if !area2.is_finite() || area2 <= 1e-3 {
+        return None;
+    }
+    let c = bilerp_quad(pts, 0.5, 0.5);
+    if !c.x.is_finite() || !c.y.is_finite() {
+        return None;
+    }
+    let mut dirs = [egui::Vec2::ZERO; 4];
+    let mut max_len = 0.0_f32;
+    for i in 0..4 {
+        let d = pts[i] - c;
+        let len = d.length();
+        if !len.is_finite() || len <= 1e-4 {
+            return None;
+        }
+        dirs[i] = d / len;
+        max_len = max_len.max(len);
+    }
+    let mut inradius = f32::INFINITY;
+    for i in 0..4 {
+        let a = dirs[i];
+        let b = dirs[(i + 1) % 4];
+        let edge = (b - a).length();
+        if !edge.is_finite() || edge <= 1e-4 {
+            return None;
+        }
+        let cross = (a.x * b.y - a.y * b.x).abs();
+        inradius = inradius.min(cross / edge);
+    }
+    if !inradius.is_finite() || inradius <= 1e-4 {
+        return None;
+    }
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    let max_d = corners.iter().map(|&p| p.distance(c)).fold(0.0_f32, f32::max);
+    let r = (max_d / inradius + 64.0).max(max_len + 64.0);
+    if !r.is_finite() {
+        return None;
+    }
+    let out = [c + dirs[0] * r, c + dirs[1] * r, c + dirs[2] * r, c + dirs[3] * r];
+    if !out.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    Some([
+        [pts[0], pts[1], out[1], out[0]],
+        [pts[1], pts[2], out[2], out[1]],
+        [pts[2], pts[3], out[3], out[2]],
+        [pts[3], pts[0], out[0], out[3]],
+    ])
+}
+
+fn paint_viewfinder_matte(painter: &egui::Painter, pts: [Pos2; 4], rect: Rect, matte_opacity: u8) {
+    if matte_opacity == 0 {
+        return;
+    }
+    let Some(quads) = build_exterior_matte_quads(pts, rect) else {
+        return;
+    };
+    let matte_alpha = ((u16::from(matte_opacity.min(100)) * 235) / 100) as u8;
+    let color = Color32::from_black_alpha(matte_alpha);
+    let mut mesh = egui::Mesh::default();
+    for q in quads {
+        let base = mesh.vertices.len() as u32;
+        for pos in q {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color });
+        }
+        mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
 }
 
 fn point_in_convex_quad(p: Pos2, q: [Pos2; 4]) -> bool {
@@ -442,11 +519,14 @@ pub(crate) fn paint_viewfinder_overlay(
     let pose = if edit_mode {
         effective_edit_pose(app, cam, tl.current, tl.fps)
     } else {
-        cam.eval_final_at(tl.current, tl.fps)
+        effective_preview_pose(app, cam, tl.current, tl.fps)
     };
     let out_size = cam.output_size(doc.size);
     let pts: [Pos2; 4] = pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
     let locks = app.session.camera_channel_locks(doc.id, cam.id);
+
+    let matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ui.ctx(), cam);
+    paint_viewfinder_matte(painter, pts, rect, matte_opacity);
 
     let stroke_col = if edit_mode { t.accent_text } else { t.accent };
     let stroke = Stroke::new(if edit_mode { 1.75 } else { 1.35 }, stroke_col);
@@ -763,4 +843,71 @@ pub(crate) fn handle_camera_canvas_drag(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strictly_in_convex_quad(p: Pos2, q: [Pos2; 4]) -> bool {
+        let mut sign = 0i8;
+        for i in 0..4 {
+            let a = q[i];
+            let b = q[(i + 1) % 4];
+            let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+            if cross.abs() <= 1e-2 {
+                return false;
+            }
+            let s = if cross > 0.0 { 1 } else { -1 };
+            if sign == 0 {
+                sign = s;
+            } else if sign != s {
+                return false;
+            }
+        }
+        sign != 0
+    }
+
+    #[test]
+    fn exterior_matte_quads_cover_rotated_frame_without_nan_or_overlap() {
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+        let center = pos2(430.0, 290.0);
+        let angle = 37.0_f32.to_radians();
+        let (s, c) = angle.sin_cos();
+        let hw = 160.0_f32;
+        let hh = 90.0_f32;
+        let rot = |dx: f32, dy: f32| pos2(center.x + dx * c - dy * s, center.y + dx * s + dy * c);
+        let pts = [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh)];
+
+        let quads = build_exterior_matte_quads(pts, rect).expect("valid rotated quad produces 4 exterior matte quads");
+        for q in &quads {
+            for p in q {
+                assert!(p.x.is_finite() && p.y.is_finite(), "matte vertex must be finite: {p:?}");
+            }
+        }
+
+        // Points strictly inside the camera frame must not lie inside any exterior matte quad.
+        assert_eq!(quads.iter().filter(|q| strictly_in_convex_quad(center, **q)).count(), 0);
+
+        // Sample exterior points across the entire canvas rect: no point may belong to > 1 quad (zero overlap),
+        // and every point strictly outside the rotated frame must be covered by at least 1 quad (no gaps).
+        let mut tested_exterior = 0usize;
+        for gy in (15..600).step_by(30) {
+            for gx in (15..800).step_by(30) {
+                let p = pos2(gx as f32, gy as f32);
+                let strict_hits = quads.iter().filter(|q| strictly_in_convex_quad(p, **q)).count();
+                assert!(strict_hits <= 1, "double-alpha overlap detected at {p:?}: {strict_hits} quads");
+                if !point_in_convex_quad(p, pts) {
+                    let cover_hits = quads.iter().filter(|q| point_in_convex_quad(p, **q)).count();
+                    assert!(cover_hits >= 1, "uncovered exterior gap at {p:?}");
+                    tested_exterior += 1;
+                }
+            }
+        }
+        assert!(tested_exterior > 100);
+
+        // Degenerate / zero-area and non-finite quads return None cleanly.
+        assert!(build_exterior_matte_quads([center; 4], rect).is_none());
+        assert!(build_exterior_matte_quads([pos2(f32::NAN, 0.0), pts[1], pts[2], pts[3]], rect).is_none());
+    }
 }

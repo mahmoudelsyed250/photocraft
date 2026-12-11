@@ -75,6 +75,147 @@ pub(crate) fn interp_key_str(interp: CameraInterp) -> &'static str {
     }
 }
 
+/// Returns `Some(interp)` when all four effective channel interpolations match, or `None` when mixed.
+pub(crate) fn uniform_key_interp(key: Option<&photocraft_doc::CameraKey>) -> Option<CameraInterp> {
+    let Some(k) = key else {
+        return Some(CameraInterp::Linear);
+    };
+    let ix = k.effective_interp_x();
+    if k.effective_interp_y() == ix && k.effective_interp_zoom() == ix && k.effective_interp_rot() == ix {
+        Some(ix)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn camera_interp_set_key_action(camera_id: u64, frame: usize, val: CameraInterp) -> (&'static str, Value) {
+    (
+        "animation.camera.setKey",
+        json!({
+            "cameraId": camera_id,
+            "frame": frame,
+            "interp": interp_key_str(val),
+            "clearChannelInterps": true,
+        }),
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragDraft<T> {
+    val: T,
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragAction<T> {
+    Idle,
+    Drafting(T),
+    Committed(T),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PoseDraftAnchor {
+    pose: CameraPose,
+    had_free_preview: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MatteOpacityDraft {
+    owner: egui::Id,
+    opacity: u8,
+}
+
+fn matte_opacity_draft_id(camera_id: u64) -> egui::Id {
+    egui::Id::unique(("cam-matte-opacity-draft", camera_id))
+}
+
+/// Returns the active matte opacity (`0..=100`) for `cam`, honoring any live numeric drag draft.
+pub(crate) fn effective_matte_opacity(ctx: &egui::Context, cam: &CameraTrack) -> u8 {
+    ctx.data(|d| d.get_temp::<MatteOpacityDraft>(matte_opacity_draft_id(cam.id.0)))
+        .map_or(cam.safe_guides.matte_opacity, |draft| draft.opacity)
+        .min(100)
+}
+
+fn set_matte_opacity_draft(ctx: &egui::Context, camera_id: u64, owner: egui::Id, opacity: u8) {
+    ctx.data_mut(|d| {
+        d.insert_temp(matte_opacity_draft_id(camera_id), MatteOpacityDraft { owner, opacity: opacity.min(100) });
+    });
+}
+
+fn clear_matte_opacity_draft(ctx: &egui::Context, camera_id: u64, owner: egui::Id) {
+    ctx.data_mut(|d| {
+        let id = matte_opacity_draft_id(camera_id);
+        if d.get_temp::<MatteOpacityDraft>(id).is_some_and(|draft| draft.owner == owner) {
+            d.remove::<MatteOpacityDraft>(id);
+        }
+    });
+}
+
+fn drag_value_step<T, F>(
+    ui: &mut egui::Ui,
+    draft_id: egui::Id,
+    stored: T,
+    enabled: bool,
+    differs: impl FnOnce(T, T) -> bool,
+    add_widget: F,
+) -> (T, DragAction<T>)
+where
+    T: Copy + Send + Sync + 'static,
+    F: FnOnce(&mut egui::Ui, &mut T) -> egui::Response,
+{
+    let prev = ui.ctx().data(|d| d.get_temp::<DragDraft<T>>(draft_id));
+    let mut val = prev.map_or(stored, |d| d.val);
+    let resp = ui.add_enabled_ui(enabled, |ui| add_widget(ui, &mut val)).inner;
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+    if prev.is_some_and(|d| d.cancelled) {
+        if !resp.dragged() {
+            ui.ctx().data_mut(|d| d.remove::<DragDraft<T>>(draft_id));
+        }
+        return (stored, DragAction::Cancelled);
+    }
+
+    if escape && (resp.has_focus() || resp.dragged() || resp.lost_focus()) {
+        ui.ctx().data_mut(|d| {
+            if resp.dragged() {
+                d.insert_temp(draft_id, DragDraft { val: stored, cancelled: true });
+            } else {
+                d.remove::<DragDraft<T>>(draft_id);
+            }
+        });
+        return (stored, DragAction::Cancelled);
+    }
+
+    if resp.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(draft_id, DragDraft { val, cancelled: false }));
+    }
+
+    let finish = resp.drag_stopped()
+        || resp.lost_focus()
+        || (resp.has_focus() && enter)
+        || (resp.changed() && !resp.dragged() && !resp.has_focus());
+
+    if finish {
+        ui.ctx().data_mut(|d| d.remove::<DragDraft<T>>(draft_id));
+        if differs(val, stored) {
+            return (val, DragAction::Committed(val));
+        }
+        return (stored, if prev.is_some() { DragAction::Cancelled } else { DragAction::Idle });
+    }
+
+    if resp.dragged() || resp.has_focus() {
+        let action = if resp.changed() || prev.is_some() { DragAction::Drafting(val) } else { DragAction::Idle };
+        return (val, action);
+    }
+
+    if prev.is_some() {
+        ui.ctx().data_mut(|d| d.remove::<DragDraft<T>>(draft_id));
+    }
+    (stored, DragAction::Idle)
+}
+
 /// Unified pose-update path shared by canvas gizmos and numeric controls.
 pub(crate) fn apply_pose_update_action(
     cam: &CameraTrack,
@@ -137,7 +278,7 @@ pub(crate) fn paint_camera_dirty_banner(
         .corner_radius(CornerRadius::from(3.0))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(msg).small().strong().color(t.warning));
                 if ui.small_button(key_lbl).clicked() {
                     res.stop = true;
@@ -179,13 +320,21 @@ pub(crate) fn paint_camera_rig_switcher(
         .filter(|v: &Vec<&CameraTrack>| !v.is_empty())
         .unwrap_or_else(|| vec![cam]);
 
-    ui.horizontal(|ui| {
+    let avail = ui.available_width();
+    let combo_w = if compact {
+        96.0_f32.min((avail - 40.0).max(64.0))
+    } else {
+        124.0_f32.min((avail - 76.0).max(72.0))
+    };
+    let rename_w = 82.0_f32.min((avail - 48.0).max(56.0));
+
+    ui.horizontal_wrapped(|ui| {
         if !compact {
             ui.label(RichText::new("Camera").small().color(t.text_dim));
         }
         let id_salt = ("cam-rig-combo", compact, ui.scope_id());
         craft_ui::ComboBox::from_id_salt(egui::Id::unique(id_salt))
-            .width(if compact { 96.0 } else { 124.0 })
+            .width(combo_w)
             .selected_text(&cam.name)
             .show_ui(ui, |ui| {
                 for tr in &tracks {
@@ -207,7 +356,7 @@ pub(crate) fn paint_camera_rig_switcher(
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 *rename_buf = None;
             } else if let Some((_, buf)) = rename_buf {
-                let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(82.0));
+                let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(rename_w));
                 let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter || ui.small_button("OK").clicked() {
                     let trimmed = buf.trim().to_string();
@@ -262,7 +411,7 @@ fn camera_mode_toggles(ui: &mut egui::Ui, cam: &CameraTrack, state: &CameraDropd
     if ui.checkbox(&mut show_ov, tl!("Show Viewfinder Frame")).clicked() {
         res.set_overlay_visible = Some(show_ov);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut auto_key = state.camera_auto_key;
         if ui.checkbox(&mut auto_key, tl!("Auto-Key")).clicked() {
             res.set_auto_key = Some(auto_key);
@@ -322,69 +471,57 @@ fn camera_reset_buttons(
     });
 }
 
-fn camera_pose_controls(
+struct PoseChannelSpec {
+    salt: &'static str,
+    lock_field: &'static str,
+    lock_label: &'static str,
+    label: &'static str,
+    locked: bool,
+    stored: f32,
+    speed: f64,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &'static str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pose_channel_field(
     ui: &mut egui::Ui,
     t: &Tokens,
-    cam: &CameraTrack,
+    scope_id: egui::Id,
+    cam_id: u64,
     cur: usize,
-    state: &CameraDropdownState<'_>,
+    spec: PoseChannelSpec,
     res: &mut CameraMenuResult,
-) {
-    let base_pose = if let Some((cid, f, p)) = state.free_preview
-        && cid == cam.id.0
-        && f == cur
-    {
-        p
-    } else {
-        cam.eval_base_at(cur, state.tl.fps)
-    };
-    let locks = state.locks;
-    let mut x = base_pose.x;
-    let mut y = base_pose.y;
-    let mut zoom = base_pose.zoom;
-    let mut rot = base_pose.rotation;
-    let mut changed = false;
-
-    ui.horizontal(|ui| {
-        if lock_icon_button(ui, t, tl!("Lock X"), locks.x) {
-            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockX": !locks.x })));
-        }
-        ui.label(RichText::new("X").color(t.text_dim));
-        changed |= ui.add_enabled(!locks.x, egui::DragValue::new(&mut x).speed(1.0).range(-100_000.0..=100_000.0).suffix(" px")).changed();
-        if lock_icon_button(ui, t, tl!("Lock Y"), locks.y) {
-            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockY": !locks.y })));
-        }
-        ui.label(RichText::new("Y").color(t.text_dim));
-        changed |= ui.add_enabled(!locks.y, egui::DragValue::new(&mut y).speed(1.0).range(-100_000.0..=100_000.0).suffix(" px")).changed();
-    });
-    ui.horizontal(|ui| {
-        if lock_icon_button(ui, t, tl!("Lock Zoom"), locks.zoom) {
-            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockZoom": !locks.zoom })));
-        }
-        ui.label(RichText::new("Zoom").color(t.text_dim));
-        changed |= ui.add_enabled(!locks.zoom, egui::DragValue::new(&mut zoom).speed(0.02).range(0.05..=20.0).suffix("x")).changed();
-        if lock_icon_button(ui, t, tl!("Lock Rotation"), locks.rotation) {
-            res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, "lockRot": !locks.rotation })));
-        }
-        ui.label(RichText::new("Rot").color(t.text_dim));
-        changed |= ui.add_enabled(!locks.rotation, egui::DragValue::new(&mut rot).speed(0.5).range(-3600.0..=3600.0).suffix(" deg")).changed();
-    });
-    if changed {
-        let next = CameraPose {
-            x: if locks.x { base_pose.x } else { x },
-            y: if locks.y { base_pose.y } else { y },
-            zoom: if locks.zoom { base_pose.zoom } else { zoom },
-            rotation: if locks.rotation { base_pose.rotation } else { rot },
-        };
-        push_pose_update(cam, cur, state.camera_auto_key, next, res);
+) -> (f32, DragAction<f32>) {
+    if lock_icon_button(ui, t, spec.lock_label, spec.locked) {
+        res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam_id, spec.lock_field: !spec.locked })));
     }
+    ui.label(RichText::new(spec.label).color(t.text_dim));
+    let draft_id = egui::Id::unique(("cam-pose-dv", scope_id, cam_id, cur, spec.salt));
+    drag_value_step(
+        ui,
+        draft_id,
+        spec.stored,
+        !spec.locked,
+        |a, b| (a - b).abs() > 1e-4,
+        |ui, v| ui.add(egui::DragValue::new(v).speed(spec.speed).range(spec.range).suffix(spec.suffix)),
+    )
+}
 
-    camera_reset_buttons(ui, cam, cur, base_pose, locks, state.camera_auto_key, res);
-
-    let existing = cam.key_at(cur as u32);
-    let active_interp = existing.map(|k| k.interp).unwrap_or(CameraInterp::Linear);
+fn paint_pose_interp_row(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: usize, existing: Option<&photocraft_doc::CameraKey>, res: &mut CameraMenuResult) {
+    let uniform = uniform_key_interp(existing);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Interp").color(t.text_dim));
+        if uniform.is_none() {
+            egui::Frame::NONE
+                .fill(t.warning.gamma_multiply(0.18))
+                .stroke(Stroke::new(1.0, t.warning))
+                .corner_radius(CornerRadius::from(3.0))
+                .inner_margin(egui::Margin::symmetric(4, 1))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Mixed").small().strong().color(t.warning));
+                });
+        }
         for (val, label) in [
             (CameraInterp::Hold, "Hold"),
             (CameraInterp::Linear, "Linear"),
@@ -392,14 +529,23 @@ fn camera_pose_controls(
             (CameraInterp::EaseOut, "Ease Out"),
             (CameraInterp::EaseInOut, "Ease In/Out"),
         ] {
-            if ui.selectable_label(active_interp == val, label).clicked() {
+            if ui.selectable_label(uniform == Some(val), label).clicked() {
                 res.stop = true;
-                res.actions.push(("animation.camera.setKey", json!({ "cameraId": cam.id.0, "frame": cur, "interp": interp_key_str(val) })));
+                res.actions.push(camera_interp_set_key_action(cam.id.0, cur, val));
             }
         }
     });
+}
 
-    ui.horizontal(|ui| {
+fn paint_pose_key_buttons(
+    ui: &mut egui::Ui,
+    cam: &CameraTrack,
+    cur: usize,
+    pose: CameraPose,
+    has_existing: bool,
+    res: &mut CameraMenuResult,
+) {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Set Key")).clicked() {
             res.stop = true;
             res.discard_free_preview = true;
@@ -408,14 +554,14 @@ fn camera_pose_controls(
                 json!({
                     "cameraId": cam.id.0,
                     "frame": cur,
-                    "x": base_pose.x,
-                    "y": base_pose.y,
-                    "zoom": base_pose.zoom,
-                    "rotation": base_pose.rotation,
+                    "x": pose.x,
+                    "y": pose.y,
+                    "zoom": pose.zoom,
+                    "rotation": pose.rotation,
                 }),
             ));
         }
-        if ui.add_enabled(existing.is_some(), egui::Button::new(tl!("Delete Key"))).clicked() {
+        if ui.add_enabled(has_existing, egui::Button::new(tl!("Delete Key"))).clicked() {
             res.stop = true;
             res.actions.push(("animation.camera.deleteKey", json!({ "cameraId": cam.id.0, "frame": cur })));
         }
@@ -428,6 +574,171 @@ fn camera_pose_controls(
             res.actions.push(("animation.camera.nextKey", json!({ "cameraId": cam.id.0 })));
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pose_drag_outcomes(
+    ctx: &egui::Context,
+    anchor_id: egui::Id,
+    anchor: Option<PoseDraftAnchor>,
+    had_free_preview: bool,
+    cam: &CameraTrack,
+    cur: usize,
+    auto_key: bool,
+    stored_pose: CameraPose,
+    next_pose: CameraPose,
+    actions: [DragAction<f32>; 4],
+    res: &mut CameraMenuResult,
+) {
+    let any_committed = actions.iter().any(|a| matches!(a, DragAction::Committed(_)));
+    let any_drafting = actions.iter().any(|a| matches!(a, DragAction::Drafting(_)));
+    let any_cancelled = actions.iter().any(|a| matches!(a, DragAction::Cancelled));
+
+    if any_committed {
+        ctx.data_mut(|d| d.remove::<PoseDraftAnchor>(anchor_id));
+        if auto_key {
+            res.discard_free_preview = true;
+            push_pose_update(cam, cur, true, next_pose, res);
+        } else {
+            res.stop = true;
+            res.set_free_preview = Some((cam.id.0, cur, next_pose));
+        }
+    } else if any_drafting {
+        if anchor.is_none() {
+            ctx.data_mut(|d| d.insert_temp(anchor_id, PoseDraftAnchor { pose: stored_pose, had_free_preview }));
+        }
+        res.stop = true;
+        res.set_free_preview = Some((cam.id.0, cur, next_pose));
+    } else if any_cancelled {
+        ctx.data_mut(|d| d.remove::<PoseDraftAnchor>(anchor_id));
+        if auto_key || !anchor.is_some_and(|a| a.had_free_preview) {
+            res.discard_free_preview = true;
+        } else if let Some(a) = anchor {
+            res.set_free_preview = Some((cam.id.0, cur, a.pose));
+        }
+    } else if anchor.is_some() {
+        ctx.data_mut(|d| d.remove::<PoseDraftAnchor>(anchor_id));
+    }
+}
+
+fn camera_pose_controls(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    cur: usize,
+    state: &CameraDropdownState<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let committed_pose = cam.eval_base_at(cur, state.tl.fps);
+    let free_matches = state.free_preview.filter(|(cid, f, _)| *cid == cam.id.0 && *f == cur);
+    let current_pose = free_matches.map_or(committed_pose, |(_, _, p)| p);
+    let scope_id = ui.scope_id();
+    let anchor_id = egui::Id::unique(("cam-pose-anchor", scope_id, cam.id.0, cur));
+    let anchor = ui.ctx().data(|d| d.get_temp::<PoseDraftAnchor>(anchor_id));
+    let stored_pose = if let Some(a) = anchor {
+        a.pose
+    } else if state.camera_auto_key {
+        committed_pose
+    } else {
+        current_pose
+    };
+    let locks = state.locks;
+    let narrow = ui.available_width() < 260.0;
+
+    let x_spec = PoseChannelSpec {
+        salt: "x",
+        lock_field: "lockX",
+        lock_label: tl!("Lock X"),
+        label: "X",
+        locked: locks.x,
+        stored: stored_pose.x,
+        speed: 1.0,
+        range: -100_000.0..=100_000.0,
+        suffix: " px",
+    };
+    let y_spec = PoseChannelSpec {
+        salt: "y",
+        lock_field: "lockY",
+        lock_label: tl!("Lock Y"),
+        label: "Y",
+        locked: locks.y,
+        stored: stored_pose.y,
+        speed: 1.0,
+        range: -100_000.0..=100_000.0,
+        suffix: " px",
+    };
+    let z_spec = PoseChannelSpec {
+        salt: "zoom",
+        lock_field: "lockZoom",
+        lock_label: tl!("Lock Zoom"),
+        label: "Zoom",
+        locked: locks.zoom,
+        stored: stored_pose.zoom,
+        speed: 0.02,
+        range: 0.05..=20.0,
+        suffix: "x",
+    };
+    let r_spec = PoseChannelSpec {
+        salt: "rot",
+        lock_field: "lockRot",
+        lock_label: tl!("Lock Rotation"),
+        label: "Rot",
+        locked: locks.rotation,
+        stored: stored_pose.rotation,
+        speed: 0.5,
+        range: -3600.0..=3600.0,
+        suffix: " deg",
+    };
+
+    let (x, ax, y, ay, zoom, az, rot, ar) = if narrow {
+        let (x, ax) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, res)).inner;
+        let (y, ay) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, res)).inner;
+        let (zoom, az) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, res)).inner;
+        let (rot, ar) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, res)).inner;
+        (x, ax, y, ay, zoom, az, rot, ar)
+    } else {
+        let ((x, ax), (y, ay)) = ui
+            .horizontal(|ui| {
+                let rx = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, res);
+                let ry = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, res);
+                (rx, ry)
+            })
+            .inner;
+        let ((zoom, az), (rot, ar)) = ui
+            .horizontal(|ui| {
+                let rz = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, res);
+                let rr = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, res);
+                (rz, rr)
+            })
+            .inner;
+        (x, ax, y, ay, zoom, az, rot, ar)
+    };
+
+    let next_pose = CameraPose {
+        x: if locks.x { stored_pose.x } else { x },
+        y: if locks.y { stored_pose.y } else { y },
+        zoom: if locks.zoom { stored_pose.zoom } else { zoom },
+        rotation: if locks.rotation { stored_pose.rotation } else { rot },
+    };
+    apply_pose_drag_outcomes(
+        ui.ctx(),
+        anchor_id,
+        anchor,
+        free_matches.is_some(),
+        cam,
+        cur,
+        state.camera_auto_key,
+        stored_pose,
+        next_pose,
+        [ax, ay, az, ar],
+        res,
+    );
+
+    camera_reset_buttons(ui, cam, cur, current_pose, locks, state.camera_auto_key, res);
+
+    let existing = cam.key_at(cur as u32);
+    paint_pose_interp_row(ui, t, cam, cur, existing, res);
+    paint_pose_key_buttons(ui, cam, cur, current_pose, existing.is_some(), res);
 }
 
 fn camera_aspect_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
@@ -452,20 +763,34 @@ fn camera_aspect_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res:
 fn camera_guides_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
     ui.label(RichText::new(tl!("Safe Areas & Guides")).small().color(t.text_dim));
     let mut g = cam.safe_guides;
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        changed |= ui.checkbox(&mut g.action_safe, tl!("Safe Action Area")).changed();
-        changed |= ui.checkbox(&mut g.title_safe, tl!("Safe Title Area")).changed();
+    let mut commit = false;
+    ui.horizontal_wrapped(|ui| {
+        commit |= ui.checkbox(&mut g.action_safe, tl!("Safe Action Area")).changed();
+        commit |= ui.checkbox(&mut g.title_safe, tl!("Safe Title Area")).changed();
     });
-    ui.horizontal(|ui| {
-        changed |= ui.checkbox(&mut g.rule_of_thirds, tl!("Rule of Thirds")).changed();
-        changed |= ui.checkbox(&mut g.center_cross, tl!("Center Cross")).changed();
+    ui.horizontal_wrapped(|ui| {
+        commit |= ui.checkbox(&mut g.rule_of_thirds, tl!("Rule of Thirds")).changed();
+        commit |= ui.checkbox(&mut g.center_cross, tl!("Center Cross")).changed();
     });
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Matte")).color(t.text_dim));
-        changed |= ui.add(egui::DragValue::new(&mut g.matte_opacity).speed(1).range(0..=100).suffix("%")).changed();
-    });
-    if changed {
+    let matte_id = egui::Id::unique(("cam-matte-dv", ui.scope_id(), cam.id.0));
+    let (_, matte_action) = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tl!("Matte")).color(t.text_dim));
+            drag_value_step(ui, matte_id, g.matte_opacity, true, |a, b| a != b, |ui, v| {
+                ui.add(egui::DragValue::new(v).speed(1).range(0..=100).suffix("%"))
+            })
+        })
+        .inner;
+    match matte_action {
+        DragAction::Drafting(v) => set_matte_opacity_draft(ui.ctx(), cam.id.0, matte_id, v),
+        DragAction::Committed(v) => {
+            clear_matte_opacity_draft(ui.ctx(), cam.id.0, matte_id);
+            g.matte_opacity = v;
+            commit = true;
+        }
+        DragAction::Cancelled | DragAction::Idle => clear_matte_opacity_draft(ui.ctx(), cam.id.0, matte_id),
+    }
+    if commit {
         res.actions.push((
             "animation.camera.setSettings",
             json!({
@@ -482,9 +807,36 @@ fn camera_guides_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res:
     }
 }
 
+fn paint_handheld_amp_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new("Amp").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-amp", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.3).range(0.0..=500.0).suffix(" px"))
+    })
+    .1
+}
+
+fn paint_handheld_freq_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new("Freq").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-freq", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.1).range(0.05..=60.0).suffix(" Hz"))
+    })
+    .1
+}
+
+fn paint_handheld_seed_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: u64) -> DragAction<u64> {
+    ui.label(RichText::new("Seed").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-seed", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| a != b, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(1.0).range(0..=999_999))
+    })
+    .1
+}
+
 fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
     let mut hh = cam.handheld;
-    let mut changed = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
+    let mut commit = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
     ui.horizontal_wrapped(|ui| {
         for (preset, key, label) in [
             (HandheldPreset::Subtle, "subtle", "Subtle"),
@@ -497,30 +849,38 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
             }
         }
     });
-    let mut amp = hh.x_amp;
-    let mut freq = hh.freq;
-    let mut seed = hh.seed;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Amp").small().color(t.text_dim));
-        if ui.add_enabled(hh.enabled, egui::DragValue::new(&mut amp).speed(0.3).range(0.0..=500.0).suffix(" px")).changed() {
-            hh.x_amp = amp;
-            hh.y_amp = (amp * 0.85).clamp(0.0, 500.0);
-            hh.preset = HandheldPreset::Custom;
-            changed = true;
-        }
-        ui.label(RichText::new("Freq").small().color(t.text_dim));
-        if ui.add_enabled(hh.enabled, egui::DragValue::new(&mut freq).speed(0.1).range(0.05..=60.0).suffix(" Hz")).changed() {
-            hh.freq = freq;
-            hh.preset = HandheldPreset::Custom;
-            changed = true;
-        }
-        ui.label(RichText::new("Seed").small().color(t.text_dim));
-        if ui.add_enabled(hh.enabled, egui::DragValue::new(&mut seed).speed(1.0).range(0..=999_999)).changed() {
-            hh.seed = seed;
-            changed = true;
-        }
-    });
-    if changed {
+    let scope_id = ui.scope_id();
+    let narrow = ui.available_width() < 260.0;
+    let (a_amp, a_freq, a_seed) = if narrow {
+        let a_amp = ui.horizontal(|ui| paint_handheld_amp_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.x_amp)).inner;
+        let a_freq = ui.horizontal(|ui| paint_handheld_freq_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.freq)).inner;
+        let a_seed = ui.horizontal(|ui| paint_handheld_seed_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.seed)).inner;
+        (a_amp, a_freq, a_seed)
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let a_amp = paint_handheld_amp_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.x_amp);
+            let a_freq = paint_handheld_freq_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.freq);
+            let a_seed = paint_handheld_seed_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.seed);
+            (a_amp, a_freq, a_seed)
+        })
+        .inner
+    };
+    if let DragAction::Committed(amp) = a_amp {
+        hh.x_amp = amp;
+        hh.y_amp = (amp * 0.85).clamp(0.0, 500.0);
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(freq) = a_freq {
+        hh.freq = freq;
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(seed) = a_seed {
+        hh.seed = seed;
+        commit = true;
+    }
+    if commit {
         res.actions.push((
             "animation.camera.shake.setHandheld",
             json!({
@@ -537,8 +897,80 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
     }
 }
 
+fn paint_impact_shake_row(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, imp: &photocraft_doc::ImpactShake, res: &mut CameraMenuResult) {
+    let mut dur = imp.duration_frames;
+    let mut intensity = imp.intensity;
+    let mut decay = imp.decay;
+    let mut seed = imp.seed;
+    let (a_dur, a_int, a_dec, a_seed) = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("F{}", imp.start_frame + 1)).small().monospace().color(t.accent_text));
+            let a_dur = drag_value_step(ui, egui::Id::unique(("cam-imp-d", scope_id, cam_id, imp.id)), dur, true, |a, b| a != b, |ui, v| {
+                ui.add(egui::DragValue::new(v).speed(0.5).range(1..=10_000).prefix("D:").suffix("f"))
+            })
+            .1;
+            let a_int = drag_value_step(
+                ui,
+                egui::Id::unique(("cam-imp-i", scope_id, cam_id, imp.id)),
+                intensity,
+                true,
+                |a, b| (a - b).abs() > 1e-4,
+                |ui, v| ui.add(egui::DragValue::new(v).speed(0.5).range(0.0..=5_000.0).prefix("I:")),
+            )
+            .1;
+            let a_dec = drag_value_step(
+                ui,
+                egui::Id::unique(("cam-imp-k", scope_id, cam_id, imp.id)),
+                decay,
+                true,
+                |a, b| (a - b).abs() > 1e-4,
+                |ui, v| ui.add(egui::DragValue::new(v).speed(0.1).range(0.0..=20.0).prefix("K:")),
+            )
+            .1;
+            let a_seed = drag_value_step(ui, egui::Id::unique(("cam-imp-s", scope_id, cam_id, imp.id)), seed, true, |a, b| a != b, |ui, v| {
+                ui.add(egui::DragValue::new(v).speed(1.0).range(0..=999_999).prefix("S:"))
+            })
+            .1;
+            if crate::icons::button(ui, "trash", 16.0, false, "Delete impact shake").clicked() {
+                res.actions.push(("animation.camera.shake.removeImpact", json!({ "cameraId": cam_id, "id": imp.id })));
+            }
+            (a_dur, a_int, a_dec, a_seed)
+        })
+        .inner;
+    let mut commit = false;
+    if let DragAction::Committed(v) = a_dur {
+        dur = v;
+        commit = true;
+    }
+    if let DragAction::Committed(v) = a_int {
+        intensity = v;
+        commit = true;
+    }
+    if let DragAction::Committed(v) = a_dec {
+        decay = v;
+        commit = true;
+    }
+    if let DragAction::Committed(v) = a_seed {
+        seed = v;
+        commit = true;
+    }
+    if commit {
+        res.actions.push((
+            "animation.camera.shake.updateImpact",
+            json!({
+                "cameraId": cam_id,
+                "id": imp.id,
+                "durationFrames": dur,
+                "intensity": intensity,
+                "decay": decay,
+                "seed": seed,
+            }),
+        ));
+    }
+}
+
 fn camera_impact_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: usize, res: &mut CameraMenuResult) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Add Impact Burst at Playhead")).clicked() {
             res.stop = true;
             res.actions.push((
@@ -547,52 +979,56 @@ fn camera_impact_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack
             ));
         }
     });
+    let scope_id = ui.scope_id();
     for imp in &cam.impact_shakes {
-        let mut dur = imp.duration_frames;
-        let mut intensity = imp.intensity;
-        let mut decay = imp.decay;
-        let mut seed = imp.seed;
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("F{}", imp.start_frame + 1)).small().monospace().color(t.accent_text));
-            changed |= ui.add(egui::DragValue::new(&mut dur).speed(0.5).range(1..=10_000).prefix("D:").suffix("f")).changed();
-            changed |= ui.add(egui::DragValue::new(&mut intensity).speed(0.5).range(0.0..=5_000.0).prefix("I:")).changed();
-            changed |= ui.add(egui::DragValue::new(&mut decay).speed(0.1).range(0.0..=20.0).prefix("K:")).changed();
-            changed |= ui.add(egui::DragValue::new(&mut seed).speed(1.0).range(0..=999_999).prefix("S:")).changed();
-            if crate::icons::button(ui, "trash", 16.0, false, "Delete impact shake").clicked() {
-                res.actions.push(("animation.camera.shake.removeImpact", json!({ "cameraId": cam.id.0, "id": imp.id })));
-            }
-        });
-        if changed {
-            res.actions.push((
-                "animation.camera.shake.updateImpact",
-                json!({
-                    "cameraId": cam.id.0,
-                    "id": imp.id,
-                    "durationFrames": dur,
-                    "intensity": intensity,
-                    "decay": decay,
-                    "seed": seed,
-                }),
-            ));
-        }
+        paint_impact_shake_row(ui, t, scope_id, cam.id.0, imp, res);
     }
+}
+
+fn paint_mb_samples_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: u8) -> DragAction<u8> {
+    ui.label(RichText::new(tl!("Samples")).color(t.text_dim));
+    let id = egui::Id::unique(("cam-mb-samples", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| a != b, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.2).range(MIN_MOTION_BLUR_SAMPLES..=MAX_MOTION_BLUR_SAMPLES))
+    })
+    .1
+}
+
+fn paint_mb_shutter_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new(tl!("Shutter")).color(t.text_dim));
+    let id = egui::Id::unique(("cam-mb-shutter", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(2.0).range(0.0..=MAX_SHUTTER_ANGLE).suffix(" deg"))
+    })
+    .1
 }
 
 fn camera_motion_blur_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
     let mut mb = cam.motion_blur;
-    let mut changed = ui.checkbox(&mut mb.enabled, tl!("Motion Blur (Live Preview)")).changed();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Samples")).color(t.text_dim));
-        changed |= ui
-            .add_enabled(mb.enabled, egui::DragValue::new(&mut mb.samples).speed(0.2).range(MIN_MOTION_BLUR_SAMPLES..=MAX_MOTION_BLUR_SAMPLES))
-            .changed();
-        ui.label(RichText::new(tl!("Shutter")).color(t.text_dim));
-        changed |= ui
-            .add_enabled(mb.enabled, egui::DragValue::new(&mut mb.shutter_angle).speed(2.0).range(0.0..=MAX_SHUTTER_ANGLE).suffix(" deg"))
-            .changed();
-    });
-    if changed {
+    let mut commit = ui.checkbox(&mut mb.enabled, tl!("Motion Blur (Live Preview)")).changed();
+    let scope_id = ui.scope_id();
+    let narrow = ui.available_width() < 260.0;
+    let (a_samples, a_shutter) = if narrow {
+        let a_samples = ui.horizontal(|ui| paint_mb_samples_field(ui, t, scope_id, cam.id.0, mb.enabled, mb.samples)).inner;
+        let a_shutter = ui.horizontal(|ui| paint_mb_shutter_field(ui, t, scope_id, cam.id.0, mb.enabled, mb.shutter_angle)).inner;
+        (a_samples, a_shutter)
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let a_samples = paint_mb_samples_field(ui, t, scope_id, cam.id.0, mb.enabled, mb.samples);
+            let a_shutter = paint_mb_shutter_field(ui, t, scope_id, cam.id.0, mb.enabled, mb.shutter_angle);
+            (a_samples, a_shutter)
+        })
+        .inner
+    };
+    if let DragAction::Committed(s) = a_samples {
+        mb.samples = s;
+        commit = true;
+    }
+    if let DragAction::Committed(sh) = a_shutter {
+        mb.shutter_angle = sh;
+        commit = true;
+    }
+    if commit {
         res.actions.push((
             "animation.camera.setMotionBlur",
             json!({
@@ -722,6 +1158,7 @@ pub(crate) fn paint_camera_full_settings(
     ui.push_id("cam-quick-full-panel", |ui| {
         let Some(cam) = resolve_active_camera(ui, state, res) else { return };
         let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
+        ui.spacing_mut().scroll.fade.strength = 0.0;
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(egui::Id::unique(("cam-quick-full-scroll", close_on_action)))
             .auto_shrink([false, false]);
@@ -1057,7 +1494,7 @@ fn camera_track_context_menu(
     for (val, label) in [(CameraInterp::Hold, "Hold"), (CameraInterp::Linear, "Linear"), (CameraInterp::EaseInOut, "Ease In/Out")] {
         if ui.button(format!("Interp: {label}")).clicked() {
             res.stop = true;
-            res.actions.push(("animation.camera.setKey", json!({ "cameraId": cam.id.0, "frame": ctx_frame, "interp": interp_key_str(val) })));
+            res.actions.push(camera_interp_set_key_action(cam.id.0, ctx_frame, val));
             ui.close();
         }
     }
@@ -1292,4 +1729,79 @@ pub(crate) fn paint_camera_cuts_track_row(
             ui.close();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use photocraft_doc::{CameraKey, CameraTrack, Timeline};
+
+    #[test]
+    fn interp_buttons_emit_clear_channel_interps_and_detect_mixed_channels() {
+        let mut cam = CameraTrack { enabled: true, ..CameraTrack::default() };
+        cam.set_key(CameraKey {
+            frame: 0,
+            interp: CameraInterp::Linear,
+            interp_x: Some(CameraInterp::EaseIn),
+            interp_y: Some(CameraInterp::Hold),
+            ..CameraKey::default()
+        });
+        assert_eq!(uniform_key_interp(cam.key_at(0)), None);
+
+        cam.set_key(CameraKey {
+            frame: 2,
+            interp: CameraInterp::EaseOut,
+            ..CameraKey::default()
+        });
+        assert_eq!(uniform_key_interp(cam.key_at(2)), Some(CameraInterp::EaseOut));
+
+        let tl = Timeline { duration: 12, fps: 24.0, current: 0, camera: Some(cam), ..Timeline::default() };
+
+        struct HarnessState {
+            tl: Timeline,
+            rename_buf: Option<(u64, String)>,
+            captured: Vec<(&'static str, Value)>,
+        }
+
+        let mut h = Harness::builder()
+            .with_size(vec2(260.0, 520.0))
+            .with_step_dt(0.016)
+            .build_ui_state(
+                |ui, st: &mut HarnessState| {
+                    if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                        return;
+                    }
+                    let t = Tokens::get(ui.ctx());
+                    let state = CameraDropdownState {
+                        doc: None,
+                        tl: &st.tl,
+                        locks: CameraChannelLocks::default(),
+                        camera_view_active: false,
+                        camera_overlay_visible: true,
+                        camera_edit_on_canvas: false,
+                        camera_auto_key: true,
+                        free_preview: None,
+                        camera_popup_open: false,
+                    };
+                    let mut res = CameraMenuResult::default();
+                    paint_camera_transform_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
+                    st.captured.extend(res.actions);
+                },
+                HarnessState { tl, rename_buf: None, captured: Vec::new() },
+            );
+        crate::PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(2);
+
+        // Mixed badge is displayed because interp_x != interp_y on frame 0.
+        assert!(h.query_by_label("Mixed").is_some());
+
+        // Clicking an Interp button emits animation.camera.setKey with clearChannelInterps: true.
+        h.get_by_label("Ease Out").click();
+        h.run_steps(1);
+        let found = h.state().captured.iter().find(|(cmd, _)| *cmd == "animation.camera.setKey");
+        let (_, params) = found.expect("clicking Interp button should queue animation.camera.setKey");
+        assert_eq!(params.get("interp").and_then(Value::as_str), Some("easeOut"));
+        assert_eq!(params.get("clearChannelInterps").and_then(Value::as_bool), Some(true));
+    }
 }
