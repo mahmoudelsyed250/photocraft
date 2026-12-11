@@ -545,6 +545,140 @@ fn add_camera(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn duplicate_camera(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.duplicate";
+    object_param(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let name = match p.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                return Err(bad(cmd, "`name` must be a non-empty string (<= 128 chars)"));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(v) => return Err(bad(cmd, format!("`name` must be a string, got {v}"))),
+    };
+    let select = opt_bool(cmd, p, "select")?.unwrap_or(true);
+
+    s.edit("Duplicate 2D Camera", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let rig = ensure_rig(doc);
+        if rig.tracks.len() >= MAX_CAMERAS {
+            return Err(bad(cmd, format!("maximum {MAX_CAMERAS} cameras reached")));
+        }
+        let src = match cam_id {
+            Some(id) => rig.camera(id).ok_or_else(|| bad(cmd, format!("no camera with id {}", id.0)))?,
+            None => rig.active_camera().ok_or_else(|| bad(cmd, "no active camera"))?,
+        }
+        .clone();
+        let new_id = rig.alloc_id();
+        let out_name = name.clone().unwrap_or_else(|| format!("{} Copy", src.name));
+        let mut copy = CameraTrack {
+            id: new_id,
+            name: out_name.clone(),
+            enabled: src.enabled,
+            locked: false,
+            color: src.color,
+            aspect_preset: src.aspect_preset,
+            safe_guides: src.safe_guides,
+            keys: src.keys,
+            handheld: src.handheld,
+            impact_shakes: src.impact_shakes,
+            motion_blur: src.motion_blur,
+        };
+        copy.normalize();
+        let key_count = copy.keys.len();
+        rig.tracks.push(copy);
+        if select {
+            rig.active_camera_id = Some(new_id);
+        }
+        let is_active = rig.active_camera_id == Some(new_id);
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": new_id.0, "name": out_name, "active": is_active, "keyCount": key_count }))
+    })
+}
+
+fn hold_pose(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.holdPose";
+    req_object(cmd, p)?;
+    let (duration, fps) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.fps)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let start_frame = req_u32_frame(cmd, p, "startFrame", duration)?;
+    let end_frame = req_u32_frame(cmd, p, "endFrame", duration)?;
+    if end_frame < start_frame {
+        return Err(bad(cmd, "`endFrame` must be >= `startFrame`"));
+    }
+    let x_opt = opt_f32(cmd, p, "x", -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)?;
+    let y_opt = opt_f32(cmd, p, "y", -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)?;
+    let zoom_opt = opt_f32(cmd, p, "zoom", MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM)?;
+    let rot_opt = opt_f32(cmd, p, "rotation", -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION)?;
+    let clear_interior = opt_bool(cmd, p, "clearInterior")?.unwrap_or(true);
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+
+    s.edit("Hold Camera Pose on Range", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let base = track.eval_base_at(start_frame as usize, fps);
+        let pose = CameraPose {
+            x: if locks.x { base.x } else { x_opt.unwrap_or(base.x) },
+            y: if locks.y { base.y } else { y_opt.unwrap_or(base.y) },
+            zoom: if locks.zoom { base.zoom } else { zoom_opt.unwrap_or(base.zoom) },
+            rotation: if locks.rotation { base.rotation } else { rot_opt.unwrap_or(base.rotation) },
+        };
+        let existing_start = track.key_at(start_frame).cloned();
+        let existing_end = (end_frame > start_frame).then(|| track.key_at(end_frame).cloned()).flatten();
+        if clear_interior && end_frame > start_frame {
+            let interior = start_frame.saturating_add(1)..end_frame;
+            track.keys.retain(|k| !interior.contains(&k.frame));
+        }
+        let mut start_key = CameraKey {
+            frame: start_frame,
+            x: pose.x,
+            y: pose.y,
+            zoom: pose.zoom,
+            rotation: pose.rotation,
+            breakdown: existing_start.as_ref().is_some_and(|k| k.breakdown),
+            ..CameraKey::default()
+        };
+        start_key.set_all_interp(CameraInterp::Hold);
+        start_key.sanitize();
+        track.set_key(start_key);
+
+        if end_frame > start_frame {
+            let mut end_key = CameraKey {
+                frame: end_frame,
+                x: pose.x,
+                y: pose.y,
+                zoom: pose.zoom,
+                rotation: pose.rotation,
+                interp: existing_end.as_ref().map_or(CameraInterp::Linear, |k| k.interp),
+                interp_x: existing_end.as_ref().and_then(|k| k.interp_x),
+                interp_y: existing_end.as_ref().and_then(|k| k.interp_y),
+                interp_zoom: existing_end.as_ref().and_then(|k| k.interp_zoom),
+                interp_rot: existing_end.as_ref().and_then(|k| k.interp_rot),
+                breakdown: existing_end.as_ref().is_some_and(|k| k.breakdown),
+            };
+            end_key.sanitize();
+            track.set_key(end_key);
+        }
+
+        track.normalize();
+        let id = track.id.0;
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "startFrame": start_frame, "endFrame": end_frame, "keyCount": key_count }))
+    })
+}
+
 fn rename_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.rename";
     let obj = req_object(cmd, p)?;
@@ -1868,6 +2002,26 @@ pub fn specs() -> Vec<CommandSpec> {
             run: add_camera,
         },
         CommandSpec {
+            id: "animation.camera.duplicate",
+            label: "Duplicate 2D Camera",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, name?:str, select?:bool} → {cameraId, name, active, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: duplicate_camera,
+        },
+        CommandSpec {
+            id: "animation.camera.holdPose",
+            label: "Hold Camera Pose on Range",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, clearInterior?:bool} → {cameraId, startFrame, endFrame, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: hold_pose,
+        },
+        CommandSpec {
             id: "animation.camera.rename",
             label: "Rename 2D Camera",
             menu: &[],
@@ -2414,5 +2568,132 @@ mod tests {
             .map(|k| k["frame"].as_u64().unwrap())
             .collect();
         assert_eq!(frames_no_slide, vec![0, 4, 20]);
+    }
+
+    fn assert_duplicate_camera_atomic(s: &mut Session, src_id: u64) -> u64 {
+        let past_before = s.active().unwrap().history.past_len();
+        let dup = s.execute("animation.camera.duplicate", json!({"cameraId": src_id})).unwrap();
+        let dup_id = dup["cameraId"].as_u64().unwrap();
+        assert_ne!(dup_id, src_id);
+        assert_eq!(dup["name"], "Hero Cam Copy");
+        assert_eq!(dup["active"], true);
+        assert_eq!(dup["keyCount"], 3);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+
+        let dup_info = s.execute("animation.camera.info", json!({"cameraId": dup_id})).unwrap();
+        assert_eq!(dup_info["locked"], false);
+        assert_eq!(dup_info["keyCount"], 3);
+        assert_eq!(dup_info["handheld"]["enabled"], true);
+        assert_eq!(dup_info["motionBlur"]["enabled"], true);
+        assert_eq!(dup_info["motionBlur"]["samples"], 6);
+
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        assert_eq!(s.execute("animation.camera.info", json!({})).unwrap()["cameraId"], src_id);
+        assert!(s.redo());
+        dup_id
+    }
+
+    fn assert_hold_pose_atomic(s: &mut Session, src_id: u64, dup_id: u64) {
+        assert!(s.execute("animation.camera.holdPose", json!({"cameraId": src_id, "startFrame": 4, "endFrame": 16, "x": 15.0})).is_err());
+
+        s.execute(
+            "animation.camera.setKey",
+            json!({"cameraId": dup_id, "frame": 4, "x": 20.0, "y": 33.0, "interpX": "easeIn", "interpY": "easeOut"}),
+        )
+        .unwrap();
+        s.execute("animation.camera.setLocks", json!({"cameraId": dup_id, "lockY": true})).unwrap();
+
+        let past_before = s.active().unwrap().history.past_len();
+        let held = s
+            .execute(
+                "animation.camera.holdPose",
+                json!({"cameraId": dup_id, "startFrame": 4, "endFrame": 16, "x": 55.0, "y": 99.0, "zoom": 1.8, "rotation": -10.0}),
+            )
+            .unwrap();
+        assert_eq!(held["cameraId"], dup_id);
+        assert_eq!(held["startFrame"], 4);
+        assert_eq!(held["endFrame"], 16);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+
+        let info_after = s.execute("animation.camera.info", json!({"cameraId": dup_id, "frame": 10})).unwrap();
+        let keys = info_after["keys"].as_array().unwrap();
+        let frames: Vec<u64> = keys.iter().map(|k| k["frame"].as_u64().unwrap()).collect();
+        assert_eq!(frames, vec![0, 4, 16]);
+        let k4 = keys.iter().find(|k| k["frame"] == 4).unwrap();
+        assert_eq!(k4["interp"], "hold");
+        assert!(k4.get("interpX").is_none());
+        assert!(k4.get("interpY").is_none());
+        assert!((k4["x"].as_f64().unwrap() - 55.0).abs() < 1e-4);
+        assert!((k4["y"].as_f64().unwrap() - 33.0).abs() < 1e-4);
+        let k16 = keys.iter().find(|k| k["frame"] == 16).unwrap();
+        assert_eq!(k16["interp"], "easeOut");
+        assert!((k16["x"].as_f64().unwrap() - 55.0).abs() < 1e-4);
+        assert!((k16["zoom"].as_f64().unwrap() - 1.8).abs() < 1e-4);
+        assert!((info_after["pose"]["x"].as_f64().unwrap() - 55.0).abs() < 1e-4);
+
+        assert!(s.undo());
+        let restored: Vec<u64> = s.execute("animation.camera.info", json!({"cameraId": dup_id})).unwrap()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["frame"].as_u64().unwrap())
+            .collect();
+        assert_eq!(restored, vec![0, 4, 8, 16]);
+    }
+
+    fn assert_duplicate_and_hold_reject_hostile(s: &mut Session) {
+        let overlong = "a".repeat(129);
+        for bad_dup in [
+            json!("bad"),
+            json!({"name": ""}),
+            json!({"name": "   "}),
+            json!({"name": overlong}),
+            json!({"name": 123}),
+            json!({"select": "yes"}),
+            json!({"cameraId": 9999}),
+        ] {
+            assert!(s.execute("animation.camera.duplicate", bad_dup.clone()).is_err(), "duplicate accepted {bad_dup}");
+        }
+        for bad_hold in [
+            json!("bad"),
+            json!({}),
+            json!({"startFrame": 10, "endFrame": 5}),
+            json!({"startFrame": 0, "endFrame": 999}),
+            json!({"startFrame": 0, "endFrame": 5, "zoom": 0.0}),
+            json!({"startFrame": 0, "endFrame": 5, "rotation": 9999.0}),
+            json!({"startFrame": 0, "endFrame": 5, "x": 999999.0}),
+            json!({"startFrame": 0, "endFrame": 5, "clearInterior": "yes"}),
+        ] {
+            assert!(s.execute("animation.camera.holdPose", bad_hold.clone()).is_err(), "holdPose accepted {bad_hold}");
+        }
+    }
+
+    #[test]
+    fn duplicate_and_hold_pose_commands_are_atomic_and_reject_hostile_params() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+
+        let src_id = s
+            .execute("animation.camera.add", json!({"name": "Hero Cam", "aspectPreset": "16:9"}))
+            .unwrap()["cameraId"]
+            .as_u64()
+            .unwrap();
+        s.execute("animation.camera.setKey", json!({"cameraId": src_id, "frame": 0, "x": 12.0, "y": -6.0, "zoom": 1.4, "rotation": 5.0}))
+            .unwrap();
+        s.execute("animation.camera.setKey", json!({"cameraId": src_id, "frame": 8, "x": 40.0, "y": 10.0, "zoom": 2.0, "interp": "easeIn"}))
+            .unwrap();
+        s.execute("animation.camera.setKey", json!({"cameraId": src_id, "frame": 16, "x": 80.0, "y": 20.0, "zoom": 2.5, "interp": "easeOut"}))
+            .unwrap();
+        s.execute("animation.camera.shake.setHandheld", json!({"cameraId": src_id, "enabled": true, "preset": "subtle"}))
+            .unwrap();
+        s.execute("animation.camera.setMotionBlur", json!({"cameraId": src_id, "enabled": true, "samples": 6, "shutterAngle": 120.0}))
+            .unwrap();
+        s.execute("animation.camera.setSettings", json!({"cameraId": src_id, "locked": true})).unwrap();
+
+        let dup_id = assert_duplicate_camera_atomic(&mut s, src_id);
+        assert_hold_pose_atomic(&mut s, src_id, dup_id);
+        assert_duplicate_and_hold_reject_hostile(&mut s);
     }
 }

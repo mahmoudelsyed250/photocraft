@@ -332,11 +332,23 @@ fn paint_camera_edit_banner(
     locks: CameraChannelLocks,
     t: &Tokens,
 ) {
-    let lock_tag = if locks.any() { " [LOCKED]" } else { "" };
-    let key_tag = if app.ui.timeline.camera_auto_key { "AUTO-KEY" } else { "PREVIEW" };
+    let lock_tag = if cam.locked {
+        " [CAM LOCKED]"
+    } else if locks.any() {
+        " [LOCKED]"
+    } else {
+        ""
+    };
+    let key_tag = if app.ui.timeline.camera_drag_to_frame {
+        "DRAG-TO-FRAME"
+    } else if app.ui.timeline.camera_auto_key {
+        "AUTO-KEY"
+    } else {
+        "PREVIEW"
+    };
     let label = format!("CAMERA EDIT MODE: {} ({key_tag}){lock_tag}", cam.name);
     let label_g = painter.layout_no_wrap(label, crate::theme::semibold(10.5), t.accent_text);
-    let bar_w = (label_g.size().x + 122.0).clamp(240.0, (rect.width() - 24.0).max(240.0));
+    let bar_w = (label_g.size().x + 172.0).clamp(290.0, (rect.width() - 24.0).max(290.0));
     let bar_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 20.0), vec2(bar_w, 24.0));
     app.ui.timeline.camera_banner_rect = Some(bar_rect);
 
@@ -346,6 +358,31 @@ fn paint_camera_edit_banner(
 
     let exit_rect = Rect::from_min_size(pos2(bar_rect.right() - 48.0, bar_rect.top() + 3.0), vec2(42.0, 18.0));
     let fit_rect = Rect::from_min_size(pos2(exit_rect.left() - 42.0, bar_rect.top() + 3.0), vec2(38.0, 18.0));
+    let frame_rect = Rect::from_min_size(pos2(fit_rect.left() - 50.0, bar_rect.top() + 3.0), vec2(46.0, 18.0));
+
+    let frame_on = app.ui.timeline.camera_drag_to_frame;
+    let frame_resp = ui.interact(frame_rect, ui.make_persistent_id("cam-banner-frame"), Sense::click());
+    let (frame_fill, frame_stroke, frame_fg) = if cam.locked {
+        (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
+    } else if frame_on {
+        (t.accent, Stroke::new(1.0, t.accent), t.primary_text)
+    } else if frame_resp.hovered() {
+        (t.hover, Stroke::new(1.0, t.accent), t.text)
+    } else {
+        (t.field, Stroke::new(1.0, t.field_border), t.text)
+    };
+    painter.rect_filled(frame_rect, CornerRadius::from(3.0), frame_fill);
+    painter.rect_stroke(frame_rect, CornerRadius::from(3.0), frame_stroke, egui::StrokeKind::Inside);
+    painter.text(frame_rect.center(), egui::Align2::CENTER_CENTER, tl!("Frame"), egui::FontId::monospace(9.5), frame_fg);
+    if frame_resp.on_hover_text(tl!("Drag a box on canvas to frame the camera (Esc cancels)")).clicked() && !cam.locked {
+        let next = !app.ui.timeline.camera_drag_to_frame;
+        app.ui.timeline.camera_drag_to_frame = next;
+        if next {
+            app.ui.timeline.camera_drag = None;
+        } else {
+            app.ui.timeline.camera_frame_box_drag = None;
+        }
+    }
 
     let fit_resp = ui.interact(fit_rect, ui.make_persistent_id("cam-banner-fit"), Sense::click());
     painter.rect_filled(fit_rect, CornerRadius::from(3.0), if fit_resp.hovered() { t.hover } else { t.field });
@@ -369,6 +406,8 @@ fn paint_camera_edit_banner(
         app.ui.timeline.camera_edit_on_canvas = false;
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
     }
 
     paint_camera_dirty_overlay_strip(app, ui, painter, rect, bar_rect, cam, t);
@@ -493,6 +532,111 @@ fn paint_motion_path(
     }
 }
 
+struct GhostFrameSpec<'a> {
+    key: &'a photocraft_doc::CameraKey,
+    color: Color32,
+    prefix: &'static str,
+}
+
+fn paint_ghost_frame(
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    doc_size: photocraft_geom::Size,
+    out_size: photocraft_geom::Size,
+    spec: GhostFrameSpec<'_>,
+    t: &Tokens,
+) {
+    let gpts: [Pos2; 4] = spec
+        .key
+        .pose()
+        .viewport_corners_for_output(doc_size, out_size)
+        .map(|[x, y]| xf.to_screen(x as f32, y as f32));
+    let stroke = Stroke::new(1.2, spec.color);
+    for i in 0..4 {
+        paint_dashed_line(painter, gpts[i], gpts[(i + 1) % 4], stroke);
+    }
+    let tag = format!("{} F{}", spec.prefix, spec.key.frame + 1);
+    let g = painter.layout_no_wrap(tag, egui::FontId::monospace(8.5), spec.color);
+    let chip_w = (g.size().x + 8.0).max(40.0);
+    let chip = Rect::from_min_size(gpts[0] + vec2(4.0, -16.0), vec2(chip_w, 13.0));
+    painter.rect_filled(chip, CornerRadius::from(2.5), t.card.gamma_multiply(0.85));
+    painter.rect_stroke(chip, CornerRadius::from(2.5), Stroke::new(1.0, spec.color), egui::StrokeKind::Inside);
+    painter.galley(pos2(chip.left() + 4.0, chip.center().y - g.size().y * 0.5), g, spec.color);
+}
+
+fn paint_camera_ghost_frames(
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    doc: &Document,
+    cam: &CameraTrack,
+    cur: usize,
+    t: &Tokens,
+) {
+    let out_size = cam.output_size(doc.size);
+    if let Some(prev) = cam.keys.iter().rev().find(|k| (k.frame as usize) < cur) {
+        paint_ghost_frame(
+            painter,
+            xf,
+            doc.size,
+            out_size,
+            GhostFrameSpec { key: prev, color: t.warning.gamma_multiply(0.55), prefix: "Prev" },
+            t,
+        );
+    }
+    if let Some(next) = cam.keys.iter().find(|k| (k.frame as usize) > cur) {
+        paint_ghost_frame(
+            painter,
+            xf,
+            doc.size,
+            out_size,
+            GhostFrameSpec { key: next, color: t.accent.gamma_multiply(0.55), prefix: "Next" },
+            t,
+        );
+    }
+}
+
+struct DragFramePreviewCtx<'a> {
+    doc: &'a Document,
+    cam: &'a CameraTrack,
+    base_pose: CameraPose,
+    locks: CameraChannelLocks,
+    box_drag: ([f64; 2], [f64; 2]),
+}
+
+fn paint_drag_to_frame_preview(painter: &egui::Painter, xf: &ViewXform, pctx: &DragFramePreviewCtx<'_>, t: &Tokens) {
+    let (a, b) = pctx.box_drag;
+    let sa = xf.to_screen(a[0] as f32, a[1] as f32);
+    let sb = xf.to_screen(b[0] as f32, b[1] as f32);
+    let r = Rect::from_two_pos(sa, sb);
+    let box_pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+    let box_stroke = Stroke::new(1.2, t.warning);
+    for i in 0..4 {
+        paint_dashed_line(painter, box_pts[i], box_pts[(i + 1) % 4], box_stroke);
+    }
+    if (b[0] - a[0]).abs() < 4.0 || (b[1] - a[1]).abs() < 4.0 {
+        return;
+    }
+    let Some(preview_pose) = crate::panels::timeline_camera::pose_to_frame_doc_rect(
+        pctx.doc.size,
+        pctx.cam.aspect_preset,
+        [a[0], a[1], b[0], b[1]],
+        1.0,
+        pctx.base_pose,
+        pctx.locks,
+    ) else {
+        return;
+    };
+    let out_size = pctx.cam.output_size(pctx.doc.size);
+    let ppts: [Pos2; 4] = preview_pose
+        .viewport_corners_for_output(pctx.doc.size, out_size)
+        .map(|[x, y]| xf.to_screen(x as f32, y as f32));
+    painter.add(egui::Shape::convex_polygon(ppts.to_vec(), t.accent.gamma_multiply(0.10), Stroke::NONE));
+    let quad_stroke = Stroke::new(1.8, t.accent_text);
+    for i in 0..4 {
+        painter.line_segment([ppts[i], ppts[(i + 1) % 4]], quad_stroke);
+    }
+}
+
 /// Paints the 2D Camera Viewfinder rectangle, safe guides, and interactive Edit Mode gizmos.
 pub(crate) fn paint_viewfinder_overlay(
     app: &mut PhotocraftApp,
@@ -528,6 +672,10 @@ pub(crate) fn paint_viewfinder_overlay(
     let matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ui.ctx(), cam);
     paint_viewfinder_matte(painter, pts, rect, matte_opacity);
 
+    if app.ui.timeline.camera_ghost_frames {
+        paint_camera_ghost_frames(painter, xf, doc, cam, tl.current, t);
+    }
+
     let stroke_col = if edit_mode { t.accent_text } else { t.accent };
     let stroke = Stroke::new(if edit_mode { 1.75 } else { 1.35 }, stroke_col);
     for i in 0..4 {
@@ -553,6 +701,10 @@ pub(crate) fn paint_viewfinder_overlay(
 
     if !edit_mode {
         return;
+    }
+    if let Some(box_drag) = app.ui.timeline.camera_frame_box_drag {
+        let pctx = DragFramePreviewCtx { doc, cam, base_pose: pose, locks, box_drag };
+        paint_drag_to_frame_preview(painter, xf, &pctx, t);
     }
     let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(doc, pose));
     let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
@@ -728,6 +880,84 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
     }
 }
 
+struct DragFrameInput<'a> {
+    doc: &'a Document,
+    cur: usize,
+    cam: &'a CameraTrack,
+    base_pose: CameraPose,
+    locks: CameraChannelLocks,
+}
+
+fn handle_drag_to_frame_interaction(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    response: &egui::Response,
+    xf: &ViewXform,
+    inp: &DragFrameInput<'_>,
+) -> bool {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
+        return true;
+    }
+    if app.ui.timeline.camera_frame_box_drag.is_none()
+        && let Some(p) = response.hover_pos().or_else(|| response.interact_pointer_pos())
+        && app.ui.timeline.camera_banner_rect.is_some_and(|r| r.contains(p))
+    {
+        return true;
+    }
+    if inp.cam.locked {
+        ctx.set_cursor_icon(CursorIcon::NotAllowed);
+        app.ui.timeline.camera_frame_box_drag = None;
+        return true;
+    }
+    ctx.set_cursor_icon(CursorIcon::Crosshair);
+    if response.drag_started_by(PointerButton::Primary)
+        && let Some(start_scr) = ctx.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
+    {
+        let start_doc = xf.to_doc(start_scr);
+        if start_doc.iter().all(|v| v.is_finite()) {
+            app.ui.timeline.camera_frame_box_drag = Some((start_doc, start_doc));
+        }
+    }
+    if response.dragged_by(PointerButton::Primary)
+        && let Some((start_doc, _)) = app.ui.timeline.camera_frame_box_drag
+        && let Some(cur_scr) = response.interact_pointer_pos()
+    {
+        let cur_doc = xf.to_doc(cur_scr);
+        if cur_doc.iter().all(|v| v.is_finite()) {
+            app.ui.timeline.camera_frame_box_drag = Some((start_doc, cur_doc));
+        }
+    }
+    if response.drag_stopped()
+        && let Some((a, b)) = app.ui.timeline.camera_frame_box_drag.take()
+        && (b[0] - a[0]).abs() >= 4.0
+        && (b[1] - a[1]).abs() >= 4.0
+    {
+        if let Some(framed) = crate::panels::timeline_camera::pose_to_frame_doc_rect(
+            inp.doc.size,
+            inp.cam.aspect_preset,
+            [a[0], a[1], b[0], b[1]],
+            1.0,
+            inp.base_pose,
+            inp.locks,
+        ) {
+            match crate::panels::timeline_camera::apply_pose_update_action(inp.cam, inp.cur, app.ui.timeline.camera_auto_key, framed) {
+                Ok((cmd, params)) => {
+                    let _ = app.run(cmd, params);
+                    app.ui.timeline.camera_free_preview = None;
+                }
+                Err(fp) => {
+                    app.ui.timeline.camera_free_preview = Some(fp);
+                }
+            }
+        }
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
+    }
+    true
+}
+
 /// Captures pointer interaction on 2D Camera gizmos strictly when `Camera Edit Mode` is active.
 pub(crate) fn handle_camera_canvas_drag(
     app: &mut PhotocraftApp,
@@ -738,6 +968,8 @@ pub(crate) fn handle_camera_canvas_drag(
 ) -> bool {
     if !app.ui.timeline.camera_edit_on_canvas || app.ui.timeline.camera_view_active {
         app.ui.timeline.camera_drag = None;
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
         return false;
     }
     let Some((doc, cur, cam, locks, base_pose, out_size)) = app.session.active().and_then(|st| {
@@ -749,8 +981,14 @@ pub(crate) fn handle_camera_canvas_drag(
         Some((st.doc.clone(), tl.current, cam, locks, pose, out_size))
     }) else {
         app.ui.timeline.camera_drag = None;
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
         return false;
     };
+    if app.ui.timeline.camera_drag_to_frame {
+        let inp = DragFrameInput { doc: &doc, cur, cam: &cam, base_pose, locks };
+        return handle_drag_to_frame_interaction(app, ctx, response, xf, &inp);
+    }
     let cam_id = cam.id.0;
 
     let corners_scr: [Pos2; 4] = base_pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));

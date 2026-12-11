@@ -2,8 +2,10 @@
 //! shake controls, keyframe multi-select/drag/context menu, and unified Auto-Key/Dirty banner.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::camera::{MAX_SHUTTER_ANGLE, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
-use photocraft_doc::{CameraAspectPreset, CameraInterp, CameraPose, CameraTrack, Document, HandheldPreset, Timeline};
+use photocraft_doc::camera::{
+    MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_MOTION_BLUR_SAMPLES, MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM, MIN_MOTION_BLUR_SAMPLES,
+};
+use photocraft_doc::{CameraAspectPreset, CameraInterp, CameraPose, CameraTrack, Document, HandheldPreset, Layer, LayerContent, MAX_GROUP_DEPTH, Timeline};
 use photocraft_engine::CameraChannelLocks;
 use serde_json::{Value, json};
 
@@ -50,6 +52,10 @@ pub(crate) struct CameraMenuResult {
     pub scrubbed_frame: Option<usize>,
     pub scrub_is_drag: bool,
     pub camera_quick_cmd: Option<bool>,
+    pub set_ghost_frames: Option<bool>,
+    pub set_drag_to_frame: Option<bool>,
+    pub copy_pose: Option<CameraPose>,
+    pub set_stretch_factor: Option<f32>,
 }
 
 pub(crate) struct CameraDropdownState<'a> {
@@ -62,6 +68,159 @@ pub(crate) struct CameraDropdownState<'a> {
     pub camera_auto_key: bool,
     pub free_preview: Option<(u64, usize, CameraPose)>,
     pub camera_popup_open: bool,
+    pub active_layer: Option<(u64, bool, Option<photocraft_geom::Rect>)>,
+    pub selected_frame_range: Option<(usize, usize)>,
+    pub pose_clipboard: Option<CameraPose>,
+    pub ghost_frames: bool,
+    pub drag_to_frame: bool,
+    pub stretch_factor: f32,
+}
+
+fn layer_content_bounds_rec(layer: &Layer, depth: usize) -> Option<photocraft_geom::Rect> {
+    if depth > MAX_GROUP_DEPTH {
+        return None;
+    }
+    match &layer.content {
+        LayerContent::Raster(s) => {
+            let r = s.content_bounds();
+            (!r.is_empty()).then_some(r)
+        }
+        LayerContent::Text(t) => t.cache.as_ref().map(|s| s.content_bounds()).filter(|r| !r.is_empty()),
+        LayerContent::Shape(sh) => sh.cache.as_ref().map(|s| s.content_bounds()).filter(|r| !r.is_empty()),
+        LayerContent::Smart(sm) => sm.cache.as_ref().map(|s| s.content_bounds()).filter(|r| !r.is_empty()),
+        LayerContent::Group(g) => {
+            let mut acc = photocraft_geom::Rect::EMPTY;
+            for child in &g.children {
+                if let Some(r) = layer_content_bounds_rec(child, depth + 1) {
+                    acc = acc.union(&r);
+                }
+            }
+            (!acc.is_empty()).then_some(acc)
+        }
+        LayerContent::Adjustment(_) | LayerContent::Fill(_) => None,
+    }
+}
+
+/// Computes the non-empty document-space content bounds of `layer`, recursing into groups up to `MAX_GROUP_DEPTH`.
+pub(crate) fn active_layer_content_bounds(layer: &Layer) -> Option<photocraft_geom::Rect> {
+    layer_content_bounds_rec(layer, 0)
+}
+
+/// Computes a camera pose that frames `target = [x0, y0, x1, y1]` with padding `pad_mul`,
+/// honoring `locks` and preserving `current.rotation`.
+pub(crate) fn pose_to_frame_doc_rect(
+    doc_size: photocraft_geom::Size,
+    preset: CameraAspectPreset,
+    target: [f64; 4],
+    pad_mul: f64,
+    current: CameraPose,
+    locks: CameraChannelLocks,
+) -> Option<CameraPose> {
+    if doc_size.width == 0 || doc_size.height == 0 || !pad_mul.is_finite() || !target.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x0 = target[0].min(target[2]);
+    let x1 = target[0].max(target[2]);
+    let y0 = target[1].min(target[3]);
+    let y1 = target[1].max(target[3]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 1e-3 || h <= 1e-3 {
+        return None;
+    }
+    let (ap_w, ap_h) = preset.aperture_size_in_doc(doc_size);
+    let pad = pad_mul.max(1.0);
+    let tw = w * pad;
+    let th = h * pad;
+    let dw = f64::from(doc_size.width);
+    let dh = f64::from(doc_size.height);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let x_f = cx - dw * 0.5;
+    let y_f = cy - dh * 0.5;
+    let zoom_f = (ap_w / tw).min(ap_h / th);
+    if !x_f.is_finite() || !y_f.is_finite() || !zoom_f.is_finite() {
+        return None;
+    }
+    let x = (x_f as f32).clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
+    let y = (y_f as f32).clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
+    let zoom = (zoom_f as f32).clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM);
+    Some(CameraPose {
+        x: if locks.x { current.x } else { x },
+        y: if locks.y { current.y } else { y },
+        zoom: if locks.zoom { current.zoom } else { zoom },
+        rotation: current.rotation,
+    })
+}
+
+/// Returns `true` if any camera viewport corner lies outside `[0..dw, 0..dh]` beyond `0.5 px`.
+pub(crate) fn pose_outside_canvas(pose: CameraPose, doc_size: photocraft_geom::Size, preset: CameraAspectPreset) -> bool {
+    let dw = f64::from(doc_size.width.max(1));
+    let dh = f64::from(doc_size.height.max(1));
+    let out_size = preset.output_size(doc_size);
+    let corners = pose.viewport_corners_for_output(doc_size, out_size);
+    const TOL: f64 = 0.5;
+    corners
+        .iter()
+        .any(|&[x, y]| !(-TOL..=dw + TOL).contains(&x) || !(-TOL..=dh + TOL).contains(&y))
+}
+
+/// Returns a closed-form clamped pose keeping the rotated camera viewport inside `[0..dw, 0..dh]`,
+/// respecting per-channel locks.
+pub(crate) fn clamp_pose_inside_canvas(
+    pose: CameraPose,
+    doc_size: photocraft_geom::Size,
+    preset: CameraAspectPreset,
+    locks: CameraChannelLocks,
+) -> CameraPose {
+    let dw = f64::from(doc_size.width.max(1));
+    let dh = f64::from(doc_size.height.max(1));
+    let (ap_w0, ap_h0) = preset.aperture_size_in_doc(doc_size);
+    let out_size = preset.output_size(doc_size);
+    let ow = f64::from(out_size.width.max(1));
+    let oh = f64::from(out_size.height.max(1));
+    let iso1 = (dw / ow).min(dh / oh);
+    let ap_w = ap_w0.max(ow * iso1);
+    let ap_h = ap_h0.max(oh * iso1);
+
+    let rot = if pose.rotation.is_finite() {
+        pose.rotation.clamp(-MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION)
+    } else {
+        0.0
+    };
+    let rad = f64::from(rot).to_radians();
+    let sin_a = rad.sin().abs();
+    let cos_a = rad.cos().abs();
+    let bb_w1 = ap_w * cos_a + ap_h * sin_a;
+    let bb_h1 = ap_w * sin_a + ap_h * cos_a;
+    let min_zoom = (bb_w1 / dw).max(bb_h1 / dh);
+
+    let mut zoom = if pose.zoom.is_finite() {
+        pose.zoom.clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM)
+    } else {
+        1.0
+    };
+    if !locks.zoom && min_zoom.is_finite() && f64::from(zoom) < min_zoom {
+        zoom = ((min_zoom * (1.0 + 1e-5)) as f32).clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM);
+    }
+
+    let z = f64::from(zoom);
+    let max_ox = ((dw - bb_w1 / z) * 0.5).max(0.0) as f32;
+    let max_oy = ((dh - bb_h1 / z) * 0.5).max(0.0) as f32;
+
+    let raw_x = if pose.x.is_finite() { pose.x } else { 0.0 };
+    let raw_y = if pose.y.is_finite() { pose.y } else { 0.0 };
+    let x = if locks.x {
+        pose.x
+    } else {
+        raw_x.clamp(-max_ox, max_ox).clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)
+    };
+    let y = if locks.y {
+        pose.y
+    } else {
+        raw_y.clamp(-max_oy, max_oy).clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)
+    };
+    CameraPose { x, y, zoom, rotation: rot }
 }
 
 pub(crate) fn interp_key_str(interp: CameraInterp) -> &'static str {
@@ -302,19 +461,94 @@ pub(crate) fn paint_camera_dirty_banner(
         });
 }
 
-/// Renders Multi-Camera switcher (`Active Camera`, `Add Camera`, `Rename`, `Cut Here`).
-#[allow(clippy::too_many_arguments)]
+fn paint_camera_status_bar(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    cur: usize,
+    selected_range: Option<(usize, usize)>,
+) {
+    let key_state = if cam.key_at(cur as u32).is_some() { "Keyed" } else { "Interp" };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("F{} | {key_state} | {} Keys", cur + 1, cam.keys.len())).small().monospace().color(t.text_dim));
+        if cam.locked {
+            egui::Frame::NONE
+                .fill(t.warning.gamma_multiply(0.18))
+                .stroke(Stroke::new(1.0, t.warning))
+                .corner_radius(CornerRadius::from(3.0))
+                .inner_margin(egui::Margin::symmetric(4, 1))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("LOCKED").small().strong().color(t.warning));
+                });
+        }
+        if let Some((a, b)) = selected_range {
+            egui::Frame::NONE
+                .fill(t.accent_soft)
+                .stroke(Stroke::new(1.0, t.accent))
+                .corner_radius(CornerRadius::from(3.0))
+                .inner_margin(egui::Margin::symmetric(4, 1))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("Sel F{}..F{}", a + 1, b + 1)).small().monospace().color(t.accent_text));
+                });
+        }
+    });
+}
+
+fn paint_camera_rig_actions(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    state: &CameraDropdownState<'_>,
+    cam: &CameraTrack,
+    cur: usize,
+    res: &mut CameraMenuResult,
+) {
+    if ui.small_button("Dup").on_hover_text("Duplicate active 2D Camera").clicked() {
+        res.stop = true;
+        res.actions.push(("animation.camera.duplicate", json!({ "cameraId": cam.id.0, "select": true })));
+    }
+    let lock_tip = if cam.locked { "Unlock Camera Track" } else { "Lock Camera Track" };
+    if lock_icon_button(ui, t, lock_tip, cam.locked) {
+        res.stop = true;
+        res.actions.push(("animation.camera.setSettings", json!({ "cameraId": cam.id.0, "locked": !cam.locked })));
+    }
+    let (has_layer, layer_pinned, layer_id) = match state.active_layer {
+        Some((lid, pinned, _)) => (true, pinned, lid),
+        None => (false, false, 0),
+    };
+    let pin_tip = if !has_layer {
+        "Select a layer to pin it to the screen (ignore camera)"
+    } else if layer_pinned {
+        "Unpin active layer from screen (follow camera)"
+    } else {
+        "Pin active layer to screen (ignore camera)"
+    };
+    let pin_resp = ui
+        .add_enabled_ui(has_layer, |ui| ui.selectable_label(layer_pinned, "Pin Layer"))
+        .inner
+        .on_hover_text(pin_tip);
+    if pin_resp.clicked() && has_layer {
+        res.stop = true;
+        res.actions.push(("layer.setIgnoreCamera", json!({ "layer": layer_id, "ignoreCamera": !layer_pinned })));
+    }
+    if ui.small_button("Cut Here").on_hover_text("Insert Camera Cut to active camera at Playhead").clicked() {
+        res.stop = true;
+        res.actions.push(("animation.camera.cut.add", json!({ "frame": cur, "cameraId": cam.id.0 })));
+    }
+}
+
+/// Renders Multi-Camera switcher (`Active Camera`, `Add Camera`, `Dup`, `Rename`, `Lock`, `Pin Layer`, `Cut Here`).
 pub(crate) fn paint_camera_rig_switcher(
     ui: &mut egui::Ui,
     t: &Tokens,
-    doc: Option<&Document>,
+    state: &CameraDropdownState<'_>,
     cam: &CameraTrack,
-    cur: usize,
     rename_buf: &mut Option<(u64, String)>,
     compact: bool,
     res: &mut CameraMenuResult,
 ) {
-    let tracks: Vec<&CameraTrack> = doc
+    let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
+    let tracks: Vec<&CameraTrack> = state
+        .doc
         .and_then(|d| d.cameras.as_ref())
         .map(|r| r.tracks.iter().collect())
         .filter(|v: &Vec<&CameraTrack>| !v.is_empty())
@@ -370,10 +604,7 @@ pub(crate) fn paint_camera_rig_switcher(
             *rename_buf = Some((cam.id.0, cam.name.clone()));
         }
 
-        if ui.small_button("Cut Here").on_hover_text("Insert Camera Cut to active camera at Playhead").clicked() {
-            res.stop = true;
-            res.actions.push(("animation.camera.cut.add", json!({ "frame": cur, "cameraId": cam.id.0 })));
-        }
+        paint_camera_rig_actions(ui, t, state, cam, cur, res);
     });
 }
 
@@ -410,6 +641,14 @@ fn camera_mode_toggles(ui: &mut egui::Ui, cam: &CameraTrack, state: &CameraDropd
     let mut show_ov = state.camera_overlay_visible;
     if ui.checkbox(&mut show_ov, tl!("Show Viewfinder Frame")).clicked() {
         res.set_overlay_visible = Some(show_ov);
+    }
+    let mut ghosts = state.ghost_frames;
+    if ui
+        .checkbox(&mut ghosts, tl!("Ghost Frames"))
+        .on_hover_text("Show previous and next keyframe camera outlines on canvas")
+        .clicked()
+    {
+        res.set_ghost_frames = Some(ghosts);
     }
     ui.horizontal_wrapped(|ui| {
         let mut auto_key = state.camera_auto_key;
@@ -735,13 +974,186 @@ fn camera_pose_controls(
     );
 
     camera_reset_buttons(ui, cam, cur, current_pose, locks, state.camera_auto_key, res);
+    paint_pose_framing_tools(ui, cam, cur, current_pose, state, res);
+    paint_outside_canvas_warning(ui, t, cam, cur, current_pose, state, res);
 
     let existing = cam.key_at(cur as u32);
     paint_pose_interp_row(ui, t, cam, cur, existing, res);
     paint_pose_key_buttons(ui, cam, cur, current_pose, existing.is_some(), res);
+    paint_camera_range_ops(ui, t, cam, current_pose, state, res);
 }
 
-fn camera_aspect_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
+fn paint_pose_framing_tools(
+    ui: &mut egui::Ui,
+    cam: &CameraTrack,
+    cur: usize,
+    current_pose: CameraPose,
+    state: &CameraDropdownState<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let layer_bounds = state.active_layer.and_then(|(_, _, r)| r);
+    let can_paste = state.pose_clipboard.is_some() && !cam.locked;
+    let can_frame = layer_bounds.is_some() && state.doc.is_some() && !cam.locked;
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("Copy Pose").on_hover_text("Copy current camera pose").clicked() {
+            res.copy_pose = Some(current_pose);
+        }
+        if ui
+            .add_enabled(can_paste, egui::Button::new("Paste Pose").small())
+            .on_hover_text("Paste copied pose to unlocked channels")
+            .clicked()
+            && let Some(cb) = state.pose_clipboard
+        {
+            let next = CameraPose {
+                x: if state.locks.x { current_pose.x } else { cb.x },
+                y: if state.locks.y { current_pose.y } else { cb.y },
+                zoom: if state.locks.zoom { current_pose.zoom } else { cb.zoom },
+                rotation: if state.locks.rotation { current_pose.rotation } else { cb.rotation },
+            };
+            push_pose_update(cam, cur, state.camera_auto_key, next, res);
+        }
+        if ui
+            .add_enabled(can_frame, egui::Button::new("Frame Layer").small())
+            .on_hover_text("Frame active layer content with 12% padding")
+            .clicked()
+            && let (Some(doc), Some(r)) = (state.doc, layer_bounds)
+            && let Some(framed) = pose_to_frame_doc_rect(
+                doc.size,
+                cam.aspect_preset,
+                [f64::from(r.x0), f64::from(r.y0), f64::from(r.x1), f64::from(r.y1)],
+                1.12,
+                current_pose,
+                state.locks,
+            )
+        {
+            push_pose_update(cam, cur, state.camera_auto_key, framed, res);
+        }
+        let dtf_resp = ui
+            .add_enabled_ui(!cam.locked, |ui| ui.selectable_label(state.drag_to_frame, "Drag-to-Frame"))
+            .inner
+            .on_hover_text("Draw a box directly on canvas to frame the camera");
+        if dtf_resp.clicked() && !cam.locked {
+            res.set_drag_to_frame = Some(!state.drag_to_frame);
+        }
+    });
+}
+
+fn paint_outside_canvas_warning(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    cur: usize,
+    current_pose: CameraPose,
+    state: &CameraDropdownState<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let Some(doc) = state.doc else { return };
+    if !pose_outside_canvas(current_pose, doc.size, cam.aspect_preset) {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(t.warning.gamma_multiply(0.16))
+        .stroke(Stroke::new(1.0, t.warning))
+        .corner_radius(CornerRadius::from(3.0))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Outside Canvas").small().strong().color(t.warning));
+                if ui
+                    .add_enabled(!cam.locked, egui::Button::new("Keep Inside").small())
+                    .on_hover_text("Clamp zoom and pan so all camera corners stay inside the canvas")
+                    .clicked()
+                {
+                    let clamped = clamp_pose_inside_canvas(current_pose, doc.size, cam.aspect_preset, state.locks);
+                    push_pose_update(cam, cur, state.camera_auto_key, clamped, res);
+                }
+            });
+        });
+}
+
+fn paint_camera_range_ops(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    current_pose: CameraPose,
+    state: &CameraDropdownState<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let target_range = state.selected_frame_range.or_else(|| {
+        let ws = state.tl.work_start.min(state.tl.duration.saturating_sub(1));
+        let we = state.tl.work_end.min(state.tl.duration);
+        (we > ws.saturating_add(1)).then_some((ws, we.saturating_sub(1)))
+    });
+    let Some((sf, ef)) = target_range else { return };
+    let range_frames: Vec<u32> = cam.keys.iter().map(|k| k.frame).filter(|&f| (sf as u32..=ef as u32).contains(&f)).collect();
+    let unlocked = !cam.locked;
+    let has_two = unlocked && range_frames.len() >= 2 && ef > sf;
+
+    ui.add_space(2.0);
+    ui.label(RichText::new(format!("Range F{}..F{}", sf + 1, ef + 1)).small().color(t.text_dim));
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(unlocked, egui::Button::new("Hold Range").small())
+            .on_hover_text("Hold current camera pose across range in one Undo step")
+            .clicked()
+        {
+            res.stop = true;
+            res.discard_free_preview = true;
+            res.actions.push((
+                "animation.camera.holdPose",
+                json!({
+                    "cameraId": cam.id.0,
+                    "startFrame": sf,
+                    "endFrame": ef,
+                    "x": current_pose.x,
+                    "y": current_pose.y,
+                    "zoom": current_pose.zoom,
+                    "rotation": current_pose.rotation,
+                    "clearInterior": true,
+                }),
+            ));
+        }
+        if ui
+            .add_enabled(unlocked && !range_frames.is_empty(), egui::Button::new("Clear Range").small())
+            .on_hover_text("Delete all camera keyframes inside range")
+            .clicked()
+        {
+            res.stop = true;
+            res.actions.push(("animation.camera.deleteKeys", json!({ "cameraId": cam.id.0, "frames": range_frames })));
+        }
+        if ui
+            .add_enabled(has_two, egui::Button::new("Reverse").small())
+            .on_hover_text("Reverse camera keyframes inside range")
+            .clicked()
+        {
+            res.stop = true;
+            res.actions.push(("animation.camera.reverseKeys", json!({ "cameraId": cam.id.0, "startFrame": sf, "endFrame": ef })));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Stretch").small().color(t.text_dim));
+        let mut factor = state.stretch_factor.clamp(0.1, 10.0);
+        if ui
+            .add_enabled(unlocked, egui::DragValue::new(&mut factor).speed(0.05).range(0.1..=10.0).suffix("x"))
+            .changed()
+        {
+            res.set_stretch_factor = Some(factor);
+        }
+        if ui
+            .add_enabled(has_two, egui::Button::new("Apply").small())
+            .on_hover_text("Time-stretch camera keyframes inside range")
+            .clicked()
+        {
+            res.stop = true;
+            res.actions.push((
+                "animation.camera.stretchKeys",
+                json!({ "cameraId": cam.id.0, "startFrame": sf, "endFrame": ef, "factor": factor }),
+            ));
+        }
+    });
+}
+
+fn camera_aspect_controls(ui: &mut egui::Ui, t: &Tokens, doc: Option<&Document>, cam: &CameraTrack, res: &mut CameraMenuResult) {
     ui.label(RichText::new(tl!("Aspect Ratio")).small().color(t.text_dim));
     let presets = [
         (CameraAspectPreset::MatchCanvas, "matchCanvas", tl!("Doc Native")),
@@ -751,13 +1163,108 @@ fn camera_aspect_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res:
         (CameraAspectPreset::Classic4x3, "4:3", "4:3"),
         (CameraAspectPreset::Cinema239, "2.39:1", "2.39:1"),
     ];
+    let is_custom = matches!(cam.aspect_preset, CameraAspectPreset::Custom { .. });
     ui.horizontal_wrapped(|ui| {
         for (preset, key, label) in presets {
             if ui.selectable_label(cam.aspect_preset == preset, label).clicked() {
                 res.actions.push(("animation.camera.setSettings", json!({ "cameraId": cam.id.0, "aspectPreset": key })));
             }
         }
+        if ui.selectable_label(is_custom, "Custom").clicked() && !is_custom {
+            let (w, h) = doc.map_or((1920, 1080), |d| (d.size.width.clamp(16, 32_768), d.size.height.clamp(16, 32_768)));
+            res.actions.push((
+                "animation.camera.setSettings",
+                json!({ "cameraId": cam.id.0, "aspectPreset": { "width": w, "height": h } }),
+            ));
+        }
     });
+    if let CameraAspectPreset::Custom { width, height } = cam.aspect_preset {
+        let scope_id = ui.scope_id();
+        let (a_w, a_h) = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(RichText::new("W").small().color(t.text_dim));
+                let a_w = drag_value_step(
+                    ui,
+                    egui::Id::unique(("cam-aspect-w", scope_id, cam.id.0)),
+                    width.clamp(16, 32_768),
+                    true,
+                    |a, b| a != b,
+                    |ui, v| ui.add(egui::DragValue::new(v).speed(1.0).range(16..=32_768)),
+                )
+                .1;
+                ui.label(RichText::new("H").small().color(t.text_dim));
+                let a_h = drag_value_step(
+                    ui,
+                    egui::Id::unique(("cam-aspect-h", scope_id, cam.id.0)),
+                    height.clamp(16, 32_768),
+                    true,
+                    |a, b| a != b,
+                    |ui, v| ui.add(egui::DragValue::new(v).speed(1.0).range(16..=32_768)),
+                )
+                .1;
+                (a_w, a_h)
+            })
+            .inner;
+        let mut next_w = width;
+        let mut next_h = height;
+        let mut commit = false;
+        if let DragAction::Committed(w) = a_w {
+            next_w = w.clamp(16, 32_768);
+            commit = true;
+        }
+        if let DragAction::Committed(h) = a_h {
+            next_h = h.clamp(16, 32_768);
+            commit = true;
+        }
+        if commit {
+            res.actions.push((
+                "animation.camera.setSettings",
+                json!({ "cameraId": cam.id.0, "aspectPreset": { "width": next_w, "height": next_h } }),
+            ));
+        }
+    }
+}
+
+fn paint_camera_cuts_section(ui: &mut egui::Ui, t: &Tokens, doc: Option<&Document>, res: &mut CameraMenuResult) {
+    let rig = doc.and_then(|d| d.cameras.as_ref());
+    let cuts = rig.map(|r| r.cuts.cuts.as_slice()).unwrap_or(&[]);
+    egui::CollapsingHeader::new(format!("Camera Cuts ({})", cuts.len()))
+        .id_salt(egui::Id::unique(("cam-cuts-collapse", ui.scope_id())))
+        .show(ui, |ui| {
+            if cuts.is_empty() {
+                ui.weak("No cuts yet. Use Cut Here to insert one.");
+                return;
+            }
+            for cut in cuts {
+                let cam_name = rig.and_then(|r| r.camera(cut.camera_id)).map_or("Camera", |c| c.name.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button(format!("F{} -> {cam_name}", cut.frame + 1))
+                        .on_hover_text("Jump playhead to cut and select its camera")
+                        .clicked()
+                    {
+                        res.stop = true;
+                        res.scrubbed_frame = Some(cut.frame as usize);
+                        res.actions.push(("timeline.setFrame", json!({ "frame": cut.frame })));
+                        res.actions.push(("animation.camera.select", json!({ "cameraId": cut.camera_id.0 })));
+                    }
+                    let tip = format!("Remove cut at F{}", cut.frame + 1);
+                    if crate::icons::button(ui, "trash", 16.0, false, &tip).clicked() {
+                        res.stop = true;
+                        res.actions.push(("animation.camera.cut.remove", json!({ "frame": cut.frame })));
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            if ui
+                .add(egui::Button::new(RichText::new("Clear All").small().color(t.warning)).small())
+                .on_hover_text("Remove all camera cuts")
+                .clicked()
+            {
+                res.stop = true;
+                res.actions.push(("animation.camera.cut.clear", json!({})));
+            }
+        });
 }
 
 fn camera_guides_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
@@ -834,6 +1341,33 @@ fn paint_handheld_seed_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, 
     .1
 }
 
+fn paint_handheld_rot_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new("Rot").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-rot", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.1).range(0.0..=90.0).suffix(" deg"))
+    })
+    .1
+}
+
+fn paint_handheld_smooth_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new("Smooth").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-smooth", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.02).range(0.0..=1.0))
+    })
+    .1
+}
+
+fn handheld_preset_key(p: HandheldPreset) -> &'static str {
+    match p {
+        HandheldPreset::Subtle => "subtle",
+        HandheldPreset::Documentary => "medium",
+        HandheldPreset::Action => "strong",
+        HandheldPreset::Custom => "custom",
+    }
+}
+
 fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
     let mut hh = cam.handheld;
     let mut commit = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
@@ -851,17 +1385,21 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
     });
     let scope_id = ui.scope_id();
     let narrow = ui.available_width() < 260.0;
-    let (a_amp, a_freq, a_seed) = if narrow {
+    let (a_amp, a_freq, a_rot, a_smooth, a_seed) = if narrow {
         let a_amp = ui.horizontal(|ui| paint_handheld_amp_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.x_amp)).inner;
         let a_freq = ui.horizontal(|ui| paint_handheld_freq_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.freq)).inner;
+        let a_rot = ui.horizontal(|ui| paint_handheld_rot_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.rot_amp)).inner;
+        let a_smooth = ui.horizontal(|ui| paint_handheld_smooth_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.smoothing)).inner;
         let a_seed = ui.horizontal(|ui| paint_handheld_seed_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.seed)).inner;
-        (a_amp, a_freq, a_seed)
+        (a_amp, a_freq, a_rot, a_smooth, a_seed)
     } else {
         ui.horizontal_wrapped(|ui| {
             let a_amp = paint_handheld_amp_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.x_amp);
             let a_freq = paint_handheld_freq_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.freq);
+            let a_rot = paint_handheld_rot_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.rot_amp);
+            let a_smooth = paint_handheld_smooth_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.smoothing);
             let a_seed = paint_handheld_seed_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.seed);
-            (a_amp, a_freq, a_seed)
+            (a_amp, a_freq, a_rot, a_smooth, a_seed)
         })
         .inner
     };
@@ -876,6 +1414,16 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
         hh.preset = HandheldPreset::Custom;
         commit = true;
     }
+    if let DragAction::Committed(rot) = a_rot {
+        hh.rot_amp = rot;
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(sm) = a_smooth {
+        hh.smoothing = sm;
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
     if let DragAction::Committed(seed) = a_seed {
         hh.seed = seed;
         commit = true;
@@ -886,6 +1434,7 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
             json!({
                 "cameraId": cam.id.0,
                 "enabled": hh.enabled,
+                "preset": handheld_preset_key(hh.preset),
                 "xAmp": hh.x_amp,
                 "yAmp": hh.y_amp,
                 "rotAmp": hh.rot_amp,
@@ -1131,12 +1680,21 @@ fn resolve_active_camera<'a>(
     cam_opt
 }
 
-fn paint_camera_framing_and_shake_col(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: usize, res: &mut CameraMenuResult) {
-    camera_aspect_controls(ui, t, cam, res);
+fn paint_camera_framing_and_shake_col(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    doc: Option<&Document>,
+    cam: &CameraTrack,
+    cur: usize,
+    res: &mut CameraMenuResult,
+) {
+    camera_aspect_controls(ui, t, doc, cam, res);
     ui.separator();
     camera_guides_controls(ui, t, cam, res);
     ui.separator();
     camera_motion_blur_controls(ui, t, cam, res);
+    ui.separator();
+    paint_camera_cuts_section(ui, t, doc, res);
     ui.separator();
     egui::CollapsingHeader::new("Shake (Handheld & Impact)")
         .id_salt(egui::Id::unique("cam-quick-shake-collapse"))
@@ -1166,7 +1724,8 @@ pub(crate) fn paint_camera_full_settings(
             scroll = scroll.max_height(460.0);
         }
         scroll.show(ui, |ui| {
-            paint_camera_rig_switcher(ui, t, state.doc, cam, cur, rename_buf, false, res);
+            paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
+            paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
             paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
             ui.separator();
 
@@ -1177,7 +1736,7 @@ pub(crate) fn paint_camera_full_settings(
                     cols[0].add_space(4.0);
                     paint_camera_remove_button(&mut cols[0], cam, res);
                     camera_pose_controls(&mut cols[1], t, cam, cur, state, res);
-                    paint_camera_framing_and_shake_col(&mut cols[2], t, cam, cur, res);
+                    paint_camera_framing_and_shake_col(&mut cols[2], t, state.doc, cam, cur, res);
                 });
             } else if avail_w >= 500.0 {
                 ui.columns(2, |cols| {
@@ -1186,7 +1745,7 @@ pub(crate) fn paint_camera_full_settings(
                     paint_camera_remove_button(&mut cols[0], cam, res);
                     cols[0].separator();
                     camera_pose_controls(&mut cols[0], t, cam, cur, state, res);
-                    paint_camera_framing_and_shake_col(&mut cols[1], t, cam, cur, res);
+                    paint_camera_framing_and_shake_col(&mut cols[1], t, state.doc, cam, cur, res);
                 });
             } else {
                 camera_mode_toggles(ui, cam, state, res);
@@ -1195,7 +1754,7 @@ pub(crate) fn paint_camera_full_settings(
                 ui.separator();
                 camera_pose_controls(ui, t, cam, cur, state, res);
                 ui.separator();
-                paint_camera_framing_and_shake_col(ui, t, cam, cur, res);
+                paint_camera_framing_and_shake_col(ui, t, state.doc, cam, cur, res);
             }
         });
     });
@@ -1210,7 +1769,8 @@ pub(crate) fn paint_camera_transform_tab(
 ) {
     let Some(cam) = resolve_active_camera(ui, state, res) else { return };
     let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
-    paint_camera_rig_switcher(ui, t, state.doc, cam, cur, rename_buf, false, res);
+    paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
+    paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
     paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
     ui.separator();
     camera_mode_toggles(ui, cam, state, res);
@@ -1229,13 +1789,16 @@ pub(crate) fn paint_camera_framing_tab(
 ) {
     let Some(cam) = resolve_active_camera(ui, state, res) else { return };
     let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
-    paint_camera_rig_switcher(ui, t, state.doc, cam, cur, rename_buf, false, res);
+    paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
+    paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
     ui.separator();
-    camera_aspect_controls(ui, t, cam, res);
+    camera_aspect_controls(ui, t, state.doc, cam, res);
     ui.separator();
     camera_guides_controls(ui, t, cam, res);
     ui.separator();
     camera_motion_blur_controls(ui, t, cam, res);
+    ui.separator();
+    paint_camera_cuts_section(ui, t, state.doc, res);
 }
 
 pub(crate) fn paint_camera_shake_tab(
@@ -1247,7 +1810,8 @@ pub(crate) fn paint_camera_shake_tab(
 ) {
     let Some(cam) = resolve_active_camera(ui, state, res) else { return };
     let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
-    paint_camera_rig_switcher(ui, t, state.doc, cam, cur, rename_buf, false, res);
+    paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
+    paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
     ui.separator();
     camera_handheld_shake_controls(ui, t, cam, res);
     ui.separator();
@@ -1783,6 +2347,12 @@ mod tests {
                         camera_auto_key: true,
                         free_preview: None,
                         camera_popup_open: false,
+                        active_layer: None,
+                        selected_frame_range: None,
+                        pose_clipboard: None,
+                        ghost_frames: false,
+                        drag_to_frame: false,
+                        stretch_factor: 1.5,
                     };
                     let mut res = CameraMenuResult::default();
                     paint_camera_transform_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
@@ -1803,5 +2373,51 @@ mod tests {
         let (_, params) = found.expect("clicking Interp button should queue animation.camera.setKey");
         assert_eq!(params.get("interp").and_then(Value::as_str), Some("easeOut"));
         assert_eq!(params.get("clearChannelInterps").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn framing_and_keep_inside_canvas_math() {
+        let doc_size = photocraft_geom::Size::new(1280, 720);
+        let preset = CameraAspectPreset::Widescreen16x9;
+        let current = CameraPose { x: 10.0, y: -5.0, zoom: 1.0, rotation: 15.0 };
+
+        // Frame a 320x180 rect centered at (800, 400) with 1.0 padding -> zoom = 4.0, center offset = (160, 40), rot preserved.
+        let framed = pose_to_frame_doc_rect(doc_size, preset, [640.0, 310.0, 960.0, 490.0], 1.0, current, CameraChannelLocks::default())
+            .expect("valid target rect produces pose");
+        assert!((framed.x - 160.0).abs() < 1e-3);
+        assert!((framed.y - 40.0).abs() < 1e-3);
+        assert!((framed.zoom - 4.0).abs() < 1e-3);
+        assert!((framed.rotation - 15.0).abs() < 1e-3);
+
+        // Channel locks prevent locked channels from changing during framing.
+        let locked = CameraChannelLocks { x: true, zoom: true, ..CameraChannelLocks::default() };
+        let framed_locked = pose_to_frame_doc_rect(doc_size, preset, [640.0, 310.0, 960.0, 490.0], 1.12, current, locked)
+            .expect("locked framing succeeds");
+        assert!((framed_locked.x - current.x).abs() < 1e-4);
+        assert!((framed_locked.zoom - current.zoom).abs() < 1e-4);
+        assert!((framed_locked.y - 40.0).abs() < 1e-3);
+
+        // Degenerate target rect returns None.
+        assert!(pose_to_frame_doc_rect(doc_size, preset, [100.0, 100.0, 100.0, 200.0], 1.0, current, CameraChannelLocks::default()).is_none());
+
+        // Normal (0 deg) off-canvas pose -> detected as outside, clamped fully inside with zero NaN.
+        let outside_flat = CameraPose { x: 400.0, y: -250.0, zoom: 1.5, rotation: 0.0 };
+        assert!(pose_outside_canvas(outside_flat, doc_size, preset));
+        let inside_flat = clamp_pose_inside_canvas(outside_flat, doc_size, preset, CameraChannelLocks::default());
+        assert!(inside_flat.x.is_finite() && inside_flat.y.is_finite() && inside_flat.zoom.is_finite() && inside_flat.rotation.is_finite());
+        assert!(!pose_outside_canvas(inside_flat, doc_size, preset));
+
+        // Tilted (30 deg) 16:9 pose at zoom=1.0 -> corners protrude outside canvas; clamping raises zoom and centers inside.
+        let outside_tilted = CameraPose { x: 220.0, y: 140.0, zoom: 1.0, rotation: 30.0 };
+        assert!(pose_outside_canvas(outside_tilted, doc_size, preset));
+        let inside_tilted = clamp_pose_inside_canvas(outside_tilted, doc_size, preset, CameraChannelLocks::default());
+        assert!(inside_tilted.x.is_finite() && inside_tilted.y.is_finite() && inside_tilted.zoom.is_finite() && inside_tilted.rotation.is_finite());
+        assert!(inside_tilted.zoom > 1.0);
+        assert!(!pose_outside_canvas(inside_tilted, doc_size, preset));
+        let corners = inside_tilted.viewport_corners_for_output(doc_size, preset.output_size(doc_size));
+        for [cx, cy] in corners {
+            assert!(cx.is_finite() && cy.is_finite());
+            assert!((-0.5..=1280.5).contains(&cx) && (-0.5..=720.5).contains(&cy), "corner out of canvas: ({cx}, {cy})");
+        }
     }
 }
