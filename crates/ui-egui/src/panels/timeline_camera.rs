@@ -73,6 +73,7 @@ pub(crate) struct CameraMenuResult {
     pub camera_quick_cmd: Option<bool>,
     pub set_ghost_frames: Option<bool>,
     pub set_drag_to_frame: Option<bool>,
+    pub set_pip_monitor: Option<bool>,
     pub copy_pose: Option<CameraPose>,
     pub set_stretch_factor: Option<f32>,
     pub save_clip_as_preset: Option<(u32, u32, String)>,
@@ -93,6 +94,7 @@ pub(crate) struct CameraDropdownState<'a> {
     pub pose_clipboard: Option<CameraPose>,
     pub ghost_frames: bool,
     pub drag_to_frame: bool,
+    pub pip_monitor: bool,
     pub stretch_factor: f32,
 }
 
@@ -669,6 +671,14 @@ fn camera_mode_toggles(ui: &mut egui::Ui, cam: &CameraTrack, state: &CameraDropd
         .clicked()
     {
         res.set_ghost_frames = Some(ghosts);
+    }
+    let mut pip = state.pip_monitor;
+    if ui
+        .checkbox(&mut pip, tl!("PiP Monitor"))
+        .on_hover_text(tl!("Show floating live GPU 2D Camera PiP monitor on canvas"))
+        .clicked()
+    {
+        res.set_pip_monitor = Some(pip);
     }
     ui.horizontal_wrapped(|ui| {
         let mut auto_key = state.camera_auto_key;
@@ -2449,6 +2459,59 @@ fn camera_track_context_menu(
     }
 }
 
+fn hit_outer_motion_clip_edge(clips: &[CameraClipSpan], geom: TrackGeom, pos: Pos2) -> Option<(usize, bool)> {
+    if geom.p > 14.0 {
+        return None;
+    }
+    let (clip_idx, is_left) = hit_clip_edge(clips, geom, pos)?;
+    let clip = clips.get(clip_idx)?;
+    if clip.is_hold || clip.end_frame <= clip.start_frame {
+        return None;
+    }
+    let r = clip_bar_rect(clip, geom);
+    let first_cx = geom.content_x0 + (clip.start_frame as f32 + 0.5) * geom.p;
+    let last_cx = geom.content_x0 + (clip.end_frame as f32 + 0.5) * geom.p;
+    if is_left && pos.x < first_cx && (pos.x - r.left()).abs() <= (pos.x - first_cx).abs() {
+        return Some((clip_idx, true));
+    }
+    if !is_left && pos.x > last_cx && (pos.x - r.right()).abs() <= (pos.x - last_cx).abs() {
+        return Some((clip_idx, false));
+    }
+    None
+}
+
+fn try_start_clip_edge_drag(
+    cam: &CameraTrack,
+    clip: &CameraClipSpan,
+    is_left: bool,
+    selection: &mut TimelineSelection,
+    cam_ui: &mut CameraUiState<'_>,
+) -> bool {
+    if clip.end_frame <= clip.start_frame {
+        return false;
+    }
+    let frames = clip_key_frames(cam, clip.start_frame, clip.end_frame);
+    if frames.len() < 2 {
+        return false;
+    }
+    selection.set_camera_frames(frames.iter().copied());
+    *cam_ui.key_anchor = Some(clip.start_frame as usize);
+    let mode = if is_left {
+        CameraTrackDragMode::ResizeLeft { start_frame: clip.start_frame, end_frame: clip.end_frame, new_start: clip.start_frame }
+    } else {
+        CameraTrackDragMode::ResizeRight { start_frame: clip.start_frame, end_frame: clip.end_frame, new_end: clip.end_frame }
+    };
+    *cam_ui.key_drag = Some(CameraKeyDragState {
+        camera_id: cam.id.0,
+        mode,
+        frames,
+        origin_frame: if is_left { clip.start_frame as usize } else { clip.end_frame as usize },
+        delta: 0,
+        moved: false,
+    });
+    true
+}
+
 fn start_camera_track_drag(
     cam: &CameraTrack,
     clips: &[CameraClipSpan],
@@ -2457,6 +2520,13 @@ fn start_camera_track_drag(
     selection: &mut TimelineSelection,
     cam_ui: &mut CameraUiState<'_>,
 ) {
+    // At narrow zoom (p <= 14), prioritize outer motion-clip resize handles over edge diamonds.
+    if let Some((clip_idx, is_left)) = hit_outer_motion_clip_edge(clips, geom, start_pos)
+        && let Some(clip) = clips.get(clip_idx)
+        && try_start_clip_edge_drag(cam, clip, is_left, selection, cam_ui)
+    {
+        return;
+    }
     // Hit Priority: 1. Keyframe diamond -> 2. Clip edge resize handle -> 3. Clip body move -> 4. Empty space (scrub).
     if let Some(hit_kf) = hit_key_at_pointer(cam, geom.content_x0, geom.p, start_pos) {
         let drag_frames: Vec<usize> = if selection.contains_camera_frame(hit_kf) {
@@ -2478,27 +2548,9 @@ fn start_camera_track_drag(
     }
     if let Some((clip_idx, is_left)) = hit_clip_edge(clips, geom, start_pos)
         && let Some(clip) = clips.get(clip_idx)
-        && clip.end_frame > clip.start_frame
+        && try_start_clip_edge_drag(cam, clip, is_left, selection, cam_ui)
     {
-        let frames = clip_key_frames(cam, clip.start_frame, clip.end_frame);
-        if frames.len() >= 2 {
-            selection.set_camera_frames(frames.iter().copied());
-            *cam_ui.key_anchor = Some(clip.start_frame as usize);
-            let mode = if is_left {
-                CameraTrackDragMode::ResizeLeft { start_frame: clip.start_frame, end_frame: clip.end_frame, new_start: clip.start_frame }
-            } else {
-                CameraTrackDragMode::ResizeRight { start_frame: clip.start_frame, end_frame: clip.end_frame, new_end: clip.end_frame }
-            };
-            *cam_ui.key_drag = Some(CameraKeyDragState {
-                camera_id: cam.id.0,
-                mode,
-                frames,
-                origin_frame: if is_left { clip.start_frame as usize } else { clip.end_frame as usize },
-                delta: 0,
-                moved: false,
-            });
-            return;
-        }
+        return;
     }
     if let Some(clip_idx) = hit_clip_body(clips, geom, start_pos)
         && let Some(clip) = clips.get(clip_idx)
@@ -2603,7 +2655,9 @@ fn update_camera_track_cursor(
     let Some(pos) = pointer_pos.filter(|p| geom.track_rect.contains(*p)) else {
         return;
     };
-    if hit_key_at_pointer(cam, geom.content_x0, geom.p, pos).is_some() {
+    if hit_outer_motion_clip_edge(clips, geom, pos).is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if hit_key_at_pointer(cam, geom.content_x0, geom.p, pos).is_some() {
         ctx.set_cursor_icon(egui::CursorIcon::Grab);
     } else if hit_clip_edge(clips, geom, pos).is_some() {
         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -2902,6 +2956,7 @@ mod tests {
                         pose_clipboard: None,
                         ghost_frames: false,
                         drag_to_frame: false,
+                        pip_monitor: false,
                         stretch_factor: 1.5,
                     };
                     let mut res = CameraMenuResult::default();

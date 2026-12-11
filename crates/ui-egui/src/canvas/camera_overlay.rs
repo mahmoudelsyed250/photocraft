@@ -15,6 +15,18 @@ pub(crate) use super::camera_gizmo::{CameraDragSnapshot, handle_camera_canvas_dr
 
 const MAX_LIVE_PREVIEW_SIDE_PLAYING: u32 = 960;
 const MAX_LIVE_PREVIEW_SIDE_PAUSED: u32 = 1600;
+const PIP_MIN_WIDTH: f32 = 150.0;
+const PIP_MAX_WIDTH: f32 = 520.0;
+const PIP_HEADER_H: f32 = 20.0;
+const PIP_PAD: f32 = 3.0;
+const PIP_MARGIN: f32 = 12.0;
+
+/// Active drag state for moving or resizing the floating GPU PiP Camera Monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CameraPipDrag {
+    Move { start_pointer: Pos2, start_offset: [f32; 2] },
+    Resize { start_pointer: Pos2, start_width: f32 },
+}
 
 /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keyframes).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -637,5 +649,328 @@ pub(crate) fn paint_camera_aperture_matte(
             egui::FontId::monospace(9.0),
             t.accent_text,
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PipGeometry {
+    card_rect: Rect,
+    header_rect: Rect,
+    monitor_rect: Rect,
+    resize_rect: Rect,
+    clamped_offset: [f32; 2],
+}
+
+fn compute_pip_geometry(canvas_rect: Rect, out_size: photocraft_geom::Size, req_width: f32, offset: [f32; 2]) -> Option<PipGeometry> {
+    if canvas_rect.width() < 180.0 || canvas_rect.height() < 140.0 {
+        return None;
+    }
+    let ow = out_size.width.max(1) as f32;
+    let oh = out_size.height.max(1) as f32;
+    let aspect = (ow / oh).clamp(0.25, 4.0);
+    let margin = PIP_MARGIN
+        .min(((canvas_rect.width() - PIP_MIN_WIDTH) * 0.5).max(4.0))
+        .min(((canvas_rect.height() - 100.0) * 0.5).max(4.0))
+        .max(4.0);
+    let max_card_w = (canvas_rect.width() - margin * 2.0).max(48.0);
+    let max_card_h = (canvas_rect.height() - margin * 2.0).max(60.0);
+    let max_mon_w = (max_card_w - PIP_PAD * 2.0).max(32.0);
+    let max_mon_h = (max_card_h - PIP_HEADER_H - PIP_PAD * 2.0).max(32.0);
+
+    let safe_req = if req_width.is_finite() { req_width.clamp(PIP_MIN_WIDTH, PIP_MAX_WIDTH) } else { 240.0 };
+    let mut mon_w = (safe_req - PIP_PAD * 2.0).clamp(32.0, max_mon_w);
+    let mut mon_h = mon_w / aspect;
+    if mon_h > max_mon_h {
+        mon_h = max_mon_h;
+        mon_w = (mon_h * aspect).clamp(32.0, max_mon_w);
+    }
+    let card_w = mon_w + PIP_PAD * 2.0;
+    let card_h = PIP_HEADER_H + mon_h + PIP_PAD * 2.0;
+
+    let anchor_x = canvas_rect.right() - margin - card_w;
+    let anchor_y = canvas_rect.bottom() - margin - card_h;
+    let ox = if offset[0].is_finite() { offset[0] } else { 0.0 };
+    let oy = if offset[1].is_finite() { offset[1] } else { 0.0 };
+    let min_x = canvas_rect.left() + margin;
+    let max_x = (canvas_rect.right() - margin - card_w).max(min_x);
+    let min_y = canvas_rect.top() + margin;
+    let max_y = (canvas_rect.bottom() - margin - card_h).max(min_y);
+    let x = (anchor_x + ox).clamp(min_x, max_x);
+    let y = (anchor_y + oy).clamp(min_y, max_y);
+
+    let card_rect = Rect::from_min_size(pos2(x, y), vec2(card_w, card_h));
+    let header_rect = Rect::from_min_size(card_rect.min, vec2(card_w, PIP_HEADER_H));
+    let monitor_rect = Rect::from_min_size(pos2(card_rect.left() + PIP_PAD, card_rect.top() + PIP_HEADER_H + PIP_PAD), vec2(mon_w, mon_h));
+    let resize_rect = Rect::from_min_size(card_rect.min, vec2(12.0, 12.0));
+    Some(PipGeometry { card_rect, header_rect, monitor_rect, resize_rect, clamped_offset: [x - anchor_x, y - anchor_y] })
+}
+
+fn update_active_pip_drag(app: &mut PhotocraftApp, ctx: &egui::Context, aspect: f32) {
+    let Some(drag) = app.ui.timeline.camera_pip_drag else {
+        return;
+    };
+    let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.pointer.primary_down());
+    if cancel {
+        app.ui.timeline.camera_pip_drag = None;
+        return;
+    }
+    let Some(cur) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return;
+    };
+    match drag {
+        CameraPipDrag::Move { start_pointer, start_offset } => {
+            let d = cur - start_pointer;
+            app.ui.timeline.camera_pip_offset = [start_offset[0] + d.x, start_offset[1] + d.y];
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        CameraPipDrag::Resize { start_pointer, start_width } => {
+            let dx = start_pointer.x - cur.x;
+            let dy = (start_pointer.y - cur.y) * aspect;
+            let delta = if dx.abs() >= dy.abs() { dx } else { dy };
+            app.ui.timeline.camera_pip_width = (start_width + delta).clamp(PIP_MIN_WIDTH, PIP_MAX_WIDTH);
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        }
+    }
+}
+
+struct PipRenderInput<'a> {
+    doc: &'a Document,
+    cam: &'a CameraTrack,
+    idx: usize,
+    monitor_rect: Rect,
+    pose: CameraPose,
+}
+
+fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, inp: &PipRenderInput<'_>) {
+    let (ap_doc_w, ap_doc_h) = aperture_base_doc_size(inp.doc, inp.cam);
+    let pip_zoom = ((inp.monitor_rect.width() / ap_doc_w as f32).min(inp.monitor_rect.height() / ap_doc_h as f32) * inp.pose.zoom).clamp(0.005, 256.0);
+    let center = [inp.doc.size.width as f32 * 0.5 + inp.pose.x, inp.doc.size.height as f32 * 0.5 + inp.pose.y];
+    painter.rect_filled(inp.monitor_rect, CornerRadius::ZERO, Color32::from_gray(22));
+
+    let gpu_base = if app.gpu.is_some() {
+        app.navigator_gpu
+            .get(&inp.doc.id)
+            .copied()
+            .filter(|p| p.doc_size == [inp.doc.size.width, inp.doc.size.height])
+    } else {
+        None
+    };
+    if let Some(base_params) = gpu_base {
+        let pip_params = crate::gpu_canvas::ViewParams {
+            zoom: pip_zoom,
+            center,
+            rotation: (-inp.pose.rotation).to_radians(),
+            shadow: false,
+            pixel_grid: false,
+            offset: [0.0, 0.0],
+            view_key: egui::Id::unique(("pc-cam-pip", ui.ctx().viewport_id(), inp.idx)).value(),
+            ..base_params
+        };
+        crate::gpu_canvas::GpuCanvas::paint(&painter.with_clip_rect(inp.monitor_rect), inp.monitor_rect, pip_params);
+    } else if let Some(tex) = crate::canvas::navigator_texture(app, ui.ctx(), inp.idx) {
+        let pip_xf = ViewXform {
+            rect: inp.monitor_rect,
+            zoom: pip_zoom,
+            center,
+            flip: false,
+            rotation: -inp.pose.rotation,
+            aspect: 1.0,
+        };
+        super::paint_mapped_image_at(
+            &painter.with_clip_rect(inp.monitor_rect),
+            &pip_xf,
+            tex,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            [0.0, 0.0],
+            [inp.doc.size.width as f32, inp.doc.size.height as f32],
+            Color32::WHITE,
+        );
+    }
+}
+
+fn paint_pip_header_and_handles(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    geom: PipGeometry,
+    cam_name: &str,
+    t: &Tokens,
+) {
+    let hr = geom.header_rect;
+    painter.rect_filled(hr, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, t.field);
+    painter.line_segment([pos2(hr.left(), hr.bottom()), pos2(hr.right(), hr.bottom())], Stroke::new(1.0, t.card_border));
+
+    // Top-left 12x12 NW-SE resize grip.
+    let rr = geom.resize_rect;
+    let resize_resp = ui.interact(rr, ui.make_persistent_id("cam-pip-resize"), egui::Sense::click_and_drag());
+    let grip_col = if resize_resp.hovered() || matches!(app.ui.timeline.camera_pip_drag, Some(CameraPipDrag::Resize { .. })) {
+        t.accent_text
+    } else {
+        t.text_dim
+    };
+    painter.line_segment([pos2(rr.left() + 3.0, rr.top() + 9.0), pos2(rr.left() + 9.0, rr.top() + 3.0)], Stroke::new(1.2, grip_col));
+    painter.line_segment([pos2(rr.left() + 3.0, rr.top() + 5.5), pos2(rr.left() + 5.5, rr.top() + 3.0)], Stroke::new(1.2, grip_col));
+    if resize_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    }
+    if resize_resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(start_pointer) = ui.ctx().input(|i| i.pointer.press_origin()).or_else(|| resize_resp.interact_pointer_pos())
+    {
+        app.ui.timeline.camera_pip_drag = Some(CameraPipDrag::Resize {
+            start_pointer,
+            start_width: app.ui.timeline.camera_pip_width,
+        });
+    }
+
+    // Header right buttons: `View` and `x`.
+    let close_rect = Rect::from_min_size(pos2(hr.right() - 18.0, hr.center().y - 7.5), vec2(15.0, 15.0));
+    let view_rect = Rect::from_min_size(pos2(close_rect.left() - 36.0, hr.center().y - 7.5), vec2(33.0, 15.0));
+
+    let view_resp = ui.interact(view_rect, ui.make_persistent_id("cam-pip-view"), egui::Sense::click());
+    painter.rect_filled(view_rect, CornerRadius::from(2.5), if view_resp.hovered() { t.accent } else { t.accent_soft });
+    painter.rect_stroke(view_rect, CornerRadius::from(2.5), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    painter.text(
+        view_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        tl!("View"),
+        egui::FontId::monospace(8.5),
+        if view_resp.hovered() { t.primary_text } else { t.accent_text },
+    );
+    view_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Look Through Camera from PiP")));
+    if view_resp.on_hover_text(tl!("Switch to Look Through Camera view")).clicked() {
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.camera_edit_on_canvas = false;
+        app.ui.timeline.camera_drag = None;
+        app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_drag_to_frame = false;
+        app.ui.timeline.camera_frame_box_drag = None;
+        app.ui.timeline.camera_pip_drag = None;
+        app.ui.timeline.camera_view_nav = CameraViewWorkspaceNav::default();
+    }
+
+    let close_resp = ui.interact(close_rect, ui.make_persistent_id("cam-pip-close"), egui::Sense::click());
+    let close_tint = if close_resp.hovered() { t.danger } else { t.text_dim };
+    crate::icons::paint(ui, close_rect, "x", 10.0, close_tint);
+    close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Close PiP Camera Monitor")));
+    if close_resp.on_hover_text(tl!("Close PiP Camera Monitor")).clicked() {
+        app.ui.timeline.camera_pip_monitor = false;
+        app.ui.timeline.camera_pip_drag = None;
+    }
+
+    // Draggable header title strip.
+    let drag_rect = Rect::from_min_max(pos2(rr.right() + 2.0, hr.top()), pos2((view_rect.left() - 3.0).max(rr.right() + 12.0), hr.bottom()));
+    let title = format!("CAM MONITOR - {cam_name}");
+    painter
+        .with_clip_rect(drag_rect)
+        .text(pos2(drag_rect.left() + 2.0, drag_rect.center().y), egui::Align2::LEFT_CENTER, title, egui::FontId::monospace(9.0), t.text);
+    let drag_resp = ui.interact(drag_rect, ui.make_persistent_id("cam-pip-drag"), egui::Sense::click_and_drag());
+    if drag_resp.hovered() && app.ui.timeline.camera_pip_drag.is_none() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if drag_resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(start_pointer) = ui.ctx().input(|i| i.pointer.press_origin()).or_else(|| drag_resp.interact_pointer_pos())
+    {
+        app.ui.timeline.camera_pip_drag = Some(CameraPipDrag::Move {
+            start_pointer,
+            start_offset: geom.clamped_offset,
+        });
+    }
+}
+
+/// Paints the floating zero-copy GPU (with CPU fallback) PiP Camera Monitor over a canvas corner.
+pub(crate) fn paint_camera_pip_monitor(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    doc: &Document,
+    idx: usize,
+    canvas_rect: Rect,
+    t: &Tokens,
+) {
+    app.ui.timeline.camera_pip_rect = None;
+    let lens_preview = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| p.lens_preview);
+    if !app.ui.timeline.camera_pip_monitor || app.ui.timeline.camera_view_active || lens_preview {
+        app.ui.timeline.camera_pip_drag = None;
+        return;
+    }
+    let Some(tl) = doc.timeline.as_ref() else {
+        app.ui.timeline.camera_pip_drag = None;
+        return;
+    };
+    let preset_preview = app.ui.timeline.camera_preset_preview.is_some();
+    let default_cam = CameraTrack::default();
+    let cam = if let Some(c) = active_camera_for_preview(doc, tl.current) {
+        c
+    } else if preset_preview {
+        &default_cam
+    } else {
+        app.ui.timeline.camera_pip_drag = None;
+        return;
+    };
+
+    let out_size = cam.output_size(doc.size);
+    let aspect = (out_size.width.max(1) as f32 / out_size.height.max(1) as f32).clamp(0.25, 4.0);
+    update_active_pip_drag(app, ui.ctx(), aspect);
+
+    let Some(geom) = compute_pip_geometry(canvas_rect, out_size, app.ui.timeline.camera_pip_width, app.ui.timeline.camera_pip_offset) else {
+        app.ui.timeline.camera_pip_drag = None;
+        return;
+    };
+    app.ui.timeline.camera_pip_offset = geom.clamped_offset;
+    app.ui.timeline.camera_pip_rect = Some(geom.card_rect);
+
+    let pose = effective_preview_pose(app, cam, tl.current, tl.fps);
+    let border_col = if preset_preview { t.warning } else { t.accent };
+    painter.rect_filled(geom.card_rect, CornerRadius::from(4.0), t.card);
+    let render_inp = PipRenderInput { doc, cam, idx, monitor_rect: geom.monitor_rect, pose };
+    paint_pip_monitor_image(app, ui, painter, &render_inp);
+
+    let mon_clipped = painter.with_clip_rect(geom.monitor_rect);
+    paint_axis_aligned_safe_guides(&mon_clipped, geom.monitor_rect, cam.safe_guides, t);
+    mon_clipped.rect_stroke(geom.monitor_rect, CornerRadius::ZERO, Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
+
+    let (badge_txt, badge_col, badge_w) = if preset_preview {
+        ("PREVIEW", t.warning, 52.0)
+    } else {
+        ("LIVE", t.accent_text, 36.0)
+    };
+    let badge_r = Rect::from_min_size(geom.monitor_rect.min + vec2(4.0, 4.0), vec2(badge_w, 14.0));
+    mon_clipped.rect_filled(badge_r, CornerRadius::from(2.5), t.card.gamma_multiply(0.86));
+    mon_clipped.rect_stroke(badge_r, CornerRadius::from(2.5), Stroke::new(1.0, badge_col), egui::StrokeKind::Inside);
+    mon_clipped.text(badge_r.center(), egui::Align2::CENTER_CENTER, badge_txt, egui::FontId::monospace(8.5), badge_col);
+
+    paint_pip_header_and_handles(app, ui, painter, geom, &cam.name, t);
+    painter.rect_stroke(geom.card_rect, CornerRadius::from(4.0), Stroke::new(1.2, border_col), egui::StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pip_monitor_geometry_clamps_inside_canvas_and_respects_aspect() {
+        let canvas = Rect::from_min_max(pos2(100.0, 50.0), pos2(1100.0, 750.0));
+
+        // 16:9 landscape aspect with extreme offsets in all four directions.
+        let wide = photocraft_geom::Size::new(1920, 1080);
+        for off in [[0.0, 0.0], [-9999.0, -9999.0], [9999.0, 9999.0], [-400.0, 5000.0], [f32::NAN, f32::INFINITY]] {
+            let g = compute_pip_geometry(canvas, wide, 280.0, off).expect("valid 16:9 PiP geometry");
+            assert!(canvas.contains_rect(g.card_rect), "16:9 card escaped canvas for offset {off:?}: {:?}", g.card_rect);
+            let ratio = g.monitor_rect.width() / g.monitor_rect.height();
+            assert!((ratio - (16.0 / 9.0)).abs() < 0.02, "expected 16:9 ratio, got {ratio}");
+        }
+
+        // 9:16 portrait aspect respects vertical clamping and aspect ratio.
+        let tall = photocraft_geom::Size::new(1080, 1920);
+        for off in [[0.0, 0.0], [-5000.0, -5000.0], [5000.0, 5000.0]] {
+            let g = compute_pip_geometry(canvas, tall, 320.0, off).expect("valid 9:16 PiP geometry");
+            assert!(canvas.contains_rect(g.card_rect), "9:16 card escaped canvas for offset {off:?}: {:?}", g.card_rect);
+            let ratio = g.monitor_rect.width() / g.monitor_rect.height();
+            assert!((ratio - (9.0 / 16.0)).abs() < 0.02, "expected 9:16 ratio, got {ratio}");
+        }
+
+        // Too-small canvas returns None cleanly.
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 120.0));
+        assert!(compute_pip_geometry(tiny, wide, 240.0, [0.0, 0.0]).is_none());
     }
 }

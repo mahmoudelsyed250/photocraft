@@ -1830,6 +1830,7 @@ fn paint_primary_overlays(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut
     // otherwise hide where the moving content lines up.
     crate::snap_ui::draw(app, painter, xf);
     crate::canvas::camera_overlay::paint_viewfinder_overlay(app, ui, painter, xf, doc, xf.rect, &crate::theme::Tokens::get(ctx));
+    crate::canvas::camera_overlay::paint_camera_pip_monitor(app, ui, painter, doc, idx, xf.rect, &crate::theme::Tokens::get(ctx));
     crate::canvas::anim_inspect_overlay::paint_motion_guides(app, painter, xf, doc, &crate::theme::Tokens::get(ctx));
     crate::panels::timeline_anim_3b::paint_canvas_pose_bank_drop_preview(ctx, painter, *xf);
 
@@ -1868,6 +1869,10 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
         // The fist set with the pan above stays (#2196).
     } else if !input.lent && app.ui.timeline.camera_edit_on_canvas && !app.ui.timeline.camera_view_active {
         // Camera Edit Mode gizmos manage their own cursor and hide brush outlines.
+    } else if app.ui.timeline.camera_pip_drag.is_some()
+        || response.hover_pos().is_some_and(|p| app.ui.timeline.camera_pip_rect.is_some_and(|r| r.contains(p)))
+    {
+        // Floating PiP Camera Monitor manages its own cursor and hides tool/brush outlines.
     } else if !input.lent
         && let Some(icon) = crate::canvas::anim_inspect_overlay::arc_handle_owns_cursor(app, xf, response)
     {

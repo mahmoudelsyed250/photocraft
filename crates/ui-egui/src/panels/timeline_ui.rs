@@ -66,6 +66,10 @@ fn default_stretch_factor() -> f32 {
     1.5
 }
 
+fn default_pip_width() -> f32 {
+    240.0
+}
+
 fn default_before_on() -> [bool; 10] {
     [true, true, false, false, false, false, false, false, false, false]
 }
@@ -927,6 +931,21 @@ pub struct TimelineUi {
     /// Camera Presets panel UI options, filters, and custom presets.
     #[serde(default)]
     pub camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState,
+    /// Floating GPU Picture-in-Picture Camera Monitor over a corner of the canvas.
+    #[serde(default)]
+    pub camera_pip_monitor: bool,
+    /// Width of the floating PiP Camera Monitor (`150.0..=520.0`).
+    #[serde(default = "default_pip_width")]
+    pub camera_pip_width: f32,
+    /// Offset `[dx, dy]` of the PiP Camera Monitor relative to the bottom-right corner of the canvas.
+    #[serde(default)]
+    pub camera_pip_offset: [f32; 2],
+    /// Last drawn screen rect of the PiP Camera Monitor (blocks canvas strokes and brush cursor).
+    #[serde(skip)]
+    pub camera_pip_rect: Option<Rect>,
+    /// Active drag state for moving or resizing the PiP Camera Monitor.
+    #[serde(skip)]
+    pub(crate) camera_pip_drag: Option<crate::canvas::camera_overlay::CameraPipDrag>,
     /// Stage 3A Animator Coloring Suite UI state (mode, gap closing, area scaling, swatches).
     #[serde(default)]
     pub anim_color: crate::panels::timeline_anim_tools::AnimColorUiState,
@@ -1080,6 +1099,11 @@ impl Default for TimelineUi {
             camera_frame_box_drag: None,
             camera_preset_preview: None,
             camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState::default(),
+            camera_pip_monitor: false,
+            camera_pip_width: default_pip_width(),
+            camera_pip_offset: [0.0, 0.0],
+            camera_pip_rect: None,
+            camera_pip_drag: None,
             anim_color: crate::panels::timeline_anim_tools::AnimColorUiState::default(),
             guides: crate::panels::timeline_anim_tools::AnimGuidesUiState::default(),
             anim_3b: crate::panels::timeline_anim_3b::Anim3bUiState::default(),
@@ -1998,6 +2022,7 @@ struct CameraModeFlags {
     discard_free_preview: bool,
     set_ghost_frames: Option<bool>,
     set_drag_to_frame: Option<bool>,
+    set_pip_monitor: Option<bool>,
     copy_pose: Option<photocraft_doc::CameraPose>,
     set_stretch_factor: Option<f32>,
 }
@@ -2043,6 +2068,9 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
     }
     if let Some(ghosts) = flags.set_ghost_frames {
         app.ui.timeline.camera_ghost_frames = ghosts;
+    }
+    if let Some(pip) = flags.set_pip_monitor {
+        app.ui.timeline.camera_pip_monitor = pip;
     }
     if let Some(pose) = flags.copy_pose {
         app.ui.timeline.camera_pose_clipboard = Some(pose);
@@ -2105,6 +2133,7 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
             discard_free_preview: res.discard_free_preview,
             set_ghost_frames: res.set_ghost_frames,
             set_drag_to_frame: res.set_drag_to_frame,
+            set_pip_monitor: res.set_pip_monitor,
             copy_pose: res.copy_pose,
             set_stretch_factor: res.set_stretch_factor,
         },
@@ -2307,6 +2336,7 @@ fn build_camera_dropdown_state<'a>(
         pose_clipboard: app.ui.timeline.camera_pose_clipboard,
         ghost_frames: app.ui.timeline.camera_ghost_frames,
         drag_to_frame: app.ui.timeline.camera_drag_to_frame,
+        pip_monitor: app.ui.timeline.camera_pip_monitor,
         stretch_factor: app.ui.timeline.camera_stretch_factor,
     }
 }
@@ -4347,6 +4377,7 @@ struct TimelineFrameCollect {
     discard_camera_free_preview: bool,
     set_camera_ghost_frames: Option<bool>,
     set_camera_drag_to_frame: Option<bool>,
+    set_camera_pip_monitor: Option<bool>,
     copy_camera_pose: Option<photocraft_doc::CameraPose>,
     set_camera_stretch_factor: Option<f32>,
     camera_fit_range: Option<(usize, usize)>,
@@ -4452,6 +4483,9 @@ impl TimelineFrameCollect {
         }
         if c.set_drag_to_frame.is_some() {
             self.set_camera_drag_to_frame = c.set_drag_to_frame;
+        }
+        if c.set_pip_monitor.is_some() {
+            self.set_camera_pip_monitor = c.set_pip_monitor;
         }
         if c.copy_pose.is_some() {
             self.copy_camera_pose = c.copy_pose;
@@ -5961,6 +5995,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
             discard_free_preview: c.discard_camera_free_preview,
             set_ghost_frames: c.set_camera_ghost_frames,
             set_drag_to_frame: c.set_camera_drag_to_frame,
+            set_pip_monitor: c.set_camera_pip_monitor,
             copy_pose: c.copy_camera_pose,
             set_stretch_factor: c.set_camera_stretch_factor,
         },
@@ -6372,6 +6407,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_free_preview = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
+    tl_ui.camera_pip_drag = None;
     tl_ui.camera_graph.key_drag = None;
     tl_ui.camera_graph.bezier_drag = None;
     tl_ui.camera_graph.box_select = None;

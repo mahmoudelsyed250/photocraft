@@ -196,6 +196,10 @@ fn default_playhead_len() -> u32 {
     24
 }
 
+fn default_card_scale() -> f32 {
+    1.0
+}
+
 fn default_custom_from() -> u32 {
     1
 }
@@ -283,6 +287,10 @@ pub struct CameraPresetsUiState {
     pub options: PresetBuildOptions,
     pub instant_apply: bool,
     pub lens_preview: bool,
+    #[serde(default = "default_card_scale")]
+    pub card_scale: f32,
+    #[serde(default = "default_true")]
+    pub beats_only: bool,
     #[serde(skip)]
     pub selected_preset: Option<PresetSelectionId>,
     #[serde(skip)]
@@ -311,6 +319,8 @@ impl Default for CameraPresetsUiState {
             options: PresetBuildOptions::default(),
             instant_apply: false,
             lens_preview: false,
+            card_scale: default_card_scale(),
+            beats_only: true,
             selected_preset: None,
             save_name: String::new(),
             custom_presets: Vec::new(),
@@ -498,189 +508,366 @@ fn builtin_framing_target(id: &str, strength: f32) -> (bool, f32, f32, f32, f32)
     }
 }
 
-fn builtin_pan_tilt_samples(id: &str) -> Option<Vec<RelSample>> {
-    let whip = CameraInterp::Bezier { cp1: [0.85, 0.0], cp2: [0.15, 1.0] };
-    let v = match id {
-        "pan.right" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.22, 0.0, 1.0, 0.0, CameraInterp::Linear)],
-        "pan.left" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, -0.22, 0.0, 1.0, 0.0, CameraInterp::Linear)],
-        "tilt.up" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, -0.22, 1.0, 0.0, CameraInterp::Linear)],
-        "tilt.down" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, 0.22, 1.0, 0.0, CameraInterp::Linear)],
-        "slider.right" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.16, 0.0, 1.0, 0.0, CameraInterp::Linear)],
-        "slider.left" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, -0.16, 0.0, 1.0, 0.0, CameraInterp::Linear)],
-        "pedestal.up" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, -0.16, 1.0, 0.0, CameraInterp::Linear)],
-        "pedestal.down" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.16, 1.0, 0.0, CameraInterp::Linear)],
-        "whip.right" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, whip), RelSample::new(1.0, 0.42, 0.0, 1.0, 0.0, CameraInterp::Linear)],
-        "whip.left" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, whip), RelSample::new(1.0, -0.42, 0.0, 1.0, 0.0, CameraInterp::Linear)],
-        "swish.right" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, whip),
-            RelSample::new(0.82, 0.39, 0.015, 1.0, 2.5, CameraInterp::EaseOut),
-            RelSample::new(1.0, 0.36, 0.0, 1.0, 0.0, CameraInterp::Linear),
-        ],
-        "swish.left" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, whip),
-            RelSample::new(0.82, -0.39, 0.015, 1.0, -2.5, CameraInterp::EaseOut),
-            RelSample::new(1.0, -0.36, 0.0, 1.0, 0.0, CameraInterp::Linear),
-        ],
+const WHIP_INTERP: CameraInterp = CameraInterp::Bezier { cp1: [0.85, 0.0], cp2: [0.15, 1.0] };
+const CRASH_INTERP: CameraInterp = CameraInterp::Bezier { cp1: [0.8, 0.0], cp2: [0.2, 1.0] };
+
+fn builtin_pan_tilt_static(id: &str) -> Option<&'static [RelSample]> {
+    static PAN_R: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.22, 0.0, 1.0, 0.0, CameraInterp::Linear)];
+    static PAN_L: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, -0.22, 0.0, 1.0, 0.0, CameraInterp::Linear)];
+    static TILT_U: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, -0.22, 1.0, 0.0, CameraInterp::Linear)];
+    static TILT_D: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, 0.22, 1.0, 0.0, CameraInterp::Linear)];
+    static SLIDER_R: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.16, 0.0, 1.0, 0.0, CameraInterp::Linear)];
+    static SLIDER_L: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, -0.16, 0.0, 1.0, 0.0, CameraInterp::Linear)];
+    static PED_U: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, -0.16, 1.0, 0.0, CameraInterp::Linear)];
+    static PED_D: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.16, 1.0, 0.0, CameraInterp::Linear)];
+    static WHIP_R: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, WHIP_INTERP), RelSample::new(1.0, 0.42, 0.0, 1.0, 0.0, CameraInterp::Linear)];
+    static WHIP_L: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, WHIP_INTERP), RelSample::new(1.0, -0.42, 0.0, 1.0, 0.0, CameraInterp::Linear)];
+    static SWISH_R: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, WHIP_INTERP),
+        RelSample::new(0.82, 0.39, 0.015, 1.0, 2.5, CameraInterp::EaseOut),
+        RelSample::new(1.0, 0.36, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    static SWISH_L: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, WHIP_INTERP),
+        RelSample::new(0.82, -0.39, 0.015, 1.0, -2.5, CameraInterp::EaseOut),
+        RelSample::new(1.0, -0.36, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    let s = match id {
+        "pan.right" => PAN_R,
+        "pan.left" => PAN_L,
+        "tilt.up" => TILT_U,
+        "tilt.down" => TILT_D,
+        "slider.right" => SLIDER_R,
+        "slider.left" => SLIDER_L,
+        "pedestal.up" => PED_U,
+        "pedestal.down" => PED_D,
+        "whip.right" => WHIP_R,
+        "whip.left" => WHIP_L,
+        "swish.right" => SWISH_R,
+        "swish.left" => SWISH_L,
         _ => return None,
     };
-    Some(v)
+    Some(s)
 }
 
-fn builtin_zoom_samples(id: &str) -> Option<Vec<RelSample>> {
-    let crash = CameraInterp::Bezier { cp1: [0.8, 0.0], cp2: [0.2, 1.0] };
-    let v = match id {
-        "zoom.slow_in" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, 0.0, 1.25, 0.0, CameraInterp::Linear)],
-        "zoom.slow_out" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, 0.0, 0.80, 0.0, CameraInterp::Linear)],
-        "zoom.fast_in" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut), RelSample::new(1.0, 0.0, 0.0, 1.85, 0.0, CameraInterp::Linear)],
-        "zoom.fast_out" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut), RelSample::new(1.0, 0.0, 0.0, 0.58, 0.0, CameraInterp::Linear)],
-        "zoom.crash_in" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, crash),
-            RelSample::new(0.85, 0.0, 0.0, 2.58, 0.0, CameraInterp::EaseOut),
-            RelSample::new(1.0, 0.0, 0.0, 2.50, 0.0, CameraInterp::Linear),
-        ],
-        "zoom.crash_out" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, crash),
-            RelSample::new(0.85, 0.0, 0.0, 0.43, 0.0, CameraInterp::EaseOut),
-            RelSample::new(1.0, 0.0, 0.0, 0.45, 0.0, CameraInterp::Linear),
-        ],
-        "zoom.dolly_in" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.0, 1.45, 0.0, CameraInterp::Linear)],
-        "zoom.dolly_out" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.0, 0.70, 0.0, CameraInterp::Linear)],
-        "zoom.infinite_in" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn), RelSample::new(1.0, 0.0, 0.0, 3.20, 0.0, CameraInterp::Linear)],
-        "zoom.earth_out" => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn), RelSample::new(1.0, 0.0, 0.0, 0.32, 0.0, CameraInterp::Linear)],
+fn builtin_zoom_static(id: &str) -> Option<&'static [RelSample]> {
+    static SLOW_IN: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, 0.0, 1.25, 0.0, CameraInterp::Linear)];
+    static SLOW_OUT: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut), RelSample::new(1.0, 0.0, 0.0, 0.80, 0.0, CameraInterp::Linear)];
+    static FAST_IN: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut), RelSample::new(1.0, 0.0, 0.0, 1.85, 0.0, CameraInterp::Linear)];
+    static FAST_OUT: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut), RelSample::new(1.0, 0.0, 0.0, 0.58, 0.0, CameraInterp::Linear)];
+    static CRASH_IN: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CRASH_INTERP),
+        RelSample::new(0.85, 0.0, 0.0, 2.58, 0.0, CameraInterp::EaseOut),
+        RelSample::new(1.0, 0.0, 0.0, 2.50, 0.0, CameraInterp::Linear),
+    ];
+    static CRASH_OUT: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CRASH_INTERP),
+        RelSample::new(0.85, 0.0, 0.0, 0.43, 0.0, CameraInterp::EaseOut),
+        RelSample::new(1.0, 0.0, 0.0, 0.45, 0.0, CameraInterp::Linear),
+    ];
+    static DOLLY_IN: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.0, 1.45, 0.0, CameraInterp::Linear)];
+    static DOLLY_OUT: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.0, 0.70, 0.0, CameraInterp::Linear)];
+    static INF_IN: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn), RelSample::new(1.0, 0.0, 0.0, 3.20, 0.0, CameraInterp::Linear)];
+    static EARTH_OUT: &[RelSample] = &[RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn), RelSample::new(1.0, 0.0, 0.0, 0.32, 0.0, CameraInterp::Linear)];
+    let s = match id {
+        "zoom.slow_in" => SLOW_IN,
+        "zoom.slow_out" => SLOW_OUT,
+        "zoom.fast_in" => FAST_IN,
+        "zoom.fast_out" => FAST_OUT,
+        "zoom.crash_in" => CRASH_IN,
+        "zoom.crash_out" => CRASH_OUT,
+        "zoom.dolly_in" => DOLLY_IN,
+        "zoom.dolly_out" => DOLLY_OUT,
+        "zoom.infinite_in" => INF_IN,
+        "zoom.earth_out" => EARTH_OUT,
         _ => return None,
     };
-    Some(v)
+    Some(s)
+}
+
+fn orbit_sample_at(dir: f32, t: f32) -> RelSample {
+    let ang = dir * t * TAU;
+    let dx = (ang.cos() - 1.0) * 0.09;
+    let dy = ang.sin() * 0.09;
+    let rot = ang.sin() * 3.0;
+    let zoom = 1.0 + 0.12 * (t * std::f32::consts::PI).sin();
+    RelSample::new(t, dx, dy, zoom, rot, CameraInterp::EaseInOut)
 }
 
 fn orbit_samples(dir: f32) -> Vec<RelSample> {
     let steps = 8usize;
-    let mut out = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let ang = dir * t * TAU;
-        let dx = (ang.cos() - 1.0) * 0.09;
-        let dy = ang.sin() * 0.09;
-        let rot = ang.sin() * 3.0;
-        let zoom = 1.0 + 0.12 * (t * std::f32::consts::PI).sin();
-        out.push(RelSample::new(t, dx, dy, zoom, rot, CameraInterp::EaseInOut));
-    }
-    out
+    (0..=steps).map(|i| orbit_sample_at(dir, i as f32 / steps as f32)).collect()
 }
 
-fn builtin_moves_samples(id: &str) -> Option<Vec<RelSample>> {
-    let v = match id {
-        "move.ken_burns" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
-            RelSample::new(1.0, 0.08, -0.05, 1.22, 0.0, CameraInterp::Linear),
-        ],
-        "move.crane_up" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, -0.22, 0.82, 0.0, CameraInterp::Linear),
-        ],
-        "move.crane_down" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.22, 1.22, 0.0, CameraInterp::Linear),
-        ],
-        "move.arc_right" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(0.5, 0.12, 0.06, 1.08, 4.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.24, 0.0, 1.0, 0.0, CameraInterp::Linear),
-        ],
-        "move.arc_left" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(0.5, -0.12, 0.06, 1.08, -4.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, -0.24, 0.0, 1.0, 0.0, CameraInterp::Linear),
-        ],
-        "move.orbit_cw" => orbit_samples(1.0),
-        "move.orbit_ccw" => orbit_samples(-1.0),
-        "move.barrel_cw" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.0, 1.0, 360.0, CameraInterp::Linear),
-        ],
-        "move.barrel_ccw" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.0, 1.0, -360.0, CameraInterp::Linear),
-        ],
-        "move.dramatic_tilt" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut),
-            RelSample::new(1.0, 0.0, -0.04, 1.55, 10.0, CameraInterp::Linear),
-        ],
-        "move.speed_ramp" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn),
-            RelSample::new(0.40, 0.02, -0.01, 1.10, 0.0, CameraInterp::Bezier { cp1: [0.85, 0.0], cp2: [0.15, 1.0] }),
-            RelSample::new(0.70, 0.06, -0.02, 1.80, 0.0, CameraInterp::EaseOut),
-            RelSample::new(1.0, 0.08, -0.02, 1.95, 0.0, CameraInterp::Linear),
-        ],
+fn builtin_moves_static(id: &str) -> Option<&'static [RelSample]> {
+    static KEN_BURNS: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
+        RelSample::new(1.0, 0.08, -0.05, 1.22, 0.0, CameraInterp::Linear),
+    ];
+    static CRANE_UP: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, -0.22, 0.82, 0.0, CameraInterp::Linear),
+    ];
+    static CRANE_DOWN: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.22, 1.22, 0.0, CameraInterp::Linear),
+    ];
+    static ARC_R: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(0.5, 0.12, 0.06, 1.08, 4.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.24, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    static ARC_L: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(0.5, -0.12, 0.06, 1.08, -4.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, -0.24, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    static BARREL_CW: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.0, 360.0, CameraInterp::Linear),
+    ];
+    static BARREL_CCW: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.0, -360.0, CameraInterp::Linear),
+    ];
+    static DRAMATIC_TILT: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut),
+        RelSample::new(1.0, 0.0, -0.04, 1.55, 10.0, CameraInterp::Linear),
+    ];
+    static SPEED_RAMP: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn),
+        RelSample::new(0.40, 0.02, -0.01, 1.10, 0.0, WHIP_INTERP),
+        RelSample::new(0.70, 0.06, -0.02, 1.80, 0.0, CameraInterp::EaseOut),
+        RelSample::new(1.0, 0.08, -0.02, 1.95, 0.0, CameraInterp::Linear),
+    ];
+    let s = match id {
+        "move.ken_burns" => KEN_BURNS,
+        "move.crane_up" => CRANE_UP,
+        "move.crane_down" => CRANE_DOWN,
+        "move.arc_right" => ARC_R,
+        "move.arc_left" => ARC_L,
+        "move.barrel_cw" => BARREL_CW,
+        "move.barrel_ccw" => BARREL_CCW,
+        "move.dramatic_tilt" => DRAMATIC_TILT,
+        "move.speed_ramp" => SPEED_RAMP,
         _ => return None,
     };
-    Some(v)
+    Some(s)
+}
+
+fn handheld_sample_at(t: f32) -> RelSample {
+    let env = (t * std::f32::consts::PI).sin();
+    let dx = (t * 17.3).sin() * 0.022 * env + (t * 7.1).cos() * 0.012 * env;
+    let dy = (t * 13.7 + 0.8).cos() * 0.018 * env + (t * 5.3).sin() * 0.010 * env;
+    let rot = (t * 11.2 + 0.4).sin() * 1.8 * env;
+    let zoom = 1.0 + 0.02 * (t * 9.0).sin() * env;
+    RelSample::new(t, dx, dy, zoom, rot, CameraInterp::EaseInOut)
 }
 
 fn handheld_organic_samples() -> Vec<RelSample> {
     let steps = 8usize;
-    let mut out = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let env = (t * std::f32::consts::PI).sin();
-        let dx = (t * 17.3).sin() * 0.022 * env + (t * 7.1).cos() * 0.012 * env;
-        let dy = (t * 13.7 + 0.8).cos() * 0.018 * env + (t * 5.3).sin() * 0.010 * env;
-        let rot = (t * 11.2 + 0.4).sin() * 1.8 * env;
-        let zoom = 1.0 + 0.02 * (t * 9.0).sin() * env;
-        out.push(RelSample::new(t, dx, dy, zoom, rot, CameraInterp::EaseInOut));
-    }
-    out
+    (0..=steps).map(|i| handheld_sample_at(i as f32 / steps as f32)).collect()
 }
 
-fn builtin_action_samples(id: &str) -> Vec<RelSample> {
+fn builtin_action_static(id: &str) -> Option<&'static [RelSample]> {
+    static STEADICAM: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(0.33, 0.06, -0.025, 1.04, 1.5, CameraInterp::EaseInOut),
+        RelSample::new(0.67, 0.12, 0.020, 1.06, -1.5, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.18, 0.0, 1.08, 0.0, CameraInterp::Linear),
+    ];
+    static BREATHING: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(0.5, 0.0, -0.025, 1.04, 0.4, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    static SNORRICAM: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.75, -3.5, CameraInterp::EaseInOut),
+        RelSample::new(0.33, 0.015, -0.015, 1.78, 3.5, CameraInterp::EaseInOut),
+        RelSample::new(0.67, -0.015, 0.012, 1.76, -2.8, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.75, 0.0, CameraInterp::Linear),
+    ];
+    static CHASE: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(0.25, 0.07, -0.03, 1.12, 3.0, CameraInterp::EaseInOut),
+        RelSample::new(0.50, 0.14, 0.02, 1.18, 1.5, CameraInterp::EaseInOut),
+        RelSample::new(0.75, 0.21, -0.025, 1.22, 3.2, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.28, 0.0, 1.25, 0.0, CameraInterp::Linear),
+    ];
+    static FPV_DIVE: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn),
+        RelSample::new(0.45, 0.08, 0.08, 1.38, -14.0, CameraInterp::EaseOut),
+        RelSample::new(0.80, 0.02, 0.18, 1.82, 8.0, CameraInterp::EaseOut),
+        RelSample::new(1.0, 0.0, 0.20, 1.90, 0.0, CameraInterp::Linear),
+    ];
+    static PUNCH_RETURN: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut),
+        RelSample::new(0.32, 0.0, 0.0, 1.65, 0.0, CameraInterp::Hold),
+        RelSample::new(0.52, 0.0, 0.0, 1.65, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    static IMPACT_HIT: &[RelSample] = &[
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut),
+        RelSample::new(0.18, 0.0, 0.0, 1.35, -2.5, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.12, 0.0, CameraInterp::Linear),
+    ];
+    static QUICK_HOLD_CUT: &[RelSample] = &[
+        RelSample::new(0.0, 0.06, -0.02, 1.45, 0.0, CameraInterp::Hold),
+        RelSample::new(0.50, -0.05, 0.02, 1.90, -4.0, CameraInterp::Hold),
+        RelSample::new(1.0, 0.0, 0.0, 1.25, 0.0, CameraInterp::Linear),
+    ];
+    let s = match id {
+        "action.steadicam" => STEADICAM,
+        "action.breathing" => BREATHING,
+        "action.snorricam" => SNORRICAM,
+        "action.chase" => CHASE,
+        "action.fpv_dive" => FPV_DIVE,
+        "action.punch_return" => PUNCH_RETURN,
+        "action.impact_hit" => IMPACT_HIT,
+        "action.quick_hold_cut" => QUICK_HOLD_CUT,
+        _ => return None,
+    };
+    Some(s)
+}
+
+fn builtin_motion_samples(id: &str) -> Vec<RelSample> {
+    if let Some(s) = builtin_pan_tilt_static(id)
+        .or_else(|| builtin_zoom_static(id))
+        .or_else(|| builtin_moves_static(id))
+        .or_else(|| builtin_action_static(id))
+    {
+        return s.to_vec();
+    }
     match id {
-        "action.steadicam" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(0.33, 0.06, -0.025, 1.04, 1.5, CameraInterp::EaseInOut),
-            RelSample::new(0.67, 0.12, 0.020, 1.06, -1.5, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.18, 0.0, 1.08, 0.0, CameraInterp::Linear),
-        ],
+        "move.orbit_cw" => orbit_samples(1.0),
+        "move.orbit_ccw" => orbit_samples(-1.0),
         "action.handheld" => handheld_organic_samples(),
-        "action.breathing" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(0.5, 0.0, -0.025, 1.04, 0.4, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
-        ],
-        "action.snorricam" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.75, -3.5, CameraInterp::EaseInOut),
-            RelSample::new(0.33, 0.015, -0.015, 1.78, 3.5, CameraInterp::EaseInOut),
-            RelSample::new(0.67, -0.015, 0.012, 1.76, -2.8, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.0, 1.75, 0.0, CameraInterp::Linear),
-        ],
-        "action.chase" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(0.25, 0.07, -0.03, 1.12, 3.0, CameraInterp::EaseInOut),
-            RelSample::new(0.50, 0.14, 0.02, 1.18, 1.5, CameraInterp::EaseInOut),
-            RelSample::new(0.75, 0.21, -0.025, 1.22, 3.2, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.28, 0.0, 1.25, 0.0, CameraInterp::Linear),
-        ],
-        "action.fpv_dive" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn),
-            RelSample::new(0.45, 0.08, 0.08, 1.38, -14.0, CameraInterp::EaseOut),
-            RelSample::new(0.80, 0.02, 0.18, 1.82, 8.0, CameraInterp::EaseOut),
-            RelSample::new(1.0, 0.0, 0.20, 1.90, 0.0, CameraInterp::Linear),
-        ],
-        "action.punch_return" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut),
-            RelSample::new(0.32, 0.0, 0.0, 1.65, 0.0, CameraInterp::Hold),
-            RelSample::new(0.52, 0.0, 0.0, 1.65, 0.0, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
-        ],
-        "action.impact_hit" => vec![
-            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseOut),
-            RelSample::new(0.18, 0.0, 0.0, 1.35, -2.5, CameraInterp::EaseInOut),
-            RelSample::new(1.0, 0.0, 0.0, 1.12, 0.0, CameraInterp::Linear),
-        ],
-        "action.quick_hold_cut" => vec![
-            RelSample::new(0.0, 0.06, -0.02, 1.45, 0.0, CameraInterp::Hold),
-            RelSample::new(0.50, -0.05, 0.02, 1.90, -4.0, CameraInterp::Hold),
-            RelSample::new(1.0, 0.0, 0.0, 1.25, 0.0, CameraInterp::Linear),
-        ],
         _ => vec![RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear), RelSample::new(1.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear)],
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MiniPreviewPose {
+    dx: f32,
+    dy: f32,
+    zoom: f32,
+    rot_deg: f32,
+}
+
+fn ease_mini(interp: CameraInterp, u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    match interp {
+        CameraInterp::Hold => 0.0,
+        CameraInterp::Linear => u,
+        CameraInterp::EaseIn => u * u,
+        CameraInterp::EaseOut => 1.0 - (1.0 - u) * (1.0 - u),
+        CameraInterp::EaseInOut | CameraInterp::Bezier { .. } => u * u * (3.0 - 2.0 * u),
+    }
+}
+
+fn eval_rel_slice_at(samples: &[RelSample], t: f32) -> MiniPreviewPose {
+    let t = t.clamp(0.0, 1.0);
+    let Some(first) = samples.first() else {
+        return MiniPreviewPose { dx: 0.0, dy: 0.0, zoom: 1.0, rot_deg: 0.0 };
+    };
+    if samples.len() == 1 || t <= first.t {
+        return MiniPreviewPose { dx: first.dx_frac, dy: first.dy_frac, zoom: first.zoom_mul, rot_deg: first.drot };
+    }
+    for win in samples.windows(2) {
+        let [a, b] = [win[0], win[1]];
+        if t <= b.t {
+            let span = (b.t - a.t).max(1e-5);
+            let e = ease_mini(a.interp, (t - a.t) / span);
+            let z0 = a.zoom_mul.max(0.2);
+            let z1 = b.zoom_mul.max(0.2);
+            return MiniPreviewPose {
+                dx: a.dx_frac + (b.dx_frac - a.dx_frac) * e,
+                dy: a.dy_frac + (b.dy_frac - a.dy_frac) * e,
+                zoom: (z0.ln() + (z1.ln() - z0.ln()) * e).exp(),
+                rot_deg: a.drot + (b.drot - a.drot) * e,
+            };
+        }
+    }
+    let last = samples[samples.len() - 1];
+    MiniPreviewPose { dx: last.dx_frac, dy: last.dy_frac, zoom: last.zoom_mul, rot_deg: last.drot }
+}
+
+fn eval_custom_mini_pose(custom: &CustomCameraPreset, t: f32) -> MiniPreviewPose {
+    let t = t.clamp(0.0, 1.0);
+    let Some(first) = custom.keys.first() else {
+        return MiniPreviewPose { dx: 0.0, dy: 0.0, zoom: 1.0, rot_deg: 0.0 };
+    };
+    let max_d = custom.keys.iter().fold(240.0_f32, |acc, k| acc.max(k.dx.abs()).max(k.dy.abs()));
+    let norm = 0.24 / max_d.max(1.0);
+    if custom.keys.len() == 1 || t <= first.t {
+        return MiniPreviewPose {
+            dx: first.dx * norm,
+            dy: first.dy * norm,
+            zoom: first.zoom_ratio.clamp(0.35, 3.0),
+            rot_deg: first.drot.clamp(-180.0, 180.0),
+        };
+    }
+    for win in custom.keys.windows(2) {
+        let (a, b) = (&win[0], &win[1]);
+        if t <= b.t {
+            let span = (b.t - a.t).max(1e-5);
+            let e = ease_mini(a.interp, (t - a.t) / span);
+            let z0 = a.zoom_ratio.clamp(0.35, 3.0);
+            let z1 = b.zoom_ratio.clamp(0.35, 3.0);
+            return MiniPreviewPose {
+                dx: (a.dx + (b.dx - a.dx) * e) * norm,
+                dy: (a.dy + (b.dy - a.dy) * e) * norm,
+                zoom: (z0.ln() + (z1.ln() - z0.ln()) * e).exp(),
+                rot_deg: (a.drot + (b.drot - a.drot) * e).clamp(-180.0, 180.0),
+            };
+        }
+    }
+    let last = &custom.keys[custom.keys.len() - 1];
+    MiniPreviewPose {
+        dx: last.dx * norm,
+        dy: last.dy * norm,
+        zoom: last.zoom_ratio.clamp(0.35, 3.0),
+        rot_deg: last.drot.clamp(-180.0, 180.0),
+    }
+}
+
+/// Evaluates a lightweight normalized motion pose at `t` in `0.0..=1.0` without allocating a `CameraTrack`.
+fn preset_mini_preview_pose(id: &PresetSelectionId, custom: Option<&CustomCameraPreset>, t: f32) -> MiniPreviewPose {
+    let t = t.clamp(0.0, 1.0);
+    match id {
+        PresetSelectionId::Custom(_) => custom.map_or(
+            MiniPreviewPose { dx: 0.0, dy: 0.0, zoom: 1.0, rot_deg: 0.0 },
+            |cp| eval_custom_mini_pose(cp, t),
+        ),
+        PresetSelectionId::BuiltIn(bid) => {
+            if bid.starts_with("framing.") {
+                let (is_reset, dx_f, dy_f, zm, drot) = builtin_framing_target(bid, 1.0);
+                if is_reset {
+                    let s = 1.0 - t;
+                    return MiniPreviewPose { dx: 0.08 * s, dy: -0.05 * s, zoom: 1.0 + 0.35 * s, rot_deg: 8.0 * s };
+                }
+                return MiniPreviewPose {
+                    dx: dx_f * t,
+                    dy: dy_f * t,
+                    zoom: (zm.max(0.25).ln() * t).exp(),
+                    rot_deg: drot * t,
+                };
+            }
+            if let Some(samples) = builtin_pan_tilt_static(bid)
+                .or_else(|| builtin_zoom_static(bid))
+                .or_else(|| builtin_moves_static(bid))
+                .or_else(|| builtin_action_static(bid))
+            {
+                return eval_rel_slice_at(samples, t);
+            }
+            let s = match bid.as_str() {
+                "move.orbit_cw" => orbit_sample_at(1.0, t),
+                "move.orbit_ccw" => orbit_sample_at(-1.0, t),
+                "action.handheld" => handheld_sample_at(t),
+                _ => RelSample::new(t, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
+            };
+            MiniPreviewPose { dx: s.dx_frac, dy: s.dy_frac, zoom: s.zoom_mul, rot_deg: s.drot }
+        }
     }
 }
 
@@ -894,10 +1081,7 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
         let keys = build_framing_keys(preset_id, ctx.start_frame, ctx.end_frame, origin, doc_w, doc_h, opts);
         return BuiltPresetResult { keys, impact_shake: None };
     }
-    let mut samples = builtin_pan_tilt_samples(preset_id)
-        .or_else(|| builtin_zoom_samples(preset_id))
-        .or_else(|| builtin_moves_samples(preset_id))
-        .unwrap_or_else(|| builtin_action_samples(preset_id));
+    let mut samples = builtin_motion_samples(preset_id);
     if opts.ending == PresetEndingMode::Return {
         samples = mirror_for_return(samples);
     }
@@ -1244,14 +1428,114 @@ pub(crate) fn save_clip_preset_for_range(
     save_custom_presets_disk(&ui_state.custom_presets);
 }
 
+const MAX_SYNC_BEAT_KEYS: usize = 2_000;
+const CARD_SCALE_MIN: f32 = 0.7;
+const CARD_SCALE_MAX: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PresetGridLayout {
+    cols: usize,
+    card_w: f32,
+    card_h: f32,
+}
+
+fn compute_preset_grid_layout(avail_w: f32, card_scale: f32) -> PresetGridLayout {
+    let scale = if card_scale.is_finite() { card_scale.clamp(CARD_SCALE_MIN, CARD_SCALE_MAX) } else { 1.0 };
+    let gap = 4.0_f32;
+    let scroll_w = (avail_w.max(120.0) - 10.0).max(100.0);
+    let card_h = (56.0 * scale).clamp(36.0, 112.0);
+    let min_card_w = (128.0 * scale).clamp(96.0, 240.0);
+    let cols = ((scroll_w + gap) / (min_card_w + gap)).floor().clamp(1.0, 4.0) as usize;
+    let card_w = ((scroll_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(96.0);
+    PresetGridLayout { cols, card_w, card_h }
+}
+
+fn collect_beat_frames_in_range(doc: &Document, start_frame: u32, end_frame: u32, beats_only: bool) -> Vec<u32> {
+    let Some(audio) = doc.audio.as_ref() else {
+        return Vec::new();
+    };
+    let mut frames: Vec<u32> = audio
+        .markers
+        .iter()
+        .filter(|m| !beats_only || m.kind == photocraft_doc::AudioMarkerKind::Beat)
+        .filter_map(|m| u32::try_from(m.frame).ok())
+        .filter(|&f| (start_frame..=end_frame).contains(&f))
+        .collect();
+    frames.sort_unstable();
+    frames.dedup();
+    frames
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BeatSyncOptions {
+    playhead_len: u32,
+    beats_only: bool,
+}
+
+fn build_sync_to_beats_preset(
+    sel: &PresetSelectionId,
+    custom_presets: &[CustomCameraPreset],
+    doc: &Document,
+    bctx: PresetBuildCtx,
+    opts: &PresetBuildOptions,
+    sync: BeatSyncOptions,
+) -> Option<BuiltPresetResult> {
+    let beat_frames = collect_beat_frames_in_range(doc, bctx.start_frame, bctx.end_frame, sync.beats_only);
+    if beat_frames.is_empty() {
+        return None;
+    }
+    let default_cam = CameraTrack::default();
+    let track = crate::canvas::camera_overlay::active_camera_for_edit(doc).unwrap_or(&default_cam);
+    let max_len = sync.playhead_len.clamp(1, 10_000);
+    let mut all_keys: Vec<CameraKey> = Vec::new();
+    let mut first_shake: Option<ImpactShake> = None;
+
+    for (i, &bf) in beat_frames.iter().enumerate() {
+        if all_keys.len() >= MAX_SYNC_BEAT_KEYS {
+            break;
+        }
+        let next_limit = beat_frames
+            .get(i + 1)
+            .map_or(bctx.end_frame, |&nf| nf.saturating_sub(1))
+            .min(bctx.end_frame);
+        let gap_len = next_limit.saturating_sub(bf).saturating_add(1);
+        let win_len = max_len.min(gap_len).max(1);
+        let beat_end = bf.saturating_add(win_len.saturating_sub(1)).min(next_limit);
+        let win_ctx = PresetBuildCtx {
+            start_frame: bf,
+            end_frame: beat_end,
+            current_start_pose: track.eval_base_at(bf as usize, bctx.fps),
+            ..bctx
+        };
+        let (built, _) = build_for_selection(sel, custom_presets, win_ctx, opts)?;
+        if first_shake.is_none() && built.impact_shake.is_some() {
+            first_shake = built.impact_shake;
+        }
+        for k in built.keys {
+            if let Some(last) = all_keys.last_mut().filter(|prev| prev.frame == k.frame) {
+                *last = k;
+            } else if all_keys.len() < MAX_SYNC_BEAT_KEYS {
+                all_keys.push(k);
+            }
+        }
+    }
+    if all_keys.is_empty() {
+        return None;
+    }
+    Some(BuiltPresetResult { keys: all_keys, impact_shake: first_shake })
+}
+
 #[derive(Default)]
 struct PresetPanelCollect {
     apply_target: Option<PresetSelectionId>,
+    sync_beats_target: Option<PresetSelectionId>,
     select_target: Option<PresetSelectionId>,
     hovered_target: Option<PresetSelectionId>,
     stop_preview: bool,
     save_custom: bool,
     delete_custom_id: Option<u64>,
+    toggle_pip: bool,
+    set_card_scale: Option<f32>,
 }
 
 fn draw_range_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, duration: u32) {
@@ -1413,7 +1697,50 @@ fn draw_search_and_categories(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut Came
     });
 }
 
-fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiState, preview_active: bool, out: &mut PresetPanelCollect) {
+#[derive(Clone, Copy)]
+struct ActionBarState {
+    preview_active: bool,
+    any_markers_in_range: bool,
+    matching_markers: usize,
+    pip_open: bool,
+}
+
+fn draw_size_and_pip_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, pip_open: bool, out: &mut PresetPanelCollect) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
+        for (lbl, scale_val) in [("S", 0.75_f32), ("M", 1.0_f32), ("L", 1.55_f32)] {
+            let active = (ui_state.card_scale - scale_val).abs() < 0.08;
+            let btn = egui::Button::new(RichText::new(lbl).size(10.0).color(if active { t.accent_text } else { t.text }))
+                .fill(if active { t.accent_soft } else { t.field })
+                .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
+                .corner_radius(CornerRadius::from(t.radius_sm));
+            let resp = ui.add(btn).on_hover_text(tl!("Preset card size (or Ctrl+Wheel over grid)"));
+            let acc = format!("Preset Card Size {lbl}");
+            resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, acc.clone()));
+            if resp.clicked() {
+                ui_state.card_scale = scale_val;
+            }
+        }
+        ui.add(
+            egui::DragValue::new(&mut ui_state.card_scale)
+                .range(CARD_SCALE_MIN..=CARD_SCALE_MAX)
+                .speed(0.02)
+                .fixed_decimals(2)
+                .suffix("x"),
+        );
+        let pip_btn = egui::Button::new(RichText::new(tl!("PiP")).size(10.0).color(if pip_open { t.accent_text } else { t.text }))
+            .fill(if pip_open { t.accent_soft } else { t.field })
+            .stroke(Stroke::new(1.0, if pip_open { t.accent } else { t.field_border }))
+            .corner_radius(CornerRadius::from(t.radius_sm));
+        let pip_resp = ui.add(pip_btn).on_hover_text(tl!("Toggle floating GPU PiP Camera Monitor on canvas"));
+        pip_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, pip_open, tl!("Toggle PiP Camera Monitor")));
+        if pip_resp.clicked() {
+            out.toggle_pip = true;
+        }
+    });
+}
+
+fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, bar: ActionBarState, out: &mut PresetPanelCollect) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         let has_sel = ui_state.selected_preset.is_some();
@@ -1426,7 +1753,24 @@ fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiStat
         if apply_resp.clicked() {
             out.apply_target = ui_state.selected_preset.clone();
         }
-        if preview_active {
+        if bar.any_markers_in_range {
+            let can_sync = has_sel && bar.matching_markers > 0;
+            let sync_lbl = format!("{} ({})", tl!("Sync Beats"), bar.matching_markers);
+            let sync_btn = egui::Button::new(RichText::new(sync_lbl).size(10.5).color(if can_sync { t.accent_text } else { t.text_dim }))
+                .fill(if can_sync { t.accent_soft } else { t.field })
+                .stroke(Stroke::new(1.0, if can_sync { t.accent } else { t.field_border }))
+                .corner_radius(CornerRadius::from(t.radius_sm));
+            let sync_resp = ui
+                .add_enabled(can_sync, sync_btn)
+                .on_hover_text(tl!("Apply selected preset across audio markers in target range (1 Undo step)"));
+            sync_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_sync, tl!("Sync Camera Preset to Audio Beats")));
+            if sync_resp.clicked() {
+                out.sync_beats_target = ui_state.selected_preset.clone();
+            }
+            ui.checkbox(&mut ui_state.beats_only, RichText::new(tl!("Beats Only")).size(10.0))
+                .on_hover_text(tl!("Match only Beat markers (unchecked: all audio markers in range)"));
+        }
+        if bar.preview_active {
             let stop_btn = egui::Button::new(RichText::new(tl!("Stop Preview")).size(10.5).color(t.warning))
                 .fill(t.card)
                 .stroke(Stroke::new(1.0, t.warning))
@@ -1438,6 +1782,7 @@ fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiStat
             }
         }
     });
+    draw_size_and_pip_bar(ui, t, ui_state, bar.pip_open, out);
 }
 
 fn draw_save_custom_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, out: &mut PresetPanelCollect) {
@@ -1475,14 +1820,140 @@ struct CardItem<'a> {
     subtitle: &'a str,
     tooltip: String,
     custom_delete_id: Option<u64>,
+    custom_ref: Option<&'a CustomCameraPreset>,
 }
 
-fn draw_preset_card(ui: &mut egui::Ui, t: &Tokens, card: &CardItem<'_>, card_w: f32, selected: bool, instant_apply: bool, out: &mut PresetPanelCollect) {
-    let card_h = 40.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-    let (fill, stroke) = if selected {
+#[derive(Clone, Copy)]
+struct PresetCardSpec {
+    card_w: f32,
+    card_h: f32,
+    selected: bool,
+    instant_apply: bool,
+    active_phase: f32,
+}
+
+fn mini_pose_quad(diag_rect: Rect, pose: MiniPreviewPose) -> ([egui::Pos2; 4], egui::Pos2) {
+    let base_w = diag_rect.width() * 0.54;
+    let base_h = diag_rect.height() * 0.54;
+    let cx = diag_rect.center().x + pose.dx * base_w * 0.85;
+    let cy = diag_rect.center().y + pose.dy * base_h * 0.85;
+    let c = pos2(cx, cy);
+    let z = pose.zoom.clamp(0.45, 2.8);
+    let hw = (base_w * 0.5 / z).max(2.5);
+    let hh = (base_h * 0.5 / z).max(1.5);
+    let (s, co) = pose.rot_deg.to_radians().sin_cos();
+    let rot = |dx: f32, dy: f32| pos2(c.x + dx * co - dy * s, c.y + dx * s + dy * co);
+    ([rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh)], c)
+}
+
+fn paint_mini_dashed_quad(painter: &egui::Painter, pts: [egui::Pos2; 4], stroke: Stroke) {
+    for i in 0..4 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        let d = b - a;
+        let len = d.length();
+        if len <= 1.0 {
+            continue;
+        }
+        let dir = d / len;
+        let mut s = 0.0;
+        while s < len {
+            let e = (s + 3.0).min(len);
+            painter.line_segment([a + dir * s, a + dir * e], stroke);
+            s += 5.5;
+        }
+    }
+}
+
+fn paint_mini_solid_quad(painter: &egui::Painter, pts: [egui::Pos2; 4], stroke: Stroke) {
+    for i in 0..4 {
+        painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
+    }
+}
+
+fn paint_mini_vector_diagram(
+    painter: &egui::Painter,
+    t: &Tokens,
+    diag_rect: Rect,
+    id: &PresetSelectionId,
+    custom: Option<&CustomCameraPreset>,
+    live_phase: Option<f32>,
+) {
+    painter.rect_filled(diag_rect, CornerRadius::from(2.0), t.card);
+    painter.rect_stroke(diag_rect, CornerRadius::from(2.0), Stroke::new(1.0, t.card_border), StrokeKind::Inside);
+    let inner = diag_rect.shrink(1.5);
+    if !inner.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(inner);
+
+    let start_pose = preset_mini_preview_pose(id, custom, 0.0);
+    let (start_q, start_c) = mini_pose_quad(inner, start_pose);
+    paint_mini_dashed_quad(&clipped, start_q, Stroke::new(1.0, t.text_dim.gamma_multiply(0.55)));
+
+    let mut path_pts = Vec::with_capacity(9);
+    for i in 0..=8 {
+        let p = preset_mini_preview_pose(id, custom, i as f32 / 8.0);
+        path_pts.push(mini_pose_quad(inner, p).1);
+    }
+    if path_pts.len() >= 2 {
+        clipped.add(egui::Shape::line(path_pts, Stroke::new(1.1, t.accent.gamma_multiply(0.75))));
+    }
+
+    let end_pose = preset_mini_preview_pose(id, custom, 1.0);
+    let (end_q, end_c) = mini_pose_quad(inner, end_pose);
+    let end_col = if live_phase.is_some() { t.accent.gamma_multiply(0.55) } else { t.accent };
+    paint_mini_solid_quad(&clipped, end_q, Stroke::new(1.2, end_col));
+    clipped.circle_filled(start_c, 1.6, t.text_dim);
+    clipped.circle_filled(end_c, 1.8, end_col);
+
+    if let Some(phase) = live_phase {
+        let cur_pose = preset_mini_preview_pose(id, custom, phase);
+        let (cur_q, cur_c) = mini_pose_quad(inner, cur_pose);
+        paint_mini_solid_quad(&clipped, cur_q, Stroke::new(1.4, t.warning));
+        clipped.circle_filled(cur_c, 2.0, t.warning);
+    }
+}
+
+fn split_card_regions(rect: Rect, card_h: f32, has_delete: bool) -> (Rect, Option<Rect>, Option<Rect>) {
+    if card_h < 52.0 {
+        let text_right = if has_delete { rect.right() - 22.0 } else { rect.right() - 6.0 };
+        let text_r = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + 3.0), pos2(text_right.max(rect.left() + 12.0), rect.bottom() - 3.0));
+        let del_r = has_delete.then(|| Rect::from_min_size(pos2(rect.right() - 20.0, rect.center().y - 8.0), vec2(16.0, 16.0)));
+        return (text_r, None, del_r);
+    }
+    if card_h >= 74.0 {
+        let text_h = 28.0;
+        let avail_h = (rect.height() - text_h - 10.0).max(20.0);
+        let avail_w = (rect.width() - 12.0).max(24.0);
+        let diag_w = avail_w.min(avail_h * (16.0 / 9.0));
+        let diag_h = diag_w * (9.0 / 16.0);
+        let diag_center = pos2(rect.center().x, rect.top() + 4.0 + avail_h * 0.5);
+        let diag_r = Rect::from_center_size(diag_center, vec2(diag_w, diag_h));
+        let text_top = rect.bottom() - text_h - 3.0;
+        let text_right = if has_delete { rect.right() - 22.0 } else { rect.right() - 6.0 };
+        let text_r = Rect::from_min_max(pos2(rect.left() + 6.0, text_top), pos2(text_right.max(rect.left() + 12.0), rect.bottom() - 3.0));
+        let del_r = has_delete.then(|| Rect::from_min_size(pos2(rect.right() - 20.0, text_r.center().y - 8.0), vec2(16.0, 16.0)));
+        return (text_r, Some(diag_r), del_r);
+    }
+    let del_pad = if has_delete { 20.0 } else { 0.0 };
+    let diag_h_max = (rect.height() - 10.0).max(20.0);
+    let diag_w = (diag_h_max * (16.0 / 9.0)).min((rect.width() - del_pad) * 0.38).clamp(38.0, 76.0);
+    let diag_h = (diag_w * (9.0 / 16.0)).min(diag_h_max);
+    let diag_right = rect.right() - 5.0 - del_pad;
+    let diag_r = Rect::from_center_size(pos2(diag_right - diag_w * 0.5, rect.center().y), vec2(diag_w, diag_h));
+    let text_right = (diag_r.left() - 6.0).max(rect.left() + 12.0);
+    let text_r = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + 5.0), pos2(text_right, rect.bottom() - 5.0));
+    let del_r = has_delete.then(|| Rect::from_min_size(pos2(rect.right() - 20.0, rect.center().y - 8.0), vec2(16.0, 16.0)));
+    (text_r, Some(diag_r), del_r)
+}
+
+fn draw_preset_card(ui: &mut egui::Ui, t: &Tokens, card: &CardItem<'_>, spec: PresetCardSpec, out: &mut PresetPanelCollect) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(spec.card_w, spec.card_h), Sense::click());
+    let hovered = resp.hovered();
+    let (fill, stroke) = if spec.selected {
         (t.accent_soft, Stroke::new(1.2, t.accent))
-    } else if resp.hovered() {
+    } else if hovered {
         (t.hover, Stroke::new(1.0, t.accent_border))
     } else {
         (t.field, Stroke::new(1.0, t.field_border))
@@ -1490,18 +1961,22 @@ fn draw_preset_card(ui: &mut egui::Ui, t: &Tokens, card: &CardItem<'_>, card_w: 
     ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
     ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
 
-    let text_right = if card.custom_delete_id.is_some() { rect.right() - 22.0 } else { rect.right() - 6.0 };
-    let clip_rect = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + 3.0), pos2(text_right.max(rect.left() + 12.0), rect.bottom() - 3.0));
-    let clipped = ui.painter().with_clip_rect(clip_rect);
+    let (text_r, diag_r, del_r) = split_card_regions(rect, spec.card_h, card.custom_delete_id.is_some());
+    if let Some(dr) = diag_r {
+        let live_phase = (hovered || spec.selected).then_some(spec.active_phase);
+        paint_mini_vector_diagram(ui.painter(), t, dr, &card.id, card.custom_ref, live_phase);
+    }
+
+    let clipped = ui.painter().with_clip_rect(text_r);
     clipped.text(
-        pos2(clip_rect.left(), clip_rect.top() + 1.0),
+        pos2(text_r.left(), text_r.top() + 1.0),
         egui::Align2::LEFT_TOP,
         card.title,
         crate::theme::semibold(10.5),
-        if selected { t.accent_text } else { t.text },
+        if spec.selected { t.accent_text } else { t.text },
     );
     clipped.text(
-        pos2(clip_rect.left(), clip_rect.bottom() - 1.0),
+        pos2(text_r.left(), text_r.bottom() - 1.0),
         egui::Align2::LEFT_BOTTOM,
         card.subtitle,
         egui::FontId::proportional(9.5),
@@ -1509,8 +1984,7 @@ fn draw_preset_card(ui: &mut egui::Ui, t: &Tokens, card: &CardItem<'_>, card_w: 
     );
 
     let mut del_clicked = false;
-    if let Some(cid) = card.custom_delete_id {
-        let del_rect = Rect::from_min_size(pos2(rect.right() - 20.0, rect.center().y - 8.0), vec2(16.0, 16.0));
+    if let (Some(cid), Some(del_rect)) = (card.custom_delete_id, del_r) {
         let del_resp = ui.interact(del_rect, ui.scope_id().with(("del-custom", cid)), Sense::click());
         let del_tint = if del_resp.hovered() { t.danger } else { t.text_dim };
         crate::icons::paint(ui, del_rect, "trash", 11.0, del_tint);
@@ -1533,7 +2007,7 @@ fn draw_preset_card(ui: &mut egui::Ui, t: &Tokens, card: &CardItem<'_>, card_w: 
         out.apply_target = Some(card.id.clone());
     } else if !del_clicked && resp.clicked() {
         out.select_target = Some(card.id.clone());
-        if instant_apply {
+        if spec.instant_apply {
             out.apply_target = Some(card.id.clone());
         }
     }
@@ -1552,6 +2026,7 @@ fn collect_visible_cards<'a>(ui_state: &'a CameraPresetsUiState) -> Vec<CardItem
                     subtitle: def.short,
                     tooltip: format!("{}\n{}", def.name, def.desc),
                     custom_delete_id: None,
+                    custom_ref: None,
                 });
             }
         }
@@ -1565,6 +2040,7 @@ fn collect_visible_cards<'a>(ui_state: &'a CameraPresetsUiState) -> Vec<CardItem
                     subtitle: "Custom",
                     tooltip: format!("{} ({} keys)", cp.name, cp.keys.len()),
                     custom_delete_id: Some(cp.id),
+                    custom_ref: Some(cp),
                 });
             }
         }
@@ -1574,19 +2050,13 @@ fn collect_visible_cards<'a>(ui_state: &'a CameraPresetsUiState) -> Vec<CardItem
 
 fn draw_presets_grid(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiState, out: &mut PresetPanelCollect) {
     let cards = collect_visible_cards(ui_state);
-    let avail_w = ui.available_width().max(120.0);
-    let cols = if avail_w < 320.0 {
-        1usize
-    } else if avail_w < 520.0 {
-        2usize
-    } else {
-        3usize
-    };
+    let layout = compute_preset_grid_layout(ui.available_width(), ui_state.card_scale);
     let gap = 4.0;
-    let scroll_w = (avail_w - 10.0).max(100.0);
-    let card_w = ((scroll_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(96.0);
+    let now = ui.ctx().input(|i| i.time);
+    let elapsed = (now - ui_state.preview_start_time).max(0.0);
+    let active_phase = ((elapsed % PREVIEW_CYCLE_SEC) / PREVIEW_MOTION_SEC).clamp(0.0, 1.0) as f32;
 
-    egui::ScrollArea::vertical()
+    let sa = egui::ScrollArea::vertical()
         .id_salt(egui::Id::unique("cam-presets-grid-scroll"))
         .min_scrolled_height(96.0)
         .auto_shrink([false, false])
@@ -1595,17 +2065,30 @@ fn draw_presets_grid(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiSt
                 ui.weak(tl!("No matching camera presets."));
                 return;
             }
-            for row in cards.chunks(cols) {
+            for row in cards.chunks(layout.cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for card in row {
-                        let is_sel = ui_state.selected_preset.as_ref() == Some(&card.id);
-                        draw_preset_card(ui, t, card, card_w, is_sel, ui_state.instant_apply, out);
+                        let spec = PresetCardSpec {
+                            card_w: layout.card_w,
+                            card_h: layout.card_h,
+                            selected: ui_state.selected_preset.as_ref() == Some(&card.id),
+                            instant_apply: ui_state.instant_apply,
+                            active_phase,
+                        };
+                        draw_preset_card(ui, t, card, spec, out);
                     }
                 });
                 ui.add_space(gap);
             }
         });
+    let hovered_grid = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| sa.inner_rect.contains(p));
+    if hovered_grid {
+        let zd = ui.ctx().input(|i| i.zoom_delta());
+        if zd.is_finite() && (zd - 1.0).abs() > 1e-3 {
+            out.set_card_scale = Some((ui_state.card_scale * zd).clamp(CARD_SCALE_MIN, CARD_SCALE_MAX));
+        }
+    }
 }
 
 fn build_for_selection(
@@ -1696,6 +2179,14 @@ fn update_live_preview_state(
     ctx.request_repaint_after(Duration::from_millis(PREVIEW_REPAINT_MS));
 }
 
+fn run_apply_preset_payload(app: &mut PhotocraftApp, built: &BuiltPresetResult, range: ResolvedTargetRange, replace: bool, cam_id_opt: Option<u64>) {
+    let payload = build_apply_payload(built, range, replace, cam_id_opt);
+    if let Err(err) = app.run("animation.camera.applyPreset", payload) {
+        app.ui.status = err;
+        app.ui.status_error = true;
+    }
+}
+
 fn handle_collected_actions(
     app: &mut PhotocraftApp,
     doc: &Document,
@@ -1704,6 +2195,12 @@ fn handle_collected_actions(
     cam_id_opt: Option<u64>,
     out: PresetPanelCollect,
 ) {
+    if out.toggle_pip {
+        app.ui.timeline.camera_pip_monitor = !app.ui.timeline.camera_pip_monitor;
+    }
+    if let Some(scale) = out.set_card_scale {
+        app.ui.timeline.camera_presets_ui.card_scale = scale.clamp(CARD_SCALE_MIN, CARD_SCALE_MAX);
+    }
     if out.stop_preview {
         app.ui.timeline.camera_preset_preview = None;
         app.ui.timeline.camera_presets_ui.selected_preset = None;
@@ -1735,11 +2232,18 @@ fn handle_collected_actions(
         let opts = app.ui.timeline.camera_presets_ui.options.clone();
         let custom_copy = app.ui.timeline.camera_presets_ui.custom_presets.clone();
         if let Some((built, _)) = build_for_selection(&apply_id, &custom_copy, bctx, &opts) {
-            let payload = build_apply_payload(&built, range, opts.replace_in_range, cam_id_opt);
-            if let Err(err) = app.run("animation.camera.applyPreset", payload) {
-                app.ui.status = err;
-                app.ui.status_error = true;
-            }
+            run_apply_preset_payload(app, &built, range, opts.replace_in_range, cam_id_opt);
+        }
+    }
+    if let Some(sync_id) = out.sync_beats_target {
+        let opts = app.ui.timeline.camera_presets_ui.options.clone();
+        let custom_copy = app.ui.timeline.camera_presets_ui.custom_presets.clone();
+        let sync = BeatSyncOptions {
+            playhead_len: app.ui.timeline.camera_presets_ui.playhead_len,
+            beats_only: app.ui.timeline.camera_presets_ui.beats_only,
+        };
+        if let Some(built) = build_sync_to_beats_preset(&sync_id, &custom_copy, doc, bctx, &opts, sync) {
+            run_apply_preset_payload(app, &built, range, opts.replace_in_range, cam_id_opt);
         }
     }
 }
@@ -1765,13 +2269,20 @@ pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         fps: tl.fps,
         timeline_step: tl.step,
     };
-    let preview_active = app.ui.timeline.camera_preset_preview.is_some();
+    let any_markers_in_range = !collect_beat_frames_in_range(&doc, range.start, range.end, false).is_empty();
+    let matching_markers = collect_beat_frames_in_range(&doc, range.start, range.end, app.ui.timeline.camera_presets_ui.beats_only).len();
+    let bar_state = ActionBarState {
+        preview_active: app.ui.timeline.camera_preset_preview.is_some(),
+        any_markers_in_range,
+        matching_markers,
+        pip_open: app.ui.timeline.camera_pip_monitor,
+    };
 
     let mut out = PresetPanelCollect::default();
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(RichText::new(range.badge_text()).size(10.0).monospace().color(t.accent_text));
-        draw_action_bar(ui, &t, &app.ui.timeline.camera_presets_ui, preview_active, &mut out);
+        draw_action_bar(ui, &t, &mut app.ui.timeline.camera_presets_ui, bar_state, &mut out);
         egui::CollapsingHeader::new(RichText::new(tl!("Range & Build Options")).size(10.5))
             .id_salt(egui::Id::unique("cam-presets-range-opts-collapse"))
             .default_open(false)
@@ -1998,5 +2509,117 @@ mod tests {
         assert_eq!(crate::panel_docking::checked(app, "window.panel.cameraPresets"), Some(false));
         assert!(!app.ui.panels.camera_presets);
         assert!(crate::panel_docking::valid_workspace(app.ui.docking.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn sync_to_beats_builds_atomic_multi_beat_keys_within_range() {
+        let mut doc = Document::new(
+            "beats",
+            photocraft_geom::Size::new(1280, 720),
+            photocraft_doc::ColorMode::Rgb,
+            photocraft_color::SampleType::U8,
+        );
+        let mut audio = photocraft_doc::AudioTimeline::default();
+        audio.markers.push(photocraft_doc::AudioMarker {
+            id: photocraft_doc::AudioMarkerId(1),
+            frame: 4,
+            label: "Beat 1".into(),
+            kind: photocraft_doc::AudioMarkerKind::Beat,
+            ..photocraft_doc::AudioMarker::default()
+        });
+        audio.markers.push(photocraft_doc::AudioMarker {
+            id: photocraft_doc::AudioMarkerId(2),
+            frame: 14,
+            label: "Note Mid".into(),
+            kind: photocraft_doc::AudioMarkerKind::Note,
+            ..photocraft_doc::AudioMarker::default()
+        });
+        audio.markers.push(photocraft_doc::AudioMarker {
+            id: photocraft_doc::AudioMarkerId(3),
+            frame: 24,
+            label: "Beat 2".into(),
+            kind: photocraft_doc::AudioMarkerKind::Beat,
+            ..photocraft_doc::AudioMarker::default()
+        });
+        // Out-of-range marker should be ignored.
+        audio.markers.push(photocraft_doc::AudioMarker {
+            id: photocraft_doc::AudioMarkerId(4),
+            frame: 40,
+            label: "Beat Out".into(),
+            kind: photocraft_doc::AudioMarkerKind::Beat,
+            ..photocraft_doc::AudioMarker::default()
+        });
+        doc.audio = Some(audio);
+
+        let bctx = PresetBuildCtx {
+            start_frame: 0,
+            end_frame: 32,
+            doc_size: doc.size,
+            current_start_pose: CameraPose::default(),
+            fps: 24.0,
+            timeline_step: 1,
+        };
+        let opts = PresetBuildOptions::default();
+        let sel = PresetSelectionId::BuiltIn("action.punch_return".into());
+
+        // beats_only = true: covers Beat 1 (F4) and Beat 2 (F24), skips Note at F14.
+        let beats_only = build_sync_to_beats_preset(&sel, &[], &doc, bctx, &opts, BeatSyncOptions { playhead_len: 8, beats_only: true })
+            .expect("beats_only must produce keys");
+        assert!(beats_only.keys.iter().any(|k| k.frame == 4));
+        assert!(beats_only.keys.iter().any(|k| k.frame == 24));
+        assert!(!beats_only.keys.iter().any(|k| k.frame == 14));
+        for win in beats_only.keys.windows(2) {
+            assert!(win[0].frame < win[1].frame, "beat keys must be strictly ordered with zero overlap");
+        }
+        for k in &beats_only.keys {
+            assert!((0..=32).contains(&k.frame));
+            assert!(k.x.is_finite() && (-MAX_CAMERA_OFFSET..=MAX_CAMERA_OFFSET).contains(&k.x));
+            assert!(k.y.is_finite() && (-MAX_CAMERA_OFFSET..=MAX_CAMERA_OFFSET).contains(&k.y));
+            assert!(k.zoom.is_finite() && (MIN_CAMERA_ZOOM..=MAX_CAMERA_ZOOM).contains(&k.zoom));
+            assert!(k.rotation.is_finite() && (-MAX_CAMERA_ROTATION..=MAX_CAMERA_ROTATION).contains(&k.rotation));
+        }
+
+        // beats_only = false: covers all 3 markers (F4, F14, F24) with non-overlapping windows.
+        let all_markers = build_sync_to_beats_preset(&sel, &[], &doc, bctx, &opts, BeatSyncOptions { playhead_len: 12, beats_only: false })
+            .expect("all_markers must produce keys");
+        assert!(all_markers.keys.iter().any(|k| k.frame == 4));
+        assert!(all_markers.keys.iter().any(|k| k.frame == 14));
+        assert!(all_markers.keys.iter().any(|k| k.frame == 24));
+        assert!(!all_markers.keys.iter().any(|k| k.frame >= 33));
+        for win in all_markers.keys.windows(2) {
+            assert!(win[0].frame < win[1].frame, "all-marker keys must not overlap");
+        }
+    }
+
+    #[test]
+    fn card_scale_adapts_columns_and_height_cleanly() {
+        for avail_w in [220.0_f32, 480.0_f32] {
+            let mut prev_h = 0.0_f32;
+            let mut prev_cols = usize::MAX;
+            for scale in [0.75_f32, 1.0_f32, 1.6_f32] {
+                let lay = compute_preset_grid_layout(avail_w, scale);
+                assert!((1..=4).contains(&lay.cols));
+                assert!(lay.card_w >= 96.0 && lay.card_w.is_finite());
+                assert!((36.0..=112.0).contains(&lay.card_h));
+                assert!(lay.card_h >= prev_h, "card_h must grow monotonically with scale");
+                assert!(lay.cols <= prev_cols, "cols must not increase as card_scale increases");
+                let total_row_w = lay.card_w * lay.cols as f32 + 4.0 * lay.cols.saturating_sub(1) as f32;
+                let scroll_w = (avail_w - 10.0).max(100.0);
+                assert!(total_row_w <= scroll_w + 0.5, "row width {total_row_w} exceeds scroll_w {scroll_w}");
+                // Verify card text / diagram / delete regions never overlap at any scale.
+                let card_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(lay.card_w, lay.card_h));
+                let (text_r, diag_r, del_r) = split_card_regions(card_rect, lay.card_h, true);
+                assert!(text_r.is_positive());
+                if let Some(dr) = diag_r {
+                    assert!(dr.is_positive());
+                    assert!(!text_r.intersects(dr), "text and diagram overlapped at w={avail_w}, scale={scale}");
+                    if let Some(del) = del_r {
+                        assert!(!dr.intersects(del), "diagram and delete overlapped at w={avail_w}, scale={scale}");
+                    }
+                }
+                prev_h = lay.card_h;
+                prev_cols = lay.cols;
+            }
+        }
     }
 }
