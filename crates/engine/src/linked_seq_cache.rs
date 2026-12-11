@@ -68,7 +68,7 @@ static PREVIEW_DIVISOR: AtomicU8 = AtomicU8::new(1);
 static PLAYBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_ASYNC_DECODE: AtomicBool = AtomicBool::new(false);
 
-const MAX_LOOKAHEAD_PLAYING: usize = 6;
+const MAX_LOOKAHEAD_PLAYING: usize = 24;
 const MAX_LOOKAHEAD_IDLE: usize = 8;
 
 /// Suppresses enqueueing background async decodes when the target frame is already cached in `PlaybackCache`.
@@ -294,6 +294,13 @@ impl LinkedFrameCache {
         inner.entries.contains_key(key)
     }
 
+    /// Returns `true` when `key` is cached and its stored surface shares identical tile identity
+    /// with `shown`, without mutating LRU tick/order or cloning `Surface`.
+    pub fn contains_matching(&self, key: &LinkedFrameKey, shown: &Surface) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.entries.get(key).is_some_and(|e| same_surface_tiles(&e.surface, shown))
+    }
+
     pub fn get(&self, key: &LinkedFrameKey) -> Option<Surface> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let new_tick = inner.next_tick();
@@ -359,6 +366,20 @@ pub fn is_cached(
 ) -> bool {
     let key = LinkedFrameKey::from_seq(seq, file_index, doc_size, target_fmt, preview_divisor);
     global_cache().contains(&key)
+}
+
+/// Non-mutating check verifying that the global cache entry for `(seq, file_index, ...)` exists
+/// and shares identical tile pointers with `shown`.
+pub fn cached_surface_matches(
+    seq: &LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+    shown: &Surface,
+) -> bool {
+    let key = LinkedFrameKey::from_seq(seq, file_index, doc_size, target_fmt, preview_divisor);
+    global_cache().contains_matching(&key, shown)
 }
 
 /// Immediate O(1) non-blocking lookup of a cached linked frame surface.
@@ -1276,11 +1297,32 @@ struct EnqueueArgs {
     playing: bool,
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn collect_uncached_work_indices(
+    primary_index: Option<u32>,
+    lookahead_indices: &[u32],
+    mut is_cached_fn: impl FnMut(u32) -> bool,
+) -> Vec<u32> {
+    let cap = lookahead_indices.len() + usize::from(primary_index.is_some());
+    let mut out = Vec::with_capacity(cap);
+    let mut seen = Vec::with_capacity(cap);
+    for idx in primary_index.into_iter().chain(lookahead_indices.iter().copied()) {
+        if seen.contains(&idx) {
+            continue;
+        }
+        seen.push(idx);
+        if !is_cached_fn(idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = (std::thread::available_parallelism().map(usize::from).unwrap_or(4) / 2).clamp(1, 3);
+        let threads = (std::thread::available_parallelism().map(usize::from).unwrap_or(4) / 2).clamp(2, 6);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("pc-linked-dec-{i}"))
@@ -1288,6 +1330,15 @@ fn decode_pool() -> Option<&'static rayon::ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn playback_batch_size(playing: bool) -> usize {
+    if playing {
+        decode_pool().map_or(2, |pool| pool.current_num_threads()).clamp(2, 6)
+    } else {
+        2
+    }
 }
 
 /// Asynchronous background decoder implementing Latest-Wins cancellation + lookahead prefetching.
@@ -1366,30 +1417,53 @@ impl LinkedSeqStreamer {
         false
     }
 
-    fn run_job(&self, job: StreamJob) {
+    fn decode_chunk(&self, job: &StreamJob, chunk: &[u32]) {
         use rayon::prelude::*;
 
+        if let Some(pool) = decode_pool() {
+            pool.install(|| {
+                chunk.par_iter().for_each(|&idx| {
+                    let _ = self.decode_if_uncached(job, idx);
+                });
+            });
+        } else {
+            for &idx in chunk {
+                let _ = self.decode_if_uncached(job, idx);
+            }
+        }
+    }
+
+    fn run_job(&self, job: StreamJob) {
         if self.is_stale(job.generation) {
+            return;
+        }
+        if job.playing {
+            let work = collect_uncached_work_indices(job.primary_index, &job.lookahead_indices, |idx| {
+                is_cached(&job.seq, idx, job.doc_size, job.target_fmt, job.preview_divisor)
+            });
+            let batch = playback_batch_size(true);
+            for (chunk_idx, chunk) in work.chunks(batch).enumerate() {
+                if self.is_stale(job.generation) {
+                    return;
+                }
+                if chunk_idx > 0 && self.has_pending() {
+                    return;
+                }
+                self.decode_chunk(&job, chunk);
+            }
             return;
         }
         if let Some(primary) = job.primary_index {
             let _ = self.decode_if_uncached(&job, primary);
         }
-        for chunk in job.lookahead_indices.chunks(2) {
-            if self.is_stale(job.generation) || (job.playing && self.has_pending()) {
+        let lookahead = collect_uncached_work_indices(None, &job.lookahead_indices, |idx| {
+            job.primary_index == Some(idx) || is_cached(&job.seq, idx, job.doc_size, job.target_fmt, job.preview_divisor)
+        });
+        for chunk in lookahead.chunks(playback_batch_size(false)) {
+            if self.is_stale(job.generation) {
                 return;
             }
-            if let Some(pool) = decode_pool() {
-                pool.install(|| {
-                    chunk.par_iter().for_each(|&idx| {
-                        let _ = self.decode_if_uncached(&job, idx);
-                    });
-                });
-            } else {
-                for &idx in chunk {
-                    let _ = self.decode_if_uncached(&job, idx);
-                }
-            }
+            self.decode_chunk(&job, chunk);
         }
     }
 
@@ -1865,14 +1939,64 @@ mod tests {
 
     #[test]
     fn lookahead_cap_and_suppress_async_decode_guard() {
-        let many: Vec<u32> = (0..24).collect();
-        assert_eq!(cap_lookahead(many.clone(), true), vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(cap_lookahead(many, false), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let many: Vec<u32> = (0..32).collect();
+        assert_eq!(cap_lookahead(many.clone(), true), (0..24).collect::<Vec<u32>>());
+        assert_eq!(cap_lookahead(many, false), (0..8).collect::<Vec<u32>>());
 
         set_suppress_async_decode(true);
         assert!(async_decode_suppressed());
         set_suppress_async_decode(false);
         assert!(!async_decode_suppressed());
+    }
+
+    #[test]
+    fn cached_surface_matches_verifies_tiles_and_preserves_lru() {
+        let s0 = make_solid_surface(64, 64, [1.0, 0.0, 0.0, 1.0]);
+        let s0_clone = s0.clone();
+        let s1 = make_solid_surface(64, 64, [0.0, 1.0, 0.0, 1.0]);
+        let s_other = make_solid_surface(64, 64, [1.0, 0.0, 0.0, 1.0]);
+        let one_bytes = LinkedFrameCache::surface_bytes(&s0);
+        let cache = LinkedFrameCache::with_max_bytes(one_bytes * 2);
+
+        let seq = LinkedSequence {
+            base_dir: format!("C:/seq-contains-matching-{}", std::process::id()),
+            files: vec!["a.png".into(), "b.png".into(), "c.png".into()],
+            ..Default::default()
+        };
+        let sz = Size::new(64, 64);
+        let k0 = LinkedFrameKey::from_seq(&seq, 0, sz, PixelFormat::RGBA8, 1);
+        let k1 = LinkedFrameKey::from_seq(&seq, 1, sz, PixelFormat::RGBA8, 1);
+        let k2 = LinkedFrameKey::from_seq(&seq, 2, sz, PixelFormat::RGBA8, 1);
+
+        cache.insert(k0, s0);
+        cache.insert(k1, s1);
+
+        assert!(cache.contains_matching(&k0, &s0_clone));
+        assert!(!cache.contains_matching(&k0, &s_other));
+        assert!(!cache.contains_matching(&k2, &s0_clone));
+
+        // Inserting k2 must evict k0 because contains_matching does not promote k0 in LRU order.
+        cache.insert(k2, make_solid_surface(64, 64, [0.0, 0.0, 1.0, 1.0]));
+        assert!(!cache.contains(&k0), "k0 must remain oldest after contains_matching and be evicted");
+        assert!(cache.contains(&k1), "k1 must remain cached");
+        assert!(cache.contains(&k2), "k2 must remain cached");
+
+        // Verify top-level cached_surface_matches against the global cache.
+        insert_cached(k0, s0_clone.clone());
+        assert!(cached_surface_matches(&seq, 0, sz, PixelFormat::RGBA8, 1, &s0_clone));
+        assert!(!cached_surface_matches(&seq, 0, sz, PixelFormat::RGBA8, 1, &s_other));
+    }
+
+    #[test]
+    fn collect_uncached_work_indices_deduplicates_primary_and_lookahead() {
+        let work = collect_uncached_work_indices(Some(5), &[6, 5, 7, 6, 8, 9, 8], |idx| idx == 7 || idx == 9);
+        assert_eq!(work, vec![5, 6, 8]);
+
+        let primary_cached = collect_uncached_work_indices(Some(5), &[5, 6, 6, 7], |idx| idx == 5);
+        assert_eq!(primary_cached, vec![6, 7]);
+
+        let none_primary = collect_uncached_work_indices(None, &[3, 4, 3, 5], |idx| idx == 4);
+        assert_eq!(none_primary, vec![3, 5]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

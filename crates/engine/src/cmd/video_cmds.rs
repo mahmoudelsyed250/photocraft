@@ -518,6 +518,51 @@ pub fn has_uncached_current_linked_frame(doc: &Document) -> bool {
     walk(&doc.layers, cur, doc.size, target_fmt, div, 0)
 }
 
+/// Returns `true` when every visible layer holding a `LinkedSequence` at `frame` is already
+/// displaying a raster surface whose tile identity matches the cached surface for `(frame, div)`.
+pub fn all_visible_linked_layers_synced(doc: &Document, frame: usize) -> bool {
+    let div = crate::linked_seq_cache::preview_divisor();
+    let f = doc.pixel_format();
+    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+    fn walk(
+        layers: &[Layer],
+        frame: usize,
+        doc_size: photocraft_geom::Size,
+        target_fmt: photocraft_color::PixelFormat,
+        div: u8,
+        depth: usize,
+    ) -> bool {
+        if depth > photocraft_doc::MAX_GROUP_DEPTH {
+            return true;
+        }
+        for l in layers {
+            if !l.visible {
+                continue;
+            }
+            if let Some(v) = &l.video
+                && let Some(seq) = &v.linked
+                && !v.is_empty()
+            {
+                let at = frame.min(v.len().saturating_sub(1));
+                if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|cel| cel.linked_index) {
+                    let matched = matches!(&l.content, LayerContent::Raster(shown)
+                        if crate::linked_seq_cache::cached_surface_matches(seq, idx, doc_size, target_fmt, div, shown));
+                    if !matched {
+                        return false;
+                    }
+                }
+            }
+            if let Some(ch) = l.children()
+                && !walk(ch, frame, doc_size, target_fmt, div, depth + 1)
+            {
+                return false;
+            }
+        }
+        true
+    }
+    walk(&doc.layers, frame, doc.size, target_fmt, div, 0)
+}
+
 fn layer_tree_needs_linked_sync(
     l: &Layer,
     cur: usize,
@@ -1848,3 +1893,65 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod linked_sync_tests {
+    use super::*;
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::LinkedSequence;
+    use photocraft_geom::{Rect, Size};
+
+    #[test]
+    fn all_visible_linked_layers_synced_rejects_stale_displayed_surface() {
+        let size = Size::new(32, 32);
+        let fmt = PixelFormat::RGBA8;
+        let div = crate::linked_seq_cache::preview_divisor();
+
+        let seq = LinkedSequence {
+            base_dir: format!("__test_linked_sync_{}", std::process::id()),
+            files: vec!["f0.png".into(), "f1.png".into()],
+            ..Default::default()
+        };
+
+        let mut s0 = Surface::new(fmt);
+        s0.fill_rect(Rect::new(0, 0, 8, 8), &[1.0, 0.0, 0.0, 1.0]);
+        let mut s1 = Surface::new(fmt);
+        s1.fill_rect(Rect::new(0, 0, 8, 8), &[0.0, 1.0, 0.0, 1.0]);
+
+        let k0 = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 0, size, fmt, div);
+        let k1 = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 1, size, fmt, div);
+        crate::linked_seq_cache::insert_cached(k0, s0.clone());
+        crate::linked_seq_cache::insert_cached(k1, s1);
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(fmt)], vec![VideoData::EMPTY; 2], 24.0);
+        let mut c0 = Cel::blank(fmt);
+        c0.linked_index = Some(0);
+        let id0 = v.push_cel(c0);
+        let mut c1 = Cel::blank(fmt);
+        c1.linked_index = Some(1);
+        let id1 = v.push_cel(c1);
+        v.exposure[0] = id0;
+        v.exposure[1] = id1;
+        v.linked = Some(std::sync::Arc::new(seq));
+
+        let mut layer = Layer::raster("LinkedSeq", fmt);
+        layer.video = Some(v);
+        if let LayerContent::Raster(shown) = &mut layer.content {
+            *shown = s0;
+        }
+
+        let mut doc = Document::new("linked_sync_test", size, ColorMode::Rgb, SampleType::U8);
+        let mut tl = Timeline::new(2, 24.0);
+        tl.current = 1;
+        doc.timeline = Some(tl);
+        doc.layers.push(layer);
+
+        // Frame 1 is in linked_seq_cache, but layer.content still holds frame 0's surface.
+        assert!(!all_visible_linked_layers_synced(&doc, 1));
+        assert!(all_visible_linked_layers_synced(&doc, 0));
+
+        // Syncing updates layer.content to frame 1's cached surface.
+        sync(&mut doc);
+        assert!(all_visible_linked_layers_synced(&doc, 1));
+    }
+}

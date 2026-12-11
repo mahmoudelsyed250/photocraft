@@ -150,33 +150,52 @@ fn ink_preview_key_for_doc(doc: &photocraft_doc::Document) -> u64 {
     }
 }
 
+/// Returns target composite/cache dimensions for playback, scaled by the active linked-sequence
+/// preview divisor only while playback is active on documents with linked video layers.
+pub(crate) fn linked_playback_target_size(doc: &photocraft_doc::Document, base_w: u32, base_h: u32, playing: bool) -> (u32, u32) {
+    if playing && photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+        let div = u32::from(photocraft_engine::linked_seq_cache::preview_divisor());
+        if div > 1 {
+            return (base_w.div_ceil(div).max(1), base_h.div_ceil(div).max(1));
+        }
+    }
+    (base_w.max(1), base_h.max(1))
+}
+
 /// Immediate O(1) check whether `frame` of `doc` is already composited in `app.playback_cache`.
 pub(crate) fn is_frame_in_playback_cache(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document, frame: usize) -> bool {
     if !doc.has_video_layers() {
         return false;
     }
+    let playing = app.ui.timeline.playing;
     let stamp = doc.content_stamp(frame);
     let linked_mix = linked_key_mix(doc);
     let (display, cpu_display_key) = super::canvas_display(app, doc, None);
     if app.gpu.is_some() {
         let gpu_display_key = display.as_deref().map_or(0, |d| d.texture_key) ^ ink_preview_key_for_doc(doc);
-        let gpu_key = (doc.id, stamp, (gpu_display_key ^ (1u64 << 63)) ^ linked_mix, doc.size.width, doc.size.height);
+        let (gw, gh) = linked_playback_target_size(doc, doc.size.width, doc.size.height, playing);
+        let gpu_key = (doc.id, stamp, (gpu_display_key ^ (1u64 << 63)) ^ linked_mix, gw, gh);
         if app.playback_cache.contains(gpu_key) {
             return true;
         }
     }
-    let (w, h) = app
-        .canvases
-        .get(&super::cache_key(doc.id, None))
-        .and_then(|c| c.texture.as_ref())
-        .map(|t| t.size())
-        .map_or_else(
-            || {
-                let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
-                ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1))
-            },
-            |[tw, th]| (tw as u32, th as u32),
-        );
+    let (base_w, base_h) = if playing && photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+        let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
+        ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1))
+    } else {
+        app.canvases
+            .get(&super::cache_key(doc.id, None))
+            .and_then(|c| c.texture.as_ref())
+            .map(|t| t.size())
+            .map_or_else(
+                || {
+                    let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
+                    ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1))
+                },
+                |[tw, th]| (tw as u32, th as u32),
+            )
+    };
+    let (w, h) = linked_playback_target_size(doc, base_w, base_h, playing);
     let cpu_key = (doc.id, stamp, cpu_display_key ^ linked_mix, w, h);
     app.playback_cache.contains(cpu_key)
 }
@@ -244,5 +263,54 @@ mod tests {
         doc.layers[0].surface_mut().expect("bg").write_pixel(1, 1, &[0.0, 0.0, 1.0, 1.0]);
         let k0_after = (doc.id, doc.content_stamp(0), 0, 4, 4);
         assert!(cache.get(k0_after).is_none());
+    }
+
+    static PREVIEW_QUALITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn make_linked_video_doc(width: u32, height: u32) -> Document {
+        let mut doc = Document::new("linked", Size::new(width, height), ColorMode::Rgb, SampleType::U8);
+        let mut layer = Layer::raster("LinkedSeq", PixelFormat::RGBA8);
+        let mut video = VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0);
+        video.linked = Some(std::sync::Arc::new(photocraft_doc::LinkedSequence {
+            files: vec!["frame_0001.png".to_string()],
+            ..Default::default()
+        }));
+        layer.video = Some(video);
+        doc.layers.push(layer);
+        doc
+    }
+
+    #[test]
+    fn linked_playback_target_size_scales_for_half_and_quarter_only_while_playing() {
+        let _guard = PREVIEW_QUALITY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = make_linked_video_doc(1920, 1080);
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Half);
+        assert_eq!(linked_playback_target_size(&doc, 1920, 1080, false), (1920, 1080));
+        assert_eq!(linked_playback_target_size(&doc, 1920, 1080, true), (960, 540));
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Quarter);
+        assert_eq!(linked_playback_target_size(&doc, 1920, 1080, false), (1920, 1080));
+        assert_eq!(linked_playback_target_size(&doc, 1920, 1080, true), (480, 270));
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Full);
+    }
+
+    #[test]
+    fn is_frame_in_playback_cache_matches_reduced_size_keys_during_playback() {
+        let _guard = PREVIEW_QUALITY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let doc = make_linked_video_doc(640, 360);
+        app.ui.timeline.playing = true;
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Half);
+        let (_, cpu_display_key) = super::super::canvas_display(&app, &doc, None);
+        let key = (doc.id, doc.content_stamp(0), cpu_display_key ^ linked_key_mix(&doc), 320, 180);
+        app.playback_cache.insert(key, vec![255; 320 * 180 * 4], true);
+
+        assert!(is_frame_in_playback_cache(&app, &doc, 0));
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Full);
+        assert!(!is_frame_in_playback_cache(&app, &doc, 0));
     }
 }

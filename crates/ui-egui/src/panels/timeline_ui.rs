@@ -844,6 +844,9 @@ pub struct TimelineUi {
     /// Elapsed steps already applied since `play_anchor_time`.
     #[serde(default, skip)]
     pub play_last_steps: usize,
+    /// Timestamp (seconds) when silent playback began waiting for an active linked-frame decode.
+    #[serde(default, skip)]
+    pub linked_wait_since: Option<f64>,
     /// Last frame that triggered an audio scrub slice to avoid repeating on steady pointer.
     #[serde(default, skip)]
     pub last_scrub_audio_frame: Option<usize>,
@@ -1068,6 +1071,7 @@ impl Default for TimelineUi {
             play_anchor_time: 0.0,
             play_anchor_frame: 0,
             play_last_steps: 0,
+            linked_wait_since: None,
             last_scrub_audio_frame: None,
             was_playing: false,
             collapsed_groups: BTreeSet::new(),
@@ -6050,6 +6054,7 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     if stop_play {
         let was_playing = app.ui.timeline.playing;
         app.ui.timeline.playing = false;
+        app.ui.timeline.linked_wait_since = None;
         let in_scrub_drag = matches!(app.ui.timeline.strip_drag, Some(StripDrag::Scrub));
         if was_playing || (!scrubbing && !in_scrub_drag) {
             app.audio_player.stop();
@@ -6062,6 +6067,7 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     app.ui.timeline.playing = !app.ui.timeline.playing;
     let now = ctx.input(|i| i.time);
     app.ui.timeline.last_time = now;
+    app.ui.timeline.linked_wait_since = None;
     if app.ui.timeline.playing {
         start_playback_audio_at_current(app, now);
     } else {
@@ -6069,9 +6075,42 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     }
 }
 
+pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
+    tl_ui.camera_view_active = false;
+    tl_ui.camera_edit_on_canvas = false;
+    tl_ui.camera_drag = None;
+    tl_ui.camera_free_preview = None;
+    tl_ui.camera_drag_to_frame = false;
+    tl_ui.camera_frame_box_drag = None;
+    tl_ui.camera_pip_drag = None;
+    tl_ui.camera_pip_rect = None;
+}
+
+fn sync_camera_modes_with_doc(app: &mut PhotocraftApp, doc_opt: Option<&Document>) {
+    match doc_opt.and_then(crate::canvas::camera_overlay::active_camera_for_edit) {
+        None => clear_camera_interaction_modes(&mut app.ui.timeline),
+        Some(cam) if !cam.enabled => {
+            app.ui.timeline.camera_view_active = false;
+        }
+        Some(_) => {}
+    }
+}
+
 /// Auto-updates `TimelineSelection::Audio` / `TimelineSelection::Camera` from engine command replies.
 pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, reply: &Value) {
     if reply.get("pending") == Some(&Value::Bool(true)) {
+        return;
+    }
+    if cmd == "animation.setPreviewQuality" {
+        app.ui.timeline.last_linked_prefetch_key = None;
+        return;
+    }
+    if cmd == "animation.camera.remove" {
+        clear_camera_interaction_modes(&mut app.ui.timeline);
+        return;
+    }
+    if cmd == "animation.camera.enable" && reply.get("enabled") == Some(&Value::Bool(false)) {
+        clear_camera_interaction_modes(&mut app.ui.timeline);
         return;
     }
     if cmd == "animation.camera.setKey" {
@@ -6251,7 +6290,7 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     }
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, c.anim_tools);
     crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, ctx, c.anim_3b);
-    let (doc_opt, active_layer) = match app.session.active() {
+    let (doc_cloned, active_layer) = match app.session.active() {
         Some(st) => {
             if let Some((_, fp_frame, _)) = app.ui.timeline.camera_free_preview
                 && let Some(t) = st.doc.timeline.as_ref()
@@ -6259,11 +6298,12 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
             {
                 app.ui.timeline.camera_free_preview = None;
             }
-            (Some(&*st.doc), st.active_layer)
+            (Some(st.doc.clone()), st.active_layer)
         }
         None => (None, None),
     };
-    app.ui.timeline.sanitize_and_sync_selection(doc_opt, active_layer);
+    app.ui.timeline.sanitize_and_sync_selection(doc_cloned.as_deref(), active_layer);
+    sync_camera_modes_with_doc(app, doc_cloned.as_deref());
 }
 
 pub(crate) fn sync_timeline_selection_from_app(app: &mut PhotocraftApp) {
@@ -6272,6 +6312,7 @@ pub(crate) fn sync_timeline_selection_from_app(app: &mut PhotocraftApp) {
         None => (None, None),
     };
     app.ui.timeline.sanitize_and_sync_selection(doc_cloned.as_deref(), active_layer);
+    sync_camera_modes_with_doc(app, doc_cloned.as_deref());
 }
 
 fn detect_float_edges(rect: Rect, pos: egui::Pos2) -> u8 {
@@ -7126,6 +7167,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         crate::panels::timeline_audio::marker_editor_window(ctx, &t, &mut app.ui.timeline.marker_editor, &mut marker_out);
         if marker_out.stop {
             app.ui.timeline.playing = false;
+            app.ui.timeline.linked_wait_since = None;
             app.audio_player.stop();
         }
         for (cmd, p) in marker_out.actions {
@@ -7137,6 +7179,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     // Stop audio immediately whenever playback transitions from playing -> stopped (including shortcuts).
     if app.ui.timeline.was_playing && !app.ui.timeline.playing {
+        app.ui.timeline.linked_wait_since = None;
         app.audio_player.stop();
     }
     app.ui.timeline.was_playing = app.ui.timeline.playing;
@@ -7145,6 +7188,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.ui.timeline.playing {
         tick_playback(app, ctx);
     } else {
+        app.ui.timeline.linked_wait_since = None;
         photocraft_engine::linked_seq_cache::set_suppress_async_decode(false);
     }
     poll_linked_sequence_updates(app, ctx);
@@ -7154,6 +7198,16 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         crate::panels::timeline_anim_3b::paint_pose_bank_drag_ghost(ctx);
     }
     crate::panels::timeline_playblast::show_dialogs(app, ctx);
+}
+
+pub(crate) fn poll_linked_sequence_updates_for_canvas(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if app
+        .session
+        .active()
+        .is_some_and(|st| photocraft_engine::video_cmds::doc_has_linked_video(&st.doc))
+    {
+        poll_linked_sequence_updates(app, ctx);
+    }
 }
 
 fn poll_linked_sequence_updates(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -7192,16 +7246,50 @@ struct LinkedPrefetchCtx<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn collect_linked_lookahead_indices(
+    ctx: &LinkedPrefetchCtx<'_>,
+    v: &photocraft_doc::VideoData,
+    seen: &mut BTreeSet<u32>,
+) -> Vec<u32> {
+    let start = ctx.tl.work_start.min(ctx.tl.duration.saturating_sub(1));
+    let end = ctx.tl.work_end.clamp(start + 1, ctx.tl.duration);
+    let work_len = (end - start).max(1);
+    let mut lookahead = Vec::with_capacity(if ctx.playing { 24 } else { 8 });
+    if ctx.playing {
+        for step in 1..=24usize {
+            let target_f = start + ((ctx.tl.current.saturating_sub(start) + step) % work_len);
+            if target_f >= v.len() || crate::canvas::playback_cache::is_frame_in_playback_cache(ctx.app, ctx.doc, target_f) {
+                continue;
+            }
+            if let Some(idx) = v.cel_at(target_f).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && seen.insert(idx)
+            {
+                lookahead.push(idx);
+            }
+        }
+    } else {
+        for &off in &[1isize, -1, 2, -2, 3, 4, 5, 6] {
+            let next = ctx.tl.current as isize + off;
+            let Some(target_f) = usize::try_from(next).ok().filter(|&u| u < v.len()) else {
+                continue;
+            };
+            if let Some(idx) = v.cel_at(target_f).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && seen.insert(idx)
+            {
+                lookahead.push(idx);
+            }
+        }
+    }
+    lookahead
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn prefetch_linked_layer(ctx: &LinkedPrefetchCtx<'_>, layer: &photocraft_doc::Layer) {
     let Some(v) = &layer.video else { return };
     let Some(seq) = &v.linked else { return };
     if !layer.visible || v.is_empty() {
         return;
     }
-    let start = ctx.tl.work_start.min(ctx.tl.duration.saturating_sub(1));
-    let end = ctx.tl.work_end.clamp(start + 1, ctx.tl.duration);
-    let work_len = (end - start).max(1);
-    let offsets: &[isize] = if ctx.playing { &[1, 2, 3, 4, 5, 6] } else { &[1, -1, 2, -2, 3, 4] };
 
     let cur = ctx.tl.current.min(v.len().saturating_sub(1));
     let raw_primary = v.cel_at(cur).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index);
@@ -7214,31 +7302,7 @@ fn prefetch_linked_layer(ctx: &LinkedPrefetchCtx<'_>, layer: &photocraft_doc::La
     } else {
         raw_primary
     };
-    let mut lookahead = Vec::with_capacity(offsets.len());
-    for &off in offsets {
-        let target_f = if ctx.playing {
-            let step = usize::try_from(off).unwrap_or(0);
-            let f_work = start + ((ctx.tl.current.saturating_sub(start) + step) % work_len);
-            if f_work >= v.len() {
-                continue;
-            }
-            f_work
-        } else {
-            let next = ctx.tl.current as isize + off;
-            let Some(next_u) = usize::try_from(next).ok().filter(|&u| u < v.len()) else {
-                continue;
-            };
-            next_u
-        };
-        if ctx.playing && crate::canvas::playback_cache::is_frame_in_playback_cache(ctx.app, ctx.doc, target_f) {
-            continue;
-        }
-        if let Some(idx) = v.cel_at(target_f).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-            && seen.insert(idx)
-        {
-            lookahead.push(idx);
-        }
-    }
+    let lookahead = collect_linked_lookahead_indices(ctx, v, &mut seen);
     if primary.is_none() && lookahead.is_empty() {
         return;
     }
@@ -7429,6 +7493,26 @@ fn tick_audio_master_playback(app: &mut PhotocraftApp, t: &photocraft_doc::Timel
     }
 }
 
+fn should_wait_for_linked_frame(app: &mut PhotocraftApp, frame: usize, now: f64) -> bool {
+    let waiting = photocraft_engine::linked_seq_cache::is_busy()
+        && app.session.active().is_some_and(|st| {
+            photocraft_engine::video_cmds::doc_has_linked_video(&st.doc)
+                && !crate::canvas::playback_cache::is_frame_in_playback_cache(app, &st.doc, frame)
+                && !photocraft_engine::video_cmds::all_visible_linked_layers_synced(&st.doc, frame)
+        });
+    if waiting {
+        let start = *app.ui.timeline.linked_wait_since.get_or_insert(now);
+        if (now - start) < 0.35 {
+            app.ui.timeline.play_anchor_time = now;
+            app.ui.timeline.play_anchor_frame = frame;
+            app.ui.timeline.play_last_steps = 0;
+            return true;
+        }
+    }
+    app.ui.timeline.linked_wait_since = None;
+    false
+}
+
 fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some((t, has_audio)) = app
         .session
@@ -7436,6 +7520,7 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .and_then(|d| d.doc.timeline.clone().map(|t| (t, d.doc.audio.as_ref().is_some_and(|a| !a.is_empty()))))
     else {
         app.ui.timeline.playing = false;
+        app.ui.timeline.linked_wait_since = None;
         photocraft_engine::linked_seq_cache::set_suppress_async_decode(false);
         app.audio_player.stop();
         return;
@@ -7451,6 +7536,10 @@ fn tick_playback(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let elapsed = (now - app.ui.timeline.play_anchor_time).max(0.0);
     let steps = (elapsed * fps + 1e-6).floor() as usize;
     if steps > app.ui.timeline.play_last_steps {
+        if should_wait_for_linked_frame(app, t.current, now) {
+            ctx.request_repaint();
+            return;
+        }
         app.ui.timeline.play_last_steps = steps;
         app.ui.timeline.last_time = now;
         let start = t.work_start.min(t.duration.saturating_sub(1));
@@ -8740,5 +8829,36 @@ mod tests {
             },
         );
         assert!(app.ui.timeline.camera_free_preview.is_none());
+    }
+
+    #[test]
+    fn camera_disable_and_remove_clear_view_and_edit_modes_cleanly() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 128, "height": 72})).unwrap();
+        app.run("timeline.create", json!({"duration": 12, "fps": 24.0})).unwrap();
+        app.run("animation.camera.enable", json!({"enabled": true})).unwrap();
+        let cam_id = crate::canvas::camera_overlay::active_camera_for_edit(&app.session.active().unwrap().doc)
+            .unwrap()
+            .id
+            .0;
+
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.camera_edit_on_canvas = true;
+        let disable_reply = app
+            .run("animation.camera.enable", json!({"cameraId": cam_id, "enabled": false}))
+            .unwrap();
+        select_audio_clips_from_reply(&mut app, "animation.camera.enable", &disable_reply);
+        sync_timeline_selection_from_app(&mut app);
+        assert!(!app.ui.timeline.camera_view_active);
+        assert!(!app.ui.timeline.camera_edit_on_canvas);
+
+        app.run("animation.camera.enable", json!({"cameraId": cam_id, "enabled": true})).unwrap();
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.camera_edit_on_canvas = true;
+        let remove_reply = app.run("animation.camera.remove", json!({"cameraId": cam_id})).unwrap();
+        select_audio_clips_from_reply(&mut app, "animation.camera.remove", &remove_reply);
+        sync_timeline_selection_from_app(&mut app);
+        assert!(!app.ui.timeline.camera_view_active);
+        assert!(!app.ui.timeline.camera_edit_on_canvas);
     }
 }

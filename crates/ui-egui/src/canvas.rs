@@ -132,7 +132,7 @@ pub(crate) use textures::{DetailPlan, damage_since, effect_reach, ensure_texture
 pub use textures::{MAX_TEXTURE, ensure_texture};
 #[cfg(test)]
 use textures::{clamp_texture_side, preview_bounds, texture_factor};
-use textures::{ensure_gpu, redraw_focus};
+use textures::{ensure_gpu, ensure_gpu_playback_proxy, redraw_focus};
 pub use tool_input::{ToolEvent, selection_drag_kind, tool_event};
 pub(crate) use tool_input::{command_guide_at, command_moves_layer, event_tool};
 pub(crate) use transform_controls::ControlsPress;
@@ -417,10 +417,13 @@ fn paint_canvas(
     }
     if app.gpu.is_some()
         && gpu_ok
-        && let Some((k, key, preview_size)) =
-            ensure_adjust_proxy(app, idx, render_zoom).or_else(|| ensure_filter_preview(app, idx, ctx)).or_else(|| ensure_proxy_preview(app, idx, render_zoom))
+        && let Some((k, key, preview_size)) = ensure_adjust_proxy(app, idx, render_zoom)
+            .or_else(|| ensure_filter_preview(app, idx, ctx))
+            .or_else(|| ensure_proxy_preview(app, idx, render_zoom))
+            .or_else(|| ensure_gpu_playback_proxy(app, idx))
     {
         on_gpu = true;
+        app.perf.gpu = true;
         app.navigator_gpu.remove(&doc.id);
         let original_size = [doc.size.width.div_ceil(k), doc.size.height.div_ceil(k)];
         let shown = filter_preview_display_doc(app, doc, key);
@@ -2416,6 +2419,38 @@ fn update_polygon_camera(app: &mut PhotocraftApp, ctx: &egui::Context, (idx, pri
     }
 }
 
+fn cancel_zoom_anim_on_direct_input(
+    app: &PhotocraftApp,
+    ctx: &egui::Context,
+    rect: Rect,
+    wheel_owner: egui::Id,
+    view: &mut View,
+) {
+    let (pointer_here, hover_here) = ctx.input(|i| {
+        (
+            (i.pointer.any_pressed() || i.pointer.any_down()) && i.pointer.press_origin().is_some_and(|p| rect.contains(p)),
+            i.pointer.hover_pos().is_some_and(|p| rect.contains(p)),
+        )
+    });
+    let direct_input = pointer_here
+        || (hover_here
+            && crate::wheel_nav::read_with(
+                ctx,
+                app.session.prefs().general.zoom_with_scroll_wheel,
+                app.session.prefs().enhanced_controls.zoom_with_trackpad_pinch,
+                app.session.prefs().general.animated_zoom,
+                wheel_owner,
+                hover_here,
+                false,
+                app.session.prefs().enhanced_controls.touch_gestures,
+            )
+            .is_some());
+    if direct_input {
+        view.zoom_animating = false;
+        view.zoom_anchor = None;
+    }
+}
+
 pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect: Rect, mut view: View, primary: bool) -> View {
     let ctx = ui.ctx().clone();
     // The Frame tool starts transforms from pointer events, which carry no context; the options
@@ -2452,28 +2487,9 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let wheel_owner = ui.scope_id().with(("canvas-wheel", idx));
     // Direct navigation starts from the authoritative camera. This also means a click or drag
     // never maps through a camera that is still moving under the pointer.
-    let (pointer_here, hover_here) = ctx.input(|i| {
-        (
-            (i.pointer.any_pressed() || i.pointer.any_down()) && i.pointer.press_origin().is_some_and(|p| rect.contains(p)),
-            i.pointer.hover_pos().is_some_and(|p| rect.contains(p)),
-        )
-    });
-    let direct_input = pointer_here
-        || (hover_here
-            && crate::wheel_nav::read_with(
-                &ctx,
-                app.session.prefs().general.zoom_with_scroll_wheel,
-                app.session.prefs().enhanced_controls.zoom_with_trackpad_pinch,
-                app.session.prefs().general.animated_zoom,
-                wheel_owner,
-                hover_here,
-                false,
-                app.session.prefs().enhanced_controls.touch_gestures,
-            )
-            .is_some());
-    if direct_input {
-        view.zoom_animating = false;
-        view.zoom_anchor = None;
+    cancel_zoom_anim_on_direct_input(app, &ctx, rect, wheel_owner, &mut view);
+    if primary {
+        crate::panels::timeline_ui::poll_linked_sequence_updates_for_canvas(app, &ctx);
     }
     let doc = app.session.documents()[idx].doc.clone();
     let size = [doc.size.width, doc.size.height];

@@ -1660,7 +1660,7 @@ pub(crate) fn camera_toolbar_dropdown(
     res: &mut CameraMenuResult,
 ) {
     let cam_opt = state.doc.and_then(crate::canvas::camera_overlay::active_camera_for_edit).or(state.tl.camera.as_ref());
-    let active = cam_opt.is_some_and(|c| c.enabled) || state.camera_view_active || state.camera_edit_on_canvas;
+    let active = cam_opt.is_some_and(|c| c.enabled);
     let (rect, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
     let icon_rect = Rect::from_min_max(rect.min, pos2(rect.left() + 23.0, rect.bottom()));
     let arrow_rect = Rect::from_min_max(pos2(rect.left() + 23.0, rect.top()), rect.max);
