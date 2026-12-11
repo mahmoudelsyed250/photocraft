@@ -637,12 +637,23 @@ fn paint_drag_to_frame_preview(painter: &egui::Painter, xf: &ViewXform, pctx: &D
     }
 }
 
+fn clamp_preview_chip_rect(anchor: Pos2, chip_size: egui::Vec2, canvas_rect: Rect) -> Rect {
+    let min_x = canvas_rect.left() + 4.0;
+    let max_x = (canvas_rect.right() - chip_size.x - 4.0).max(min_x);
+    let min_y = canvas_rect.top() + 4.0;
+    let max_y = (canvas_rect.bottom() - chip_size.y - 4.0).max(min_y);
+    let clamped_x = anchor.x.clamp(min_x, max_x);
+    let clamped_y = anchor.y.clamp(min_y, max_y);
+    Rect::from_min_size(pos2(clamped_x, clamped_y), chip_size)
+}
+
 fn paint_preset_preview_if_any(
     app: &PhotocraftApp,
     painter: &egui::Painter,
     xf: &ViewXform,
     doc: &Document,
     frame: usize,
+    canvas_rect: Rect,
     t: &Tokens,
 ) {
     let Some(preview) = app.ui.timeline.camera_preset_preview.as_ref().filter(|p| !p.lens_preview) else {
@@ -678,7 +689,7 @@ fn paint_preset_preview_if_any(
     let tag = format!("PREVIEW: {}", preview.label);
     let g = painter.layout_no_wrap(tag, egui::FontId::monospace(9.0), t.warning);
     let chip_w = (g.size().x + 10.0).clamp(64.0, 220.0);
-    let chip = Rect::from_min_size(pts[0] + vec2(4.0, -18.0), vec2(chip_w, 15.0));
+    let chip = clamp_preview_chip_rect(pts[0] + vec2(4.0, -18.0), vec2(chip_w, 15.0), canvas_rect);
     painter.rect_filled(chip, CornerRadius::from(3.0), t.card);
     painter.rect_stroke(chip, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
     painter
@@ -724,6 +735,44 @@ fn viewfinder_camera_pose(app: &PhotocraftApp, cam: &CameraTrack, frame: usize, 
     cam.eval_final_at(frame, fps)
 }
 
+fn paint_viewfinder_quad(
+    painter: &egui::Painter,
+    pts: [Pos2; 4],
+    stroke_col: Color32,
+    edit_mode: bool,
+    locks: CameraChannelLocks,
+    dimmed_for_preview: bool,
+) {
+    if dimmed_for_preview {
+        let dimmed = Stroke::new(1.1, stroke_col.gamma_multiply(0.28));
+        for i in 0..4 {
+            paint_dashed_line(painter, pts[i], pts[(i + 1) % 4], dimmed);
+        }
+        return;
+    }
+    let stroke = Stroke::new(if edit_mode { 1.75 } else { 1.35 }, stroke_col);
+    for i in 0..4 {
+        if edit_mode && locks.x && locks.y {
+            paint_dashed_line(painter, pts[i], pts[(i + 1) % 4], stroke);
+        } else {
+            painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
+        }
+    }
+}
+
+fn paint_viewfinder_cam_badge(painter: &egui::Painter, anchor: Pos2, zoom: f32, stroke_col: Color32, t: &Tokens) {
+    let badge = Rect::from_min_size(anchor + vec2(4.0, 4.0), vec2(74.0, 15.0));
+    painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
+    painter.rect_stroke(badge, CornerRadius::from(3.0), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+    painter.text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("CAM {:.2}x", zoom),
+        egui::FontId::monospace(9.0),
+        t.accent_text,
+    );
+}
+
 /// Paints the 2D Camera Viewfinder rectangle, safe guides, and interactive Edit Mode gizmos.
 pub(crate) fn paint_viewfinder_overlay(
     app: &mut PhotocraftApp,
@@ -735,11 +784,13 @@ pub(crate) fn paint_viewfinder_overlay(
     t: &Tokens,
 ) {
     app.ui.timeline.camera_banner_rect = None;
+    crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, ui.ctx());
     let lens_preview = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| p.lens_preview);
     if app.ui.timeline.camera_view_active || lens_preview {
         return;
     }
     let Some(tl) = &doc.timeline else { return };
+    let preset_preview_active = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| !p.lens_preview);
     let edit_mode = app.ui.timeline.camera_edit_on_canvas;
     let cam = if edit_mode { active_camera_for_edit(doc) } else { active_camera_for_preview(doc, tl.current) }
         .filter(|c| c.enabled || edit_mode);
@@ -759,27 +810,13 @@ pub(crate) fn paint_viewfinder_overlay(
         }
 
         let stroke_col = if edit_mode { t.accent_text } else { t.accent };
-        let stroke = Stroke::new(if edit_mode { 1.75 } else { 1.35 }, stroke_col);
-        for i in 0..4 {
-            if edit_mode && locks.x && locks.y {
-                paint_dashed_line(painter, pts[i], pts[(i + 1) % 4], stroke);
-            } else {
-                painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
-            }
+        let dimmed_for_preview = preset_preview_active && !edit_mode;
+        paint_viewfinder_quad(painter, pts, stroke_col, edit_mode, locks, dimmed_for_preview);
+        if !dimmed_for_preview {
+            paint_quad_safe_guides(painter, pts, cam.safe_guides, t);
+            paint_motion_path(app, painter, xf, doc, cam, tl.current, tl.fps, rect, edit_mode, t);
+            paint_viewfinder_cam_badge(painter, pts[0], pose.zoom, stroke_col, t);
         }
-        paint_quad_safe_guides(painter, pts, cam.safe_guides, t);
-        paint_motion_path(app, painter, xf, doc, cam, tl.current, tl.fps, rect, edit_mode, t);
-
-        let badge = Rect::from_min_size(pts[0] + vec2(4.0, 4.0), vec2(74.0, 15.0));
-        painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
-        painter.rect_stroke(badge, CornerRadius::from(3.0), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
-        painter.text(
-            badge.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("CAM {:.2}x", pose.zoom),
-            egui::FontId::monospace(9.0),
-            t.accent_text,
-        );
 
         if edit_mode {
             if let Some(box_drag) = app.ui.timeline.camera_frame_box_drag {
@@ -792,7 +829,7 @@ pub(crate) fn paint_viewfinder_overlay(
             paint_camera_edit_banner(app, ui, painter, rect, cam, locks, t);
         }
     }
-    paint_preset_preview_if_any(app, painter, xf, doc, tl.current, t);
+    paint_preset_preview_if_any(app, painter, xf, doc, tl.current, rect, t);
 }
 
 fn handle_is_locked(handle: CameraGizmoHandle, locks: CameraChannelLocks) -> bool {
@@ -1233,5 +1270,29 @@ mod tests {
         // Degenerate / zero-area and non-finite quads return None cleanly.
         assert!(build_exterior_matte_quads([center; 4], rect).is_none());
         assert!(build_exterior_matte_quads([pos2(f32::NAN, 0.0), pts[1], pts[2], pts[3]], rect).is_none());
+    }
+
+    #[test]
+    fn clamp_preview_chip_rect_stays_inside_canvas_bounds() {
+        let canvas = Rect::from_min_max(pos2(20.0, 30.0), pos2(620.0, 430.0));
+        let chip_size = vec2(120.0, 15.0);
+        let anchors = [
+            pos2(200.0, -40.0),  // above top edge
+            pos2(-30.0, 200.0),  // left of left edge
+            pos2(700.0, 200.0),  // past right edge
+            pos2(200.0, 500.0),  // below bottom edge
+            pos2(-10.0, -10.0),  // top-left outside
+            pos2(900.0, 900.0),  // bottom-right outside
+            pos2(250.0, 180.0),  // inside canvas
+        ];
+        for anchor in anchors {
+            let chip = clamp_preview_chip_rect(anchor, chip_size, canvas);
+            assert!(canvas.contains_rect(chip), "chip {chip:?} escaped canvas {canvas:?} for anchor {anchor:?}");
+            assert!(chip.left() >= canvas.left() + 4.0);
+            assert!(chip.right() <= canvas.right() - 4.0);
+            assert!(chip.top() >= canvas.top() + 4.0);
+            assert!(chip.bottom() <= canvas.bottom() - 4.0);
+            assert_eq!(chip.size(), chip_size);
+        }
     }
 }

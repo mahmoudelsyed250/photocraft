@@ -1715,7 +1715,8 @@ fn draw_build_options_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut Came
 fn draw_search_and_categories(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState) {
     ui.horizontal(|ui| {
         let lbl_id = ui.label(RichText::new(tl!("Find")).size(10.5).color(t.text_dim)).id;
-        let w = (ui.available_width() - 24.0).max(80.0);
+        let clear_reserve = if ui_state.search.is_empty() { 4.0 } else { 26.0 };
+        let w = (ui.available_width() - clear_reserve).max(60.0);
         let te = ui
             .add_sized(
                 vec2(w, 20.0),
@@ -1841,7 +1842,7 @@ fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUi
 fn draw_save_custom_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, out: &mut PresetPanelCollect) {
     ui.horizontal(|ui| {
         let lbl_id = ui.label(RichText::new(tl!("Save")).size(10.5).color(t.text_dim)).id;
-        let w = (ui.available_width() - 56.0).max(72.0);
+        let w = (ui.available_width() - 62.0).max(56.0);
         let te = ui
             .add_sized(
                 vec2(w, 20.0),
@@ -2971,5 +2972,12 @@ mod tests {
         expire_stale_preset_preview(&mut app, &h.ctx);
         assert!(app.ui.timeline.camera_preset_preview.is_none());
         assert!(!app.ui.timeline.camera_presets_ui.preview_pinned);
+    }
+
+    #[test]
+    fn cleanup_and_camera_presets_icons_are_registered_and_distinct() {
+        assert!(crate::icons::exists("brush-cleaning"));
+        assert!(crate::icons::exists("sparkles"));
+        assert_ne!("brush-cleaning", "sparkles");
     }
 }

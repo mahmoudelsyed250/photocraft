@@ -460,7 +460,7 @@ pub(crate) fn cleanup_toolbar_button(ui: &mut egui::Ui, t: &Tokens, active_clean
     };
     ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
     ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
-    crate::icons::paint(ui, rect, "wand-sparkles", 13.5, tint);
+    crate::icons::paint(ui, rect, "brush-cleaning", 13.5, tint);
     let resp = resp.on_hover_text(tip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Clean-Up Layer")));
     if resp.clicked() {

@@ -5212,7 +5212,7 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
         render_compact_panel_icon_button(
             ui,
             s.t,
-            "wand-sparkles",
+            "sparkles",
             tl!("Camera Presets"),
             tl!("Camera Presets (Left-click: Open/Focus | Right-click: Close)"),
             presets_open,
