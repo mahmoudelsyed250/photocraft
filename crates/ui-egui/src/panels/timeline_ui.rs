@@ -6385,7 +6385,8 @@ fn update_float_resize(ctx: &egui::Context, app: &mut PhotocraftApp, locked: boo
 fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
     let any_panel_vis = app.ui.timeline.open
         || crate::panel_docking::is_visible(app, "window.panel.audioStudio")
-        || crate::panel_docking::is_visible(app, "window.panel.cameraStudio");
+        || crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
+        || crate::panel_docking::is_visible(app, "window.panel.cameraPresets");
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
         || app.drag.is_some()
@@ -6475,7 +6476,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || (tl_ui.camera_popup.open && !tl_ui.camera_popup.pinned)
         || (tl_ui.onion.popup_open && !tl_ui.onion.pinned)
         || tl_ui.scene.open;
-    let has_preset_preview = tl_ui.camera_preset_preview.is_some();
+    let has_preset_preview = tl_ui.camera_preset_preview.is_some() || tl_ui.camera_presets_ui.preview_pinned;
     let can_clear_sel = tl_ui.selection.is_multi()
         || (!tl_ui.selection.is_empty()
             && app.ui.view.screen_mode == "standard"
@@ -6487,8 +6488,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         return false;
     }
     if has_preset_preview {
-        app.ui.timeline.camera_preset_preview = None;
-        app.ui.timeline.camera_presets_ui.selected_preset = None;
+        crate::panels::timeline_camera_presets::clear_preset_preview_state(&mut app.ui.timeline);
     } else if has_drag {
         if app.ui.timeline.camera_drag_to_frame {
             app.ui.timeline.camera_drag_to_frame = false;
@@ -7086,7 +7086,9 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     let presets_visible = crate::panel_docking::is_visible(app, "window.panel.cameraPresets");
     if !presets_visible || app.ui.timeline.playing {
-        app.ui.timeline.camera_preset_preview = None;
+        crate::panels::timeline_camera_presets::clear_preset_preview_state(&mut app.ui.timeline);
+    } else {
+        crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, ctx);
     }
 
     let any_studio_open = app.ui.timeline.open

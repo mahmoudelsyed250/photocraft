@@ -294,6 +294,12 @@ pub struct CameraPresetsUiState {
     #[serde(skip)]
     pub selected_preset: Option<PresetSelectionId>,
     #[serde(skip)]
+    pub preview_pinned: bool,
+    #[serde(skip)]
+    pub suppress_hover_id: Option<PresetSelectionId>,
+    #[serde(skip)]
+    pub last_panel_pass: u64,
+    #[serde(skip)]
     pub save_name: String,
     #[serde(default)]
     pub custom_presets: Vec<CustomCameraPreset>,
@@ -322,6 +328,9 @@ impl Default for CameraPresetsUiState {
             card_scale: default_card_scale(),
             beats_only: true,
             selected_preset: None,
+            preview_pinned: false,
+            suppress_hover_id: None,
+            last_panel_pass: 0,
             save_name: String::new(),
             custom_presets: Vec::new(),
             custom_loaded: false,
@@ -329,6 +338,22 @@ impl Default for CameraPresetsUiState {
             last_preview_key: None,
             preview_cache: None,
         }
+    }
+}
+
+pub(crate) fn clear_preset_preview_state(tl_ui: &mut crate::panels::timeline_ui::TimelineUi) {
+    tl_ui.camera_preset_preview = None;
+    tl_ui.camera_presets_ui.preview_pinned = false;
+    tl_ui.camera_presets_ui.last_preview_key = None;
+    tl_ui.camera_presets_ui.suppress_hover_id = None;
+}
+
+pub(crate) fn expire_stale_preset_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let current_pass = ctx.cumulative_pass_nr();
+    if (app.ui.timeline.camera_preset_preview.is_some() || app.ui.timeline.camera_presets_ui.preview_pinned)
+        && app.ui.timeline.camera_presets_ui.last_panel_pass.saturating_add(1) < current_pass
+    {
+        clear_preset_preview_state(&mut app.ui.timeline);
     }
 }
 
@@ -955,8 +980,7 @@ fn materialize_rel_samples(
             zoom: origin_pose.zoom * scale_zoom_mul(s.zoom_mul, strength),
             rotation: origin_pose.rotation + s.drot * strength,
         });
-        let interp = opts.easing.override_interp().unwrap_or(s.interp);
-        let mut k = CameraKey { frame: f, x: pose.x, y: pose.y, zoom: pose.zoom, rotation: pose.rotation, interp, ..CameraKey::default() };
+        let mut k = CameraKey { frame: f, x: pose.x, y: pose.y, zoom: pose.zoom, rotation: pose.rotation, interp: s.interp, ..CameraKey::default() };
         k.sanitize();
         if let Some(last) = keys.last_mut().filter(|prev| prev.frame == k.frame) {
             *last = k;
@@ -1082,6 +1106,11 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
         return BuiltPresetResult { keys, impact_shakes: Vec::new() };
     }
     let mut samples = builtin_motion_samples(preset_id);
+    if let Some(ov) = opts.easing.override_interp() {
+        for s in &mut samples {
+            s.interp = ov;
+        }
+    }
     if opts.ending == PresetEndingMode::Return {
         samples = mirror_for_return(samples);
     }
@@ -1116,10 +1145,16 @@ pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildC
         PresetOriginMode::FromNeutral => CameraPose::default(),
     };
     let strength = if opts.strength.is_finite() { opts.strength.clamp(0.25, 2.0) } else { 1.0 };
-    let src: Vec<CustomCameraPresetKey> = if opts.ending == PresetEndingMode::Return && preset.keys.len() >= 2 {
-        mirror_custom_for_return(&preset.keys)
+    let mut forward_keys = preset.keys.clone();
+    if let Some(ov) = opts.easing.override_interp() {
+        for ck in &mut forward_keys {
+            ck.interp = ov;
+        }
+    }
+    let src: Vec<CustomCameraPresetKey> = if opts.ending == PresetEndingMode::Return && forward_keys.len() >= 2 {
+        mirror_custom_for_return(&forward_keys)
     } else {
-        preset.keys.clone()
+        forward_keys
     };
     let span = f64::from(ctx.end_frame.saturating_sub(ctx.start_frame));
     let mut keys: Vec<CameraKey> = Vec::with_capacity(src.len().max(1));
@@ -1131,8 +1166,7 @@ pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildC
             zoom: origin.zoom * scale_zoom_mul(ck.zoom_ratio, strength),
             rotation: origin.rotation + ck.drot * strength,
         });
-        let interp = opts.easing.override_interp().unwrap_or(ck.interp);
-        let mut k = CameraKey { frame: f, x: pose.x, y: pose.y, zoom: pose.zoom, rotation: pose.rotation, interp, ..CameraKey::default() };
+        let mut k = CameraKey { frame: f, x: pose.x, y: pose.y, zoom: pose.zoom, rotation: pose.rotation, interp: ck.interp, ..CameraKey::default() };
         k.sanitize();
         if let Some(last) = keys.last_mut().filter(|prev| prev.frame == k.frame) {
             *last = k;
@@ -1847,6 +1881,7 @@ struct PresetCardSpec {
     card_w: f32,
     card_h: f32,
     selected: bool,
+    active_preview: bool,
     instant_apply: bool,
     active_phase: f32,
 }
@@ -1982,7 +2017,7 @@ fn draw_preset_card(ui: &mut egui::Ui, t: &Tokens, card: &CardItem<'_>, spec: Pr
 
     let (text_r, diag_r, del_r) = split_card_regions(rect, spec.card_h, card.custom_delete_id.is_some());
     if let Some(dr) = diag_r {
-        let live_phase = (hovered || spec.selected).then_some(spec.active_phase);
+        let live_phase = spec.active_preview.then_some(spec.active_phase);
         paint_mini_vector_diagram(ui.painter(), t, dr, &card.id, card.custom_ref, live_phase);
     }
 
@@ -2067,7 +2102,13 @@ fn collect_visible_cards<'a>(ui_state: &'a CameraPresetsUiState) -> Vec<CardItem
     items
 }
 
-fn draw_presets_grid(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiState, out: &mut PresetPanelCollect) {
+fn draw_presets_grid(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    ui_state: &CameraPresetsUiState,
+    bar_state: ActionBarState,
+    out: &mut PresetPanelCollect,
+) {
     let cards = collect_visible_cards(ui_state);
     let layout = compute_preset_grid_layout(ui.available_width(), ui_state.card_scale);
     let gap = 4.0;
@@ -2092,6 +2133,7 @@ fn draw_presets_grid(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiSt
                             card_w: layout.card_w,
                             card_h: layout.card_h,
                             selected: ui_state.selected_preset.as_ref() == Some(&card.id),
+                            active_preview: bar_state.preview_active && ui_state.last_preview_key.as_ref() == Some(&card.id),
                             instant_apply: ui_state.instant_apply,
                             active_phase,
                         };
@@ -2130,19 +2172,45 @@ fn build_for_selection(
     }
 }
 
-fn update_live_preview_state(
-    app: &mut PhotocraftApp,
-    ctx: &egui::Context,
+struct LivePreviewUpdate {
     bctx: PresetBuildCtx,
     range: ResolvedTargetRange,
     camera_id: u64,
     hovered: Option<PresetSelectionId>,
-) {
+    applied_this_frame: bool,
+}
+
+fn update_live_preview_state(app: &mut PhotocraftApp, ctx: &egui::Context, upd: LivePreviewUpdate) {
+    if app
+        .ui
+        .timeline
+        .camera_presets_ui
+        .suppress_hover_id
+        .as_ref()
+        .is_some_and(|sid| upd.hovered.as_ref() != Some(sid))
+    {
+        app.ui.timeline.camera_presets_ui.suppress_hover_id = None;
+    }
+    let effective_hovered = upd
+        .hovered
+        .filter(|h| app.ui.timeline.camera_presets_ui.suppress_hover_id.as_ref() != Some(h));
     if app.ui.timeline.playing {
-        app.ui.timeline.camera_preset_preview = None;
+        clear_preset_preview_state(&mut app.ui.timeline);
         return;
     }
-    let active_target = hovered.or_else(|| app.ui.timeline.camera_presets_ui.selected_preset.clone());
+    if upd.applied_this_frame {
+        app.ui.timeline.camera_preset_preview = None;
+        app.ui.timeline.camera_presets_ui.last_preview_key = None;
+        return;
+    }
+    let active_target = effective_hovered.or_else(|| {
+        app.ui
+            .timeline
+            .camera_presets_ui
+            .preview_pinned
+            .then(|| app.ui.timeline.camera_presets_ui.selected_preset.clone())
+            .flatten()
+    });
     let Some(target_id) = active_target else {
         app.ui.timeline.camera_preset_preview = None;
         app.ui.timeline.camera_presets_ui.last_preview_key = None;
@@ -2157,38 +2225,38 @@ fn update_live_preview_state(
     let elapsed = (now - ui_state.preview_start_time).max(0.0);
     let cyc = elapsed % PREVIEW_CYCLE_SEC;
     let phase = (cyc / PREVIEW_MOTION_SEC).clamp(0.0, 1.0);
-    let stepped = ui_state.options.step_mode.resolved_step(bctx.timeline_step) > 1 || ui_state.options.easing == PresetEasingMode::Hold;
+    let stepped = ui_state.options.step_mode.resolved_step(upd.bctx.timeline_step) > 1 || ui_state.options.easing == PresetEasingMode::Hold;
     let lens_preview = ui_state.lens_preview;
-    let fp = preview_cache_fingerprint(&target_id, range, &ui_state.options, bctx, &ui_state.custom_presets);
+    let fp = preview_cache_fingerprint(&target_id, upd.range, &ui_state.options, upd.bctx, &ui_state.custom_presets);
 
     let cache_hit = ui_state.preview_cache.as_ref().is_some_and(|c| c.fingerprint == fp);
     if !cache_hit {
-        let Some((built, label)) = build_for_selection(&target_id, &ui_state.custom_presets, bctx, &ui_state.options) else {
+        let Some((built, label)) = build_for_selection(&target_id, &ui_state.custom_presets, upd.bctx, &ui_state.options) else {
             ui_state.preview_cache = None;
             app.ui.timeline.camera_preset_preview = None;
             return;
         };
-        ui_state.preview_cache = Some(build_cached_preview_track(fp, &built, range, bctx, stepped, label));
+        ui_state.preview_cache = Some(build_cached_preview_track(fp, &built, upd.range, upd.bctx, stepped, label));
     }
 
     let Some(cached) = ui_state.preview_cache.as_ref() else {
         app.ui.timeline.camera_preset_preview = None;
         return;
     };
-    let span = f64::from(range.end.saturating_sub(range.start));
-    let f_cont = f64::from(range.start) + span * phase;
-    let pose = eval_track_preview_pose(&cached.track, f_cont, bctx.fps, stepped);
+    let span = f64::from(upd.range.end.saturating_sub(upd.range.start));
+    let f_cont = f64::from(upd.range.start) + span * phase;
+    let pose = eval_track_preview_pose(&cached.track, f_cont, upd.bctx.fps, stepped);
 
     if cache_hit
         && let Some(prev) = app.ui.timeline.camera_preset_preview.as_mut()
-        && prev.camera_id == camera_id
+        && prev.camera_id == upd.camera_id
         && prev.lens_preview == lens_preview
         && prev.label == cached.label
     {
         prev.pose = pose;
     } else {
         app.ui.timeline.camera_preset_preview = Some(CameraPresetPreview {
-            camera_id,
+            camera_id: upd.camera_id,
             pose,
             path_doc: cached.path_doc.clone(),
             lens_preview,
@@ -2206,6 +2274,36 @@ fn run_apply_preset_payload(app: &mut PhotocraftApp, built: &BuiltPresetResult, 
     }
 }
 
+fn handle_delete_custom_preset(app: &mut PhotocraftApp, del_id: u64) {
+    app.ui.timeline.camera_presets_ui.custom_presets.retain(|p| p.id != del_id);
+    let target = PresetSelectionId::Custom(del_id);
+    let matches_selected = app.ui.timeline.camera_presets_ui.selected_preset.as_ref() == Some(&target);
+    let matches_preview = app.ui.timeline.camera_presets_ui.last_preview_key.as_ref() == Some(&target)
+        || app.ui.timeline.camera_presets_ui.suppress_hover_id.as_ref() == Some(&target);
+    if matches_selected {
+        app.ui.timeline.camera_presets_ui.selected_preset = None;
+    }
+    if matches_selected || matches_preview {
+        clear_preset_preview_state(&mut app.ui.timeline);
+    }
+    save_custom_presets_disk(&app.ui.timeline.camera_presets_ui.custom_presets);
+}
+
+fn handle_save_custom_preset(app: &mut PhotocraftApp, doc: &Document, bctx: PresetBuildCtx, range: ResolvedTargetRange) {
+    if app.ui.timeline.camera_presets_ui.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+        return;
+    }
+    let default_cam = CameraTrack::default();
+    let track = crate::canvas::camera_overlay::active_camera_for_edit(doc).unwrap_or(&default_cam);
+    let next_id = app.ui.timeline.camera_presets_ui.custom_presets.iter().map(|p| p.id).max().unwrap_or(0).saturating_add(1);
+    let raw_name = app.ui.timeline.camera_presets_ui.save_name.trim().to_owned();
+    let name = if raw_name.is_empty() { format!("Custom Move {next_id}") } else { raw_name };
+    let preset = capture_custom_preset_from_track(track, range, bctx.fps, name, next_id);
+    app.ui.timeline.camera_presets_ui.custom_presets.push(preset);
+    app.ui.timeline.camera_presets_ui.save_name.clear();
+    save_custom_presets_disk(&app.ui.timeline.camera_presets_ui.custom_presets);
+}
+
 fn handle_collected_actions(
     app: &mut PhotocraftApp,
     doc: &Document,
@@ -2213,7 +2311,9 @@ fn handle_collected_actions(
     range: ResolvedTargetRange,
     cam_id_opt: Option<u64>,
     out: PresetPanelCollect,
-) {
+) -> bool {
+    let applied_this_frame = out.apply_target.is_some() || out.sync_beats_target.is_some();
+    let applied_id = out.apply_target.clone().or_else(|| out.sync_beats_target.clone());
     if out.toggle_pip {
         app.ui.timeline.camera_pip_monitor = !app.ui.timeline.camera_pip_monitor;
     }
@@ -2222,30 +2322,19 @@ fn handle_collected_actions(
     }
     if out.stop_preview {
         app.ui.timeline.camera_preset_preview = None;
-        app.ui.timeline.camera_presets_ui.selected_preset = None;
+        app.ui.timeline.camera_presets_ui.preview_pinned = false;
         app.ui.timeline.camera_presets_ui.last_preview_key = None;
     }
     if let Some(sel) = out.select_target {
         app.ui.timeline.camera_presets_ui.selected_preset = Some(sel);
+        app.ui.timeline.camera_presets_ui.preview_pinned = !app.ui.timeline.camera_presets_ui.instant_apply && !applied_this_frame;
+        app.ui.timeline.camera_presets_ui.suppress_hover_id = None;
     }
     if let Some(del_id) = out.delete_custom_id {
-        app.ui.timeline.camera_presets_ui.custom_presets.retain(|p| p.id != del_id);
-        if app.ui.timeline.camera_presets_ui.selected_preset == Some(PresetSelectionId::Custom(del_id)) {
-            app.ui.timeline.camera_presets_ui.selected_preset = None;
-            app.ui.timeline.camera_preset_preview = None;
-        }
-        save_custom_presets_disk(&app.ui.timeline.camera_presets_ui.custom_presets);
+        handle_delete_custom_preset(app, del_id);
     }
-    if out.save_custom && app.ui.timeline.camera_presets_ui.custom_presets.len() < MAX_CUSTOM_PRESETS {
-        let default_cam = CameraTrack::default();
-        let track = crate::canvas::camera_overlay::active_camera_for_edit(doc).unwrap_or(&default_cam);
-        let next_id = app.ui.timeline.camera_presets_ui.custom_presets.iter().map(|p| p.id).max().unwrap_or(0).saturating_add(1);
-        let raw_name = app.ui.timeline.camera_presets_ui.save_name.trim().to_owned();
-        let name = if raw_name.is_empty() { format!("Custom Move {next_id}") } else { raw_name };
-        let preset = capture_custom_preset_from_track(track, range, bctx.fps, name, next_id);
-        app.ui.timeline.camera_presets_ui.custom_presets.push(preset);
-        app.ui.timeline.camera_presets_ui.save_name.clear();
-        save_custom_presets_disk(&app.ui.timeline.camera_presets_ui.custom_presets);
+    if out.save_custom {
+        handle_save_custom_preset(app, doc, bctx, range);
     }
     if let Some(apply_id) = out.apply_target {
         let opts = app.ui.timeline.camera_presets_ui.options.clone();
@@ -2253,6 +2342,8 @@ fn handle_collected_actions(
         if let Some((built, _)) = build_for_selection(&apply_id, &custom_copy, bctx, &opts) {
             run_apply_preset_payload(app, &built, range, opts.replace_in_range, cam_id_opt);
         }
+        clear_preset_preview_state(&mut app.ui.timeline);
+        app.ui.timeline.camera_presets_ui.suppress_hover_id = applied_id.clone();
     }
     if let Some(sync_id) = out.sync_beats_target {
         let opts = app.ui.timeline.camera_presets_ui.options.clone();
@@ -2264,14 +2355,18 @@ fn handle_collected_actions(
         if let Some(built) = build_sync_to_beats_preset(&sync_id, &custom_copy, doc, bctx, &opts, sync) {
             run_apply_preset_payload(app, &built, range, opts.replace_in_range, cam_id_opt);
         }
+        clear_preset_preview_state(&mut app.ui.timeline);
+        app.ui.timeline.camera_presets_ui.suppress_hover_id = applied_id.clone();
     }
+    applied_this_frame
 }
 
 /// Dockable / floating body for the independent `Camera Presets` panel.
 pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    app.ui.timeline.camera_presets_ui.last_panel_pass = ui.ctx().cumulative_pass_nr();
     load_custom_presets_once(&mut app.ui.timeline.camera_presets_ui);
     let Some((doc, tl)) = app.session.active().and_then(|st| Some((st.doc.clone(), st.doc.timeline.clone()?))) else {
-        app.ui.timeline.camera_preset_preview = None;
+        clear_preset_preview_state(&mut app.ui.timeline);
         ui.weak(tl!("Create a timeline to use Camera Presets."));
         return;
     };
@@ -2319,13 +2414,23 @@ pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ui.separator();
         draw_search_and_categories(ui, &t, &mut app.ui.timeline.camera_presets_ui);
         ui.separator();
-        draw_presets_grid(ui, &t, &app.ui.timeline.camera_presets_ui, &mut out);
+        draw_presets_grid(ui, &t, &app.ui.timeline.camera_presets_ui, bar_state, &mut out);
     });
 
     let hovered = out.hovered_target.clone();
     let ctx = ui.ctx().clone();
-    handle_collected_actions(app, &doc, bctx, range, cam_id_opt, out);
-    update_live_preview_state(app, &ctx, bctx, range, cam_id_opt.unwrap_or(0), hovered);
+    let applied_this_frame = handle_collected_actions(app, &doc, bctx, range, cam_id_opt, out);
+    update_live_preview_state(
+        app,
+        &ctx,
+        LivePreviewUpdate {
+            bctx,
+            range,
+            camera_id: cam_id_opt.unwrap_or(0),
+            hovered,
+            applied_this_frame,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -2673,5 +2778,198 @@ mod tests {
                 prev_cols = lay.cols;
             }
         }
+    }
+
+    #[test]
+    fn return_mode_inverts_explicit_easing_override_and_preserves_on2s() {
+        let bctx = PresetBuildCtx {
+            start_frame: 0,
+            end_frame: 24,
+            doc_size: photocraft_geom::Size::new(1920, 1080),
+            current_start_pose: CameraPose::default(),
+            fps: 24.0,
+            timeline_step: 1,
+        };
+
+        // Built-in pan.right: Return + EaseIn -> EaseIn forward, EaseOut return.
+        let opts_in = PresetBuildOptions {
+            ending: PresetEndingMode::Return,
+            easing: PresetEasingMode::EaseIn,
+            ..PresetBuildOptions::default()
+        };
+        let built_in = build_builtin_preset("pan.right", bctx, &opts_in);
+        assert_eq!(built_in.keys.len(), 3);
+        assert_eq!(built_in.keys[0].interp, CameraInterp::EaseIn);
+        assert_eq!(built_in.keys[1].interp, CameraInterp::EaseOut);
+        assert!((built_in.keys[2].x - built_in.keys[0].x).abs() < 1e-3);
+
+        // Built-in pan.right: Return + EaseOut -> EaseOut forward, EaseIn return.
+        let opts_out = PresetBuildOptions {
+            ending: PresetEndingMode::Return,
+            easing: PresetEasingMode::EaseOut,
+            ..PresetBuildOptions::default()
+        };
+        let built_out = build_builtin_preset("pan.right", bctx, &opts_out);
+        assert_eq!(built_out.keys.len(), 3);
+        assert_eq!(built_out.keys[0].interp, CameraInterp::EaseOut);
+        assert_eq!(built_out.keys[1].interp, CameraInterp::EaseIn);
+
+        // Custom preset: Return + EaseIn and Return + EaseOut properly invert on return half.
+        let custom = CustomCameraPreset {
+            id: 7,
+            name: "Custom Linear".into(),
+            keys: vec![
+                CustomCameraPresetKey { t: 0.0, dx: 0.0, dy: 0.0, zoom_ratio: 1.0, drot: 0.0, interp: CameraInterp::Linear },
+                CustomCameraPresetKey { t: 0.5, dx: 60.0, dy: 0.0, zoom_ratio: 1.2, drot: 0.0, interp: CameraInterp::Linear },
+                CustomCameraPresetKey { t: 1.0, dx: 120.0, dy: 0.0, zoom_ratio: 1.4, drot: 0.0, interp: CameraInterp::Linear },
+            ],
+        };
+        let cust_in = build_custom_preset(&custom, bctx, &opts_in);
+        assert_eq!(cust_in.keys.len(), 5);
+        assert_eq!(cust_in.keys[0].interp, CameraInterp::EaseIn);
+        assert_eq!(cust_in.keys[1].interp, CameraInterp::EaseIn);
+        assert_eq!(cust_in.keys[2].interp, CameraInterp::EaseOut);
+        assert_eq!(cust_in.keys[3].interp, CameraInterp::EaseOut);
+
+        let cust_out = build_custom_preset(&custom, bctx, &opts_out);
+        assert_eq!(cust_out.keys.len(), 5);
+        assert_eq!(cust_out.keys[0].interp, CameraInterp::EaseOut);
+        assert_eq!(cust_out.keys[1].interp, CameraInterp::EaseOut);
+        assert_eq!(cust_out.keys[2].interp, CameraInterp::EaseIn);
+        assert_eq!(cust_out.keys[3].interp, CameraInterp::EaseIn);
+
+        // Combining Return + EaseIn + On2s preserves strictly ordered Hold keys spaced by 2 ending on end_frame.
+        let step_ctx = PresetBuildCtx { start_frame: 4, end_frame: 14, ..bctx };
+        let opts_on2s = PresetBuildOptions {
+            ending: PresetEndingMode::Return,
+            easing: PresetEasingMode::EaseIn,
+            step_mode: PresetStepMode::On2s,
+            ..PresetBuildOptions::default()
+        };
+        let stepped = build_builtin_preset("pan.right", step_ctx, &opts_on2s);
+        let frames: Vec<u32> = stepped.keys.iter().map(|k| k.frame).collect();
+        assert_eq!(frames, vec![4, 6, 8, 10, 12, 14]);
+        assert!(stepped.keys.iter().all(|k| k.interp == CameraInterp::Hold));
+        assert!(stepped.keys.windows(2).all(|w| w[0].frame < w[1].frame && w[1].frame - w[0].frame == 2));
+        assert_eq!(stepped.keys.last().map(|k| k.frame), Some(step_ctx.end_frame));
+    }
+
+    #[test]
+    fn preset_preview_clears_on_apply_suppresses_hover_and_expires_when_stale() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 320, "height": 180})).unwrap();
+        app.run("timeline.create", json!({"duration": 48, "fps": 24.0})).unwrap();
+        let doc = app.session.active().expect("active document").doc.clone();
+        let bctx = PresetBuildCtx {
+            start_frame: 0,
+            end_frame: 24,
+            doc_size: doc.size,
+            current_start_pose: CameraPose::default(),
+            fps: 24.0,
+            timeline_step: 1,
+        };
+        let range = ResolvedTargetRange { start: 0, end: 24, source_label: "Playhead" };
+        let target = PresetSelectionId::BuiltIn("pan.right".into());
+
+        let mut h = Harness::builder().with_size(vec2(64.0, 64.0)).build_ui(|_ui| {});
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+
+        // Start a pinned + hovered preview.
+        app.ui.timeline.camera_presets_ui.selected_preset = Some(target.clone());
+        app.ui.timeline.camera_presets_ui.preview_pinned = true;
+        update_live_preview_state(
+            &mut app,
+            &h.ctx,
+            LivePreviewUpdate {
+                bctx,
+                range,
+                camera_id: 0,
+                hovered: Some(target.clone()),
+                applied_this_frame: false,
+            },
+        );
+        assert!(app.ui.timeline.camera_preset_preview.is_some());
+
+        // (a) Applying clears camera_preset_preview and preview_pinned while setting suppress_hover_id.
+        let out = PresetPanelCollect {
+            hovered_target: Some(target.clone()),
+            select_target: Some(target.clone()),
+            apply_target: Some(target.clone()),
+            ..PresetPanelCollect::default()
+        };
+        let applied_this_frame = handle_collected_actions(&mut app, &doc, bctx, range, None, out);
+        assert!(applied_this_frame);
+        assert!(app.ui.timeline.camera_preset_preview.is_none());
+        assert!(!app.ui.timeline.camera_presets_ui.preview_pinned);
+        assert_eq!(app.ui.timeline.camera_presets_ui.suppress_hover_id, Some(target.clone()));
+
+        update_live_preview_state(
+            &mut app,
+            &h.ctx,
+            LivePreviewUpdate {
+                bctx,
+                range,
+                camera_id: 0,
+                hovered: Some(target.clone()),
+                applied_this_frame: true,
+            },
+        );
+        assert!(app.ui.timeline.camera_preset_preview.is_none());
+        assert_eq!(app.ui.timeline.camera_presets_ui.suppress_hover_id, Some(target.clone()));
+
+        // Next frame: pointer still hovers the just-applied card -> preview stays None.
+        update_live_preview_state(
+            &mut app,
+            &h.ctx,
+            LivePreviewUpdate {
+                bctx,
+                range,
+                camera_id: 0,
+                hovered: Some(target.clone()),
+                applied_this_frame: false,
+            },
+        );
+        assert!(app.ui.timeline.camera_preset_preview.is_none());
+        assert_eq!(app.ui.timeline.camera_presets_ui.suppress_hover_id, Some(target.clone()));
+
+        // (b) Moving hover off that card clears suppress_hover_id.
+        update_live_preview_state(
+            &mut app,
+            &h.ctx,
+            LivePreviewUpdate {
+                bctx,
+                range,
+                camera_id: 0,
+                hovered: None,
+                applied_this_frame: false,
+            },
+        );
+        assert!(app.ui.timeline.camera_presets_ui.suppress_hover_id.is_none());
+        assert!(app.ui.timeline.camera_preset_preview.is_none());
+
+        // (c) expire_stale_preset_preview clears preview when cumulative_pass_nr > last_panel_pass + 1.
+        app.ui.timeline.camera_presets_ui.selected_preset = Some(target);
+        app.ui.timeline.camera_presets_ui.preview_pinned = true;
+        app.ui.timeline.camera_presets_ui.last_panel_pass = h.ctx.cumulative_pass_nr();
+        update_live_preview_state(
+            &mut app,
+            &h.ctx,
+            LivePreviewUpdate {
+                bctx,
+                range,
+                camera_id: 0,
+                hovered: None,
+                applied_this_frame: false,
+            },
+        );
+        assert!(app.ui.timeline.camera_preset_preview.is_some());
+        expire_stale_preset_preview(&mut app, &h.ctx);
+        assert!(app.ui.timeline.camera_preset_preview.is_some());
+
+        h.run_steps(3);
+        assert!(h.ctx.cumulative_pass_nr() > app.ui.timeline.camera_presets_ui.last_panel_pass.saturating_add(1));
+        expire_stale_preset_preview(&mut app, &h.ctx);
+        assert!(app.ui.timeline.camera_preset_preview.is_none());
+        assert!(!app.ui.timeline.camera_presets_ui.preview_pinned);
     }
 }

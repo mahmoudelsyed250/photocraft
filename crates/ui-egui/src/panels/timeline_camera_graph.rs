@@ -272,12 +272,14 @@ fn camera_rename_pass_id() -> egui::Id {
 }
 
 pub(crate) fn mark_camera_rename_active(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(camera_rename_pass_id(), ctx.cumulative_pass_nr()));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(camera_rename_pass_id(), pass));
 }
 
 pub(crate) fn camera_rename_active(ctx: &egui::Context) -> bool {
+    let current_pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<u64>(camera_rename_pass_id()))
-        .is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+        .is_some_and(|pass| pass.saturating_add(1) >= current_pass)
 }
 
 fn locks_for_cam(locks_by_cam: &[(u64, CameraChannelLocks)], cam_id: u64) -> CameraChannelLocks {
@@ -2049,5 +2051,12 @@ mod tests {
         // Clicking parent camera restores all 4 channels.
         apply_outliner_camera_click(&mut g);
         assert_eq!(g.visible, [true; 4]);
+    }
+
+    #[test]
+    fn mark_camera_rename_active_sets_active_without_deadlock() {
+        let ctx = egui::Context::default();
+        mark_camera_rename_active(&ctx);
+        assert!(camera_rename_active(&ctx));
     }
 }
