@@ -2072,6 +2072,25 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
     }
 }
 
+fn apply_save_clip_as_preset(app: &mut PhotocraftApp, ctx: &egui::Context, start_frame: u32, end_frame: u32, label: &str) {
+    if let Some((doc, fps)) = app.session.active().and_then(|st| Some((st.doc.clone(), st.doc.timeline.as_ref()?.fps))) {
+        crate::panels::timeline_camera_presets::save_clip_preset_for_range(
+            &mut app.ui.timeline.camera_presets_ui,
+            &doc,
+            fps,
+            start_frame,
+            end_frame,
+            label,
+        );
+    } else {
+        let ui = &mut app.ui.timeline.camera_presets_ui;
+        ui.range_mode = crate::panels::timeline_camera_presets::RangeTargetMode::Custom;
+        ui.custom_from_1 = start_frame.saturating_add(1);
+        ui.custom_to_1 = end_frame.saturating_add(1);
+    }
+    queue_panel_cmd(ctx, "window.panel.cameraPresets", true);
+}
+
 fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res: crate::panels::timeline_camera::CameraMenuResult) {
     apply_camera_mode_flags(
         app,
@@ -2102,6 +2121,9 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
                 app.ui.status_error = true;
             }
         }
+    }
+    if let Some((sf, ef, label)) = res.save_clip_as_preset {
+        apply_save_clip_as_preset(app, ctx, sf, ef, &label);
     }
     if let Some(sf) = res.scrubbed_frame {
         if !app.ui.timeline.playing
@@ -2811,6 +2833,7 @@ pub(crate) struct StripActions {
     pub(crate) set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     pub(crate) discard_camera_free_preview: bool,
     pub(crate) camera_fit_range: Option<(usize, usize)>,
+    pub(crate) camera_save_clip_preset: Option<(u32, u32, String)>,
     pub(crate) open_playblast_selected: Option<(usize, usize)>,
 }
 
@@ -2831,6 +2854,9 @@ impl StripActions {
         }
         if c.fit_frame_range.is_some() {
             self.camera_fit_range = c.fit_frame_range;
+        }
+        if c.save_clip_as_preset.is_some() {
+            self.camera_save_clip_preset = c.save_clip_as_preset;
         }
         if let Some(cf) = c.scrubbed_frame {
             self.scrubbed_frame = Some(cf);
@@ -4324,6 +4350,7 @@ struct TimelineFrameCollect {
     copy_camera_pose: Option<photocraft_doc::CameraPose>,
     set_camera_stretch_factor: Option<f32>,
     camera_fit_range: Option<(usize, usize)>,
+    camera_save_clip_preset: Option<(u32, u32, String)>,
     open_playblast_dialog: bool,
     open_playblast_selected: Option<(usize, usize)>,
     clear_playback_cache: bool,
@@ -4434,6 +4461,9 @@ impl TimelineFrameCollect {
         }
         if c.fit_frame_range.is_some() {
             self.camera_fit_range = c.fit_frame_range;
+        }
+        if c.save_clip_as_preset.is_some() {
+            self.camera_save_clip_preset = c.save_clip_as_preset;
         }
         if let Some(show) = c.camera_quick_cmd {
             self.panel_commands.push(("window.panel.cameraQuick", show));
@@ -5491,6 +5521,7 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
     collected.set_camera_free_preview = collected.set_camera_free_preview.or(strip_out.set_camera_free_preview);
     collected.discard_camera_free_preview |= strip_out.discard_camera_free_preview;
     collected.camera_fit_range = collected.camera_fit_range.or(strip_out.camera_fit_range);
+    collected.camera_save_clip_preset = collected.camera_save_clip_preset.take().or(strip_out.camera_save_clip_preset.take());
     collected.open_playblast_selected = collected.open_playblast_selected.or(strip_out.open_playblast_selected);
     collected.open_seq_import = collected.open_seq_import.take().or(strip_out.open_seq_import);
     collected.open_popover = collected.open_popover.or(strip_out.open_popover);
@@ -6123,6 +6154,9 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     if let Some(with_bg) = c.quick_capture {
         run_smart_capture(app, with_bg);
     }
+    if let Some((sf, ef, label)) = c.camera_save_clip_preset {
+        apply_save_clip_as_preset(app, ctx, sf, ef, &label);
+    }
     for (cmd_id, show) in c.panel_commands {
         queue_panel_cmd(ctx, cmd_id, show);
     }
@@ -6334,6 +6368,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.audio_clip_drag = None;
     tl_ui.audio_rename = None;
     tl_ui.camera_drag = None;
+    tl_ui.camera_key_drag = None;
     tl_ui.camera_free_preview = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
@@ -6385,6 +6420,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.audio_clip_drag.is_some()
         || tl_ui.audio_rename.is_some()
         || tl_ui.camera_drag.is_some()
+        || tl_ui.camera_key_drag.is_some()
         || tl_ui.camera_graph.key_drag.is_some()
         || tl_ui.camera_graph.bezier_drag.is_some()
         || tl_ui.camera_graph.box_select.is_some()

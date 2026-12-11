@@ -2034,6 +2034,516 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn solve_bezier_u_for_x(x1: f64, x2: f64, target_x: f64) -> f64 {
+    let tx = target_x.clamp(0.0, 1.0);
+    if tx <= 0.0 {
+        return 0.0;
+    }
+    if tx >= 1.0 {
+        return 1.0;
+    }
+    let ax = 3.0 * x1 - 3.0 * x2 + 1.0;
+    let bx = 3.0 * x2 - 6.0 * x1;
+    let cx = 3.0 * x1;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let x = ((ax * mid + bx) * mid + cx) * mid;
+        if (x - tx).abs() < 1e-12 {
+            return mid;
+        }
+        if x < tx {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn subdivide_bezier(cp1: [f32; 2], cp2: [f32; 2], t: f64) -> (CameraInterp, CameraInterp) {
+    let CameraInterp::Bezier { cp1: c1, cp2: c2 } = (CameraInterp::Bezier { cp1, cp2 }).sanitized() else {
+        return (CameraInterp::Linear, CameraInterp::Linear);
+    };
+    let u = solve_bezier_u_for_x(f64::from(c1[0]), f64::from(c2[0]), t);
+    let lerp2 = |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+    let p0 = [0.0, 0.0];
+    let p1 = [f64::from(c1[0]), f64::from(c1[1])];
+    let p2 = [f64::from(c2[0]), f64::from(c2[1])];
+    let p3 = [1.0, 1.0];
+
+    let q0 = lerp2(p0, p1);
+    let q1 = lerp2(p1, p2);
+    let q2 = lerp2(p2, p3);
+    let r0 = lerp2(q0, q1);
+    let r1 = lerp2(q1, q2);
+    let s = lerp2(r0, r1);
+
+    let left = if s[0].abs() <= 1e-7 || s[1].abs() <= 1e-7 {
+        CameraInterp::Linear
+    } else {
+        CameraInterp::Bezier {
+            cp1: [(q0[0] / s[0]) as f32, (q0[1] / s[1]) as f32],
+            cp2: [(r0[0] / s[0]) as f32, (r0[1] / s[1]) as f32],
+        }
+        .sanitized()
+    };
+    let rx = 1.0 - s[0];
+    let ry = 1.0 - s[1];
+    let right = if rx.abs() <= 1e-7 || ry.abs() <= 1e-7 {
+        CameraInterp::Linear
+    } else {
+        CameraInterp::Bezier {
+            cp1: [((r1[0] - s[0]) / rx) as f32, ((r1[1] - s[1]) / ry) as f32],
+            cp2: [((q2[0] - s[0]) / rx) as f32, ((q2[1] - s[1]) / ry) as f32],
+        }
+        .sanitized()
+    };
+    (left, right)
+}
+
+fn split_interp_pair(interp: CameraInterp, t: f64) -> (CameraInterp, CameraInterp) {
+    match interp {
+        CameraInterp::Bezier { cp1, cp2 } => subdivide_bezier(cp1, cp2, t),
+        CameraInterp::EaseInOut => (CameraInterp::EaseIn, CameraInterp::EaseOut),
+        other => (other, other),
+    }
+}
+
+fn split_opt_interp(opt: Option<CameraInterp>, t: f64) -> (Option<CameraInterp>, Option<CameraInterp>) {
+    match opt {
+        Some(i) => {
+            let (l, r) = split_interp_pair(i, t);
+            (Some(l), Some(r))
+        }
+        None => (None, None),
+    }
+}
+
+fn split_track_at_frame(track: &mut CameraTrack, frame: u32, fps: f32) -> bool {
+    if track.key_at(frame).is_some() {
+        return true;
+    }
+    let pose = track.eval_base_at(frame as usize, fps);
+    let idx = track.keys.partition_point(|k| k.frame < frame);
+    let mut new_key = CameraKey {
+        frame,
+        x: pose.x,
+        y: pose.y,
+        zoom: pose.zoom,
+        rotation: pose.rotation,
+        interp: CameraInterp::Linear,
+        ..CameraKey::default()
+    };
+    if idx > 0
+        && let (Some(k0_frame), Some(k1_frame)) = (track.keys.get(idx - 1).map(|k| k.frame), track.keys.get(idx).map(|k| k.frame))
+        && k0_frame < frame
+        && frame < k1_frame
+    {
+        let t = (f64::from(frame - k0_frame) / f64::from(k1_frame - k0_frame)).clamp(0.0, 1.0);
+        if let Some(k0) = track.keys.get_mut(idx - 1) {
+            let (lm, rm) = split_interp_pair(k0.interp, t);
+            let (lx, rx) = split_opt_interp(k0.interp_x, t);
+            let (ly, ry) = split_opt_interp(k0.interp_y, t);
+            let (lz, rz) = split_opt_interp(k0.interp_zoom, t);
+            let (lr, rr) = split_opt_interp(k0.interp_rot, t);
+            k0.interp = lm;
+            k0.interp_x = lx;
+            k0.interp_y = ly;
+            k0.interp_zoom = lz;
+            k0.interp_rot = lr;
+            k0.sanitize();
+            new_key.interp = rm;
+            new_key.interp_x = rx;
+            new_key.interp_y = ry;
+            new_key.interp_zoom = rz;
+            new_key.interp_rot = rr;
+        }
+    }
+    new_key.sanitize();
+    track.set_key(new_key);
+    track.normalize();
+    false
+}
+
+fn split_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.splitAt";
+    object_param(cmd, p)?;
+    let (duration, cur_playhead, fps) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.current, tl.fps)
+    };
+    let frame = frame_param(cmd, p, "frame", duration, cur_playhead)? as u32;
+    let cam_id = opt_camera_id(cmd, p)?;
+
+    {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let track_opt = match (cam_id, &st.doc.cameras) {
+            (Some(id), Some(rig)) => match rig.camera(id) {
+                Some(t) => Some(t),
+                None => return Err(bad(cmd, format!("no camera with id {}", id.0))),
+            },
+            (Some(_), None) => None,
+            (None, _) => st.doc.active_camera().or_else(|| st.doc.timeline.as_ref().and_then(|t| t.camera.as_ref())),
+        };
+        if let Some(tr) = track_opt {
+            if tr.locked {
+                return Err(bad(cmd, format!("camera `{}` is locked", tr.name)));
+            }
+            if tr.key_at(frame).is_some() {
+                return Ok(json!({
+                    "cameraId": tr.id.0,
+                    "frame": frame,
+                    "keyCount": tr.keys.len(),
+                    "alreadyKeyed": true,
+                }));
+            }
+        }
+    }
+
+    s.edit("Split Camera Motion", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let already = split_track_at_frame(track, frame, fps);
+        let id = track.id.0;
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({
+            "cameraId": id,
+            "frame": frame,
+            "keyCount": key_count,
+            "alreadyKeyed": already,
+        }))
+    })
+}
+
+fn remap_span_keys(inside: &mut [CameraKey], start_frame: u32, end_frame: u32, new_start: u32, new_end: u32) {
+    let old_span = f64::from(end_frame.saturating_sub(start_frame)).max(1.0);
+    let new_span = f64::from(new_end.saturating_sub(new_start)).max(1.0);
+    for k in inside.iter_mut() {
+        let ratio = f64::from(k.frame.saturating_sub(start_frame)) / old_span;
+        let raw = (f64::from(new_start) + ratio * new_span)
+            .round()
+            .clamp(f64::from(new_start), f64::from(new_end)) as u32;
+        k.frame = raw;
+    }
+    let slots = new_end.saturating_sub(new_start).saturating_add(1) as usize;
+    if inside.len() <= slots {
+        let mut prev: Option<u32> = None;
+        for k in inside.iter_mut() {
+            k.frame = match prev {
+                Some(p) => k.frame.max(p.saturating_add(1)),
+                None => k.frame,
+            };
+            prev = Some(k.frame);
+        }
+        if inside.last().is_some_and(|k| k.frame > new_end) {
+            let mut limit = new_end;
+            for k in inside.iter_mut().rev() {
+                k.frame = k.frame.min(limit);
+                limit = k.frame.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn remap_span_shakes(shakes: &mut [ImpactShake], old_range: (u32, u32), new_range: (u32, u32), max_frame: u32) {
+    let (start_frame, end_frame) = old_range;
+    let (new_start, new_end) = new_range;
+    let old_span = f64::from(end_frame.saturating_sub(start_frame)).max(1.0);
+    let new_span = f64::from(new_end.saturating_sub(new_start)).max(1.0);
+    let scale = new_span / old_span;
+    for imp in shakes.iter_mut() {
+        if (start_frame..=end_frame).contains(&imp.start_frame) {
+            let rel = f64::from(imp.start_frame - start_frame) / old_span;
+            imp.start_frame = (f64::from(new_start) + rel * new_span).round().clamp(0.0, f64::from(max_frame)) as u32;
+            imp.duration_frames = ((f64::from(imp.duration_frames) * scale).round() as u32).clamp(1, 10_000);
+            imp.sanitize();
+        }
+    }
+}
+
+fn trim_span(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.trimSpan";
+    req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let start_frame = req_u32_frame(cmd, p, "startFrame", duration)?;
+    let end_frame = req_u32_frame(cmd, p, "endFrame", duration)?;
+    let new_start = req_u32_frame(cmd, p, "newStartFrame", duration)?;
+    let new_end = req_u32_frame(cmd, p, "newEndFrame", duration)?;
+    if start_frame >= end_frame {
+        return Err(bad(cmd, "`startFrame` must be less than `endFrame`"));
+    }
+    if new_start >= new_end {
+        return Err(bad(cmd, "`newStartFrame` must be less than `newEndFrame`"));
+    }
+    let max_frame = (duration - 1) as u32;
+
+    s.edit("Trim Camera Clip Span", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let mut inside: Vec<CameraKey> = track
+            .keys
+            .iter()
+            .filter(|k| (start_frame..=end_frame).contains(&k.frame))
+            .cloned()
+            .collect();
+        if inside.len() < 2 {
+            return Err(bad(cmd, "target span must contain at least 2 keyframes"));
+        }
+        track.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame) && !(new_start..=new_end).contains(&k.frame));
+        remap_span_keys(&mut inside, start_frame, end_frame, new_start, new_end);
+        remap_span_shakes(&mut track.impact_shakes, (start_frame, end_frame), (new_start, new_end), max_frame);
+        let moved_keys = inside.len();
+        for k in inside {
+            track.set_key(k);
+        }
+        track.normalize();
+        let id = track.id.0;
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({
+            "cameraId": id,
+            "movedKeys": moved_keys,
+            "startFrame": new_start,
+            "endFrame": new_end,
+            "keyCount": key_count,
+        }))
+    })
+}
+
+fn layer_bounds_at_frame(layer: &photocraft_doc::Layer, frame: usize, depth: usize) -> Option<photocraft_geom::Rect> {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return None;
+    }
+    if let Some(video) = &layer.video {
+        return video.frame(frame).map(photocraft_raster::Surface::content_bounds).filter(|r| !r.is_empty());
+    }
+    match &layer.content {
+        photocraft_doc::LayerContent::Raster(s) => {
+            let r = s.content_bounds();
+            (!r.is_empty()).then_some(r)
+        }
+        photocraft_doc::LayerContent::Text(t) => t.cache.as_ref().map(|s| s.content_bounds()).filter(|r| !r.is_empty()),
+        photocraft_doc::LayerContent::Shape(sh) => sh.cache.as_ref().map(|s| s.content_bounds()).filter(|r| !r.is_empty()),
+        photocraft_doc::LayerContent::Smart(sm) => sm.cache.as_ref().map(|s| s.content_bounds()).filter(|r| !r.is_empty()),
+        photocraft_doc::LayerContent::Group(g) => {
+            let mut acc = photocraft_geom::Rect::EMPTY;
+            for child in &g.children {
+                if let Some(r) = layer_bounds_at_frame(child, frame, depth + 1) {
+                    acc = acc.union(&r);
+                }
+            }
+            (!acc.is_empty()).then_some(acc)
+        }
+        photocraft_doc::LayerContent::Adjustment(_) | photocraft_doc::LayerContent::Fill(_) => None,
+    }
+}
+
+fn bidirectional_ema(vals: &[f64], smoothing: f32) -> Vec<f64> {
+    let n = vals.len();
+    if n <= 1 || !smoothing.is_finite() || smoothing <= 1e-6 {
+        return vals.to_vec();
+    }
+    let alpha = (1.0 - f64::from(smoothing.clamp(0.0, 0.95))).clamp(0.05, 1.0);
+    let mut fwd = vec![0.0_f64; n];
+    fwd[0] = vals[0];
+    for i in 1..n {
+        fwd[i] = alpha * vals[i] + (1.0 - alpha) * fwd[i - 1];
+    }
+    let mut bwd = vec![0.0_f64; n];
+    bwd[n - 1] = vals[n - 1];
+    for i in (0..n - 1).rev() {
+        bwd[i] = alpha * vals[i] + (1.0 - alpha) * bwd[i + 1];
+    }
+    (0..n).map(|i| 0.5 * (fwd[i] + bwd[i])).collect()
+}
+
+struct FollowLayerParams {
+    cam_id: Option<CameraId>,
+    layer_id: photocraft_doc::LayerId,
+    start_frame: u32,
+    end_frame: u32,
+    step: u32,
+    smoothing: f32,
+    padding: f32,
+    track_zoom: bool,
+    replace_range: bool,
+    fps: f32,
+    locks: CameraChannelLocks,
+}
+
+fn parse_follow_layer_params(s: &Session, cmd: &str, p: &Value) -> Result<FollowLayerParams> {
+    req_object(cmd, p)?;
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+    let duration = tl.duration.max(1);
+    let fps = tl.fps;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let layer_id = match p.get("layer") {
+        None | Some(Value::Null) => st.selected_layers().first().copied().ok_or_else(|| bad(cmd, "no active layer"))?,
+        Some(v) => {
+            let n = v.as_u64().filter(|x| *x > 0).ok_or_else(|| bad(cmd, "`layer` must be a positive layer id"))?;
+            photocraft_doc::LayerId(n)
+        }
+    };
+    if st.doc.layer(layer_id).is_none() {
+        return Err(EngineError::NoLayer(layer_id));
+    }
+    let start_frame = req_u32_frame(cmd, p, "startFrame", duration)?;
+    let end_frame = req_u32_frame(cmd, p, "endFrame", duration)?;
+    if end_frame < start_frame {
+        return Err(bad(cmd, "`endFrame` must be >= `startFrame`"));
+    }
+    let step = match p.get("step").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=24).contains(n))
+            .ok_or_else(|| bad(cmd, "`step` must be an integer in 1..=24"))?,
+        None => 2,
+    };
+    let smoothing = opt_f32(cmd, p, "smoothing", 0.0, 0.95)?.unwrap_or(0.45);
+    let padding = opt_f32(cmd, p, "padding", 1.0, 3.0)?.unwrap_or(1.20);
+    let track_zoom = opt_bool(cmd, p, "trackZoom")?.unwrap_or(false);
+    let replace_range = opt_bool(cmd, p, "replaceRange")?.unwrap_or(true);
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+    Ok(FollowLayerParams {
+        cam_id,
+        layer_id,
+        start_frame,
+        end_frame,
+        step,
+        smoothing,
+        padding,
+        track_zoom,
+        replace_range,
+        fps,
+        locks,
+    })
+}
+
+fn collect_follow_samples(
+    doc: &photocraft_doc::Document,
+    layer: &photocraft_doc::Layer,
+    aspect_preset: CameraAspectPreset,
+    fp: &FollowLayerParams,
+) -> Vec<(u32, f64, f64, f64)> {
+    let dw = f64::from(doc.size.width.max(1));
+    let dh = f64::from(doc.size.height.max(1));
+    let (ap_w, ap_h) = aspect_preset.aperture_size_in_doc(doc.size);
+    let pad = f64::from(fp.padding).max(1.0);
+    let mut out = Vec::new();
+    let mut f = fp.start_frame;
+    while f <= fp.end_frame && out.len() < MAX_REPORTED_KEYS {
+        if let Some(r) = layer_bounds_at_frame(layer, f as usize, 0) {
+            let cx = (f64::from(r.x0) + f64::from(r.x1)) * 0.5;
+            let cy = (f64::from(r.y0) + f64::from(r.y1)) * 0.5;
+            let x = (cx - dw * 0.5).clamp(-f64::from(MAX_CAMERA_OFFSET), f64::from(MAX_CAMERA_OFFSET));
+            let y = (cy - dh * 0.5).clamp(-f64::from(MAX_CAMERA_OFFSET), f64::from(MAX_CAMERA_OFFSET));
+            let tw = f64::from(r.width().max(1)) * pad;
+            let th = f64::from(r.height().max(1)) * pad;
+            let z = (ap_w / tw).min(ap_h / th).clamp(f64::from(MIN_CAMERA_ZOOM), f64::from(MAX_CAMERA_ZOOM));
+            out.push((f, x, y, z));
+        }
+        if f == fp.end_frame {
+            break;
+        }
+        let next = f.saturating_add(fp.step);
+        f = if next > fp.end_frame { fp.end_frame } else { next };
+    }
+    out
+}
+
+fn build_followed_keys(track: &CameraTrack, samples: &[(u32, f64, f64, f64)], fp: &FollowLayerParams) -> Vec<CameraKey> {
+    let raw_x: Vec<f64> = samples.iter().map(|s| s.1).collect();
+    let raw_y: Vec<f64> = samples.iter().map(|s| s.2).collect();
+    let raw_ln_z: Vec<f64> = samples.iter().map(|s| s.3.max(f64::from(MIN_CAMERA_ZOOM)).ln()).collect();
+    let sx = bidirectional_ema(&raw_x, fp.smoothing);
+    let sy = bidirectional_ema(&raw_y, fp.smoothing);
+    let slz = bidirectional_ema(&raw_ln_z, fp.smoothing);
+
+    let last_idx = samples.len().saturating_sub(1);
+    let mut keys = Vec::with_capacity(samples.len());
+    for (i, &(frame, _, _, _)) in samples.iter().enumerate() {
+        let base = track.eval_base_at(frame as usize, fp.fps);
+        let x = if fp.locks.x {
+            base.x
+        } else {
+            (sx.get(i).copied().unwrap_or(f64::from(base.x)) as f32).clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)
+        };
+        let y = if fp.locks.y {
+            base.y
+        } else {
+            (sy.get(i).copied().unwrap_or(f64::from(base.y)) as f32).clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET)
+        };
+        let zoom = if fp.locks.zoom || !fp.track_zoom {
+            base.zoom
+        } else {
+            (slz.get(i).copied().unwrap_or_else(|| f64::from(base.zoom).ln()).exp() as f32).clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM)
+        };
+        let interp = if i < last_idx { CameraInterp::EaseInOut } else { CameraInterp::Linear };
+        let mut key = CameraKey { frame, x, y, zoom, rotation: base.rotation, interp, ..CameraKey::default() };
+        key.sanitize();
+        keys.push(key);
+    }
+    keys
+}
+
+fn follow_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.followLayer";
+    let fp = parse_follow_layer_params(s, cmd, p)?;
+
+    s.edit("Auto-Follow Layer with 2D Camera", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let layer_clone = doc.layer(fp.layer_id).ok_or(EngineError::NoLayer(fp.layer_id))?.clone();
+        let aspect_preset = match (fp.cam_id, &doc.cameras) {
+            (Some(id), Some(rig)) => rig.camera(id).map_or(CameraAspectPreset::MatchCanvas, |c| c.aspect_preset),
+            (None, Some(rig)) => rig.active_camera().map_or(CameraAspectPreset::MatchCanvas, |c| c.aspect_preset),
+            _ => CameraAspectPreset::MatchCanvas,
+        };
+        let samples = collect_follow_samples(doc, &layer_clone, aspect_preset, &fp);
+        if samples.is_empty() {
+            return Err(bad(cmd, "target layer has no drawable content in the requested range"));
+        }
+        let track = target_camera_mut(doc, cmd, fp.cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let keys = build_followed_keys(track, &samples, &fp);
+        track.enabled = true;
+        if fp.replace_range {
+            track.keys.retain(|k| !(fp.start_frame..=fp.end_frame).contains(&k.frame));
+        }
+        let generated_keys = keys.len();
+        for k in keys {
+            track.set_key(k);
+        }
+        track.normalize();
+        let id = track.id.0;
+        let key_count = track.keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({
+            "cameraId": id,
+            "layerId": fp.layer_id.0,
+            "keyCount": key_count,
+            "generatedKeys": generated_keys,
+        }))
+    })
+}
+
 fn set_ignore_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "layer.setIgnoreCamera";
     let obj = req_object(cmd, p)?;
@@ -2383,6 +2893,36 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_timeline,
             journal: true,
             run: apply_preset,
+        },
+        CommandSpec {
+            id: "animation.camera.splitAt",
+            label: "Split Camera Motion at Frame",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frame?:current} → {cameraId, frame, keyCount, alreadyKeyed}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: split_at,
+        },
+        CommandSpec {
+            id: "animation.camera.trimSpan",
+            label: "Trim Camera Clip Span",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, newStartFrame:u32, newEndFrame:u32} → {cameraId, movedKeys, startFrame, endFrame, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: trim_span,
+        },
+        CommandSpec {
+            id: "animation.camera.followLayer",
+            label: "Auto-Follow Layer with 2D Camera",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, layer?:u64, startFrame:u32, endFrame:u32, step?:1..24, smoothing?:0..0.95, padding?:1..3, trackZoom?:bool, replaceRange?:bool} → {cameraId, layerId, keyCount, generatedKeys}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: follow_layer,
         },
         CommandSpec {
             id: "layer.setIgnoreCamera",
@@ -2942,5 +3482,198 @@ mod tests {
         s.execute("animation.camera.setSettings", json!({"locked": false})).unwrap();
 
         assert_apply_preset_rejects_hostile(&mut s);
+    }
+
+    #[test]
+    fn split_at_preserves_bezier_curve_and_trim_span_rescales_atomically() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 40, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute(
+            "animation.camera.setKey",
+            json!({
+                "frame": 0,
+                "x": 0.0,
+                "y": 0.0,
+                "zoom": 1.0,
+                "rotation": 0.0,
+                "interp": "bezier",
+                "cp1": [0.80, 0.05],
+                "cp2": [0.20, 0.95]
+            }),
+        )
+        .unwrap();
+        s.execute(
+            "animation.camera.setKey",
+            json!({"frame": 20, "x": 160.0, "y": -80.0, "zoom": 2.4, "rotation": 45.0, "interp": "linear"}),
+        )
+        .unwrap();
+
+        // Snapshot exact Bezier trajectory across all 21 frames before splitAt.
+        let before_poses: Vec<CameraPose> = {
+            let track = s.active().unwrap().doc.active_camera().unwrap();
+            (0..=20).map(|f| track.eval_base_at(f, 24.0)).collect()
+        };
+
+        let past_before = s.active().unwrap().history.past_len();
+        let split_res = s.execute("animation.camera.splitAt", json!({"frame": 8})).unwrap();
+        assert_eq!(split_res["frame"], 8);
+        assert_eq!(split_res["keyCount"], 3);
+        assert_eq!(split_res["alreadyKeyed"], false);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+
+        // Verify evaluated poses match the original Bezier curve to < 1e-2 everywhere!
+        {
+            let track = s.active().unwrap().doc.active_camera().unwrap();
+            for (f, orig) in before_poses.iter().enumerate() {
+                let after = track.eval_base_at(f, 24.0);
+                assert!((after.x - orig.x).abs() < 1e-2, "frame {f} x drift: {} vs {}", after.x, orig.x);
+                assert!((after.y - orig.y).abs() < 1e-2, "frame {f} y drift: {} vs {}", after.y, orig.y);
+                assert!((after.zoom - orig.zoom).abs() < 1e-2, "frame {f} zoom drift: {} vs {}", after.zoom, orig.zoom);
+                assert!((after.rotation - orig.rotation).abs() < 1e-2, "frame {f} rot drift: {} vs {}", after.rotation, orig.rotation);
+            }
+        }
+
+        // Calling splitAt on an already-keyed frame succeeds without altering key count or Undo stack.
+        let dup_split = s.execute("animation.camera.splitAt", json!({"frame": 8})).unwrap();
+        assert_eq!(dup_split["alreadyKeyed"], true);
+        assert_eq!(dup_split["keyCount"], 3);
+
+        // 1 Undo restores original 2 keys.
+        assert!(s.undo());
+        assert_eq!(s.execute("animation.camera.info", json!({})).unwrap()["keyCount"], 2);
+        assert!(s.redo());
+        assert_eq!(s.execute("animation.camera.info", json!({})).unwrap()["keyCount"], 3);
+
+        // Add an ImpactShake inside 0..=20 and trimSpan 0..=20 -> 4..=34 (1.5x stretch).
+        s.execute("animation.camera.shake.addImpact", json!({"startFrame": 10, "durationFrames": 6, "intensity": 20.0})).unwrap();
+        let past_trim = s.active().unwrap().history.past_len();
+        let trim_res = s
+            .execute("animation.camera.trimSpan", json!({"startFrame": 0, "endFrame": 20, "newStartFrame": 4, "newEndFrame": 34}))
+            .unwrap();
+        assert_eq!(trim_res["movedKeys"], 3);
+        assert_eq!(trim_res["startFrame"], 4);
+        assert_eq!(trim_res["endFrame"], 34);
+        assert_eq!(s.active().unwrap().history.past_len(), past_trim + 1);
+
+        let info = s.execute("animation.camera.info", json!({})).unwrap();
+        let frames: Vec<u64> = info["keys"].as_array().unwrap().iter().map(|k| k["frame"].as_u64().unwrap()).collect();
+        assert_eq!(frames, vec![4, 16, 34]);
+        let imp = &info["impactShakes"].as_array().unwrap()[0];
+        assert_eq!(imp["startFrame"], 19);
+        assert_eq!(imp["durationFrames"], 9);
+
+        // 1 Undo restores pre-trim frames and impact shake.
+        assert!(s.undo());
+        let undone = s.execute("animation.camera.info", json!({})).unwrap();
+        let undone_frames: Vec<u64> = undone["keys"].as_array().unwrap().iter().map(|k| k["frame"].as_u64().unwrap()).collect();
+        assert_eq!(undone_frames, vec![0, 8, 20]);
+        assert_eq!(undone["impactShakes"].as_array().unwrap()[0]["startFrame"], 10);
+
+        // Hostile inputs rejected with Err.
+        for bad in [json!("bad"), json!({"frame": 9999}), json!({"cameraId": 9999})] {
+            assert!(s.execute("animation.camera.splitAt", bad).is_err());
+        }
+        for bad in [
+            json!("bad"),
+            json!({}),
+            json!({"startFrame": 10, "endFrame": 10, "newStartFrame": 0, "newEndFrame": 5}),
+            json!({"startFrame": 0, "endFrame": 10, "newStartFrame": 8, "newEndFrame": 4}),
+            json!({"startFrame": 0, "endFrame": 999, "newStartFrame": 0, "newEndFrame": 5}),
+            json!({"startFrame": 25, "endFrame": 30, "newStartFrame": 25, "newEndFrame": 35}),
+        ] {
+            assert!(s.execute("animation.camera.trimSpan", bad).is_err());
+        }
+    }
+
+    #[test]
+    fn follow_layer_tracks_animated_cel_bounds_and_honors_locks() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 200, "height": 100})).unwrap();
+        s.execute("timeline.create", json!({"duration": 10, "fps": 24.0})).unwrap();
+
+        // Populate an animated VideoData layer with two distinct drawn cels:
+        // frames 0..=4: box at x=[20..40], y=[40..60] -> center (30, 50) -> offset (-70, 0)
+        // frames 5..=9: box at x=[160..180], y=[10..30] -> center (170, 20) -> offset (+70, -30)
+        let layer_id = s.active().unwrap().selected_layers()[0];
+        let fmt = photocraft_doc::PixelFormat::RGBA8;
+        let mut s_left = photocraft_raster::Surface::new(fmt);
+        s_left.fill_rect(photocraft_geom::Rect::new(20, 40, 40, 60), &[1.0, 0.2, 0.2, 1.0]);
+        let mut s_right = photocraft_raster::Surface::new(fmt);
+        s_right.fill_rect(photocraft_geom::Rect::new(160, 10, 180, 30), &[0.2, 0.8, 0.2, 1.0]);
+        let frames_vec = vec![
+            s_left.clone(),
+            s_left.clone(),
+            s_left.clone(),
+            s_left.clone(),
+            s_left,
+            s_right.clone(),
+            s_right.clone(),
+            s_right.clone(),
+            s_right.clone(),
+            s_right,
+        ];
+        s.edit("Seed Video Layer", move |doc, _| {
+            let path = doc.path_of(layer_id).unwrap();
+            let layer = doc.layer_at_mut(&path).unwrap();
+            layer.video = Some(photocraft_doc::VideoData::new(frames_vec, 24.0));
+            Ok(Value::Null)
+        })
+        .unwrap();
+
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 0, "x": 0.0, "y": 12.0, "zoom": 1.0})).unwrap();
+        // Lock Y channel so followLayer only animates X (and zoom when requested).
+        s.execute("animation.camera.setLocks", json!({"lockY": true})).unwrap();
+
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.camera.followLayer",
+                json!({
+                    "layer": layer_id.0,
+                    "startFrame": 0,
+                    "endFrame": 8,
+                    "step": 2,
+                    "smoothing": 0.0,
+                    "padding": 1.25,
+                    "trackZoom": true,
+                    "replaceRange": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["layerId"], layer_id.0);
+        assert_eq!(res["generatedKeys"], 5);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+
+        let info0 = s.execute("animation.camera.info", json!({"frame": 0})).unwrap();
+        let info8 = s.execute("animation.camera.info", json!({"frame": 8})).unwrap();
+        assert!((info0["pose"]["x"].as_f64().unwrap() - (-70.0)).abs() < 1e-2);
+        assert!((info8["pose"]["x"].as_f64().unwrap() - 70.0).abs() < 1e-2);
+        // Locked Y stays at 12.0 across the entire tracked range.
+        assert!((info0["pose"]["y"].as_f64().unwrap() - 12.0).abs() < 1e-2);
+        assert!((info8["pose"]["y"].as_f64().unwrap() - 12.0).abs() < 1e-2);
+        // trackZoom=true zoomed in to frame the 20x20 box inside 200x100 with 1.25x padding (100 / 25 = 4.0x).
+        assert!((info0["pose"]["zoom"].as_f64().unwrap() - 4.0).abs() < 1e-2);
+
+        // 1 Undo restores original single key.
+        assert!(s.undo());
+        assert_eq!(s.execute("animation.camera.info", json!({})).unwrap()["keyCount"], 1);
+
+        // Hostile params rejected with Err.
+        for bad in [
+            json!("bad"),
+            json!({}),
+            json!({"startFrame": 8, "endFrame": 2}),
+            json!({"startFrame": 0, "endFrame": 999}),
+            json!({"startFrame": 0, "endFrame": 4, "step": 0}),
+            json!({"startFrame": 0, "endFrame": 4, "step": 25}),
+            json!({"startFrame": 0, "endFrame": 4, "smoothing": 0.99}),
+            json!({"startFrame": 0, "endFrame": 4, "padding": 0.5}),
+            json!({"startFrame": 0, "endFrame": 4, "layer": 999_999}),
+        ] {
+            assert!(s.execute("animation.camera.followLayer", bad.clone()).is_err(), "accepted {bad}");
+        }
     }
 }

@@ -9,7 +9,7 @@ use photocraft_doc::{CameraInterp, CameraPose, CameraSafeGuides, CameraTrack, Do
 use photocraft_engine::CameraChannelLocks;
 use serde_json::json;
 
-use super::camera_overlay::{active_camera_for_edit, active_camera_for_preview, effective_edit_pose, effective_preview_pose};
+use super::camera_overlay::{active_camera_for_edit, active_camera_for_preview, effective_edit_pose};
 use crate::PhotocraftApp;
 use crate::canvas::ViewXform;
 use crate::theme::Tokens;
@@ -686,6 +686,44 @@ fn paint_preset_preview_if_any(
         .galley(pos2(chip.left() + 5.0, chip.center().y - g.size().y * 0.5), g, t.warning);
 }
 
+fn apply_viewfinder_shake(cam: &CameraTrack, base: CameraPose, frame: usize, fps: f32) -> CameraPose {
+    if !cam.has_shake() {
+        return base;
+    }
+    let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
+    let f = frame as f64;
+    let (mut dx, mut dy, mut drot) = cam.handheld.eval_offset(f / safe_fps);
+    for imp in &cam.impact_shakes {
+        let (ix, iy, ir) = imp.eval_offset(f, safe_fps);
+        dx += ix;
+        dy += iy;
+        drot += ir;
+    }
+    let clamp_f = |v: f64, fallback: f32, lo: f32, hi: f32| -> f32 {
+        let f32v = v as f32;
+        if f32v.is_finite() { f32v.clamp(lo, hi) } else { fallback }
+    };
+    CameraPose {
+        x: clamp_f(f64::from(base.x) + dx, base.x, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+        y: clamp_f(f64::from(base.y) + dy, base.y, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+        zoom: base.zoom,
+        rotation: clamp_f(f64::from(base.rotation) + drot, base.rotation, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+    }
+}
+
+fn viewfinder_camera_pose(app: &PhotocraftApp, cam: &CameraTrack, frame: usize, fps: f32, edit_mode: bool) -> CameraPose {
+    if edit_mode {
+        return effective_edit_pose(app, cam, frame, fps);
+    }
+    if let Some((cid, f, preview_base)) = app.ui.timeline.camera_free_preview
+        && cid == cam.id.0
+        && f == frame
+    {
+        return apply_viewfinder_shake(cam, preview_base, frame, fps);
+    }
+    cam.eval_final_at(frame, fps)
+}
+
 /// Paints the 2D Camera Viewfinder rectangle, safe guides, and interactive Edit Mode gizmos.
 pub(crate) fn paint_viewfinder_overlay(
     app: &mut PhotocraftApp,
@@ -708,11 +746,7 @@ pub(crate) fn paint_viewfinder_overlay(
     if (edit_mode || app.ui.timeline.camera_overlay_visible)
         && let Some(cam) = cam
     {
-        let pose = if edit_mode {
-            effective_edit_pose(app, cam, tl.current, tl.fps)
-        } else {
-            effective_preview_pose(app, cam, tl.current, tl.fps)
-        };
+        let pose = viewfinder_camera_pose(app, cam, tl.current, tl.fps, edit_mode);
         let out_size = cam.output_size(doc.size);
         let pts: [Pos2; 4] = pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
         let locks = app.session.camera_channel_locks(doc.id, cam.id);

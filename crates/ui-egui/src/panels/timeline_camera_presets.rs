@@ -2,7 +2,9 @@
 //! 4-mode range targeting, anime stepped timing (On-2s / On-3s / Match Step), custom presets,
 //! and ultra-lightweight GPU-only live hover/select preview.
 
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::TAU;
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -245,10 +247,24 @@ pub struct CustomCameraPreset {
     pub keys: Vec<CustomCameraPresetKey>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetSelectionId {
     BuiltIn(String),
     Custom(u64),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPreviewTrack {
+    pub fingerprint: u64,
+    pub track: CameraTrack,
+    pub path_doc: Vec<[f32; 2]>,
+    pub label: String,
+}
+
+impl PartialEq for CachedPreviewTrack {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -279,6 +295,8 @@ pub struct CameraPresetsUiState {
     pub preview_start_time: f64,
     #[serde(skip)]
     pub last_preview_key: Option<PresetSelectionId>,
+    #[serde(skip)]
+    pub(crate) preview_cache: Option<CachedPreviewTrack>,
 }
 
 impl Default for CameraPresetsUiState {
@@ -299,6 +317,7 @@ impl Default for CameraPresetsUiState {
             custom_loaded: false,
             preview_start_time: 0.0,
             last_preview_key: None,
+            preview_cache: None,
         }
     }
 }
@@ -665,23 +684,67 @@ fn builtin_action_samples(id: &str) -> Vec<RelSample> {
     }
 }
 
+fn invert_return_interp(interp: CameraInterp) -> CameraInterp {
+    match interp {
+        CameraInterp::EaseIn => CameraInterp::EaseOut,
+        CameraInterp::EaseOut => CameraInterp::EaseIn,
+        CameraInterp::Bezier { cp1, cp2 } => CameraInterp::Bezier {
+            cp1: [1.0 - cp2[0], 1.0 - cp2[1]],
+            cp2: [1.0 - cp1[0], 1.0 - cp1[1]],
+        }
+        .sanitized(),
+        other => other,
+    }
+}
+
 fn mirror_for_return(samples: Vec<RelSample>) -> Vec<RelSample> {
-    if samples.len() < 2 {
+    let n = samples.len();
+    if n < 2 {
         return samples;
     }
-    let mut out = Vec::with_capacity(samples.len() * 2 - 1);
-    for s in &samples {
+    let mut out = Vec::with_capacity(n * 2 - 1);
+    for s in &samples[..n - 1] {
         out.push(RelSample { t: s.t * 0.5, ..*s });
     }
-    for s in samples.iter().rev().skip(1) {
-        let rt = 0.5 + (1.0 - s.t) * 0.5;
-        let interp = match s.interp {
-            CameraInterp::EaseIn => CameraInterp::EaseOut,
-            CameraInterp::EaseOut => CameraInterp::EaseIn,
-            other => other,
-        };
-        out.push(RelSample { t: rt, interp, ..*s });
+    let last = samples[n - 1];
+    if last.t < 1.0 - 1e-5 {
+        out.push(RelSample { t: last.t * 0.5, interp: CameraInterp::Linear, ..last });
     }
+    for i in (1..n).rev() {
+        let s = samples[i];
+        let rt = 0.5 + (1.0 - s.t) * 0.5;
+        let interp = invert_return_interp(samples[i - 1].interp);
+        out.push(RelSample { t: rt, interp, ..s });
+    }
+    let first = samples[0];
+    let end_t = 0.5 + (1.0 - first.t) * 0.5;
+    out.push(RelSample { t: end_t, interp: CameraInterp::Linear, ..first });
+    out
+}
+
+fn mirror_custom_for_return(src: &[CustomCameraPresetKey]) -> Vec<CustomCameraPresetKey> {
+    let n = src.len();
+    if n < 2 {
+        return src.to_vec();
+    }
+    let mut out = Vec::with_capacity(n * 2 - 1);
+    for k in &src[..n - 1] {
+        out.push(CustomCameraPresetKey { t: k.t.clamp(0.0, 1.0) * 0.5, ..k.clone() });
+    }
+    let last = &src[n - 1];
+    let last_t = last.t.clamp(0.0, 1.0);
+    if last_t < 1.0 - 1e-5 {
+        out.push(CustomCameraPresetKey { t: last_t * 0.5, interp: CameraInterp::Linear, ..last.clone() });
+    }
+    for i in (1..n).rev() {
+        let k = &src[i];
+        let rt = 0.5 + (1.0 - k.t.clamp(0.0, 1.0)) * 0.5;
+        let interp = invert_return_interp(src[i - 1].interp);
+        out.push(CustomCameraPresetKey { t: rt, interp, ..k.clone() });
+    }
+    let first = &src[0];
+    let end_t = 0.5 + (1.0 - first.t.clamp(0.0, 1.0)) * 0.5;
+    out.push(CustomCameraPresetKey { t: end_t, interp: CameraInterp::Linear, ..first.clone() });
     out
 }
 
@@ -870,17 +933,11 @@ pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildC
         PresetOriginMode::FromNeutral => CameraPose::default(),
     };
     let strength = if opts.strength.is_finite() { opts.strength.clamp(0.25, 2.0) } else { 1.0 };
-    let mut src: Vec<CustomCameraPresetKey> = preset.keys.clone();
-    if opts.ending == PresetEndingMode::Return && src.len() >= 2 {
-        let mut mirrored = Vec::with_capacity(src.len() * 2 - 1);
-        for k in &src {
-            mirrored.push(CustomCameraPresetKey { t: k.t.clamp(0.0, 1.0) * 0.5, ..k.clone() });
-        }
-        for k in src.iter().rev().skip(1) {
-            mirrored.push(CustomCameraPresetKey { t: 0.5 + (1.0 - k.t.clamp(0.0, 1.0)) * 0.5, ..k.clone() });
-        }
-        src = mirrored;
-    }
+    let src: Vec<CustomCameraPresetKey> = if opts.ending == PresetEndingMode::Return && preset.keys.len() >= 2 {
+        mirror_custom_for_return(&preset.keys)
+    } else {
+        preset.keys.clone()
+    };
     let span = f64::from(ctx.end_frame.saturating_sub(ctx.start_frame));
     let mut keys: Vec<CameraKey> = Vec::with_capacity(src.len().max(1));
     for ck in &src {
@@ -958,43 +1015,70 @@ fn eval_track_preview_pose(track: &CameraTrack, f_cont: f64, fps: f32, stepped: 
     })
 }
 
-struct PreviewEvalParams {
-    range: ResolvedTargetRange,
-    doc_size: photocraft_geom::Size,
-    fps: f32,
-    stepped: bool,
-    phase: f64,
-    lens_preview: bool,
-    camera_id: u64,
+fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() }
 }
 
-fn compute_preview_snapshot(built: &BuiltPresetResult, params: &PreviewEvalParams, label: String) -> CameraPresetPreview {
+fn preview_cache_fingerprint(
+    target_id: &PresetSelectionId,
+    range: ResolvedTargetRange,
+    opts: &PresetBuildOptions,
+    bctx: PresetBuildCtx,
+    custom_presets: &[CustomCameraPreset],
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    target_id.hash(&mut h);
+    range.start.hash(&mut h);
+    range.end.hash(&mut h);
+    canon_f32_bits(opts.strength).hash(&mut h);
+    (opts.origin as u8).hash(&mut h);
+    (opts.ending as u8).hash(&mut h);
+    (opts.easing as u8).hash(&mut h);
+    opts.replace_in_range.hash(&mut h);
+    (opts.step_mode as u8).hash(&mut h);
+    bctx.doc_size.width.hash(&mut h);
+    bctx.doc_size.height.hash(&mut h);
+    canon_f32_bits(bctx.current_start_pose.x).hash(&mut h);
+    canon_f32_bits(bctx.current_start_pose.y).hash(&mut h);
+    canon_f32_bits(bctx.current_start_pose.zoom).hash(&mut h);
+    canon_f32_bits(bctx.current_start_pose.rotation).hash(&mut h);
+    canon_f32_bits(bctx.fps).hash(&mut h);
+    bctx.timeline_step.hash(&mut h);
+    custom_presets.len().hash(&mut h);
+    if let PresetSelectionId::Custom(cid) = target_id
+        && let Some(cp) = custom_presets.iter().find(|p| p.id == *cid)
+    {
+        cp.name.hash(&mut h);
+        cp.keys.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_cached_preview_track(
+    fingerprint: u64,
+    built: &BuiltPresetResult,
+    range: ResolvedTargetRange,
+    bctx: PresetBuildCtx,
+    stepped: bool,
+    label: String,
+) -> CachedPreviewTrack {
     let mut track = CameraTrack { enabled: true, keys: built.keys.clone(), ..CameraTrack::default() };
     if let Some(imp) = built.impact_shake {
         track.impact_shakes.push(imp);
     }
     track.normalize();
-    let span = f64::from(params.range.end.saturating_sub(params.range.start));
-    let f_cont = f64::from(params.range.start) + span * params.phase.clamp(0.0, 1.0);
-    let pose = eval_track_preview_pose(&track, f_cont, params.fps, params.stepped);
-
-    let cx = params.doc_size.width as f32 * 0.5;
-    let cy = params.doc_size.height as f32 * 0.5;
+    let span = f64::from(range.end.saturating_sub(range.start));
+    let cx = bctx.doc_size.width as f32 * 0.5;
+    let cy = bctx.doc_size.height as f32 * 0.5;
     let path_steps = 20usize;
     let mut path_doc = Vec::with_capacity(path_steps + 1);
     for i in 0..=path_steps {
         let t = i as f64 / path_steps as f64;
-        let sample_f = f64::from(params.range.start) + span * t;
-        let sp = eval_track_preview_pose(&track, sample_f, params.fps, params.stepped);
+        let sample_f = f64::from(range.start) + span * t;
+        let sp = eval_track_preview_pose(&track, sample_f, bctx.fps, stepped);
         path_doc.push([cx + sp.x, cy + sp.y]);
     }
-    CameraPresetPreview {
-        camera_id: params.camera_id,
-        pose,
-        path_doc,
-        lens_preview: params.lens_preview,
-        label,
-    }
+    CachedPreviewTrack { fingerprint, track, path_doc, label }
 }
 
 fn interp_to_json(i: CameraInterp) -> Value {
@@ -1130,6 +1214,36 @@ fn capture_custom_preset_from_track(track: &CameraTrack, range: ResolvedTargetRa
     CustomCameraPreset { id: next_id, name, keys }
 }
 
+/// Saves the camera motion inside `[start_frame..=end_frame]` into `ui_state.custom_presets`
+/// and configures the panel's Custom range fields to match.
+pub(crate) fn save_clip_preset_for_range(
+    ui_state: &mut CameraPresetsUiState,
+    doc: &Document,
+    fps: f32,
+    start_frame: u32,
+    end_frame: u32,
+    label: &str,
+) {
+    load_custom_presets_once(ui_state);
+    let (s, e) = (start_frame.min(end_frame), start_frame.max(end_frame));
+    ui_state.range_mode = RangeTargetMode::Custom;
+    ui_state.custom_from_1 = s.saturating_add(1);
+    ui_state.custom_to_1 = e.saturating_add(1);
+    if ui_state.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+        return;
+    }
+    let default_cam = CameraTrack::default();
+    let track = crate::canvas::camera_overlay::active_camera_for_edit(doc).unwrap_or(&default_cam);
+    let next_id = ui_state.custom_presets.iter().map(|p| p.id).max().unwrap_or(0).saturating_add(1);
+    let trimmed = label.trim();
+    let name = if trimmed.is_empty() { format!("Custom Move {next_id}") } else { format!("{trimmed} (F{}..F{})", s + 1, e + 1) };
+    let range = ResolvedTargetRange { start: s, end: e, source_label: "Custom" };
+    let preset = capture_custom_preset_from_track(track, range, fps, name, next_id);
+    ui_state.custom_presets.push(preset);
+    ui_state.category = PresetCategory::Custom;
+    save_custom_presets_disk(&ui_state.custom_presets);
+}
+
 #[derive(Default)]
 struct PresetPanelCollect {
     apply_target: Option<PresetSelectionId>,
@@ -1140,7 +1254,7 @@ struct PresetPanelCollect {
     delete_custom_id: Option<u64>,
 }
 
-fn draw_range_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, range: ResolvedTargetRange, duration: u32) {
+fn draw_range_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState, duration: u32) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
         for mode in RangeTargetMode::ALL {
@@ -1183,7 +1297,6 @@ fn draw_range_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPreset
             ui.add(egui::DragValue::new(&mut ui_state.custom_to_1).range(1..=max_1).speed(0.5));
         });
     }
-    ui.label(RichText::new(range.badge_text()).size(10.5).monospace().color(t.accent_text));
 }
 
 fn draw_build_options_section(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUiState) {
@@ -1461,7 +1574,7 @@ fn collect_visible_cards<'a>(ui_state: &'a CameraPresetsUiState) -> Vec<CardItem
 
 fn draw_presets_grid(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiState, out: &mut PresetPanelCollect) {
     let cards = collect_visible_cards(ui_state);
-    let avail_w = ui.available_width().max(180.0);
+    let avail_w = ui.available_width().max(120.0);
     let cols = if avail_w < 320.0 {
         1usize
     } else if avail_w < 520.0 {
@@ -1470,11 +1583,12 @@ fn draw_presets_grid(ui: &mut egui::Ui, t: &Tokens, ui_state: &CameraPresetsUiSt
         3usize
     };
     let gap = 4.0;
-    let scroll_w = (avail_w - 10.0).max(160.0);
-    let card_w = ((scroll_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
+    let scroll_w = (avail_w - 10.0).max(100.0);
+    let card_w = ((scroll_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(96.0);
 
     egui::ScrollArea::vertical()
         .id_salt(egui::Id::unique("cam-presets-grid-scroll"))
+        .min_scrolled_height(96.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if cards.is_empty() {
@@ -1541,25 +1655,45 @@ fn update_live_preview_state(
     let elapsed = (now - ui_state.preview_start_time).max(0.0);
     let cyc = elapsed % PREVIEW_CYCLE_SEC;
     let phase = (cyc / PREVIEW_MOTION_SEC).clamp(0.0, 1.0);
-    let opts = ui_state.options.clone();
+    let stepped = ui_state.options.step_mode.resolved_step(bctx.timeline_step) > 1 || ui_state.options.easing == PresetEasingMode::Hold;
     let lens_preview = ui_state.lens_preview;
-    let stepped = opts.step_mode.resolved_step(bctx.timeline_step) > 1 || opts.easing == PresetEasingMode::Hold;
-    if let Some((built, label)) = build_for_selection(&target_id, &ui_state.custom_presets, bctx, &opts) {
-        let params = PreviewEvalParams {
-            range,
-            doc_size: bctx.doc_size,
-            fps: bctx.fps,
-            stepped,
-            phase,
-            lens_preview,
-            camera_id,
+    let fp = preview_cache_fingerprint(&target_id, range, &ui_state.options, bctx, &ui_state.custom_presets);
+
+    let cache_hit = ui_state.preview_cache.as_ref().is_some_and(|c| c.fingerprint == fp);
+    if !cache_hit {
+        let Some((built, label)) = build_for_selection(&target_id, &ui_state.custom_presets, bctx, &ui_state.options) else {
+            ui_state.preview_cache = None;
+            app.ui.timeline.camera_preset_preview = None;
+            return;
         };
-        let snap = compute_preview_snapshot(&built, &params, label);
-        app.ui.timeline.camera_preset_preview = Some(snap);
-        ctx.request_repaint_after(Duration::from_millis(PREVIEW_REPAINT_MS));
-    } else {
-        app.ui.timeline.camera_preset_preview = None;
+        ui_state.preview_cache = Some(build_cached_preview_track(fp, &built, range, bctx, stepped, label));
     }
+
+    let Some(cached) = ui_state.preview_cache.as_ref() else {
+        app.ui.timeline.camera_preset_preview = None;
+        return;
+    };
+    let span = f64::from(range.end.saturating_sub(range.start));
+    let f_cont = f64::from(range.start) + span * phase;
+    let pose = eval_track_preview_pose(&cached.track, f_cont, bctx.fps, stepped);
+
+    if cache_hit
+        && let Some(prev) = app.ui.timeline.camera_preset_preview.as_mut()
+        && prev.camera_id == camera_id
+        && prev.lens_preview == lens_preview
+        && prev.label == cached.label
+    {
+        prev.pose = pose;
+    } else {
+        app.ui.timeline.camera_preset_preview = Some(CameraPresetPreview {
+            camera_id,
+            pose,
+            path_doc: cached.path_doc.clone(),
+            lens_preview,
+            label: cached.label.clone(),
+        });
+    }
+    ctx.request_repaint_after(Duration::from_millis(PREVIEW_REPAINT_MS));
 }
 
 fn handle_collected_actions(
@@ -1635,14 +1769,25 @@ pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
     let mut out = PresetPanelCollect::default();
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        draw_range_section(ui, &t, &mut app.ui.timeline.camera_presets_ui, range, tl.duration as u32);
-        draw_build_options_section(ui, &t, &mut app.ui.timeline.camera_presets_ui);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(range.badge_text()).size(10.0).monospace().color(t.accent_text));
         draw_action_bar(ui, &t, &app.ui.timeline.camera_presets_ui, preview_active, &mut out);
+        egui::CollapsingHeader::new(RichText::new(tl!("Range & Build Options")).size(10.5))
+            .id_salt(egui::Id::unique("cam-presets-range-opts-collapse"))
+            .default_open(false)
+            .show(ui, |ui| {
+                draw_range_section(ui, &t, &mut app.ui.timeline.camera_presets_ui, tl.duration as u32);
+                ui.add_space(2.0);
+                draw_build_options_section(ui, &t, &mut app.ui.timeline.camera_presets_ui);
+            });
+        egui::CollapsingHeader::new(RichText::new(tl!("Save Custom")).size(10.5))
+            .id_salt(egui::Id::unique("cam-presets-save-custom-collapse"))
+            .default_open(false)
+            .show(ui, |ui| {
+                draw_save_custom_section(ui, &t, &mut app.ui.timeline.camera_presets_ui, &mut out);
+            });
         ui.separator();
         draw_search_and_categories(ui, &t, &mut app.ui.timeline.camera_presets_ui);
-        ui.add_space(2.0);
-        draw_save_custom_section(ui, &t, &mut app.ui.timeline.camera_presets_ui, &mut out);
         ui.separator();
         draw_presets_grid(ui, &t, &app.ui.timeline.camera_presets_ui, &mut out);
     });
@@ -1753,6 +1898,70 @@ mod tests {
     }
 
     #[test]
+    fn mirror_for_return_inverts_easing_and_bezier_handles() {
+        let bez = CameraInterp::Bezier { cp1: [0.85, 0.05], cp2: [0.15, 0.90] };
+        let forward = vec![
+            RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseIn),
+            RelSample::new(0.4, 0.1, 0.0, 1.2, 0.0, bez),
+            RelSample::new(0.8, 0.2, 0.0, 1.5, 0.0, CameraInterp::EaseOut),
+            RelSample::new(1.0, 0.3, 0.0, 1.8, 0.0, CameraInterp::Linear),
+        ];
+        let mirrored = mirror_for_return(forward);
+        assert_eq!(mirrored.len(), 7);
+        // Forward segments keep original interps.
+        assert_eq!(mirrored[0].interp, CameraInterp::EaseIn);
+        assert_eq!(mirrored[1].interp, bez);
+        assert_eq!(mirrored[2].interp, CameraInterp::EaseOut);
+        // Return segment samples[3] -> samples[2] inverts samples[2].interp (EaseOut -> EaseIn).
+        assert!((mirrored[3].t - 0.5).abs() < 1e-5);
+        assert_eq!(mirrored[3].interp, CameraInterp::EaseIn);
+        // Return segment samples[2] -> samples[1] inverts samples[1].interp (Bezier).
+        assert!((mirrored[4].t - 0.6).abs() < 1e-5);
+        match mirrored[4].interp {
+            CameraInterp::Bezier { cp1, cp2 } => {
+                assert!((cp1[0] - 0.85).abs() < 1e-4 && (cp1[1] - 0.10).abs() < 1e-4);
+                assert!((cp2[0] - 0.15).abs() < 1e-4 && (cp2[1] - 0.95).abs() < 1e-4);
+            }
+            other => panic!("expected mirrored Bezier, got {other:?}"),
+        }
+        // Return segment samples[1] -> samples[0] inverts samples[0].interp (EaseIn -> EaseOut).
+        assert!((mirrored[5].t - 0.8).abs() < 1e-5);
+        assert_eq!(mirrored[5].interp, CameraInterp::EaseOut);
+        assert!((mirrored[6].t - 1.0).abs() < 1e-5);
+
+        // Verify custom preset return mode applies the same inversion.
+        let custom = CustomCameraPreset {
+            id: 1,
+            name: "Custom Bez".into(),
+            keys: vec![
+                CustomCameraPresetKey { t: 0.0, dx: 0.0, dy: 0.0, zoom_ratio: 1.0, drot: 0.0, interp: CameraInterp::EaseIn },
+                CustomCameraPresetKey { t: 0.5, dx: 50.0, dy: 0.0, zoom_ratio: 1.3, drot: 0.0, interp: bez },
+                CustomCameraPresetKey { t: 1.0, dx: 100.0, dy: 0.0, zoom_ratio: 1.6, drot: 0.0, interp: CameraInterp::Linear },
+            ],
+        };
+        let bctx = PresetBuildCtx {
+            start_frame: 0,
+            end_frame: 20,
+            doc_size: photocraft_geom::Size::new(640, 360),
+            current_start_pose: CameraPose::default(),
+            fps: 24.0,
+            timeline_step: 1,
+        };
+        let built = build_custom_preset(&custom, bctx, &PresetBuildOptions { ending: PresetEndingMode::Return, ..PresetBuildOptions::default() });
+        assert_eq!(built.keys.len(), 5);
+        assert_eq!(built.keys[0].interp, CameraInterp::EaseIn);
+        assert_eq!(built.keys[1].interp, bez);
+        match built.keys[2].interp {
+            CameraInterp::Bezier { cp1, cp2 } => {
+                assert!((cp1[0] - 0.85).abs() < 1e-4 && (cp1[1] - 0.10).abs() < 1e-4);
+                assert!((cp2[0] - 0.15).abs() < 1e-4 && (cp2[1] - 0.95).abs() < 1e-4);
+            }
+            other => panic!("expected mirrored custom Bezier, got {other:?}"),
+        }
+        assert_eq!(built.keys[3].interp, CameraInterp::EaseOut);
+    }
+
+    #[test]
     fn camera_presets_panel_registers_in_docking_and_opens_standalone() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.run("file.new", json!({"width": 320, "height": 180})).unwrap();
@@ -1767,10 +1976,18 @@ mod tests {
         assert!(crate::panel_docking::valid_workspace(ws));
         assert_eq!(ws.layout.panels().into_iter().filter(|id| id.as_str() == "cameraPresets").count(), 1);
 
-        // Render cleanly at narrow 220px width without panicking.
+        // Render cleanly at narrow & short 220x260px dimensions without panicking.
         let mut h = Harness::builder()
-            .with_size(vec2(220.0, 480.0))
-            .build_ui_state(|ui, app: &mut PhotocraftApp| camera_presets_panel_body(app, ui), app);
+            .with_size(vec2(220.0, 260.0))
+            .build_ui_state(
+                |ui, app: &mut PhotocraftApp| {
+                    if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                        return;
+                    }
+                    camera_presets_panel_body(app, ui);
+                },
+                app,
+            );
         PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
         h.run_steps(2);
 

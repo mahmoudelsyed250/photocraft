@@ -17,10 +17,29 @@ use crate::theme::Tokens;
 pub(crate) const CAMERA_ROW_H: f32 = 22.0;
 /// Height of the on-demand Camera Cut Track row.
 pub(crate) const CUTS_ROW_H: f32 = 20.0;
+const EDGE_HIT_PX: f32 = 5.0;
+
+/// Dynamically inferred motion or hold clip span on a `CameraTrack` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CameraClipSpan {
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub is_hold: bool,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CameraTrackDragMode {
+    MoveKeys,
+    MoveClip { start_frame: u32, end_frame: u32 },
+    ResizeLeft { start_frame: u32, end_frame: u32, new_start: u32 },
+    ResizeRight { start_frame: u32, end_frame: u32, new_end: u32 },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CameraKeyDragState {
     pub camera_id: u64,
+    pub mode: CameraTrackDragMode,
     pub frames: Vec<usize>,
     pub origin_frame: usize,
     pub delta: i32,
@@ -56,6 +75,7 @@ pub(crate) struct CameraMenuResult {
     pub set_drag_to_frame: Option<bool>,
     pub copy_pose: Option<CameraPose>,
     pub set_stretch_factor: Option<f32>,
+    pub save_clip_as_preset: Option<(u32, u32, String)>,
 }
 
 pub(crate) struct CameraDropdownState<'a> {
@@ -1035,6 +1055,39 @@ fn paint_pose_framing_tools(
         if dtf_resp.clicked() && !cam.locked {
             res.set_drag_to_frame = Some(!state.drag_to_frame);
         }
+        let can_follow = state.active_layer.is_some() && !cam.locked;
+        if ui
+            .add_enabled(can_follow, egui::Button::new("Auto-Follow Layer").small())
+            .on_hover_text("Automatically track the active layer across the active frame range")
+            .clicked()
+            && let Some((layer_id, _, _)) = state.active_layer
+        {
+            let max_f = state.tl.duration.saturating_sub(1);
+            let (sf, ef) = state
+                .selected_frame_range
+                .or_else(|| {
+                    let ws = state.tl.work_start.min(max_f);
+                    let we = state.tl.work_end.min(state.tl.duration);
+                    (we > ws.saturating_add(1)).then_some((ws, we.saturating_sub(1)))
+                })
+                .unwrap_or((0, max_f));
+            res.stop = true;
+            res.discard_free_preview = true;
+            res.actions.push((
+                "animation.camera.followLayer",
+                json!({
+                    "cameraId": cam.id.0,
+                    "layer": layer_id,
+                    "startFrame": sf,
+                    "endFrame": ef,
+                    "step": state.tl.step.clamp(1, 24),
+                    "smoothing": 0.45,
+                    "padding": 1.20,
+                    "trackZoom": false,
+                    "replaceRange": true,
+                }),
+            ));
+        }
     });
 }
 
@@ -1878,27 +1931,105 @@ pub(crate) fn paint_camera_cuts_stack_header(
     }
 }
 
-fn diamond_points(center: Pos2, r: f32) -> Vec<Pos2> {
-    vec![pos2(center.x, center.y - r), pos2(center.x + r, center.y), pos2(center.x, center.y + r), pos2(center.x - r, center.y)]
+fn segment_is_hold(a: &photocraft_doc::CameraKey, b: &photocraft_doc::CameraKey) -> bool {
+    let all_hold = a.effective_interp_x() == CameraInterp::Hold
+        && a.effective_interp_y() == CameraInterp::Hold
+        && a.effective_interp_zoom() == CameraInterp::Hold
+        && a.effective_interp_rot() == CameraInterp::Hold;
+    if all_hold {
+        return true;
+    }
+    (b.x - a.x).abs() <= 1e-3
+        && (b.y - a.y).abs() <= 1e-3
+        && (b.zoom - a.zoom).abs() <= 1e-3
+        && (b.rotation - a.rotation).abs() <= 1e-3
 }
 
-fn hit_key_at_pointer(cam: &CameraTrack, content_x0: f32, p: f32, pos: Pos2) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
-    for k in &cam.keys {
-        let cx = content_x0 + (k.frame as f32 + 0.5) * p;
-        let d = (pos.x - cx).abs();
-        if d <= (p * 0.45).clamp(6.0, 11.0) && best.is_none_or(|(_, bd)| d < bd) {
-            best = Some((k.frame as usize, d));
+fn clip_auto_label(keys: &[photocraft_doc::CameraKey], is_hold: bool) -> String {
+    if is_hold {
+        return "Hold".to_owned();
+    }
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        return "Move".to_owned();
+    };
+    let dx = last.x - first.x;
+    let dy = last.y - first.y;
+    let drot = last.rotation - first.rotation;
+    let mut max_dx = 0.0_f32;
+    let mut max_dy = 0.0_f32;
+    let mut max_drot = 0.0_f32;
+    let mut min_z = first.zoom.max(MIN_CAMERA_ZOOM);
+    let mut max_z = min_z;
+    for k in keys {
+        max_dx = max_dx.max((k.x - first.x).abs());
+        max_dy = max_dy.max((k.y - first.y).abs());
+        max_drot = max_drot.max((k.rotation - first.rotation).abs());
+        let z = k.zoom.max(MIN_CAMERA_ZOOM);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
+    let moved_x = max_dx > 1.0;
+    let moved_y = max_dy > 1.0;
+    let moved_z = (max_z / min_z - 1.0).abs() > 0.03;
+    let moved_r = max_drot > 0.5;
+    if moved_r && !moved_x && !moved_y && !moved_z {
+        let deg = if drot.abs() >= 1.0 { drot.round() as i32 } else { max_drot.round() as i32 };
+        return format!("Roll {deg}");
+    }
+    if moved_z && !moved_x && !moved_y && !moved_r {
+        return format!("Zoom {:.1}x", last.zoom);
+    }
+    if moved_x && !moved_y && !moved_z && !moved_r {
+        let px = dx.round() as i32;
+        return if px >= 0 { format!("Pan +{px}") } else { format!("Pan {px}") };
+    }
+    if moved_y && !moved_x && !moved_z && !moved_r {
+        let py = dy.round() as i32;
+        return if py == 0 {
+            "Tilt".to_owned()
+        } else if py > 0 {
+            format!("Tilt +{py}")
+        } else {
+            format!("Tilt {py}")
+        };
+    }
+    "Move".to_owned()
+}
+
+/// Dynamically groups adjacent camera keyframes into contiguous motion clips and hold spans.
+pub(crate) fn extract_camera_clips(cam: &CameraTrack) -> Vec<CameraClipSpan> {
+    if cam.keys.len() < 2 {
+        return Vec::new();
+    }
+    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
+    for i in 0..cam.keys.len() - 1 {
+        let is_hold = segment_is_hold(&cam.keys[i], &cam.keys[i + 1]);
+        if let Some(last) = spans.last_mut()
+            && last.2 == is_hold
+        {
+            last.1 = i + 1;
+        } else {
+            spans.push((i, i + 1, is_hold));
         }
     }
-    best.map(|(f, _)| f)
+    spans
+        .into_iter()
+        .filter_map(|(i0, i1, is_hold)| {
+            let slice = cam.keys.get(i0..=i1)?;
+            let first = slice.first()?;
+            let last = slice.last()?;
+            Some(CameraClipSpan {
+                start_frame: first.frame,
+                end_frame: last.frame,
+                is_hold,
+                label: clip_auto_label(slice, is_hold),
+            })
+        })
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_camera_keys_and_ghosts(
-    painter: &egui::Painter,
-    t: &Tokens,
-    cam: &CameraTrack,
+#[derive(Clone, Copy)]
+struct TrackGeom {
     track_rect: Rect,
     content_x0: f32,
     p: f32,
@@ -1906,34 +2037,243 @@ fn paint_camera_keys_and_ghosts(
     last_vis: usize,
     len: usize,
     cur: usize,
+}
+
+fn clip_bar_rect(clip: &CameraClipSpan, geom: TrackGeom) -> Rect {
+    let (x0, x1) = if clip.is_hold {
+        (
+            geom.content_x0 + (clip.start_frame as f32 + 0.5) * geom.p,
+            geom.content_x0 + (clip.end_frame as f32 + 0.5) * geom.p,
+        )
+    } else {
+        (
+            geom.content_x0 + clip.start_frame as f32 * geom.p + 1.0,
+            geom.content_x0 + (clip.end_frame as f32 + 1.0) * geom.p - 1.0,
+        )
+    };
+    Rect::from_min_max(
+        pos2(x0, geom.track_rect.top() + 2.0),
+        pos2(x1.max(x0 + 2.0), geom.track_rect.bottom() - 2.0),
+    )
+}
+
+fn diamond_points(center: Pos2, r: f32) -> Vec<Pos2> {
+    vec![pos2(center.x, center.y - r), pos2(center.x + r, center.y), pos2(center.x, center.y + r), pos2(center.x - r, center.y)]
+}
+
+fn hit_key_at_pointer(cam: &CameraTrack, content_x0: f32, p: f32, pos: Pos2) -> Option<usize> {
+    let hit_r = (p * 0.30).clamp(4.5, 6.5);
+    let mut best: Option<(usize, f32)> = None;
+    for k in &cam.keys {
+        let cx = content_x0 + (k.frame as f32 + 0.5) * p;
+        let d = (pos.x - cx).abs();
+        if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((k.frame as usize, d));
+        }
+    }
+    best.map(|(f, _)| f)
+}
+
+fn hit_clip_edge(clips: &[CameraClipSpan], geom: TrackGeom, pos: Pos2) -> Option<(usize, bool)> {
+    for want_hold in [false, true] {
+        for (idx, clip) in clips.iter().enumerate() {
+            if clip.is_hold != want_hold {
+                continue;
+            }
+            let r = clip_bar_rect(clip, geom);
+            if !((r.top() - 2.0)..=(r.bottom() + 2.0)).contains(&pos.y) {
+                continue;
+            }
+            if (pos.x - r.left()).abs() <= EDGE_HIT_PX {
+                return Some((idx, true));
+            }
+            if (pos.x - r.right()).abs() <= EDGE_HIT_PX {
+                return Some((idx, false));
+            }
+        }
+    }
+    None
+}
+
+fn hit_clip_body(clips: &[CameraClipSpan], geom: TrackGeom, pos: Pos2) -> Option<usize> {
+    for want_hold in [false, true] {
+        for (idx, clip) in clips.iter().enumerate() {
+            if clip.is_hold != want_hold {
+                continue;
+            }
+            let r = clip_bar_rect(clip, geom);
+            if r.contains(pos) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn clip_at_frame(clips: &[CameraClipSpan], frame: u32) -> Option<&CameraClipSpan> {
+    clips
+        .iter()
+        .find(|c| !c.is_hold && (c.start_frame..=c.end_frame).contains(&frame))
+        .or_else(|| clips.iter().find(|c| c.is_hold && (c.start_frame..=c.end_frame).contains(&frame)))
+}
+
+fn clip_key_frames(cam: &CameraTrack, start_frame: u32, end_frame: u32) -> Vec<usize> {
+    cam.keys
+        .iter()
+        .map(|k| k.frame)
+        .filter(|&f| (start_frame..=end_frame).contains(&f))
+        .map(|f| f as usize)
+        .collect()
+}
+
+fn paint_camera_clips(
+    painter: &egui::Painter,
+    t: &Tokens,
+    cam: &CameraTrack,
+    clips: &[CameraClipSpan],
+    geom: TrackGeom,
+    selection: &TimelineSelection,
+) {
+    for want_hold in [true, false] {
+        for clip in clips {
+            if clip.is_hold != want_hold {
+                continue;
+            }
+            if (clip.end_frame as usize) < geom.first_vis || (clip.start_frame as usize) > geom.last_vis {
+                continue;
+            }
+            let r = clip_bar_rect(clip, geom);
+            let any_sel = cam
+                .keys
+                .iter()
+                .any(|k| (clip.start_frame..=clip.end_frame).contains(&k.frame) && selection.contains_camera_frame(k.frame as usize));
+            let (fill, stroke, text_col) = if clip.is_hold {
+                (t.field.gamma_multiply(0.75), Stroke::new(1.0, t.field_border), t.text_dim)
+            } else if cam.enabled {
+                (
+                    t.accent.gamma_multiply(if any_sel { 0.30 } else { 0.20 }),
+                    Stroke::new(1.0, if any_sel { t.warning } else { t.accent }),
+                    t.accent_text,
+                )
+            } else {
+                (t.text_dim.gamma_multiply(0.14), Stroke::new(1.0, t.card_border), t.text_dim)
+            };
+            painter.rect_filled(r, CornerRadius::from(3.0), fill);
+            painter.rect_stroke(r, CornerRadius::from(3.0), stroke, StrokeKind::Inside);
+
+            if !clip.is_hold && !cam.locked && r.width() >= 18.0 {
+                let grip_col = stroke.color.gamma_multiply(0.75);
+                let y0 = r.top() + 4.0;
+                let y1 = r.bottom() - 4.0;
+                painter.line_segment([pos2(r.left() + 2.5, y0), pos2(r.left() + 2.5, y1)], Stroke::new(1.2, grip_col));
+                painter.line_segment([pos2(r.right() - 2.5, y0), pos2(r.right() - 2.5, y1)], Stroke::new(1.2, grip_col));
+            }
+            if r.width() >= 34.0 {
+                let text_clip = r.shrink2(vec2(7.0, 1.0));
+                if text_clip.width() > 6.0 {
+                    painter.with_clip_rect(text_clip).text(
+                        pos2(text_clip.center().x, text_clip.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        &clip.label,
+                        egui::FontId::monospace(8.5),
+                        text_col,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn paint_camera_drag_ghost(painter: &egui::Painter, t: &Tokens, geom: TrackGeom, drag: &CameraKeyDragState) {
+    let span_y = geom.track_rect.center().y;
+    let max_f = geom.len.saturating_sub(1);
+    match drag.mode {
+        CameraTrackDragMode::MoveKeys => {
+            if drag.delta == 0 {
+                return;
+            }
+            for &src in &drag.frames {
+                let dst = (src as isize + drag.delta as isize).clamp(0, max_f as isize) as usize;
+                if (geom.first_vis..=geom.last_vis).contains(&dst) {
+                    let gx = geom.content_x0 + (dst as f32 + 0.5) * geom.p;
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond_points(pos2(gx, span_y), 5.0),
+                        t.warning.gamma_multiply(0.35),
+                        Stroke::new(1.4, t.warning),
+                    ));
+                }
+            }
+            let anchor_dst = (drag.origin_frame as isize + drag.delta as isize).clamp(0, max_f as isize) as usize;
+            let gx = geom.content_x0 + (anchor_dst as f32 + 0.5) * geom.p;
+            let sign = if drag.delta > 0 { "+" } else { "" };
+            painter.text(pos2(gx + 8.0, span_y), egui::Align2::LEFT_CENTER, format!("{sign}{}f", drag.delta), egui::FontId::monospace(9.5), t.warning);
+        }
+        CameraTrackDragMode::MoveClip { start_frame, end_frame } => {
+            if drag.delta == 0 {
+                return;
+            }
+            let ns = (start_frame as isize + drag.delta as isize).clamp(0, max_f as isize) as u32;
+            let ne = (end_frame as isize + drag.delta as isize).clamp(0, max_f as isize) as u32;
+            let x0 = geom.content_x0 + ns as f32 * geom.p + 1.0;
+            let x1 = geom.content_x0 + (ne as f32 + 1.0) * geom.p - 1.0;
+            let gr = Rect::from_min_max(pos2(x0, geom.track_rect.top() + 2.0), pos2(x1.max(x0 + 4.0), geom.track_rect.bottom() - 2.0));
+            painter.rect_filled(gr, CornerRadius::from(3.0), t.warning.gamma_multiply(0.22));
+            painter.rect_stroke(gr, CornerRadius::from(3.0), Stroke::new(1.4, t.warning), StrokeKind::Inside);
+            let sign = if drag.delta > 0 { "+" } else { "" };
+            let tag = format!("F{}..F{} ({sign}{}f)", ns + 1, ne + 1, drag.delta);
+            painter.text(pos2(gr.center().x, span_y), egui::Align2::CENTER_CENTER, tag, egui::FontId::monospace(9.0), t.warning);
+        }
+        CameraTrackDragMode::ResizeLeft { end_frame, new_start, .. } => {
+            let x0 = geom.content_x0 + new_start as f32 * geom.p + 1.0;
+            let x1 = geom.content_x0 + (end_frame as f32 + 1.0) * geom.p - 1.0;
+            let gr = Rect::from_min_max(pos2(x0, geom.track_rect.top() + 2.0), pos2(x1.max(x0 + 4.0), geom.track_rect.bottom() - 2.0));
+            painter.rect_filled(gr, CornerRadius::from(3.0), t.warning.gamma_multiply(0.22));
+            painter.rect_stroke(gr, CornerRadius::from(3.0), Stroke::new(1.5, t.warning), StrokeKind::Inside);
+            let dur = end_frame.saturating_sub(new_start).saturating_add(1);
+            let tag = format!("F{}..F{} ({dur}f)", new_start + 1, end_frame + 1);
+            painter.text(pos2(gr.center().x, span_y), egui::Align2::CENTER_CENTER, tag, egui::FontId::monospace(9.0), t.warning);
+        }
+        CameraTrackDragMode::ResizeRight { start_frame, new_end, .. } => {
+            let x0 = geom.content_x0 + start_frame as f32 * geom.p + 1.0;
+            let x1 = geom.content_x0 + (new_end as f32 + 1.0) * geom.p - 1.0;
+            let gr = Rect::from_min_max(pos2(x0, geom.track_rect.top() + 2.0), pos2(x1.max(x0 + 4.0), geom.track_rect.bottom() - 2.0));
+            painter.rect_filled(gr, CornerRadius::from(3.0), t.warning.gamma_multiply(0.22));
+            painter.rect_stroke(gr, CornerRadius::from(3.0), Stroke::new(1.5, t.warning), StrokeKind::Inside);
+            let dur = new_end.saturating_sub(start_frame).saturating_add(1);
+            let tag = format!("F{}..F{} ({dur}f)", start_frame + 1, new_end + 1);
+            painter.text(pos2(gr.center().x, span_y), egui::Align2::CENTER_CENTER, tag, egui::FontId::monospace(9.0), t.warning);
+        }
+    }
+}
+
+fn paint_camera_keys_and_ghosts(
+    painter: &egui::Painter,
+    t: &Tokens,
+    cam: &CameraTrack,
+    clips: &[CameraClipSpan],
+    geom: TrackGeom,
     selection: &TimelineSelection,
     key_drag: Option<&CameraKeyDragState>,
 ) {
-    let span_y = track_rect.center().y;
-    let bar_col = if cam.enabled { t.accent_border } else { t.card_border };
-    if let (Some(first_k), Some(last_k)) = (cam.keys.first(), cam.keys.last())
-        && cam.keys.len() >= 2
-    {
-        let x0 = content_x0 + (first_k.frame as f32 + 0.5) * p;
-        let x1 = content_x0 + (last_k.frame as f32 + 0.5) * p;
-        painter.line_segment([pos2(x0, span_y), pos2(x1, span_y)], Stroke::new(1.5, bar_col));
-    }
+    let span_y = geom.track_rect.center().y;
+    paint_camera_clips(painter, t, cam, clips, geom, selection);
 
-    if (first_vis..=last_vis).contains(&cur) {
-        let cur_rect = Rect::from_min_size(pos2(content_x0 + cur as f32 * p, track_rect.top()), vec2(p, CAMERA_ROW_H)).shrink2(vec2(0.5, 1.0));
+    if (geom.first_vis..=geom.last_vis).contains(&geom.cur) {
+        let cur_rect = Rect::from_min_size(pos2(geom.content_x0 + geom.cur as f32 * geom.p, geom.track_rect.top()), vec2(geom.p, CAMERA_ROW_H))
+            .shrink2(vec2(0.5, 1.0));
         painter.rect_filled(cur_rect, CornerRadius::from(2.0), t.accent_soft);
     }
 
     for k in &cam.keys {
         let kf = k.frame as usize;
-        if !(first_vis..=last_vis).contains(&kf) {
+        if !(geom.first_vis..=geom.last_vis).contains(&kf) {
             continue;
         }
-        let cx = content_x0 + (kf as f32 + 0.5) * p;
+        let cx = geom.content_x0 + (kf as f32 + 0.5) * geom.p;
         let selected = selection.contains_camera_frame(kf);
         let fill = if selected {
             t.warning
-        } else if kf == cur {
+        } else if kf == geom.cur {
             t.accent_text
         } else if cam.enabled {
             t.accent
@@ -1946,39 +2286,70 @@ fn paint_camera_keys_and_ghosts(
 
     if let Some(drag) = key_drag
         && drag.camera_id == cam.id.0
-        && drag.delta != 0
     {
-        for &src in &drag.frames {
-            let dst = (src as isize + drag.delta as isize).clamp(0, len.saturating_sub(1) as isize) as usize;
-            if (first_vis..=last_vis).contains(&dst) {
-                let gx = content_x0 + (dst as f32 + 0.5) * p;
-                painter.add(egui::Shape::convex_polygon(
-                    diamond_points(pos2(gx, span_y), 5.0),
-                    t.warning.gamma_multiply(0.35),
-                    Stroke::new(1.4, t.warning),
-                ));
-            }
-        }
-        let anchor_dst = (drag.origin_frame as isize + drag.delta as isize).clamp(0, len.saturating_sub(1) as isize) as usize;
-        let gx = content_x0 + (anchor_dst as f32 + 0.5) * p;
-        let sign = if drag.delta > 0 { "+" } else { "" };
-        painter.text(pos2(gx + 8.0, span_y), egui::Align2::LEFT_CENTER, format!("{sign}{}f", drag.delta), egui::FontId::monospace(9.5), t.warning);
+        paint_camera_drag_ghost(painter, t, geom, drag);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn paint_clip_context_actions(
+    ui: &mut egui::Ui,
+    cam: &CameraTrack,
+    clip: &CameraClipSpan,
+    res: &mut CameraMenuResult,
+) {
+    let clip_frames: Vec<u32> = cam
+        .keys
+        .iter()
+        .map(|k| k.frame)
+        .filter(|&f| (clip.start_frame..=clip.end_frame).contains(&f))
+        .collect();
+    let unlocked = !cam.locked;
+    let can_rev = unlocked && clip_frames.len() >= 2 && clip.end_frame > clip.start_frame;
+    ui.label(RichText::new(format!("Clip: {} (F{}..F{})", clip.label, clip.start_frame + 1, clip.end_frame + 1)).small());
+    if ui.add_enabled(unlocked && !clip_frames.is_empty(), egui::Button::new("Duplicate Clip")).clicked() {
+        res.stop = true;
+        res.actions.push(("animation.camera.duplicateKeys", json!({ "cameraId": cam.id.0, "frames": clip_frames })));
+        ui.close();
+    }
+    if ui.add_enabled(can_rev, egui::Button::new("Reverse Clip")).clicked() {
+        res.stop = true;
+        res.actions.push((
+            "animation.camera.reverseKeys",
+            json!({ "cameraId": cam.id.0, "startFrame": clip.start_frame, "endFrame": clip.end_frame }),
+        ));
+        ui.close();
+    }
+    if ui.add_enabled(unlocked && !clip_frames.is_empty(), egui::Button::new("Delete Clip")).clicked() {
+        res.stop = true;
+        res.actions.push(("animation.camera.deleteKeys", json!({ "cameraId": cam.id.0, "frames": clip_frames })));
+        ui.close();
+    }
+    if ui.button("Save Clip as Preset").clicked() {
+        res.save_clip_as_preset = Some((clip.start_frame, clip.end_frame, clip.label.clone()));
+        ui.close();
+    }
+    ui.separator();
+}
+
+struct CameraContextMenuArgs<'a> {
+    cam: &'a CameraTrack,
+    clips: &'a [CameraClipSpan],
+    ctx_frame: usize,
+    selection: &'a TimelineSelection,
+    has_clipboard: bool,
+}
+
 fn camera_track_context_menu(
     ui: &mut egui::Ui,
     t: &Tokens,
-    cam: &CameraTrack,
-    ctx_frame: usize,
-    selection: &TimelineSelection,
-    has_clipboard: bool,
+    args: &CameraContextMenuArgs<'_>,
     stretch_factor: &mut f32,
     res: &mut CameraMenuResult,
 ) {
+    let cam = args.cam;
+    let ctx_frame = args.ctx_frame;
     let has_here = cam.key_at(ctx_frame as u32).is_some();
-    let sel_frames: Vec<usize> = selection.camera_frames().map(|s| s.iter().copied().collect()).unwrap_or_default();
+    let sel_frames: Vec<usize> = args.selection.camera_frames().map(|s| s.iter().copied().collect()).unwrap_or_default();
     let active_frames: Vec<usize> = if !sel_frames.is_empty() {
         sel_frames.clone()
     } else if has_here {
@@ -2002,6 +2373,11 @@ fn camera_track_context_menu(
         res.actions.push(("animation.camera.setKey", json!({ "cameraId": cam.id.0, "frame": ctx_frame })));
         ui.close();
     }
+    if ui.add_enabled(!cam.locked, egui::Button::new("Split Move Here")).clicked() {
+        res.stop = true;
+        res.actions.push(("animation.camera.splitAt", json!({ "cameraId": cam.id.0, "frame": ctx_frame })));
+        ui.close();
+    }
     ui.horizontal(|ui| {
         if ui.button("Prev Key").clicked() {
             res.stop = true;
@@ -2015,6 +2391,9 @@ fn camera_track_context_menu(
         }
     });
     ui.separator();
+    if let Some(clip) = clip_at_frame(args.clips, ctx_frame as u32) {
+        paint_clip_context_actions(ui, cam, clip, res);
+    }
     if ui.add_enabled(!active_frames.is_empty(), egui::Button::new("Copy Keys")).clicked() {
         res.actions.push(("animation.camera.copyKeys", json!({ "cameraId": cam.id.0, "frames": active_frames })));
         ui.close();
@@ -2024,7 +2403,7 @@ fn camera_track_context_menu(
         res.actions.push(("animation.camera.cutKeys", json!({ "cameraId": cam.id.0, "frames": active_frames })));
         ui.close();
     }
-    if ui.add_enabled(has_clipboard, egui::Button::new("Paste Keys at Frame")).clicked() {
+    if ui.add_enabled(args.has_clipboard, egui::Button::new("Paste Keys at Frame")).clicked() {
         res.stop = true;
         res.actions.push(("animation.camera.pasteKeys", json!({ "cameraId": cam.id.0, "atFrame": ctx_frame })));
         ui.close();
@@ -2070,39 +2449,217 @@ fn camera_track_context_menu(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_camera_track_click(
-    ui: &egui::Ui,
+fn start_camera_track_drag(
     cam: &CameraTrack,
-    content_x0: f32,
-    p: f32,
-    cur: usize,
+    clips: &[CameraClipSpan],
+    geom: TrackGeom,
+    start_pos: Pos2,
+    selection: &mut TimelineSelection,
+    cam_ui: &mut CameraUiState<'_>,
+) {
+    // Hit Priority: 1. Keyframe diamond -> 2. Clip edge resize handle -> 3. Clip body move -> 4. Empty space (scrub).
+    if let Some(hit_kf) = hit_key_at_pointer(cam, geom.content_x0, geom.p, start_pos) {
+        let drag_frames: Vec<usize> = if selection.contains_camera_frame(hit_kf) {
+            selection.camera_frames().map(|s| s.iter().copied().collect()).unwrap_or_else(|| vec![hit_kf])
+        } else {
+            selection.select_camera_frame(hit_kf, false);
+            *cam_ui.key_anchor = Some(hit_kf);
+            vec![hit_kf]
+        };
+        *cam_ui.key_drag = Some(CameraKeyDragState {
+            camera_id: cam.id.0,
+            mode: CameraTrackDragMode::MoveKeys,
+            frames: drag_frames,
+            origin_frame: hit_kf,
+            delta: 0,
+            moved: false,
+        });
+        return;
+    }
+    if let Some((clip_idx, is_left)) = hit_clip_edge(clips, geom, start_pos)
+        && let Some(clip) = clips.get(clip_idx)
+        && clip.end_frame > clip.start_frame
+    {
+        let frames = clip_key_frames(cam, clip.start_frame, clip.end_frame);
+        if frames.len() >= 2 {
+            selection.set_camera_frames(frames.iter().copied());
+            *cam_ui.key_anchor = Some(clip.start_frame as usize);
+            let mode = if is_left {
+                CameraTrackDragMode::ResizeLeft { start_frame: clip.start_frame, end_frame: clip.end_frame, new_start: clip.start_frame }
+            } else {
+                CameraTrackDragMode::ResizeRight { start_frame: clip.start_frame, end_frame: clip.end_frame, new_end: clip.end_frame }
+            };
+            *cam_ui.key_drag = Some(CameraKeyDragState {
+                camera_id: cam.id.0,
+                mode,
+                frames,
+                origin_frame: if is_left { clip.start_frame as usize } else { clip.end_frame as usize },
+                delta: 0,
+                moved: false,
+            });
+            return;
+        }
+    }
+    if let Some(clip_idx) = hit_clip_body(clips, geom, start_pos)
+        && let Some(clip) = clips.get(clip_idx)
+    {
+        let frames = clip_key_frames(cam, clip.start_frame, clip.end_frame);
+        if !frames.is_empty() {
+            selection.set_camera_frames(frames.iter().copied());
+            *cam_ui.key_anchor = Some(clip.start_frame as usize);
+            let origin = (((start_pos.x - geom.content_x0) / geom.p).floor() as isize).clamp(0, geom.len.saturating_sub(1) as isize) as usize;
+            *cam_ui.key_drag = Some(CameraKeyDragState {
+                camera_id: cam.id.0,
+                mode: CameraTrackDragMode::MoveClip { start_frame: clip.start_frame, end_frame: clip.end_frame },
+                frames,
+                origin_frame: origin,
+                delta: 0,
+                moved: false,
+            });
+        }
+    }
+}
+
+fn update_camera_track_drag(drag: &mut CameraKeyDragState, hf: usize, len: usize) {
+    let max_f = len.saturating_sub(1) as u32;
+    match &mut drag.mode {
+        CameraTrackDragMode::MoveKeys | CameraTrackDragMode::MoveClip { .. } => {
+            drag.delta = hf as i32 - drag.origin_frame as i32;
+            drag.moved = drag.delta != 0;
+        }
+        CameraTrackDragMode::ResizeLeft { start_frame, end_frame, new_start } => {
+            let cand = (hf as u32).min(end_frame.saturating_sub(1));
+            *new_start = cand;
+            drag.moved = cand != *start_frame;
+        }
+        CameraTrackDragMode::ResizeRight { start_frame, end_frame, new_end } => {
+            let cand = (hf as u32).clamp(start_frame.saturating_add(1).min(max_f), max_f);
+            *new_end = cand;
+            drag.moved = cand != *end_frame;
+        }
+    }
+}
+
+fn finish_camera_track_drag(cam_id: u64, drag: CameraKeyDragState, res: &mut CameraMenuResult) {
+    if drag.camera_id != cam_id || !drag.moved {
+        return;
+    }
+    match drag.mode {
+        CameraTrackDragMode::MoveKeys | CameraTrackDragMode::MoveClip { .. } if drag.delta != 0 => {
+            res.stop = true;
+            res.actions.push(("animation.camera.moveKeys", json!({ "cameraId": cam_id, "frames": drag.frames, "delta": drag.delta })));
+        }
+        CameraTrackDragMode::ResizeLeft { start_frame, end_frame, new_start } if new_start != start_frame && new_start < end_frame => {
+            res.stop = true;
+            res.actions.push((
+                "animation.camera.trimSpan",
+                json!({
+                    "cameraId": cam_id,
+                    "startFrame": start_frame,
+                    "endFrame": end_frame,
+                    "newStartFrame": new_start,
+                    "newEndFrame": end_frame,
+                }),
+            ));
+        }
+        CameraTrackDragMode::ResizeRight { start_frame, end_frame, new_end } if new_end != end_frame && start_frame < new_end => {
+            res.stop = true;
+            res.actions.push((
+                "animation.camera.trimSpan",
+                json!({
+                    "cameraId": cam_id,
+                    "startFrame": start_frame,
+                    "endFrame": end_frame,
+                    "newStartFrame": start_frame,
+                    "newEndFrame": new_end,
+                }),
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn update_camera_track_cursor(
+    ctx: &egui::Context,
+    cam: &CameraTrack,
+    clips: &[CameraClipSpan],
+    geom: TrackGeom,
+    pointer_pos: Option<Pos2>,
+    key_drag: Option<&CameraKeyDragState>,
+) {
+    if cam.locked {
+        return;
+    }
+    if let Some(drag) = key_drag
+        && drag.camera_id == cam.id.0
+    {
+        let icon = match drag.mode {
+            CameraTrackDragMode::ResizeLeft { .. } | CameraTrackDragMode::ResizeRight { .. } => egui::CursorIcon::ResizeHorizontal,
+            CameraTrackDragMode::MoveKeys | CameraTrackDragMode::MoveClip { .. } => egui::CursorIcon::Grabbing,
+        };
+        ctx.set_cursor_icon(icon);
+        return;
+    }
+    let Some(pos) = pointer_pos.filter(|p| geom.track_rect.contains(*p)) else {
+        return;
+    };
+    if hit_key_at_pointer(cam, geom.content_x0, geom.p, pos).is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    } else if hit_clip_edge(clips, geom, pos).is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if hit_clip_body(clips, geom, pos).is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
+}
+
+struct TrackClickCtx<'a> {
+    cam: &'a CameraTrack,
+    clips: &'a [CameraClipSpan],
+    geom: TrackGeom,
     pos: Pos2,
     hovered_frame: Option<usize>,
+}
+
+fn handle_camera_track_click(
+    ui: &egui::Ui,
+    click: &TrackClickCtx<'_>,
     selection: &mut TimelineSelection,
     key_anchor: &mut Option<usize>,
     res: &mut CameraMenuResult,
 ) {
-    if let Some(hit_kf) = hit_key_at_pointer(cam, content_x0, p, pos) {
+    if let Some(hit_kf) = hit_key_at_pointer(click.cam, click.geom.content_x0, click.geom.p, click.pos) {
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         if ui.input(|i| i.modifiers.shift) {
             let anchor = key_anchor.unwrap_or(hit_kf);
-            let all_frames: Vec<usize> = cam.keys.iter().map(|k| k.frame as usize).collect();
+            let all_frames: Vec<usize> = click.cam.keys.iter().map(|k| k.frame as usize).collect();
             selection.select_camera_range(&all_frames, anchor, hit_kf, ctrl);
         } else {
             selection.select_camera_frame(hit_kf, ctrl);
             *key_anchor = Some(hit_kf);
         }
-        if hit_kf != cur {
+        if hit_kf != click.geom.cur {
             res.stop = true;
             res.scrubbed_frame = Some(hit_kf);
             res.actions.push(("timeline.setFrame", json!({ "frame": hit_kf })));
         }
-    } else if let Some(target) = hovered_frame {
+    } else if let Some(clip_idx) = hit_clip_body(click.clips, click.geom, click.pos)
+        && let Some(clip) = click.clips.get(clip_idx)
+    {
+        let frames = clip_key_frames(click.cam, clip.start_frame, clip.end_frame);
+        selection.set_camera_frames(frames);
+        *key_anchor = Some(clip.start_frame as usize);
+        if let Some(target) = click.hovered_frame
+            && target != click.geom.cur
+        {
+            res.stop = true;
+            res.scrubbed_frame = Some(target);
+            res.actions.push(("timeline.setFrame", json!({ "frame": target })));
+        }
+    } else if let Some(target) = click.hovered_frame {
         if !ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
             selection.clear();
         }
-        if target != cur {
+        if target != click.geom.cur {
             res.stop = true;
             res.scrubbed_frame = Some(target);
             res.actions.push(("timeline.setFrame", json!({ "frame": target })));
@@ -2128,11 +2685,13 @@ pub(crate) fn paint_camera_track_row(
     cam_ui: &mut CameraUiState<'_>,
     res: &mut CameraMenuResult,
 ) {
+    let geom = TrackGeom { track_rect, content_x0, p, first_vis, last_vis, len, cur };
+    let clips = extract_camera_clips(cam);
     let painter = ui.painter().with_clip_rect(track_rect);
     painter.rect_filled(track_rect, CornerRadius::ZERO, t.chrome);
     painter.line_segment([track_rect.left_bottom(), track_rect.right_bottom()], Stroke::new(1.0, t.card_border));
 
-    paint_camera_keys_and_ghosts(&painter, t, cam, track_rect, content_x0, p, first_vis, last_vis, len, cur, selection, cam_ui.key_drag.as_ref());
+    paint_camera_keys_and_ghosts(&painter, t, cam, &clips, geom, selection, cam_ui.key_drag.as_ref());
 
     let resp = ui.interact(track_rect, ui.make_persistent_id(("tl-cam-track", id_salt)), Sense::click_and_drag());
     let pointer_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
@@ -2141,22 +2700,8 @@ pub(crate) fn paint_camera_track_row(
     if resp.drag_started_by(egui::PointerButton::Primary)
         && !cam.locked
         && let Some(start_pos) = ui.input(|i| i.pointer.press_origin()).or(pointer_pos)
-        && let Some(hit_kf) = hit_key_at_pointer(cam, content_x0, p, start_pos)
     {
-        let drag_frames: Vec<usize> = if selection.contains_camera_frame(hit_kf) {
-            selection.camera_frames().map(|s| s.iter().copied().collect()).unwrap_or_else(|| vec![hit_kf])
-        } else {
-            selection.select_camera_frame(hit_kf, false);
-            *cam_ui.key_anchor = Some(hit_kf);
-            vec![hit_kf]
-        };
-        *cam_ui.key_drag = Some(CameraKeyDragState {
-            camera_id: cam.id.0,
-            frames: drag_frames,
-            origin_frame: hit_kf,
-            delta: 0,
-            moved: false,
-        });
+        start_camera_track_drag(cam, &clips, geom, start_pos, selection, cam_ui);
     }
 
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -2164,8 +2709,7 @@ pub(crate) fn paint_camera_track_row(
             && drag.camera_id == cam.id.0
         {
             if let Some(hf) = hovered_frame {
-                drag.delta = hf as i32 - drag.origin_frame as i32;
-                drag.moved = drag.delta != 0;
+                update_camera_track_drag(drag, hf, len);
             }
         } else if let Some(target) = hovered_frame
             && target != cur
@@ -2178,23 +2722,29 @@ pub(crate) fn paint_camera_track_row(
 
     if resp.drag_stopped()
         && let Some(drag) = cam_ui.key_drag.take()
-        && drag.camera_id == cam.id.0
-        && drag.moved
-        && drag.delta != 0
     {
-        res.stop = true;
-        res.actions.push(("animation.camera.moveKeys", json!({ "cameraId": cam.id.0, "frames": drag.frames, "delta": drag.delta })));
+        finish_camera_track_drag(cam.id.0, drag, res);
     }
 
     if resp.clicked()
         && let Some(pos) = pointer_pos
     {
-        handle_camera_track_click(ui, cam, content_x0, p, cur, pos, hovered_frame, selection, cam_ui.key_anchor, res);
+        let click = TrackClickCtx { cam, clips: &clips, geom, pos, hovered_frame };
+        handle_camera_track_click(ui, &click, selection, cam_ui.key_anchor, res);
     }
 
+    update_camera_track_cursor(ui.ctx(), cam, &clips, geom, pointer_pos, cam_ui.key_drag.as_ref());
+
     let ctx_frame = hovered_frame.unwrap_or(cur);
+    let menu_args = CameraContextMenuArgs {
+        cam,
+        clips: &clips,
+        ctx_frame,
+        selection,
+        has_clipboard: cam_ui.has_clipboard,
+    };
     resp.context_menu(|ui| {
-        camera_track_context_menu(ui, t, cam, ctx_frame, selection, cam_ui.has_clipboard, cam_ui.stretch_factor, res);
+        camera_track_context_menu(ui, t, &menu_args, cam_ui.stretch_factor, res);
     });
 }
 
@@ -2419,5 +2969,34 @@ mod tests {
             assert!(cx.is_finite() && cy.is_finite());
             assert!((-0.5..=1280.5).contains(&cx) && (-0.5..=720.5).contains(&cy), "corner out of canvas: ({cx}, {cy})");
         }
+    }
+
+    #[test]
+    fn camera_clips_extraction_groups_motion_and_hold_spans() {
+        let mut cam = CameraTrack { enabled: true, ..CameraTrack::default() };
+        assert!(extract_camera_clips(&cam).is_empty());
+
+        // Motion clip 1 (Pan +220 across F0 -> F5 -> F10)
+        cam.set_key(CameraKey { frame: 0, x: 0.0, interp: CameraInterp::EaseInOut, ..CameraKey::default() });
+        cam.set_key(CameraKey { frame: 5, x: 110.0, interp: CameraInterp::EaseOut, ..CameraKey::default() });
+        cam.set_key(CameraKey { frame: 10, x: 220.0, interp: CameraInterp::Hold, ..CameraKey::default() });
+        // Hold clip (F10 -> F18 via Hold, then F18 -> F22 identical values -> merged into F10..=F22 Hold)
+        cam.set_key(CameraKey { frame: 18, x: 220.0, interp: CameraInterp::Linear, ..CameraKey::default() });
+        cam.set_key(CameraKey { frame: 22, x: 220.0, interp: CameraInterp::EaseInOut, ..CameraKey::default() });
+        // Motion clip 2 (Zoom 1.8x across F22 -> F30)
+        cam.set_key(CameraKey { frame: 30, x: 220.0, zoom: 1.8, interp: CameraInterp::Hold, ..CameraKey::default() });
+        // Hold clip (F30 -> F34)
+        cam.set_key(CameraKey { frame: 34, x: 220.0, zoom: 1.8, interp: CameraInterp::Linear, ..CameraKey::default() });
+        // Motion clip 3 (Roll 360 across F34 -> F42)
+        cam.set_key(CameraKey { frame: 42, x: 220.0, zoom: 1.8, rotation: 360.0, interp: CameraInterp::Linear, ..CameraKey::default() });
+        cam.normalize();
+
+        let clips = extract_camera_clips(&cam);
+        assert_eq!(clips.len(), 5, "expected [Pan, Hold, Zoom, Hold, Roll], got {clips:?}");
+        assert_eq!(clips[0], CameraClipSpan { start_frame: 0, end_frame: 10, is_hold: false, label: "Pan +220".into() });
+        assert_eq!(clips[1], CameraClipSpan { start_frame: 10, end_frame: 22, is_hold: true, label: "Hold".into() });
+        assert_eq!(clips[2], CameraClipSpan { start_frame: 22, end_frame: 30, is_hold: false, label: "Zoom 1.8x".into() });
+        assert_eq!(clips[3], CameraClipSpan { start_frame: 30, end_frame: 34, is_hold: true, label: "Hold".into() });
+        assert_eq!(clips[4], CameraClipSpan { start_frame: 34, end_frame: 42, is_hold: false, label: "Roll 360".into() });
     }
 }
