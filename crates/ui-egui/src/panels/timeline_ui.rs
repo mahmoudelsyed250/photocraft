@@ -7086,9 +7086,9 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     let presets_visible = crate::panel_docking::is_visible(app, "window.panel.cameraPresets");
     if !presets_visible || app.ui.timeline.playing {
-        crate::panels::timeline_camera_presets::clear_preset_preview_state(&mut app.ui.timeline);
+        let _ = crate::panels::timeline_camera_presets::clear_preset_preview_and_repaint(&mut app.ui.timeline, ctx);
     } else {
-        crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, ctx);
+        let _ = crate::panels::timeline_camera_presets::expire_unrendered_preset_preview_after_panels(app, ctx);
     }
 
     let any_studio_open = app.ui.timeline.open

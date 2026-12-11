@@ -642,8 +642,8 @@ fn clamp_preview_chip_rect(anchor: Pos2, chip_size: egui::Vec2, canvas_rect: Rec
     let max_x = (canvas_rect.right() - chip_size.x - 4.0).max(min_x);
     let min_y = canvas_rect.top() + 4.0;
     let max_y = (canvas_rect.bottom() - chip_size.y - 4.0).max(min_y);
-    let clamped_x = anchor.x.clamp(min_x, max_x);
-    let clamped_y = anchor.y.clamp(min_y, max_y);
+    let clamped_x = if anchor.x.is_finite() { anchor.x.clamp(min_x, max_x) } else { min_x };
+    let clamped_y = if anchor.y.is_finite() { anchor.y.clamp(min_y, max_y) } else { min_y };
     Rect::from_min_size(pos2(clamped_x, clamped_y), chip_size)
 }
 
@@ -784,7 +784,6 @@ pub(crate) fn paint_viewfinder_overlay(
     t: &Tokens,
 ) {
     app.ui.timeline.camera_banner_rect = None;
-    crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, ui.ctx());
     let lens_preview = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| p.lens_preview);
     if app.ui.timeline.camera_view_active || lens_preview {
         return;
@@ -1287,6 +1286,24 @@ mod tests {
         ];
         for anchor in anchors {
             let chip = clamp_preview_chip_rect(anchor, chip_size, canvas);
+            assert!(canvas.contains_rect(chip), "chip {chip:?} escaped canvas {canvas:?} for anchor {anchor:?}");
+            assert!(chip.left() >= canvas.left() + 4.0);
+            assert!(chip.right() <= canvas.right() - 4.0);
+            assert!(chip.top() >= canvas.top() + 4.0);
+            assert!(chip.bottom() <= canvas.bottom() - 4.0);
+            assert_eq!(chip.size(), chip_size);
+        }
+        let non_finite_anchors = [
+            pos2(f32::NAN, 100.0),
+            pos2(100.0, f32::INFINITY),
+            pos2(f32::NEG_INFINITY, f32::NAN),
+        ];
+        for anchor in non_finite_anchors {
+            let chip = clamp_preview_chip_rect(anchor, chip_size, canvas);
+            assert!(
+                chip.min.x.is_finite() && chip.min.y.is_finite() && chip.max.x.is_finite() && chip.max.y.is_finite(),
+                "chip {chip:?} must have finite coordinates for anchor {anchor:?}"
+            );
             assert!(canvas.contains_rect(chip), "chip {chip:?} escaped canvas {canvas:?} for anchor {anchor:?}");
             assert!(chip.left() >= canvas.left() + 4.0);
             assert!(chip.right() <= canvas.right() - 4.0);

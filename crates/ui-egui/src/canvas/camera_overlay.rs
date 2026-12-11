@@ -548,7 +548,6 @@ pub(crate) fn finish_camera_view(
     saved: View,
     view: View,
 ) -> View {
-    crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, ctx);
     let Some(st_cam) = state else {
         return view;
     };
@@ -966,7 +965,6 @@ pub(crate) fn paint_camera_pip_monitor(
     t: &Tokens,
 ) {
     app.ui.timeline.camera_pip_rect = None;
-    crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, ui.ctx());
     let lens_preview = app.ui.timeline.camera_preset_preview.as_ref().is_some_and(|p| p.lens_preview);
     if !app.ui.timeline.camera_pip_monitor || app.ui.timeline.camera_view_active || lens_preview {
         app.ui.timeline.camera_pip_drag = None;

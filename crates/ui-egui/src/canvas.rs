@@ -2480,6 +2480,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let aspect = sync_view_to_document(app, &ctx, &mut view, &doc, rect, ppp);
     update_polygon_camera(app, &ctx, (idx, primary), rect, &mut view, ppp, aspect);
     crate::canvas::camera_overlay::apply_fit_camera_to_view(app, &doc, rect, ppp, aspect, primary, &mut view);
+    let _ = crate::panels::timeline_camera_presets::expire_stale_preset_preview(app, &ctx);
     let (camera_aperture, stored_view) = crate::canvas::camera_overlay::begin_camera_view(app, &doc, rect, ppp, aspect, &mut view);
 
     let flip = app.ui.view.flip_horizontal;

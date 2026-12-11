@@ -348,13 +348,33 @@ pub(crate) fn clear_preset_preview_state(tl_ui: &mut crate::panels::timeline_ui:
     tl_ui.camera_presets_ui.suppress_hover_id = None;
 }
 
-pub(crate) fn expire_stale_preset_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
+pub(crate) fn clear_preset_preview_and_repaint(tl_ui: &mut crate::panels::timeline_ui::TimelineUi, ctx: &egui::Context) -> bool {
+    if !(tl_ui.camera_preset_preview.is_some() || tl_ui.camera_presets_ui.preview_pinned) {
+        return false;
+    }
+    clear_preset_preview_state(tl_ui);
+    ctx.request_repaint();
+    true
+}
+
+pub(crate) fn expire_stale_preset_preview(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     let current_pass = ctx.cumulative_pass_nr();
     if (app.ui.timeline.camera_preset_preview.is_some() || app.ui.timeline.camera_presets_ui.preview_pinned)
         && app.ui.timeline.camera_presets_ui.last_panel_pass.saturating_add(1) < current_pass
     {
-        clear_preset_preview_state(&mut app.ui.timeline);
+        return clear_preset_preview_and_repaint(&mut app.ui.timeline, ctx);
     }
+    false
+}
+
+pub(crate) fn expire_unrendered_preset_preview_after_panels(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
+    let current_pass = ctx.cumulative_pass_nr();
+    if (app.ui.timeline.camera_preset_preview.is_some() || app.ui.timeline.camera_presets_ui.preview_pinned)
+        && app.ui.timeline.camera_presets_ui.last_panel_pass < current_pass
+    {
+        return clear_preset_preview_and_repaint(&mut app.ui.timeline, ctx);
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2964,14 +2984,47 @@ mod tests {
             },
         );
         assert!(app.ui.timeline.camera_preset_preview.is_some());
-        expire_stale_preset_preview(&mut app, &h.ctx);
+        assert!(!expire_stale_preset_preview(&mut app, &h.ctx));
         assert!(app.ui.timeline.camera_preset_preview.is_some());
 
         h.run_steps(3);
         assert!(h.ctx.cumulative_pass_nr() > app.ui.timeline.camera_presets_ui.last_panel_pass.saturating_add(1));
-        expire_stale_preset_preview(&mut app, &h.ctx);
+        assert!(expire_stale_preset_preview(&mut app, &h.ctx));
         assert!(app.ui.timeline.camera_preset_preview.is_none());
         assert!(!app.ui.timeline.camera_presets_ui.preview_pinned);
+    }
+
+    #[test]
+    fn expire_unrendered_preset_preview_clears_strictly_after_missed_pass_and_is_idle_when_clean() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 320, "height": 180})).unwrap();
+        app.run("timeline.create", json!({"duration": 48, "fps": 24.0})).unwrap();
+
+        let mut h = Harness::builder().with_size(vec2(64.0, 64.0)).build_ui(|_ui| {});
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+
+        app.ui.timeline.camera_preset_preview = Some(CameraPresetPreview {
+            camera_id: 0,
+            pose: CameraPose::default(),
+            path_doc: Vec::new(),
+            lens_preview: true,
+            label: "Pan Right".into(),
+        });
+        app.ui.timeline.camera_presets_ui.preview_pinned = true;
+        app.ui.timeline.camera_presets_ui.last_panel_pass = h.ctx.cumulative_pass_nr();
+
+        assert!(!expire_unrendered_preset_preview_after_panels(&mut app, &h.ctx));
+        assert!(app.ui.timeline.camera_preset_preview.is_some());
+        assert!(app.ui.timeline.camera_presets_ui.preview_pinned);
+
+        h.run_steps(1);
+        assert!(h.ctx.cumulative_pass_nr() > app.ui.timeline.camera_presets_ui.last_panel_pass);
+        assert!(expire_unrendered_preset_preview_after_panels(&mut app, &h.ctx));
+        assert!(app.ui.timeline.camera_preset_preview.is_none());
+        assert!(!app.ui.timeline.camera_presets_ui.preview_pinned);
+
+        assert!(!expire_unrendered_preset_preview_after_panels(&mut app, &h.ctx));
+        assert!(!clear_preset_preview_and_repaint(&mut app.ui.timeline, &h.ctx));
     }
 
     #[test]
