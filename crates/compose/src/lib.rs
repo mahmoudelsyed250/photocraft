@@ -20,6 +20,7 @@ pub mod adjust;
 pub mod advanced;
 pub mod bounds;
 pub mod camera;
+pub mod multiplane;
 pub mod cmyk;
 pub mod effects;
 pub mod fill_layout;

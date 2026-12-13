@@ -5,7 +5,7 @@ use photocraft_geom::{Point, Rect, Size};
 
 use crate::Buffer;
 
-const CROP_RENDER_MAX_PIXELS: u64 = 4_194_304;
+pub(crate) const CROP_RENDER_MAX_PIXELS: u64 = 4_194_304;
 
 /// Resampling filter quality for 2D camera rendering and playblast export.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -15,12 +15,12 @@ pub enum CameraResampleQuality {
     Bicubic,
 }
 
-fn clamp_px(v: f32) -> f32 {
+pub(crate) fn clamp_px(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
 #[inline]
-fn px_to_premul(p: [f32; 4]) -> [f32; 4] {
+pub(crate) fn px_to_premul(p: [f32; 4]) -> [f32; 4] {
     let a = clamp_px(p[3]);
     [clamp_px(p[0]) * a, clamp_px(p[1]) * a, clamp_px(p[2]) * a, a]
 }
@@ -45,10 +45,10 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
 }
 
 #[derive(Clone, Copy)]
-struct PremulGrid<'a> {
-    rect: Rect,
-    stride: usize,
-    px: &'a [[f32; 4]],
+pub(crate) struct PremulGrid<'a> {
+    pub(crate) rect: Rect,
+    pub(crate) stride: usize,
+    pub(crate) px: &'a [[f32; 4]],
 }
 
 impl PremulGrid<'_> {
@@ -62,7 +62,7 @@ impl PremulGrid<'_> {
     }
 }
 
-fn precompute_premul(px: &[[f32; 4]]) -> Vec<[f32; 4]> {
+pub(crate) fn precompute_premul(px: &[[f32; 4]]) -> Vec<[f32; 4]> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
@@ -82,7 +82,7 @@ fn precompute_premul(px: &[[f32; 4]]) -> Vec<[f32; 4]> {
     }
 }
 
-fn sample_bicubic_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4] {
+pub(crate) fn sample_bicubic_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4] {
     if !sx.is_finite() || !sy.is_finite() {
         return [0.0; 4];
     }
@@ -138,7 +138,7 @@ fn sample_bicubic_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4
     [acc[0].clamp(0.0, a), acc[1].clamp(0.0, a), acc[2].clamp(0.0, a), a]
 }
 
-fn sample_bilinear_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4] {
+pub(crate) fn sample_bilinear_premul_grid(grid: PremulGrid<'_>, sx: f64, sy: f64) -> [f32; 4] {
     if !sx.is_finite() || !sy.is_finite() {
         return [0.0; 4];
     }
@@ -204,7 +204,7 @@ fn sample_bilinear_premul(src: &Buffer, sx: f64, sy: f64) -> [f32; 4] {
     ]
 }
 
-fn unpremultiply(premul: [f32; 4]) -> [f32; 4] {
+pub(crate) fn unpremultiply(premul: [f32; 4]) -> [f32; 4] {
     let a = premul[3];
     if a <= 1e-6 {
         return [0.0; 4];
@@ -318,7 +318,7 @@ pub fn apply_camera_motion_blur_to_buffer_with_quality(
     resample_poses(src, doc_size, poses, out_w, out_h, false, quality)
 }
 
-fn hide_ignored_layers(layers: &mut [Layer]) {
+pub(crate) fn hide_ignored_layers(layers: &mut [Layer]) {
     for l in layers {
         if l.ignore_camera {
             l.visible = false;
@@ -352,11 +352,16 @@ fn keep_only_ignored_layers(layers: &mut [Layer], ancestor_ignored: bool) -> boo
     any_visible
 }
 
+fn extract_hud_doc(doc: &Document) -> Document {
+    let mut hud = doc.clone();
+    keep_only_ignored_layers(&mut hud.layers, false);
+    hud
+}
+
 fn split_scene_and_hud(doc: &Document) -> (Document, Document) {
     let mut scene = doc.clone();
     hide_ignored_layers(&mut scene.layers);
-    let mut hud = doc.clone();
-    keep_only_ignored_layers(&mut hud.layers, false);
+    let hud = extract_hud_doc(doc);
     (scene, hud)
 }
 
@@ -382,7 +387,7 @@ fn composite_straight_over_slice(dst: &mut [[f32; 4]], over: &[[f32; 4]]) {
     }
 }
 
-fn composite_straight_over(dst: &mut Buffer, over: &Buffer) {
+pub(crate) fn composite_straight_over(dst: &mut Buffer, over: &Buffer) {
     let len = dst.px.len().min(over.px.len());
     let (Some(dst_px), Some(over_px)) = (dst.px.get_mut(..len), over.px.get(..len)) else {
         return;
@@ -476,6 +481,15 @@ pub fn render_camera_frame_with_quality(
 ) -> Buffer {
     if out_w == 0 || out_h == 0 || doc.size.is_empty() {
         return Buffer::transparent(Rect::EMPTY);
+    }
+    if track.enabled && track.multiplane.enabled {
+        let mut out = crate::multiplane::render_multiplane_frame_with_quality(doc, track, frame, fps, out_w, out_h, quality);
+        if doc.has_camera_ignored_layers() {
+            let hud_doc = extract_hud_doc(doc);
+            let hud_buf = render_hud_screen_space(&hud_doc, out_w, out_h, quality);
+            composite_straight_over(&mut out, &hud_buf);
+        }
+        return out;
     }
     let poses = collect_shutter_poses(track, frame, fps);
     if !doc.has_camera_ignored_layers() {

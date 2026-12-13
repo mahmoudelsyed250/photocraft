@@ -304,12 +304,26 @@ enum IgnoreCameraState {
     Mixed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepthPlaneState {
+    Unset,
+    Uniform(u32, bool),
+    Mixed,
+}
+
+fn canonical_depth_key(z_depth: f32, maintain_size: bool) -> (u32, bool) {
+    let z = photocraft_doc::clamp_depth_z(z_depth);
+    let clean = if z == 0.0 { 0.0 } else { z };
+    (clean.to_bits(), maintain_size)
+}
+
 #[derive(Clone, Copy)]
 struct UnitSummary {
     is_static: bool,
     has_artboard: bool,
     has_knockout: bool,
     ignore_camera: IgnoreCameraState,
+    depth_plane: DepthPlaneState,
     upper_flattenable: bool,
     depth_exceeded: bool,
 }
@@ -321,6 +335,7 @@ impl UnitSummary {
             has_artboard: false,
             has_knockout: false,
             ignore_camera: IgnoreCameraState::Unset,
+            depth_plane: DepthPlaneState::Unset,
             upper_flattenable: true,
             depth_exceeded: false,
         }
@@ -334,6 +349,15 @@ impl UnitSummary {
         };
     }
 
+    fn record_depth_plane(&mut self, z_depth: f32, maintain_size: bool) {
+        let (z_bits, ms) = canonical_depth_key(z_depth, maintain_size);
+        self.depth_plane = match self.depth_plane {
+            DepthPlaneState::Unset => DepthPlaneState::Uniform(z_bits, ms),
+            DepthPlaneState::Uniform(pz, pms) if pz == z_bits && pms == ms => DepthPlaneState::Uniform(pz, pms),
+            _ => DepthPlaneState::Mixed,
+        };
+    }
+
     fn uniform_ignore_camera(&self) -> Option<bool> {
         match self.ignore_camera {
             IgnoreCameraState::Uniform(v) => Some(v),
@@ -341,17 +365,29 @@ impl UnitSummary {
         }
     }
 
-    fn is_bottom_candidate(&self) -> bool {
-        self.is_static
+    fn uniform_depth_plane(&self) -> Option<(u32, bool)> {
+        match self.depth_plane {
+            DepthPlaneState::Uniform(z_bits, ms) => Some((z_bits, ms)),
+            DepthPlaneState::Unset | DepthPlaneState::Mixed => None,
+        }
+    }
+
+    fn bottom_candidate_depth(&self) -> Option<(u32, bool)> {
+        if self.is_static
             && !self.has_artboard
             && !self.has_knockout
             && !self.depth_exceeded
             && self.uniform_ignore_camera() == Some(false)
+        {
+            self.uniform_depth_plane()
+        } else {
+            None
+        }
     }
 
-    fn upper_candidate_ignore_camera(&self) -> Option<bool> {
+    fn upper_candidate_key(&self) -> Option<(bool, (u32, bool))> {
         if self.is_static && !self.has_artboard && !self.has_knockout && !self.depth_exceeded && self.upper_flattenable {
-            self.uniform_ignore_camera()
+            Some((self.uniform_ignore_camera()?, self.uniform_depth_plane()?))
         } else {
             None
         }
@@ -374,6 +410,9 @@ fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut Uni
         acc.has_knockout = true;
     }
     acc.record_ignore_camera(layer.ignore_camera);
+    if depth == 0 {
+        acc.record_depth_plane(layer.z_depth, layer.maintain_size);
+    }
 
     let layer_upper_ok = layer.blend == BlendMode::Normal
         && !matches!(layer.content, LayerContent::Adjustment(_))
@@ -422,6 +461,7 @@ enum SpanAction {
         unit_start: usize,
         unit_end: usize,
         ignore_camera: bool,
+        depth_plane: (u32, bool),
         is_bottom: bool,
     },
 }
@@ -433,26 +473,42 @@ fn plan_static_spans(units: &[(std::ops::Range<usize>, UnitSummary)]) -> (Vec<Sp
     let mut any_flattened = false;
 
     while i < units.len() {
-        if !emitted_any {
-            let mut end = i;
-            while end < units.len() && units.get(end).is_some_and(|u| u.1.is_bottom_candidate()) {
+        if !emitted_any
+            && let Some(dp) = units.get(i).and_then(|u| u.1.bottom_candidate_depth())
+        {
+            let mut end = i + 1;
+            while end < units.len() && units.get(end).and_then(|u| u.1.bottom_candidate_depth()) == Some(dp) {
                 end += 1;
             }
             let above_has_knockout = units.get(end..).is_some_and(|rest| rest.iter().any(|u| u.1.has_knockout));
             if end - i >= 2 && !above_has_knockout {
-                plan.push(SpanAction::Flatten { unit_start: i, unit_end: end, ignore_camera: false, is_bottom: true });
+                plan.push(SpanAction::Flatten {
+                    unit_start: i,
+                    unit_end: end,
+                    ignore_camera: false,
+                    depth_plane: dp,
+                    is_bottom: true,
+                });
                 any_flattened = true;
                 emitted_any = true;
                 i = end;
                 continue;
             }
-        } else if let Some(ic) = units.get(i).and_then(|u| u.1.upper_candidate_ignore_camera()) {
+        } else if emitted_any
+            && let Some((ic, dp)) = units.get(i).and_then(|u| u.1.upper_candidate_key())
+        {
             let mut end = i + 1;
-            while end < units.len() && units.get(end).and_then(|u| u.1.upper_candidate_ignore_camera()) == Some(ic) {
+            while end < units.len() && units.get(end).and_then(|u| u.1.upper_candidate_key()) == Some((ic, dp)) {
                 end += 1;
             }
             if end - i >= 2 {
-                plan.push(SpanAction::Flatten { unit_start: i, unit_end: end, ignore_camera: ic, is_bottom: false });
+                plan.push(SpanAction::Flatten {
+                    unit_start: i,
+                    unit_end: end,
+                    ignore_camera: ic,
+                    depth_plane: dp,
+                    is_bottom: false,
+                });
                 any_flattened = true;
                 i = end;
                 continue;
@@ -473,6 +529,7 @@ fn flatten_span_layers(
     span_layers: Vec<photocraft_doc::Layer>,
     name: &str,
     ignore_camera: bool,
+    depth_plane: (u32, bool),
 ) -> photocraft_doc::Layer {
     let fmt = doc.pixel_format();
     let mut sub_doc = Document::new("__playblast_span", doc.size, doc.mode, doc.depth);
@@ -485,6 +542,8 @@ fn flatten_span_layers(
     let mut flat = photocraft_doc::Layer::raster(name, fmt);
     flat.content = photocraft_doc::LayerContent::Raster(surf);
     flat.ignore_camera = ignore_camera;
+    flat.z_depth = f32::from_bits(depth_plane.0);
+    flat.maintain_size = depth_plane.1;
     flat
 }
 
@@ -514,7 +573,7 @@ fn flatten_static_spans_for_export(doc: &mut Document) {
                     }
                 }
             }
-            SpanAction::Flatten { unit_start, unit_end, ignore_camera, is_bottom } => {
+            SpanAction::Flatten { unit_start, unit_end, ignore_camera, depth_plane, is_bottom } => {
                 let mut span_layers = Vec::new();
                 if let Some(slice) = units.get(unit_start..unit_end) {
                     for (range, _) in slice {
@@ -526,7 +585,7 @@ fn flatten_static_spans_for_export(doc: &mut Document) {
                     }
                 }
                 let name = if is_bottom { "__playblast_static_bg" } else { "__playblast_static_fg" };
-                out.push(flatten_span_layers(doc, span_layers, name, ignore_camera));
+                out.push(flatten_span_layers(doc, span_layers, name, ignore_camera, depth_plane));
             }
         }
     }
@@ -879,7 +938,11 @@ fn camera_track_is_trivial_always(track: &photocraft_doc::CameraTrack) -> bool {
     if !track.enabled {
         return true;
     }
-    if track.has_shake() || track.motion_blur.enabled || track.aspect_preset != CameraAspectPreset::MatchCanvas {
+    if track.has_shake()
+        || track.motion_blur.enabled
+        || track.multiplane.enabled
+        || track.aspect_preset != CameraAspectPreset::MatchCanvas
+    {
         return false;
     }
     track.keys.iter().all(|k| {
@@ -1347,6 +1410,7 @@ fn compose_playblast_frame(
         Some(track) => {
             let is_trivial = !track.has_shake()
                 && !track.motion_blur.enabled
+                && !track.multiplane.enabled
                 && track.aspect_preset == CameraAspectPreset::MatchCanvas
                 && track.eval_base_at(frame, fps).is_identity();
             if is_trivial
@@ -4096,5 +4160,94 @@ mod tests {
         let enc_plan = plan_chunk_resume(&chunk_dir, &diff_enc, Some(&loaded));
         assert!(enc_plan.invalidate_all);
         assert_eq!(enc_plan.resumed, vec![false; 5]);
+    }
+
+    #[test]
+    fn test_playblast_preserves_multiplane_and_different_z_static_layers() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{CameraDof, CameraKey, CameraMultiplane, CameraRig, CameraTrack, Layer};
+
+        let size = Size::new(400, 120);
+        let fmt = PixelFormat::RGBA8;
+
+        // 1. camera_track_is_trivial_always must return false whenever multiplane is enabled.
+        let mp_cam_idle = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        assert!(!camera_track_is_trivial_always(&mp_cam_idle), "multiplane camera must never be treated as trivial");
+
+        // 2. Static span flattening must NOT merge static layers with different z_depth,
+        //    but MUST still merge adjacent same-Z static spans and preserve (z_depth, maintain_size).
+        let mut doc = Document::new("mp-playblast", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+
+        let mut far_a = Layer::raster("far_a", fmt);
+        far_a.z_depth = 400.0;
+        far_a.maintain_size = true;
+        far_a.surface_mut().unwrap().fill_rect(Rect::from_xywh(190, 70, 20, 20), &[0.0, 0.0, 1.0, 1.0]);
+
+        let mut far_b = Layer::raster("far_b", fmt);
+        far_b.z_depth = 400.0;
+        far_b.maintain_size = true;
+        far_b.surface_mut().unwrap().fill_rect(Rect::from_xywh(194, 74, 12, 12), &[0.0, 0.5, 1.0, 1.0]);
+
+        let mut near = Layer::raster("near", fmt);
+        near.z_depth = -200.0;
+        near.maintain_size = false;
+        near.surface_mut().unwrap().fill_rect(Rect::from_xywh(190, 20, 20, 20), &[1.0, 0.0, 0.0, 1.0]);
+
+        doc.layers = vec![far_a, far_b, near];
+
+        let mut flattened = doc.clone();
+        flatten_static_spans_for_export(&mut flattened);
+        assert_eq!(flattened.layers.len(), 2, "same-Z far pair flattens to 1, different-Z near layer stays separate");
+        assert!((flattened.layers[0].z_depth - 400.0).abs() < 1e-4 && flattened.layers[0].maintain_size);
+        assert!((flattened.layers[1].z_depth + 200.0).abs() < 1e-4 && !flattened.layers[1].maintain_size);
+
+        // 3. Playblast renders 2.5D parallax & DoF cleanly without falling back to flat 2D.
+        let mut cam = CameraTrack {
+            multiplane: CameraMultiplane {
+                enabled: true,
+                dof: CameraDof { enabled: true, focus_z: -200.0, focus_band: 40.0, aperture: 25.0, max_blur_radius: 10.0 },
+                ..CameraMultiplane::default()
+            },
+            ..CameraTrack::default()
+        };
+        cam.set_key(CameraKey { frame: 0, x: 40.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+        flattened.cameras = Some(CameraRig::from_single(cam));
+
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: true,
+            resample: CameraResampleQuality::Bilinear,
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::Balanced,
+        };
+        assert!(!is_fast_rgba8_eligible(&flattened, opts), "multiplane must not take flat 2D fast RGBA8 path");
+
+        let out = render_playblast_frame(&flattened, 0, size.width, size.height, true, CameraResampleQuality::Bilinear);
+        let centroid = |ch: usize| -> f64 {
+            let (mut sx, mut sw) = (0.0f64, 0.0f64);
+            for y in 0..size.height as i32 {
+                for x in 0..size.width as i32 {
+                    let p = out.get(x, y);
+                    let w = f64::from(p[ch] * p[3]);
+                    if w > 0.25 {
+                        sx += f64::from(x) * w;
+                        sw += w;
+                    }
+                }
+            }
+            if sw > 0.0 { sx / sw } else { 0.0 }
+        };
+        let near_shift = 199.5 - centroid(0);
+        let far_shift = 199.5 - centroid(2);
+        assert!(
+            near_shift > far_shift * 2.0,
+            "playblast must preserve 2.5D parallax: near_shift={near_shift}, far_shift={far_shift}"
+        );
     }
 }
