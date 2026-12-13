@@ -4,8 +4,8 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::camera::{
-    CameraDepthPose, CameraMultiplane, DEFAULT_FOCAL_LENGTH_MM, FULL_FRAME_SENSOR_MM, MAX_DEPTH_Z, MAX_DOF_APERTURE,
-    MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_NEAR_CLIP, MIN_FOCAL_LENGTH_MM, MIN_NEAR_CLIP,
+    CameraDepthPose, CameraMultiplane, DEFAULT_FOCAL_LENGTH_MM, DEFAULT_NEAR_CLIP, FULL_FRAME_SENSOR_MM, MAX_DEPTH_Z,
+    MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_NEAR_CLIP, MIN_FOCAL_LENGTH_MM, MIN_NEAR_CLIP,
 };
 use photocraft_doc::{Document, Layer, LayerId};
 use serde::{Deserialize, Serialize};
@@ -23,30 +23,9 @@ const OVERHEAD_HIT_HALF_H: f32 = 9.0;
 const OVERHEAD_CAM_HIT_R: f32 = 14.0;
 const FOCUS_BAND_UI_MAX: f32 = 10_000.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MultiplaneTab {
-    #[default]
-    StageAndLens,
-    FocusAndHaze,
-    OverheadMap,
-}
-
-impl MultiplaneTab {
-    const ALL: [Self; 3] = [Self::StageAndLens, Self::FocusAndHaze, Self::OverheadMap];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::StageAndLens => "Stage & Lens",
-            Self::FocusAndHaze => "Focus & Haze",
-            Self::OverheadMap => "Overhead Map",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MultiplaneUiState {
-    pub active_tab: MultiplaneTab,
     pub dist_start_z: f32,
     pub dist_end_z: f32,
     pub dist_selected_only: bool,
@@ -62,7 +41,6 @@ pub struct MultiplaneUiState {
 impl Default for MultiplaneUiState {
     fn default() -> Self {
         Self {
-            active_tab: MultiplaneTab::StageAndLens,
             dist_start_z: -400.0,
             dist_end_z: 800.0,
             dist_selected_only: false,
@@ -167,6 +145,7 @@ struct OverheadLayerEntry {
 
 struct MultiplaneSnapshot {
     cam_id: u64,
+    cam_name: String,
     has_camera: bool,
     frame: usize,
     doc_size: photocraft_geom::Size,
@@ -182,7 +161,6 @@ struct MultiplaneSnapshot {
 
 #[derive(Default)]
 struct MultiplaneCollect {
-    set_tab: Option<MultiplaneTab>,
     set_dist_start_z: Option<f32>,
     set_dist_end_z: Option<f32>,
     set_dist_selected_only: Option<bool>,
@@ -195,6 +173,54 @@ struct MultiplaneCollect {
     open_camera_monitor: bool,
     enable_pick_focus: bool,
     commands: Vec<(&'static str, Value)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepthSliderChannel {
+    CamZ,
+    FocusZ,
+}
+
+fn commit_depth_slider_value(
+    snap: &MultiplaneSnapshot,
+    channel: DepthSliderChannel,
+    value: f32,
+    out: &mut MultiplaneCollect,
+) {
+    if snap.has_depth_keys {
+        if snap.auto_key || snap.has_depth_key_at_frame {
+            out.set_depth_preview = Some(None);
+            let mut m = serde_json::Map::new();
+            m.insert("frame".into(), json!(snap.frame));
+            match channel {
+                DepthSliderChannel::CamZ => {
+                    m.insert("camZ".into(), json!(value));
+                }
+                DepthSliderChannel::FocusZ => {
+                    m.insert("focusZ".into(), json!(value));
+                }
+            }
+            out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
+        } else {
+            let preview = match channel {
+                DepthSliderChannel::CamZ => CameraDepthPose { cam_z: value, focus_z: snap.depth_pose.focus_z },
+                DepthSliderChannel::FocusZ => CameraDepthPose { cam_z: snap.depth_pose.cam_z, focus_z: value },
+            };
+            out.set_depth_preview = Some(Some((snap.cam_id, snap.frame, preview)));
+        }
+    } else {
+        out.set_depth_preview = Some(None);
+        let mut m = serde_json::Map::new();
+        match channel {
+            DepthSliderChannel::CamZ => {
+                m.insert("camZ".into(), json!(value));
+            }
+            DepthSliderChannel::FocusZ => {
+                m.insert("dof".into(), json!({ "focusZ": value }));
+            }
+        }
+        out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
+    }
 }
 
 fn collect_visible_stage_layers(
@@ -239,14 +265,15 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
     let tl = st.doc.timeline.as_ref()?;
     let frame = tl.current;
     let cam_opt = camera_overlay::active_camera_for_edit(&st.doc);
-    let (cam_id, has_camera, multiplane, depth_pose) = match cam_opt {
+    let (cam_id, cam_name, has_camera, multiplane, depth_pose) = match cam_opt {
         Some(cam) => (
             cam.id.0,
+            if cam.name.trim().is_empty() { "Camera".to_owned() } else { cam.name.clone() },
             true,
             cam.multiplane.clone(),
             camera_overlay::effective_depth_pose(app, cam, frame),
         ),
-        None => (0, false, CameraMultiplane::default(), CameraDepthPose::default()),
+        None => (0, "Camera".to_owned(), false, CameraMultiplane::default(), CameraDepthPose::default()),
     };
     let has_depth_keys = !multiplane.depth_keys.is_empty();
     let has_depth_key_at_frame = multiplane.depth_keys.iter().any(|k| k.frame == frame);
@@ -264,6 +291,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
     let selected_layer_ids = collect_selected_stage_ids(&st.doc, &selected);
     Some(MultiplaneSnapshot {
         cam_id,
+        cam_name,
         has_camera,
         frame,
         doc_size: st.doc.size,
@@ -285,7 +313,7 @@ fn cam_payload(snap: &MultiplaneSnapshot, mut map: serde_json::Map<String, Value
     Value::Object(map)
 }
 
-fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
+fn sanitize_ascii_truncated_or(raw: &str, max_chars: usize, fallback: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         if ch.is_ascii() && !ch.is_ascii_control() {
@@ -296,7 +324,7 @@ fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
     }
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        return "Layer".to_owned();
+        return fallback.to_owned();
     }
     if trimmed.len() <= max_chars || max_chars <= 2 {
         return trimmed.to_owned();
@@ -304,6 +332,10 @@ fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
     let mut cut = trimmed.chars().take(max_chars - 2).collect::<String>();
     cut.push_str("..");
     cut
+}
+
+fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
+    sanitize_ascii_truncated_or(raw, max_chars, "Layer")
 }
 
 fn rgb_f32_to_u8(rgb: [f32; 3]) -> [u8; 3] {
@@ -420,44 +452,46 @@ fn draw_header_bar(
     ui: &mut egui::Ui,
     t: &Tokens,
     snap: &MultiplaneSnapshot,
-    state: &MultiplaneUiState,
     out: &mut MultiplaneCollect,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
         let mut enabled = snap.multiplane.enabled;
         if ui.checkbox(&mut enabled, RichText::new(tl!("Multiplane 2.5D")).size(11.0).strong()).changed() {
             let mut m = serde_json::Map::new();
             m.insert("enabled".into(), json!(enabled));
             out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
         }
+        let cam_label = sanitize_ascii_truncated_or(&snap.cam_name, 14, "Camera");
+        ui.label(RichText::new(cam_label).size(10.0).color(t.text_dim));
         let mon_resp = crate::icons::button_with_icon_size(ui, "maximize-2", 20.0, 12.0, false, tl!("Open Camera Monitor"));
         if mon_resp.clicked() {
             out.open_camera_monitor = true;
-        }
-    });
-    ui.add_space(3.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-        for tab in MultiplaneTab::ALL {
-            let active = state.active_tab == tab;
-            let btn = egui::Button::new(RichText::new(tl!(tab.label())).size(10.5).color(if active { t.accent_text } else { t.text }))
-                .fill(if active { t.accent_soft } else { t.field })
-                .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
-                .corner_radius(CornerRadius::from(t.radius_sm));
-            let resp = ui.add(btn);
-            let acc = format!("Multiplane Tab {}", tab.label());
-            resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, acc.clone()));
-            if resp.clicked() {
-                out.set_tab = Some(tab);
-            }
         }
     });
     ui.separator();
 }
 
 fn draw_lens_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
-    section_header(ui, t, "sliders-horizontal", "Lens & Camera Z");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        crate::icons::paint(ui, icon_rect, "sliders-horizontal", 12.0, t.accent_text);
+        ui.label(RichText::new(tl!("Lens & Camera Z")).size(11.0).strong().color(t.text));
+        if crate::icons::button_with_icon_size(ui, "rotate-cw", 18.0, 11.0, false, tl!("Reset Lens"))
+            .on_hover_text(tl!("Reset Lens (50mm, Near Clip 80, Cam Z 0)"))
+            .clicked()
+        {
+            out.set_depth_preview = Some(None);
+            let mut m = serde_json::Map::new();
+            m.insert("focalLengthMm".into(), json!(DEFAULT_FOCAL_LENGTH_MM));
+            m.insert("nearClip".into(), json!(DEFAULT_NEAR_CLIP));
+            m.insert("camZ".into(), json!(0.0_f32));
+            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
+        }
+    });
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Focal")).size(10.5).color(t.text_dim));
@@ -519,17 +553,7 @@ fn draw_lens_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
         } else if cz.cancelled {
             out.set_depth_preview = Some(None);
         } else if let Some(v) = cz.committed {
-            out.set_depth_preview = Some(None);
-            if snap.has_depth_keys {
-                let mut m = serde_json::Map::new();
-                m.insert("frame".into(), json!(snap.frame));
-                m.insert("camZ".into(), json!(v));
-                out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
-            } else {
-                let mut m = serde_json::Map::new();
-                m.insert("camZ".into(), json!(v));
-                out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-            }
+            commit_depth_slider_value(snap, DepthSliderChannel::CamZ, v, out);
         }
 
         let key_active = snap.has_depth_key_at_frame;
@@ -679,6 +703,75 @@ fn draw_distribute_z_section(
     });
 }
 
+fn draw_stage_layer_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &MultiplaneSnapshot,
+    layer: &OverheadLayerEntry,
+    out: &mut MultiplaneCollect,
+) {
+    ui.push_id(layer.id, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.5, layer_bar_color(layer.z_depth, t));
+
+            let name = sanitize_ascii_truncated(&layer.name, 14);
+            let lbl = RichText::new(name).size(10.5).color(if layer.is_active { t.accent_text } else { t.text });
+            if ui.selectable_label(layer.is_active, lbl).clicked() {
+                out.commands.push(("layer.select", json!({ "layer": layer.id, "mode": "replace" })));
+            }
+
+            let lz = drag_f32_control(
+                ui,
+                egui::Id::unique(("mp-stage-layer-z", layer.id)),
+                layer.z_depth,
+                4.0,
+                -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+                "",
+            );
+            if lz.dragging {
+                out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+                    camera_id: snap.cam_id,
+                    multiplane: snap.multiplane.clone(),
+                    layer_z_override: Some((layer.id, lz.value)),
+                }));
+            } else if lz.cancelled {
+                out.set_mp_live_preview = Some(None);
+            } else if let Some(v) = lz.committed {
+                out.set_mp_live_preview = Some(None);
+                out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "zDepth": v })));
+            }
+
+            let mut ms = layer.maintain_size;
+            if ui
+                .checkbox(&mut ms, RichText::new("MS").size(10.0).color(t.text_dim))
+                .on_hover_text(tl!("Maintain Size (compensate scale at neutral camera Z)"))
+                .changed()
+            {
+                out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "maintainSize": ms })));
+            }
+        });
+    });
+}
+
+fn draw_stage_layers_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
+    section_header(ui, t, "layers", "Stage Layers");
+    if snap.visible_layers.is_empty() {
+        ui.label(RichText::new(tl!("No visible stage layers.")).size(10.5).color(t.text_dim));
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt(egui::Id::unique("mp-stage-layers-list"))
+        .max_height(180.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for layer in &snap.visible_layers {
+                draw_stage_layer_row(ui, t, snap, layer, out);
+            }
+        });
+}
+
 fn draw_stage_and_lens_tab(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -689,6 +782,8 @@ fn draw_stage_and_lens_tab(
     draw_lens_section(ui, t, snap, out);
     ui.separator();
     draw_active_layer_depth_section(ui, t, snap, out);
+    ui.separator();
+    draw_stage_layers_section(ui, t, snap, out);
     ui.separator();
     draw_distribute_z_section(ui, t, snap, state, out);
 }
@@ -720,17 +815,7 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
         } else if fz.cancelled {
             out.set_depth_preview = Some(None);
         } else if let Some(v) = fz.committed {
-            out.set_depth_preview = Some(None);
-            if snap.has_depth_keys {
-                let mut m = serde_json::Map::new();
-                m.insert("frame".into(), json!(snap.frame));
-                m.insert("focusZ".into(), json!(v));
-                out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
-            } else {
-                let mut m = serde_json::Map::new();
-                m.insert("dof".into(), json!({ "focusZ": v }));
-                out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-            }
+            commit_depth_slider_value(snap, DepthSliderChannel::FocusZ, v, out);
         }
 
         let key_active = snap.has_depth_key_at_frame;
@@ -822,7 +907,6 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
 }
 
 fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
-    section_header(ui, t, "cloud", "Atmospheric Depth Haze");
     let haze = snap.multiplane.haze;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
@@ -912,7 +996,10 @@ fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
 fn draw_focus_and_haze_tab(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
     draw_dof_section(ui, t, snap, out);
     ui.separator();
-    draw_haze_section(ui, t, snap, out);
+    egui::CollapsingHeader::new(RichText::new(tl!("Atmospheric Depth Haze")).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique(("mp-haze-collapse", snap.cam_id)))
+        .default_open(snap.multiplane.haze.enabled)
+        .show(ui, |ui| draw_haze_section(ui, t, snap, out));
 }
 
 fn compute_overhead_range(snap: &MultiplaneSnapshot, state: &MultiplaneUiState) -> OverheadDepthRange {
@@ -1141,7 +1228,7 @@ fn handle_overhead_drag_release(
                 let preview = CameraDepthPose { cam_z: cur_z, focus_z: snap.depth_pose.focus_z };
                 out.set_depth_preview = Some(Some((snap.cam_id, snap.frame, preview)));
             }
-        } else {
+        } else if snap.auto_key || snap.has_depth_key_at_frame {
             out.set_depth_preview = Some(None);
         }
     }
@@ -1287,7 +1374,8 @@ fn draw_overhead_map_tab(
         compute_overhead_range(snap, state)
     };
 
-    let map_h = (ui.available_height() - 24.0).max(160.0);
+    let cam_z = state.overhead_drag_cam.map_or(snap.depth_pose.cam_z, |(_, cur)| cur);
+    let map_h = (ui.available_height() - 22.0).max(160.0);
     let map_w = ui.available_width().max(160.0);
     let (map_rect, resp) = ui.allocate_exact_size(vec2(map_w, map_h), Sense::click_and_drag());
     let painter = ui.painter_at(map_rect);
@@ -1296,7 +1384,6 @@ fn draw_overhead_map_tab(
 
     let plot = map_rect.shrink2(vec2(8.0, 14.0));
     if plot.is_positive() {
-        let cam_z = state.overhead_drag_cam.map_or(snap.depth_pose.cam_z, |(_, cur)| cur);
         painter.text(pos2(plot.left() + 2.0, map_rect.top() + 2.0), Align2::LEFT_TOP, "FAR (+Z)", FontId::proportional(9.0), t.text_dim);
         painter.text(
             pos2(plot.left() + 2.0, map_rect.bottom() - 2.0),
@@ -1310,19 +1397,20 @@ fn draw_overhead_map_tab(
         handle_overhead_interactions(ui, &resp, plot, range, snap, state, out);
     }
 
-    ui.add_space(3.0);
-    ui.label(
-        RichText::new(tl!("Drag camera or layer bars vertically to adjust Z (Esc cancels)"))
-            .size(9.5)
-            .color(t.text_dim),
-    );
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+        ui.label(
+            RichText::new(format!("Cam Z {:.0} | Focus Z {:.0}", cam_z, snap.depth_pose.focus_z))
+                .size(9.5)
+                .color(t.accent_text),
+        );
+        ui.label(RichText::new(tl!("Drag Z | Esc cancels")).size(9.5).color(t.text_dim));
+    });
 }
 
 fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: MultiplaneCollect) {
     let ui_state = &mut app.ui.timeline.multiplane_ui;
-    if let Some(tab) = collect.set_tab {
-        ui_state.active_tab = tab;
-    }
     if let Some(v) = collect.set_dist_start_z {
         ui_state.dist_start_z = v.clamp(-MAX_DEPTH_Z, MAX_DEPTH_Z);
     }
@@ -1366,8 +1454,8 @@ fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collec
     }
 }
 
-/// Dockable and floating 2.5D Multiplane Studio panel body.
-pub fn multiplane_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+/// Dockable and floating 2.5D Multiplane Studio tab body (`0`: Stage & Lens, `1`: Focus & Haze, `_`: Overhead Map).
+pub fn multiplane_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
     let ctx = ui.ctx().clone();
     let t = Tokens::get(&ctx);
     let Some(snap) = build_snapshot(app) else {
@@ -1379,21 +1467,21 @@ pub fn multiplane_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let state = app.ui.timeline.multiplane_ui.clone();
     let mut collect = MultiplaneCollect::default();
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        draw_header_bar(ui, &t, &snap, &state, &mut collect);
-        match state.active_tab {
-            MultiplaneTab::StageAndLens => {
+        draw_header_bar(ui, &t, &snap, &mut collect);
+        match tab {
+            0 => {
                 egui::ScrollArea::vertical()
                     .id_salt(egui::Id::unique("mp-stage-lens-scroll"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| draw_stage_and_lens_tab(ui, &t, &snap, &state, &mut collect));
             }
-            MultiplaneTab::FocusAndHaze => {
+            1 => {
                 egui::ScrollArea::vertical()
                     .id_salt(egui::Id::unique("mp-focus-haze-scroll"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| draw_focus_and_haze_tab(ui, &t, &snap, &mut collect));
             }
-            MultiplaneTab::OverheadMap => {
+            _ => {
                 draw_overhead_map_tab(ui, &t, &snap, &state, &mut collect);
             }
         }
@@ -1445,7 +1533,6 @@ mod tests {
     #[test]
     fn multiplane_ui_state_defaults_and_serde_round_trip() {
         let def = MultiplaneUiState::default();
-        assert_eq!(def.active_tab, MultiplaneTab::StageAndLens);
         assert!((def.dist_start_z - (-400.0)).abs() < 1e-4);
         assert!((def.dist_end_z - 800.0).abs() < 1e-4);
         assert!(!def.dist_selected_only);
@@ -1457,8 +1544,15 @@ mod tests {
         let from_empty: MultiplaneUiState = serde_json::from_str("{}").expect("empty object defaults");
         assert_eq!(from_empty, def);
 
+        // Legacy saved prefs containing "active_tab" must still deserialize cleanly.
+        let legacy_json = r#"{"active_tab":"OverheadMap","dist_start_z":-150.0,"dist_end_z":600.0}"#;
+        let from_legacy: MultiplaneUiState = serde_json::from_str(legacy_json).expect("legacy active_tab JSON deserializes");
+        assert!((from_legacy.dist_start_z - (-150.0)).abs() < 1e-4);
+        assert!((from_legacy.dist_end_z - 600.0).abs() < 1e-4);
+        assert!(!from_legacy.dist_selected_only);
+        assert!(from_legacy.dist_maintain_size);
+
         let custom = MultiplaneUiState {
-            active_tab: MultiplaneTab::OverheadMap,
             dist_start_z: -250.0,
             dist_end_z: 1200.0,
             dist_selected_only: true,
@@ -1469,7 +1563,6 @@ mod tests {
         };
         let json = serde_json::to_string(&custom).expect("serialize");
         let restored: MultiplaneUiState = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(restored.active_tab, MultiplaneTab::OverheadMap);
         assert!((restored.dist_start_z - (-250.0)).abs() < 1e-4);
         assert!((restored.dist_end_z - 1200.0).abs() < 1e-4);
         assert!(restored.dist_selected_only);
@@ -1478,6 +1571,72 @@ mod tests {
         assert!(restored.overhead_drag_layer.is_none());
         assert!(restored.overhead_drag_cam.is_none());
         assert!(restored.highlighted_layer_id.is_none());
+    }
+
+    fn test_snapshot(auto_key: bool, has_depth_keys: bool, has_depth_key_at_frame: bool) -> MultiplaneSnapshot {
+        MultiplaneSnapshot {
+            cam_id: 7,
+            cam_name: "Camera 1".to_owned(),
+            has_camera: true,
+            frame: 12,
+            doc_size: photocraft_geom::Size { width: 1920, height: 1080 },
+            auto_key,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            depth_pose: CameraDepthPose { cam_z: 100.0, focus_z: 200.0 },
+            has_depth_keys,
+            has_depth_key_at_frame,
+            active_layer: None,
+            visible_layers: Vec::new(),
+            selected_layer_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn depth_slider_respects_auto_key_off_and_zero_delta_overhead_release_preserves_preview() {
+        // Auto-Key OFF on an unkeyed frame with existing depth keys -> preview only, no setDepthKey command.
+        let snap_preview = test_snapshot(false, true, false);
+        let mut out_cam = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_preview, DepthSliderChannel::CamZ, 240.0, &mut out_cam);
+        assert!(out_cam.commands.is_empty(), "CamZ must not emit setDepthKey when Auto-Key is OFF on an unkeyed frame");
+        assert_eq!(out_cam.set_depth_preview, Some(Some((7, 12, CameraDepthPose { cam_z: 240.0, focus_z: 200.0 }))));
+
+        let mut out_focus = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_preview, DepthSliderChannel::FocusZ, 360.0, &mut out_focus);
+        assert!(out_focus.commands.is_empty(), "FocusZ must not emit setDepthKey when Auto-Key is OFF on an unkeyed frame");
+        assert_eq!(out_focus.set_depth_preview, Some(Some((7, 12, CameraDepthPose { cam_z: 100.0, focus_z: 360.0 }))));
+
+        // Auto-Key ON -> emits setDepthKey and clears preview.
+        let snap_autokey = test_snapshot(true, true, false);
+        let mut out_ak_cam = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_autokey, DepthSliderChannel::CamZ, 240.0, &mut out_ak_cam);
+        assert_eq!(out_ak_cam.commands.len(), 1);
+        assert_eq!(out_ak_cam.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_ak_cam.set_depth_preview, Some(None));
+
+        let mut out_ak_focus = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_autokey, DepthSliderChannel::FocusZ, 360.0, &mut out_ak_focus);
+        assert_eq!(out_ak_focus.commands.len(), 1);
+        assert_eq!(out_ak_focus.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_ak_focus.set_depth_preview, Some(None));
+
+        // Existing depth key at current frame (even with Auto-Key OFF) -> updates keyframe via setDepthKey.
+        let snap_keyed = test_snapshot(false, true, true);
+        let mut out_kf = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_keyed, DepthSliderChannel::CamZ, 180.0, &mut out_kf);
+        assert_eq!(out_kf.commands.len(), 1);
+        assert_eq!(out_kf.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_kf.set_depth_preview, Some(None));
+
+        // Zero-delta Overhead Map camera release with Auto-Key OFF preserves any active unkeyed preview.
+        let state_zero_drag = MultiplaneUiState {
+            overhead_drag_cam: Some((100.0, 100.0)),
+            ..Default::default()
+        };
+        let mut out_release = MultiplaneCollect::default();
+        handle_overhead_drag_release(&snap_preview, &state_zero_drag, &mut out_release);
+        assert_eq!(out_release.set_overhead_drag_cam, Some(None));
+        assert!(out_release.set_depth_preview.is_none(), "zero-delta release with Auto-Key OFF must not wipe unkeyed preview");
+        assert!(out_release.commands.is_empty());
     }
 
     #[test]

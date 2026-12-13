@@ -49,7 +49,9 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("cameraQuick", "2D Camera", Group::CameraQuick),
     ("cameraPresets", "Camera Presets", Group::CameraPresets),
     ("cameraMonitor", "Camera Monitor", Group::CameraMonitor),
-    ("multiplane", "Multiplane", Group::Multiplane),
+    ("multiplaneStage", "Stage & Lens", Group::Multiplane),
+    ("multiplaneFocus", "Focus & Haze", Group::Multiplane),
+    ("multiplaneOverhead", "Overhead Map", Group::Multiplane),
     ("audioStudio", "Audio Studio", Group::AudioStudio),
     ("animColorSuite", "Color Suite", Group::AnimTools),
     ("animMotionGuides", "Motion Guides", Group::AnimTools),
@@ -58,6 +60,7 @@ const PANELS: &[(&str, &str, Group)] = &[
 ];
 
 const CAMERA_SETTINGS_TABS: [&str; 3] = ["cameraTransform", "cameraFraming", "cameraShake"];
+const MULTIPLANE_TABS: [&str; 3] = ["multiplaneStage", "multiplaneFocus", "multiplaneOverhead"];
 const ANIM_TOOLS_TABS: [&str; 4] = ["animColorSuite", "animMotionGuides", "animPoseBank", "animBlueprint"];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
@@ -315,6 +318,9 @@ pub(crate) fn normalize(raw: &str) -> Option<&'static str> {
     if trimmed.eq_ignore_ascii_case("cameraSettings") || trimmed.eq_ignore_ascii_case("Camera Settings") {
         return Some("cameraTransform");
     }
+    if trimmed.eq_ignore_ascii_case("multiplane") {
+        return Some("multiplaneStage");
+    }
     if trimmed.eq_ignore_ascii_case("animTools") || trimmed.eq_ignore_ascii_case("Animation Tools") {
         return Some("animColorSuite");
     }
@@ -337,14 +343,37 @@ pub(crate) fn valid_workspace(workspace: &Workspace) -> bool {
         && workspace.hidden.iter().all(|(id, at)| registered(id) && at.anchor.as_deref().is_none_or(registered))
 }
 
-fn is_legacy_camera_settings_id(id: &str) -> bool {
-    id.trim().eq_ignore_ascii_case("cameraSettings")
+fn legacy_panel_id_replacement(id: &str) -> Option<&'static str> {
+    let trimmed = id.trim();
+    if trimmed.eq_ignore_ascii_case("cameraSettings") {
+        Some("cameraTransform")
+    } else if trimmed.eq_ignore_ascii_case("multiplane") {
+        Some("multiplaneStage")
+    } else {
+        None
+    }
+}
+
+fn is_legacy_panel_id(id: &str) -> bool {
+    legacy_panel_id_replacement(id).is_some()
 }
 
 fn replace_legacy_id(id: &mut String) {
-    if is_legacy_camera_settings_id(id) {
-        *id = "cameraTransform".to_owned();
+    if let Some(replacement) = legacy_panel_id_replacement(id) {
+        *id = replacement.to_owned();
     }
+}
+
+pub(crate) fn migrate_collapsed_legacy_ids(collapsed: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = Vec::with_capacity(collapsed.len());
+    for mut id in std::mem::take(collapsed) {
+        replace_legacy_id(&mut id);
+        if seen.insert(id.clone()) {
+            next.push(id);
+        }
+    }
+    *collapsed = next;
 }
 
 fn migrate_location_legacy_ids(loc: &mut Location<String>) {
@@ -403,15 +432,17 @@ fn migrate_node_legacy_ids(node: &mut Node<String>, seen: &mut std::collections:
 }
 
 fn migrate_layout_legacy_ids(layout: &mut Layout<String>) {
-    if layout.contains(&"cameraTransform".to_owned()) {
-        let legacy_ids: Vec<String> = layout
-            .panels()
-            .into_iter()
-            .filter(|id| is_legacy_camera_settings_id(id))
-            .cloned()
-            .collect();
-        for legacy in legacy_ids {
-            let _ = layout.apply(Action::Close { panel: legacy });
+    for (target, legacy_name) in [("cameraTransform", "cameraSettings"), ("multiplaneStage", "multiplane")] {
+        if layout.contains(&target.to_owned()) {
+            let legacy_ids: Vec<String> = layout
+                .panels()
+                .into_iter()
+                .filter(|id| id.trim().eq_ignore_ascii_case(legacy_name))
+                .cloned()
+                .collect();
+            for legacy in legacy_ids {
+                let _ = layout.apply(Action::Close { panel: legacy });
+            }
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -433,7 +464,7 @@ fn migrate_legacy_panel_ids(workspace: &mut Workspace, returns: &mut Returns) {
     let mut seen_hidden = std::collections::HashSet::new();
     let mut next_hidden = Vec::with_capacity(workspace.hidden.len());
     for (mut id, mut loc) in std::mem::take(&mut workspace.hidden) {
-        let was_legacy = is_legacy_camera_settings_id(&id);
+        let was_legacy = is_legacy_panel_id(&id);
         replace_legacy_id(&mut id);
         migrate_location_legacy_ids(&mut loc);
         if loc.anchor.as_deref() == Some(id.as_str()) {
@@ -454,14 +485,14 @@ fn migrate_legacy_panel_ids(workspace: &mut Workspace, returns: &mut Returns) {
     let mut next_returns = Returns::new();
     for (key, mut loc) in std::mem::take(returns) {
         migrate_location_legacy_ids(&mut loc);
-        if is_legacy_camera_settings_id(&key) {
-            legacy_returns.push(loc);
+        if let Some(replacement) = legacy_panel_id_replacement(&key) {
+            legacy_returns.push((replacement, loc));
         } else {
             next_returns.insert(key, loc);
         }
     }
-    for loc in legacy_returns {
-        next_returns.entry("cameraTransform".to_owned()).or_insert(loc);
+    for (replacement, loc) in legacy_returns {
+        next_returns.entry(replacement.to_owned()).or_insert(loc);
     }
     *returns = next_returns;
 }
@@ -599,7 +630,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "cameraQuick" => Some([760.0, 440.0]),
         "cameraPresets" => Some([320.0, 480.0]),
         "cameraMonitor" => Some([440.0, 310.0]),
-        "multiplane" => Some([360.0, 480.0]),
+        "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => Some([360.0, 480.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
         _ => None,
     }
@@ -608,6 +639,8 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
 fn aux_group_siblings(panel: &str) -> Option<&'static [&'static str]> {
     if CAMERA_SETTINGS_TABS.contains(&panel) {
         Some(&CAMERA_SETTINGS_TABS)
+    } else if MULTIPLANE_TABS.contains(&panel) {
+        Some(&MULTIPLANE_TABS)
     } else if ANIM_TOOLS_TABS.contains(&panel) {
         Some(&ANIM_TOOLS_TABS)
     } else {
@@ -627,7 +660,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "cameraQuick" => (area.left() + 24.0, area.top() + 44.0),
         "cameraPresets" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraMonitor" => (area.right() - w - 16.0, area.top() + 44.0),
-        "multiplane" => (area.right() - w - 16.0, area.top() + 44.0),
+        "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
     };
@@ -876,6 +909,9 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
     if trimmed.eq_ignore_ascii_case("cameraSettings") {
         return Some(toggle_panel_tab_group(app, &CAMERA_SETTINGS_TABS, "cameraTransform", params));
     }
+    if trimmed.eq_ignore_ascii_case("multiplane") {
+        return Some(toggle_panel_tab_group(app, &MULTIPLANE_TABS, "multiplaneStage", params));
+    }
     if trimmed.eq_ignore_ascii_case("animTools") {
         return Some(toggle_panel_tab_group(app, &ANIM_TOOLS_TABS, "animColorSuite", params));
     }
@@ -892,7 +928,9 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "cameraQuick"
                 | "cameraPresets"
                 | "cameraMonitor"
-                | "multiplane"
+                | "multiplaneStage"
+                | "multiplaneFocus"
+                | "multiplaneOverhead"
                 | "audioStudio"
                 | "animColorSuite"
                 | "animMotionGuides"
@@ -941,6 +979,9 @@ pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     if trimmed.eq_ignore_ascii_case("cameraSettings") {
         return Some(CAMERA_SETTINGS_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
     }
+    if trimmed.eq_ignore_ascii_case("multiplane") {
+        return Some(MULTIPLANE_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
+    }
     if trimmed.eq_ignore_ascii_case("animTools") {
         return Some(ANIM_TOOLS_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
     }
@@ -956,6 +997,9 @@ pub(crate) fn is_visible(app: &PhotocraftApp, id: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("cameraSettings") {
         return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &CAMERA_SETTINGS_TABS));
+    }
+    if trimmed.eq_ignore_ascii_case("multiplane") {
+        return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &MULTIPLANE_TABS));
     }
     if trimmed.eq_ignore_ascii_case("animTools") {
         return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &ANIM_TOOLS_TABS));

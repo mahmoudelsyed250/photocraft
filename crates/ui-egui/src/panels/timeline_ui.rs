@@ -2434,8 +2434,8 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::panels::camera_monitor::camera_monitor_panel_body(app, ui);
 }
 
-pub fn multiplane_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    crate::panels::multiplane_studio::multiplane_panel_body(app, ui);
+pub fn multiplane_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
+    crate::panels::multiplane_studio::multiplane_tab_body(app, ui, tab);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -6619,6 +6619,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.onion.shift_trace_editing
         || tl_ui.camera_drag_to_frame
         || tl_ui.camera_pip_drag.is_some()
+        || tl_ui.multiplane_ui.overhead_drag_layer.is_some()
+        || tl_ui.multiplane_ui.overhead_drag_cam.is_some()
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
         || tl_ui.popover_frame.is_some()

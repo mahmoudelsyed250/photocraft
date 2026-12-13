@@ -2540,3 +2540,111 @@ fn camera_quick_opens_floating_coexists_with_camera_settings_and_reopens_cleanly
     let ids_after: std::collections::HashSet<u64> = ws_reopened.layout.floating.iter().map(|w| w.id).collect();
     assert_eq!(ids_after.len(), ws_reopened.layout.floating.len(), "floating window IDs must remain unique after reopen");
 }
+
+#[test]
+fn multiplane_command_opens_three_native_tabs_floats_overhead_and_migrates_legacy_id() {
+    let mut app = app();
+    app.last_canvas_rect = egui::Rect::from_min_size(pos2(0.0, 24.0), vec2(1200.0, 720.0));
+
+    app.run("window.panel.multiplane", json!({ "show": true })).unwrap();
+    for id in MULTIPLANE_TABS {
+        assert!(lay(&app).contains(&id.to_owned()), "expected {id} in layout");
+    }
+    assert_eq!(checked(&app, "window.panel.multiplane"), Some(true));
+    assert_eq!(group_members(lay(&app), "multiplaneStage"), MULTIPLANE_TABS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+
+    // Dock the Multiplane tab group into the dock, then float Overhead Map independently.
+    app.run("window.panel.move", json!({ "panel": "multiplaneStage", "anchor": "layers", "group": true })).unwrap();
+    for id in MULTIPLANE_TABS {
+        assert!(!floats(lay(&app), id), "expected {id} to be docked before floating Overhead Map");
+    }
+    app.run("window.panel.float", json!({ "panel": "multiplaneOverhead" })).unwrap();
+    assert!(valid(lay(&app)));
+    assert!(!floats(lay(&app), "multiplaneStage") && lay(&app).contains(&"multiplaneStage".to_owned()));
+    assert!(!floats(lay(&app), "multiplaneFocus") && lay(&app).contains(&"multiplaneFocus".to_owned()));
+    assert!(floats(lay(&app), "multiplaneOverhead"));
+
+    // Legacy serialized workspace containing "multiplane" migrates cleanly to "multiplaneStage" with zero duplicates.
+    let saved = json!({
+        "docking": {
+            "version": 2,
+            "layout": {
+                "root": {
+                    "Tabs": {
+                        "panels": ["canvas", "multiplane", "multiplaneStage"],
+                        "active": 1
+                    }
+                },
+                "floating": [
+                    {
+                        "id": 2001,
+                        "panels": ["multiplane", "multiplaneOverhead"],
+                        "active": 0,
+                        "rect": [40.0, 40.0, 360.0, 480.0]
+                    }
+                ]
+            },
+            "hidden": [
+                ["multiplane", {
+                    "floating": null,
+                    "anchor": "multiplane",
+                    "placement": { "Tab": { "before": "multiplane" } },
+                    "size": null,
+                    "stack": null,
+                    "sibling": ["multiplane", "multiplaneFocus"]
+                }],
+                ["multiplaneFocus", {
+                    "floating": null,
+                    "anchor": "multiplane",
+                    "placement": { "Tab": { "before": null } },
+                    "size": null,
+                    "stack": null,
+                    "sibling": ["multiplane"]
+                }]
+            ],
+            "saved": {
+                "root": {
+                    "Tabs": {
+                        "panels": ["canvas", "multiplane"],
+                        "active": 1
+                    }
+                },
+                "floating": []
+            },
+            "locked": false
+        },
+        "dockingReturns": {
+            "multiplane": {
+                "floating": null,
+                "anchor": "multiplane",
+                "placement": { "Tab": { "before": null } },
+                "size": null,
+                "stack": null,
+                "sibling": []
+            },
+            "multiplaneOverhead": {
+                "floating": null,
+                "anchor": "multiplane",
+                "placement": { "Tab": { "before": null } },
+                "size": null,
+                "stack": null,
+                "sibling": []
+            }
+        },
+        "dockingCollapsed": ["multiplane", "multiplaneStage", "multiplaneFocus"]
+    });
+    let (ws, returns) = load(&saved).expect("legacy multiplane workspace must migrate cleanly");
+    assert!(valid_workspace(&ws));
+    let panels = ws.layout.panels();
+    let unique: std::collections::HashSet<&String> = panels.iter().copied().collect();
+    assert_eq!(panels.len(), unique.len(), "migrated layout must have zero duplicate panel IDs");
+    assert!(!ws.layout.contains(&"multiplane".to_owned()));
+    assert!(ws.layout.contains(&"multiplaneStage".to_owned()));
+    assert!(ws.saved.as_ref().is_some_and(|s| s.contains(&"multiplaneStage".to_owned()) && !s.contains(&"multiplane".to_owned())));
+    assert!(ws.hidden.iter().all(|(id, loc)| id != "multiplane" && loc.anchor.as_deref() != Some("multiplane")));
+    assert!(!returns.contains_key("multiplane"));
+
+    let mut collapsed = vec!["multiplane".to_owned(), "multiplaneStage".to_owned(), "multiplaneFocus".to_owned()];
+    migrate_collapsed_legacy_ids(&mut collapsed);
+    assert_eq!(collapsed, vec!["multiplaneStage".to_owned(), "multiplaneFocus".to_owned()]);
+}

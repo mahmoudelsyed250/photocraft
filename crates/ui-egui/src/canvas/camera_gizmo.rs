@@ -1201,6 +1201,7 @@ struct GizmoHitCtx<'a> {
     cam: &'a CameraTrack,
     cur: usize,
     base_pose: CameraPose,
+    base_depth_pose: photocraft_doc::CameraDepthPose,
     locks: CameraChannelLocks,
     corners_scr: [Pos2; 4],
     piv_doc: [f64; 2],
@@ -1212,7 +1213,7 @@ fn begin_camera_canvas_drag(
     xf: &ViewXform,
     hctx: &GizmoHitCtx<'_>,
 ) -> Option<CameraDragSnapshot> {
-    let start_depth = hctx.cam.multiplane.eval_depth_at(hctx.cur);
+    let start_depth = hctx.base_depth_pose;
     if hctx.cam.multiplane.enabled && dolly_z_pill_rect(hctx.corners_scr[0]).expand(3.0).contains(start_scr) {
         if hctx.locks.cam_z {
             return None;
@@ -1324,13 +1325,14 @@ pub(crate) fn handle_camera_canvas_drag(
         app.ui.timeline.camera_frame_box_drag = None;
         return false;
     }
-    let Some((doc, cur, cam, locks, base_pose, out_size)) = app.session.active().and_then(|st| {
+    let Some((doc, cur, cam, locks, base_pose, base_depth_pose, out_size)) = app.session.active().and_then(|st| {
         let tl = st.doc.timeline.as_ref()?;
         let cam = active_camera_for_edit(&st.doc)?.clone();
         let locks = app.session.camera_channel_locks(st.doc.id, cam.id);
         let pose = effective_edit_pose(app, &cam, tl.current, tl.fps);
+        let depth_pose = effective_depth_pose(app, &cam, tl.current);
         let out_size = cam.output_size(st.doc.size);
-        Some((st.doc.clone(), tl.current, cam, locks, pose, out_size))
+        Some((st.doc.clone(), tl.current, cam, locks, pose, depth_pose, out_size))
     }) else {
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_drag_to_frame = false;
@@ -1345,7 +1347,7 @@ pub(crate) fn handle_camera_canvas_drag(
     let corners_scr: [Pos2; 4] = base_pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
     let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(&doc, base_pose));
     let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
-    let hctx = GizmoHitCtx { doc: &doc, cam: &cam, cur, base_pose, locks, corners_scr, piv_doc, piv_scr };
+    let hctx = GizmoHitCtx { doc: &doc, cam: &cam, cur, base_pose, base_depth_pose, locks, corners_scr, piv_doc, piv_scr };
 
     if response.double_clicked()
         && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
@@ -1539,5 +1541,60 @@ mod tests {
         assert_eq!(compute_dolly_z_drag(max_z - 10.0, start, pos2(start.x + 500.0, start.y), false), max_z);
         assert_eq!(compute_dolly_z_drag(-max_z + 10.0, start, pos2(start.x - 500.0, start.y), false), -max_z);
         assert_eq!(compute_dolly_z_drag(0.0, start, pos2(f32::NAN, start.y), false), 0.0);
+    }
+
+    #[test]
+    fn dolly_z_second_drag_with_auto_key_off_starts_from_preview_depth() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 320, "height": 240 })).unwrap();
+        let doc = app.session.active().expect("active document").doc.clone();
+        let mut cam = CameraTrack::default();
+        cam.multiplane.enabled = true;
+        cam.multiplane.cam_z = 0.0;
+        let cur = 5usize;
+        app.ui.timeline.camera_auto_key = false;
+        app.ui.timeline.camera_depth_free_preview = Some((
+            cam.id.0,
+            cur,
+            photocraft_doc::CameraDepthPose { cam_z: 200.0, focus_z: 0.0 },
+        ));
+        let base_depth_pose = effective_depth_pose(&app, &cam, cur);
+        assert!((base_depth_pose.cam_z - 200.0).abs() < 1e-4);
+
+        let base_pose = CameraPose::default();
+        let out_size = cam.output_size(doc.size);
+        let xf = ViewXform {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            zoom: 1.0,
+            center: [160.0, 120.0],
+            flip: false,
+            rotation: 0.0,
+            aspect: 1.0,
+        };
+        let corners_scr: [Pos2; 4] = base_pose
+            .viewport_corners_for_output(doc.size, out_size)
+            .map(|[x, y]| xf.to_screen(x as f32, y as f32));
+        let piv_doc = default_pivot_doc(&doc, base_pose);
+        let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
+        let hctx = GizmoHitCtx {
+            doc: &doc,
+            cam: &cam,
+            cur,
+            base_pose,
+            base_depth_pose,
+            locks: CameraChannelLocks::default(),
+            corners_scr,
+            piv_doc,
+            piv_scr,
+        };
+        let start_scr = dolly_z_pill_rect(corners_scr[0]).center();
+        let drag = begin_camera_canvas_drag(start_scr, &xf, &hctx).expect("DollyZ pill must start drag");
+        assert_eq!(drag.handle, CameraGizmoHandle::DollyZ);
+        assert!(
+            (drag.start_depth_pose.cam_z - 200.0).abs() < 1e-4,
+            "expected DollyZ drag to seed from preview cam_z=200.0, got {}",
+            drag.start_depth_pose.cam_z
+        );
+        assert!((drag.current_depth_pose.cam_z - 200.0).abs() < 1e-4);
     }
 }

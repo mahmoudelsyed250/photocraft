@@ -165,7 +165,7 @@ impl Group {
             Group::CameraQuick => &["2D Camera"],
             Group::CameraPresets => &["Camera Presets"],
             Group::CameraMonitor => &["Camera Monitor"],
-            Group::Multiplane => &["Multiplane"],
+            Group::Multiplane => &["Stage & Lens", "Focus & Haze", "Overhead Map"],
             Group::AudioStudio => &["Audio Studio"],
             Group::AnimTools => &["Color Suite", "Motion Guides", "Pose Bank", "Motion Blueprint"],
         }
@@ -617,7 +617,12 @@ pub fn apply(app: &mut PhotocraftApp, v: &Value) {
         .then(|| ["docking", "dockingReturns", "dockingCollapsed"].into_iter().filter_map(|key| Some((key.to_owned(), v.get(key)?.clone()))).collect());
     // Collapsed custom groups belong to the workspace; the native dock keeps its own flags.
     app.ui.docking_collapsed = match app.ui.docking {
-        Some(_) => v.get("dockingCollapsed").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
+        Some(_) => {
+            let mut collapsed: Vec<String> =
+                v.get("dockingCollapsed").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            crate::panel_docking::migrate_collapsed_legacy_ids(&mut collapsed);
+            collapsed
+        }
         None => Vec::new(),
     };
     if let Some(saved) = v.get("panels")
