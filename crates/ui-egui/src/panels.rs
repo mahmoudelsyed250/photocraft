@@ -22,6 +22,7 @@ pub mod brush_panel;
 pub mod brush_preview;
 pub mod brush_sections;
 pub mod brushes_tab;
+pub(super) mod camera_monitor;
 pub mod channels_panel;
 pub mod chrome_ui;
 pub mod clip_line_ui;

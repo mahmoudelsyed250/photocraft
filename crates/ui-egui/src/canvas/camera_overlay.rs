@@ -13,8 +13,8 @@ use crate::theme::Tokens;
 
 pub(crate) use super::camera_gizmo::{CameraDragSnapshot, handle_camera_canvas_drag, paint_viewfinder_overlay};
 
-const MAX_LIVE_PREVIEW_SIDE_PLAYING: u32 = 960;
-const MAX_LIVE_PREVIEW_SIDE_PAUSED: u32 = 1600;
+pub(crate) const MAX_LIVE_PREVIEW_SIDE_PLAYING: u32 = 960;
+pub(crate) const MAX_LIVE_PREVIEW_SIDE_PAUSED: u32 = 1600;
 const PIP_MIN_WIDTH: f32 = 150.0;
 const PIP_MAX_WIDTH: f32 = 520.0;
 const PIP_HEADER_H: f32 = 20.0;
@@ -41,23 +41,53 @@ impl Default for CameraViewWorkspaceNav {
     }
 }
 
-/// Cached GPU texture for live `render_camera_frame` preview (Motion Blur and/or Ignore Camera layers).
+/// Cached GPU texture for live `render_camera_frame` preview (shared across Look Through Camera,
+/// PiP Monitor, and the dockable/floating Camera Monitor).
 #[derive(Clone)]
 pub(crate) struct CameraPreviewTexCache {
-    fingerprint: u64,
+    scene_fingerprint: u64,
+    out_w: u32,
+    out_h: u32,
+    rgba_bytes: Vec<u8>,
     texture: egui::TextureHandle,
+    grayscale_fingerprint: u64,
+    grayscale_texture: Option<egui::TextureHandle>,
+    last_render_time: f64,
 }
 
 impl std::fmt::Debug for CameraPreviewTexCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CameraPreviewTexCache").field("fingerprint", &self.fingerprint).finish()
+        f.debug_struct("CameraPreviewTexCache")
+            .field("scene_fingerprint", &self.scene_fingerprint)
+            .field("out_w", &self.out_w)
+            .field("out_h", &self.out_h)
+            .field("grayscale_fingerprint", &self.grayscale_fingerprint)
+            .field("last_render_time", &self.last_render_time)
+            .finish()
     }
 }
 
 impl PartialEq for CameraPreviewTexCache {
     fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint
+        self.scene_fingerprint == other.scene_fingerprint && self.out_w == other.out_w && self.out_h == other.out_h
     }
+}
+
+/// Request parameters for the shared live camera preview texture cache.
+pub(crate) struct CameraPreviewRequest<'a> {
+    pub ctx: &'a egui::Context,
+    pub idx: usize,
+    pub cam_id: photocraft_doc::CameraId,
+    pub frame: usize,
+    pub req_w: u32,
+    pub req_h: u32,
+    pub value_check: bool,
+    pub throttle_stroke: bool,
+}
+
+/// True when the camera preview requires the CPU/multiplane composed path instead of flat 2D GPU blit.
+pub(crate) fn camera_needs_composed_preview(doc: &Document, cam: &CameraTrack) -> bool {
+    cam.multiplane.enabled || cam.motion_blur.enabled || doc.has_camera_ignored_layers()
 }
 
 /// Per-frame `Look Through Camera` state passed between `begin_camera_view` and `finish_camera_view`.
@@ -348,31 +378,33 @@ fn update_camera_view_workspace_nav(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn live_preview_fingerprint(
-    doc: &Document,
+struct SceneFingerprintInput<'a> {
+    doc: &'a Document,
     revision: u64,
     frame: usize,
-    cam: &CameraTrack,
+    cam: &'a CameraTrack,
     pose: CameraPose,
-    out_w: u32,
-    out_h: u32,
+    depth_pose: photocraft_doc::CameraDepthPose,
     preview_divisor: u8,
     linked_state_hash: u64,
-) -> u64 {
+}
+
+fn live_preview_scene_fingerprint(inp: &SceneFingerprintInput<'_>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    doc.id.0.hash(&mut h);
-    revision.hash(&mut h);
-    frame.hash(&mut h);
-    cam.id.0.hash(&mut h);
-    pose.hash_into(&mut h);
-    cam.motion_blur.hash_into(&mut h);
-    cam.aspect_preset.hash(&mut h);
-    out_w.hash(&mut h);
-    out_h.hash(&mut h);
-    preview_divisor.hash(&mut h);
-    linked_state_hash.hash(&mut h);
-    doc.has_camera_ignored_layers().hash(&mut h);
+    inp.doc.id.0.hash(&mut h);
+    inp.revision.hash(&mut h);
+    inp.frame.hash(&mut h);
+    inp.cam.id.0.hash(&mut h);
+    inp.cam.enabled.hash(&mut h);
+    inp.pose.hash_into(&mut h);
+    inp.depth_pose.hash_into(&mut h);
+    inp.cam.multiplane.hash_into(&mut h);
+    inp.cam.motion_blur.hash_into(&mut h);
+    inp.cam.aspect_preset.hash(&mut h);
+    inp.preview_divisor.hash(&mut h);
+    inp.linked_state_hash.hash(&mut h);
+    inp.doc.has_camera_ignored_layers().hash(&mut h);
+    inp.doc.has_depth_layers().hash(&mut h);
     h.finish()
 }
 
@@ -435,7 +467,7 @@ fn resolve_preview_document(doc: &Document, frame: usize, cur_frame: usize, div:
     (photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish())
 }
 
-fn buffer_to_color_image(buf: &photocraft_compose::Buffer) -> egui::ColorImage {
+fn buffer_to_rgba_bytes(buf: &photocraft_compose::Buffer) -> Vec<u8> {
     let w = buf.rect.width() as usize;
     let h = buf.rect.height() as usize;
     let mut bytes = Vec::with_capacity(w * h * 4);
@@ -445,7 +477,160 @@ fn buffer_to_color_image(buf: &photocraft_compose::Buffer) -> egui::ColorImage {
         bytes.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
         bytes.push((px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
     }
-    egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes)
+    bytes
+}
+
+fn rgba_bytes_to_grayscale_image(rgba: &[u8], w: usize, h: usize) -> egui::ColorImage {
+    let mut gray = Vec::with_capacity(rgba.len());
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round().clamp(0.0, 255.0) as u8;
+        gray.extend_from_slice(&[luma, luma, luma, a]);
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w, h], &gray)
+}
+
+fn preview_target_dims(out_spec: photocraft_geom::Size, rect: Rect, ppp: f32, playing: bool) -> (u32, u32) {
+    let max_side = if playing { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let spec_w = out_spec.width.max(1);
+    let spec_h = out_spec.height.max(1);
+    let target_px_w = (rect.width().max(1.0) * safe_ppp).round().max(16.0);
+    let target_px_h = (rect.height().max(1.0) * safe_ppp).round().max(16.0);
+    let fit_scale = (f64::from(target_px_w) / f64::from(spec_w))
+        .min(f64::from(target_px_h) / f64::from(spec_h))
+        .min(1.0);
+    let cap_scale = (f64::from(max_side) / f64::from(spec_w.max(spec_h))).min(1.0);
+    let scale = fit_scale.min(cap_scale);
+    let out_w = ((f64::from(spec_w) * scale).round() as u32).clamp(16, max_side);
+    let out_h = ((f64::from(spec_h) * scale).round() as u32).clamp(16, max_side);
+    (out_w, out_h)
+}
+
+fn resolve_preview_texture_id(
+    cache: &mut CameraPreviewTexCache,
+    ctx: &egui::Context,
+    value_check: bool,
+) -> Option<egui::TextureId> {
+    if !value_check {
+        return Some(cache.texture.id());
+    }
+    if cache.grayscale_texture.is_none() || cache.grayscale_fingerprint != cache.scene_fingerprint {
+        let gray_img = rgba_bytes_to_grayscale_image(&cache.rgba_bytes, cache.out_w as usize, cache.out_h as usize);
+        if let Some(gtex) = &mut cache.grayscale_texture {
+            gtex.set(gray_img, egui::TextureOptions::LINEAR);
+        } else {
+            cache.grayscale_texture = Some(ctx.load_texture("camera-live-preview-gray", gray_img, egui::TextureOptions::LINEAR));
+        }
+        cache.grayscale_fingerprint = cache.scene_fingerprint;
+    }
+    cache.grayscale_texture.as_ref().map(egui::TextureHandle::id)
+}
+
+fn store_rendered_preview_cache(
+    slot: &mut Option<CameraPreviewTexCache>,
+    ctx: &egui::Context,
+    scene_fp: u64,
+    now: f64,
+    buf: &photocraft_compose::Buffer,
+) {
+    let w = buf.rect.width().max(1);
+    let h = buf.rect.height().max(1);
+    let rgba_bytes = buffer_to_rgba_bytes(buf);
+    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba_bytes);
+    let invalid_gray_fp = scene_fp.wrapping_add(1);
+    if let Some(cache) = slot.as_mut() {
+        cache.scene_fingerprint = scene_fp;
+        cache.out_w = w;
+        cache.out_h = h;
+        cache.rgba_bytes = rgba_bytes;
+        cache.texture.set(img, egui::TextureOptions::LINEAR);
+        cache.grayscale_fingerprint = invalid_gray_fp;
+        cache.last_render_time = now;
+    } else {
+        let texture = ctx.load_texture("camera-live-preview", img, egui::TextureOptions::LINEAR);
+        *slot = Some(CameraPreviewTexCache {
+            scene_fingerprint: scene_fp,
+            out_w: w,
+            out_h: h,
+            rgba_bytes,
+            texture,
+            grayscale_fingerprint: invalid_gray_fp,
+            grayscale_texture: None,
+            last_render_time: now,
+        });
+    }
+}
+
+/// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.
+pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &CameraPreviewRequest<'_>) -> Option<egui::TextureId> {
+    let st = app.session.documents().get(req.idx)?;
+    let doc = &st.doc;
+    let tl = doc.timeline.as_ref()?;
+    let cam = doc
+        .cameras
+        .as_ref()
+        .and_then(|r| r.camera(req.cam_id))
+        .or_else(|| active_camera_for_preview(doc, req.frame))?;
+
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let (frame_doc, linked_state_hash) = resolve_preview_document(doc, req.frame, tl.current, div);
+    let resolved = frame_doc.doc();
+    let free_preview_base = app
+        .ui
+        .timeline
+        .camera_free_preview
+        .filter(|(cid, f, _)| *cid == cam.id.0 && *f == req.frame)
+        .map(|(_, _, p)| p);
+    let pose = match free_preview_base {
+        Some(base) => pose_with_camera_shake(cam, base, req.frame, tl.fps),
+        None => cam.eval_final_at(req.frame, tl.fps),
+    };
+    let depth_pose = cam.multiplane.eval_depth_at(req.frame);
+    let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
+        doc: resolved,
+        revision: st.revision,
+        frame: req.frame,
+        cam,
+        pose,
+        depth_pose,
+        preview_divisor: div,
+        linked_state_hash,
+    });
+
+    let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
+    let req_w = req.req_w.max(16);
+    let req_h = req.req_h.max(16);
+    let target_w = if stroke_active { (req_w / 2).max(16) } else { req_w };
+    let target_h = if stroke_active { (req_h / 2).max(16) } else { req_h };
+    let now = req.ctx.input(|i| i.time);
+
+    let cache_hit = app
+        .ui
+        .timeline
+        .camera_preview_cache
+        .as_ref()
+        .is_some_and(|c| c.scene_fingerprint == scene_fp && c.out_w >= target_w && c.out_h >= target_h);
+
+    if !cache_hit {
+        let throttled = stroke_active
+            && app
+                .ui
+                .timeline
+                .camera_preview_cache
+                .as_ref()
+                .is_some_and(|c| now >= c.last_render_time && (now - c.last_render_time) < 0.10);
+        if throttled {
+            req.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            let temp_cam = free_preview_base.map(|base| camera_track_with_preview(cam, req.frame, base));
+            let render_cam = temp_cam.as_ref().unwrap_or(cam);
+            let buf = photocraft_compose::camera::render_camera_frame(resolved, render_cam, req.frame, tl.fps, target_w, target_h);
+            store_rendered_preview_cache(&mut app.ui.timeline.camera_preview_cache, req.ctx, scene_fp, now, &buf);
+        }
+    }
+
+    let cache = app.ui.timeline.camera_preview_cache.as_mut()?;
+    resolve_preview_texture_id(cache, req.ctx, req.value_check)
 }
 
 fn paint_live_camera_frame_preview(
@@ -460,76 +645,43 @@ fn paint_live_camera_frame_preview(
         return;
     }
     let aperture = st_cam.aperture;
-    let cam_id = st_cam.camera_id;
     let frame = st_cam.frame;
-    let Some(st) = app.session.documents().get(idx) else {
+    let Some((cam_id, out_spec)) = app.session.documents().get(idx).and_then(|st| {
+        let cam = st
+            .doc
+            .cameras
+            .as_ref()
+            .and_then(|r| r.camera(st_cam.camera_id))
+            .or_else(|| active_camera_for_preview(&st.doc, frame))?;
+        camera_needs_composed_preview(&st.doc, cam).then(|| (cam.id, cam.output_size(st.doc.size)))
+    }) else {
         return;
     };
-    let doc = &st.doc;
-    let Some(tl) = doc.timeline.as_ref() else {
-        return;
-    };
-    let Some(cam) = doc.cameras.as_ref().and_then(|r| r.camera(cam_id)).or_else(|| active_camera_for_preview(doc, frame)) else {
-        return;
-    };
-    if !cam.motion_blur.enabled && !doc.has_camera_ignored_layers() {
-        return;
-    }
 
-    let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let (frame_doc, linked_state_hash) = resolve_preview_document(doc, frame, tl.current, div);
-    let resolved = frame_doc.doc();
-    let out_spec = cam.output_size(doc.size);
-    let max_side = if app.ui.timeline.playing { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
     let ppp = ctx.pixels_per_point().max(1.0);
-    let target_px_w = (aperture.width() * ppp).round().max(16.0) as u32;
-    let target_px_h = (aperture.height() * ppp).round().max(16.0) as u32;
-    let scale = (f64::from(target_px_w) / f64::from(out_spec.width.max(1)))
-        .min(f64::from(target_px_h) / f64::from(out_spec.height.max(1)))
-        .min(1.0);
-    let mut out_w = ((f64::from(out_spec.width) * scale).round() as u32).clamp(16, max_side);
-    let mut out_h = ((f64::from(out_spec.height) * scale).round() as u32).clamp(16, max_side);
-    let longest = out_w.max(out_h);
-    if longest > max_side {
-        let down = f64::from(max_side) / f64::from(longest);
-        out_w = ((f64::from(out_w) * down).round() as u32).max(16);
-        out_h = ((f64::from(out_h) * down).round() as u32).max(16);
-    }
-
-    let free_preview_base = app
-        .ui
-        .timeline
-        .camera_free_preview
-        .filter(|(cid, f, _)| *cid == cam.id.0 && *f == frame)
-        .map(|(_, _, p)| p);
-    let pose = match free_preview_base {
-        Some(base) => pose_with_camera_shake(cam, base, frame, tl.fps),
-        None => cam.eval_final_at(frame, tl.fps),
+    let (req_w, req_h) = preview_target_dims(out_spec, aperture, ppp, app.ui.timeline.playing);
+    let Some(tex_id) = ensure_camera_preview_texture(
+        app,
+        &CameraPreviewRequest {
+            ctx,
+            idx,
+            cam_id,
+            frame,
+            req_w,
+            req_h,
+            value_check: false,
+            throttle_stroke: false,
+        },
+    ) else {
+        return;
     };
-    let fp = live_preview_fingerprint(resolved, st.revision, frame, cam, pose, out_w, out_h, div, linked_state_hash);
-    let needs_render = app.ui.timeline.camera_preview_cache.as_ref().is_none_or(|c| c.fingerprint != fp);
-    if needs_render {
-        let temp_cam = free_preview_base.map(|base| camera_track_with_preview(cam, frame, base));
-        let render_cam = temp_cam.as_ref().unwrap_or(cam);
-        let buf = photocraft_compose::camera::render_camera_frame(resolved, render_cam, frame, tl.fps, out_w, out_h);
-        let img = buffer_to_color_image(&buf);
-        if let Some(cache) = &mut app.ui.timeline.camera_preview_cache {
-            cache.fingerprint = fp;
-            cache.texture.set(img, egui::TextureOptions::LINEAR);
-        } else {
-            let texture = ctx.load_texture("camera-live-preview", img, egui::TextureOptions::LINEAR);
-            app.ui.timeline.camera_preview_cache = Some(CameraPreviewTexCache { fingerprint: fp, texture });
-        }
-    }
 
     let ap_clip = aperture.intersect(rect);
-    if ap_clip.is_positive()
-        && let Some(cache) = &app.ui.timeline.camera_preview_cache
-    {
+    if ap_clip.is_positive() {
         let p = painter.with_clip_rect(ap_clip);
         p.rect_filled(ap_clip, CornerRadius::ZERO, Color32::from_gray(24));
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        p.image(cache.texture.id(), aperture, uv, Color32::WHITE);
+        p.image(tex_id, aperture, uv, Color32::WHITE);
     }
 }
 
@@ -569,7 +721,7 @@ pub(crate) fn finish_camera_view(
     saved
 }
 
-fn paint_axis_aligned_safe_guides(painter: &egui::Painter, ap: Rect, guides: photocraft_doc::CameraSafeGuides, t: &Tokens) {
+pub(crate) fn paint_axis_aligned_safe_guides(painter: &egui::Painter, ap: Rect, guides: photocraft_doc::CameraSafeGuides, t: &Tokens) {
     let guide_stroke = Stroke::new(1.0, t.accent_text.gamma_multiply(0.55));
     let sub_stroke = Stroke::new(1.0, Color32::from_white_alpha(110));
     if guides.action_safe {
@@ -775,15 +927,40 @@ struct PipRenderInput<'a> {
     doc: &'a Document,
     cam: &'a CameraTrack,
     idx: usize,
+    frame: usize,
     monitor_rect: Rect,
     pose: CameraPose,
 }
 
 fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, inp: &PipRenderInput<'_>) {
+    painter.rect_filled(inp.monitor_rect, CornerRadius::ZERO, Color32::from_gray(22));
+
+    if camera_needs_composed_preview(inp.doc, inp.cam) {
+        let out_spec = inp.cam.output_size(inp.doc.size);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let (req_w, req_h) = preview_target_dims(out_spec, inp.monitor_rect, ppp, app.ui.timeline.playing);
+        if let Some(tex_id) = ensure_camera_preview_texture(
+            app,
+            &CameraPreviewRequest {
+                ctx: ui.ctx(),
+                idx: inp.idx,
+                cam_id: inp.cam.id,
+                frame: inp.frame,
+                req_w,
+                req_h,
+                value_check: false,
+                throttle_stroke: true,
+            },
+        ) {
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            painter.with_clip_rect(inp.monitor_rect).image(tex_id, inp.monitor_rect, uv, Color32::WHITE);
+            return;
+        }
+    }
+
     let (ap_doc_w, ap_doc_h) = aperture_base_doc_size(inp.doc, inp.cam);
     let pip_zoom = ((inp.monitor_rect.width() / ap_doc_w as f32).min(inp.monitor_rect.height() / ap_doc_h as f32) * inp.pose.zoom).clamp(0.005, 256.0);
     let center = [inp.doc.size.width as f32 * 0.5 + inp.pose.x, inp.doc.size.height as f32 * 0.5 + inp.pose.y];
-    painter.rect_filled(inp.monitor_rect, CornerRadius::ZERO, Color32::from_gray(22));
 
     let gpu_base = if app.gpu.is_some() {
         app.navigator_gpu
@@ -830,6 +1007,7 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
 struct PipHeaderCollect {
     close: bool,
     enter_view: bool,
+    open_monitor: bool,
 }
 
 fn paint_pip_header_and_handles(
@@ -867,9 +1045,10 @@ fn paint_pip_header_and_handles(
         });
     }
 
-    // Header right buttons: `View` and `x`.
+    // Header right buttons: `View`, `Open Camera Monitor`, and `x`.
     let close_rect = Rect::from_min_size(pos2(hr.right() - 18.0, hr.center().y - 7.5), vec2(15.0, 15.0));
-    let view_rect = Rect::from_min_size(pos2(close_rect.left() - 36.0, hr.center().y - 7.5), vec2(33.0, 15.0));
+    let monitor_rect = Rect::from_min_size(pos2(close_rect.left() - 18.0, hr.center().y - 7.5), vec2(15.0, 15.0));
+    let view_rect = Rect::from_min_size(pos2(monitor_rect.left() - 36.0, hr.center().y - 7.5), vec2(33.0, 15.0));
 
     let view_resp = ui.interact(view_rect, ui.make_persistent_id("cam-pip-view"), egui::Sense::click());
     painter.rect_filled(view_rect, CornerRadius::from(2.5), if view_resp.hovered() { t.accent } else { t.accent_soft });
@@ -884,6 +1063,14 @@ fn paint_pip_header_and_handles(
     view_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Look Through Camera from PiP")));
     if view_resp.on_hover_text(tl!("Switch to Look Through Camera view")).clicked() {
         out.enter_view = true;
+    }
+
+    let mon_resp = ui.interact(monitor_rect, ui.make_persistent_id("cam-pip-open-monitor"), egui::Sense::click());
+    let mon_tint = if mon_resp.hovered() { t.accent_text } else { t.text_dim };
+    crate::icons::paint(ui, monitor_rect, "maximize-2", 10.0, mon_tint);
+    mon_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Open Camera Monitor")));
+    if mon_resp.on_hover_text(tl!("Open Camera Monitor")).clicked() {
+        out.open_monitor = true;
     }
 
     let close_resp = ui.interact(close_rect, ui.make_persistent_id("cam-pip-close"), egui::Sense::click());
@@ -919,6 +1106,13 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.camera_pip_monitor = false;
         app.ui.timeline.camera_pip_drag = None;
         app.ui.timeline.camera_pip_rect = None;
+        return;
+    }
+    if collect.open_monitor {
+        if let Err(err) = app.run("window.panel.cameraMonitor", serde_json::json!({ "show": true })) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
         return;
     }
     if !collect.enter_view {
@@ -1001,7 +1195,7 @@ pub(crate) fn paint_camera_pip_monitor(
     let pose = effective_preview_pose(app, cam, tl.current, tl.fps);
     let border_col = if preset_preview { t.warning } else { t.accent };
     painter.rect_filled(geom.card_rect, CornerRadius::from(4.0), t.card);
-    let render_inp = PipRenderInput { doc, cam, idx, monitor_rect: geom.monitor_rect, pose };
+    let render_inp = PipRenderInput { doc, cam, idx, frame: tl.current, monitor_rect: geom.monitor_rect, pose };
     paint_pip_monitor_image(app, ui, painter, &render_inp);
 
     let mon_clipped = painter.with_clip_rect(geom.monitor_rect);

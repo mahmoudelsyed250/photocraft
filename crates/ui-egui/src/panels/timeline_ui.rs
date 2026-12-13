@@ -934,6 +934,9 @@ pub struct TimelineUi {
     /// Camera Presets panel UI options, filters, and custom presets.
     #[serde(default)]
     pub camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState,
+    /// Dockable/floating Camera Monitor panel UI state.
+    #[serde(default)]
+    pub camera_monitor_ui: crate::panels::camera_monitor::CameraMonitorUiState,
     /// Floating GPU Picture-in-Picture Camera Monitor over a corner of the canvas.
     #[serde(default)]
     pub camera_pip_monitor: bool,
@@ -1103,6 +1106,7 @@ impl Default for TimelineUi {
             camera_frame_box_drag: None,
             camera_preset_preview: None,
             camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState::default(),
+            camera_monitor_ui: crate::panels::camera_monitor::CameraMonitorUiState::default(),
             camera_pip_monitor: false,
             camera_pip_width: default_pip_width(),
             camera_pip_offset: [0.0, 0.0],
@@ -2395,6 +2399,10 @@ pub fn camera_quick_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::panels::timeline_camera_presets::camera_presets_panel_body(app, ui);
+}
+
+pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    crate::panels::camera_monitor::camera_monitor_panel_body(app, ui);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {

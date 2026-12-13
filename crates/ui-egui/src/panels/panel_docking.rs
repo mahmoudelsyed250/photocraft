@@ -48,6 +48,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("cameraShake", "Shake", Group::CameraSettings),
     ("cameraQuick", "2D Camera", Group::CameraQuick),
     ("cameraPresets", "Camera Presets", Group::CameraPresets),
+    ("cameraMonitor", "Camera Monitor", Group::CameraMonitor),
     ("audioStudio", "Audio Studio", Group::AudioStudio),
     ("animColorSuite", "Color Suite", Group::AnimTools),
     ("animMotionGuides", "Motion Guides", Group::AnimTools),
@@ -596,6 +597,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "cameraTransform" | "cameraFraming" | "cameraShake" => Some([340.0, 440.0]),
         "cameraQuick" => Some([760.0, 440.0]),
         "cameraPresets" => Some([320.0, 480.0]),
+        "cameraMonitor" => Some([440.0, 310.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
         _ => None,
     }
@@ -622,6 +624,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "cameraStudio" => (area.center().x - w * 0.5, area.top() + 28.0),
         "cameraQuick" => (area.left() + 24.0, area.top() + 44.0),
         "cameraPresets" => (area.right() - w - 16.0, area.top() + 44.0),
+        "cameraMonitor" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
     };
@@ -885,6 +888,7 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "cameraShake"
                 | "cameraQuick"
                 | "cameraPresets"
+                | "cameraMonitor"
                 | "audioStudio"
                 | "animColorSuite"
                 | "animMotionGuides"
@@ -1899,6 +1903,7 @@ pub(crate) fn prepare_legacy_update(
                 Group::CameraSettings => tabs.camera_settings,
                 Group::CameraQuick => tabs.camera_quick,
                 Group::CameraPresets => tabs.camera_presets,
+                Group::CameraMonitor => tabs.camera_monitor,
                 Group::AudioStudio => tabs.audio_studio,
                 Group::AnimTools => tabs.anim_tools,
             };
@@ -2059,12 +2064,13 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             return;
         }
         let pro = app.ui.theme.is_pro();
-        const AUX_GROUPS: [Group; 7] = [
+        const AUX_GROUPS: [Group; 8] = [
             Group::Timeline,
             Group::CameraStudio,
             Group::CameraSettings,
             Group::CameraQuick,
             Group::CameraPresets,
+            Group::CameraMonitor,
             Group::AudioStudio,
             Group::AnimTools,
         ];
