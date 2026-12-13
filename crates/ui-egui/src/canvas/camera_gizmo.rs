@@ -276,13 +276,31 @@ fn paint_camera_dirty_overlay_strip(
     t: &Tokens,
 ) {
     let cur = app.session.active().and_then(|s| s.doc.timeline.as_ref()).map_or(0, |tl| tl.current);
-    let Some((cid, fp_frame, fp_pose)) = app.ui.timeline.camera_free_preview else { return };
-    if app.ui.timeline.camera_auto_key || cid != cam.id.0 || fp_frame != cur {
+    if app.ui.timeline.camera_auto_key {
         return;
     }
-    let has_key = cam.key_at(cur as u32).is_some();
+    let cid = cam.id.0;
+    let pose_prev = app
+        .ui
+        .timeline
+        .camera_free_preview
+        .filter(|(id, fp_frame, _)| *id == cid && *fp_frame == cur)
+        .map(|(_, _, p)| p);
+    let depth_prev = app
+        .ui
+        .timeline
+        .camera_depth_free_preview
+        .filter(|(id, fp_frame, _)| *id == cid && *fp_frame == cur)
+        .map(|(_, _, dp)| dp);
+    if pose_prev.is_none() && depth_prev.is_none() {
+        return;
+    }
+    let has_key = (pose_prev.is_some() && cam.key_at(cur as u32).is_some())
+        || (depth_prev.is_some() && cam.multiplane.depth_keys.iter().any(|k| k.frame == cur));
     let warn_msg = if has_key {
         format!("Modified key F{} (Auto-Key OFF)", cur + 1)
+    } else if pose_prev.is_none() {
+        format!("Unkeyed depth F{} (Auto-Key OFF)", cur + 1)
     } else {
         format!("Unkeyed pose F{} (Auto-Key OFF)", cur + 1)
     };
@@ -304,18 +322,32 @@ fn paint_camera_dirty_overlay_strip(
     painter.rect_stroke(key_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
     painter.text(key_rect.center(), egui::Align2::CENTER_CENTER, key_lbl, egui::FontId::monospace(9.0), t.text);
     if key_resp.clicked() {
-        let _ = app.run(
-            "animation.camera.setKey",
-            json!({
-                "cameraId": cid,
-                "frame": cur,
-                "x": fp_pose.x,
-                "y": fp_pose.y,
-                "zoom": fp_pose.zoom,
-                "rotation": fp_pose.rotation,
-            }),
-        );
-        app.ui.timeline.camera_free_preview = None;
+        if let Some(fp_pose) = pose_prev {
+            let _ = app.run(
+                "animation.camera.setKey",
+                json!({
+                    "cameraId": cid,
+                    "frame": cur,
+                    "x": fp_pose.x,
+                    "y": fp_pose.y,
+                    "zoom": fp_pose.zoom,
+                    "rotation": fp_pose.rotation,
+                }),
+            );
+            app.ui.timeline.camera_free_preview = None;
+        }
+        if let Some(dp) = depth_prev {
+            let _ = app.run(
+                "animation.camera.setDepthKey",
+                json!({
+                    "cameraId": cid,
+                    "frame": cur,
+                    "camZ": dp.cam_z,
+                    "focusZ": dp.focus_z,
+                }),
+            );
+            app.ui.timeline.camera_depth_free_preview = None;
+        }
     }
 
     let disc_resp = ui.interact(disc_rect, ui.make_persistent_id("cam-banner-discard"), Sense::click());
@@ -324,6 +356,7 @@ fn paint_camera_dirty_overlay_strip(
     painter.text(disc_rect.center(), egui::Align2::CENTER_CENTER, "Discard", egui::FontId::monospace(9.0), t.text_dim);
     if disc_resp.clicked() {
         app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_depth_free_preview = None;
     }
 }
 
@@ -411,6 +444,7 @@ fn paint_camera_edit_banner(
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
         app.ui.timeline.camera_depth_free_preview = None;
+        app.ui.timeline.multiplane_live_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
     }
@@ -1027,15 +1061,27 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
         return;
     }
     if snap.handle == CameraGizmoHandle::DollyZ {
-        let _ = app.run(
-            "animation.camera.setDepthKey",
-            json!({
-                "cameraId": snap.camera_id,
-                "frame": snap.frame,
-                "camZ": snap.current_depth_pose.cam_z,
-            }),
-        );
-        app.ui.timeline.camera_depth_free_preview = None;
+        let has_depth_key = app.session.active().is_some_and(|st| {
+            st.doc
+                .cameras
+                .as_ref()
+                .and_then(|r| r.camera(photocraft_doc::CameraId(snap.camera_id)))
+                .or_else(|| active_camera_for_edit(&st.doc))
+                .is_some_and(|c| c.multiplane.depth_keys.iter().any(|k| k.frame == snap.frame))
+        });
+        if app.ui.timeline.camera_auto_key || has_depth_key {
+            let _ = app.run(
+                "animation.camera.setDepthKey",
+                json!({
+                    "cameraId": snap.camera_id,
+                    "frame": snap.frame,
+                    "camZ": snap.current_depth_pose.cam_z,
+                }),
+            );
+            app.ui.timeline.camera_depth_free_preview = None;
+        } else {
+            app.ui.timeline.camera_depth_free_preview = Some((snap.camera_id, snap.frame, snap.current_depth_pose));
+        }
         return;
     }
     let p = snap.current_pose;

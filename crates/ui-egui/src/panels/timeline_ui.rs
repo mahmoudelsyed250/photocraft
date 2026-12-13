@@ -880,15 +880,18 @@ pub struct TimelineUi {
     /// Unkeyed live 2.5D depth preview `(camera_id, frame, depth_pose)`.
     #[serde(default, skip)]
     pub camera_depth_free_preview: Option<(u64, usize, photocraft_doc::CameraDepthPose)>,
+    /// Live transient Multiplane Studio drag preview (settings and/or layer Z override).
+    #[serde(default, skip)]
+    pub(crate) multiplane_live_preview: Option<crate::canvas::camera_overlay::MultiplaneLivePreview>,
     /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
     #[serde(default, skip)]
     pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
     /// One-shot request to fit workspace view to the active camera aperture.
     #[serde(default, skip)]
     pub camera_fit_requested: bool,
-    /// Cached TextureHandle for live `render_camera_frame` (Motion Blur / Ignore Camera layers).
+    /// Multi-slot LRU TextureHandle pool for live `render_camera_frame` previews.
     #[serde(default, skip)]
-    pub(crate) camera_preview_cache: Option<crate::canvas::camera_overlay::CameraPreviewTexCache>,
+    pub(crate) camera_preview_cache: crate::canvas::camera_overlay::CameraPreviewCachePool,
     /// Screen rect of the top-center `CAMERA EDIT MODE` banner (blocks canvas drags on its buttons).
     #[serde(default, skip)]
     pub camera_banner_rect: Option<egui::Rect>,
@@ -1092,9 +1095,10 @@ impl Default for TimelineUi {
             camera_drag: None,
             camera_free_preview: None,
             camera_depth_free_preview: None,
+            multiplane_live_preview: None,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
-            camera_preview_cache: None,
+            camera_preview_cache: crate::canvas::camera_overlay::CameraPreviewCachePool::default(),
             camera_banner_rect: None,
             camera_key_anchor: None,
             camera_key_drag: None,
@@ -2053,6 +2057,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_drag = None;
             app.ui.timeline.camera_free_preview = None;
             app.ui.timeline.camera_depth_free_preview = None;
+            app.ui.timeline.multiplane_live_preview = None;
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
             app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
@@ -2070,6 +2075,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_drag = None;
             app.ui.timeline.camera_free_preview = None;
             app.ui.timeline.camera_depth_free_preview = None;
+            app.ui.timeline.multiplane_live_preview = None;
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
         }
@@ -6055,6 +6061,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
         app.ui.timeline.camera_depth_free_preview = None;
+        app.ui.timeline.multiplane_live_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6157,6 +6164,7 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_drag = None;
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
+    tl_ui.multiplane_live_preview = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6205,6 +6213,7 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
             | "animation.camera.setDof"
     ) {
         app.ui.timeline.camera_depth_free_preview = None;
+        app.ui.timeline.multiplane_live_preview = None;
         return;
     }
     if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
@@ -6545,6 +6554,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_key_drag = None;
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
+    tl_ui.multiplane_live_preview = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;

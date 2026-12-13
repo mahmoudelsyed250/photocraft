@@ -128,6 +128,15 @@ pub(crate) fn overhead_y_to_z(y: f32, range: OverheadDepthRange, rect: Rect) -> 
     (range.min_z + t * span).clamp(-MAX_DEPTH_Z, MAX_DEPTH_Z)
 }
 
+/// Computes the physical camera lens apex Z (`cam_z - ref_d`) and near-clip plane Z
+/// (`cam_lens_z + near_clip`) for the top-down Overhead Stage Map.
+pub(crate) fn overhead_lens_and_near_clip_z(mp: &CameraMultiplane, doc_w: f32, cam_z: f32) -> (f32, f32) {
+    let ref_d = mp.reference_distance(doc_w.max(1.0));
+    let cam_lens_z = cam_z - ref_d;
+    let near_clip_z = cam_lens_z + mp.near_clip;
+    (cam_lens_z, near_clip_z)
+}
+
 /// Computes horizontal frustum half-width at `dist_px` along the optical axis for `focal_length_mm`.
 pub(crate) fn frustum_half_width(focal_length_mm: f32, dist_px: f32) -> f32 {
     let focal = if focal_length_mm.is_finite() {
@@ -160,6 +169,8 @@ struct MultiplaneSnapshot {
     cam_id: u64,
     has_camera: bool,
     frame: usize,
+    doc_size: photocraft_geom::Size,
+    auto_key: bool,
     multiplane: CameraMultiplane,
     depth_pose: CameraDepthPose,
     has_depth_keys: bool,
@@ -180,6 +191,7 @@ struct MultiplaneCollect {
     set_overhead_drag_cam: Option<Option<(f32, f32)>>,
     set_highlighted_layer: Option<Option<u64>>,
     set_depth_preview: Option<Option<(u64, usize, CameraDepthPose)>>,
+    set_mp_live_preview: Option<Option<camera_overlay::MultiplaneLivePreview>>,
     open_camera_monitor: bool,
     enable_pick_focus: bool,
     commands: Vec<(&'static str, Value)>,
@@ -254,6 +266,8 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
         cam_id,
         has_camera,
         frame,
+        doc_size: st.doc.size,
+        auto_key: app.ui.timeline.camera_auto_key,
         multiplane,
         depth_pose,
         has_depth_keys,
@@ -304,6 +318,12 @@ fn rgb_u8_to_f32(rgb: [u8; 3]) -> [f32; 3] {
     [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0]
 }
 
+#[derive(Clone, Copy)]
+struct DragF32Draft {
+    baseline: f32,
+    value: f32,
+}
+
 struct DragF32Result {
     value: f32,
     dragging: bool,
@@ -319,7 +339,9 @@ fn drag_f32_control(
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
 ) -> DragF32Result {
-    let mut val = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(stored);
+    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(id));
+    let baseline = existing.map_or(stored, |draft| draft.baseline);
+    let mut val = existing.map_or(stored, |draft| draft.value);
     let resp = ui.add(
         egui::DragValue::new(&mut val)
             .speed(speed)
@@ -330,26 +352,57 @@ fn drag_f32_control(
     let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
     if resp.dragged() {
         if esc {
-            ui.ctx().data_mut(|d| d.remove::<f32>(id));
-            return DragF32Result { value: stored, dragging: false, cancelled: true, committed: None };
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+            return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
         }
-        ui.ctx().data_mut(|d| d.insert_temp(id, val));
+        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
         return DragF32Result { value: val, dragging: true, cancelled: false, committed: None };
     }
     if resp.drag_stopped() {
-        ui.ctx().data_mut(|d| d.remove::<f32>(id));
-        let committed = (!esc && (val - stored).abs() > 1e-4).then_some(val);
-        return DragF32Result { value: val, dragging: false, cancelled: esc, committed };
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
+        return DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
+    }
+    if resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
+        return DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
+    }
+    if esc && resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+        return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
     }
     if resp.changed() {
-        ui.ctx().data_mut(|d| d.remove::<f32>(id));
-        let committed = ((val - stored).abs() > 1e-4).then_some(val);
-        return DragF32Result { value: val, dragging: false, cancelled: false, committed };
+        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
+        return DragF32Result { value: val, dragging: false, cancelled: false, committed: None };
     }
-    if !resp.has_focus() {
-        ui.ctx().data_mut(|d| d.remove::<f32>(id));
+    if !resp.has_focus() && !resp.dragged() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
     }
     DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+}
+
+fn apply_mp_drag_result(
+    snap: &MultiplaneSnapshot,
+    res: &DragF32Result,
+    out: &mut MultiplaneCollect,
+    preview_fn: impl FnOnce(&mut CameraMultiplane, f32),
+    commit_fn: impl FnOnce(f32) -> (&'static str, Value),
+) {
+    if res.dragging {
+        let mut mp = snap.multiplane.clone();
+        preview_fn(&mut mp, res.value);
+        out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+            camera_id: snap.cam_id,
+            multiplane: mp,
+            layer_z_override: None,
+        }));
+    } else if res.cancelled {
+        out.set_mp_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        out.set_mp_live_preview = Some(None);
+        out.commands.push(commit_fn(v));
+    }
 }
 
 fn section_header(ui: &mut egui::Ui, t: &Tokens, icon: &str, title: &str) {
@@ -416,11 +469,17 @@ fn draw_lens_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
             MIN_FOCAL_LENGTH_MM..=MAX_FOCAL_LENGTH_MM,
             " mm",
         );
-        if let Some(v) = fl.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("focalLengthMm".into(), json!(v));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &fl,
+            out,
+            |mp, v| mp.focal_length_mm = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("focalLengthMm".into(), json!(v));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
         ui.label(RichText::new(tl!("Near Clip")).size(10.5).color(t.text_dim));
         let nc = drag_f32_control(
             ui,
@@ -430,11 +489,17 @@ fn draw_lens_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
             MIN_NEAR_CLIP..=MAX_NEAR_CLIP,
             "",
         );
-        if let Some(v) = nc.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("nearClip".into(), json!(v));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &nc,
+            out,
+            |mp, v| mp.near_clip = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("nearClip".into(), json!(v));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
     });
 
     ui.horizontal_wrapped(|ui| {
@@ -500,7 +565,16 @@ fn draw_active_layer_depth_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multipl
             -MAX_DEPTH_Z..=MAX_DEPTH_Z,
             "",
         );
-        if let Some(v) = lz.committed {
+        if lz.dragging {
+            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+                camera_id: snap.cam_id,
+                multiplane: snap.multiplane.clone(),
+                layer_z_override: Some((layer.id, lz.value)),
+            }));
+        } else if lz.cancelled {
+            out.set_mp_live_preview = Some(None);
+        } else if let Some(v) = lz.committed {
+            out.set_mp_live_preview = Some(None);
             out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "zDepth": v })));
         }
         let mut ms = layer.maintain_size;
@@ -659,9 +733,10 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
             }
         }
 
-        let key_btn = egui::Button::new(RichText::new(tl!("Key Focus")).size(10.0).color(t.text))
-            .fill(t.field)
-            .stroke(Stroke::new(1.0, t.field_border))
+        let key_active = snap.has_depth_key_at_frame;
+        let key_btn = egui::Button::new(RichText::new(tl!("Key Focus")).size(10.0).color(if key_active { t.accent_text } else { t.text }))
+            .fill(if key_active { t.accent_soft } else { t.field })
+            .stroke(Stroke::new(1.0, if key_active { t.accent } else { t.field_border }))
             .corner_radius(CornerRadius::from(t.radius_sm));
         if ui.add(key_btn).on_hover_text(tl!("Set Focus Z keyframe at current frame")).clicked() {
             let mut m = serde_json::Map::new();
@@ -690,11 +765,17 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
             0.0..=FOCUS_BAND_UI_MAX,
             "",
         );
-        if let Some(v) = band.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("dof".into(), json!({ "focusBand": v }));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &band,
+            out,
+            |mp, v| mp.dof.focus_band = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("dof".into(), json!({ "focusBand": v }));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
 
         ui.label(RichText::new(tl!("Aperture")).size(10.5).color(t.text_dim));
         let ap = drag_f32_control(
@@ -705,11 +786,17 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
             0.0..=MAX_DOF_APERTURE,
             "",
         );
-        if let Some(v) = ap.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("dof".into(), json!({ "aperture": v }));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &ap,
+            out,
+            |mp, v| mp.dof.aperture = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("dof".into(), json!({ "aperture": v }));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
 
         ui.label(RichText::new(tl!("Max Blur")).size(10.5).color(t.text_dim));
         let mb = drag_f32_control(
@@ -720,11 +807,17 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
             0.0..=MAX_DOF_BLUR_RADIUS,
             " px",
         );
-        if let Some(v) = mb.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("dof".into(), json!({ "maxBlurRadius": v }));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &mb,
+            out,
+            |mp, v| mp.dof.max_blur_radius = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("dof".into(), json!({ "maxBlurRadius": v }));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
     });
 }
 
@@ -760,11 +853,17 @@ fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
             -MAX_DEPTH_Z..=MAX_DEPTH_Z,
             "",
         );
-        if let Some(v) = sz.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("haze".into(), json!({ "startZ": v }));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &sz,
+            out,
+            |mp, v| mp.haze.start_z = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("haze".into(), json!({ "startZ": v }));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
 
         ui.label(RichText::new(tl!("End Z")).size(10.5).color(t.text_dim));
         let ez = drag_f32_control(
@@ -775,11 +874,17 @@ fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
             -MAX_DEPTH_Z..=MAX_DEPTH_Z,
             "",
         );
-        if let Some(v) = ez.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("haze".into(), json!({ "endZ": v }));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &ez,
+            out,
+            |mp, v| mp.haze.end_z = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("haze".into(), json!({ "endZ": v }));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
 
         ui.label(RichText::new(tl!("Density")).size(10.5).color(t.text_dim));
         let dn = drag_f32_control(
@@ -790,11 +895,17 @@ fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
             0.0..=1.0,
             "",
         );
-        if let Some(v) = dn.committed {
-            let mut m = serde_json::Map::new();
-            m.insert("haze".into(), json!({ "density": v }));
-            out.commands.push(("animation.camera.setMultiplane", cam_payload(snap, m)));
-        }
+        apply_mp_drag_result(
+            snap,
+            &dn,
+            out,
+            |mp, v| mp.haze.density = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("haze".into(), json!({ "density": v }));
+                ("animation.camera.setMultiplane", cam_payload(snap, m))
+            },
+        );
     });
 }
 
@@ -805,10 +916,12 @@ fn draw_focus_and_haze_tab(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnaps
 }
 
 fn compute_overhead_range(snap: &MultiplaneSnapshot, state: &MultiplaneUiState) -> OverheadDepthRange {
-    let mut samples = Vec::with_capacity(snap.visible_layers.len() + 6);
+    let doc_w = snap.doc_size.width.max(1) as f32;
+    let (cam_lens_z, near_clip_z) = overhead_lens_and_near_clip_z(&snap.multiplane, doc_w, snap.depth_pose.cam_z);
+    let mut samples = Vec::with_capacity(snap.visible_layers.len() + 8);
     samples.push(0.0);
-    samples.push(snap.depth_pose.cam_z);
-    samples.push(snap.depth_pose.cam_z + snap.multiplane.near_clip);
+    samples.push(cam_lens_z);
+    samples.push(near_clip_z);
     samples.push(snap.depth_pose.focus_z);
     if snap.multiplane.haze.enabled {
         samples.push(snap.multiplane.haze.start_z);
@@ -822,7 +935,9 @@ fn compute_overhead_range(snap: &MultiplaneSnapshot, state: &MultiplaneUiState) 
         samples.push(z);
     }
     if let Some((_, cur_cam_z)) = state.overhead_drag_cam {
-        samples.push(cur_cam_z);
+        let (drag_lens_z, drag_near_z) = overhead_lens_and_near_clip_z(&snap.multiplane, doc_w, cur_cam_z);
+        samples.push(drag_lens_z);
+        samples.push(drag_near_z);
     }
     OverheadDepthRange::from_samples(&samples)
 }
@@ -839,9 +954,9 @@ fn paint_dashed_h_line(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke
 
 fn layer_bar_color(z: f32, t: &Tokens) -> Color32 {
     if z < -0.5 {
-        Color32::from_rgb(235, 168, 68)
+        t.warning
     } else if z > 0.5 {
-        Color32::from_rgb(86, 178, 224)
+        t.accent
     } else {
         t.text_dim
     }
@@ -899,8 +1014,10 @@ fn paint_overhead_guides(
         }
     }
 
-    // Camera Frustum cone rays originating at cam_z.
-    let y_cam = overhead_z_to_y(cam_z, range, plot).clamp(plot.top() + 8.0, plot.bottom() - 8.0);
+    // Camera Frustum cone rays originating at physical lens apex (cam_z - ref_d).
+    let doc_w = snap.doc_size.width.max(1) as f32;
+    let (cam_lens_z, near_clip_z) = overhead_lens_and_near_clip_z(&snap.multiplane, doc_w, cam_z);
+    let y_cam = overhead_z_to_y(cam_lens_z, range, plot).clamp(plot.top() + 8.0, plot.bottom() - 8.0);
     let dist_top = (y_cam - plot.top()).max(0.0);
     let half_w = frustum_half_width(snap.multiplane.focal_length_mm, dist_top).min(plot.width() * 0.48);
     let apex = pos2(cx, y_cam);
@@ -915,8 +1032,8 @@ fn paint_overhead_guides(
     painter.line_segment([apex, left_top], ray_stroke);
     painter.line_segment([apex, right_top], ray_stroke);
 
-    // Near Clip horizontal dashed line.
-    let y_near = overhead_z_to_y(cam_z + snap.multiplane.near_clip, range, plot);
+    // Near Clip horizontal dashed line at cam_lens_z + near_clip.
+    let y_near = overhead_z_to_y(near_clip_z, range, plot);
     if y_near < y_cam && plot.y_range().contains(y_near) {
         let nc_hw = frustum_half_width(snap.multiplane.focal_length_mm, y_cam - y_near).min(plot.width() * 0.48).max(16.0);
         paint_dashed_h_line(painter, cx - nc_hw, cx + nc_hw, y_near, Stroke::new(1.1, t.warning.gamma_multiply(0.80)));
@@ -959,7 +1076,9 @@ fn paint_overhead_layers_and_cam(
         painter.text(pos2(bar.left() + 4.0, bar.center().y), Align2::LEFT_CENTER, lbl, FontId::proportional(9.5), t.text);
     }
 
-    let y_cam = overhead_z_to_y(cam_z, range, plot).clamp(plot.top() + 8.0, plot.bottom() - 8.0);
+    let doc_w = snap.doc_size.width.max(1) as f32;
+    let (cam_lens_z, _) = overhead_lens_and_near_clip_z(&snap.multiplane, doc_w, cam_z);
+    let y_cam = overhead_z_to_y(cam_lens_z, range, plot).clamp(plot.top() + 8.0, plot.bottom() - 8.0);
     let cam_pos = pos2(plot.center().x, y_cam);
     let tri = vec![
         pos2(cam_pos.x, cam_pos.y - 7.0),
@@ -1011,16 +1130,24 @@ fn handle_overhead_drag_release(
 ) {
     if let Some((start_z, cur_z)) = state.overhead_drag_cam {
         out.set_overhead_drag_cam = Some(None);
-        out.set_depth_preview = Some(None);
         if (cur_z - start_z).abs() > 1e-3 {
-            let mut m = serde_json::Map::new();
-            m.insert("frame".into(), json!(snap.frame));
-            m.insert("camZ".into(), json!(cur_z));
-            out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
+            if snap.auto_key || snap.has_depth_key_at_frame {
+                out.set_depth_preview = Some(None);
+                let mut m = serde_json::Map::new();
+                m.insert("frame".into(), json!(snap.frame));
+                m.insert("camZ".into(), json!(cur_z));
+                out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
+            } else {
+                let preview = CameraDepthPose { cam_z: cur_z, focus_z: snap.depth_pose.focus_z };
+                out.set_depth_preview = Some(Some((snap.cam_id, snap.frame, preview)));
+            }
+        } else {
+            out.set_depth_preview = Some(None);
         }
     }
     if let Some((lid, start_z, cur_z)) = state.overhead_drag_layer {
         out.set_overhead_drag_layer = Some(None);
+        out.set_mp_live_preview = Some(None);
         if (cur_z - start_z).abs() > 1e-3 {
             let maintain = snap.visible_layers.iter().find(|l| l.id == lid).is_some_and(|l| l.maintain_size);
             out.commands.push(("layer.setDepth", json!({ "layer": lid, "zDepth": cur_z, "maintainSize": maintain })));
@@ -1070,8 +1197,11 @@ fn handle_overhead_interactions(
     out: &mut MultiplaneCollect,
 ) {
     let range_lock_id = egui::Id::unique(("mp-overhead-range-lock", snap.cam_id));
+    let doc_w = snap.doc_size.width.max(1) as f32;
+    let ref_d = snap.multiplane.reference_distance(doc_w);
     let cam_z = state.overhead_drag_cam.map_or(snap.depth_pose.cam_z, |(_, cur)| cur);
-    let y_cam = overhead_z_to_y(cam_z, range, plot).clamp(plot.top() + 8.0, plot.bottom() - 8.0);
+    let (cam_lens_z, _) = overhead_lens_and_near_clip_z(&snap.multiplane, doc_w, cam_z);
+    let y_cam = overhead_z_to_y(cam_lens_z, range, plot).clamp(plot.top() + 8.0, plot.bottom() - 8.0);
     let cam_pos = pos2(plot.center().x, y_cam);
 
     let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
@@ -1080,6 +1210,7 @@ fn handle_overhead_interactions(
         out.set_overhead_drag_cam = Some(None);
         out.set_overhead_drag_layer = Some(None);
         out.set_depth_preview = Some(None);
+        out.set_mp_live_preview = Some(None);
         return;
     }
 
@@ -1094,21 +1225,33 @@ fn handle_overhead_interactions(
             ui.ctx().data_mut(|d| d.insert_temp(range_lock_id, range));
             out.set_overhead_drag_layer = Some(Some((layer.id, layer.z_depth, layer.z_depth)));
             out.set_highlighted_layer = Some(Some(layer.id));
+            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+                camera_id: snap.cam_id,
+                multiplane: snap.multiplane.clone(),
+                layer_z_override: Some((layer.id, layer.z_depth)),
+            }));
         }
     }
 
     if resp.dragged_by(egui::PointerButton::Primary)
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let new_z = overhead_y_to_z(pos.y, range, plot).round();
         if let Some((start_z, _)) = state.overhead_drag_cam {
-            out.set_overhead_drag_cam = Some(Some((start_z, new_z)));
-            let preview = CameraDepthPose { cam_z: new_z, focus_z: snap.depth_pose.focus_z };
+            let new_lens_z = overhead_y_to_z(pos.y, range, plot);
+            let new_cam_z = photocraft_doc::camera::clamp_depth_z((new_lens_z + ref_d).round());
+            out.set_overhead_drag_cam = Some(Some((start_z, new_cam_z)));
+            let preview = CameraDepthPose { cam_z: new_cam_z, focus_z: snap.depth_pose.focus_z };
             out.set_depth_preview = Some(Some((snap.cam_id, snap.frame, preview)));
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         } else if let Some((lid, start_z, _)) = state.overhead_drag_layer {
+            let new_z = overhead_y_to_z(pos.y, range, plot).round();
             out.set_overhead_drag_layer = Some(Some((lid, start_z, new_z)));
             out.set_highlighted_layer = Some(Some(lid));
+            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+                camera_id: snap.cam_id,
+                multiplane: snap.multiplane.clone(),
+                layer_z_override: Some((lid, new_z)),
+            }));
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
     }
@@ -1203,6 +1346,10 @@ fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collec
     }
     if let Some(preview) = collect.set_depth_preview {
         app.ui.timeline.camera_depth_free_preview = preview;
+        ctx.request_repaint();
+    }
+    if let Some(mp_prev) = collect.set_mp_live_preview {
+        app.ui.timeline.multiplane_live_preview = mp_prev;
         ctx.request_repaint();
     }
     if collect.enable_pick_focus {
@@ -1331,5 +1478,32 @@ mod tests {
         assert!(restored.overhead_drag_layer.is_none());
         assert!(restored.overhead_drag_cam.is_none());
         assert!(restored.highlighted_layer_id.is_none());
+    }
+
+    #[test]
+    fn overhead_map_places_lens_at_cam_z_minus_ref_d_and_near_clip_ahead() {
+        let mp = CameraMultiplane {
+            enabled: true,
+            focal_length_mm: 36.0,
+            near_clip: 120.0,
+            ..Default::default()
+        };
+        let doc_w = 1920.0_f32;
+        let ref_d = mp.reference_distance(doc_w);
+        assert!((ref_d - 1920.0).abs() < 1e-2, "expected ref_d == doc_w at 36mm, got {ref_d}");
+
+        let cam_z = 250.0_f32;
+        let (cam_lens_z, near_clip_z) = overhead_lens_and_near_clip_z(&mp, doc_w, cam_z);
+        assert!((cam_lens_z - (cam_z - ref_d)).abs() < 1e-3);
+        assert!((near_clip_z - (cam_lens_z + mp.near_clip)).abs() < 1e-3);
+        assert!(near_clip_z > cam_lens_z, "near clip plane must sit ahead of lens apex");
+
+        // Round-trip drag inverse recovers exact cam_z without jumping by -ref_d.
+        let range = OverheadDepthRange::from_samples(&[cam_lens_z, near_clip_z, 0.0, 500.0]);
+        let plot = Rect::from_min_max(pos2(10.0, 20.0), pos2(210.0, 320.0));
+        let y_lens = overhead_z_to_y(cam_lens_z, range, plot);
+        let recovered_lens_z = overhead_y_to_z(y_lens, range, plot);
+        let recovered_cam_z = photocraft_doc::camera::clamp_depth_z((recovered_lens_z + ref_d).round());
+        assert!((recovered_cam_z - cam_z).abs() < 1e-3, "expected {cam_z}, got {recovered_cam_z}");
     }
 }

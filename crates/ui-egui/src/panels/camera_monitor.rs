@@ -108,6 +108,7 @@ struct MonitorSnapshot {
     cam_name: String,
     out_spec: Size,
     multiplane_enabled: bool,
+    dof_enabled: bool,
     safe_guides: CameraSafeGuides,
     depth_pose: CameraDepthPose,
     frame: usize,
@@ -199,32 +200,53 @@ fn layer_hit_at_doc_pixel(doc: &Document, layer: &Layer, lx: i32, ly: i32) -> bo
     }
 }
 
-fn walk_layers_for_focus_z(layers: &[Layer], ctx: &FocusPickCtx<'_>, depth: usize) -> Option<f32> {
+fn collect_focus_candidates<'a>(
+    layers: &'a [Layer],
+    parent_opacity: f32,
+    depth: usize,
+    next_order: &mut usize,
+    out: &mut Vec<(&'a Layer, usize)>,
+) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
-        return None;
+        return;
     }
-    let doc_w = ctx.doc.size.width as f32;
     for layer in layers.iter().rev() {
-        if !layer.visible || layer.ignore_camera || layer.opacity <= 0.001 {
+        let eff_opacity = parent_opacity * layer.opacity;
+        if !layer.visible || layer.ignore_camera || eff_opacity <= 0.001 {
             continue;
         }
-        if let LayerContent::Group(group) = &layer.content {
-            if let Some(hit_z) = walk_layers_for_focus_z(&group.children, ctx, depth + 1) {
-                return Some(hit_z);
+        match &layer.content {
+            LayerContent::Group(group) => {
+                collect_focus_candidates(&group.children, eff_opacity, depth + 1, next_order, out);
             }
-            continue;
+            LayerContent::Adjustment(_) => {}
+            _ => {
+                let order = *next_order;
+                *next_order += 1;
+                out.push((layer, order));
+            }
         }
-        if matches!(layer.content, LayerContent::Adjustment(_)) {
-            continue;
-        }
+    }
+}
+
+fn walk_layers_for_focus_z(layers: &[Layer], ctx: &FocusPickCtx<'_>) -> Option<f32> {
+    let mut candidates: Vec<(&Layer, usize)> = Vec::new();
+    let mut next_order = 0usize;
+    collect_focus_candidates(layers, 1.0, 0, &mut next_order, &mut candidates);
+    candidates.sort_by(|a, b| a.0.z_depth.total_cmp(&b.0.z_depth).then_with(|| a.1.cmp(&b.1)));
+
+    let doc_w = ctx.doc.size.width as f32;
+    for (layer, _) in candidates {
         let proj = ctx.cam.multiplane.project_layer(doc_w, layer.z_depth, layer.maintain_size, ctx.depth_pose);
         if !proj.visible || proj.scale <= 1e-4 {
             continue;
         }
+        let scale_safe = proj.scale.max(1e-4);
+        let pan_ratio = proj.parallax_factor / scale_safe;
         let eff_zoom = (ctx.base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
         let effective_pose = CameraPose {
-            x: ctx.base_pose.x * proj.parallax_factor,
-            y: ctx.base_pose.y * proj.parallax_factor,
+            x: ctx.base_pose.x * pan_ratio,
+            y: ctx.base_pose.y * pan_ratio,
             zoom: eff_zoom,
             rotation: ctx.base_pose.rotation,
         };
@@ -241,14 +263,16 @@ fn walk_layers_for_focus_z(layers: &[Layer], ctx: &FocusPickCtx<'_>, depth: usiz
     None
 }
 
-/// Picks the `z_depth` of the topmost visible non-HUD layer hit at normalized monitor UV `(u, v)`.
-pub(crate) fn pick_focus_z_at_uv(
+/// Picks the `z_depth` of the nearest visible non-HUD layer hit at normalized monitor UV `(u, v)`,
+/// honoring an optional live `depth_override`.
+pub(crate) fn pick_focus_z_at_uv_with_depth(
     doc: &Document,
     cam: &CameraTrack,
     frame: usize,
     fps: f32,
     u: f32,
     v: f32,
+    depth_override: Option<CameraDepthPose>,
 ) -> Option<f32> {
     if !u.is_finite() || !v.is_finite() {
         return None;
@@ -257,13 +281,26 @@ pub(crate) fn pick_focus_z_at_uv(
     let frame_doc = resolved.doc();
     let out_size = cam.output_size(frame_doc.size);
     let base_pose = if cam.enabled { cam.eval_final_at(frame, fps) } else { CameraPose::default() };
-    let depth_pose = cam.multiplane.eval_depth_at(frame);
+    let depth_pose = depth_override.unwrap_or_else(|| cam.multiplane.eval_depth_at(frame));
     let vp_pt = Point::new(
         f64::from(u.clamp(0.0, 1.0)) * f64::from(out_size.width.max(1)),
         f64::from(v.clamp(0.0, 1.0)) * f64::from(out_size.height.max(1)),
     );
     let ctx = FocusPickCtx { doc: frame_doc, cam, base_pose, depth_pose, out_size, vp_pt };
-    walk_layers_for_focus_z(&frame_doc.layers, &ctx, 0)
+    walk_layers_for_focus_z(&frame_doc.layers, &ctx)
+}
+
+/// Picks the `z_depth` of the nearest visible non-HUD layer hit at normalized monitor UV `(u, v)`.
+#[cfg(test)]
+pub(crate) fn pick_focus_z_at_uv(
+    doc: &Document,
+    cam: &CameraTrack,
+    frame: usize,
+    fps: f32,
+    u: f32,
+    v: f32,
+) -> Option<f32> {
+    pick_focus_z_at_uv_with_depth(doc, cam, frame, fps, u, v, None)
 }
 
 fn build_monitor_snapshot(app: &PhotocraftApp, ctx: &egui::Context) -> Result<MonitorSnapshot, &'static str> {
@@ -304,8 +341,9 @@ fn build_monitor_snapshot(app: &PhotocraftApp, ctx: &egui::Context) -> Result<Mo
         cam_name: cam.name.clone(),
         out_spec: cam.output_size(doc.size),
         multiplane_enabled: cam.multiplane.enabled,
+        dof_enabled: cam.multiplane.dof.enabled,
         safe_guides,
-        depth_pose: cam.multiplane.eval_depth_at(frame),
+        depth_pose: camera_overlay::effective_depth_pose(app, cam, frame),
         frame,
         duration: tl.duration,
         fps: tl.fps,
@@ -383,12 +421,17 @@ fn paint_source_and_tools_row(
         out.toggle_pin_current = true;
     }
 
-    let pick_on = snap.multiplane_enabled && state.pick_focus_active;
-    ui.add_enabled_ui(snap.multiplane_enabled, |ui| {
-        if crate::icons::button(ui, "pipette", 20.0, pick_on, tl!("Pick Focus depth")).clicked() {
-            out.toggle_pick_focus = true;
-        }
-    });
+    let can_pick = snap.multiplane_enabled && snap.dof_enabled;
+    let pick_on = can_pick && state.pick_focus_active;
+    let pick_resp = ui
+        .add_enabled_ui(can_pick, |ui| crate::icons::button(ui, "pipette", 20.0, pick_on, tl!("Pick Focus depth")))
+        .inner;
+    if pick_resp.clicked() {
+        out.toggle_pick_focus = true;
+    }
+    if !can_pick {
+        pick_resp.on_disabled_hover_text(tl!("Enable Multiplane 2.5D and Depth of Field to pick focus depth"));
+    }
 
     if crate::icons::button(ui, "contrast", 20.0, state.value_check, tl!("Value Check grayscale")).clicked() {
         out.toggle_value_check = true;
@@ -510,7 +553,7 @@ fn handle_viewport_interactions(
     state: &CameraMonitorUiState,
     out: &mut CameraMonitorCollect,
 ) {
-    let pick_active = snap.multiplane_enabled && state.pick_focus_active;
+    let pick_active = snap.multiplane_enabled && snap.dof_enabled && state.pick_focus_active;
     if pick_active && (resp.hovered() || resp.has_focus()) && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         out.cancel_pick_focus = true;
     }
@@ -548,7 +591,8 @@ fn handle_viewport_interactions(
             .or_else(|| camera_overlay::active_camera_for_preview(&st.doc, snap.frame))
     {
         let (u, v) = normalized_uv_in_rect(layout.display_rect, pos, state.flip_h);
-        if let Some(picked_z) = pick_focus_z_at_uv(&st.doc, cam, snap.frame, snap.fps, u, v) {
+        let live_depth = camera_overlay::effective_depth_pose(app, cam, snap.frame);
+        if let Some(picked_z) = pick_focus_z_at_uv_with_depth(&st.doc, cam, snap.frame, snap.fps, u, v, Some(live_depth)) {
             out.picked_focus_z = Some((snap.cam_id.0, snap.frame, picked_z));
         }
     }
@@ -656,7 +700,8 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if snap.stale_pin {
         app.ui.timeline.camera_monitor_ui.pinned_camera_id = None;
     }
-    if !snap.multiplane_enabled && app.ui.timeline.camera_monitor_ui.pick_focus_active {
+    let can_pick = snap.multiplane_enabled && snap.dof_enabled;
+    if !can_pick && app.ui.timeline.camera_monitor_ui.pick_focus_active {
         app.ui.timeline.camera_monitor_ui.pick_focus_active = false;
     }
 
@@ -665,7 +710,7 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut collect = CameraMonitorCollect::default();
     let panel_rect = ui.max_rect();
     if state.pick_focus_active
-        && snap.multiplane_enabled
+        && can_pick
         && ui.rect_contains_pointer(panel_rect)
         && ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
@@ -724,7 +769,7 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         camera_overlay::paint_axis_aligned_safe_guides(&painter, layout.display_rect, snap.safe_guides, &t);
     }
     painter.rect_stroke(layout.display_rect, CornerRadius::ZERO, Stroke::new(1.0, t.card_border), StrokeKind::Inside);
-    let frame_border = if snap.multiplane_enabled && state.pick_focus_active { t.accent } else { t.card_border };
+    let frame_border = if can_pick && state.pick_focus_active { t.accent } else { t.card_border };
     painter.rect_stroke(viewport_rect, CornerRadius::from(3.0), Stroke::new(1.0, frame_border), StrokeKind::Inside);
 
     ui.add_space(2.0);
@@ -848,5 +893,60 @@ mod tests {
         let encoded = serde_json::to_string(&custom).expect("serialize monitor state");
         let decoded: CameraMonitorUiState = serde_json::from_str(&encoded).expect("deserialize monitor state");
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn pick_focus_z_at_uv_no_parallax_squaring_and_z_order() {
+        let size = Size::new(200, 100);
+        let mut doc = Document::new("pick-parallax-z", size, ColorMode::Rgb, SampleType::U8);
+        let fmt = doc.pixel_format();
+        doc.layers.clear();
+
+        // (a) maintain_size = false near layer with pan uses parallax_factor / scale (no squaring).
+        // With doc_w = 200 and focal = 36mm, ref_d = 200. At z = -100, scale = 2.0 and parallax_factor = 2.0.
+        // With camera pan x = +20, pan_ratio = 2.0 / 2.0 = 1.0 -> viewport center (0.5, 0.5) maps to doc x = 120
+        // (old buggy squaring mapped it to doc x = 140).
+        let mut near_panned = opaque_rect_layer("NearPanned", fmt, photocraft_geom::Rect::from_xywh(115, 40, 10, 20), -100.0);
+        near_panned.maintain_size = false;
+        let bg = opaque_rect_layer("BG", fmt, photocraft_geom::Rect::from_xywh(0, 0, 200, 100), 200.0);
+        // Place NearPanned LOWER in doc.layers than BG to also exercise front-to-back Z sorting.
+        doc.layers.push(near_panned);
+        doc.layers.push(bg);
+
+        let cam = CameraTrack {
+            enabled: true,
+            keys: vec![photocraft_doc::CameraKey {
+                frame: 0,
+                x: 20.0,
+                y: 0.0,
+                zoom: 1.0,
+                rotation: 0.0,
+                ..photocraft_doc::CameraKey::default()
+            }],
+            multiplane: photocraft_doc::CameraMultiplane {
+                enabled: true,
+                focal_length_mm: 36.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Viewport center must hit NearPanned (-100) rather than missing it due to 4x parallax squaring
+        // and rather than being occluded by BG (+200) which sits higher in doc.layers.
+        assert_eq!(pick_focus_z_at_uv(&doc, &cam, 0, 24.0, 0.5, 0.5), Some(-100.0));
+
+        // (b) Explicit Z-order check without pan: closer negative-Z layer lower in doc.layers beats farther positive-Z layer higher in doc.layers.
+        let mut doc_z = Document::new("pick-z-order", size, ColorMode::Rgb, SampleType::U8);
+        doc_z.layers.clear();
+        let closer_lower = opaque_rect_layer("CloserLower", fmt, photocraft_geom::Rect::from_xywh(50, 20, 100, 60), -120.0);
+        let farther_higher = opaque_rect_layer("FartherHigher", fmt, photocraft_geom::Rect::from_xywh(0, 0, 200, 100), 250.0);
+        doc_z.layers.push(closer_lower);
+        doc_z.layers.push(farther_higher);
+        let cam_neutral = CameraTrack {
+            enabled: true,
+            multiplane: photocraft_doc::CameraMultiplane { enabled: true, focal_length_mm: 36.0, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(pick_focus_z_at_uv(&doc_z, &cam_neutral, 0, 24.0, 0.5, 0.5), Some(-120.0));
     }
 }

@@ -2220,6 +2220,18 @@ fn handle_graph_interaction(
     cam_ui: &mut CameraUiState<'_>,
     res: &mut CameraMenuResult,
 ) {
+    let any_active_drag = cam_ui.graph.key_drag.is_some()
+        || cam_ui.graph.bezier_drag.is_some()
+        || cam_ui.graph.box_select.is_some()
+        || cam_ui.graph.playhead_drag;
+    if any_active_drag && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        cam_ui.graph.key_drag = None;
+        cam_ui.graph.bezier_drag = None;
+        cam_ui.graph.box_select = None;
+        cam_ui.graph.playhead_drag = false;
+        res.discard_depth_free_preview = true;
+        return;
+    }
     let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
     let resp = ui.interact(ictx.plot_rect, egui::Id::unique("tl-cam-graph-plot"), Sense::click_and_drag());
     let ph_x = ictx.content_x0 + (ictx.cur as f32 + 0.5) * ictx.p;
