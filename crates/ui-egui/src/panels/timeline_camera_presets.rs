@@ -43,11 +43,21 @@ pub enum PresetCategory {
     Zoom,
     Moves,
     Action,
+    Multiplane,
     Custom,
 }
 
 impl PresetCategory {
-    const ALL: [Self; 7] = [Self::All, Self::Framing, Self::PanTilt, Self::Zoom, Self::Moves, Self::Action, Self::Custom];
+    const ALL: [Self; 8] = [
+        Self::All,
+        Self::Framing,
+        Self::PanTilt,
+        Self::Zoom,
+        Self::Moves,
+        Self::Action,
+        Self::Multiplane,
+        Self::Custom,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -57,6 +67,7 @@ impl PresetCategory {
             Self::Zoom => "Zoom",
             Self::Moves => "Moves",
             Self::Action => "Action",
+            Self::Multiplane => "Multiplane 2.5D",
             Self::Custom => "Custom",
         }
     }
@@ -387,10 +398,14 @@ struct BuiltInPresetDef {
     is_framing: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BuiltPresetResult {
     pub keys: Vec<CameraKey>,
     pub impact_shakes: Vec<ImpactShake>,
+    pub enable_multiplane: bool,
+    pub dof: Option<photocraft_doc::CameraDof>,
+    pub haze: Option<photocraft_doc::CameraHaze>,
+    pub depth_keys: Vec<photocraft_doc::CameraDepthKey>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -467,6 +482,14 @@ const BUILTIN_PRESETS: &[BuiltInPresetDef] = &[
     BuiltInPresetDef { id: "action.punch_return", name: "Punch-In & Return", short: "Punch Return", category: PresetCategory::Action, desc: "Fast punch-in on beat followed by smooth return.", is_framing: false },
     BuiltInPresetDef { id: "action.impact_hit", name: "Impact Hit", short: "Impact Hit", category: PresetCategory::Action, desc: "Punch zoom synchronized with ImpactShake in 1 Undo.", is_framing: false },
     BuiltInPresetDef { id: "action.quick_hold_cut", name: "Quick Hold Cut", short: "Hold Cut", category: PresetCategory::Action, desc: "Hard Hold jump-cut framing beat.", is_framing: false },
+    // Multiplane 2.5D (7)
+    BuiltInPresetDef { id: "mp_dolly_push", name: "Dolly Push (2.5D)", short: "Dolly +Z", category: PresetCategory::Multiplane, desc: "2.5D depth push forward (+300 cam Z) with multiplane parallax.", is_framing: false },
+    BuiltInPresetDef { id: "mp_dolly_pull", name: "Dolly Pull (2.5D)", short: "Dolly -Z", category: PresetCategory::Multiplane, desc: "2.5D depth pull back (-300 cam Z) with multiplane parallax.", is_framing: false },
+    BuiltInPresetDef { id: "mp_rack_near_far", name: "Rack Focus (Near to Far)", short: "Rack N->F", category: PresetCategory::Multiplane, desc: "Enables DoF and shifts focus plane from foreground (-200) to background (+500).", is_framing: false },
+    BuiltInPresetDef { id: "mp_rack_far_near", name: "Rack Focus (Far to Near)", short: "Rack F->N", category: PresetCategory::Multiplane, desc: "Enables DoF and pulls focus plane from background (+500) to foreground (-200).", is_framing: false },
+    BuiltInPresetDef { id: "mp_parallax_truck", name: "Parallax Truck Right", short: "Truck 2.5D", category: PresetCategory::Multiplane, desc: "Lateral 2D pan (+180px) with 2.5D multiplane enabled for natural parallax.", is_framing: false },
+    BuiltInPresetDef { id: "mp_dolly_zoom_vertigo", name: "Dolly Zoom (Vertigo)", short: "Vertigo", category: PresetCategory::Multiplane, desc: "Pushes cam Z forward (+320) while zooming out to warp background perspective.", is_framing: false },
+    BuiltInPresetDef { id: "mp_atmospheric_reveal", name: "Atmospheric Reveal", short: "Atmo Reveal", category: PresetCategory::Multiplane, desc: "Enables DoF and atmospheric depth haze with gentle push-in and midground focus pull.", is_framing: false },
 ];
 
 #[derive(Clone, Copy)]
@@ -909,6 +932,14 @@ fn preset_mini_preview_pose(id: &PresetSelectionId, custom: Option<&CustomCamera
                 "move.orbit_cw" => orbit_sample_at(1.0, t),
                 "move.orbit_ccw" => orbit_sample_at(-1.0, t),
                 "action.handheld" => handheld_sample_at(t),
+                "mp_dolly_push" => RelSample::new(t, 0.0, 0.0, 1.0 + 0.35 * ease_mini(CameraInterp::EaseInOut, t), 0.0, CameraInterp::EaseInOut),
+                "mp_dolly_pull" => RelSample::new(t, 0.0, 0.0, 1.0 - 0.28 * ease_mini(CameraInterp::EaseInOut, t), 0.0, CameraInterp::EaseInOut),
+                "mp_rack_near_far" | "mp_rack_far_near" => {
+                    RelSample::new(t, 0.0, 0.0, 1.0 + 0.08 * (t * std::f32::consts::PI).sin(), 0.0, CameraInterp::EaseInOut)
+                }
+                "mp_parallax_truck" => RelSample::new(t, 0.22 * ease_mini(CameraInterp::EaseInOut, t), 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+                "mp_dolly_zoom_vertigo" => RelSample::new(t, 0.0, 0.0, 1.0 - 0.26 * ease_mini(CameraInterp::EaseInOut, t), 0.0, CameraInterp::EaseInOut),
+                "mp_atmospheric_reveal" => RelSample::new(t, 0.0, 0.0, 1.0 + 0.22 * ease_mini(CameraInterp::EaseInOut, t), 0.0, CameraInterp::EaseInOut),
                 _ => RelSample::new(t, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
             };
             MiniPreviewPose { dx: s.dx_frac, dy: s.dy_frac, zoom: s.zoom_mul, rot_deg: s.drot }
@@ -1113,6 +1144,195 @@ pub(crate) struct PresetBuildCtx {
     pub timeline_step: u32,
 }
 
+#[derive(Clone, Copy)]
+struct RelDepthSample {
+    t: f32,
+    cam_z: f32,
+    focus_z: f32,
+    interp: CameraInterp,
+}
+
+fn mirror_depth_for_return(samples: Vec<RelDepthSample>) -> Vec<RelDepthSample> {
+    let n = samples.len();
+    if n < 2 {
+        return samples;
+    }
+    let mut out = Vec::with_capacity(n * 2 - 1);
+    for s in &samples[..n - 1] {
+        out.push(RelDepthSample { t: s.t * 0.5, ..*s });
+    }
+    let last = samples[n - 1];
+    if last.t < 1.0 - 1e-5 {
+        out.push(RelDepthSample { t: last.t * 0.5, interp: CameraInterp::Linear, ..last });
+    }
+    for i in (1..n).rev() {
+        let s = samples[i];
+        let rt = 0.5 + (1.0 - s.t) * 0.5;
+        let interp = invert_return_interp(samples[i - 1].interp);
+        out.push(RelDepthSample { t: rt, interp, ..s });
+    }
+    let first = samples[0];
+    let end_t = 0.5 + (1.0 - first.t) * 0.5;
+    out.push(RelDepthSample { t: end_t, interp: CameraInterp::Linear, ..first });
+    out
+}
+
+fn materialize_depth_samples(
+    mut samples: Vec<RelDepthSample>,
+    start_frame: u32,
+    end_frame: u32,
+    opts: &PresetBuildOptions,
+) -> Vec<photocraft_doc::CameraDepthKey> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    if let Some(ov) = opts.easing.override_interp() {
+        for s in &mut samples {
+            s.interp = ov;
+        }
+    }
+    if opts.ending == PresetEndingMode::Return {
+        samples = mirror_depth_for_return(samples);
+    }
+    let span = f64::from(end_frame.saturating_sub(start_frame));
+    let mut out: Vec<photocraft_doc::CameraDepthKey> = Vec::with_capacity(samples.len());
+    for s in samples {
+        let f = start_frame.saturating_add((f64::from(s.t.clamp(0.0, 1.0)) * span).round() as u32).min(end_frame) as usize;
+        let mut dk = photocraft_doc::CameraDepthKey {
+            frame: f,
+            cam_z: photocraft_doc::camera::clamp_depth_z(s.cam_z),
+            focus_z: photocraft_doc::camera::clamp_depth_z(s.focus_z),
+            interp: s.interp,
+            ..photocraft_doc::CameraDepthKey::default()
+        };
+        dk.sanitize();
+        if let Some(last) = out.last_mut().filter(|prev| prev.frame == dk.frame) {
+            *last = dk;
+        } else {
+            out.push(dk);
+        }
+    }
+    out
+}
+
+fn build_multiplane_preset(
+    preset_id: &str,
+    ctx: PresetBuildCtx,
+    origin: CameraPose,
+    doc_w: f32,
+    doc_h: f32,
+    opts: &PresetBuildOptions,
+) -> Option<BuiltPresetResult> {
+    let strength = if opts.strength.is_finite() { opts.strength.clamp(0.25, 2.0) } else { 1.0 };
+    let mut rel_2d = vec![
+        RelSample::new(0.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::EaseInOut),
+        RelSample::new(1.0, 0.0, 0.0, 1.0, 0.0, CameraInterp::Linear),
+    ];
+    let mut depth_samples: Vec<RelDepthSample> = Vec::new();
+    let mut dof: Option<photocraft_doc::CameraDof> = None;
+    let mut haze: Option<photocraft_doc::CameraHaze> = None;
+
+    match preset_id {
+        "mp_dolly_push" => {
+            depth_samples = vec![
+                RelDepthSample { t: 0.0, cam_z: 0.0, focus_z: 0.0, interp: CameraInterp::EaseInOut },
+                RelDepthSample { t: 1.0, cam_z: 300.0 * strength, focus_z: 0.0, interp: CameraInterp::Linear },
+            ];
+        }
+        "mp_dolly_pull" => {
+            depth_samples = vec![
+                RelDepthSample { t: 0.0, cam_z: 0.0, focus_z: 0.0, interp: CameraInterp::EaseInOut },
+                RelDepthSample { t: 1.0, cam_z: -300.0 * strength, focus_z: 0.0, interp: CameraInterp::Linear },
+            ];
+        }
+        "mp_rack_near_far" => {
+            let near_f = -200.0 * strength;
+            let far_f = 500.0 * strength;
+            dof = Some(photocraft_doc::CameraDof {
+                enabled: true,
+                focus_z: near_f,
+                focus_band: 50.0,
+                aperture: 45.0,
+                max_blur_radius: 24.0,
+            });
+            depth_samples = vec![
+                RelDepthSample { t: 0.0, cam_z: 0.0, focus_z: near_f, interp: CameraInterp::EaseInOut },
+                RelDepthSample { t: 1.0, cam_z: 0.0, focus_z: far_f, interp: CameraInterp::Linear },
+            ];
+        }
+        "mp_rack_far_near" => {
+            let far_f = 500.0 * strength;
+            let near_f = -200.0 * strength;
+            dof = Some(photocraft_doc::CameraDof {
+                enabled: true,
+                focus_z: far_f,
+                focus_band: 50.0,
+                aperture: 45.0,
+                max_blur_radius: 24.0,
+            });
+            depth_samples = vec![
+                RelDepthSample { t: 0.0, cam_z: 0.0, focus_z: far_f, interp: CameraInterp::EaseInOut },
+                RelDepthSample { t: 1.0, cam_z: 0.0, focus_z: near_f, interp: CameraInterp::Linear },
+            ];
+        }
+        "mp_parallax_truck" => {
+            rel_2d[1].dx_frac = 180.0 / doc_w.max(1.0);
+        }
+        "mp_dolly_zoom_vertigo" => {
+            rel_2d[1].zoom_mul = 0.72;
+            depth_samples = vec![
+                RelDepthSample { t: 0.0, cam_z: 0.0, focus_z: 0.0, interp: CameraInterp::EaseInOut },
+                RelDepthSample { t: 1.0, cam_z: 320.0 * strength, focus_z: 0.0, interp: CameraInterp::Linear },
+            ];
+        }
+        "mp_atmospheric_reveal" => {
+            let start_f = 400.0 * strength;
+            dof = Some(photocraft_doc::CameraDof {
+                enabled: true,
+                focus_z: start_f,
+                focus_band: 60.0,
+                aperture: 35.0,
+                max_blur_radius: 20.0,
+            });
+            haze = Some(photocraft_doc::CameraHaze {
+                enabled: true,
+                start_z: 150.0,
+                end_z: 1400.0,
+                density: 0.55,
+                color_rgb: photocraft_doc::camera::DEFAULT_HAZE_COLOR_RGB,
+            });
+            depth_samples = vec![
+                RelDepthSample { t: 0.0, cam_z: 0.0, focus_z: start_f, interp: CameraInterp::EaseInOut },
+                RelDepthSample { t: 1.0, cam_z: 220.0 * strength, focus_z: 0.0, interp: CameraInterp::Linear },
+            ];
+        }
+        _ => return None,
+    }
+
+    if let Some(ov) = opts.easing.override_interp() {
+        for s in &mut rel_2d {
+            s.interp = ov;
+        }
+    }
+    if opts.ending == PresetEndingMode::Return {
+        rel_2d = mirror_for_return(rel_2d);
+    }
+    let mut keys = materialize_rel_samples(&rel_2d, ctx.start_frame, ctx.end_frame, origin, doc_w, doc_h, opts);
+    let step = opts.step_mode.resolved_step(ctx.timeline_step);
+    if step > 1 {
+        keys = resample_stepped_hold(keys, ctx.start_frame, ctx.end_frame, step, ctx.fps);
+    }
+    let depth_keys = materialize_depth_samples(depth_samples, ctx.start_frame, ctx.end_frame, opts);
+    Some(BuiltPresetResult {
+        keys,
+        impact_shakes: Vec::new(),
+        enable_multiplane: true,
+        dof,
+        haze,
+        depth_keys,
+    })
+}
+
 pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &PresetBuildOptions) -> BuiltPresetResult {
     let doc_w = ctx.doc_size.width.max(1) as f32;
     let doc_h = ctx.doc_size.height.max(1) as f32;
@@ -1120,10 +1340,13 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
         PresetOriginMode::FromCurrent => clamp_pose(ctx.current_start_pose),
         PresetOriginMode::FromNeutral => CameraPose::default(),
     };
+    if let Some(mp) = build_multiplane_preset(preset_id, ctx, origin, doc_w, doc_h, opts) {
+        return mp;
+    }
     let is_framing = BUILTIN_PRESETS.iter().find(|d| d.id == preset_id).is_some_and(|d| d.is_framing);
     if is_framing {
         let keys = build_framing_keys(preset_id, ctx.start_frame, ctx.end_frame, origin, doc_w, doc_h, opts);
-        return BuiltPresetResult { keys, impact_shakes: Vec::new() };
+        return BuiltPresetResult { keys, ..BuiltPresetResult::default() };
     }
     let mut samples = builtin_motion_samples(preset_id);
     if let Some(ov) = opts.easing.override_interp() {
@@ -1156,7 +1379,7 @@ pub(crate) fn build_builtin_preset(preset_id: &str, ctx: PresetBuildCtx, opts: &
         imp.sanitize();
         impact_shakes.push(imp);
     }
-    BuiltPresetResult { keys, impact_shakes }
+    BuiltPresetResult { keys, impact_shakes, ..BuiltPresetResult::default() }
 }
 
 pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildCtx, opts: &PresetBuildOptions) -> BuiltPresetResult {
@@ -1210,7 +1433,7 @@ pub(crate) fn build_custom_preset(preset: &CustomCameraPreset, ctx: PresetBuildC
     if step > 1 {
         keys = resample_stepped_hold(keys, ctx.start_frame, ctx.end_frame, step, ctx.fps);
     }
-    BuiltPresetResult { keys, impact_shakes: Vec::new() }
+    BuiltPresetResult { keys, ..BuiltPresetResult::default() }
 }
 
 fn eval_track_preview_pose(track: &CameraTrack, f_cont: f64, fps: f32, stepped: bool) -> CameraPose {
@@ -1367,6 +1590,48 @@ fn build_apply_payload(built: &BuiltPresetResult, range: ResolvedTargetRange, re
             })
             .collect();
         obj.insert("impactShakes".into(), Value::Array(shakes_json));
+    }
+    if built.enable_multiplane {
+        obj.insert("enableMultiplane".into(), json!(true));
+    }
+    if let Some(dof) = built.dof {
+        obj.insert(
+            "dof".into(),
+            json!({
+                "enabled": dof.enabled,
+                "focusZ": dof.focus_z,
+                "focusBand": dof.focus_band,
+                "aperture": dof.aperture,
+                "maxBlurRadius": dof.max_blur_radius,
+            }),
+        );
+    }
+    if let Some(haze) = built.haze {
+        obj.insert(
+            "haze".into(),
+            json!({
+                "enabled": haze.enabled,
+                "startZ": haze.start_z,
+                "endZ": haze.end_z,
+                "density": haze.density,
+                "colorRgb": haze.color_rgb,
+            }),
+        );
+    }
+    if !built.depth_keys.is_empty() {
+        let dk_json: Vec<Value> = built
+            .depth_keys
+            .iter()
+            .map(|dk| {
+                json!({
+                    "frame": dk.frame,
+                    "camZ": dk.cam_z,
+                    "focusZ": dk.focus_z,
+                    "interp": interp_to_json(dk.interp),
+                })
+            })
+            .collect();
+        obj.insert("depthKeys".into(), Value::Array(dk_json));
     }
     Value::Object(obj)
 }
@@ -1565,6 +1830,10 @@ fn build_sync_to_beats_preset(
     let max_len = sync.playhead_len.clamp(1, 10_000);
     let mut all_keys: Vec<CameraKey> = Vec::new();
     let mut all_shakes: Vec<ImpactShake> = Vec::new();
+    let mut all_depth_keys: Vec<photocraft_doc::CameraDepthKey> = Vec::new();
+    let mut enable_multiplane = false;
+    let mut dof = None;
+    let mut haze = None;
     let mut running_pose = track.eval_base_at(beat_frames[0] as usize, bctx.fps);
 
     for (i, &bf) in beat_frames.iter().enumerate() {
@@ -1583,6 +1852,16 @@ fn build_sync_to_beats_preset(
             ..bctx
         };
         let (mut built, _) = build_for_selection(sel, custom_presets, win_ctx, opts)?;
+        enable_multiplane |= built.enable_multiplane;
+        dof = dof.or(built.dof);
+        haze = haze.or(built.haze);
+        for dk in built.depth_keys {
+            if let Some(last) = all_depth_keys.last_mut().filter(|prev| prev.frame == dk.frame) {
+                *last = dk;
+            } else if all_depth_keys.len() < MAX_SYNC_BEAT_KEYS {
+                all_depth_keys.push(dk);
+            }
+        }
         append_beat_shakes(&mut all_shakes, built.impact_shakes, i);
         if let Some(last_key) = built.keys.last_mut() {
             if next_bf_opt.is_some_and(|next_bf| beat_end < next_bf) {
@@ -1595,7 +1874,14 @@ fn build_sync_to_beats_preset(
     if all_keys.is_empty() {
         return None;
     }
-    Some(BuiltPresetResult { keys: all_keys, impact_shakes: all_shakes })
+    Some(BuiltPresetResult {
+        keys: all_keys,
+        impact_shakes: all_shakes,
+        enable_multiplane,
+        dof,
+        haze,
+        depth_keys: all_depth_keys,
+    })
 }
 
 #[derive(Default)]
@@ -3032,5 +3318,110 @@ mod tests {
         assert!(crate::icons::exists("brush-cleaning"));
         assert!(crate::icons::exists("sparkles"));
         assert_ne!("brush-cleaning", "sparkles");
+    }
+
+    #[test]
+    fn multiplane_presets_catalog_and_payloads() {
+        assert_eq!(PresetCategory::ALL.len(), 8);
+        assert_eq!(PresetCategory::ALL[6], PresetCategory::Multiplane);
+        assert_eq!(PresetCategory::ALL[7], PresetCategory::Custom);
+        assert_eq!(PresetCategory::Multiplane.label(), "Multiplane 2.5D");
+
+        let mp_ids = [
+            "mp_dolly_push",
+            "mp_dolly_pull",
+            "mp_rack_near_far",
+            "mp_rack_far_near",
+            "mp_parallax_truck",
+            "mp_dolly_zoom_vertigo",
+            "mp_atmospheric_reveal",
+        ];
+        let catalog_mp: Vec<&str> = BUILTIN_PRESETS.iter().filter(|d| d.category == PresetCategory::Multiplane).map(|d| d.id).collect();
+        assert_eq!(catalog_mp, mp_ids);
+
+        let bctx = PresetBuildCtx {
+            start_frame: 2,
+            end_frame: 22,
+            doc_size: photocraft_geom::Size::new(1280, 720),
+            current_start_pose: CameraPose::default(),
+            fps: 24.0,
+            timeline_step: 1,
+        };
+        let range = ResolvedTargetRange { start: 2, end: 22, source_label: "Custom" };
+        let base_opts = PresetBuildOptions::default();
+
+        for id in mp_ids {
+            let built = build_builtin_preset(id, bctx, &base_opts);
+            assert!(built.enable_multiplane, "{id} must enable multiplane");
+            assert!(!built.keys.is_empty(), "{id} must produce 2D keys");
+            let payload = build_apply_payload(&built, range, true, Some(1));
+            assert_eq!(payload["enableMultiplane"], json!(true), "{id} payload missing enableMultiplane");
+            if id != "mp_parallax_truck" {
+                let dk = payload["depthKeys"].as_array().expect("depthKeys array");
+                assert_eq!(dk.len(), 2, "{id} expected 2 Stay depth keys");
+                assert_eq!(dk[0]["frame"], json!(2));
+                assert_eq!(dk[1]["frame"], json!(22));
+            }
+        }
+    }
+
+    #[test]
+    fn multiplane_presets_honor_stay_return_strength_and_apply() {
+        let bctx = PresetBuildCtx {
+            start_frame: 2,
+            end_frame: 22,
+            doc_size: photocraft_geom::Size::new(1280, 720),
+            current_start_pose: CameraPose::default(),
+            fps: 24.0,
+            timeline_step: 1,
+        };
+        let range = ResolvedTargetRange { start: 2, end: 22, source_label: "Custom" };
+        let base_opts = PresetBuildOptions::default();
+        let strong_opts = PresetBuildOptions { strength: 1.5, ..PresetBuildOptions::default() };
+        let ret_opts = PresetBuildOptions { ending: PresetEndingMode::Return, ..PresetBuildOptions::default() };
+
+        let push_1x = build_builtin_preset("mp_dolly_push", bctx, &base_opts);
+        let push_15x = build_builtin_preset("mp_dolly_push", bctx, &strong_opts);
+        assert!((push_1x.depth_keys[1].cam_z - 300.0).abs() < 1e-3);
+        assert!((push_15x.depth_keys[1].cam_z - 450.0).abs() < 1e-3);
+
+        let pull_1x = build_builtin_preset("mp_dolly_pull", bctx, &base_opts);
+        assert!((pull_1x.depth_keys[1].cam_z - (-300.0)).abs() < 1e-3);
+
+        let push_ret = build_builtin_preset("mp_dolly_push", bctx, &ret_opts);
+        assert_eq!(push_ret.depth_keys.len(), 3);
+        assert_eq!(push_ret.depth_keys[1].frame, 12);
+        assert!((push_ret.depth_keys[1].cam_z - 300.0).abs() < 1e-3);
+        assert!((push_ret.depth_keys[2].cam_z - 0.0).abs() < 1e-3);
+
+        let rack_nf = build_builtin_preset("mp_rack_near_far", bctx, &base_opts);
+        let rack_nf_json = build_apply_payload(&rack_nf, range, true, None);
+        assert_eq!(rack_nf_json["dof"]["enabled"], json!(true));
+        assert!((rack_nf.depth_keys[0].focus_z - (-200.0)).abs() < 1e-3);
+        assert!((rack_nf.depth_keys[1].focus_z - 500.0).abs() < 1e-3);
+
+        let rack_fn = build_builtin_preset("mp_rack_far_near", bctx, &base_opts);
+        assert!((rack_fn.depth_keys[0].focus_z - 500.0).abs() < 1e-3);
+        assert!((rack_fn.depth_keys[1].focus_z - (-200.0)).abs() < 1e-3);
+
+        let truck = build_builtin_preset("mp_parallax_truck", bctx, &strong_opts);
+        assert!((truck.keys[1].x - 270.0).abs() < 1e-2);
+
+        let vertigo = build_builtin_preset("mp_dolly_zoom_vertigo", bctx, &base_opts);
+        assert!(vertigo.depth_keys[1].cam_z > 300.0);
+        assert!(vertigo.keys[1].zoom < 1.0);
+
+        let atmo = build_builtin_preset("mp_atmospheric_reveal", bctx, &base_opts);
+        let atmo_json = build_apply_payload(&atmo, range, true, None);
+        assert_eq!(atmo_json["dof"]["enabled"], json!(true));
+        assert_eq!(atmo_json["haze"]["enabled"], json!(true));
+        assert_eq!(atmo_json["haze"]["startZ"], json!(150.0));
+        assert_eq!(atmo_json["haze"]["endZ"], json!(1400.0));
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 128, "height": 72})).unwrap();
+        app.run("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+        let res = app.run("animation.camera.applyPreset", atmo_json);
+        assert!(res.is_ok(), "applyPreset must accept Atmospheric Reveal payload: {res:?}");
     }
 }

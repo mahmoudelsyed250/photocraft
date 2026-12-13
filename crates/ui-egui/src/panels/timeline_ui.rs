@@ -940,6 +940,9 @@ pub struct TimelineUi {
     /// Dockable/floating Camera Monitor panel UI state.
     #[serde(default)]
     pub camera_monitor_ui: crate::panels::camera_monitor::CameraMonitorUiState,
+    /// Dockable/floating 2.5D Multiplane Studio panel UI state.
+    #[serde(default)]
+    pub multiplane_ui: crate::panels::multiplane_studio::MultiplaneUiState,
     /// Floating GPU Picture-in-Picture Camera Monitor over a corner of the canvas.
     #[serde(default)]
     pub camera_pip_monitor: bool,
@@ -1111,6 +1114,7 @@ impl Default for TimelineUi {
             camera_preset_preview: None,
             camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState::default(),
             camera_monitor_ui: crate::panels::camera_monitor::CameraMonitorUiState::default(),
+            multiplane_ui: crate::panels::multiplane_studio::MultiplaneUiState::default(),
             camera_pip_monitor: false,
             camera_pip_width: default_pip_width(),
             camera_pip_offset: [0.0, 0.0],
@@ -2422,6 +2426,10 @@ pub fn camera_presets_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::panels::camera_monitor::camera_monitor_panel_body(app, ui);
+}
+
+pub fn multiplane_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    crate::panels::multiplane_studio::multiplane_panel_body(app, ui);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -5069,6 +5077,17 @@ fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
                 "window.panel.cameraStudio",
                 s.collected,
             );
+            let mp_lit = multiplane_btn_lit(s.app);
+            render_compact_panel_icon_button(
+                ui,
+                s.t,
+                "perspective-crop",
+                tl!("Multiplane 2.5D Studio"),
+                tl!("Multiplane 2.5D Studio (Left-click: Open/Focus | Right-click: Close)"),
+                mp_lit,
+                "window.panel.multiplane",
+                s.collected,
+            );
             let aud_open = crate::panel_docking::checked(s.app, "window.panel.audioStudio").unwrap_or(false);
             render_compact_panel_icon_button(
                 ui,
@@ -5084,6 +5103,15 @@ fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
         });
     });
     header_resp.response.rect
+}
+
+fn multiplane_btn_lit(app: &PhotocraftApp) -> bool {
+    crate::panel_docking::checked(app, "window.panel.multiplane").unwrap_or(false)
+        || app
+            .session
+            .active()
+            .and_then(|st| crate::canvas::camera_overlay::active_camera_for_edit(&st.doc))
+            .is_some_and(|cam| cam.multiplane.enabled)
 }
 
 fn anim_tools_lit(app: &PhotocraftApp) -> bool {
@@ -6129,6 +6157,8 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_drag = None;
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
+    tl_ui.multiplane_ui.overhead_drag_layer = None;
+    tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
     tl_ui.camera_pip_drag = None;
@@ -6493,7 +6523,8 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
     let any_panel_vis = app.ui.timeline.open
         || crate::panel_docking::is_visible(app, "window.panel.audioStudio")
         || crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
-        || crate::panel_docking::is_visible(app, "window.panel.cameraPresets");
+        || crate::panel_docking::is_visible(app, "window.panel.cameraPresets")
+        || crate::panel_docking::is_visible(app, "window.panel.multiplane");
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
         || app.drag.is_some()
@@ -6514,6 +6545,8 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_key_drag = None;
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
+    tl_ui.multiplane_ui.overhead_drag_layer = None;
+    tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
     crate::canvas::camera_overlay::cancel_pip_drag(tl_ui);
@@ -7205,6 +7238,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraQuick").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraPresets").unwrap_or(false)
+        || crate::panel_docking::checked(app, "window.panel.multiplane").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.animTools").unwrap_or(false);
 
     if any_studio_open {

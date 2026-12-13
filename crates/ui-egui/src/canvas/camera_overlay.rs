@@ -650,10 +650,14 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
     });
 
     let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
+    let interactive_drag = app.ui.timeline.camera_drag.is_some()
+        || app.ui.timeline.camera_free_preview.is_some()
+        || app.ui.timeline.camera_depth_free_preview.is_some();
+    let half_res = stroke_active || interactive_drag;
     let req_w = req.req_w.max(16);
     let req_h = req.req_h.max(16);
-    let target_w = if stroke_active { (req_w / 2).max(16) } else { req_w };
-    let target_h = if stroke_active { (req_h / 2).max(16) } else { req_h };
+    let target_w = if half_res { (req_w / 2).max(16) } else { req_w };
+    let target_h = if half_res { (req_h / 2).max(16) } else { req_h };
     let now = req.ctx.input(|i| i.time);
 
     let cache_hit = app
