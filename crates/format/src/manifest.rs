@@ -306,6 +306,12 @@ pub struct LayerM {
     /// Pin layer to screen/output space, bypassing 2D camera transforms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_camera: bool,
+    /// 2.5D Multiplane depth coordinate (`0.0` = neutral stage).
+    #[serde(default)]
+    pub z_depth: f32,
+    /// Keep visual layer scale 1:1 on stage (`cam_z == 0.0`) regardless of `z_depth`.
+    #[serde(default = "default_true")]
+    pub maintain_size: bool,
     /// The layer's own XMP packet (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<String>,
@@ -416,6 +422,10 @@ fn full_density() -> f32 {
 }
 
 fn yes() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 

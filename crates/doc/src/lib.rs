@@ -41,8 +41,9 @@ pub use audio::{
 };
 pub use blend_if::{BlendIf, BlendRange};
 pub use camera::{
-    CameraAspectPreset, CameraCut, CameraCutTrack, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraPose, CameraRig, CameraSafeGuides,
-    CameraTrack, HandheldPreset, HandheldShake, ImpactShake, pivot_zoom_rotate_offset,
+    CameraAspectPreset, CameraCut, CameraCutTrack, CameraDepthKey, CameraDepthPose, CameraDof, CameraHaze, CameraId, CameraInterp, CameraKey,
+    CameraMotionBlur, CameraMultiplane, CameraPose, CameraRig, CameraSafeGuides, CameraTrack, HandheldPreset, HandheldShake, ImpactShake,
+    LayerDepthProjection, clamp_depth_z, pivot_zoom_rotate_offset,
 };
 pub use comps::{Artboard, ArtboardBackground, CompAppearance, CompLayerState, LayerComp};
 pub use effects::{
@@ -703,6 +704,10 @@ pub struct Layer {
     pub video: Option<VideoData>,
     /// Pin layer to screen/output space, bypassing 2D camera Pan/Zoom/Rotate/Shake (HUD, logo, subtitles).
     pub ignore_camera: bool,
+    /// 2.5D Multiplane depth coordinate (`0.0` = neutral stage, `< 0.0` = near/foreground, `> 0.0` = far/background).
+    pub z_depth: f32,
+    /// Keep visual layer scale 1:1 on stage (`cam_z == 0.0`) regardless of `z_depth`.
+    pub maintain_size: bool,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -742,6 +747,8 @@ impl Layer {
             advanced: AdvancedBlending::default(),
             video: None,
             ignore_camera: false,
+            z_depth: 0.0,
+            maintain_size: true,
             xmp: None,
         }
     }
@@ -1095,6 +1102,20 @@ impl Document {
         let mut stack: Vec<&Layer> = self.layers.iter().collect();
         while let Some(layer) = stack.pop() {
             if layer.ignore_camera {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// True when at least one layer (at any nesting depth) sits off the neutral `Z = 0` stage plane.
+    pub fn has_depth_layers(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.z_depth.abs() > 1e-4 {
                 return true;
             }
             if let Some(children) = layer.children() {

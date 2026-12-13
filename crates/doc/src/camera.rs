@@ -36,6 +36,45 @@ pub const MAX_MOTION_BLUR_SAMPLES: u8 = 8;
 pub const MAX_SHUTTER_ANGLE: f32 = 360.0;
 /// Maximum absolute Y overshoot permitted on cubic Bezier handles.
 pub const MAX_BEZIER_Y: f32 = 5.0;
+/// Minimum simulated lens focal length in millimeters (35mm full-frame equivalent).
+pub const MIN_FOCAL_LENGTH_MM: f32 = 12.0;
+/// Maximum simulated lens focal length in millimeters (35mm full-frame equivalent).
+pub const MAX_FOCAL_LENGTH_MM: f32 = 200.0;
+/// Default simulated lens focal length in millimeters (50mm standard prime).
+pub const DEFAULT_FOCAL_LENGTH_MM: f32 = 50.0;
+/// Full-frame 35mm sensor width in millimeters used to derive reference viewing distance.
+pub const FULL_FRAME_SENSOR_MM: f32 = 36.0;
+/// Maximum absolute Z depth coordinate in stage units.
+pub const MAX_DEPTH_Z: f32 = 50_000.0;
+/// Minimum near-plane clip distance in stage units.
+pub const MIN_NEAR_CLIP: f32 = 1.0;
+/// Maximum near-plane clip distance in stage units.
+pub const MAX_NEAR_CLIP: f32 = 5_000.0;
+/// Default near-plane clip distance in stage units.
+pub const DEFAULT_NEAR_CLIP: f32 = 80.0;
+/// Maximum Depth of Field aperture strength.
+pub const MAX_DOF_APERTURE: f32 = 100.0;
+/// Default Depth of Field aperture strength.
+pub const DEFAULT_DOF_APERTURE: f32 = 25.0;
+/// Default Depth of Field sharp focus band half-width in stage units.
+pub const DEFAULT_DOF_FOCUS_BAND: f32 = 60.0;
+/// Maximum Depth of Field blur radius in pixels.
+pub const MAX_DOF_BLUR_RADIUS: f32 = 64.0;
+/// Default Depth of Field maximum blur radius in pixels.
+pub const DEFAULT_DOF_MAX_BLUR: f32 = 24.0;
+/// Default Atmospheric Depth Haze start Z coordinate.
+pub const DEFAULT_HAZE_START_Z: f32 = 100.0;
+/// Default Atmospheric Depth Haze full-density end Z coordinate.
+pub const DEFAULT_HAZE_END_Z: f32 = 1_200.0;
+/// Default Atmospheric Depth Haze maximum opacity density (`0.0..=1.0`).
+pub const DEFAULT_HAZE_DENSITY: f32 = 0.35;
+/// Default Atmospheric Depth Haze tint color `[r, g, b]` (`0.0..=1.0`).
+pub const DEFAULT_HAZE_COLOR_RGB: [f32; 3] = [0.85, 0.90, 0.95];
+
+/// Clamps a Z depth coordinate into `[-MAX_DEPTH_Z, MAX_DEPTH_Z]`, mapping non-finite values to `0.0`.
+pub fn clamp_depth_z(z: f32) -> f32 {
+    if !z.is_finite() { 0.0 } else { z.clamp(-MAX_DEPTH_Z, MAX_DEPTH_Z) }
+}
 
 /// Stable identifier for a [`CameraTrack`] inside a [`CameraRig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -675,6 +714,400 @@ pub fn pivot_zoom_rotate_offset(base: CameraPose, doc_size: Size, pivot_doc: [f6
     (nx, ny)
 }
 
+/// Evaluated 2.5D camera depth pose (`cam_z` dolly position and `focus_z` focal plane) on one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDepthPose {
+    pub cam_z: f32,
+    pub focus_z: f32,
+}
+
+impl CameraDepthPose {
+    /// True when both `cam_z` and `focus_z` sit at the neutral stage plane (`0.0`) within tolerance.
+    pub fn is_neutral(self) -> bool {
+        self.cam_z.abs() < 1e-4 && self.focus_z.abs() < 1e-4
+    }
+
+    /// Feeds canonicalized bit representations into a frame content stamp hasher.
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        canon_bits(self.cam_z).hash(h);
+        canon_bits(self.focus_z).hash(h);
+    }
+}
+
+/// One animated 2.5D camera depth keyframe at 0-based `frame`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDepthKey {
+    pub frame: usize,
+    pub cam_z: f32,
+    pub focus_z: f32,
+    pub interp: CameraInterp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp_cam_z: Option<CameraInterp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp_focus_z: Option<CameraInterp>,
+}
+
+impl Default for CameraDepthKey {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            cam_z: 0.0,
+            focus_z: 0.0,
+            interp: CameraInterp::EaseInOut,
+            interp_cam_z: None,
+            interp_focus_z: None,
+        }
+    }
+}
+
+impl CameraDepthKey {
+    /// Clamps depth values into valid bounds and sanitizes easing curves.
+    pub fn sanitize(&mut self) {
+        self.cam_z = clamp_depth_z(self.cam_z);
+        self.focus_z = clamp_depth_z(self.focus_z);
+        self.interp = self.interp.sanitized();
+        self.interp_cam_z = self.interp_cam_z.map(CameraInterp::sanitized);
+        self.interp_focus_z = self.interp_focus_z.map(CameraInterp::sanitized);
+    }
+
+    pub fn effective_interp_cam_z(&self) -> CameraInterp {
+        self.interp_cam_z.unwrap_or(self.interp).sanitized()
+    }
+
+    pub fn effective_interp_focus_z(&self) -> CameraInterp {
+        self.interp_focus_z.unwrap_or(self.interp).sanitized()
+    }
+
+    /// Extracts the clamped depth pose of this keyframe.
+    pub fn pose(&self) -> CameraDepthPose {
+        CameraDepthPose { cam_z: clamp_depth_z(self.cam_z), focus_z: clamp_depth_z(self.focus_z) }
+    }
+
+    fn hash_into(&self, h: &mut impl Hasher) {
+        self.frame.hash(h);
+        canon_bits(self.cam_z).hash(h);
+        canon_bits(self.focus_z).hash(h);
+        self.interp.hash(h);
+        self.interp_cam_z.hash(h);
+        self.interp_focus_z.hash(h);
+    }
+}
+
+/// Distance-driven Depth of Field (DoF) settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDof {
+    pub enabled: bool,
+    pub focus_z: f32,
+    pub focus_band: f32,
+    pub aperture: f32,
+    pub max_blur_radius: f32,
+}
+
+impl Default for CameraDof {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_z: 0.0,
+            focus_band: DEFAULT_DOF_FOCUS_BAND,
+            aperture: DEFAULT_DOF_APERTURE,
+            max_blur_radius: DEFAULT_DOF_MAX_BLUR,
+        }
+    }
+}
+
+impl CameraDof {
+    pub fn sanitize(&mut self) {
+        self.focus_z = clamp_depth_z(self.focus_z);
+        self.focus_band = finite_clamp(self.focus_band, DEFAULT_DOF_FOCUS_BAND, 0.0, MAX_DEPTH_Z);
+        self.aperture = finite_clamp(self.aperture, DEFAULT_DOF_APERTURE, 0.0, MAX_DOF_APERTURE);
+        self.max_blur_radius = finite_clamp(self.max_blur_radius, DEFAULT_DOF_MAX_BLUR, 0.0, MAX_DOF_BLUR_RADIUS);
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.focus_z).hash(h);
+            canon_bits(self.focus_band).hash(h);
+            canon_bits(self.aperture).hash(h);
+            canon_bits(self.max_blur_radius).hash(h);
+        }
+    }
+}
+
+/// Atmospheric Depth Haze settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraHaze {
+    pub enabled: bool,
+    pub start_z: f32,
+    pub end_z: f32,
+    pub density: f32,
+    pub color_rgb: [f32; 3],
+}
+
+impl Default for CameraHaze {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_z: DEFAULT_HAZE_START_Z,
+            end_z: DEFAULT_HAZE_END_Z,
+            density: DEFAULT_HAZE_DENSITY,
+            color_rgb: DEFAULT_HAZE_COLOR_RGB,
+        }
+    }
+}
+
+impl CameraHaze {
+    pub fn sanitize(&mut self) {
+        self.start_z = clamp_depth_z(self.start_z);
+        self.end_z = clamp_depth_z(self.end_z).max((self.start_z + 1.0).min(MAX_DEPTH_Z));
+        self.density = finite_clamp(self.density, DEFAULT_HAZE_DENSITY, 0.0, 1.0);
+        for (ch, &def) in self.color_rgb.iter_mut().zip(&DEFAULT_HAZE_COLOR_RGB) {
+            *ch = finite_clamp(*ch, def, 0.0, 1.0);
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.start_z).hash(h);
+            canon_bits(self.end_z).hash(h);
+            canon_bits(self.density).hash(h);
+            for ch in self.color_rgb {
+                canon_bits(ch).hash(h);
+            }
+        }
+    }
+}
+
+/// Evaluated deterministic 2.5D projection metrics for one layer on one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerDepthProjection {
+    pub optical_distance: f32,
+    pub scale: f32,
+    pub parallax_factor: f32,
+    pub near_alpha: f32,
+    pub blur_radius_px: f32,
+    pub haze_factor: f32,
+    pub visible: bool,
+}
+
+/// 2.5D Multiplane depth, DoF, atmospheric haze, and animated depth track stored per camera.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraMultiplane {
+    pub enabled: bool,
+    pub focal_length_mm: f32,
+    pub near_clip: f32,
+    pub cam_z: f32,
+    pub dof: CameraDof,
+    pub haze: CameraHaze,
+    pub depth_keys: Vec<CameraDepthKey>,
+}
+
+impl Default for CameraMultiplane {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focal_length_mm: DEFAULT_FOCAL_LENGTH_MM,
+            near_clip: DEFAULT_NEAR_CLIP,
+            cam_z: 0.0,
+            dof: CameraDof::default(),
+            haze: CameraHaze::default(),
+            depth_keys: Vec::new(),
+        }
+    }
+}
+
+impl CameraMultiplane {
+    /// Exact default check so default 2D tracks omit `multiplane` when serialized to JSON.
+    pub fn is_default(&self) -> bool {
+        !self.enabled
+            && self.focal_length_mm == DEFAULT_FOCAL_LENGTH_MM
+            && self.near_clip == DEFAULT_NEAR_CLIP
+            && self.cam_z == 0.0
+            && self.dof.is_default()
+            && self.haze.is_default()
+            && self.depth_keys.is_empty()
+    }
+
+    /// Sanitizes all fields, sorts `depth_keys` chronologically, deduplicates same-frame keys keeping the last one.
+    pub fn normalize(&mut self) {
+        self.focal_length_mm = finite_clamp(self.focal_length_mm, DEFAULT_FOCAL_LENGTH_MM, MIN_FOCAL_LENGTH_MM, MAX_FOCAL_LENGTH_MM);
+        self.near_clip = finite_clamp(self.near_clip, DEFAULT_NEAR_CLIP, MIN_NEAR_CLIP, MAX_NEAR_CLIP);
+        self.cam_z = clamp_depth_z(self.cam_z);
+        self.dof.sanitize();
+        self.haze.sanitize();
+        for key in &mut self.depth_keys {
+            key.sanitize();
+        }
+        self.depth_keys.sort_by_key(|k| k.frame);
+        let mut deduped: Vec<CameraDepthKey> = Vec::with_capacity(self.depth_keys.len().min(MAX_CAMERA_KEYS));
+        for key in self.depth_keys.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.frame == key.frame
+            {
+                *last = key;
+            } else if deduped.len() < MAX_CAMERA_KEYS {
+                deduped.push(key);
+            }
+        }
+        self.depth_keys = deduped;
+    }
+
+    /// Feeds canonicalized multiplane settings into a frame content stamp hasher.
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.focal_length_mm).hash(h);
+            canon_bits(self.near_clip).hash(h);
+            canon_bits(self.cam_z).hash(h);
+            self.dof.hash_into(h);
+            self.haze.hash_into(h);
+            self.depth_keys.len().hash(h);
+            for key in &self.depth_keys {
+                key.hash_into(h);
+            }
+        }
+    }
+
+    /// Inserts or replaces the depth keyframe at `key.frame`, maintaining sorted invariant.
+    pub fn set_depth_key(&mut self, mut key: CameraDepthKey) {
+        key.sanitize();
+        if let Some(existing) = self.depth_keys.iter_mut().find(|k| k.frame == key.frame) {
+            *existing = key;
+        } else if self.depth_keys.len() < MAX_CAMERA_KEYS {
+            let pos = self.depth_keys.partition_point(|k| k.frame < key.frame);
+            self.depth_keys.insert(pos, key);
+        }
+    }
+
+    /// Removes the depth keyframe at `frame`, returning true when a keyframe was present.
+    pub fn remove_depth_key(&mut self, frame: usize) -> bool {
+        let before = self.depth_keys.len();
+        self.depth_keys.retain(|k| k.frame != frame);
+        self.depth_keys.len() != before
+    }
+
+    /// Evaluates the interpolated 2.5D depth pose (`cam_z`, `focus_z`) at fractional `frame`.
+    pub fn eval_depth_at_f64(&self, frame: f64) -> CameraDepthPose {
+        if self.depth_keys.is_empty() {
+            return CameraDepthPose { cam_z: clamp_depth_z(self.cam_z), focus_z: clamp_depth_z(self.dof.focus_z) };
+        }
+        let f = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
+        let idx = self.depth_keys.partition_point(|k| (k.frame as f64) <= f);
+        if idx == 0 {
+            return self.depth_keys.first().map_or_else(CameraDepthPose::default, CameraDepthKey::pose);
+        }
+        if idx >= self.depth_keys.len() {
+            return self.depth_keys.last().map_or_else(CameraDepthPose::default, CameraDepthKey::pose);
+        }
+        let (Some(a), Some(b)) = (self.depth_keys.get(idx - 1), self.depth_keys.get(idx)) else {
+            return CameraDepthPose::default();
+        };
+        let span = b.frame.saturating_sub(a.frame);
+        if span == 0 {
+            return a.pose();
+        }
+        let raw_t = ((f - (a.frame as f64)) / (span as f64)).clamp(0.0, 1.0);
+        let u_cam = a.effective_interp_cam_z().eval_f64(raw_t);
+        let u_focus = a.effective_interp_focus_z().eval_f64(raw_t);
+        let pa = a.pose();
+        let pb = b.pose();
+        let cam_z = f64::from(pa.cam_z) + (f64::from(pb.cam_z) - f64::from(pa.cam_z)) * u_cam;
+        let focus_z = f64::from(pa.focus_z) + (f64::from(pb.focus_z) - f64::from(pa.focus_z)) * u_focus;
+        CameraDepthPose { cam_z: clamp_depth_z(cam_z as f32), focus_z: clamp_depth_z(focus_z as f32) }
+    }
+
+    /// Evaluates the interpolated 2.5D depth pose (`cam_z`, `focus_z`) at integer `frame`.
+    pub fn eval_depth_at(&self, frame: usize) -> CameraDepthPose {
+        self.eval_depth_at_f64(frame as f64)
+    }
+
+    /// Reference viewing distance from camera to the neutral Z=0 stage plane in document pixels.
+    pub fn reference_distance(&self, doc_width: f32) -> f32 {
+        let focal = finite_clamp(self.focal_length_mm, DEFAULT_FOCAL_LENGTH_MM, MIN_FOCAL_LENGTH_MM, MAX_FOCAL_LENGTH_MM);
+        let w = if doc_width.is_finite() { doc_width.max(1.0) } else { 1.0 };
+        (focal / FULL_FRAME_SENSOR_MM) * w
+    }
+
+    /// Deterministic 2.5D projection of a layer at `layer_z` under `depth_pose`.
+    ///
+    /// Coordinate convention: `Z = 0.0` neutral stage, `Z < 0.0` Near/Foreground,
+    /// `Z > 0.0` Far/Background, `cam_z > 0.0` Dolly Push-In.
+    pub fn project_layer(&self, doc_width: f32, layer_z: f32, maintain_size: bool, depth_pose: CameraDepthPose) -> LayerDepthProjection {
+        let ref_d = self.reference_distance(doc_width);
+        if !self.enabled {
+            return LayerDepthProjection {
+                optical_distance: ref_d,
+                scale: 1.0,
+                parallax_factor: 1.0,
+                near_alpha: 1.0,
+                blur_radius_px: 0.0,
+                haze_factor: 0.0,
+                visible: true,
+            };
+        }
+        let near_clip = finite_clamp(self.near_clip, DEFAULT_NEAR_CLIP, MIN_NEAR_CLIP, MAX_NEAR_CLIP);
+        let lz = clamp_depth_z(layer_z);
+        let cz = clamp_depth_z(depth_pose.cam_z);
+        let optical_distance = ref_d + lz - cz;
+        if optical_distance <= near_clip {
+            return LayerDepthProjection {
+                optical_distance,
+                scale: 0.0,
+                parallax_factor: 0.0,
+                near_alpha: 0.0,
+                blur_radius_px: 0.0,
+                haze_factor: 0.0,
+                visible: false,
+            };
+        }
+        let fade_end = near_clip * 1.5;
+        let t_clip = ((optical_distance - near_clip) / (fade_end - near_clip).max(1e-4)).clamp(0.0, 1.0);
+        let near_alpha = t_clip * t_clip * (3.0 - 2.0 * t_clip);
+        let parallax_factor = ref_d / optical_distance;
+        let scale = if maintain_size { (ref_d + lz).max(near_clip) / optical_distance } else { parallax_factor };
+        let blur_radius_px = self.eval_dof_blur(ref_d, lz, clamp_depth_z(depth_pose.focus_z));
+        let haze_factor = self.eval_haze_factor(lz);
+        LayerDepthProjection { optical_distance, scale, parallax_factor, near_alpha, blur_radius_px, haze_factor, visible: true }
+    }
+
+    fn eval_dof_blur(&self, ref_d: f32, lz: f32, fz: f32) -> f32 {
+        let aperture = finite_clamp(self.dof.aperture, DEFAULT_DOF_APERTURE, 0.0, MAX_DOF_APERTURE);
+        let max_blur = finite_clamp(self.dof.max_blur_radius, DEFAULT_DOF_MAX_BLUR, 0.0, MAX_DOF_BLUR_RADIUS);
+        if !self.dof.enabled || aperture <= 0.0 || max_blur <= 0.0 {
+            return 0.0;
+        }
+        let focus_band = finite_clamp(self.dof.focus_band, DEFAULT_DOF_FOCUS_BAND, 0.0, MAX_DEPTH_Z);
+        let excess = ((lz - fz).abs() - focus_band).max(0.0);
+        ((excess / ref_d.max(1.0)) * (aperture / DEFAULT_DOF_APERTURE) * max_blur).clamp(0.0, max_blur)
+    }
+
+    fn eval_haze_factor(&self, lz: f32) -> f32 {
+        let density = finite_clamp(self.haze.density, DEFAULT_HAZE_DENSITY, 0.0, 1.0);
+        if !self.haze.enabled || density <= 0.0 {
+            return 0.0;
+        }
+        let start_z = clamp_depth_z(self.haze.start_z);
+        let end_z = clamp_depth_z(self.haze.end_z);
+        let t = ((lz - start_z) / (end_z - start_z).max(1.0)).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        (s * density).clamp(0.0, 1.0)
+    }
+}
+
 /// Optional document-level 2D animation camera track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -690,6 +1123,8 @@ pub struct CameraTrack {
     pub handheld: HandheldShake,
     pub impact_shakes: Vec<ImpactShake>,
     pub motion_blur: CameraMotionBlur,
+    #[serde(default, skip_serializing_if = "CameraMultiplane::is_default")]
+    pub multiplane: CameraMultiplane,
 }
 
 impl Default for CameraTrack {
@@ -706,6 +1141,7 @@ impl Default for CameraTrack {
             handheld: HandheldShake::default(),
             impact_shakes: Vec::new(),
             motion_blur: CameraMotionBlur::default(),
+            multiplane: CameraMultiplane::default(),
         }
     }
 }
@@ -737,6 +1173,7 @@ impl CameraTrack {
         self.safe_guides.sanitize();
         self.handheld.sanitize();
         self.motion_blur.sanitize();
+        self.multiplane.normalize();
         self.impact_shakes.truncate(MAX_IMPACT_SHAKES);
         for imp in &mut self.impact_shakes {
             imp.sanitize();
@@ -1416,5 +1853,171 @@ mod tests {
         assert!(bd_json.contains("\"breakdown\":true"), "true breakdown must serialize: {bd_json}");
         let back: CameraKey = serde_json::from_str(&bd_json).expect("deserialize breakdown key");
         assert!(back.breakdown);
+    }
+
+    #[test]
+    fn test_multiplane_disabled_is_neutral() {
+        let mp = CameraMultiplane {
+            enabled: false,
+            focal_length_mm: 35.0,
+            near_clip: 120.0,
+            cam_z: 400.0,
+            dof: CameraDof { enabled: true, focus_z: -50.0, focus_band: 10.0, aperture: 80.0, max_blur_radius: 40.0 },
+            haze: CameraHaze { enabled: true, start_z: 0.0, end_z: 200.0, density: 0.8, color_rgb: [0.5, 0.6, 0.7] },
+            depth_keys: Vec::new(),
+        };
+        let proj = mp.project_layer(1920.0, 500.0, false, CameraDepthPose { cam_z: 400.0, focus_z: -50.0 });
+        assert!(proj.visible);
+        assert!((proj.optical_distance - mp.reference_distance(1920.0)).abs() < 1e-4);
+        assert!((proj.scale - 1.0).abs() < 1e-6);
+        assert!((proj.parallax_factor - 1.0).abs() < 1e-6);
+        assert!((proj.near_alpha - 1.0).abs() < 1e-6);
+        assert_eq!(proj.blur_radius_px, 0.0);
+        assert_eq!(proj.haze_factor, 0.0);
+    }
+
+    #[test]
+    fn test_multiplane_maintain_size_and_dolly_push_in() {
+        let mp = CameraMultiplane { enabled: true, focal_length_mm: 50.0, ..CameraMultiplane::default() };
+        let neutral_pose = CameraDepthPose::default();
+        assert!(neutral_pose.is_neutral());
+
+        let near_at_zero = mp.project_layer(1080.0, -300.0, true, neutral_pose);
+        let stage_at_zero = mp.project_layer(1080.0, 0.0, true, neutral_pose);
+        let far_at_zero = mp.project_layer(1080.0, 600.0, true, neutral_pose);
+        assert!((near_at_zero.scale - 1.0).abs() < 1e-5);
+        assert!((stage_at_zero.scale - 1.0).abs() < 1e-5);
+        assert!((far_at_zero.scale - 1.0).abs() < 1e-5);
+        assert!(near_at_zero.parallax_factor > stage_at_zero.parallax_factor);
+        assert!(stage_at_zero.parallax_factor > far_at_zero.parallax_factor);
+
+        // Dolly push-in (cam_z > 0.0) enlarges near layers faster than stage and far layers.
+        let push_in = CameraDepthPose { cam_z: 250.0, focus_z: 0.0 };
+        let near_push = mp.project_layer(1080.0, -300.0, true, push_in);
+        let stage_push = mp.project_layer(1080.0, 0.0, true, push_in);
+        let far_push = mp.project_layer(1080.0, 600.0, true, push_in);
+        assert!(near_push.scale > stage_push.scale, "near {} should exceed stage {}", near_push.scale, stage_push.scale);
+        assert!(stage_push.scale > far_push.scale, "stage {} should exceed far {}", stage_push.scale, far_push.scale);
+        assert!(far_push.scale > 1.0, "dolly push-in should still enlarge far layer slightly");
+    }
+
+    #[test]
+    fn test_multiplane_near_clip_fade_and_cull() {
+        let mp = CameraMultiplane { enabled: true, near_clip: 100.0, ..CameraMultiplane::default() };
+        let ref_d = mp.reference_distance(1080.0);
+
+        // Exactly at near_clip -> culled.
+        let at_clip = mp.project_layer(1080.0, 0.0, true, CameraDepthPose { cam_z: ref_d - 100.0, focus_z: 0.0 });
+        assert!(!at_clip.visible);
+        assert_eq!(at_clip.near_alpha, 0.0);
+        assert_eq!(at_clip.scale, 0.0);
+        assert_eq!(at_clip.parallax_factor, 0.0);
+
+        // Behind camera -> culled.
+        let behind = mp.project_layer(1080.0, 0.0, true, CameraDepthPose { cam_z: ref_d + 50.0, focus_z: 0.0 });
+        assert!(!behind.visible);
+
+        // Midpoint of near_clip..near_clip*1.5 (optical_distance = 125.0) -> smoothstep(0.5) == 0.5.
+        let mid_fade = mp.project_layer(1080.0, 0.0, true, CameraDepthPose { cam_z: ref_d - 125.0, focus_z: 0.0 });
+        assert!(mid_fade.visible);
+        assert!((mid_fade.near_alpha - 0.5).abs() < 1e-4, "expected 0.5 alpha, got {}", mid_fade.near_alpha);
+
+        // At near_clip*1.5 -> full alpha.
+        let past_fade = mp.project_layer(1080.0, 0.0, true, CameraDepthPose { cam_z: ref_d - 150.0, focus_z: 0.0 });
+        assert!(past_fade.visible);
+        assert!((past_fade.near_alpha - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_multiplane_dof_and_haze_math() {
+        let mp = CameraMultiplane {
+            enabled: true,
+            dof: CameraDof { enabled: true, focus_z: 100.0, focus_band: 50.0, aperture: DEFAULT_DOF_APERTURE, max_blur_radius: 30.0 },
+            haze: CameraHaze { enabled: true, start_z: 200.0, end_z: 600.0, density: 0.4, color_rgb: DEFAULT_HAZE_COLOR_RGB },
+            ..CameraMultiplane::default()
+        };
+        let pose = CameraDepthPose { cam_z: 0.0, focus_z: 100.0 };
+
+        // Inside focus_band [50..=150] -> zero blur.
+        let in_focus_center = mp.project_layer(1080.0, 100.0, true, pose);
+        let in_focus_edge = mp.project_layer(1080.0, 150.0, true, pose);
+        assert_eq!(in_focus_center.blur_radius_px, 0.0);
+        assert_eq!(in_focus_edge.blur_radius_px, 0.0);
+
+        // Outside focus_band -> monotonic increase, capped at max_blur_radius.
+        let blur_near = mp.project_layer(1080.0, 300.0, true, pose).blur_radius_px;
+        let blur_far = mp.project_layer(1080.0, 800.0, true, pose).blur_radius_px;
+        let blur_extreme = mp.project_layer(1080.0, 20_000.0, true, pose).blur_radius_px;
+        assert!(blur_near > 0.0);
+        assert!(blur_far > blur_near);
+        assert!((blur_extreme - 30.0).abs() < 1e-5);
+
+        // Haze smoothstep across start_z (200) .. end_z (600) with density 0.4.
+        let haze_before = mp.project_layer(1080.0, 150.0, true, pose).haze_factor;
+        let haze_mid = mp.project_layer(1080.0, 400.0, true, pose).haze_factor;
+        let haze_end = mp.project_layer(1080.0, 600.0, true, pose).haze_factor;
+        let haze_beyond = mp.project_layer(1080.0, 1500.0, true, pose).haze_factor;
+        assert_eq!(haze_before, 0.0);
+        assert!((haze_mid - 0.2).abs() < 1e-5, "expected 0.2 haze at midpoint, got {haze_mid}");
+        assert!((haze_end - 0.4).abs() < 1e-5);
+        assert!((haze_beyond - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_multiplane_depth_key_interpolation_and_serde() {
+        // Default CameraTrack omits multiplane in JSON.
+        let default_track = CameraTrack::default();
+        assert!(default_track.multiplane.is_default());
+        let default_json = serde_json::to_string(&default_track).expect("serialize default track");
+        assert!(!default_json.contains("multiplane"), "default multiplane must be skipped: {default_json}");
+
+        let mut mp = CameraMultiplane {
+            enabled: true,
+            focal_length_mm: 35.0,
+            near_clip: 60.0,
+            cam_z: 10.0,
+            dof: CameraDof { enabled: true, focus_z: 25.0, ..CameraDof::default() },
+            haze: CameraHaze { enabled: true, density: 0.5, ..CameraHaze::default() },
+            depth_keys: Vec::new(),
+        };
+        // Empty depth_keys falls back to mp.cam_z and mp.dof.focus_z.
+        let fallback = mp.eval_depth_at(5);
+        assert_eq!(fallback, CameraDepthPose { cam_z: 10.0, focus_z: 25.0 });
+
+        mp.set_depth_key(CameraDepthKey {
+            frame: 0,
+            cam_z: 0.0,
+            focus_z: 0.0,
+            interp: CameraInterp::Linear,
+            interp_cam_z: Some(CameraInterp::Hold),
+            interp_focus_z: Some(CameraInterp::Linear),
+        });
+        mp.set_depth_key(CameraDepthKey {
+            frame: 10,
+            cam_z: 200.0,
+            focus_z: 400.0,
+            interp: CameraInterp::EaseInOut,
+            interp_cam_z: None,
+            interp_focus_z: None,
+        });
+
+        let mid = mp.eval_depth_at(5);
+        assert!((mid.cam_z - 0.0).abs() < 1e-4, "cam_z held at 0.0, got {}", mid.cam_z);
+        assert!((mid.focus_z - 200.0).abs() < 1e-4, "focus_z linear midpoint 200.0, got {}", mid.focus_z);
+
+        let end = mp.eval_depth_at(20);
+        assert!((end.cam_z - 200.0).abs() < 1e-4);
+        assert!((end.focus_z - 400.0).abs() < 1e-4);
+
+        let mut track = CameraTrack { multiplane: mp, ..CameraTrack::default() };
+        track.normalize();
+        let encoded = serde_json::to_string(&track).expect("serialize multiplane track");
+        assert!(encoded.contains("multiplane"), "non-default multiplane must serialize");
+        let decoded: CameraTrack = serde_json::from_str(&encoded).expect("deserialize multiplane track");
+        assert_eq!(decoded, track);
+
+        assert!(track.multiplane.remove_depth_key(0));
+        assert!(!track.multiplane.remove_depth_key(999));
+        assert_eq!(track.multiplane.depth_keys.len(), 1);
     }
 }

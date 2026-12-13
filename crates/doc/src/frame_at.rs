@@ -121,6 +121,10 @@ impl Document {
             cam.aspect_preset.hash(&mut h);
             cam.eval_final_at(frame, fps).hash_into(&mut h);
             cam.motion_blur.hash_into(&mut h);
+            cam.multiplane.hash_into(&mut h);
+            if cam.multiplane.enabled {
+                cam.multiplane.eval_depth_at(frame).hash_into(&mut h);
+            }
             if cam.motion_blur.enabled && cam.motion_blur.shutter_angle > 0.0 {
                 let half = 0.5 * f64::from(cam.motion_blur.shutter_angle) / 360.0;
                 cam.eval_final_at_f64((frame as f64) - half, fps).hash_into(&mut h);
@@ -152,6 +156,8 @@ impl Document {
         canon_f32_bits(l.fill_opacity).hash(h);
         l.clipped.hash(h);
         l.ignore_camera.hash(h);
+        canon_f32_bits(l.z_depth).hash(h);
+        l.maintain_size.hash(h);
         l.excluded_channels.hash(h);
         l.advanced.hash(h);
         l.blend_if.hash(h);
@@ -1132,5 +1138,24 @@ mod tests {
         assert_ne!(s_link0, doc.content_stamp(0), "linked transform edit must change content_stamp");
         doc.layers[0].video.as_mut().expect("video").cels[1].linked_index = Some(1);
         assert_ne!(s_link0, doc.content_stamp(0), "cel linked_index edit must change content_stamp");
+    }
+
+    #[test]
+    fn test_layer_depth_invalidates_frame_stamp() {
+        let mut doc = animated();
+        let initial_content = doc.content_stamp(0);
+        let initial_frame = doc.frame_stamp(0);
+        assert!(!doc.has_depth_layers());
+
+        doc.layers[0].z_depth = -150.0;
+        assert!(doc.has_depth_layers());
+        let after_z_content = doc.content_stamp(0);
+        let after_z_frame = doc.frame_stamp(0);
+        assert_ne!(initial_content, after_z_content, "changing z_depth must invalidate content_stamp");
+        assert_ne!(initial_frame, after_z_frame, "changing z_depth must invalidate frame_stamp");
+
+        doc.layers[0].maintain_size = false;
+        assert_ne!(after_z_content, doc.content_stamp(0), "changing maintain_size must invalidate content_stamp");
+        assert_ne!(after_z_frame, doc.frame_stamp(0), "changing maintain_size must invalidate frame_stamp");
     }
 }

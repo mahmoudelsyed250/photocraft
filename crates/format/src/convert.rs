@@ -254,6 +254,8 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         advanced: l.advanced,
         video: l.video.as_ref().map(|v| video_m(v, sink)),
         ignore_camera: l.ignore_camera,
+        z_depth: l.z_depth,
+        maintain_size: l.maintain_size,
         xmp: l.xmp.as_deref().map(str::to_string),
     }
 }
@@ -698,6 +700,8 @@ impl Loader<'_> {
             advanced: m.advanced,
             video: m.video.as_ref().map(|v| self.video(v)).transpose()?,
             ignore_camera: m.ignore_camera,
+            z_depth: photocraft_doc::camera::clamp_depth_z(m.z_depth),
+            maintain_size: m.maintain_size,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -1046,5 +1050,77 @@ mod tests {
         assert_eq!(loaded_v, &video);
         assert_eq!(loaded_v.cels[1].linked_index, Some(0));
         assert_eq!(loaded_v.cels[2].linked_index, Some(1));
+    }
+
+    #[test]
+    fn test_pcraft_roundtrip_multiplane_and_layer_depth() {
+        use photocraft_doc::{
+            CameraAspectPreset, CameraDepthKey, CameraDof, CameraHaze, CameraInterp, CameraMultiplane, CameraRig, Layer,
+        };
+
+        let mut doc = Document::new("multiplane-doc", photocraft_geom::Size::new(128, 72), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        let fmt = doc.pixel_format();
+        let mut fg = Layer::raster("Foreground", fmt);
+        fg.z_depth = -220.5;
+        fg.maintain_size = false;
+        let mut bg = Layer::raster("Background", fmt);
+        bg.z_depth = 640.0;
+        bg.maintain_size = true;
+        doc.layers.push(fg);
+        doc.layers.push(bg);
+
+        let mut rig = CameraRig::default();
+        let cam_id = rig.add_camera(Some("Main"), CameraAspectPreset::Widescreen16x9).expect("cam").id;
+        if let Some(track) = rig.camera_mut(cam_id) {
+            let mut mp = CameraMultiplane {
+                enabled: true,
+                focal_length_mm: 35.0,
+                near_clip: 110.0,
+                cam_z: 45.0,
+                dof: CameraDof { enabled: true, focus_z: -100.0, focus_band: 40.0, aperture: 50.0, max_blur_radius: 18.0 },
+                haze: CameraHaze { enabled: true, start_z: 150.0, end_z: 900.0, density: 0.45, color_rgb: [0.7, 0.8, 0.9] },
+                depth_keys: Vec::new(),
+            };
+            mp.set_depth_key(CameraDepthKey {
+                frame: 0,
+                cam_z: 0.0,
+                focus_z: -100.0,
+                interp: CameraInterp::EaseInOut,
+                interp_cam_z: Some(CameraInterp::Linear),
+                interp_focus_z: Some(CameraInterp::Hold),
+            });
+            mp.set_depth_key(CameraDepthKey {
+                frame: 12,
+                cam_z: 180.0,
+                focus_z: 300.0,
+                interp: CameraInterp::Linear,
+                interp_cam_z: None,
+                interp_focus_z: None,
+            });
+            track.multiplane = mp;
+        }
+        rig.active_camera_id = Some(cam_id);
+        doc.cameras = Some(rig);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+        doc.sync_legacy_timeline_camera();
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save multiplane pcraft");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let loaded = crate::load_from_bytes(&bytes).expect("load multiplane pcraft");
+
+        assert_eq!(loaded.cameras, doc.cameras);
+        assert_eq!(loaded.layers[0].z_depth, -220.5);
+        assert!(!loaded.layers[0].maintain_size);
+        assert_eq!(loaded.layers[1].z_depth, 640.0);
+        assert!(loaded.layers[1].maintain_size);
+
+        // Legacy LayerM JSON without `z_depth` and `maintain_size` must default to 0.0 and true.
+        let mut legacy_val = serde_json::to_value(&manifest.document.layers[0]).expect("layer json");
+        let obj = legacy_val.as_object_mut().expect("layer json object");
+        obj.remove("z_depth");
+        obj.remove("maintain_size");
+        let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
+        assert_eq!(legacy_layer.z_depth, 0.0);
+        assert!(legacy_layer.maintain_size);
     }
 }
