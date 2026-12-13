@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use photocraft_doc::LabelColor;
 use photocraft_doc::camera::{
-    CameraAspectPreset, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraPose, CameraRig, CameraTrack, HandheldPreset, ImpactShake,
-    MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_SHUTTER_ANGLE,
-    MIN_CAMERA_ZOOM, MIN_MOTION_BLUR_SAMPLES,
+    CameraAspectPreset, CameraDepthKey, CameraDepthPose, CameraDof, CameraHaze, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraMultiplane,
+    CameraPose, CameraRig, CameraTrack, HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS,
+    MAX_DEPTH_Z, MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP, MAX_SHUTTER_ANGLE,
+    MIN_CAMERA_ZOOM, MIN_FOCAL_LENGTH_MM, MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP,
 };
 use serde_json::{Value, json};
 
@@ -24,11 +25,13 @@ pub struct CameraChannelLocks {
     pub y: bool,
     pub zoom: bool,
     pub rotation: bool,
+    pub cam_z: bool,
+    pub focus_z: bool,
 }
 
 impl CameraChannelLocks {
     pub fn any(self) -> bool {
-        self.x || self.y || self.zoom || self.rotation
+        self.x || self.y || self.zoom || self.rotation || self.cam_z || self.focus_z
     }
 }
 
@@ -491,6 +494,10 @@ fn camera_info(s: &Session, p: &Value) -> Result<Value> {
         "handheld": track.handheld,
         "impactShakes": track.impact_shakes,
         "motionBlur": track.motion_blur,
+        "multiplane": track.multiplane,
+        "depthPose": track.multiplane.eval_depth_at(frame),
+        "hasDepthKey": track.multiplane.depth_keys.iter().any(|k| k.frame == frame),
+        "depthKeyCount": track.multiplane.depth_keys.len(),
         "frame": frame,
         "pose": pose_json(base_pose),
         "finalPose": pose_json(final_pose),
@@ -587,6 +594,7 @@ fn duplicate_camera(s: &mut Session, p: &Value) -> Result<Value> {
             handheld: src.handheld,
             impact_shakes: src.impact_shakes,
             motion_blur: src.motion_blur,
+            multiplane: src.multiplane,
         };
         copy.normalize();
         let key_count = copy.keys.len();
@@ -1887,6 +1895,8 @@ fn set_locks(s: &mut Session, p: &Value) -> Result<Value> {
     let lock_y = opt_bool(cmd, p, "lockY")?;
     let lock_zoom = opt_bool(cmd, p, "lockZoom")?;
     let lock_rot = opt_bool(cmd, p, "lockRot")?;
+    let lock_cam_z = opt_bool(cmd, p, "lockCamZ")?;
+    let lock_focus_z = opt_bool(cmd, p, "lockFocusZ")?;
     {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         if st.doc.timeline.is_none() {
@@ -1906,6 +1916,12 @@ fn set_locks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(b) = lock_rot {
         locks.rotation = b;
+    }
+    if let Some(b) = lock_cam_z {
+        locks.cam_z = b;
+    }
+    if let Some(b) = lock_focus_z {
+        locks.focus_z = b;
     }
     s.set_camera_channel_locks(doc_id, resolved_cam_id, locks);
     Ok(json!({ "cameraId": resolved_cam_id.0, "locks": locks }))
@@ -2007,6 +2023,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let max_frame = (duration - 1) as u32;
     let parsed_keys = parse_preset_keys(cmd, obj, max_frame)?;
     let parsed_shakes = parse_preset_impact_shakes(cmd, p, duration)?;
+    let preset_25d = parse_preset_25d(cmd, p, duration)?;
     let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
     s.edit("Apply Camera Preset", move |doc, _| {
@@ -2037,9 +2054,11 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             imp.sanitize();
             track.impact_shakes.push(imp);
         }
+        apply_preset_25d(&mut track.multiplane, &preset_25d, (start_frame as usize, end_frame as usize), replace_range, locks);
         track.normalize();
         let id = track.id.0;
         let key_count = track.keys.len();
+        let depth_key_count = track.multiplane.depth_keys.len();
         doc.sync_legacy_timeline_camera();
         Ok(json!({
             "cameraId": id,
@@ -2047,6 +2066,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             "startFrame": start_frame,
             "endFrame": end_frame,
             "keyCount": key_count,
+            "depthKeyCount": depth_key_count,
         }))
     })
 }
@@ -2589,6 +2609,637 @@ fn set_ignore_camera(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn opt_rgb(cmd: &str, p: &Value, key: &str) -> Result<Option<[f32; 3]>> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = v.as_array().filter(|a| a.len() == 3).ok_or_else(|| bad(cmd, format!("`{key}` must be [r, g, b]")))?;
+    let mut rgb = [0.0_f32; 3];
+    for (idx, dst) in rgb.iter_mut().enumerate() {
+        let ch = arr
+            .get(idx)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+            .ok_or_else(|| bad(cmd, format!("`{key}[{idx}]` must be a finite number in 0.0..=1.0")))?;
+        *dst = ch;
+    }
+    Ok(Some(rgb))
+}
+
+#[derive(Clone, Copy, Default)]
+struct DofPatch {
+    enabled: Option<bool>,
+    focus_z: Option<f32>,
+    focus_band: Option<f32>,
+    aperture: Option<f32>,
+    max_blur_radius: Option<f32>,
+}
+
+fn parse_dof_patch(cmd: &str, v: &Value) -> Result<DofPatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`dof` must be a JSON object"))?;
+    Ok(DofPatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        focus_z: opt_f32(cmd, v, "focusZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        focus_band: opt_f32(cmd, v, "focusBand", 0.0, MAX_DEPTH_Z)?,
+        aperture: opt_f32(cmd, v, "aperture", 0.0, MAX_DOF_APERTURE)?,
+        max_blur_radius: opt_f32(cmd, v, "maxBlurRadius", 0.0, MAX_DOF_BLUR_RADIUS)?,
+    })
+}
+
+fn apply_dof_patch(dof: &mut CameraDof, patch: &DofPatch) {
+    if let Some(b) = patch.enabled {
+        dof.enabled = b;
+    }
+    if let Some(v) = patch.focus_z {
+        dof.focus_z = v;
+    }
+    if let Some(v) = patch.focus_band {
+        dof.focus_band = v;
+    }
+    if let Some(v) = patch.aperture {
+        dof.aperture = v;
+    }
+    if let Some(v) = patch.max_blur_radius {
+        dof.max_blur_radius = v;
+    }
+    dof.sanitize();
+}
+
+#[derive(Clone, Copy, Default)]
+struct HazePatch {
+    enabled: Option<bool>,
+    start_z: Option<f32>,
+    end_z: Option<f32>,
+    density: Option<f32>,
+    color_rgb: Option<[f32; 3]>,
+}
+
+fn parse_haze_patch(cmd: &str, v: &Value) -> Result<HazePatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`haze` must be a JSON object"))?;
+    Ok(HazePatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        start_z: opt_f32(cmd, v, "startZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        end_z: opt_f32(cmd, v, "endZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        density: opt_f32(cmd, v, "density", 0.0, 1.0)?,
+        color_rgb: opt_rgb(cmd, v, "colorRgb")?,
+    })
+}
+
+fn apply_haze_patch(haze: &mut CameraHaze, patch: &HazePatch) {
+    if let Some(b) = patch.enabled {
+        haze.enabled = b;
+    }
+    if let Some(v) = patch.start_z {
+        haze.start_z = v;
+    }
+    if let Some(v) = patch.end_z {
+        haze.end_z = v;
+    }
+    if let Some(v) = patch.density {
+        haze.density = v;
+    }
+    if let Some(rgb) = patch.color_rgb {
+        haze.color_rgb = rgb;
+    }
+    haze.sanitize();
+}
+
+#[derive(Clone, Copy, Default)]
+struct MultiplanePatch {
+    enabled: Option<bool>,
+    focal_length_mm: Option<f32>,
+    near_clip: Option<f32>,
+    cam_z: Option<f32>,
+    dof: Option<DofPatch>,
+    haze: Option<HazePatch>,
+}
+
+fn parse_multiplane_patch(cmd: &str, p: &Value) -> Result<MultiplanePatch> {
+    req_object(cmd, p)?;
+    let dof = match p.get("dof").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_dof_patch(cmd, v)?),
+        None => None,
+    };
+    let haze = match p.get("haze").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_haze_patch(cmd, v)?),
+        None => None,
+    };
+    Ok(MultiplanePatch {
+        enabled: opt_bool(cmd, p, "enabled")?,
+        focal_length_mm: opt_f32(cmd, p, "focalLengthMm", MIN_FOCAL_LENGTH_MM, MAX_FOCAL_LENGTH_MM)?,
+        near_clip: opt_f32(cmd, p, "nearClip", MIN_NEAR_CLIP, MAX_NEAR_CLIP)?,
+        cam_z: opt_f32(cmd, p, "camZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        dof,
+        haze,
+    })
+}
+
+fn apply_multiplane_patch(mp: &mut CameraMultiplane, patch: &MultiplanePatch) {
+    if let Some(b) = patch.enabled {
+        mp.enabled = b;
+    }
+    if let Some(v) = patch.focal_length_mm {
+        mp.focal_length_mm = v;
+    }
+    if let Some(v) = patch.near_clip {
+        mp.near_clip = v;
+    }
+    if let Some(v) = patch.cam_z {
+        mp.cam_z = v;
+    }
+    if let Some(dof) = &patch.dof {
+        apply_dof_patch(&mut mp.dof, dof);
+    }
+    if let Some(haze) = &patch.haze {
+        apply_haze_patch(&mut mp.haze, haze);
+    }
+}
+
+struct PresetDepthKeySpec {
+    frame: usize,
+    cam_z: Option<f32>,
+    focus_z: Option<f32>,
+    interp: Option<CameraInterp>,
+    interp_cam_z: Option<CameraInterp>,
+    interp_focus_z: Option<CameraInterp>,
+}
+
+struct Preset25dPatch {
+    enable_multiplane: Option<bool>,
+    dof: Option<DofPatch>,
+    haze: Option<HazePatch>,
+    depth_keys: Option<Vec<PresetDepthKeySpec>>,
+}
+
+fn parse_preset_depth_key(cmd: &str, v: &Value, duration: usize) -> Result<PresetDepthKeySpec> {
+    req_object(cmd, v)?;
+    let frame = req_u32_frame(cmd, v, "frame", duration)? as usize;
+    Ok(PresetDepthKeySpec {
+        frame,
+        cam_z: opt_f32(cmd, v, "camZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        focus_z: opt_f32(cmd, v, "focusZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        interp: opt_interp(cmd, v, "interp", true)?,
+        interp_cam_z: opt_interp(cmd, v, "interpCamZ", false)?,
+        interp_focus_z: opt_interp(cmd, v, "interpFocusZ", false)?,
+    })
+}
+
+fn parse_preset_25d(cmd: &str, p: &Value, duration: usize) -> Result<Preset25dPatch> {
+    let enable_multiplane = opt_bool(cmd, p, "enableMultiplane")?;
+    let dof = match p.get("dof").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_dof_patch(cmd, v)?),
+        None => None,
+    };
+    let haze = match p.get("haze").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_haze_patch(cmd, v)?),
+        None => None,
+    };
+    let depth_keys = match p.get("depthKeys").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| bad(cmd, "`depthKeys` must be a JSON array"))?;
+            if arr.len() > MAX_REPORTED_KEYS {
+                return Err(bad(cmd, format!("cannot apply more than {MAX_REPORTED_KEYS} depth keys at once")));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(parse_preset_depth_key(cmd, item, duration)?);
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    Ok(Preset25dPatch { enable_multiplane, dof, haze, depth_keys })
+}
+
+fn prepare_preset_depth_keys(
+    mp: &CameraMultiplane,
+    specs: &[PresetDepthKeySpec],
+    dof_patch: Option<&DofPatch>,
+    locks: CameraChannelLocks,
+) -> Vec<CameraDepthKey> {
+    let mut out = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let base: CameraDepthPose = mp.eval_depth_at(sp.frame);
+        let cam_z = if locks.cam_z { base.cam_z } else { sp.cam_z.unwrap_or(base.cam_z) };
+        let focus_z = if locks.focus_z {
+            base.focus_z
+        } else {
+            sp.focus_z.or_else(|| dof_patch.and_then(|d| d.focus_z)).unwrap_or(base.focus_z)
+        };
+        let mut k = CameraDepthKey {
+            frame: sp.frame,
+            cam_z,
+            focus_z,
+            interp: sp.interp.unwrap_or_else(|| CameraDepthKey::default().interp),
+            interp_cam_z: sp.interp_cam_z,
+            interp_focus_z: sp.interp_focus_z,
+        };
+        k.sanitize();
+        out.push(k);
+    }
+    out
+}
+
+fn apply_preset_25d(
+    mp: &mut CameraMultiplane,
+    patch: &Preset25dPatch,
+    range: (usize, usize),
+    replace_range: bool,
+    locks: CameraChannelLocks,
+) {
+    let prepared_depth = patch
+        .depth_keys
+        .as_ref()
+        .map(|specs| prepare_preset_depth_keys(mp, specs, patch.dof.as_ref(), locks));
+    if let Some(b) = patch.enable_multiplane {
+        mp.enabled = b;
+    }
+    if let Some(dof) = &patch.dof {
+        apply_dof_patch(&mut mp.dof, dof);
+    }
+    if let Some(haze) = &patch.haze {
+        apply_haze_patch(&mut mp.haze, haze);
+    }
+    if let Some(depth_keys) = prepared_depth {
+        if replace_range {
+            let (sf, ef) = range;
+            mp.depth_keys.retain(|k| !(sf..=ef).contains(&k.frame));
+        }
+        for dk in depth_keys {
+            mp.set_depth_key(dk);
+        }
+    }
+}
+
+fn set_multiplane(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.setMultiplane";
+    let patch = parse_multiplane_patch(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+
+    s.edit("Configure 2.5D Multiplane", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        apply_multiplane_patch(&mut track.multiplane, &patch);
+        track.multiplane.normalize();
+        let id = track.id.0;
+        let mp = track.multiplane.clone();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "multiplane": mp }))
+    })
+}
+
+struct SetDepthKeyParams {
+    cam_id: Option<CameraId>,
+    frame: usize,
+    cam_z: Option<f32>,
+    focus_z: Option<f32>,
+    interp: Option<CameraInterp>,
+    interp_cam_z: Option<CameraInterp>,
+    interp_focus_z: Option<CameraInterp>,
+    clear_channel_interps: bool,
+    locks: CameraChannelLocks,
+}
+
+fn parse_set_depth_key_params(s: &Session, cmd: &str, p: &Value) -> Result<SetDepthKeyParams> {
+    object_param(cmd, p)?;
+    let (duration, cur_playhead) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.current)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let frame = frame_param(cmd, p, "frame", duration, cur_playhead)?;
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+    Ok(SetDepthKeyParams {
+        cam_id,
+        frame,
+        cam_z: opt_f32(cmd, p, "camZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        focus_z: opt_f32(cmd, p, "focusZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        interp: opt_interp(cmd, p, "interp", true)?,
+        interp_cam_z: opt_interp(cmd, p, "interpCamZ", false)?,
+        interp_focus_z: opt_interp(cmd, p, "interpFocusZ", false)?,
+        clear_channel_interps: opt_bool(cmd, p, "clearChannelInterps")?.unwrap_or(false),
+        locks,
+    })
+}
+
+fn build_set_depth_key(mp: &CameraMultiplane, dp: &SetDepthKeyParams) -> CameraDepthKey {
+    let existing = mp.depth_keys.iter().find(|k| k.frame == dp.frame).cloned();
+    let cur_pose: CameraDepthPose = existing.as_ref().map_or_else(|| mp.eval_depth_at(dp.frame), CameraDepthKey::pose);
+    let cam_z = if dp.locks.cam_z { cur_pose.cam_z } else { dp.cam_z.unwrap_or(cur_pose.cam_z) };
+    let focus_z = if dp.locks.focus_z { cur_pose.focus_z } else { dp.focus_z.unwrap_or(cur_pose.focus_z) };
+    let interp_cam_z = if dp.clear_channel_interps {
+        dp.interp_cam_z
+    } else {
+        dp.interp_cam_z.or_else(|| existing.as_ref().and_then(|k| k.interp_cam_z))
+    };
+    let interp_focus_z = if dp.clear_channel_interps {
+        dp.interp_focus_z
+    } else {
+        dp.interp_focus_z.or_else(|| existing.as_ref().and_then(|k| k.interp_focus_z))
+    };
+    let mut key = CameraDepthKey {
+        frame: dp.frame,
+        cam_z,
+        focus_z,
+        interp: dp.interp.unwrap_or_else(|| existing.as_ref().map_or(CameraDepthKey::default().interp, |k| k.interp)),
+        interp_cam_z,
+        interp_focus_z,
+    };
+    key.sanitize();
+    key
+}
+
+fn set_depth_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.setDepthKey";
+    let dp = parse_set_depth_key_params(s, cmd, p)?;
+
+    s.edit("Set Camera Depth Keyframe", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, dp.cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let key = build_set_depth_key(&track.multiplane, &dp);
+        let out_cam_z = key.cam_z;
+        let out_focus_z = key.focus_z;
+        track.multiplane.set_depth_key(key);
+        track.multiplane.normalize();
+        let id = track.id.0;
+        let count = track.multiplane.depth_keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({
+            "cameraId": id,
+            "frame": dp.frame,
+            "camZ": out_cam_z,
+            "focusZ": out_focus_z,
+            "depthKeyCount": count,
+        }))
+    })
+}
+
+fn delete_depth_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.deleteDepthKeys";
+    req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let frames = parse_frame_list(cmd, p, "frames", duration)?;
+    let wanted: BTreeSet<usize> = frames.into_iter().map(|f| f as usize).collect();
+
+    s.edit("Delete Camera Depth Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let before = track.multiplane.depth_keys.len();
+        track.multiplane.depth_keys.retain(|k| !wanted.contains(&k.frame));
+        let deleted = before.saturating_sub(track.multiplane.depth_keys.len());
+        let count = track.multiplane.depth_keys.len();
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "deleted": deleted, "depthKeyCount": count }))
+    })
+}
+
+struct DepthKeyEditSpec {
+    orig_frame: usize,
+    new_frame: usize,
+    cam_z: Option<f32>,
+    focus_z: Option<f32>,
+    interp: Option<CameraInterp>,
+    interp_cam_z: Option<CameraInterp>,
+    interp_focus_z: Option<CameraInterp>,
+    clear_channel_interps: bool,
+}
+
+fn parse_edit_depth_key_spec(cmd: &str, v: &Value, duration: usize) -> Result<DepthKeyEditSpec> {
+    req_object(cmd, v)?;
+    let orig_frame = req_u32_frame(cmd, v, "origFrame", duration)? as usize;
+    let new_frame = if v.get("newFrame").is_some_and(|n| !n.is_null()) {
+        req_u32_frame(cmd, v, "newFrame", duration)? as usize
+    } else {
+        orig_frame
+    };
+    Ok(DepthKeyEditSpec {
+        orig_frame,
+        new_frame,
+        cam_z: opt_f32(cmd, v, "camZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        focus_z: opt_f32(cmd, v, "focusZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?,
+        interp: opt_interp(cmd, v, "interp", true)?,
+        interp_cam_z: opt_interp(cmd, v, "interpCamZ", false)?,
+        interp_focus_z: opt_interp(cmd, v, "interpFocusZ", false)?,
+        clear_channel_interps: opt_bool(cmd, v, "clearChannelInterps")?.unwrap_or(false),
+    })
+}
+
+fn build_edited_depth_key(mp: &CameraMultiplane, spec: &DepthKeyEditSpec, locks: CameraChannelLocks) -> CameraDepthKey {
+    let mut key = mp.depth_keys.iter().find(|k| k.frame == spec.orig_frame).cloned().unwrap_or_else(|| {
+        let pose = mp.eval_depth_at(spec.orig_frame);
+        CameraDepthKey { frame: spec.orig_frame, cam_z: pose.cam_z, focus_z: pose.focus_z, ..CameraDepthKey::default() }
+    });
+    key.frame = spec.new_frame;
+    if !locks.cam_z && let Some(v) = spec.cam_z {
+        key.cam_z = v;
+    }
+    if !locks.focus_z && let Some(v) = spec.focus_z {
+        key.focus_z = v;
+    }
+    if spec.clear_channel_interps {
+        key.interp_cam_z = None;
+        key.interp_focus_z = None;
+    }
+    if let Some(i) = spec.interp {
+        key.interp = i;
+    }
+    if let Some(i) = spec.interp_cam_z {
+        key.interp_cam_z = Some(i);
+    }
+    if let Some(i) = spec.interp_focus_z {
+        key.interp_focus_z = Some(i);
+    }
+    key.sanitize();
+    key
+}
+
+fn decollide_depth_frames(edited: &mut [(usize, CameraDepthKey)], max_frame: usize) {
+    edited.sort_by_key(|(orig, k)| (k.frame, *orig));
+    let mut prev: Option<usize> = None;
+    for (_, k) in edited.iter_mut() {
+        k.frame = match prev {
+            Some(p) => k.frame.min(max_frame).max(p.saturating_add(1)),
+            None => k.frame.min(max_frame),
+        };
+        prev = Some(k.frame);
+    }
+    if edited.last().is_some_and(|(_, k)| k.frame > max_frame) {
+        let mut limit = max_frame;
+        for (_, k) in edited.iter_mut().rev() {
+            k.frame = k.frame.min(limit);
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+}
+
+fn edit_depth_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.editDepthKeys";
+    let obj = req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let arr = obj.get("edits").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edits` must be a JSON array"))?;
+    if arr.is_empty() {
+        return Err(bad(cmd, "`edits` cannot be empty"));
+    }
+    if arr.len() > MAX_REPORTED_KEYS {
+        return Err(bad(cmd, format!("cannot edit more than {MAX_REPORTED_KEYS} depth keys at once")));
+    }
+    let mut specs_vec = Vec::with_capacity(arr.len());
+    for item in arr {
+        specs_vec.push(parse_edit_depth_key_spec(cmd, item, duration)?);
+    }
+    let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
+    let max_frame = duration - 1;
+
+    s.edit("Edit Camera Depth Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let mut edited: Vec<(usize, CameraDepthKey)> = specs_vec
+            .iter()
+            .map(|sp| (sp.orig_frame, build_edited_depth_key(&track.multiplane, sp, locks)))
+            .collect();
+        decollide_depth_frames(&mut edited, max_frame);
+        let direct_orig_set: BTreeSet<usize> = edited.iter().map(|(orig, _)| *orig).collect();
+        track.multiplane.depth_keys.retain(|k| !direct_orig_set.contains(&k.frame));
+        let final_frames: Vec<usize> = edited.iter().map(|(_, k)| k.frame).collect();
+        for (_, k) in edited {
+            track.multiplane.set_depth_key(k);
+        }
+        track.multiplane.normalize();
+        let id = track.id.0;
+        let count = track.multiplane.depth_keys.len();
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({
+            "cameraId": id,
+            "edited": final_frames.len(),
+            "frames": final_frames,
+            "depthKeyCount": count,
+        }))
+    })
+}
+
+fn set_layer_depth(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "layer.setDepth";
+    req_object(cmd, p)?;
+    let z_depth = opt_f32(cmd, p, "zDepth", -MAX_DEPTH_Z, MAX_DEPTH_Z)?;
+    let maintain_size = opt_bool(cmd, p, "maintainSize")?;
+    if z_depth.is_none() && maintain_size.is_none() {
+        return Err(bad(cmd, "at least one of `zDepth` or `maintainSize` must be supplied"));
+    }
+    if p.get("layer") == Some(&Value::Null) {
+        return Err(bad(cmd, "`layer` must name a layer when supplied"));
+    }
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let targets = match crate::commands::explicit_layer(s, p)? {
+        Some(id) => vec![id],
+        None => st.selected_layers(),
+    };
+    if targets.is_empty() {
+        return Err(bad(cmd, "no layer selected"));
+    }
+    let mut paths = Vec::with_capacity(targets.len());
+    for id in &targets {
+        let path = st.doc.path_of(*id).ok_or(EngineError::NoLayer(*id))?;
+        paths.push((*id, path));
+    }
+    s.edit("Set Layer Depth", move |doc, _| {
+        for (id, path) in &paths {
+            let layer = doc.layer_at_mut(path).ok_or(EngineError::NoLayer(*id))?;
+            if let Some(z) = z_depth {
+                layer.z_depth = z;
+            }
+            if let Some(ms) = maintain_size {
+                layer.maintain_size = ms;
+            }
+        }
+        Ok(json!({ "count": paths.len(), "zDepth": z_depth, "maintainSize": maintain_size }))
+    })
+}
+
+fn resolve_distribute_targets(s: &Session, cmd: &str, p: &Value) -> Result<Vec<(photocraft_doc::LayerId, Vec<usize>)>> {
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let raw_ids: Vec<photocraft_doc::LayerId> = match p.get("layers").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| bad(cmd, "`layers` must be a JSON array of layer ids"))?;
+            if arr.len() > MAX_REPORTED_KEYS {
+                return Err(bad(cmd, format!("cannot distribute more than {MAX_REPORTED_KEYS} layers at once")));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item
+                    .as_u64()
+                    .filter(|x| *x > 0)
+                    .ok_or_else(|| bad(cmd, "`layers` entries must be positive integer layer ids"))?;
+                out.push(photocraft_doc::LayerId(n));
+            }
+            out
+        }
+        None => st.selected_layers(),
+    };
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::with_capacity(raw_ids.len());
+    for id in raw_ids {
+        if seen.insert(id) {
+            let path = st.doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
+            paths.push((id, path));
+        }
+    }
+    if paths.len() < 2 {
+        return Err(bad(cmd, "`layer.distributeZ` requires at least 2 distinct layers"));
+    }
+    Ok(paths)
+}
+
+fn distribute_layer_z(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "layer.distributeZ";
+    req_object(cmd, p)?;
+    let start_z = opt_f32(cmd, p, "startZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?.ok_or_else(|| bad(cmd, "missing `startZ`"))?;
+    let end_z = opt_f32(cmd, p, "endZ", -MAX_DEPTH_Z, MAX_DEPTH_Z)?.ok_or_else(|| bad(cmd, "missing `endZ`"))?;
+    let maintain_size = opt_bool(cmd, p, "maintainSize")?;
+    let paths = resolve_distribute_targets(s, cmd, p)?;
+
+    s.edit("Distribute Layer Z Depth", move |doc, _| {
+        let count = paths.len();
+        let denom = (count - 1) as f64;
+        for (i, (id, path)) in paths.iter().enumerate() {
+            let z = if i == 0 {
+                start_z
+            } else if i + 1 == count {
+                end_z
+            } else {
+                let t = (i as f64) / denom;
+                ((f64::from(start_z) + (f64::from(end_z) - f64::from(start_z)) * t) as f32).clamp(-MAX_DEPTH_Z, MAX_DEPTH_Z)
+            };
+            let layer = doc.layer_at_mut(path).ok_or(EngineError::NoLayer(*id))?;
+            layer.z_depth = z;
+            if let Some(ms) = maintain_size {
+                layer.maintain_size = ms;
+            }
+        }
+        Ok(json!({ "count": count, "startZ": start_z, "endZ": end_z }))
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -2636,7 +3287,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "2D Camera Info",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, frame?:current} → {present, enabled, frame, pose, finalPose, hasKey, keyCount, keys, cameras, cuts}"#,
+            params: r#"{cameraId?:u64, frame?:current} → {present, enabled, frame, pose, finalPose, hasKey, keyCount, keys, multiplane, depthPose, hasDepthKey, depthKeyCount, cameras, cuts}"#,
             enabled: has_timeline,
             journal: false,
             run: |s, p| camera_info(s, p),
@@ -2706,7 +3357,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set 2D Camera Channel Locks",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, lockX?:bool, lockY?:bool, lockZoom?:bool, lockRot?:bool} → {cameraId, locks}"#,
+            params: r#"{cameraId?:u64, lockX?:bool, lockY?:bool, lockZoom?:bool, lockRot?:bool, lockCamZ?:bool, lockFocusZ?:bool} → {cameraId, locks}"#,
             enabled: has_timeline,
             journal: false,
             run: set_locks,
@@ -2906,7 +3557,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Apply Camera Preset",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, replaceRange?:bool, keys:[{frame:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, interp?, interpX?, interpY?, interpZoom?, interpRot?, breakdown?:bool}], impactShake?:{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}, impactShakes?:[{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}], enableCamera?:bool} → {cameraId, appliedKeys, startFrame, endFrame, keyCount}"#,
+            params: r#"{cameraId?:u64, startFrame:u32, endFrame:u32, replaceRange?:bool, keys:[{frame:u32, x?:f32, y?:f32, zoom?:f32, rotation?:f32, interp?, interpX?, interpY?, interpZoom?, interpRot?, breakdown?:bool}], impactShake?:{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}, impactShakes?:[{startFrame:u32, durationFrames:u32, intensity:f32, decay:f32, seed?:u64}], enableCamera?:bool, enableMultiplane?:bool, dof?:{enabled?:bool, focusZ?:f32, focusBand?:f32, aperture?:f32, maxBlurRadius?:f32}, haze?:{enabled?:bool, startZ?:f32, endZ?:f32, density?:f32, colorRgb?:[f32;3]}, depthKeys?:[{frame:u32, camZ?:f32, focusZ?:f32, interp?, interpCamZ?, interpFocusZ?}]} → {cameraId, appliedKeys, startFrame, endFrame, keyCount, depthKeyCount}"#,
             enabled: has_timeline,
             journal: true,
             run: apply_preset,
@@ -2942,6 +3593,46 @@ pub fn specs() -> Vec<CommandSpec> {
             run: follow_layer,
         },
         CommandSpec {
+            id: "animation.camera.setMultiplane",
+            label: "Configure 2.5D Multiplane Camera",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, enabled?:bool, focalLengthMm?:12..200, nearClip?:1..5000, camZ?:-50000..50000, dof?:{enabled?:bool, focusZ?:f32, focusBand?:f32, aperture?:0..100, maxBlurRadius?:0..64}, haze?:{enabled?:bool, startZ?:f32, endZ?:f32, density?:0..1, colorRgb?:[f32;3]}} → {cameraId, multiplane}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: set_multiplane,
+        },
+        CommandSpec {
+            id: "animation.camera.setDepthKey",
+            label: "Set Camera Depth Keyframe",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frame?:current, camZ?:-50000..50000, focusZ?:-50000..50000, interp?, interpCamZ?, interpFocusZ?, clearChannelInterps?:bool} → {cameraId, frame, camZ, focusZ, depthKeyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: set_depth_key,
+        },
+        CommandSpec {
+            id: "animation.camera.deleteDepthKeys",
+            label: "Delete Camera Depth Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frames:[u32]} → {cameraId, deleted, depthKeyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: delete_depth_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.editDepthKeys",
+            label: "Edit Camera Depth Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, edits:[{origFrame:u32, newFrame?:u32, camZ?:f32, focusZ?:f32, interp?, interpCamZ?, interpFocusZ?, clearChannelInterps?:bool}]} → {cameraId, edited, frames, depthKeyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: edit_depth_keys,
+        },
+        CommandSpec {
             id: "layer.setIgnoreCamera",
             label: "Pin Layer to Screen (Ignore Camera)",
             menu: &[],
@@ -2950,6 +3641,26 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_layer_target,
             journal: true,
             run: set_ignore_camera,
+        },
+        CommandSpec {
+            id: "layer.setDepth",
+            label: "Set Layer Z Depth",
+            menu: &[],
+            shortcut: None,
+            params: r#"{layer?:id, zDepth?:-50000..50000, maintainSize?:bool} → {count, zDepth, maintainSize}"#,
+            enabled: has_layer_target,
+            journal: true,
+            run: set_layer_depth,
+        },
+        CommandSpec {
+            id: "layer.distributeZ",
+            label: "Distribute Layer Z Depth",
+            menu: &[],
+            shortcut: None,
+            params: r#"{layers?:[u64], startZ:-50000..50000, endZ:-50000..50000, maintainSize?:bool} → {count, startZ, endZ}"#,
+            enabled: has_layer_target,
+            journal: true,
+            run: distribute_layer_z,
         },
     ]
 }
@@ -3794,5 +4505,243 @@ mod tests {
         ] {
             assert!(s.execute("animation.camera.followLayer", bad.clone()).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn test_multiplane_settings_and_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 20, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.camera.setMultiplane",
+                json!({
+                    "enabled": true,
+                    "focalLengthMm": 35.0,
+                    "nearClip": 120.0,
+                    "camZ": 250.0,
+                    "dof": { "enabled": true, "focusZ": 180.0, "focusBand": 40.0, "aperture": 60.0, "maxBlurRadius": 32.0 },
+                    "haze": { "enabled": true, "startZ": 200.0, "endZ": 1500.0, "density": 0.5, "colorRgb": [0.7, 0.8, 0.9] }
+                }),
+            )
+            .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        assert_eq!(res["multiplane"]["enabled"], true);
+
+        let info = s.execute("animation.camera.info", json!({"frame": 0})).unwrap();
+        assert_eq!(info["multiplane"]["enabled"], true);
+        assert!((info["multiplane"]["focalLengthMm"].as_f64().unwrap() - 35.0).abs() < 1e-4);
+        assert!((info["multiplane"]["nearClip"].as_f64().unwrap() - 120.0).abs() < 1e-4);
+        assert!((info["depthPose"]["camZ"].as_f64().unwrap() - 250.0).abs() < 1e-4);
+        assert!((info["depthPose"]["focusZ"].as_f64().unwrap() - 180.0).abs() < 1e-4);
+        assert_eq!(info["multiplane"]["dof"]["enabled"], true);
+        assert_eq!(info["multiplane"]["haze"]["enabled"], true);
+        assert_eq!(info["hasDepthKey"], false);
+        assert_eq!(info["depthKeyCount"], 0);
+
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        let undone = s.execute("animation.camera.info", json!({"frame": 0})).unwrap();
+        assert_eq!(undone["multiplane"]["enabled"], false);
+        assert_eq!(undone["multiplane"]["dof"]["enabled"], false);
+        assert_eq!(undone["multiplane"]["haze"]["enabled"], false);
+        assert!((undone["depthPose"]["camZ"].as_f64().unwrap()).abs() < 1e-4);
+
+        for bad in [
+            json!("not-an-object"),
+            json!({"focalLengthMm": 5.0}),
+            json!({"focalLengthMm": 500.0}),
+            json!({"nearClip": 0.0}),
+            json!({"nearClip": 9999.0}),
+            json!({"camZ": 99999.0}),
+            json!({"dof": "bad"}),
+            json!({"dof": {"aperture": 150.0}}),
+            json!({"dof": {"maxBlurRadius": 99.0}}),
+            json!({"dof": {"focusBand": -1.0}}),
+            json!({"haze": {"density": 1.5}}),
+            json!({"haze": {"colorRgb": [0.5, 0.5]}}),
+            json!({"haze": {"colorRgb": [0.5, 1.5, 0.5]}}),
+        ] {
+            assert!(s.execute("animation.camera.setMultiplane", bad.clone()).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn test_depth_keys_crud_locks_and_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setMultiplane", json!({"enabled": true})).unwrap();
+
+        let k0 = s
+            .execute(
+                "animation.camera.setDepthKey",
+                json!({"frame": 0, "camZ": 0.0, "focusZ": 100.0, "interp": "linear", "interpCamZ": "easeIn"}),
+            )
+            .unwrap();
+        assert_eq!(k0["depthKeyCount"], 1);
+        s.execute("animation.camera.setDepthKey", json!({"frame": 10, "camZ": 400.0, "focusZ": 500.0})).unwrap();
+
+        let info5 = s.execute("animation.camera.info", json!({"frame": 5})).unwrap();
+        assert_eq!(info5["depthKeyCount"], 2);
+        assert_eq!(info5["hasDepthKey"], false);
+        assert!((info5["depthPose"]["focusZ"].as_f64().unwrap() - 300.0).abs() < 1e-3);
+
+        let locks_res = s.execute("animation.camera.setLocks", json!({"lockCamZ": true, "lockFocusZ": false})).unwrap();
+        assert_eq!(locks_res["locks"]["camZ"], true);
+        assert_eq!(locks_res["locks"]["focusZ"], false);
+
+        s.execute("animation.camera.setDepthKey", json!({"frame": 10, "camZ": 999.0, "focusZ": 700.0})).unwrap();
+        let info10 = s.execute("animation.camera.info", json!({"frame": 10})).unwrap();
+        assert_eq!(info10["hasDepthKey"], true);
+        assert!((info10["depthPose"]["camZ"].as_f64().unwrap() - 400.0).abs() < 1e-3, "locked camZ must stay 400");
+        assert!((info10["depthPose"]["focusZ"].as_f64().unwrap() - 700.0).abs() < 1e-3, "unlocked focusZ updated");
+
+        s.execute("animation.camera.setLocks", json!({"lockCamZ": false, "lockFocusZ": true})).unwrap();
+        let past_before = s.active().unwrap().history.past_len();
+        let edited = s
+            .execute(
+                "animation.camera.editDepthKeys",
+                json!({
+                    "edits": [
+                        { "origFrame": 0, "newFrame": 2, "camZ": 50.0, "focusZ": -999.0, "clearChannelInterps": true },
+                        { "origFrame": 10, "newFrame": 14, "camZ": 600.0, "focusZ": -999.0 }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(edited["edited"], 2);
+        assert_eq!(edited["frames"], json!([2, 14]));
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        let info2 = s.execute("animation.camera.info", json!({"frame": 2})).unwrap();
+        assert!((info2["depthPose"]["camZ"].as_f64().unwrap() - 50.0).abs() < 1e-3);
+        assert!((info2["depthPose"]["focusZ"].as_f64().unwrap() - 100.0).abs() < 1e-3, "locked focusZ preserved");
+
+        assert!(s.undo());
+        let restored = s.execute("animation.camera.info", json!({"frame": 10})).unwrap();
+        assert_eq!(restored["hasDepthKey"], true);
+        assert!((restored["depthPose"]["camZ"].as_f64().unwrap() - 400.0).abs() < 1e-3);
+
+        let del_past = s.active().unwrap().history.past_len();
+        let del = s.execute("animation.camera.deleteDepthKeys", json!({"frames": [0, 10]})).unwrap();
+        assert_eq!(del["deleted"], 2);
+        assert_eq!(del["depthKeyCount"], 0);
+        assert_eq!(s.active().unwrap().history.past_len(), del_past + 1);
+        assert!(s.undo());
+        assert_eq!(s.execute("animation.camera.info", json!({})).unwrap()["depthKeyCount"], 2);
+    }
+
+    #[test]
+    fn test_layer_set_depth_distribute_z_and_damage() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 64})).unwrap();
+        let bg = s.active().unwrap().selected_layers()[0];
+        let l1 = photocraft_doc::LayerId(s.execute("layer.new.layer", json!({"name": "Mid"})).unwrap()["layer"].as_u64().unwrap());
+        let l2 = photocraft_doc::LayerId(s.execute("layer.new.layer", json!({"name": "Near"})).unwrap()["layer"].as_u64().unwrap());
+
+        let doc_before_z = s.active().unwrap().doc.clone();
+        let r1 = s.execute("layer.setDepth", json!({"layer": bg.0, "zDepth": 300.0})).unwrap();
+        assert_eq!(r1["count"], 1);
+        let doc_after_z = s.active().unwrap().doc.clone();
+        assert!((doc_after_z.layer(bg).unwrap().z_depth - 300.0).abs() < 1e-4);
+        let dmg_z = crate::layer_multi_cmds::step_damage(&doc_before_z, &doc_after_z);
+        assert!(dmg_z.is_none_or(|r| !r.is_empty()), "z_depth change must produce non-empty damage");
+
+        let r2 = s.execute("layer.setDepth", json!({"layer": bg.0, "maintainSize": false})).unwrap();
+        assert_eq!(r2["count"], 1);
+        let doc_after_ms = s.active().unwrap().doc.clone();
+        assert!(!doc_after_ms.layer(bg).unwrap().maintain_size);
+        let dmg_ms = crate::layer_multi_cmds::step_damage(&doc_after_z, &doc_after_ms);
+        assert!(dmg_ms.is_none_or(|r| !r.is_empty()), "maintain_size change must produce non-empty damage");
+
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        s.execute("layer.select", json!({"layer": l2.0, "mode": "add"})).unwrap();
+        let multi = s.execute("layer.setDepth", json!({"zDepth": -150.0, "maintainSize": false})).unwrap();
+        assert_eq!(multi["count"], 2);
+        assert!((s.active().unwrap().doc.layer(l1).unwrap().z_depth - (-150.0)).abs() < 1e-4);
+        assert!((s.active().unwrap().doc.layer(l2).unwrap().z_depth - (-150.0)).abs() < 1e-4);
+
+        let past_before = s.active().unwrap().history.past_len();
+        let dist = s
+            .execute(
+                "layer.distributeZ",
+                json!({"layers": [bg.0, l1.0, l2.0], "startZ": 400.0, "endZ": -200.0, "maintainSize": true}),
+            )
+            .unwrap();
+        assert_eq!(dist["count"], 3);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        let doc_dist = &s.active().unwrap().doc;
+        assert!((doc_dist.layer(bg).unwrap().z_depth - 400.0).abs() < 1e-4);
+        assert!((doc_dist.layer(l1).unwrap().z_depth - 100.0).abs() < 1e-4);
+        assert!((doc_dist.layer(l2).unwrap().z_depth - (-200.0)).abs() < 1e-4);
+        assert!(doc_dist.layer(bg).unwrap().maintain_size);
+
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        assert!((s.active().unwrap().doc.layer(bg).unwrap().z_depth - 300.0).abs() < 1e-4);
+        assert!((s.active().unwrap().doc.layer(l1).unwrap().z_depth - (-150.0)).abs() < 1e-4);
+
+        assert!(s.execute("layer.setDepth", json!({})).is_err());
+        assert!(s.execute("layer.setDepth", json!({"zDepth": 99999.0})).is_err());
+        assert!(s.execute("layer.distributeZ", json!({"layers": [bg.0], "startZ": 0.0, "endZ": 100.0})).is_err());
+    }
+
+    #[test]
+    fn test_apply_preset_with_25d_depth_keys_single_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setDepthKey", json!({"frame": 2, "camZ": -50.0, "focusZ": 0.0})).unwrap();
+        s.execute("animation.camera.setDepthKey", json!({"frame": 8, "camZ": 100.0, "focusZ": 20.0})).unwrap();
+
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.camera.applyPreset",
+                json!({
+                    "startFrame": 5,
+                    "endFrame": 15,
+                    "replaceRange": true,
+                    "keys": [
+                        { "frame": 5, "x": 0.0, "y": 0.0, "zoom": 1.0 },
+                        { "frame": 15, "x": 80.0, "y": -20.0, "zoom": 1.5 }
+                    ],
+                    "enableMultiplane": true,
+                    "dof": { "enabled": true, "focusZ": 120.0, "aperture": 45.0, "maxBlurRadius": 20.0 },
+                    "haze": { "enabled": true, "startZ": 150.0, "endZ": 900.0, "density": 0.4, "colorRgb": [0.8, 0.85, 0.95] },
+                    "depthKeys": [
+                        { "frame": 5, "camZ": 0.0, "focusZ": 120.0, "interp": "easeInOut" },
+                        { "frame": 15, "camZ": 300.0, "focusZ": 240.0, "interp": "linear" }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        assert_eq!(res["appliedKeys"], 2);
+        assert_eq!(res["depthKeyCount"], 3);
+
+        let info15 = s.execute("animation.camera.info", json!({"frame": 15})).unwrap();
+        assert_eq!(info15["multiplane"]["enabled"], true);
+        assert_eq!(info15["multiplane"]["dof"]["enabled"], true);
+        assert_eq!(info15["multiplane"]["haze"]["enabled"], true);
+        assert!((info15["pose"]["x"].as_f64().unwrap() - 80.0).abs() < 1e-3);
+        assert!((info15["depthPose"]["camZ"].as_f64().unwrap() - 300.0).abs() < 1e-3);
+        assert!((info15["depthPose"]["focusZ"].as_f64().unwrap() - 240.0).abs() < 1e-3);
+
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        let undone = s.execute("animation.camera.info", json!({"frame": 8})).unwrap();
+        assert_eq!(undone["keyCount"], 1);
+        assert_eq!(undone["multiplane"]["enabled"], false);
+        assert_eq!(undone["multiplane"]["dof"]["enabled"], false);
+        assert_eq!(undone["multiplane"]["haze"]["enabled"], false);
+        assert_eq!(undone["depthKeyCount"], 2);
+        assert_eq!(undone["hasDepthKey"], true);
+        assert!((undone["depthPose"]["camZ"].as_f64().unwrap() - 100.0).abs() < 1e-3);
     }
 }

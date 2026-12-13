@@ -170,6 +170,8 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         advanced,
         video: _,
         ignore_camera,
+        z_depth,
+        maintain_size,
         xmp: _,
     } = a;
     *id == b.id
@@ -179,6 +181,8 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         && *fill_opacity == b.fill_opacity
         && *clipped == b.clipped
         && *ignore_camera == b.ignore_camera
+        && z_depth.to_bits() == b.z_depth.to_bits()
+        && *maintain_size == b.maintain_size
         && *vector_mask == b.vector_mask
         && *frame == b.frame
         && *effects == b.effects
