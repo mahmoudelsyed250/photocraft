@@ -877,6 +877,9 @@ pub struct TimelineUi {
     /// Unkeyed live preview pose when `camera_auto_key` is false `(camera_id, frame, pose)`.
     #[serde(default, skip)]
     pub camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
+    /// Unkeyed live 2.5D depth preview `(camera_id, frame, depth_pose)`.
+    #[serde(default, skip)]
+    pub camera_depth_free_preview: Option<(u64, usize, photocraft_doc::CameraDepthPose)>,
     /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
     #[serde(default, skip)]
     pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
@@ -1085,6 +1088,7 @@ impl Default for TimelineUi {
             camera_pivot_doc: None,
             camera_drag: None,
             camera_free_preview: None,
+            camera_depth_free_preview: None,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
             camera_preview_cache: None,
@@ -2028,6 +2032,8 @@ struct CameraModeFlags {
     fit_camera_to_view: bool,
     set_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     discard_free_preview: bool,
+    set_depth_free_preview: Option<(u64, usize, photocraft_doc::CameraDepthPose)>,
+    discard_depth_free_preview: bool,
     set_ghost_frames: Option<bool>,
     set_drag_to_frame: Option<bool>,
     set_pip_monitor: Option<bool>,
@@ -2042,6 +2048,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_edit_on_canvas = false;
             app.ui.timeline.camera_drag = None;
             app.ui.timeline.camera_free_preview = None;
+            app.ui.timeline.camera_depth_free_preview = None;
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
             app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
@@ -2058,6 +2065,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
         } else {
             app.ui.timeline.camera_drag = None;
             app.ui.timeline.camera_free_preview = None;
+            app.ui.timeline.camera_depth_free_preview = None;
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
         }
@@ -2092,6 +2100,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
         app.ui.timeline.camera_auto_key = ak;
         if ak {
             app.ui.timeline.camera_free_preview = None;
+            app.ui.timeline.camera_depth_free_preview = None;
         }
     }
     if flags.reset_pivot {
@@ -2105,6 +2114,12 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
     }
     if flags.discard_free_preview {
         app.ui.timeline.camera_free_preview = None;
+    }
+    if let Some(dfp) = flags.set_depth_free_preview {
+        app.ui.timeline.camera_depth_free_preview = Some(dfp);
+    }
+    if flags.discard_depth_free_preview {
+        app.ui.timeline.camera_depth_free_preview = None;
     }
 }
 
@@ -2139,6 +2154,8 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
             fit_camera_to_view: res.fit_camera_to_view,
             set_free_preview: res.set_free_preview,
             discard_free_preview: res.discard_free_preview,
+            set_depth_free_preview: res.set_depth_free_preview,
+            discard_depth_free_preview: res.discard_depth_free_preview,
             set_ghost_frames: res.set_ghost_frames,
             set_drag_to_frame: res.set_drag_to_frame,
             set_pip_monitor: res.set_pip_monitor,
@@ -2220,6 +2237,7 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut sync_reenabled = false;
     let cam_state_auto_key = app.ui.timeline.camera_auto_key;
     let cam_state_free_preview = app.ui.timeline.camera_free_preview;
+    let cam_state_depth_free_preview = app.ui.timeline.camera_depth_free_preview;
     let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
 
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
@@ -2249,6 +2267,7 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             settings_id: camera_settings_id(),
             auto_key: cam_state_auto_key,
             free_preview: cam_state_free_preview,
+            depth_free_preview: cam_state_depth_free_preview,
             locks_by_cam: &locks_by_cam,
             sync_zoom_scroll: &mut sync_zoom_scroll,
             zoom_scroll_changed: &mut zoom_scroll_changed,
@@ -2874,6 +2893,8 @@ pub(crate) struct StripActions {
     pub(crate) set_camera_auto_key: Option<bool>,
     pub(crate) set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     pub(crate) discard_camera_free_preview: bool,
+    pub(crate) set_camera_depth_free_preview: Option<(u64, usize, photocraft_doc::CameraDepthPose)>,
+    pub(crate) discard_camera_depth_free_preview: bool,
     pub(crate) camera_fit_range: Option<(usize, usize)>,
     pub(crate) camera_save_clip_preset: Option<(u32, u32, String)>,
     pub(crate) open_playblast_selected: Option<(usize, usize)>,
@@ -2893,6 +2914,12 @@ impl StripActions {
         }
         if c.discard_free_preview {
             self.discard_camera_free_preview = true;
+        }
+        if c.set_depth_free_preview.is_some() {
+            self.set_camera_depth_free_preview = c.set_depth_free_preview;
+        }
+        if c.discard_depth_free_preview {
+            self.discard_camera_depth_free_preview = true;
         }
         if c.fit_frame_range.is_some() {
             self.camera_fit_range = c.fit_frame_range;
@@ -4387,6 +4414,8 @@ struct TimelineFrameCollect {
     fit_camera_to_view: bool,
     set_camera_free_preview: Option<(u64, usize, photocraft_doc::CameraPose)>,
     discard_camera_free_preview: bool,
+    set_camera_depth_free_preview: Option<(u64, usize, photocraft_doc::CameraDepthPose)>,
+    discard_camera_depth_free_preview: bool,
     set_camera_ghost_frames: Option<bool>,
     set_camera_drag_to_frame: Option<bool>,
     set_camera_pip_monitor: Option<bool>,
@@ -4489,6 +4518,12 @@ impl TimelineFrameCollect {
         }
         if c.discard_free_preview {
             self.discard_camera_free_preview = true;
+        }
+        if c.set_depth_free_preview.is_some() {
+            self.set_camera_depth_free_preview = c.set_depth_free_preview;
+        }
+        if c.discard_depth_free_preview {
+            self.discard_camera_depth_free_preview = true;
         }
         if c.set_ghost_frames.is_some() {
             self.set_camera_ghost_frames = c.set_ghost_frames;
@@ -5566,6 +5601,8 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
     collected.set_camera_auto_key = collected.set_camera_auto_key.or(strip_out.set_camera_auto_key);
     collected.set_camera_free_preview = collected.set_camera_free_preview.or(strip_out.set_camera_free_preview);
     collected.discard_camera_free_preview |= strip_out.discard_camera_free_preview;
+    collected.set_camera_depth_free_preview = collected.set_camera_depth_free_preview.or(strip_out.set_camera_depth_free_preview);
+    collected.discard_camera_depth_free_preview |= strip_out.discard_camera_depth_free_preview;
     collected.camera_fit_range = collected.camera_fit_range.or(strip_out.camera_fit_range);
     collected.camera_save_clip_preset = collected.camera_save_clip_preset.take().or(strip_out.camera_save_clip_preset.take());
     collected.open_playblast_selected = collected.open_playblast_selected.or(strip_out.open_playblast_selected);
@@ -5989,6 +6026,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_edit_on_canvas = false;
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6005,6 +6043,8 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
             fit_camera_to_view: c.fit_camera_to_view,
             set_free_preview: c.set_camera_free_preview,
             discard_free_preview: c.discard_camera_free_preview,
+            set_depth_free_preview: c.set_camera_depth_free_preview,
+            discard_depth_free_preview: c.discard_camera_depth_free_preview,
             set_ghost_frames: c.set_camera_ghost_frames,
             set_drag_to_frame: c.set_camera_drag_to_frame,
             set_pip_monitor: c.set_camera_pip_monitor,
@@ -6088,6 +6128,7 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_edit_on_canvas = false;
     tl_ui.camera_drag = None;
     tl_ui.camera_free_preview = None;
+    tl_ui.camera_depth_free_preview = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
     tl_ui.camera_pip_drag = None;
@@ -6123,6 +6164,17 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
     }
     if cmd == "animation.camera.setKey" {
         app.ui.timeline.camera_free_preview = None;
+        return;
+    }
+    if matches!(
+        cmd,
+        "animation.camera.setDepthKey"
+            | "animation.camera.editDepthKeys"
+            | "animation.camera.deleteDepthKeys"
+            | "animation.camera.setMultiplane"
+            | "animation.camera.setDof"
+    ) {
+        app.ui.timeline.camera_depth_free_preview = None;
         return;
     }
     if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
@@ -6306,6 +6358,12 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
             {
                 app.ui.timeline.camera_free_preview = None;
             }
+            if let Some((_, dfp_frame, _)) = app.ui.timeline.camera_depth_free_preview
+                && let Some(t) = st.doc.timeline.as_ref()
+                && t.current != dfp_frame
+            {
+                app.ui.timeline.camera_depth_free_preview = None;
+            }
             (Some(st.doc.clone()), st.active_layer)
         }
         None => (None, None),
@@ -6455,6 +6513,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_drag = None;
     tl_ui.camera_key_drag = None;
     tl_ui.camera_free_preview = None;
+    tl_ui.camera_depth_free_preview = None;
     tl_ui.camera_drag_to_frame = false;
     tl_ui.camera_frame_box_drag = None;
     crate::canvas::camera_overlay::cancel_pip_drag(tl_ui);

@@ -9,7 +9,7 @@ use photocraft_doc::{CameraInterp, CameraPose, CameraSafeGuides, CameraTrack, Do
 use photocraft_engine::CameraChannelLocks;
 use serde_json::json;
 
-use super::camera_overlay::{active_camera_for_edit, active_camera_for_preview, effective_edit_pose};
+use super::camera_overlay::{active_camera_for_edit, active_camera_for_preview, effective_depth_pose, effective_edit_pose};
 use crate::PhotocraftApp;
 use crate::canvas::ViewXform;
 use crate::theme::Tokens;
@@ -28,6 +28,7 @@ pub(crate) enum CameraGizmoHandle {
     MotionPathKey(u32),
     OuterRotate,
     MoveBody,
+    DollyZ,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,8 +38,11 @@ pub(crate) struct CameraDragSnapshot {
     pub handle: CameraGizmoHandle,
     pub start_pose: CameraPose,
     pub current_pose: CameraPose,
+    pub start_depth_pose: photocraft_doc::CameraDepthPose,
+    pub current_depth_pose: photocraft_doc::CameraDepthPose,
     pub start_pivot_doc: [f64; 2],
     pub start_pointer_doc: [f64; 2],
+    pub start_pointer_scr: Pos2,
     pub moved: bool,
 }
 
@@ -406,6 +410,7 @@ fn paint_camera_edit_banner(
         app.ui.timeline.camera_edit_on_canvas = false;
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
     }
@@ -760,8 +765,22 @@ fn paint_viewfinder_quad(
     }
 }
 
+fn cam_badge_rect(anchor: Pos2) -> Rect {
+    Rect::from_min_size(anchor + vec2(4.0, 4.0), vec2(74.0, 15.0))
+}
+
+fn dolly_z_pill_rect(anchor: Pos2) -> Rect {
+    Rect::from_min_size(anchor + vec2(82.0, 4.0), vec2(66.0, 15.0))
+}
+
+fn compute_dolly_z_drag(start_z: f32, start_scr: Pos2, cur_scr: Pos2, shift: bool) -> f32 {
+    let delta_px = (cur_scr.x - start_scr.x) - (cur_scr.y - start_scr.y);
+    let scale = if shift { 0.25 } else { 2.0 };
+    photocraft_doc::camera::clamp_depth_z(start_z + delta_px * scale)
+}
+
 fn paint_viewfinder_cam_badge(painter: &egui::Painter, anchor: Pos2, zoom: f32, stroke_col: Color32, t: &Tokens) {
-    let badge = Rect::from_min_size(anchor + vec2(4.0, 4.0), vec2(74.0, 15.0));
+    let badge = cam_badge_rect(anchor);
     painter.rect_filled(badge, CornerRadius::from(3.0), t.card);
     painter.rect_stroke(badge, CornerRadius::from(3.0), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
     painter.text(
@@ -770,6 +789,34 @@ fn paint_viewfinder_cam_badge(painter: &egui::Painter, anchor: Pos2, zoom: f32, 
         format!("CAM {:.2}x", zoom),
         egui::FontId::monospace(9.0),
         t.accent_text,
+    );
+}
+
+fn paint_viewfinder_dolly_z_pill(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    cam_z: f32,
+    highlighted: bool,
+    locked: bool,
+    stroke_col: Color32,
+    t: &Tokens,
+) {
+    let pill = dolly_z_pill_rect(anchor);
+    let (fill, stroke, text_col) = if locked {
+        (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
+    } else if highlighted {
+        (t.accent_soft, Stroke::new(1.2, t.accent), t.accent_text)
+    } else {
+        (t.card, Stroke::new(1.0, stroke_col), t.text)
+    };
+    painter.rect_filled(pill, CornerRadius::from(3.0), fill);
+    painter.rect_stroke(pill, CornerRadius::from(3.0), stroke, egui::StrokeKind::Inside);
+    painter.text(
+        pill.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("Z {:.0}", cam_z),
+        egui::FontId::monospace(9.0),
+        text_col,
     );
 }
 
@@ -815,6 +862,17 @@ pub(crate) fn paint_viewfinder_overlay(
             paint_quad_safe_guides(painter, pts, cam.safe_guides, t);
             paint_motion_path(app, painter, xf, doc, cam, tl.current, tl.fps, rect, edit_mode, t);
             paint_viewfinder_cam_badge(painter, pts[0], pose.zoom, stroke_col, t);
+            if cam.multiplane.enabled && edit_mode {
+                let depth_pose = effective_depth_pose(app, cam, tl.current);
+                let pill_hit = dolly_z_pill_rect(pts[0]).expand(3.0);
+                let hovered = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_hit.contains(p));
+                let dragging = app
+                    .ui
+                    .timeline
+                    .camera_drag
+                    .is_some_and(|d| d.handle == CameraGizmoHandle::DollyZ && d.camera_id == cam.id.0);
+                paint_viewfinder_dolly_z_pill(painter, pts[0], depth_pose.cam_z, hovered || dragging, locks.cam_z, stroke_col, t);
+            }
         }
 
         if edit_mode {
@@ -837,6 +895,7 @@ fn handle_is_locked(handle: CameraGizmoHandle, locks: CameraChannelLocks) -> boo
         CameraGizmoHandle::MoveBody | CameraGizmoHandle::MotionPathKey(_) => locks.x && locks.y,
         CameraGizmoHandle::CornerZoom(_) => locks.zoom,
         CameraGizmoHandle::OuterRotate => locks.rotation,
+        CameraGizmoHandle::DollyZ => locks.cam_z,
     }
 }
 
@@ -867,6 +926,7 @@ fn cursor_for_handle(handle: CameraGizmoHandle, locks: CameraChannelLocks, dragg
                 CursorIcon::Move
             }
         }
+        CameraGizmoHandle::DollyZ => CursorIcon::ResizeHorizontal,
     }
 }
 
@@ -957,12 +1017,25 @@ fn compute_drag_pose(
                 pose.y = ny;
             }
         }
+        CameraGizmoHandle::DollyZ => {}
     }
     (pose, None)
 }
 
 fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
     if snap.handle == CameraGizmoHandle::Pivot || !snap.moved {
+        return;
+    }
+    if snap.handle == CameraGizmoHandle::DollyZ {
+        let _ = app.run(
+            "animation.camera.setDepthKey",
+            json!({
+                "cameraId": snap.camera_id,
+                "frame": snap.frame,
+                "camZ": snap.current_depth_pose.cam_z,
+            }),
+        );
+        app.ui.timeline.camera_depth_free_preview = None;
         return;
     }
     let p = snap.current_pose;
@@ -1077,6 +1150,117 @@ fn handle_drag_to_frame_interaction(
     true
 }
 
+struct GizmoHitCtx<'a> {
+    doc: &'a Document,
+    cam: &'a CameraTrack,
+    cur: usize,
+    base_pose: CameraPose,
+    locks: CameraChannelLocks,
+    corners_scr: [Pos2; 4],
+    piv_doc: [f64; 2],
+    piv_scr: Pos2,
+}
+
+fn begin_camera_canvas_drag(
+    start_scr: Pos2,
+    xf: &ViewXform,
+    hctx: &GizmoHitCtx<'_>,
+) -> Option<CameraDragSnapshot> {
+    let start_depth = hctx.cam.multiplane.eval_depth_at(hctx.cur);
+    if hctx.cam.multiplane.enabled && dolly_z_pill_rect(hctx.corners_scr[0]).expand(3.0).contains(start_scr) {
+        if hctx.locks.cam_z {
+            return None;
+        }
+        return Some(CameraDragSnapshot {
+            camera_id: hctx.cam.id.0,
+            frame: hctx.cur,
+            handle: CameraGizmoHandle::DollyZ,
+            start_pose: hctx.base_pose,
+            current_pose: hctx.base_pose,
+            start_depth_pose: start_depth,
+            current_depth_pose: start_depth,
+            start_pivot_doc: hctx.piv_doc,
+            start_pointer_doc: xf.to_doc(start_scr),
+            start_pointer_scr: start_scr,
+            moved: false,
+        });
+    }
+    let gizmo_hit = hit_test_gizmo(start_scr, hctx.corners_scr, hctx.piv_scr);
+    let motion_hit = (!matches!(gizmo_hit, Some(CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))))
+        .then(|| hit_test_motion_path_key(start_scr, hctx.doc, hctx.cam, xf))
+        .flatten();
+    if let Some((kf, key_pose)) = motion_hit {
+        return Some(CameraDragSnapshot {
+            camera_id: hctx.cam.id.0,
+            frame: kf as usize,
+            handle: CameraGizmoHandle::MotionPathKey(kf),
+            start_pose: key_pose,
+            current_pose: key_pose,
+            start_depth_pose: start_depth,
+            current_depth_pose: start_depth,
+            start_pivot_doc: hctx.piv_doc,
+            start_pointer_doc: xf.to_doc(start_scr),
+            start_pointer_scr: start_scr,
+            moved: false,
+        });
+    }
+    gizmo_hit.map(|handle| CameraDragSnapshot {
+        camera_id: hctx.cam.id.0,
+        frame: hctx.cur,
+        handle,
+        start_pose: hctx.base_pose,
+        current_pose: hctx.base_pose,
+        start_depth_pose: start_depth,
+        current_depth_pose: start_depth,
+        start_pivot_doc: hctx.piv_doc,
+        start_pointer_doc: xf.to_doc(start_scr),
+        start_pointer_scr: start_scr,
+        moved: false,
+    })
+}
+
+fn update_camera_drag_step(
+    app: &mut PhotocraftApp,
+    snap: &mut CameraDragSnapshot,
+    doc: &Document,
+    cur_scr: Pos2,
+    xf: &ViewXform,
+    mods: Modifiers,
+    locks: CameraChannelLocks,
+) {
+    if snap.handle == CameraGizmoHandle::DollyZ {
+        if cur_scr.x.is_finite() && cur_scr.y.is_finite() {
+            snap.current_depth_pose.cam_z = compute_dolly_z_drag(snap.start_depth_pose.cam_z, snap.start_pointer_scr, cur_scr, mods.shift);
+            snap.moved = true;
+        }
+        return;
+    }
+    let cur_doc = xf.to_doc(cur_scr);
+    if cur_doc.iter().all(|v| v.is_finite()) {
+        let (next_pose, next_piv) = compute_drag_pose(snap, doc, cur_doc, mods, locks);
+        snap.current_pose = next_pose;
+        snap.moved = true;
+        if let Some(np) = next_piv {
+            app.ui.timeline.camera_pivot_doc = Some(np);
+        }
+    }
+}
+
+fn update_camera_hover_cursor(ctx: &egui::Context, p: Pos2, xf: &ViewXform, hctx: &GizmoHitCtx<'_>) {
+    if hctx.cam.multiplane.enabled && dolly_z_pill_rect(hctx.corners_scr[0]).expand(3.0).contains(p) {
+        ctx.set_cursor_icon(cursor_for_handle(CameraGizmoHandle::DollyZ, hctx.locks, false));
+        return;
+    }
+    let gizmo_hit = hit_test_gizmo(p, hctx.corners_scr, hctx.piv_scr);
+    if let Some(handle @ (CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))) = gizmo_hit {
+        ctx.set_cursor_icon(cursor_for_handle(handle, hctx.locks, false));
+    } else if let Some((kf, _)) = hit_test_motion_path_key(p, hctx.doc, hctx.cam, xf) {
+        ctx.set_cursor_icon(cursor_for_handle(CameraGizmoHandle::MotionPathKey(kf), hctx.locks, false));
+    } else if let Some(handle) = gizmo_hit {
+        ctx.set_cursor_icon(cursor_for_handle(handle, hctx.locks, false));
+    }
+}
+
 /// Captures pointer interaction on 2D Camera gizmos strictly when `Camera Edit Mode` is active.
 pub(crate) fn handle_camera_canvas_drag(
     app: &mut PhotocraftApp,
@@ -1111,11 +1295,11 @@ pub(crate) fn handle_camera_canvas_drag(
         let inp = DragFrameInput { doc: &doc, cur, cam: &cam, base_pose, locks };
         return handle_drag_to_frame_interaction(app, ctx, response, xf, &inp);
     }
-    let cam_id = cam.id.0;
 
     let corners_scr: [Pos2; 4] = base_pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
     let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(&doc, base_pose));
     let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
+    let hctx = GizmoHitCtx { doc: &doc, cam: &cam, cur, base_pose, locks, corners_scr, piv_doc, piv_scr };
 
     if response.double_clicked()
         && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
@@ -1123,6 +1307,13 @@ pub(crate) fn handle_camera_canvas_drag(
         && matches!(hit_test_gizmo(p, corners_scr, piv_scr), Some(CameraGizmoHandle::Pivot))
     {
         app.ui.timeline.camera_pivot_doc = None;
+        app.ui.timeline.camera_drag = None;
+        return true;
+    }
+
+    if app.ui.timeline.camera_drag.is_some_and(|d| d.handle == CameraGizmoHandle::DollyZ)
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         app.ui.timeline.camera_drag = None;
         return true;
     }
@@ -1137,48 +1328,14 @@ pub(crate) fn handle_camera_canvas_drag(
     if response.drag_started_by(PointerButton::Primary)
         && let Some(start_scr) = ctx.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
     {
-        let gizmo_hit = hit_test_gizmo(start_scr, corners_scr, piv_scr);
-        let motion_hit = (!matches!(gizmo_hit, Some(CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))))
-            .then(|| hit_test_motion_path_key(start_scr, &doc, &cam, xf))
-            .flatten();
-        if let Some((kf, key_pose)) = motion_hit {
-            app.ui.timeline.camera_drag = Some(CameraDragSnapshot {
-                camera_id: cam_id,
-                frame: kf as usize,
-                handle: CameraGizmoHandle::MotionPathKey(kf),
-                start_pose: key_pose,
-                current_pose: key_pose,
-                start_pivot_doc: piv_doc,
-                start_pointer_doc: xf.to_doc(start_scr),
-                moved: false,
-            });
-        } else if let Some(handle) = gizmo_hit {
-            app.ui.timeline.camera_drag = Some(CameraDragSnapshot {
-                camera_id: cam_id,
-                frame: cur,
-                handle,
-                start_pose: base_pose,
-                current_pose: base_pose,
-                start_pivot_doc: piv_doc,
-                start_pointer_doc: xf.to_doc(start_scr),
-                moved: false,
-            });
-        }
+        app.ui.timeline.camera_drag = begin_camera_canvas_drag(start_scr, xf, &hctx);
     }
 
     if response.dragged_by(PointerButton::Primary)
         && let Some(mut snap) = app.ui.timeline.camera_drag
     {
         if let Some(cur_scr) = response.interact_pointer_pos() {
-            let cur_doc = xf.to_doc(cur_scr);
-            if cur_doc.iter().all(|v| v.is_finite()) {
-                let (next_pose, next_piv) = compute_drag_pose(&snap, &doc, cur_doc, mods, locks);
-                snap.current_pose = next_pose;
-                snap.moved = true;
-                if let Some(np) = next_piv {
-                    app.ui.timeline.camera_pivot_doc = Some(np);
-                }
-            }
+            update_camera_drag_step(app, &mut snap, &doc, cur_scr, xf, mods, locks);
         }
         app.ui.timeline.camera_drag = Some(snap);
         ctx.set_cursor_icon(cursor_for_handle(snap.handle, locks, true));
@@ -1193,14 +1350,7 @@ pub(crate) fn handle_camera_canvas_drag(
     }
 
     if let Some(p) = response.hover_pos() {
-        let gizmo_hit = hit_test_gizmo(p, corners_scr, piv_scr);
-        if let Some(handle @ (CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))) = gizmo_hit {
-            ctx.set_cursor_icon(cursor_for_handle(handle, locks, false));
-        } else if let Some((kf, _)) = hit_test_motion_path_key(p, &doc, &cam, xf) {
-            ctx.set_cursor_icon(cursor_for_handle(CameraGizmoHandle::MotionPathKey(kf), locks, false));
-        } else if let Some(handle) = gizmo_hit {
-            ctx.set_cursor_icon(cursor_for_handle(handle, locks, false));
-        }
+        update_camera_hover_cursor(ctx, p, xf, &hctx);
     }
     true
 }
@@ -1311,5 +1461,37 @@ mod tests {
             assert!(chip.bottom() <= canvas.bottom() - 4.0);
             assert_eq!(chip.size(), chip_size);
         }
+    }
+
+    #[test]
+    fn dolly_z_pill_does_not_overlap_cam_badge() {
+        for anchor in [pos2(0.0, 0.0), pos2(120.0, 85.0), pos2(-40.0, 300.0)] {
+            let badge = cam_badge_rect(anchor);
+            let pill = dolly_z_pill_rect(anchor);
+            assert!(!badge.intersects(pill), "pill {pill:?} must not overlap badge {badge:?}");
+            assert!((pill.left() - badge.right() - 4.0).abs() < 1e-4);
+            assert!((pill.top() - badge.top()).abs() < 1e-4);
+            assert!((pill.height() - badge.height()).abs() < 1e-4);
+            assert_eq!(pill.size(), vec2(66.0, 15.0));
+        }
+    }
+
+    #[test]
+    fn dolly_z_drag_math_respects_shift_precision_and_max_depth_clamping() {
+        let start = pos2(200.0, 150.0);
+        // Right (+25px) -> +50.0 normal, +6.25 with Shift.
+        assert!((compute_dolly_z_drag(10.0, start, pos2(225.0, 150.0), false) - 60.0).abs() < 1e-4);
+        assert!((compute_dolly_z_drag(10.0, start, pos2(225.0, 150.0), true) - 16.25).abs() < 1e-4);
+        // Up (-20px Y) -> positive Z (+40.0 normal, +5.0 Shift).
+        assert!((compute_dolly_z_drag(0.0, start, pos2(200.0, 130.0), false) - 40.0).abs() < 1e-4);
+        assert!((compute_dolly_z_drag(0.0, start, pos2(200.0, 130.0), true) - 5.0).abs() < 1e-4);
+        // Left (-15px) & Down (+10px Y) -> negative Z (-50.0 normal, -6.25 Shift).
+        assert!((compute_dolly_z_drag(0.0, start, pos2(185.0, 160.0), false) + 50.0).abs() < 1e-4);
+        assert!((compute_dolly_z_drag(0.0, start, pos2(185.0, 160.0), true) + 6.25).abs() < 1e-4);
+        // Clamping at +/- MAX_DEPTH_Z and non-finite safety.
+        let max_z = photocraft_doc::camera::MAX_DEPTH_Z;
+        assert_eq!(compute_dolly_z_drag(max_z - 10.0, start, pos2(start.x + 500.0, start.y), false), max_z);
+        assert_eq!(compute_dolly_z_drag(-max_z + 10.0, start, pos2(start.x - 500.0, start.y), false), -max_z);
+        assert_eq!(compute_dolly_z_drag(0.0, start, pos2(f32::NAN, start.y), false), 0.0);
     }
 }

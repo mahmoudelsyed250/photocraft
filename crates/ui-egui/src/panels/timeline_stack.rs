@@ -2300,6 +2300,7 @@ fn render_stack_cam_graph_body(
         settings_id: egui::Id::unique("tl-stack-cam-settings-unused"),
         auto_key: ctx.app.ui.timeline.camera_auto_key,
         free_preview: ctx.app.ui.timeline.camera_free_preview,
+        depth_free_preview: ctx.app.ui.timeline.camera_depth_free_preview,
         locks_by_cam: &locks_by_cam,
         sync_zoom_scroll: &mut sync_zoom_scroll,
         zoom_scroll_changed: &mut graph_nav_changed,

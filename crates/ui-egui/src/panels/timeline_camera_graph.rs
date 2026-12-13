@@ -8,8 +8,8 @@
 use std::collections::BTreeSet;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
-use photocraft_doc::camera::{MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MIN_CAMERA_ZOOM};
-use photocraft_doc::{CameraInterp, CameraKey, CameraPose, CameraTrack, Document, Timeline};
+use photocraft_doc::camera::{MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_DEPTH_Z, MIN_CAMERA_ZOOM};
+use photocraft_doc::{CameraDepthKey, CameraDepthPose, CameraInterp, CameraKey, CameraPose, CameraTrack, Document, Timeline};
 use photocraft_engine::CameraChannelLocks;
 use serde_json::{Value, json};
 
@@ -34,10 +34,18 @@ pub(crate) enum GraphChannel {
     Y = 1,
     Zoom = 2,
     Rotation = 3,
+    CamZ = 4,
+    FocusZ = 5,
 }
 
 impl GraphChannel {
-    pub const ALL: [Self; 4] = [Self::X, Self::Y, Self::Zoom, Self::Rotation];
+    pub const ALL: [Self; 6] = [Self::X, Self::Y, Self::Zoom, Self::Rotation, Self::CamZ, Self::FocusZ];
+    pub const TWO_D: [Self; 4] = [Self::X, Self::Y, Self::Zoom, Self::Rotation];
+    pub const DEPTH: [Self; 2] = [Self::CamZ, Self::FocusZ];
+
+    pub fn is_depth(self) -> bool {
+        matches!(self, Self::CamZ | Self::FocusZ)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -45,6 +53,8 @@ impl GraphChannel {
             Self::Y => "Y",
             Self::Zoom => "Zoom",
             Self::Rotation => "Rot",
+            Self::CamZ => "Cam Z",
+            Self::FocusZ => "Focus Z",
         }
     }
 
@@ -54,6 +64,8 @@ impl GraphChannel {
             Self::Y => "Translate Y",
             Self::Zoom => "Zoom",
             Self::Rotation => "Rotate",
+            Self::CamZ => "Camera Z",
+            Self::FocusZ => "Focus Z",
         }
     }
 
@@ -62,6 +74,7 @@ impl GraphChannel {
             Self::X | Self::Y => "px",
             Self::Zoom => "x",
             Self::Rotation => "deg",
+            Self::CamZ | Self::FocusZ => "z",
         }
     }
 
@@ -71,6 +84,8 @@ impl GraphChannel {
             Self::Y => Color32::from_rgb(86, 200, 120),
             Self::Zoom => Color32::from_rgb(88, 166, 255),
             Self::Rotation => Color32::from_rgb(236, 178, 72),
+            Self::CamZ => Color32::from_rgb(78, 205, 196),
+            Self::FocusZ => Color32::from_rgb(186, 132, 245),
         }
     }
 
@@ -80,6 +95,8 @@ impl GraphChannel {
             Self::Y => "y",
             Self::Zoom => "zoom",
             Self::Rotation => "rotation",
+            Self::CamZ => "camZ",
+            Self::FocusZ => "focusZ",
         }
     }
 
@@ -89,6 +106,8 @@ impl GraphChannel {
             Self::Y => "interpY",
             Self::Zoom => "interpZoom",
             Self::Rotation => "interpRot",
+            Self::CamZ => "interpCamZ",
+            Self::FocusZ => "interpFocusZ",
         }
     }
 
@@ -98,6 +117,8 @@ impl GraphChannel {
             Self::Y => "lockY",
             Self::Zoom => "lockZoom",
             Self::Rotation => "lockRot",
+            Self::CamZ => "lockCamZ",
+            Self::FocusZ => "lockFocusZ",
         }
     }
 
@@ -107,6 +128,8 @@ impl GraphChannel {
             Self::Y => locks.y,
             Self::Zoom => locks.zoom,
             Self::Rotation => locks.rotation,
+            Self::CamZ => locks.cam_z,
+            Self::FocusZ => locks.focus_z,
         }
     }
 
@@ -116,6 +139,15 @@ impl GraphChannel {
             Self::Y => k.y,
             Self::Zoom => k.zoom,
             Self::Rotation => k.rotation,
+            Self::CamZ | Self::FocusZ => 0.0,
+        }
+    }
+
+    pub fn depth_key_val(self, k: &CameraDepthKey) -> f32 {
+        match self {
+            Self::CamZ => k.cam_z,
+            Self::FocusZ => k.focus_z,
+            _ => 0.0,
         }
     }
 
@@ -127,6 +159,7 @@ impl GraphChannel {
             Self::X | Self::Y => v.clamp(-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
             Self::Zoom => v.clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
             Self::Rotation => v.clamp(-MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+            Self::CamZ | Self::FocusZ => v.clamp(-MAX_DEPTH_Z, MAX_DEPTH_Z),
         }
     }
 
@@ -136,6 +169,15 @@ impl GraphChannel {
             Self::Y => k.effective_interp_y(),
             Self::Zoom => k.effective_interp_zoom(),
             Self::Rotation => k.effective_interp_rot(),
+            Self::CamZ | Self::FocusZ => CameraInterp::Linear,
+        }
+    }
+
+    pub fn depth_key_interp(self, k: &CameraDepthKey) -> CameraInterp {
+        match self {
+            Self::CamZ => k.effective_interp_cam_z(),
+            Self::FocusZ => k.effective_interp_focus_z(),
+            _ => CameraInterp::Linear,
         }
     }
 
@@ -144,6 +186,7 @@ impl GraphChannel {
             Self::X | Self::Y => 60.0,
             Self::Zoom => 0.5,
             Self::Rotation => 15.0,
+            Self::CamZ | Self::FocusZ => 300.0,
         }
     }
 
@@ -203,7 +246,7 @@ pub(crate) struct BezierHandleDrag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CameraGraphState {
-    pub visible: [bool; 4],
+    pub visible: [bool; 6],
     pub active_channel: GraphChannel,
     pub outliner_anchor_channel: Option<GraphChannel>,
     pub collapsed_cameras: BTreeSet<u64>,
@@ -225,7 +268,7 @@ pub(crate) struct CameraGraphState {
 impl Default for CameraGraphState {
     fn default() -> Self {
         Self {
-            visible: [true; 4],
+            visible: [true; 6],
             active_channel: GraphChannel::X,
             outliner_anchor_channel: Some(GraphChannel::X),
             collapsed_cameras: BTreeSet::new(),
@@ -261,6 +304,7 @@ pub(crate) struct CameraGraphParams<'a> {
     pub settings_id: egui::Id,
     pub auto_key: bool,
     pub free_preview: Option<(u64, usize, CameraPose)>,
+    pub depth_free_preview: Option<(u64, usize, CameraDepthPose)>,
     pub locks_by_cam: &'a [(u64, CameraChannelLocks)],
     pub sync_zoom_scroll: &'a mut bool,
     pub zoom_scroll_changed: &'a mut bool,
@@ -314,23 +358,65 @@ impl ChannelScale {
     }
 }
 
-fn channel_scale(ch: GraphChannel, keys: &[CameraKey], selection: &TimelineSelection, graph: &CameraGraphState, rect: Rect) -> ChannelScale {
+#[derive(Clone, Copy)]
+struct ChannelPoint {
+    frame: u32,
+    val: f32,
+    interp: CameraInterp,
+    breakdown: bool,
+}
+
+fn channel_points_from_keys(keys: &[CameraKey], ch: GraphChannel) -> Vec<ChannelPoint> {
+    keys.iter()
+        .map(|k| ChannelPoint {
+            frame: k.frame,
+            val: ch.key_val(k),
+            interp: ch.key_interp(k),
+            breakdown: k.breakdown,
+        })
+        .collect()
+}
+
+fn channel_points_from_depth_keys(keys: &[CameraDepthKey], ch: GraphChannel) -> Vec<ChannelPoint> {
+    keys.iter()
+        .map(|k| ChannelPoint {
+            frame: k.frame as u32,
+            val: ch.depth_key_val(k),
+            interp: ch.depth_key_interp(k),
+            breakdown: false,
+        })
+        .collect()
+}
+
+fn channel_points_for_cam(keys_2d: &[CameraKey], keys_depth: &[CameraDepthKey], ch: GraphChannel) -> Vec<ChannelPoint> {
+    if ch.is_depth() {
+        channel_points_from_depth_keys(keys_depth, ch)
+    } else {
+        channel_points_from_keys(keys_2d, ch)
+    }
+}
+
+fn channel_scale_points(
+    ch: GraphChannel,
+    pts: &[ChannelPoint],
+    selection: &TimelineSelection,
+    graph: &CameraGraphState,
+    rect: Rect,
+) -> ChannelScale {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     let sel = selection.camera_frames();
-    for k in keys {
-        if graph.y_frame_selected && let Some(s) = sel && !s.contains(&(k.frame as usize)) {
+    for pt in pts {
+        if graph.y_frame_selected && let Some(s) = sel && !s.contains(&(pt.frame as usize)) {
             continue;
         }
-        let v = ch.key_val(k);
-        lo = lo.min(v);
-        hi = hi.max(v);
+        lo = lo.min(pt.val);
+        hi = hi.max(pt.val);
     }
     if !lo.is_finite() || !hi.is_finite() {
-        for k in keys {
-            let v = ch.key_val(k);
-            lo = lo.min(v);
-            hi = hi.max(v);
+        for pt in pts {
+            lo = lo.min(pt.val);
+            hi = hi.max(pt.val);
         }
     }
     let (base_lo, base_hi) = if !lo.is_finite() || !hi.is_finite() {
@@ -361,21 +447,19 @@ fn canonical_bezier_cps(interp: CameraInterp) -> Option<([f32; 2], [f32; 2])> {
     }
 }
 
-fn interp_space_val(ch: GraphChannel, k: &CameraKey) -> f64 {
+fn interp_space_val(ch: GraphChannel, val: f32) -> f64 {
     match ch {
-        GraphChannel::Zoom => f64::from(k.zoom.max(MIN_CAMERA_ZOOM)).ln(),
-        _ => f64::from(ch.key_val(k)),
+        GraphChannel::Zoom => f64::from(val.max(MIN_CAMERA_ZOOM)).ln(),
+        _ => f64::from(val),
     }
 }
 
-/// Computes Maya-style Auto tangent Bezier control points for segment `seg_idx` (`keys[seg_idx] -> keys[seg_idx + 1]`).
-/// Flattens slopes at endpoints, peaks, and valleys and applies Fritsch-Carlson clamping so curves never overshoot.
-pub(crate) fn compute_auto_tangent_bezier(keys: &[CameraKey], seg_idx: usize, ch: GraphChannel) -> CameraInterp {
-    let (Some(a), Some(b)) = (keys.get(seg_idx), keys.get(seg_idx + 1)) else {
+fn compute_auto_tangent_points(pts: &[ChannelPoint], seg_idx: usize, ch: GraphChannel) -> CameraInterp {
+    let (Some(a), Some(b)) = (pts.get(seg_idx), pts.get(seg_idx + 1)) else {
         return CameraInterp::Linear;
     };
-    let va = interp_space_val(ch, a);
-    let vb = interp_space_val(ch, b);
+    let va = interp_space_val(ch, a.val);
+    let vb = interp_space_val(ch, b.val);
     let dv = vb - va;
     if dv.abs() < 1e-6 {
         return CameraInterp::Bezier { cp1: [0.33, 0.0], cp2: [0.67, 1.0] };
@@ -385,36 +469,48 @@ pub(crate) fn compute_auto_tangent_bezier(keys: &[CameraKey], seg_idx: usize, ch
 
     let slope_a = if seg_idx == 0 {
         0.0
-    } else {
-        let p = &keys[seg_idx - 1];
-        let s_left = (va - interp_space_val(ch, p)) / f64::from(a.frame.saturating_sub(p.frame).max(1));
+    } else if let Some(p) = pts.get(seg_idx - 1) {
+        let s_left = (va - interp_space_val(ch, p.val)) / f64::from(a.frame.saturating_sub(p.frame).max(1));
         if s_left * s_seg <= 0.0 {
             0.0
         } else {
-            let cat = (vb - interp_space_val(ch, p)) / f64::from(b.frame.saturating_sub(p.frame).max(1));
+            let cat = (vb - interp_space_val(ch, p.val)) / f64::from(b.frame.saturating_sub(p.frame).max(1));
             let cap = 3.0 * s_left.abs().min(s_seg.abs());
             cat.signum() * cat.abs().min(cap)
         }
+    } else {
+        0.0
     };
 
-    let slope_b = if seg_idx + 2 >= keys.len() {
-        0.0
-    } else {
-        let n = &keys[seg_idx + 2];
-        let s_right = (interp_space_val(ch, n) - vb) / f64::from(n.frame.saturating_sub(b.frame).max(1));
+    let slope_b = if let Some(n) = pts.get(seg_idx + 2) {
+        let s_right = (interp_space_val(ch, n.val) - vb) / f64::from(n.frame.saturating_sub(b.frame).max(1));
         if s_seg * s_right <= 0.0 {
             0.0
         } else {
-            let cat = (interp_space_val(ch, n) - va) / f64::from(n.frame.saturating_sub(a.frame).max(1));
+            let cat = (interp_space_val(ch, n.val) - va) / f64::from(n.frame.saturating_sub(a.frame).max(1));
             let cap = 3.0 * s_seg.abs().min(s_right.abs());
             cat.signum() * cat.abs().min(cap)
         }
+    } else {
+        0.0
     };
 
     let lim = f64::from(MAX_BEZIER_Y);
     let y1 = ((slope_a * dt / 3.0) / dv).clamp(-lim, lim) as f32;
     let y2 = (1.0 - (slope_b * dt / 3.0) / dv).clamp(-lim, lim) as f32;
     CameraInterp::Bezier { cp1: [0.33, y1], cp2: [0.67, y2] }.sanitized()
+}
+
+/// Computes Maya-style Auto tangent Bezier control points for segment `seg_idx` (`keys[seg_idx] -> keys[seg_idx + 1]`).
+/// Flattens slopes at endpoints, peaks, and valleys and applies Fritsch-Carlson clamping so curves never overshoot.
+pub(crate) fn compute_auto_tangent_bezier(keys: &[CameraKey], seg_idx: usize, ch: GraphChannel) -> CameraInterp {
+    let pts = channel_points_from_keys(keys, ch);
+    compute_auto_tangent_points(&pts, seg_idx, ch)
+}
+
+fn compute_auto_tangent_depth(keys: &[CameraDepthKey], seg_idx: usize, ch: GraphChannel) -> CameraInterp {
+    let pts = channel_points_from_depth_keys(keys, ch);
+    compute_auto_tangent_points(&pts, seg_idx, ch)
 }
 
 /// Applies Maya Outliner channel selection rules: Click isolates, Ctrl+Click toggles, Shift+Click ranges.
@@ -424,7 +520,7 @@ pub(crate) fn apply_outliner_channel_click(graph: &mut CameraGraphState, ch: Gra
         let anchor = graph.outliner_anchor_channel.unwrap_or(graph.active_channel) as usize;
         let (lo, hi) = (anchor.min(idx), anchor.max(idx));
         if !ctrl {
-            graph.visible = [false; 4];
+            graph.visible = [false; 6];
         }
         for i in lo..=hi {
             graph.visible[i] = true;
@@ -441,31 +537,36 @@ pub(crate) fn apply_outliner_channel_click(graph: &mut CameraGraphState, ch: Gra
             graph.active_channel = next_vis;
         }
     } else {
-        graph.visible = [false; 4];
+        graph.visible = [false; 6];
         graph.visible[idx] = true;
         graph.active_channel = ch;
         graph.outliner_anchor_channel = Some(ch);
     }
 }
 
-/// Clicking a parent camera in the Maya Outliner restores all 4 channels visible together.
+/// Clicking a parent camera in the Maya Outliner restores all channels visible together.
 pub(crate) fn apply_outliner_camera_click(graph: &mut CameraGraphState) {
-    graph.visible = [true; 4];
+    graph.visible = [true; 6];
 }
 
-fn effective_segment_interp(cam_id: u64, k: &CameraKey, ch: GraphChannel, drag: Option<BezierHandleDrag>) -> CameraInterp {
+fn effective_point_interp(
+    cam_id: u64,
+    pt: ChannelPoint,
+    ch: GraphChannel,
+    drag: Option<BezierHandleDrag>,
+) -> CameraInterp {
     if let Some(d) = drag
         && d.camera_id == cam_id
         && d.channel == ch
     {
-        if d.key_frame == k.frame {
+        if d.key_frame == pt.frame {
             return CameraInterp::Bezier { cp1: d.cp1, cp2: d.cp2 }.sanitized();
         }
-        if d.paired_key_frame == Some(k.frame) {
+        if d.paired_key_frame == Some(pt.frame) {
             return CameraInterp::Bezier { cp1: d.paired_cp1, cp2: d.paired_cp2 }.sanitized();
         }
     }
-    ch.key_interp(k)
+    pt.interp
 }
 
 fn interp_json_val(interp: CameraInterp) -> Value {
@@ -490,6 +591,24 @@ fn target_frames_for_toolbar(cam: &CameraTrack, cur: usize, selection: &Timeline
     frames
 }
 
+fn target_depth_frames_for_toolbar(cam: &CameraTrack, cur: usize, selection: &TimelineSelection) -> Vec<usize> {
+    let dkeys = &cam.multiplane.depth_keys;
+    let mut frames: Vec<usize> = selection
+        .camera_frames()
+        .map(|s| s.iter().copied().filter(|f| dkeys.iter().any(|k| k.frame == *f)).collect())
+        .unwrap_or_default();
+    if frames.is_empty()
+        && let Some(k) = dkeys
+            .iter()
+            .find(|k| k.frame == cur)
+            .or_else(|| dkeys.iter().rfind(|k| k.frame <= cur))
+            .or_else(|| dkeys.first())
+    {
+        frames.push(k.frame);
+    }
+    frames
+}
+
 #[derive(Clone, Copy)]
 enum MayaTangentPreset {
     Auto,
@@ -497,6 +616,60 @@ enum MayaTangentPreset {
     Linear,
     Stepped,
     Spline,
+}
+
+fn preset_fixed_interp(preset: MayaTangentPreset) -> CameraInterp {
+    match preset {
+        MayaTangentPreset::Auto | MayaTangentPreset::Spline => CameraInterp::EaseInOut,
+        MayaTangentPreset::Flat => CameraInterp::Bezier { cp1: [0.33, 0.0], cp2: [0.67, 1.0] },
+        MayaTangentPreset::Linear => CameraInterp::Linear,
+        MayaTangentPreset::Stepped => CameraInterp::Hold,
+    }
+}
+
+fn apply_maya_tangent_preset_depth(
+    cam: &CameraTrack,
+    cur: usize,
+    selection: &TimelineSelection,
+    graph: &CameraGraphState,
+    preset: MayaTangentPreset,
+    res: &mut CameraMenuResult,
+) {
+    let channels: &[GraphChannel] = if graph.apply_all_channels {
+        &GraphChannel::DEPTH
+    } else {
+        std::slice::from_ref(&graph.active_channel)
+    };
+    let frames = target_depth_frames_for_toolbar(cam, cur, selection);
+    res.stop = true;
+    if frames.is_empty() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("cameraId".into(), json!(cam.id.0));
+        obj.insert("frame".into(), json!(cur));
+        let interp = preset_fixed_interp(preset);
+        for &ch in channels {
+            obj.insert(ch.json_interp_field().into(), interp_json_val(interp));
+        }
+        res.actions.push(("animation.camera.setDepthKey", Value::Object(obj)));
+        return;
+    }
+    let dkeys = &cam.multiplane.depth_keys;
+    let mut edits = Vec::with_capacity(frames.len());
+    for f in frames {
+        let mut obj = serde_json::Map::new();
+        obj.insert("origFrame".into(), json!(f));
+        obj.insert("newFrame".into(), json!(f));
+        let seg_idx = dkeys.iter().position(|k| k.frame == f);
+        for &ch in channels {
+            let interp = match preset {
+                MayaTangentPreset::Auto => seg_idx.map_or(CameraInterp::EaseInOut, |idx| compute_auto_tangent_depth(dkeys, idx, ch)),
+                other => preset_fixed_interp(other),
+            };
+            obj.insert(ch.json_interp_field().into(), interp_json_val(interp));
+        }
+        edits.push(Value::Object(obj));
+    }
+    res.actions.push(("animation.camera.editDepthKeys", json!({ "cameraId": cam.id.0, "edits": edits })));
 }
 
 fn apply_maya_tangent_preset(
@@ -507,21 +680,26 @@ fn apply_maya_tangent_preset(
     preset: MayaTangentPreset,
     res: &mut CameraMenuResult,
 ) {
+    if graph.active_channel.is_depth() && cam.multiplane.enabled {
+        apply_maya_tangent_preset_depth(cam, cur, selection, graph, preset, res);
+        return;
+    }
     let frames = target_frames_for_toolbar(cam, cur, selection);
     let mut edits = Vec::with_capacity(frames.len());
+    let channels: &[GraphChannel] = if graph.apply_all_channels {
+        &GraphChannel::TWO_D
+    } else {
+        std::slice::from_ref(&graph.active_channel)
+    };
     for f in frames {
         let mut obj = serde_json::Map::new();
         obj.insert("origFrame".into(), json!(f));
         obj.insert("newFrame".into(), json!(f));
-        let channels: &[GraphChannel] = if graph.apply_all_channels { &GraphChannel::ALL } else { std::slice::from_ref(&graph.active_channel) };
         let seg_idx = cam.keys.iter().position(|k| k.frame == f);
         for &ch in channels {
             let interp = match preset {
                 MayaTangentPreset::Auto => seg_idx.map_or(CameraInterp::EaseInOut, |idx| compute_auto_tangent_bezier(&cam.keys, idx, ch)),
-                MayaTangentPreset::Flat => CameraInterp::Bezier { cp1: [0.33, 0.0], cp2: [0.67, 1.0] },
-                MayaTangentPreset::Linear => CameraInterp::Linear,
-                MayaTangentPreset::Stepped => CameraInterp::Hold,
-                MayaTangentPreset::Spline => CameraInterp::EaseInOut,
+                other => preset_fixed_interp(other),
             };
             obj.insert(ch.json_interp_field().into(), interp_json_val(interp));
         }
@@ -550,6 +728,99 @@ fn primary_selected_key<'a>(cam: &'a CameraTrack, cur: usize, selection: &Timeli
     cam.key_at(cur as u32)
 }
 
+fn primary_selected_depth_key<'a>(cam: &'a CameraTrack, cur: usize, selection: &TimelineSelection) -> Option<&'a CameraDepthKey> {
+    if let Some(last_f) = selection.camera_frames().and_then(|s| s.iter().next_back().copied())
+        && let Some(k) = cam.multiplane.depth_keys.iter().find(|k| k.frame == last_f)
+    {
+        return Some(k);
+    }
+    cam.multiplane.depth_keys.iter().find(|k| k.frame == cur)
+}
+
+fn channel_drag_spec(ch: GraphChannel) -> (f32, f32, f64, usize) {
+    match ch {
+        GraphChannel::X | GraphChannel::Y => (-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET, 0.5, 1),
+        GraphChannel::Zoom => (MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM, 0.01, 2),
+        GraphChannel::Rotation => (-MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION, 0.25, 1),
+        GraphChannel::CamZ | GraphChannel::FocusZ => (-MAX_DEPTH_Z, MAX_DEPTH_Z, 1.0, 1),
+    }
+}
+
+fn resolve_frame_value_source(
+    cam: &CameraTrack,
+    params: &CameraGraphParams<'_>,
+    selection: &TimelineSelection,
+    ch: GraphChannel,
+    cur: usize,
+) -> (bool, u32, f32) {
+    if ch.is_depth() {
+        let sel_dk = primary_selected_depth_key(cam, cur, selection);
+        let orig_frame = sel_dk.map_or(cur as u32, |k| k.frame as u32);
+        let preview_pose = params
+            .depth_free_preview
+            .filter(|(cid, f, _)| *cid == cam.id.0 && *f == orig_frame as usize)
+            .map(|(_, _, dp)| dp);
+        let base_val = if let Some(dp) = preview_pose {
+            if ch == GraphChannel::CamZ { dp.cam_z } else { dp.focus_z }
+        } else if let Some(dk) = sel_dk {
+            ch.depth_key_val(dk)
+        } else {
+            let dp = cam.multiplane.eval_depth_at(orig_frame as usize);
+            if ch == GraphChannel::CamZ { dp.cam_z } else { dp.focus_z }
+        };
+        return (sel_dk.is_some(), orig_frame, base_val);
+    }
+    let sel_key = primary_selected_key(cam, cur, selection);
+    let orig_frame = sel_key.map_or(cur as u32, |k| k.frame);
+    let base_val = sel_key.map_or_else(
+        || {
+            let pose = cam.eval_base_at(cur, params.tl.fps);
+            ch.key_val(&CameraKey {
+                x: pose.x,
+                y: pose.y,
+                zoom: pose.zoom,
+                rotation: pose.rotation,
+                ..CameraKey::default()
+            })
+        },
+        |k| ch.key_val(k),
+    );
+    (sel_key.is_some(), orig_frame, base_val)
+}
+
+fn commit_toolbar_value_edit(
+    cam: &CameraTrack,
+    ch: GraphChannel,
+    has_key: bool,
+    orig_frame: u32,
+    clean: f32,
+    res: &mut CameraMenuResult,
+) {
+    res.stop = true;
+    if ch.is_depth() {
+        res.discard_depth_free_preview = true;
+        if has_key {
+            let mut edit_obj = serde_json::Map::new();
+            edit_obj.insert("origFrame".into(), json!(orig_frame));
+            edit_obj.insert("newFrame".into(), json!(orig_frame));
+            edit_obj.insert(ch.json_value_field().into(), json!(clean));
+            res.actions.push(("animation.camera.editDepthKeys", json!({ "cameraId": cam.id.0, "edits": [Value::Object(edit_obj)] })));
+        } else {
+            let mut obj = serde_json::Map::new();
+            obj.insert("cameraId".into(), json!(cam.id.0));
+            obj.insert("frame".into(), json!(orig_frame));
+            obj.insert(ch.json_value_field().into(), json!(clean));
+            res.actions.push(("animation.camera.setDepthKey", Value::Object(obj)));
+        }
+        return;
+    }
+    let mut edit_obj = serde_json::Map::new();
+    edit_obj.insert("origFrame".into(), json!(orig_frame));
+    edit_obj.insert("newFrame".into(), json!(orig_frame));
+    edit_obj.insert(ch.json_value_field().into(), json!(clean));
+    res.actions.push(("animation.camera.editKeys", json!({ "cameraId": cam.id.0, "edits": [Value::Object(edit_obj)] })));
+}
+
 fn paint_frame_value_fields(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -563,24 +834,16 @@ fn paint_frame_value_fields(
     let locks = locks_for_cam(params.locks_by_cam, cam.id.0);
     let cur = tl.current.min(tl.duration.max(1) - 1);
     let ch = graph.active_channel;
-    let sel_key = primary_selected_key(cam, cur, selection);
-    let orig_frame = sel_key.map_or(cur as u32, |k| k.frame);
-    let base_val = sel_key.map_or_else(|| ch.key_val(&CameraKey {
-        x: cam.eval_base_at(cur, tl.fps).x,
-        y: cam.eval_base_at(cur, tl.fps).y,
-        zoom: cam.eval_base_at(cur, tl.fps).zoom,
-        rotation: cam.eval_base_at(cur, tl.fps).rotation,
-        ..CameraKey::default()
-    }), |k| ch.key_val(k));
+    let (has_key, orig_frame, base_val) = resolve_frame_value_source(cam, params, selection, ch, cur);
 
-    let f_draft_id = egui::Id::unique(("cg-frame-draft", cam.id.0));
+    let f_draft_id = egui::Id::unique(("cg-frame-draft", cam.id.0, ch.is_depth()));
     let v_draft_id = egui::Id::unique(("cg-val-draft", cam.id.0, ch as u8));
     let mut f_1based = ui.ctx().data(|d| d.get_temp::<u32>(f_draft_id)).unwrap_or(orig_frame + 1);
     let mut val_edit = ui.ctx().data(|d| d.get_temp::<f32>(v_draft_id)).unwrap_or(base_val);
 
     ui.label(RichText::new("F").small().color(t.text_dim));
     let f_resp = ui
-        .add_enabled_ui(sel_key.is_some() && !cam.locked, |ui| {
+        .add_enabled_ui(has_key && !cam.locked, |ui| {
             ui.add_sized(
                 vec2(46.0, 20.0),
                 egui::DragValue::new(&mut f_1based).range(1..=(tl.duration.max(1) as u32)).speed(0.25),
@@ -590,11 +853,13 @@ fn paint_frame_value_fields(
     if f_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(f_draft_id, f_1based));
     }
-    let f_commit = (f_resp.drag_stopped() || (f_resp.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape)))) && f_1based.saturating_sub(1) != orig_frame;
-    if f_commit && sel_key.is_some() {
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let f_commit = (f_resp.drag_stopped() || (f_resp.lost_focus() && !esc_pressed)) && f_1based.saturating_sub(1) != orig_frame;
+    if f_commit && has_key {
         let nf = f_1based.saturating_sub(1).min((tl.duration.max(1) - 1) as u32);
         res.stop = true;
-        res.actions.push(("animation.camera.editKeys", json!({ "cameraId": cam.id.0, "edits": [{ "origFrame": orig_frame, "newFrame": nf }] })));
+        let cmd = if ch.is_depth() { "animation.camera.editDepthKeys" } else { "animation.camera.editKeys" };
+        res.actions.push((cmd, json!({ "cameraId": cam.id.0, "edits": [{ "origFrame": orig_frame, "newFrame": nf }] })));
         selection.set_camera_frames([nf as usize]);
         ui.ctx().data_mut(|d| d.remove::<u32>(f_draft_id));
     } else if !f_resp.has_focus() && !f_resp.dragged() {
@@ -602,11 +867,7 @@ fn paint_frame_value_fields(
     }
 
     ui.label(RichText::new(ch.label()).small().color(ch.color()));
-    let (v_min, v_max, spd, dec) = match ch {
-        GraphChannel::X | GraphChannel::Y => (-MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET, 0.5, 1),
-        GraphChannel::Zoom => (MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM, 0.01, 2),
-        GraphChannel::Rotation => (-MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION, 0.25, 1),
-    };
+    let (v_min, v_max, spd, dec) = channel_drag_spec(ch);
     let v_resp = ui
         .add_enabled_ui(!cam.locked && !ch.is_locked(locks), |ui| {
             ui.add_sized(
@@ -617,16 +878,23 @@ fn paint_frame_value_fields(
         .inner;
     if v_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(v_draft_id, val_edit));
+        if ch.is_depth() && v_resp.dragged() {
+            let mut dp = cam.multiplane.eval_depth_at(orig_frame as usize);
+            let clean = ch.clamp_val(val_edit);
+            if ch == GraphChannel::CamZ {
+                dp.cam_z = clean;
+            } else {
+                dp.focus_z = clean;
+            }
+            res.set_depth_free_preview = Some((cam.id.0, orig_frame as usize, dp));
+        }
     }
-    let v_commit = (v_resp.drag_stopped() || (v_resp.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape)))) && (val_edit - base_val).abs() > 1e-4;
+    let v_commit = (v_resp.drag_stopped() || (v_resp.lost_focus() && !esc_pressed)) && (val_edit - base_val).abs() > 1e-4;
     if v_commit {
-        let clean = ch.clamp_val(val_edit);
-        let mut edit_obj = serde_json::Map::new();
-        edit_obj.insert("origFrame".into(), json!(orig_frame));
-        edit_obj.insert("newFrame".into(), json!(orig_frame));
-        edit_obj.insert(ch.json_value_field().into(), json!(clean));
-        res.stop = true;
-        res.actions.push(("animation.camera.editKeys", json!({ "cameraId": cam.id.0, "edits": [Value::Object(edit_obj)] })));
+        commit_toolbar_value_edit(cam, ch, has_key, orig_frame, ch.clamp_val(val_edit), res);
+        ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
+    } else if esc_pressed && ch.is_depth() && (v_resp.dragged() || v_resp.has_focus() || v_resp.lost_focus()) {
+        res.discard_depth_free_preview = true;
         ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
     } else if !v_resp.has_focus() && !v_resp.dragged() {
         ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
@@ -642,7 +910,7 @@ fn paint_tangent_and_mode_buttons(
     res: &mut CameraMenuResult,
 ) {
     ui.checkbox(&mut graph.apply_all_channels, RichText::new("All").small())
-        .on_hover_text("Apply tangent preset to all 4 channels or active channel only");
+        .on_hover_text("Apply tangent preset to all channels in the active group or active channel only");
     for (preset, lbl, tip) in [
         (MayaTangentPreset::Auto, "Auto", "Auto tangent (smooth, flat peaks/valleys, zero overshoot)"),
         (MayaTangentPreset::Flat, "Flat", "Flat horizontal tangent"),
@@ -659,11 +927,16 @@ fn paint_tangent_and_mode_buttons(
         .on_hover_text("Weighted tangents allow free handle length; off keeps 0.33/0.67 weight");
     ui.toggle_value(&mut graph.unified_tangents, RichText::new("Unified").small())
         .on_hover_text("Unified tangents mirror slope across opposite handles of a key");
-    let sel_is_bd = primary_selected_key(cam, cur, selection).is_some_and(|k| k.breakdown);
+    let is_depth = graph.active_channel.is_depth();
+    let sel_is_bd = !is_depth && primary_selected_key(cam, cur, selection).is_some_and(|k| k.breakdown);
     let bd_btn = egui::Button::new(RichText::new("Breakdown").small().color(if sel_is_bd { Color32::BLACK } else { BREAKDOWN_GREEN }))
         .fill(if sel_is_bd { BREAKDOWN_GREEN } else { Color32::TRANSPARENT })
         .stroke(Stroke::new(1.0, BREAKDOWN_GREEN.gamma_multiply(0.7)));
-    if ui.add(bd_btn).on_hover_text("Toggle Maya Breakdown keyframe (slides proportionally with neighbors)").clicked() {
+    if ui
+        .add_enabled(!is_depth, bd_btn)
+        .on_hover_text("Toggle Maya Breakdown keyframe (slides proportionally with neighbors)")
+        .clicked()
+    {
         toggle_selected_breakdown(cam, cur, selection, !sel_is_bd, res);
     }
 }
@@ -962,6 +1235,9 @@ fn paint_maya_outliner(
                     let locks = locks_for_cam(params.locks_by_cam, tr.id.0);
                     let ocam = OutlinerCam { tr, is_active: is_act, locks };
                     for ch in GraphChannel::ALL {
+                        if ch.is_depth() && !tr.multiplane.enabled {
+                            continue;
+                        }
                         paint_outliner_channel_row(ui, t, OutlinerCam { tr: ocam.tr, is_active: ocam.is_active, locks: ocam.locks }, ch, cam_ui.graph, res);
                     }
                 }
@@ -1075,6 +1351,12 @@ fn apply_pending_fit(
     let bounds = if use_sel {
         selection.frame_bounds()
     } else if let Some(c) = params.cam
+        && graph.active_channel.is_depth()
+        && c.multiplane.enabled
+        && let (Some(a), Some(b)) = (c.multiplane.depth_keys.first(), c.multiplane.depth_keys.last())
+    {
+        Some((a.frame, b.frame.max(a.frame + 1)))
+    } else if let Some(c) = params.cam
         && let (Some(a), Some(b)) = (c.keys.first(), c.keys.last())
     {
         Some((a.frame as usize, (b.frame as usize).max(a.frame as usize + 1)))
@@ -1168,7 +1450,7 @@ fn handle_graph_navigation(
 fn build_preview_keys(cam: &CameraTrack, drag: Option<&GraphKeyDrag>, len: usize, out: &mut Vec<CameraKey>) {
     out.clear();
     out.extend(cam.keys.iter().cloned());
-    let Some(kd) = drag.filter(|d| d.camera_id == cam.id.0 && (d.frame_delta != 0 || d.value_delta.abs() > 1e-5)) else {
+    let Some(kd) = drag.filter(|d| !d.channel.is_depth() && d.camera_id == cam.id.0 && (d.frame_delta != 0 || d.value_delta.abs() > 1e-5)) else {
         return;
     };
     let max_f = (len.max(1) - 1) as i64;
@@ -1183,6 +1465,32 @@ fn build_preview_keys(cam: &CameraTrack, drag: Option<&GraphKeyDrag>, len: usize
             GraphChannel::Y => k.y = next_v,
             GraphChannel::Zoom => k.zoom = next_v,
             GraphChannel::Rotation => k.rotation = next_v,
+            GraphChannel::CamZ | GraphChannel::FocusZ => {}
+        }
+    }
+    out.sort_by_key(|k| k.frame);
+}
+
+fn build_preview_depth_keys(cam: &CameraTrack, drag: Option<&GraphKeyDrag>, len: usize, out: &mut Vec<CameraDepthKey>) {
+    out.clear();
+    if !cam.multiplane.enabled {
+        return;
+    }
+    out.extend(cam.multiplane.depth_keys.iter().cloned());
+    let Some(kd) = drag.filter(|d| d.channel.is_depth() && d.camera_id == cam.id.0 && (d.frame_delta != 0 || d.value_delta.abs() > 1e-5)) else {
+        return;
+    };
+    let max_f = (len.max(1) - 1) as i64;
+    for k in out.iter_mut() {
+        if !kd.frames.contains(&(k.frame as u32)) {
+            continue;
+        }
+        k.frame = (k.frame as i64 + i64::from(kd.frame_delta)).clamp(0, max_f) as usize;
+        let next_v = kd.channel.clamp_val(kd.channel.depth_key_val(k) + kd.value_delta);
+        match kd.channel {
+            GraphChannel::CamZ => k.cam_z = next_v,
+            GraphChannel::FocusZ => k.focus_z = next_v,
+            _ => {}
         }
     }
     out.sort_by_key(|k| k.frame);
@@ -1251,40 +1559,41 @@ fn is_preview_key_selected(
     selection.contains_camera_frame(kf)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_channel_curves(
-    painter: &egui::Painter,
-    t: &Tokens,
+struct CurvePaintCtx<'a> {
+    t: &'a Tokens,
     cam_id: u64,
-    keys: &[CameraKey],
-    ch: GraphChannel,
-    scale: ChannelScale,
     content_x0: f32,
     p: f32,
     first_vis: usize,
     last_vis: usize,
     len: usize,
-    selection: &TimelineSelection,
-    key_drag: Option<&GraphKeyDrag>,
+    selection: &'a TimelineSelection,
+    key_drag: Option<&'a GraphKeyDrag>,
     bezier_drag: Option<BezierHandleDrag>,
+}
+
+fn paint_channel_curves(
+    painter: &egui::Painter,
+    pts: &[ChannelPoint],
+    ch: GraphChannel,
+    scale: ChannelScale,
+    cctx: &CurvePaintCtx<'_>,
     active: bool,
     pts_scratch: &mut Vec<Pos2>,
 ) {
     let col = if active { ch.color() } else { ch.color().gamma_multiply(0.58) };
     let width = if active { 2.0 } else { 1.35 };
-    for win in keys.windows(2) {
-        let [a, b] = [&win[0], &win[1]];
-        if (b.frame as usize) < first_vis || (a.frame as usize) > last_vis {
+    for win in pts.windows(2) {
+        let [a, b] = [win[0], win[1]];
+        if (b.frame as usize) < cctx.first_vis || (a.frame as usize) > cctx.last_vis {
             continue;
         }
-        let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
-        let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
-        let va = ch.key_val(a);
-        let vb = ch.key_val(b);
-        let interp = effective_segment_interp(cam_id, a, ch, bezier_drag);
+        let x0 = cctx.content_x0 + (a.frame as f32 + 0.5) * cctx.p;
+        let x1 = cctx.content_x0 + (b.frame as f32 + 0.5) * cctx.p;
+        let interp = effective_point_interp(cctx.cam_id, a, ch, cctx.bezier_drag);
         if interp == CameraInterp::Hold {
-            let ya = scale.y_of(va);
-            let yb = scale.y_of(vb);
+            let ya = scale.y_of(a.val);
+            let yb = scale.y_of(b.val);
             painter.line_segment([pos2(x0, ya), pos2(x1, ya)], Stroke::new(width, col));
             painter.line_segment([pos2(x1, ya), pos2(x1, yb)], Stroke::new(1.0, col.gamma_multiply(0.65)));
             continue;
@@ -1293,19 +1602,19 @@ fn paint_channel_curves(
         for s in 0..=CURVE_SUBSTEPS {
             let t_norm = s as f64 / CURVE_SUBSTEPS as f64;
             let u = interp.eval_f64(t_norm);
-            let val = ch.eval_segment(va, vb, u);
+            let val = ch.eval_segment(a.val, b.val, u);
             pts_scratch.push(pos2(x0 + (x1 - x0) * (t_norm as f32), scale.y_of(val)));
         }
         painter.add(egui::Shape::line(pts_scratch.clone(), Stroke::new(width, col)));
     }
-    for k in keys {
-        let kf = k.frame as usize;
-        if !(first_vis..=last_vis).contains(&kf) {
+    for pt in pts {
+        let kf = pt.frame as usize;
+        if !(cctx.first_vis..=cctx.last_vis).contains(&kf) {
             continue;
         }
-        let center = pos2(content_x0 + (kf as f32 + 0.5) * p, scale.y_of(ch.key_val(k)));
-        let sel = is_preview_key_selected(kf, cam_id, len, selection, key_drag);
-        paint_key_marker(painter, t, center, sel, active, k.breakdown, col);
+        let center = pos2(cctx.content_x0 + (kf as f32 + 0.5) * cctx.p, scale.y_of(pt.val));
+        let sel = is_preview_key_selected(kf, cctx.cam_id, cctx.len, cctx.selection, cctx.key_drag);
+        paint_key_marker(painter, cctx.t, center, sel, active, pt.breakdown, col);
     }
 }
 
@@ -1321,38 +1630,41 @@ struct BezierHandleVisual {
     h2: Pos2,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_active_bezier_handles(
+struct HandleCollectCtx<'a> {
     cam_id: u64,
-    keys: &[CameraKey],
-    ch: GraphChannel,
-    scale: ChannelScale,
     content_x0: f32,
     p: f32,
     cur: usize,
-    selection: &TimelineSelection,
+    selection: &'a TimelineSelection,
     bezier_drag: Option<BezierHandleDrag>,
+}
+
+fn collect_active_bezier_handles(
+    pts: &[ChannelPoint],
+    ch: GraphChannel,
+    scale: ChannelScale,
+    hctx: &HandleCollectCtx<'_>,
 ) -> Vec<BezierHandleVisual> {
     let mut out = Vec::new();
-    let sel = selection.camera_frames();
+    let sel = hctx.selection.camera_frames();
     let has_sel = sel.is_some_and(|s| !s.is_empty());
-    for (seg_idx, win) in keys.windows(2).enumerate() {
-        let [a, b] = [&win[0], &win[1]];
+    for (seg_idx, win) in pts.windows(2).enumerate() {
+        let [a, b] = [win[0], win[1]];
         let show = if has_sel {
             sel.is_some_and(|s| s.contains(&(a.frame as usize)) || s.contains(&(b.frame as usize)))
         } else {
-            (a.frame as usize..=b.frame as usize).contains(&cur)
+            (a.frame as usize..=b.frame as usize).contains(&hctx.cur)
         };
-        let dragged = bezier_drag.is_some_and(|d| d.key_frame == a.frame || d.paired_key_frame == Some(a.frame));
+        let dragged = hctx.bezier_drag.is_some_and(|d| d.key_frame == a.frame || d.paired_key_frame == Some(a.frame));
         if !show && !dragged {
             continue;
         }
-        let interp = effective_segment_interp(cam_id, a, ch, bezier_drag);
+        let interp = effective_point_interp(hctx.cam_id, a, ch, hctx.bezier_drag);
         let Some((cp1, cp2)) = canonical_bezier_cps(interp) else { continue };
-        let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
-        let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
-        let y0 = scale.y_of(ch.key_val(a));
-        let mut y1 = scale.y_of(ch.key_val(b));
+        let x0 = hctx.content_x0 + (a.frame as f32 + 0.5) * hctx.p;
+        let x1 = hctx.content_x0 + (b.frame as f32 + 0.5) * hctx.p;
+        let y0 = scale.y_of(a.val);
+        let mut y1 = scale.y_of(b.val);
         if (y1 - y0).abs() < 2.0 {
             y1 = y0 - 24.0;
         }
@@ -1379,17 +1691,17 @@ fn paint_bezier_handles(painter: &egui::Painter, t: &Tokens, ch: GraphChannel, h
 
 fn build_paired_bezier_drag(
     cam_id: u64,
-    keys: &[CameraKey],
+    pts: &[ChannelPoint],
     ch: GraphChannel,
     hv: &BezierHandleVisual,
     handle_idx: u8,
 ) -> BezierHandleDrag {
     let paired = if handle_idx == 1 && hv.seg_idx > 0 {
-        let prev = &keys[hv.seg_idx - 1];
-        canonical_bezier_cps(ch.key_interp(prev)).map(|(cp1, cp2)| (prev.frame, cp1, cp2))
-    } else if handle_idx == 2 && hv.seg_idx + 2 < keys.len() {
-        let next_k = &keys[hv.seg_idx + 1];
-        canonical_bezier_cps(ch.key_interp(next_k)).map(|(cp1, cp2)| (next_k.frame, cp1, cp2))
+        pts.get(hv.seg_idx - 1)
+            .and_then(|prev| canonical_bezier_cps(prev.interp).map(|(cp1, cp2)| (prev.frame, cp1, cp2)))
+    } else if handle_idx == 2 && hv.seg_idx + 2 < pts.len() {
+        pts.get(hv.seg_idx + 1)
+            .and_then(|next_k| canonical_bezier_cps(next_k.interp).map(|(cp1, cp2)| (next_k.frame, cp1, cp2)))
     } else {
         None
     };
@@ -1406,12 +1718,10 @@ fn build_paired_bezier_drag(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paired_segment_endpoints(
     pf: u32,
     handles: &[BezierHandleVisual],
-    keys: &[CameraKey],
-    ch: GraphChannel,
+    pts: &[ChannelPoint],
     scale: ChannelScale,
     content_x0: f32,
     p: f32,
@@ -1419,24 +1729,23 @@ fn paired_segment_endpoints(
     if let Some(phv) = handles.iter().find(|h| h.key_frame == pf) {
         return Some((phv.p0, phv.p1));
     }
-    let idx = keys.iter().position(|k| k.frame == pf)?;
-    let a = keys.get(idx)?;
-    let b = keys.get(idx + 1)?;
+    let idx = pts.iter().position(|k| k.frame == pf)?;
+    let a = pts.get(idx)?;
+    let b = pts.get(idx + 1)?;
     let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
     let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
-    let y0 = scale.y_of(ch.key_val(a));
-    let mut y1 = scale.y_of(ch.key_val(b));
+    let y0 = scale.y_of(a.val);
+    let mut y1 = scale.y_of(b.val);
     if (y1 - y0).abs() < 2.0 {
         y1 = y0 - 24.0;
     }
     Some((pos2(x0, y0), pos2(x1, y1)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_bezier_drag(
     pos: Pos2,
     handles: &[BezierHandleVisual],
-    keys: &[CameraKey],
+    pts: &[ChannelPoint],
     scale: ChannelScale,
     content_x0: f32,
     p: f32,
@@ -1458,7 +1767,7 @@ fn update_bezier_drag(
     }
     if graph.unified_tangents
         && let Some(pf) = bd.paired_key_frame
-        && let Some((pp0, pp1)) = paired_segment_endpoints(pf, handles, keys, bd.channel, scale, content_x0, p)
+        && let Some((pp0, pp1)) = paired_segment_endpoints(pf, handles, pts, scale, content_x0, p)
     {
         let p_dx = (pp1.x - pp0.x).max(1.0);
         let p_dy = if (pp1.y - pp0.y).abs() < 2.0 { -24.0 } else { pp1.y - pp0.y };
@@ -1481,22 +1790,28 @@ fn update_bezier_drag(
     graph.bezier_drag = Some(bd);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn find_hit_key(
     pos: Pos2,
     cam: &CameraTrack,
     content_x0: f32,
     p: f32,
-    scales: &[ChannelScale; 4],
+    scales: &[ChannelScale; 6],
     graph: &CameraGraphState,
 ) -> Option<(u32, GraphChannel)> {
     let active = graph.active_channel;
     for ch in std::iter::once(active).chain(GraphChannel::ALL.into_iter().filter(|&c| c != active)) {
         let idx = ch as usize;
-        if !graph.visible[idx] {
+        if !graph.visible[idx] || (ch.is_depth() && !cam.multiplane.enabled) {
             continue;
         }
-        if let Some(k) = cam.keys.iter().find(|k| {
+        if ch.is_depth() {
+            if let Some(k) = cam.multiplane.depth_keys.iter().find(|k| {
+                let pt = pos2(content_x0 + (k.frame as f32 + 0.5) * p, scales[idx].y_of(ch.depth_key_val(k)));
+                pos.distance(pt) <= KEY_HIT_PX
+            }) {
+                return Some((k.frame as u32, ch));
+            }
+        } else if let Some(k) = cam.keys.iter().find(|k| {
             let pt = pos2(content_x0 + (k.frame as f32 + 0.5) * p, scales[idx].y_of(ch.key_val(k)));
             pos.distance(pt) <= KEY_HIT_PX
         }) {
@@ -1506,45 +1821,65 @@ fn find_hit_key(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+struct GraphInteractCtx<'a> {
+    plot_rect: Rect,
+    cam: &'a CameraTrack,
+    content_x0: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    scales: &'a [ChannelScale; 6],
+    handles: &'a [BezierHandleVisual],
+    active_pts: &'a [ChannelPoint],
+    locks: CameraChannelLocks,
+}
+
 fn handle_graph_drag_start(
     ui: &egui::Ui,
     pos: Pos2,
-    cam: &CameraTrack,
-    content_x0: f32,
-    p: f32,
-    cur: usize,
-    scales: &[ChannelScale; 4],
-    handles: &[BezierHandleVisual],
+    ictx: &GraphInteractCtx<'_>,
     selection: &mut TimelineSelection,
     cam_ui: &mut CameraUiState<'_>,
 ) {
-    for hv in handles {
+    let cam = ictx.cam;
+    for hv in ictx.handles {
         if pos.distance(hv.h1) <= HANDLE_HIT_PX {
-            cam_ui.graph.bezier_drag = Some(build_paired_bezier_drag(cam.id.0, &cam.keys, cam_ui.graph.active_channel, hv, 1));
+            cam_ui.graph.bezier_drag = Some(build_paired_bezier_drag(cam.id.0, ictx.active_pts, cam_ui.graph.active_channel, hv, 1));
             cam_ui.graph.box_select = None;
             return;
         }
         if pos.distance(hv.h2) <= HANDLE_HIT_PX {
-            cam_ui.graph.bezier_drag = Some(build_paired_bezier_drag(cam.id.0, &cam.keys, cam_ui.graph.active_channel, hv, 2));
+            cam_ui.graph.bezier_drag = Some(build_paired_bezier_drag(cam.id.0, ictx.active_pts, cam_ui.graph.active_channel, hv, 2));
             cam_ui.graph.box_select = None;
             return;
         }
     }
-    if !cam.locked && let Some((kf, ch)) = find_hit_key(pos, cam, content_x0, p, scales, cam_ui.graph) {
+    if !cam.locked && let Some((kf, ch)) = find_hit_key(pos, cam, ictx.content_x0, ictx.p, ictx.scales, cam_ui.graph) {
         cam_ui.graph.active_channel = ch;
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         if !selection.contains_camera_frame(kf as usize) {
             selection.select_camera_frame(kf as usize, ctrl);
             *cam_ui.key_anchor = Some(kf as usize);
         }
-        let frames: Vec<u32> = selection
-            .camera_frames()
-            .map(|s| s.iter().filter_map(|&f| cam.key_at(f as u32).map(|k| k.frame)).collect())
-            .filter(|v: &Vec<u32>| !v.is_empty())
-            .unwrap_or_else(|| vec![kf]);
-        let start_val = cam.key_at(kf).map_or(0.0, |k| ch.key_val(k));
-        let ch_scale = scales[ch as usize];
+        let frames: Vec<u32> = if ch.is_depth() {
+            selection
+                .camera_frames()
+                .map(|s| s.iter().copied().filter(|f| cam.multiplane.depth_keys.iter().any(|k| k.frame == *f)).map(|f| f as u32).collect())
+                .filter(|v: &Vec<u32>| !v.is_empty())
+                .unwrap_or_else(|| vec![kf])
+        } else {
+            selection
+                .camera_frames()
+                .map(|s| s.iter().filter_map(|&f| cam.key_at(f as u32).map(|k| k.frame)).collect())
+                .filter(|v: &Vec<u32>| !v.is_empty())
+                .unwrap_or_else(|| vec![kf])
+        };
+        let start_val = if ch.is_depth() {
+            cam.multiplane.depth_keys.iter().find(|k| k.frame == kf as usize).map_or(0.0, |k| ch.depth_key_val(k))
+        } else {
+            cam.key_at(kf).map_or(0.0, |k| ch.key_val(k))
+        };
+        let ch_scale = ictx.scales[ch as usize];
         cam_ui.graph.key_drag = Some(GraphKeyDrag {
             camera_id: cam.id.0,
             channel: ch,
@@ -1561,7 +1896,7 @@ fn handle_graph_drag_start(
         cam_ui.graph.box_select = None;
         return;
     }
-    let ph_x = content_x0 + (cur as f32 + 0.5) * p;
+    let ph_x = ictx.content_x0 + (ictx.cur as f32 + 0.5) * ictx.p;
     if (pos.x - ph_x).abs() <= PLAYHEAD_HIT_PX {
         cam_ui.graph.playhead_drag = true;
         cam_ui.graph.box_select = None;
@@ -1570,14 +1905,12 @@ fn handle_graph_drag_start(
     cam_ui.graph.box_select = Some((pos, pos));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_key_drag(
     ui: &egui::Ui,
     pos: Pos2,
-    p: f32,
-    scales: &[ChannelScale; 4],
-    locks: CameraChannelLocks,
+    ictx: &GraphInteractCtx<'_>,
     graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
 ) {
     let Some(mut kd) = graph.key_drag.take() else { return };
     let delta = pos - kd.start_pos;
@@ -1588,15 +1921,15 @@ fn update_key_drag(
     } else {
         kd.axis_lock = KeyDragAxisLock::Free;
     }
-    kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical { 0 } else { (delta.x / p).round() as i32 };
+    kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical { 0 } else { (delta.x / ictx.p).round() as i32 };
     let scale = ChannelScale {
         min_v: kd.locked_scale.0,
         max_v: kd.locked_scale.1,
-        rect: scales[kd.channel as usize].rect,
+        rect: ictx.scales[kd.channel as usize].rect,
     };
     let val_span = scale.span();
     let plot_h = (scale.rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
-    kd.value_delta = if kd.axis_lock == KeyDragAxisLock::Horizontal || kd.channel.is_locked(locks) {
+    kd.value_delta = if kd.axis_lock == KeyDragAxisLock::Horizontal || kd.channel.is_locked(ictx.locks) {
         0.0
     } else {
         -(delta.y / plot_h) * val_span
@@ -1604,8 +1937,25 @@ fn update_key_drag(
     if kd.frame_delta != 0 || kd.value_delta.abs() > 1e-4 {
         kd.moved = true;
     }
-    let show_f = (i64::from(kd.grab_frame) + i64::from(kd.frame_delta)).max(0) + 1;
+    let max_f = (ictx.len.max(1) - 1) as i64;
+    let target_frame = (i64::from(kd.grab_frame) + i64::from(kd.frame_delta)).clamp(0, max_f) as usize;
+    let show_f = target_frame + 1;
     let show_v = kd.channel.clamp_val(kd.start_val + kd.value_delta);
+    if kd.channel.is_depth() {
+        let mut dp = ictx
+            .cam
+            .multiplane
+            .depth_keys
+            .iter()
+            .find(|k| k.frame == kd.grab_frame as usize)
+            .map_or_else(|| ictx.cam.multiplane.eval_depth_at(kd.grab_frame as usize), CameraDepthKey::pose);
+        match kd.channel {
+            GraphChannel::CamZ => dp.cam_z = show_v,
+            GraphChannel::FocusZ => dp.focus_z = show_v,
+            _ => {}
+        }
+        res.set_depth_free_preview = Some((ictx.cam.id.0, target_frame, dp));
+    }
     let badge = if kd.channel == GraphChannel::Zoom {
         format!("F{show_f} | {}: {show_v:.2}{}", kd.channel.label(), kd.channel.unit())
     } else {
@@ -1621,7 +1971,41 @@ fn update_key_drag(
     graph.key_drag = Some(kd);
 }
 
-#[allow(clippy::too_many_arguments)]
+fn commit_depth_key_drag(
+    kd: GraphKeyDrag,
+    cam: &CameraTrack,
+    len: usize,
+    locks: CameraChannelLocks,
+    selection: &mut TimelineSelection,
+    res: &mut CameraMenuResult,
+) {
+    res.discard_depth_free_preview = true;
+    if !kd.moved {
+        return;
+    }
+    let max_f = (len.max(1) - 1) as i64;
+    let mut edits = Vec::with_capacity(kd.frames.len());
+    let mut new_sel = Vec::with_capacity(kd.frames.len());
+    for orig_f in kd.frames {
+        let Some(src) = cam.multiplane.depth_keys.iter().find(|k| k.frame == orig_f as usize) else { continue };
+        let nf = (i64::from(orig_f) + i64::from(kd.frame_delta)).clamp(0, max_f) as usize;
+        let mut obj = serde_json::Map::new();
+        obj.insert("origFrame".into(), json!(orig_f));
+        obj.insert("newFrame".into(), json!(nf));
+        if !kd.channel.is_locked(locks) && kd.value_delta.abs() > 1e-5 {
+            let nv = kd.channel.clamp_val(kd.channel.depth_key_val(src) + kd.value_delta);
+            obj.insert(kd.channel.json_value_field().into(), json!(nv));
+        }
+        edits.push(Value::Object(obj));
+        new_sel.push(nf);
+    }
+    if !edits.is_empty() {
+        res.stop = true;
+        res.actions.push(("animation.camera.editDepthKeys", json!({ "cameraId": cam.id.0, "edits": edits })));
+        selection.set_camera_frames(new_sel);
+    }
+}
+
 fn commit_key_drag(
     kd: GraphKeyDrag,
     cam: &CameraTrack,
@@ -1630,6 +2014,10 @@ fn commit_key_drag(
     selection: &mut TimelineSelection,
     res: &mut CameraMenuResult,
 ) {
+    if kd.channel.is_depth() {
+        commit_depth_key_drag(kd, cam, len, locks, selection, res);
+        return;
+    }
     if !kd.moved {
         return;
     }
@@ -1656,21 +2044,63 @@ fn commit_key_drag(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn apply_graph_box_select(
+    ui: &egui::Ui,
+    box_rect: Rect,
+    ictx: &GraphInteractCtx<'_>,
+    graph: &CameraGraphState,
+    selection: &mut TimelineSelection,
+) {
+    let mut hit_frames = BTreeSet::new();
+    for k in &ictx.cam.keys {
+        let x = ictx.content_x0 + (k.frame as f32 + 0.5) * ictx.p;
+        if GraphChannel::TWO_D
+            .iter()
+            .any(|&ch| graph.visible[ch as usize] && box_rect.contains(pos2(x, ictx.scales[ch as usize].y_of(ch.key_val(k)))))
+        {
+            hit_frames.insert(k.frame as usize);
+        }
+    }
+    if ictx.cam.multiplane.enabled {
+        for k in &ictx.cam.multiplane.depth_keys {
+            let x = ictx.content_x0 + (k.frame as f32 + 0.5) * ictx.p;
+            if GraphChannel::DEPTH
+                .iter()
+                .any(|&ch| graph.visible[ch as usize] && box_rect.contains(pos2(x, ictx.scales[ch as usize].y_of(ch.depth_key_val(k)))))
+            {
+                hit_frames.insert(k.frame);
+            }
+        }
+    }
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+    if shift {
+        let mut merged = selection.camera_frames().cloned().unwrap_or_default();
+        merged.extend(hit_frames);
+        selection.set_camera_frames(merged);
+    } else if ctrl {
+        let mut merged = selection.camera_frames().cloned().unwrap_or_default();
+        for f in hit_frames {
+            if !merged.remove(&f) {
+                merged.insert(f);
+            }
+        }
+        selection.set_camera_frames(merged);
+    } else if !hit_frames.is_empty() {
+        selection.set_camera_frames(hit_frames);
+    } else {
+        selection.clear();
+    }
+}
+
 fn handle_graph_drag_stop(
     ui: &egui::Ui,
-    cam: &CameraTrack,
-    content_x0: f32,
-    p: f32,
-    len: usize,
-    scales: &[ChannelScale; 4],
-    locks: CameraChannelLocks,
+    ictx: &GraphInteractCtx<'_>,
     selection: &mut TimelineSelection,
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
     if let Some(kd) = graph.key_drag.take() {
-        commit_key_drag(kd, cam, len, locks, selection, res);
+        commit_key_drag(kd, ictx.cam, ictx.len, ictx.locks, selection, res);
     } else if let Some(bd) = graph.bezier_drag.take() {
         let field = bd.channel.json_interp_field();
         let mut edits = vec![json!({
@@ -1686,62 +2116,72 @@ fn handle_graph_drag_stop(
             }));
         }
         res.stop = true;
-        res.actions.push(("animation.camera.editKeys", json!({ "cameraId": bd.camera_id, "edits": edits })));
+        let cmd = if bd.channel.is_depth() {
+            "animation.camera.editDepthKeys"
+        } else {
+            "animation.camera.editKeys"
+        };
+        res.actions.push((cmd, json!({ "cameraId": bd.camera_id, "edits": edits })));
     } else if graph.playhead_drag {
         graph.playhead_drag = false;
     } else if let Some((a, b)) = graph.box_select.take() {
-        let box_rect = Rect::from_two_pos(a, b);
-        let mut hit_frames = BTreeSet::new();
-        for k in &cam.keys {
-            let x = content_x0 + (k.frame as f32 + 0.5) * p;
-            if GraphChannel::ALL.iter().any(|&ch| graph.visible[ch as usize] && box_rect.contains(pos2(x, scales[ch as usize].y_of(ch.key_val(k))))) {
-                hit_frames.insert(k.frame as usize);
-            }
-        }
-        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
-        if shift {
-            let mut merged = selection.camera_frames().cloned().unwrap_or_default();
-            merged.extend(hit_frames);
-            selection.set_camera_frames(merged);
-        } else if ctrl {
-            let mut merged = selection.camera_frames().cloned().unwrap_or_default();
-            for f in hit_frames {
-                if !merged.remove(&f) {
-                    merged.insert(f);
-                }
-            }
-            selection.set_camera_frames(merged);
-        } else if !hit_frames.is_empty() {
-            selection.set_camera_frames(hit_frames);
-        } else {
-            selection.clear();
-        }
+        apply_graph_box_select(ui, Rect::from_two_pos(a, b), ictx, graph, selection);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_graph_click(
     ui: &egui::Ui,
     pos: Pos2,
-    cam: &CameraTrack,
-    content_x0: f32,
-    p: f32,
-    scales: &[ChannelScale; 4],
+    ictx: &GraphInteractCtx<'_>,
     selection: &mut TimelineSelection,
     cam_ui: &mut CameraUiState<'_>,
 ) {
-    if let Some((kf, ch)) = find_hit_key(pos, cam, content_x0, p, scales, cam_ui.graph) {
+    if let Some((kf, ch)) = find_hit_key(pos, ictx.cam, ictx.content_x0, ictx.p, ictx.scales, cam_ui.graph) {
         cam_ui.graph.active_channel = ch;
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         if ui.input(|i| i.modifiers.shift) {
             let anchor = cam_ui.key_anchor.unwrap_or(kf as usize);
-            let all_frames: Vec<usize> = cam.keys.iter().map(|k| k.frame as usize).collect();
+            let all_frames: Vec<usize> = if ch.is_depth() {
+                ictx.cam.multiplane.depth_keys.iter().map(|k| k.frame).collect()
+            } else {
+                ictx.cam.keys.iter().map(|k| k.frame as usize).collect()
+            };
             selection.select_camera_range(&all_frames, anchor, kf as usize, ctrl);
         } else {
             selection.select_camera_frame(kf as usize, ctrl);
             *cam_ui.key_anchor = Some(kf as usize);
         }
     } else if !ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+        selection.clear();
+    }
+}
+
+fn handle_depth_delete_key(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    cam: &CameraTrack,
+    graph: &CameraGraphState,
+    selection: &mut TimelineSelection,
+    res: &mut CameraMenuResult,
+) {
+    let text_focus = crate::shortcut_dispatch::Focus::of(ui.ctx()) == crate::shortcut_dispatch::Focus::Text;
+    if !graph.active_channel.is_depth() || !cam.multiplane.enabled || cam.locked || text_focus {
+        return;
+    }
+    if !(resp.hovered() || resp.has_focus()) {
+        return;
+    }
+    if !ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+        return;
+    }
+    let del_frames: Vec<usize> = selection
+        .camera_frames()
+        .map(|s| s.iter().copied().filter(|f| cam.multiplane.depth_keys.iter().any(|k| k.frame == *f)).collect())
+        .unwrap_or_default();
+    if !del_frames.is_empty() {
+        res.stop = true;
+        res.discard_depth_free_preview = true;
+        res.actions.push(("animation.camera.deleteDepthKeys", json!({ "cameraId": cam.id.0, "frames": del_frames })));
         selection.clear();
     }
 }
@@ -1771,27 +2211,18 @@ fn apply_graph_playhead_follow(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_graph_interaction(
     ui: &mut egui::Ui,
     t: &Tokens,
-    plot_rect: Rect,
-    cam: &CameraTrack,
+    ictx: &GraphInteractCtx<'_>,
     scroll: &mut GraphRulerScroll<'_>,
-    p: f32,
-    len: usize,
-    cur: usize,
-    scales: &[ChannelScale; 4],
-    handles: &[BezierHandleVisual],
-    locks: CameraChannelLocks,
     selection: &mut TimelineSelection,
     cam_ui: &mut CameraUiState<'_>,
     res: &mut CameraMenuResult,
 ) {
     let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
-    let content_x0 = plot_rect.left() - cur_sx;
-    let resp = ui.interact(plot_rect, egui::Id::unique("tl-cam-graph-plot"), Sense::click_and_drag());
-    let ph_x = content_x0 + (cur as f32 + 0.5) * p;
+    let resp = ui.interact(ictx.plot_rect, egui::Id::unique("tl-cam-graph-plot"), Sense::click_and_drag());
+    let ph_x = ictx.content_x0 + (ictx.cur as f32 + 0.5) * ictx.p;
     let no_other_drag = cam_ui.graph.key_drag.is_none() && cam_ui.graph.bezier_drag.is_none() && cam_ui.graph.box_select.is_none();
     if cam_ui.graph.playhead_drag
         || (no_other_drag && resp.hover_pos().is_some_and(|hp| (hp.x - ph_x).abs() <= PLAYHEAD_HIT_PX))
@@ -1804,26 +2235,26 @@ fn handle_graph_interaction(
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(pointer)
     {
-        handle_graph_drag_start(ui, pos, cam, content_x0, p, cur, scales, handles, selection, cam_ui);
+        handle_graph_drag_start(ui, pos, ictx, selection, cam_ui);
     }
     if resp.dragged_by(egui::PointerButton::Primary)
         && let Some(pos) = pointer
     {
         if cam_ui.graph.bezier_drag.is_some() {
-            let active_scale = scales[cam_ui.graph.active_channel as usize];
-            update_bezier_drag(pos, handles, &cam.keys, active_scale, content_x0, p, cam_ui.graph);
+            let active_scale = ictx.scales[cam_ui.graph.active_channel as usize];
+            update_bezier_drag(pos, ictx.handles, ictx.active_pts, active_scale, ictx.content_x0, ictx.p, cam_ui.graph);
         } else if cam_ui.graph.key_drag.is_some() {
-            update_key_drag(ui, pos, p, scales, locks, cam_ui.graph);
+            update_key_drag(ui, pos, ictx, cam_ui.graph, res);
         } else if cam_ui.graph.playhead_drag {
             let dt = ui.input(|i| i.unstable_dt);
             let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
                 pointer_x: pos.x,
-                vis_left: plot_rect.left(),
-                vis_right: plot_rect.right(),
+                vis_left: ictx.plot_rect.left(),
+                vis_right: ictx.plot_rect.right(),
                 scroll_x: cur_sx,
                 max_scroll_x: scroll.max_sx,
-                pitch: p,
-                duration: len,
+                pitch: ictx.p,
+                duration: ictx.len,
                 dt,
             });
             res.stop = true;
@@ -1832,7 +2263,7 @@ fn handle_graph_interaction(
                 *scroll.zoom_scroll_changed = true;
                 ui.ctx().request_repaint();
             }
-            if target != cur {
+            if target != ictx.cur {
                 res.scrubbed_frame = Some(target);
                 res.scrub_is_drag = true;
                 res.actions.push(("timeline.setFrame", json!({ "frame": target })));
@@ -1843,15 +2274,50 @@ fn handle_graph_interaction(
     }
     if let Some((a, b)) = cam_ui.graph.box_select {
         let box_rect = Rect::from_two_pos(a, b);
-        ui.painter().with_clip_rect(plot_rect).rect_filled(box_rect, CornerRadius::ZERO, t.accent_soft.gamma_multiply(0.35));
-        ui.painter().with_clip_rect(plot_rect).rect_stroke(box_rect, CornerRadius::ZERO, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+        ui.painter().with_clip_rect(ictx.plot_rect).rect_filled(box_rect, CornerRadius::ZERO, t.accent_soft.gamma_multiply(0.35));
+        ui.painter().with_clip_rect(ictx.plot_rect).rect_stroke(box_rect, CornerRadius::ZERO, Stroke::new(1.0, t.accent), StrokeKind::Inside);
     }
     if resp.drag_stopped() {
-        handle_graph_drag_stop(ui, cam, content_x0, p, len, scales, locks, selection, cam_ui.graph, res);
+        handle_graph_drag_stop(ui, ictx, selection, cam_ui.graph, res);
     }
     if resp.clicked() && let Some(pos) = pointer {
-        handle_graph_click(ui, pos, cam, content_x0, p, scales, selection, cam_ui);
+        handle_graph_click(ui, pos, ictx, selection, cam_ui);
     }
+    handle_depth_delete_key(ui, &resp, ictx.cam, cam_ui.graph, selection, res);
+}
+
+fn ensure_valid_active_channel(cam: Option<&CameraTrack>, graph: &mut CameraGraphState) {
+    if graph.active_channel.is_depth() && !cam.is_some_and(|c| c.multiplane.enabled) {
+        graph.active_channel = GraphChannel::X;
+        if !graph.visible[GraphChannel::X as usize] {
+            graph.visible[GraphChannel::X as usize] = true;
+        }
+    }
+}
+
+fn build_all_channel_scales(
+    scale_keys: &[CameraKey],
+    scale_depth_keys: &[CameraDepthKey],
+    selection: &TimelineSelection,
+    graph: &CameraGraphState,
+    plot_rect: Rect,
+) -> [ChannelScale; 6] {
+    let mut scales = [
+        channel_scale_points(GraphChannel::X, &channel_points_from_keys(scale_keys, GraphChannel::X), selection, graph, plot_rect),
+        channel_scale_points(GraphChannel::Y, &channel_points_from_keys(scale_keys, GraphChannel::Y), selection, graph, plot_rect),
+        channel_scale_points(GraphChannel::Zoom, &channel_points_from_keys(scale_keys, GraphChannel::Zoom), selection, graph, plot_rect),
+        channel_scale_points(GraphChannel::Rotation, &channel_points_from_keys(scale_keys, GraphChannel::Rotation), selection, graph, plot_rect),
+        channel_scale_points(GraphChannel::CamZ, &channel_points_from_depth_keys(scale_depth_keys, GraphChannel::CamZ), selection, graph, plot_rect),
+        channel_scale_points(GraphChannel::FocusZ, &channel_points_from_depth_keys(scale_depth_keys, GraphChannel::FocusZ), selection, graph, plot_rect),
+    ];
+    if let Some(kd) = &graph.key_drag {
+        scales[kd.channel as usize] = ChannelScale {
+            min_v: kd.locked_scale.0,
+            max_v: kd.locked_scale.1,
+            rect: plot_rect,
+        };
+    }
+    scales
 }
 
 pub(crate) fn paint_camera_graph_editor(
@@ -1866,6 +2332,7 @@ pub(crate) fn paint_camera_graph_editor(
     if full.width() < 40.0 || full.height() < 40.0 {
         return;
     }
+    ensure_valid_active_channel(params.cam, cam_ui.graph);
     ui.set_clip_rect(full.intersect(ui.clip_rect()));
     let toolbar_h = if full.width() >= 980.0 { 26.0 } else { 50.0 };
     let toolbar_rect = Rect::from_min_max(full.min, pos2(full.right(), (full.top() + toolbar_h).min(full.bottom())));
@@ -1901,6 +2368,7 @@ pub(crate) fn paint_camera_graph_editor(
     }
     let tree_rect = Rect::from_min_max(pos2(outliner_rect.left(), outliner_rect.top() + outliner_hdr_h), outliner_rect.max);
     paint_maya_outliner(ui, t, tree_rect, params, cam_ui, res);
+    ensure_valid_active_channel(params.cam, cam_ui.graph);
 
     let len = params.tl.duration.max(1);
     let cur = params.tl.current.min(len - 1);
@@ -1937,27 +2405,22 @@ pub(crate) fn paint_camera_graph_editor(
     let last_vis = (((plot_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
 
     let mut preview_keys = Vec::new();
+    let mut preview_depth_keys = Vec::new();
     if let Some(c) = params.cam {
         build_preview_keys(c, cam_ui.graph.key_drag.as_ref(), len, &mut preview_keys);
+        build_preview_depth_keys(c, cam_ui.graph.key_drag.as_ref(), len, &mut preview_depth_keys);
     }
     let scale_keys: &[CameraKey] = if cam_ui.graph.key_drag.is_some() {
         params.cam.map_or(&preview_keys[..], |c| c.keys.as_slice())
     } else {
         &preview_keys[..]
     };
-    let mut scales = [
-        channel_scale(GraphChannel::X, scale_keys, selection, cam_ui.graph, plot_rect),
-        channel_scale(GraphChannel::Y, scale_keys, selection, cam_ui.graph, plot_rect),
-        channel_scale(GraphChannel::Zoom, scale_keys, selection, cam_ui.graph, plot_rect),
-        channel_scale(GraphChannel::Rotation, scale_keys, selection, cam_ui.graph, plot_rect),
-    ];
-    if let Some(kd) = &cam_ui.graph.key_drag {
-        scales[kd.channel as usize] = ChannelScale {
-            min_v: kd.locked_scale.0,
-            max_v: kd.locked_scale.1,
-            rect: plot_rect,
-        };
-    }
+    let scale_depth_keys: &[CameraDepthKey] = if cam_ui.graph.key_drag.is_some() {
+        params.cam.map_or(&preview_depth_keys[..], |c| c.multiplane.depth_keys.as_slice())
+    } else {
+        &preview_depth_keys[..]
+    };
+    let scales = build_all_channel_scales(scale_keys, scale_depth_keys, selection, cam_ui.graph, plot_rect);
 
     let active_ch = cam_ui.graph.active_channel;
     let painter = ui.painter().with_clip_rect(plot_rect);
@@ -1965,31 +2428,66 @@ pub(crate) fn paint_camera_graph_editor(
 
     let Some(c) = params.cam else { return };
     let mut pts_scratch = std::mem::take(&mut cam_ui.graph.curve_pts_scratch);
+    let curve_ctx = CurvePaintCtx {
+        t,
+        cam_id: c.id.0,
+        content_x0,
+        p,
+        first_vis,
+        last_vis,
+        len,
+        selection,
+        key_drag: cam_ui.graph.key_drag.as_ref(),
+        bezier_drag: cam_ui.graph.bezier_drag,
+    };
     for ch in GraphChannel::ALL {
         let idx = ch as usize;
-        if cam_ui.graph.visible[idx] && ch != active_ch {
-            paint_channel_curves(&painter, t, c.id.0, &preview_keys, ch, scales[idx], content_x0, p, first_vis, last_vis, len, selection, cam_ui.graph.key_drag.as_ref(), cam_ui.graph.bezier_drag, false, &mut pts_scratch);
+        if (ch.is_depth() && !c.multiplane.enabled) || !cam_ui.graph.visible[idx] || ch == active_ch {
+            continue;
         }
+        let pts = channel_points_for_cam(&preview_keys, &preview_depth_keys, ch);
+        paint_channel_curves(&painter, &pts, ch, scales[idx], &curve_ctx, false, &mut pts_scratch);
     }
-    if cam_ui.graph.visible[active_ch as usize] {
-        paint_channel_curves(&painter, t, c.id.0, &preview_keys, active_ch, scales[active_ch as usize], content_x0, p, first_vis, last_vis, len, selection, cam_ui.graph.key_drag.as_ref(), cam_ui.graph.bezier_drag, true, &mut pts_scratch);
+    let active_pts = channel_points_for_cam(&preview_keys, &preview_depth_keys, active_ch);
+    if cam_ui.graph.visible[active_ch as usize] && (!active_ch.is_depth() || c.multiplane.enabled) {
+        paint_channel_curves(&painter, &active_pts, active_ch, scales[active_ch as usize], &curve_ctx, true, &mut pts_scratch);
     }
     cam_ui.graph.curve_pts_scratch = pts_scratch;
 
-    let handles = if cam_ui.graph.visible[active_ch as usize] {
-        collect_active_bezier_handles(c.id.0, &preview_keys, active_ch, scales[active_ch as usize], content_x0, p, cur, selection, cam_ui.graph.bezier_drag)
+    let handles = if cam_ui.graph.visible[active_ch as usize] && (!active_ch.is_depth() || c.multiplane.enabled) {
+        let hctx = HandleCollectCtx {
+            cam_id: c.id.0,
+            content_x0,
+            p,
+            cur,
+            selection,
+            bezier_drag: cam_ui.graph.bezier_drag,
+        };
+        collect_active_bezier_handles(&active_pts, active_ch, scales[active_ch as usize], &hctx)
     } else {
         Vec::new()
     };
     paint_bezier_handles(&painter, t, active_ch, &handles);
 
     let locks = locks_for_cam(params.locks_by_cam, c.id.0);
+    let ictx = GraphInteractCtx {
+        plot_rect,
+        cam: c,
+        content_x0,
+        p,
+        len,
+        cur,
+        scales: &scales,
+        handles: &handles,
+        active_pts: &active_pts,
+        locks,
+    };
     let mut interact_scroll = GraphRulerScroll {
         scroll_x: params.scroll_x,
         max_sx: render_max_sx,
         zoom_scroll_changed: params.zoom_scroll_changed,
     };
-    handle_graph_interaction(ui, t, plot_rect, c, &mut interact_scroll, p, len, cur, &scales, &handles, locks, selection, cam_ui, res);
+    handle_graph_interaction(ui, t, &ictx, &mut interact_scroll, selection, cam_ui, res);
 }
 
 #[cfg(test)]
@@ -2026,31 +2524,91 @@ mod tests {
     #[test]
     fn outliner_channel_isolation_ctrl_shift_and_parent_restore() {
         let mut g = CameraGraphState::default();
-        assert_eq!(g.visible, [true; 4]);
+        assert_eq!(g.visible, [true; 6]);
 
         // Plain click isolates Y.
         apply_outliner_channel_click(&mut g, GraphChannel::Y, false, false);
-        assert_eq!(g.visible, [false, true, false, false]);
+        assert_eq!(g.visible, [false, true, false, false, false, false]);
         assert_eq!(g.active_channel, GraphChannel::Y);
 
-        // Ctrl+Click adds Rotation without hiding Y.
-        apply_outliner_channel_click(&mut g, GraphChannel::Rotation, true, false);
-        assert_eq!(g.visible, [false, true, false, true]);
-        assert_eq!(g.active_channel, GraphChannel::Rotation);
+        // Ctrl+Click adds FocusZ without hiding Y.
+        apply_outliner_channel_click(&mut g, GraphChannel::FocusZ, true, false);
+        assert_eq!(g.visible, [false, true, false, false, false, true]);
+        assert_eq!(g.active_channel, GraphChannel::FocusZ);
 
-        // Ctrl+Click toggles Rotation off again.
-        apply_outliner_channel_click(&mut g, GraphChannel::Rotation, true, false);
-        assert_eq!(g.visible, [false, true, false, false]);
+        // Ctrl+Click toggles FocusZ off again.
+        apply_outliner_channel_click(&mut g, GraphChannel::FocusZ, true, false);
+        assert_eq!(g.visible, [false, true, false, false, false, false]);
         assert_eq!(g.active_channel, GraphChannel::Y);
 
-        // Shift+Click from Y to Rotation selects [Y, Zoom, Rotation].
+        // Shift+Click from Y to CamZ selects [Y, Zoom, Rotation, CamZ].
         apply_outliner_channel_click(&mut g, GraphChannel::Y, false, false);
-        apply_outliner_channel_click(&mut g, GraphChannel::Rotation, false, true);
-        assert_eq!(g.visible, [false, true, true, true]);
+        apply_outliner_channel_click(&mut g, GraphChannel::CamZ, false, true);
+        assert_eq!(g.visible, [false, true, true, true, true, false]);
 
-        // Clicking parent camera restores all 4 channels.
+        // Clicking parent camera restores all 6 channels.
         apply_outliner_camera_click(&mut g);
-        assert_eq!(g.visible, [true; 4]);
+        assert_eq!(g.visible, [true; 6]);
+    }
+
+    #[test]
+    fn depth_channels_metadata_and_json_fields() {
+        assert!(GraphChannel::CamZ.is_depth());
+        assert!(GraphChannel::FocusZ.is_depth());
+        assert!(!GraphChannel::X.is_depth());
+        assert!(!GraphChannel::Rotation.is_depth());
+
+        assert_eq!(GraphChannel::CamZ.label(), "Cam Z");
+        assert_eq!(GraphChannel::CamZ.outliner_label(), "Camera Z");
+        assert_eq!(GraphChannel::CamZ.unit(), "z");
+        assert_eq!(GraphChannel::CamZ.json_value_field(), "camZ");
+        assert_eq!(GraphChannel::CamZ.json_interp_field(), "interpCamZ");
+        assert_eq!(GraphChannel::CamZ.json_lock_field(), "lockCamZ");
+        assert_eq!(GraphChannel::CamZ.default_half_span(), 300.0);
+
+        assert_eq!(GraphChannel::FocusZ.label(), "Focus Z");
+        assert_eq!(GraphChannel::FocusZ.outliner_label(), "Focus Z");
+        assert_eq!(GraphChannel::FocusZ.unit(), "z");
+        assert_eq!(GraphChannel::FocusZ.json_value_field(), "focusZ");
+        assert_eq!(GraphChannel::FocusZ.json_interp_field(), "interpFocusZ");
+        assert_eq!(GraphChannel::FocusZ.json_lock_field(), "lockFocusZ");
+        assert_eq!(GraphChannel::FocusZ.default_half_span(), 300.0);
+    }
+
+    #[test]
+    fn depth_channels_clamping_locks_and_auto_tangent() {
+        // Clamping respects [-MAX_DEPTH_Z, MAX_DEPTH_Z] and maps non-finite to 0.0.
+        for ch in GraphChannel::DEPTH {
+            assert_eq!(ch.clamp_val(MAX_DEPTH_Z + 500.0), MAX_DEPTH_Z);
+            assert_eq!(ch.clamp_val(-MAX_DEPTH_Z - 500.0), -MAX_DEPTH_Z);
+            assert_eq!(ch.clamp_val(125.0), 125.0);
+            assert_eq!(ch.clamp_val(f32::NAN), 0.0);
+            assert_eq!(ch.clamp_val(f32::INFINITY), 0.0);
+        }
+
+        // Lock mapping isolates cam_z and focus_z accurately.
+        let cam_z_lock = CameraChannelLocks { cam_z: true, ..CameraChannelLocks::default() };
+        assert!(GraphChannel::CamZ.is_locked(cam_z_lock));
+        assert!(!GraphChannel::FocusZ.is_locked(cam_z_lock));
+        assert!(!GraphChannel::X.is_locked(cam_z_lock));
+
+        let focus_z_lock = CameraChannelLocks { focus_z: true, ..CameraChannelLocks::default() };
+        assert!(!GraphChannel::CamZ.is_locked(focus_z_lock));
+        assert!(GraphChannel::FocusZ.is_locked(focus_z_lock));
+
+        // Depth auto-tangent produces smooth, zero-overshoot curves on CamZ/FocusZ.
+        let dkeys = vec![
+            CameraDepthKey { frame: 0, cam_z: 0.0, focus_z: 100.0, ..CameraDepthKey::default() },
+            CameraDepthKey { frame: 10, cam_z: 400.0, focus_z: 500.0, ..CameraDepthKey::default() },
+            CameraDepthKey { frame: 20, cam_z: 0.0, focus_z: 200.0, ..CameraDepthKey::default() },
+        ];
+        for ch in GraphChannel::DEPTH {
+            let seg = compute_auto_tangent_depth(&dkeys, 0, ch);
+            for s in 0..=20 {
+                let u = seg.eval_f64(s as f64 / 20.0);
+                assert!((-1e-5..=1.0 + 1e-5).contains(&u), "depth overshoot u={u}");
+            }
+        }
     }
 
     #[test]

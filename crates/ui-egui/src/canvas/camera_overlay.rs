@@ -11,7 +11,7 @@ use crate::canvas::{ViewXform, fit_view};
 use crate::state::View;
 use crate::theme::Tokens;
 
-pub(crate) use super::camera_gizmo::{CameraDragSnapshot, handle_camera_canvas_drag, paint_viewfinder_overlay};
+pub(crate) use super::camera_gizmo::{CameraDragSnapshot, CameraGizmoHandle, handle_camera_canvas_drag, paint_viewfinder_overlay};
 
 pub(crate) const MAX_LIVE_PREVIEW_SIDE_PLAYING: u32 = 960;
 pub(crate) const MAX_LIVE_PREVIEW_SIDE_PAUSED: u32 = 1600;
@@ -129,6 +129,57 @@ pub(crate) fn effective_edit_pose(app: &PhotocraftApp, cam: &CameraTrack, frame:
         return pose;
     }
     cam.eval_base_at(frame, fps)
+}
+
+fn live_depth_preview_override(app: &PhotocraftApp, cam: &CameraTrack, frame: usize) -> Option<photocraft_doc::CameraDepthPose> {
+    if let Some(drag) = &app.ui.timeline.camera_drag
+        && drag.handle == CameraGizmoHandle::DollyZ
+        && drag.camera_id == cam.id.0
+        && drag.frame == frame
+    {
+        return Some(drag.current_depth_pose);
+    }
+    if let Some((cid, f, depth_pose)) = app.ui.timeline.camera_depth_free_preview
+        && cid == cam.id.0
+        && f == frame
+    {
+        return Some(depth_pose);
+    }
+    None
+}
+
+/// Effective 2.5D depth pose (`cam_z`, `focus_z`) at `frame`, honoring live DollyZ drag and depth preview.
+pub(crate) fn effective_depth_pose(app: &PhotocraftApp, cam: &CameraTrack, frame: usize) -> photocraft_doc::CameraDepthPose {
+    live_depth_preview_override(app, cam, frame).unwrap_or_else(|| cam.multiplane.eval_depth_at(frame))
+}
+
+fn camera_track_with_depth_preview(
+    cam: &CameraTrack,
+    frame: usize,
+    preview_depth: photocraft_doc::CameraDepthPose,
+) -> CameraTrack {
+    let mut tmp = cam.clone();
+    let was_empty = tmp.multiplane.depth_keys.is_empty();
+    let cam_z = photocraft_doc::camera::clamp_depth_z(preview_depth.cam_z);
+    let focus_z = photocraft_doc::camera::clamp_depth_z(preview_depth.focus_z);
+    let mut key = tmp
+        .multiplane
+        .depth_keys
+        .iter()
+        .find(|k| k.frame == frame)
+        .cloned()
+        .unwrap_or_else(|| photocraft_doc::CameraDepthKey {
+            frame,
+            ..photocraft_doc::CameraDepthKey::default()
+        });
+    key.cam_z = cam_z;
+    key.focus_z = focus_z;
+    if was_empty {
+        tmp.multiplane.cam_z = cam_z;
+        tmp.multiplane.dof.focus_z = focus_z;
+    }
+    tmp.multiplane.set_depth_key(key);
+    tmp
 }
 
 fn aperture_base_doc_size(doc: &Document, cam: &CameraTrack) -> (f64, f64) {
@@ -585,7 +636,8 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         Some(base) => pose_with_camera_shake(cam, base, req.frame, tl.fps),
         None => cam.eval_final_at(req.frame, tl.fps),
     };
-    let depth_pose = cam.multiplane.eval_depth_at(req.frame);
+    let depth_override = live_depth_preview_override(app, cam, req.frame);
+    let depth_pose = depth_override.unwrap_or_else(|| cam.multiplane.eval_depth_at(req.frame));
     let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
         doc: resolved,
         revision: st.revision,
@@ -622,7 +674,11 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         if throttled {
             req.ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else {
-            let temp_cam = free_preview_base.map(|base| camera_track_with_preview(cam, req.frame, base));
+            let mut temp_cam = free_preview_base.map(|base| camera_track_with_preview(cam, req.frame, base));
+            if let Some(dp) = depth_override {
+                let base_cam = temp_cam.as_ref().unwrap_or(cam);
+                temp_cam = Some(camera_track_with_depth_preview(base_cam, req.frame, dp));
+            }
             let render_cam = temp_cam.as_ref().unwrap_or(cam);
             let buf = photocraft_compose::camera::render_camera_frame(resolved, render_cam, req.frame, tl.fps, target_w, target_h);
             store_rendered_preview_cache(&mut app.ui.timeline.camera_preview_cache, req.ctx, scene_fp, now, &buf);
@@ -1140,6 +1196,7 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.camera_edit_on_canvas = false;
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_free_preview = None;
+        app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.camera_pip_drag = None;

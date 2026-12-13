@@ -593,6 +593,22 @@ pub(crate) fn dispatch_audio_split_hook(app: &mut PhotocraftApp, ctx: &egui::Con
     run_timeline_cmd(app, ctx, "animation.audio.split", json!({ "clipIds": clip_ids, "atSec": at_sec }), true);
 }
 
+fn active_camera_edits_depth(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    if !app.ui.timeline.camera_graph.active_channel.is_depth() {
+        return false;
+    }
+    let in_graph = pointer_over_camera_graph(app, ctx)
+        || app.ui.timeline.filter_tab == crate::timeline_ui::TimelineFilterTab::CameraGraph;
+    if !in_graph {
+        return false;
+    }
+    app.session.active().is_some_and(|st| {
+        crate::canvas::camera_overlay::active_camera_for_edit(&st.doc)
+            .or_else(|| st.doc.timeline.as_ref().and_then(|t| t.camera.as_ref()))
+            .is_some_and(|c| c.multiplane.enabled)
+    })
+}
+
 fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, frames: &[usize]) -> bool {
     let (cur, cam_id) = app
         .session
@@ -613,7 +629,12 @@ fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Contex
             if !frames.is_empty() {
                 let mut p = base_params;
                 p.insert("frames".into(), json!(frames));
-                run_timeline_cmd(app, ctx, "animation.camera.deleteKeys", serde_json::Value::Object(p), true);
+                let cmd = if active_camera_edits_depth(app, ctx) {
+                    "animation.camera.deleteDepthKeys"
+                } else {
+                    "animation.camera.deleteKeys"
+                };
+                run_timeline_cmd(app, ctx, cmd, serde_json::Value::Object(p), true);
                 app.ui.timeline.selection.clear();
             }
             true
@@ -679,10 +700,14 @@ fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, al
     let hover_aud_track = ctx.input(|i| i.pointer.hover_pos()).and_then(|pos| app.ui.timeline.audio_track_at(pos));
 
     if over_cam_graph || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
-        if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref())
-            && !cam.keys.is_empty()
-        {
-            app.ui.timeline.selection = TimelineSelection::Camera(cam.keys.iter().map(|k| k.frame as usize).collect());
+        if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref()) {
+            if active_camera_edits_depth(app, ctx) {
+                if !cam.multiplane.depth_keys.is_empty() {
+                    app.ui.timeline.selection = TimelineSelection::Camera(cam.multiplane.depth_keys.iter().map(|k| k.frame).collect());
+                }
+            } else if !cam.keys.is_empty() {
+                app.ui.timeline.selection = TimelineSelection::Camera(cam.keys.iter().map(|k| k.frame as usize).collect());
+            }
         }
         return true;
     }

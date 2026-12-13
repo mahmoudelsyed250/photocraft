@@ -67,6 +67,8 @@ pub(crate) struct CameraMenuResult {
     pub fit_camera_to_view: bool,
     pub set_free_preview: Option<(u64, usize, CameraPose)>,
     pub discard_free_preview: bool,
+    pub set_depth_free_preview: Option<(u64, usize, photocraft_doc::CameraDepthPose)>,
+    pub discard_depth_free_preview: bool,
     pub fit_frame_range: Option<(usize, usize)>,
     pub scrubbed_frame: Option<usize>,
     pub scrub_is_drag: bool,
