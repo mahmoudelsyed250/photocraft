@@ -15,14 +15,17 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use photocraft_doc::{CameraDepthPose, CameraPose, CameraTrack, Document, Layer, LayerDepthProjection, clamp_depth_z};
+use photocraft_color::BlendMode;
+use photocraft_doc::{
+    CameraDepthPose, CameraPose, CameraTrack, Document, Layer, LayerContent, LayerDepthProjection, MAX_GROUP_DEPTH, clamp_depth_z,
+};
 use photocraft_geom::{Point, Rect, Size};
 use photocraft_raster::Tile;
 
 use crate::Buffer;
 use crate::camera::{
-    CROP_RENDER_MAX_PIXELS, CameraResampleQuality, PremulGrid, clamp_px, composite_straight_over, hide_ignored_layers,
-    precompute_premul, px_to_premul, sample_bicubic_premul_grid, sample_bilinear_premul_grid, unpremultiply,
+    CROP_RENDER_MAX_PIXELS, CameraResampleQuality, PremulGrid, clamp_px, composite_straight_over, hide_ignored_layers, px_to_premul,
+    sample_bicubic_premul_grid, sample_bilinear_premul_grid, unpremultiply,
 };
 
 /// Default memory cap (512 MiB) for the global 2.5D multiplane pre-FX plane cache.
@@ -38,7 +41,10 @@ const STICKY_BONUS_PER_WEIGHT: u64 = 16;
 struct DepthPlane {
     z_depth: f32,
     maintain_size: bool,
-    layer_indices: Vec<usize>,
+    blend: BlendMode,
+    is_adjustment: bool,
+    layers: Vec<Layer>,
+    content_bounds: Rect,
     fingerprint: u64,
     is_static: bool,
 }
@@ -47,11 +53,9 @@ struct DepthPlane {
 struct PlaneCacheKey {
     doc_id: u64,
     fingerprint: u64,
-    crop_x0: i32,
-    crop_y0: i32,
-    crop_x1: i32,
-    crop_y1: i32,
     mip_level: u8,
+    reduced_w: u32,
+    reduced_h: u32,
 }
 
 struct PlaneCacheEntry {
@@ -209,7 +213,7 @@ fn layer_has_video(layer: &Layer, depth: usize) -> bool {
         .is_some_and(|children| children.iter().any(|c| layer_has_video(c, depth + 1)))
 }
 
-fn compute_plane_fingerprint(doc: &Document, indices: &[usize]) -> u64 {
+fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode) -> u64 {
     let mut h = DefaultHasher::new();
     doc.id.0.hash(&mut h);
     (doc.size.width, doc.size.height).hash(&mut h);
@@ -217,11 +221,9 @@ fn compute_plane_fingerprint(doc: &Document, indices: &[usize]) -> u64 {
     (doc.global_light.angle.to_bits(), doc.global_light.altitude.to_bits()).hash(&mut h);
     doc.icc_profile.as_ref().map(|p| Arc::as_ptr(p) as usize).hash(&mut h);
     doc.patterns.len().hash(&mut h);
+    format!("{blend:?}").hash(&mut h);
     let doc_bounds = doc.bounds();
-    for &idx in indices {
-        let Some(layer) = doc.layers.get(idx) else {
-            continue;
-        };
+    for layer in layers {
         let lb = crate::layer_bounds(layer, doc_bounds);
         (
             layer.id.0,
@@ -243,30 +245,126 @@ fn compute_plane_fingerprint(doc: &Document, indices: &[usize]) -> u64 {
     h.finish()
 }
 
-fn collect_plane_tile_pins(doc: &Document, indices: &[usize]) -> (Vec<Weak<Tile>>, bool) {
+fn collect_plane_tile_pins(_doc: &Document, layers: &[Layer]) -> (Vec<Weak<Tile>>, bool) {
     let mut pins = Vec::new();
     let mut readable = true;
     let mut scratch_hasher = DefaultHasher::new();
-    for &idx in indices {
-        if let Some(layer) = doc.layers.get(idx) {
-            crate::fx_cache::layer_identity(layer, &mut scratch_hasher, &mut |tile| {
-                readable &= tile.scratch_health().is_ok();
-                pins.push(Arc::downgrade(tile));
-            });
-        }
+    for layer in layers {
+        crate::fx_cache::layer_identity(layer, &mut scratch_hasher, &mut |tile| {
+            readable &= tile.scratch_health().is_ok();
+            pins.push(Arc::downgrade(tile));
+        });
     }
     (pins, readable)
 }
 
-fn group_depth_planes(doc: &Document) -> Vec<DepthPlane> {
-    let mut planes: Vec<DepthPlane> = Vec::new();
+fn plane_content_bounds(layers: &[Layer], doc_bounds: Rect) -> Rect {
+    let mut acc = Rect::EMPTY;
+    for layer in layers {
+        let lb = crate::layer_bounds(layer, doc_bounds);
+        if !lb.is_empty() {
+            acc = if acc.is_empty() { lb } else { acc.union(&lb) };
+        }
+    }
+    acc.intersect(&doc_bounds)
+}
+
+fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer], depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    for child in children {
+        if !child.visible || child.ignore_camera {
+            continue;
+        }
+        if canonical_z(child.z_depth).to_bits() != group_z_bits || child.maintain_size != group_ms {
+            return true;
+        }
+        if let LayerContent::Group(sub) = &child.content
+            && group_has_varied_depth(group_z_bits, group_ms, &sub.children, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize) -> Option<&[Layer]> {
+    if depth >= MAX_GROUP_DEPTH || has_clipped || base.blend != BlendMode::PassThrough {
+        return None;
+    }
+    let LayerContent::Group(g) = &base.content else {
+        return None;
+    };
+    let transparent_shell = base.mask.is_none()
+        && base.vector_mask.is_none()
+        && !crate::effects::has_effects(base)
+        && g.artboard.is_none()
+        && base.frame.is_none()
+        && base.blend_if.is_default()
+        && base.excluded_channels == 0;
+    if !transparent_shell {
+        return None;
+    }
+    let gz_bits = canonical_z(base.z_depth).to_bits();
+    group_has_varied_depth(gz_bits, base.maintain_size, &g.children, depth + 1).then_some(g.children.as_slice())
+}
+
+fn push_depth_unit(unit_layers: Vec<Layer>, z_depth: f32, maintain_size: bool, doc_bounds: Rect, planes: &mut Vec<DepthPlane>) {
+    let Some(base) = unit_layers.first() else {
+        return;
+    };
+    let is_adjustment = matches!(base.content, LayerContent::Adjustment(_));
+    let content_bounds = if is_adjustment {
+        doc_bounds
+    } else {
+        let cb = plane_content_bounds(&unit_layers, doc_bounds);
+        if cb.is_empty() {
+            return;
+        }
+        cb
+    };
+    let blend = if base.blend == BlendMode::PassThrough { BlendMode::Normal } else { base.blend };
+    let z_bits = z_depth.to_bits();
+    let unit_static = unit_layers.iter().all(|l| !layer_has_video(l, 0));
+
+    let merge_with_prev = !is_adjustment
+        && blend == BlendMode::Normal
+        && planes.last().is_some_and(|p| {
+            !p.is_adjustment
+                && p.blend == BlendMode::Normal
+                && p.z_depth.to_bits() == z_bits
+                && p.maintain_size == maintain_size
+        });
+    if merge_with_prev && let Some(prev) = planes.last_mut() {
+        prev.layers.extend(unit_layers);
+        prev.content_bounds = prev.content_bounds.union(&content_bounds).intersect(&doc_bounds);
+        prev.is_static &= unit_static;
+    } else {
+        planes.push(DepthPlane {
+            z_depth,
+            maintain_size,
+            blend,
+            is_adjustment,
+            layers: unit_layers,
+            content_bounds,
+            fingerprint: 0,
+            is_static: unit_static,
+        });
+    }
+}
+
+fn collect_depth_planes(layers: &[Layer], depth: usize, ancestor_opacity: f32, doc_bounds: Rect, planes: &mut Vec<DepthPlane>) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
     let mut i = 0;
-    while i < doc.layers.len() {
+    while i < layers.len() {
         let mut end = i + 1;
-        while end < doc.layers.len() && doc.layers.get(end).is_some_and(|l| l.clipped) {
+        while end < layers.len() && layers.get(end).is_some_and(|l| l.clipped) {
             end += 1;
         }
-        let Some(base) = doc.layers.get(i) else {
+        let Some(base) = layers.get(i) else {
             i = end;
             continue;
         };
@@ -274,30 +372,33 @@ fn group_depth_planes(doc: &Document) -> Vec<DepthPlane> {
             i = end;
             continue;
         }
-        let z_depth = canonical_z(base.z_depth);
-        let z_bits = z_depth.to_bits();
-        let maintain_size = base.maintain_size;
-        let unit_static = doc.layers.get(i..end).is_some_and(|s| s.iter().all(|l| !layer_has_video(l, 0)));
-
-        let merge_with_prev = planes
-            .last()
-            .is_some_and(|p| p.z_depth.to_bits() == z_bits && p.maintain_size == maintain_size);
-        if merge_with_prev && let Some(prev) = planes.last_mut() {
-            prev.layer_indices.extend(i..end);
-            prev.is_static &= unit_static;
-        } else {
-            planes.push(DepthPlane {
-                z_depth,
-                maintain_size,
-                layer_indices: (i..end).collect(),
-                fingerprint: 0,
-                is_static: unit_static,
-            });
+        if let Some(children) = can_split_passthrough_group(base, end > i + 1, depth) {
+            let next_opacity = (ancestor_opacity * base.opacity * base.fill_opacity).clamp(0.0, 1.0);
+            collect_depth_planes(children, depth + 1, next_opacity, doc_bounds, planes);
+            i = end;
+            continue;
         }
+        let Some(slice) = layers.get(i..end) else {
+            i = end;
+            continue;
+        };
+        let mut unit_layers: Vec<Layer> = slice.to_vec();
+        if ancestor_opacity < 1.0
+            && let Some(first) = unit_layers.first_mut()
+        {
+            first.opacity = (first.opacity * ancestor_opacity).clamp(0.0, 1.0);
+        }
+        push_depth_unit(unit_layers, canonical_z(base.z_depth), base.maintain_size, doc_bounds, planes);
         i = end;
     }
+}
+
+fn group_depth_planes(doc: &Document) -> Vec<DepthPlane> {
+    let mut planes: Vec<DepthPlane> = Vec::new();
+    collect_depth_planes(&doc.layers, 0, 1.0, doc.bounds(), &mut planes);
+    planes.sort_by(|a, b| b.z_depth.total_cmp(&a.z_depth));
     for plane in &mut planes {
-        plane.fingerprint = compute_plane_fingerprint(doc, &plane.layer_indices);
+        plane.fingerprint = compute_plane_fingerprint(doc, &plane.layers, plane.blend);
     }
     planes
 }
@@ -341,8 +442,6 @@ fn evaluate_plane_samples(
 ) -> Vec<PlaneSample> {
     let doc_bounds = doc.bounds();
     let doc_w = doc.size.width.max(1) as f32;
-    let base_iso = (f64::from(doc.size.width.max(1)) / f64::from(out_size.width.max(1)))
-        .min(f64::from(doc.size.height.max(1)) / f64::from(out_size.height.max(1)));
     let mut active = Vec::with_capacity(shutter.len());
     for &(base_pose, depth_pose) in shutter {
         let proj = track.multiplane.project_layer(doc_w, plane.z_depth, plane.maintain_size, depth_pose);
@@ -350,14 +449,15 @@ fn evaluate_plane_samples(
             continue;
         }
         let eff_zoom = (base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
+        let scale_safe = proj.scale.max(1e-4);
+        let pan_ratio = proj.parallax_factor / scale_safe;
         let effective_pose = CameraPose {
-            x: base_pose.x * proj.parallax_factor,
-            y: base_pose.y * proj.parallax_factor,
+            x: base_pose.x * pan_ratio,
+            y: base_pose.y * pan_ratio,
             zoom: eff_zoom,
             rotation: base_pose.rotation,
         };
-        let doc_per_out = base_iso / f64::from(eff_zoom);
-        let blur_halo = (f64::from(proj.blur_radius_px.max(0.0)) * doc_per_out).ceil().clamp(0.0, 256.0) as i32;
+        let blur_halo = (f64::from(proj.blur_radius_px.max(0.0)) / f64::from(eff_zoom)).ceil().clamp(0.0, 256.0) as i32;
         let roi = effective_pose
             .viewport_doc_bounds(doc.size, out_size, pad.saturating_add(blur_halo))
             .intersect(&doc_bounds);
@@ -391,7 +491,7 @@ fn select_mip_level(doc_size: Size, out_size: Size, samples: &[PlaneSample], cro
     }
 }
 
-fn build_plane_document(doc: &Document, indices: &[usize], strip_ignored: bool) -> Document {
+fn build_plane_document(doc: &Document, plane: &DepthPlane, strip_ignored: bool) -> Document {
     let mut sub = Document::new("__multiplane_batch", doc.size, doc.mode, doc.depth);
     sub.id = doc.id;
     sub.resolution_dpi = doc.resolution_dpi;
@@ -400,11 +500,34 @@ fn build_plane_document(doc: &Document, indices: &[usize], strip_ignored: bool) 
     sub.patterns = doc.patterns.clone();
     sub.color_table = doc.color_table.clone();
     sub.duotone = doc.duotone.clone();
-    sub.layers = indices.iter().filter_map(|&idx| doc.layers.get(idx).cloned()).collect();
+    sub.layers = plane.layers.clone();
+    if plane.blend != BlendMode::Normal
+        && let Some(first) = sub.layers.first_mut()
+    {
+        first.blend = BlendMode::Normal;
+    }
     if strip_ignored {
         hide_ignored_layers(&mut sub.layers);
     }
     sub
+}
+
+fn premultiply_buffer_in_place(buf: &mut Buffer) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        buf.px.par_chunks_mut(16 * 1024).for_each(|chunk| {
+            for p in chunk {
+                *p = px_to_premul(*p);
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for p in &mut buf.px {
+            *p = px_to_premul(*p);
+        }
+    }
 }
 
 fn downsample_2x_row_premul(src: &[[f32; 4]], sw: usize, sh: usize, dy: usize, dst_row: &mut [[f32; 4]], unpremul_out: bool) {
@@ -463,10 +586,10 @@ fn downsample_2x_buffer(src: &Buffer, straight_io: bool) -> Buffer {
 fn build_mip_from_base(base: Buffer, mip_level: u8) -> Buffer {
     match mip_level {
         0 => base,
-        1 => downsample_2x_buffer(&base, true),
+        1 => downsample_2x_buffer(&base, false),
         _ => {
-            let m1 = downsample_2x_buffer(&base, true);
-            downsample_2x_buffer(&m1, true)
+            let m1 = downsample_2x_buffer(&base, false);
+            downsample_2x_buffer(&m1, false)
         }
     }
 }
@@ -479,64 +602,122 @@ struct SourceMapping {
     scale_y: f64,
 }
 
+fn quantized_reduced_dims(doc_size: Size, out_size: Size) -> (u32, u32) {
+    let doc_w = doc_size.width.max(1);
+    let doc_h = doc_size.height.max(1);
+    let raw_w = out_size.width.saturating_mul(2).clamp(1, doc_w);
+    let raw_h = out_size.height.saturating_mul(2).clamp(1, doc_h);
+    let mut rw = raw_w.div_ceil(256).saturating_mul(256).clamp(1, doc_w);
+    let mut rh = raw_h.div_ceil(256).saturating_mul(256).clamp(1, doc_h);
+    let prod = u64::from(rw).saturating_mul(u64::from(rh));
+    if prod > CROP_RENDER_MAX_PIXELS {
+        let scale = (CROP_RENDER_MAX_PIXELS as f64 / prod as f64).sqrt();
+        rw = ((f64::from(rw) * scale).floor() as u32).max(1);
+        rh = ((f64::from(rh) * scale).floor() as u32).max(1);
+        while u64::from(rw).saturating_mul(u64::from(rh)) > CROP_RENDER_MAX_PIXELS {
+            if rw >= rh && rw > 1 {
+                rw -= 1;
+            } else if rh > 1 {
+                rh -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (rw, rh)
+}
+
+fn reduced_source_mapping(doc_size: Size, src: &Buffer) -> SourceMapping {
+    SourceMapping {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        scale_x: f64::from(src.rect.width()) / f64::from(doc_size.width.max(1)),
+        scale_y: f64::from(src.rect.height()) / f64::from(doc_size.height.max(1)),
+    }
+}
+
+fn fetch_or_render_oversized_plane(
+    doc: &Document,
+    plane: &DepthPlane,
+    out_size: Size,
+    frame_tag: u64,
+    strip_ignored: bool,
+) -> (Arc<Buffer>, SourceMapping) {
+    let (reduced_w, reduced_h) = quantized_reduced_dims(doc.size, out_size);
+    let key = PlaneCacheKey {
+        doc_id: doc.id.0,
+        fingerprint: plane.fingerprint,
+        mip_level: 0,
+        reduced_w,
+        reduced_h,
+    };
+    if let Some(hit) = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key, frame_tag) {
+        let map = reduced_source_mapping(doc.size, &hit);
+        return (hit, map);
+    }
+
+    let generation = photocraft_raster::spill::read_error_generation();
+    let sub = build_plane_document(doc, plane, strip_ignored);
+    let mut src = crate::render_reduced(&sub, reduced_w, reduced_h);
+    premultiply_buffer_in_place(&mut src);
+    let map = reduced_source_mapping(doc.size, &src);
+    let arc = Arc::new(src);
+    let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
+    if readable && photocraft_raster::spill::check_since(generation).is_ok() {
+        multiplane_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
+    }
+    (arc, map)
+}
+
 fn fetch_or_render_plane(
     doc: &Document,
     plane: &DepthPlane,
-    crop_rect: Rect,
     out_size: Size,
     mip_level: u8,
     frame_tag: u64,
 ) -> (Arc<Buffer>, SourceMapping) {
-    let crop_pixels = u64::from(crop_rect.width()).saturating_mul(u64::from(crop_rect.height()));
+    let bounds = plane.content_bounds;
+    let content_pixels = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
     let strip_ignored = doc.has_camera_ignored_layers();
-    if crop_pixels > CROP_RENDER_MAX_PIXELS {
-        let src_w = out_size.width.saturating_mul(2).clamp(1, doc.size.width.max(1));
-        let src_h = out_size.height.saturating_mul(2).clamp(1, doc.size.height.max(1));
-        let sub = build_plane_document(doc, &plane.layer_indices, strip_ignored);
-        let src = crate::render_reduced(&sub, src_w, src_h);
-        let map = SourceMapping {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            scale_x: f64::from(src.rect.width()) / f64::from(doc.size.width.max(1)),
-            scale_y: f64::from(src.rect.height()) / f64::from(doc.size.height.max(1)),
-        };
-        return (Arc::new(src), map);
+    if content_pixels > CROP_RENDER_MAX_PIXELS {
+        return fetch_or_render_oversized_plane(doc, plane, out_size, frame_tag, strip_ignored);
     }
 
     let mip_scale = 1.0 / f64::from(1u32 << mip_level.min(2));
     let map = SourceMapping {
-        origin_x: f64::from(crop_rect.x0),
-        origin_y: f64::from(crop_rect.y0),
+        origin_x: f64::from(bounds.x0),
+        origin_y: f64::from(bounds.y0),
         scale_x: mip_scale,
         scale_y: mip_scale,
     };
     let key = PlaneCacheKey {
         doc_id: doc.id.0,
         fingerprint: plane.fingerprint,
-        crop_x0: crop_rect.x0,
-        crop_y0: crop_rect.y0,
-        crop_x1: crop_rect.x1,
-        crop_y1: crop_rect.y1,
         mip_level,
+        reduced_w: 0,
+        reduced_h: 0,
     };
 
     if let Some(hit) = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key, frame_tag) {
         return (hit, map);
     }
 
-    // If a full-resolution mip 0 is already cached for this exact ROI, downsample from it without re-rendering.
+    // If a full-resolution mip 0 is already cached for this plane, downsample from it without re-rendering.
     if mip_level > 0 {
         let mip0_key = PlaneCacheKey { mip_level: 0, ..key };
         let base_hit = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(mip0_key, frame_tag);
         if let Some(base_buf) = base_hit {
             let derived = if mip_level == 1 {
-                downsample_2x_buffer(&base_buf, true)
+                downsample_2x_buffer(&base_buf, false)
             } else {
-                let m1 = downsample_2x_buffer(&base_buf, true);
-                downsample_2x_buffer(&m1, true)
+                let m1 = downsample_2x_buffer(&base_buf, false);
+                downsample_2x_buffer(&m1, false)
             };
             let arc = Arc::new(derived);
-            let (pins, readable) = collect_plane_tile_pins(doc, &plane.layer_indices);
+            let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
             if readable {
                 multiplane_cache()
                     .lock()
@@ -548,11 +729,12 @@ fn fetch_or_render_plane(
     }
 
     let generation = photocraft_raster::spill::read_error_generation();
-    let sub = build_plane_document(doc, &plane.layer_indices, strip_ignored);
-    let rendered = crate::render(&sub, crop_rect);
+    let sub = build_plane_document(doc, plane, strip_ignored);
+    let mut rendered = crate::render(&sub, bounds);
+    premultiply_buffer_in_place(&mut rendered);
     let final_buf = build_mip_from_base(rendered, mip_level);
     let arc = Arc::new(final_buf);
-    let (pins, readable) = collect_plane_tile_pins(doc, &plane.layer_indices);
+    let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
     if readable && photocraft_raster::spill::check_since(generation).is_ok() {
         multiplane_cache()
             .lock()
@@ -581,11 +763,10 @@ fn resample_plane_premul(
         .map(|s| s.effective_pose.doc_from_viewport_affine(doc_size, out_size))
         .collect();
     let inv_samples = 1.0 / (total_shutter_samples.max(1) as f32);
-    let premul_px = precompute_premul(&src.px);
     let grid = PremulGrid {
         rect: Rect::from_xywh(0, 0, src.rect.width(), src.rect.height()),
         stride: src.rect.width() as usize,
-        px: &premul_px,
+        px: &src.px,
     };
     let mut out = Buffer::transparent(Rect::from_size(out_size));
 
@@ -862,7 +1043,103 @@ struct RenderPlaneCtx<'a> {
     frame_tag: u64,
 }
 
+fn composite_blend_slice(dst: &mut [[f32; 4]], src: &[[f32; 4]], mode: BlendMode) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        if s[3] > 1e-6 {
+            *d = crate::psblend::composite(mode, *d, s, 1.0);
+        }
+    }
+}
+
+fn composite_blend_over(dst: &mut Buffer, src: &Buffer, mode: BlendMode) {
+    let len = dst.px.len().min(src.px.len());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        dst.px[..len]
+            .par_chunks_mut(16 * 1024)
+            .zip(src.px[..len].par_chunks(16 * 1024))
+            .for_each(|(d, s)| composite_blend_slice(d, s, mode));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        composite_blend_slice(&mut dst.px[..len], &src.px[..len], mode);
+    }
+}
+
+fn blend_adjustment_slice(backdrop: &mut [[f32; 4]], adjusted: &[[f32; 4]], k: f32, mode: BlendMode, fill: f32) {
+    let j = 1.0 - k;
+    for (b, a) in backdrop.iter_mut().zip(adjusted) {
+        if b[3] <= 0.0 {
+            continue;
+        }
+        let s = [a[0], a[1], a[2]];
+        let blended = if mode == BlendMode::Normal {
+            s
+        } else {
+            crate::psblend::blend_rgb_fill(mode, [b[0], b[1], b[2]], s, fill)
+        };
+        *b = [b[0] * j + blended[0] * k, b[1] * j + blended[1] * k, b[2] * j + blended[2] * k, b[3]];
+    }
+}
+
+fn blend_adjustment_over(backdrop: &mut Buffer, adjusted: &Buffer, k: f32, mode: BlendMode, fill: f32) {
+    if k <= 0.0 {
+        return;
+    }
+    let len = backdrop.px.len().min(adjusted.px.len());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        backdrop.px[..len]
+            .par_chunks_mut(16 * 1024)
+            .zip(adjusted.px[..len].par_chunks(16 * 1024))
+            .for_each(|(b, a)| blend_adjustment_slice(b, a, k, mode, fill));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        blend_adjustment_slice(&mut backdrop.px[..len], &adjusted.px[..len], k, mode, fill);
+    }
+}
+
+fn apply_adjustment_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane, out: &mut Buffer) {
+    let Some(layer) = plane.layers.first() else {
+        return;
+    };
+    let LayerContent::Adjustment(adj) = &layer.content else {
+        return;
+    };
+    let pad = match ctx.quality {
+        CameraResampleQuality::Bilinear => 2,
+        CameraResampleQuality::Bicubic => 3,
+    };
+    let active = evaluate_plane_samples(ctx.doc, ctx.track, plane, ctx.shutter, ctx.out_size, pad);
+    if active.is_empty() {
+        return;
+    }
+    let (_, _, near_alpha) = average_plane_fx(&active);
+    if near_alpha <= NEAR_ALPHA_EPSILON {
+        return;
+    }
+    let mode = plane.blend;
+    let (k, fill) = if layer.fill_opacity < 1.0 && crate::psblend::fill_is_special(mode) {
+        ((layer.opacity * near_alpha).clamp(0.0, 1.0), layer.fill_opacity)
+    } else {
+        ((layer.opacity * layer.fill_opacity * near_alpha).clamp(0.0, 1.0), 1.0)
+    };
+    if k <= 0.0 {
+        return;
+    }
+    let mut adjusted = out.clone();
+    let transfer = crate::adjust::Transfer::for_document(ctx.doc.mode, ctx.doc.depth);
+    crate::adjust::apply_in(adj, &mut adjusted, transfer, Some(ctx.doc.depth), ctx.doc.mode);
+    blend_adjustment_over(out, &adjusted, k, mode, fill);
+}
+
 fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<Buffer> {
+    if plane.content_bounds.is_empty() {
+        return None;
+    }
     let pad = match ctx.quality {
         CameraResampleQuality::Bilinear => 2,
         CameraResampleQuality::Bicubic => 3,
@@ -876,15 +1153,18 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
         union_roi = union_roi.union(&s.roi);
     }
     union_roi = union_roi.intersect(&ctx.doc.bounds());
-    if union_roi.is_empty() {
+    if union_roi.is_empty() || union_roi.intersect(&plane.content_bounds).is_empty() {
         return None;
     }
 
-    let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, union_roi);
-    let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, union_roi, ctx.out_size, mip_level, ctx.frame_tag);
+    let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, plane.content_bounds);
+    let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, ctx.out_size, mip_level, ctx.frame_tag);
     let premul = resample_plane_premul(&src_buf, map, ctx.doc.size, &active, ctx.shutter.len(), ctx.out_size, ctx.quality);
     let (blur_px, haze_factor, near_alpha) = average_plane_fx(&active);
-    let mut finished = apply_dof_blur_premul(premul, blur_px, ctx.out_size);
+    let preview_scale = (ctx.out_size.width.max(1) as f32 / ctx.doc.size.width.max(1) as f32)
+        .min(ctx.out_size.height.max(1) as f32 / ctx.doc.size.height.max(1) as f32);
+    let scaled_blur_px = blur_px * preview_scale;
+    let mut finished = apply_dof_blur_premul(premul, scaled_blur_px, ctx.out_size);
     finalize_plane_straight(&mut finished, haze_factor, ctx.track.multiplane.haze.color_rgb, near_alpha);
     Some(finished)
 }
@@ -917,8 +1197,14 @@ pub fn render_multiplane_frame_with_quality(
     let ctx = RenderPlaneCtx { doc, track, shutter: &shutter, out_size, quality, frame_tag: next_render_tag() };
 
     for plane in &planes {
-        if let Some(plane_buf) = render_single_plane(&ctx, plane) {
-            composite_straight_over(&mut out, &plane_buf);
+        if plane.is_adjustment {
+            apply_adjustment_plane(&ctx, plane, &mut out);
+        } else if let Some(plane_buf) = render_single_plane(&ctx, plane) {
+            if plane.blend == BlendMode::Normal {
+                composite_straight_over(&mut out, &plane_buf);
+            } else {
+                composite_blend_over(&mut out, &plane_buf, plane.blend);
+            }
         }
     }
     out
@@ -1145,7 +1431,7 @@ mod tests {
         let one_bytes = buffer_cache_bytes(&one_buf, 0);
         let budget = one_bytes * 2;
         let mut bounded = MultiplaneCache::new(budget);
-        let mk_key = |fp: u64| PlaneCacheKey { doc_id: 1, fingerprint: fp, crop_x0: 0, crop_y0: 0, crop_x1: 16, crop_y1: 16, mip_level: 0 };
+        let mk_key = |fp: u64| PlaneCacheKey { doc_id: 1, fingerprint: fp, mip_level: 0, reduced_w: 0, reduced_h: 0 };
 
         // Insert 2 entries in frame 1 (fills 100% of budget).
         bounded.insert(mk_key(1), Arc::clone(&one_buf), 1, true, Vec::new());
@@ -1165,5 +1451,276 @@ mod tests {
 
         purge_multiplane_cache();
         assert_eq!(multiplane_cache_bytes(), 0, "purge must clear cache bytes to zero");
+    }
+
+    #[test]
+    fn test_multiplane_parallax_ratio_no_squaring_and_dolly_z() {
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+        let size = Size::new(400, 180);
+        let mut doc = Document::new("parallax-ratio", size, ColorMode::Rgb, SampleType::U8);
+
+        let mp_base = CameraMultiplane { enabled: true, ..CameraMultiplane::default() };
+        let ref_d = mp_base.reference_distance(size.width as f32);
+
+        // Z = 0 -> parallax 1.0; Z = -0.5*ref_d -> parallax 2.0; Z = +ref_d -> parallax 0.5 (all maintain_size = false).
+        let base_layer = make_rect_layer("Base", Rect::from_xywh(190, 20, 20, 20), [0.0, 1.0, 0.0, 1.0], 0.0, false);
+        let near_layer = make_rect_layer("Near", Rect::from_xywh(190, 75, 20, 20), [1.0, 0.0, 0.0, 1.0], -0.5 * ref_d, false);
+        let far_layer = make_rect_layer("Far", Rect::from_xywh(190, 135, 20, 20), [0.0, 0.0, 1.0, 1.0], ref_d, false);
+        doc.layers.push(far_layer);
+        doc.layers.push(base_layer);
+        doc.layers.push(near_layer);
+
+        let mut cam = CameraTrack { multiplane: mp_base.clone(), ..CameraTrack::default() };
+        cam.set_key(CameraKey { frame: 0, x: 20.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+
+        let out = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 400, 180, CameraResampleQuality::Bilinear);
+        let base_shift = 199.5 - centroid_x_for_channel(&out, 1);
+        let near_shift = 199.5 - centroid_x_for_channel(&out, 0);
+        let far_shift = 199.5 - centroid_x_for_channel(&out, 2);
+
+        assert!((base_shift - 20.0).abs() < 1.5, "base Z=0 should shift ~20px, got {base_shift}");
+        assert!(
+            (near_shift / base_shift - 2.0).abs() < 0.15,
+            "near parallax 2.0 must shift ~2x (not 4x): base={base_shift}, near={near_shift}"
+        );
+        assert!(
+            (far_shift / base_shift - 0.5).abs() < 0.15,
+            "far parallax 0.5 must shift ~0.5x (not 0.25x): base={base_shift}, far={far_shift}"
+        );
+
+        // Dolly Z with maintain_size = true: pan ratio must still track parallax_factor linearly without squaring.
+        let mut doc_dolly = Document::new("dolly-z", size, ColorMode::Rgb, SampleType::U8);
+        doc_dolly
+            .layers
+            .push(make_rect_layer("BaseMS", Rect::from_xywh(190, 30, 20, 20), [0.0, 1.0, 0.0, 1.0], 0.0, true));
+        doc_dolly
+            .layers
+            .push(make_rect_layer("NearMS", Rect::from_xywh(190, 100, 20, 20), [1.0, 0.0, 0.0, 1.0], -150.0, true));
+
+        let mut cam_dolly = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, cam_z: 150.0, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        cam_dolly.set_key(CameraKey { frame: 0, x: 20.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+        let dp = cam_dolly.multiplane.eval_depth_at(0);
+        let p_base = cam_dolly.multiplane.project_layer(size.width as f32, 0.0, true, dp);
+        let p_near = cam_dolly.multiplane.project_layer(size.width as f32, -150.0, true, dp);
+        let expected_ratio = f64::from(p_near.parallax_factor / p_base.parallax_factor);
+
+        let out_dolly = render_multiplane_frame_with_quality(&doc_dolly, &cam_dolly, 0, 24.0, 400, 180, CameraResampleQuality::Bilinear);
+        let dolly_base = 199.5 - centroid_x_for_channel(&out_dolly, 1);
+        let dolly_near = 199.5 - centroid_x_for_channel(&out_dolly, 0);
+        assert!(
+            ((dolly_near / dolly_base) - expected_ratio).abs() < 0.15,
+            "Dolly Z maintain_size=true shift ratio {} must match parallax ratio {expected_ratio}",
+            dolly_near / dolly_base
+        );
+    }
+
+    #[test]
+    fn test_multiplane_dof_blur_scales_proportionally_with_output_size() {
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+        let size = Size::new(256, 128);
+        let mut doc = Document::new("dof-scale", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers
+            .push(make_rect_layer("Far", Rect::from_xywh(64, 32, 64, 64), [0.2, 0.5, 1.0, 1.0], 600.0, true));
+
+        let cam = CameraTrack {
+            multiplane: CameraMultiplane {
+                enabled: true,
+                dof: CameraDof { enabled: true, focus_z: 0.0, focus_band: 20.0, aperture: 40.0, max_blur_radius: 16.0 },
+                ..CameraMultiplane::default()
+            },
+            ..CameraTrack::default()
+        };
+
+        let full = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 256, 128, CameraResampleQuality::Bilinear);
+        let half = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 128, 64, CameraResampleQuality::Bilinear);
+
+        // Matching relative distance (4px outside left edge in 256w == 2px outside left edge in 128w).
+        let full_bleed = full.get(60, 64)[3];
+        let half_bleed = half.get(30, 32)[3];
+        assert!(full_bleed > 0.05 && full_bleed < 0.95, "expected partial DoF bleed at full-res, got {full_bleed}");
+        assert!(
+            (full_bleed - half_bleed).abs() < 0.12,
+            "half-res DoF bleed ({half_bleed}) must match full-res ({full_bleed}) at the same relative offset"
+        );
+
+        let soft_ratio = |buf: &Buffer, row: i32| -> f64 {
+            let mut soft = 0u32;
+            for x in 0..buf.rect.x1 {
+                let a = buf.get(x, row)[3];
+                if a > 0.05 && a < 0.95 {
+                    soft += 1;
+                }
+            }
+            f64::from(soft) / f64::from(buf.rect.width().max(1))
+        };
+        let r_full = soft_ratio(&full, 64);
+        let r_half = soft_ratio(&half, 32);
+        assert!(
+            (r_full - r_half).abs() < 0.04,
+            "normalized DoF blur transition width must match across output sizes: full={r_full}, half={r_half}"
+        );
+    }
+
+    #[test]
+    fn test_multiplane_cache_hits_across_pan_zoom_focus_and_4k_reduced() {
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+
+        let size = Size::new(128, 128);
+        let mut doc = Document::new("cache-stable", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers
+            .push(make_rect_layer("BG", Rect::from_xywh(16, 16, 96, 96), [0.2, 0.4, 0.8, 1.0], 300.0, true));
+        doc.layers
+            .push(make_rect_layer("FG", Rect::from_xywh(40, 40, 48, 48), [0.9, 0.2, 0.2, 1.0], -100.0, true));
+
+        let mut cam = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        let _ = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+
+        let snapshot = || {
+            let c = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            (c.hits, c.misses)
+        };
+        let (h0, m0) = snapshot();
+
+        // Pan change -> 2 hits, 0 misses.
+        cam.set_key(CameraKey { frame: 0, x: 18.0, y: -12.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+        let _ = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+        let (h1, m1) = snapshot();
+        assert_eq!(m1, m0, "panning must not miss plane cache");
+        assert!(h1 >= h0 + 2, "panning must hit both cached planes");
+
+        // Zoom change (within mip 0) -> 2 hits, 0 misses.
+        cam.set_key(CameraKey { frame: 0, x: 18.0, y: -12.0, zoom: 1.5, rotation: 0.0, ..CameraKey::default() });
+        let _ = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+        let (h2, m2) = snapshot();
+        assert_eq!(m2, m1, "zooming within mip 0 must not miss plane cache");
+        assert!(h2 >= h1 + 2, "zooming must hit both cached planes");
+
+        // Dolly Z + Focus Z change -> 2 hits, 0 misses.
+        cam.multiplane.cam_z = 60.0;
+        cam.multiplane.dof = CameraDof { enabled: true, focus_z: 200.0, focus_band: 30.0, aperture: 25.0, max_blur_radius: 10.0 };
+        let _ = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+        let (h3, m3) = snapshot();
+        assert_eq!(m3, m2, "Dolly Z and Focus Z changes must not miss plane cache");
+        assert!(h3 >= h2 + 2, "Dolly Z and Focus Z changes must hit both cached planes");
+
+        // Oversized (> 4 MP) plane must populate and hit MultiplaneCache via quantized reduced dimensions.
+        purge_multiplane_cache();
+        let big_size = Size::new(2560, 1700);
+        assert!(u64::from(big_size.width) * u64::from(big_size.height) > CROP_RENDER_MAX_PIXELS);
+        let mut big_doc = Document::new("cache-4k", big_size, ColorMode::Rgb, SampleType::U8);
+        let fill = Layer::new("BigFill", LayerContent::Fill(photocraft_doc::Fill::Solid(photocraft_color::Color::rgb(0.3, 0.5, 0.7))));
+        big_doc.layers.push(fill);
+
+        let mut big_cam = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        let (_hb0, mb0) = snapshot();
+        let _ = render_multiplane_frame_with_quality(&big_doc, &big_cam, 0, 24.0, 256, 170, CameraResampleQuality::Bilinear);
+        let (hb1, mb1) = snapshot();
+        assert!(mb1 > mb0, "first >4MP render should record a cache miss");
+        assert!(multiplane_cache_bytes() > 0, ">4MP reduced plane must be inserted into MultiplaneCache");
+
+        big_cam.set_key(CameraKey { frame: 0, x: 120.0, y: -40.0, zoom: 1.2, rotation: 0.0, ..CameraKey::default() });
+        let _ = render_multiplane_frame_with_quality(&big_doc, &big_cam, 0, 24.0, 256, 170, CameraResampleQuality::Bilinear);
+        let (hb2, mb2) = snapshot();
+        assert_eq!(mb2, mb1, "repeat >4MP render after pan/zoom must not miss");
+        assert!(hb2 > hb1, "repeat >4MP render must hit MultiplaneCache");
+        purge_multiplane_cache();
+    }
+
+    #[test]
+    fn test_multiplane_z_sort_group_children_blend_modes_and_adjustment() {
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+
+        // (a) Negative-Z layer lower in doc.layers renders in front of positive-Z layer higher in doc.layers.
+        let mut z_doc = Document::new("z-sort", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        z_doc
+            .layers
+            .push(make_rect_layer("NearBelow", Rect::from_xywh(16, 16, 32, 32), [1.0, 0.0, 0.0, 1.0], -200.0, true));
+        z_doc
+            .layers
+            .push(make_rect_layer("FarAbove", Rect::from_xywh(16, 16, 32, 32), [0.0, 0.0, 1.0, 1.0], 300.0, true));
+        let cam_idle = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        let z_out = render_multiplane_frame_with_quality(&z_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let mid = z_out.get(32, 32);
+        assert!(mid[0] > 0.95 && mid[2] < 0.05, "negative-Z layer must render in front of positive-Z layer, got {mid:?}");
+
+        // (b) Mixed-Z children inside a PassThrough Group receive independent parallax.
+        let mut grp_doc = Document::new("group-parallax", Size::new(400, 120), ColorMode::Rgb, SampleType::U8);
+        let g_far = make_rect_layer("GFar", Rect::from_xywh(190, 70, 20, 20), [0.0, 1.0, 0.0, 1.0], 400.0, true);
+        let g_near = make_rect_layer("GNear", Rect::from_xywh(190, 20, 20, 20), [1.0, 0.0, 0.0, 1.0], -200.0, true);
+        grp_doc.layers.push(Layer::group("MixedGroup", vec![g_far, g_near]));
+        let mut cam_pan = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        cam_pan.set_key(CameraKey { frame: 0, x: 40.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+        let grp_out = render_multiplane_frame_with_quality(&grp_doc, &cam_pan, 0, 24.0, 400, 120, CameraResampleQuality::Bilinear);
+        let g_near_shift = 199.5 - centroid_x_for_channel(&grp_out, 0);
+        let g_far_shift = 199.5 - centroid_x_for_channel(&grp_out, 1);
+        assert!(
+            g_near_shift > g_far_shift * 2.0,
+            "mixed-Z PassThrough group children must parallax independently: near={g_near_shift}, far={g_far_shift}"
+        );
+
+        // (c) Non-Normal BlendModes (Multiply and Screen) at distinct Z preserve blend math.
+        let mut blend_doc = Document::new("blend-z", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        blend_doc
+            .layers
+            .push(make_rect_layer("Backdrop", Rect::from_xywh(0, 0, 64, 64), [0.8, 0.5, 0.2, 1.0], 300.0, true));
+        let mut mul = make_rect_layer("Mul", Rect::from_xywh(4, 4, 24, 56), [0.5, 0.5, 0.5, 1.0], 0.0, true);
+        mul.blend = BlendMode::Multiply;
+        let mut scr = make_rect_layer("Scr", Rect::from_xywh(36, 4, 24, 56), [0.5, 0.5, 0.5, 1.0], -100.0, true);
+        scr.blend = BlendMode::Screen;
+        blend_doc.layers.push(mul);
+        blend_doc.layers.push(scr);
+        let blend_out = render_multiplane_frame_with_quality(&blend_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let mul_px = blend_out.get(16, 32);
+        assert!(
+            (mul_px[0] - 0.4).abs() < 0.03 && (mul_px[1] - 0.25).abs() < 0.03 && (mul_px[2] - 0.1).abs() < 0.03,
+            "Multiply plane must preserve blend math, got {mul_px:?}"
+        );
+        let scr_px = blend_out.get(48, 32);
+        assert!(
+            (scr_px[0] - 0.9).abs() < 0.03 && (scr_px[1] - 0.75).abs() < 0.03 && (scr_px[2] - 0.6).abs() < 0.03,
+            "Screen plane must preserve blend math, got {scr_px:?}"
+        );
+
+        // (d) Unclipped Invert adjustment layer modifies layers behind it while leaving closer layers untouched.
+        let mut adj_doc = Document::new("adj-z", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        adj_doc
+            .layers
+            .push(make_rect_layer("Behind", Rect::from_xywh(0, 0, 64, 64), [0.2, 0.4, 0.8, 1.0], 200.0, true));
+        let mut invert = Layer::new("Invert", LayerContent::Adjustment(photocraft_doc::Adjustment::Invert));
+        invert.z_depth = 0.0;
+        adj_doc.layers.push(invert);
+        adj_doc
+            .layers
+            .push(make_rect_layer("InFront", Rect::from_xywh(40, 20, 20, 20), [0.2, 0.8, 0.1, 1.0], -200.0, true));
+        let adj_out = render_multiplane_frame_with_quality(&adj_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let inverted_bg = adj_out.get(10, 10);
+        assert!(
+            (inverted_bg[0] - 0.8).abs() < 0.03 && (inverted_bg[1] - 0.6).abs() < 0.03 && (inverted_bg[2] - 0.2).abs() < 0.03,
+            "unclipped Invert adjustment must invert layers behind it, got {inverted_bg:?}"
+        );
+        let front_px = adj_out.get(50, 30);
+        assert!(
+            (front_px[0] - 0.2).abs() < 0.03 && (front_px[1] - 0.8).abs() < 0.03 && (front_px[2] - 0.1).abs() < 0.03,
+            "layer in front of Invert adjustment must remain uninverted, got {front_px:?}"
+        );
     }
 }

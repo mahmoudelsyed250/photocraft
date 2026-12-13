@@ -410,9 +410,7 @@ fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut Uni
         acc.has_knockout = true;
     }
     acc.record_ignore_camera(layer.ignore_camera);
-    if depth == 0 {
-        acc.record_depth_plane(layer.z_depth, layer.maintain_size);
-    }
+    acc.record_depth_plane(layer.z_depth, layer.maintain_size);
 
     let layer_upper_ok = layer.blend == BlendMode::Normal
         && !matches!(layer.content, LayerContent::Adjustment(_))
@@ -4249,5 +4247,71 @@ mod tests {
             near_shift > far_shift * 2.0,
             "playblast must preserve 2.5D parallax: near_shift={near_shift}, far_shift={far_shift}"
         );
+    }
+
+    #[test]
+    fn test_playblast_does_not_flatten_mixed_z_group() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{Layer, LayerContent};
+
+        let size = Size::new(128, 128);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("mp-mixed-group", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+
+        // Bottom uniform-Z static span (two Z=200 layers -> should flatten into 1).
+        let mut bg_a = Layer::raster("bg_a", fmt);
+        bg_a.z_depth = 200.0;
+        bg_a.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 64), &[0.1, 0.2, 0.3, 1.0]);
+
+        let mut bg_b = Layer::raster("bg_b", fmt);
+        bg_b.z_depth = 200.0;
+        bg_b.surface_mut().unwrap().fill_rect(Rect::from_xywh(16, 16, 32, 32), &[0.2, 0.4, 0.6, 1.0]);
+
+        // Static PassThrough Group with mixed-Z children + adjacent Z=0 static layer -> group must NOT flatten.
+        let mut child_far = Layer::raster("child_far", fmt);
+        child_far.z_depth = 300.0;
+        child_far.surface_mut().unwrap().fill_rect(Rect::from_xywh(10, 10, 20, 20), &[0.0, 0.0, 1.0, 1.0]);
+
+        let mut child_near = Layer::raster("child_near", fmt);
+        child_near.z_depth = -150.0;
+        child_near.surface_mut().unwrap().fill_rect(Rect::from_xywh(20, 20, 20, 20), &[1.0, 0.0, 0.0, 1.0]);
+
+        let mixed_group = Layer::group("MixedZGroup", vec![child_far, child_near]);
+
+        let mut sibling_zero = Layer::raster("sibling_zero", fmt);
+        sibling_zero.z_depth = 0.0;
+        sibling_zero.surface_mut().unwrap().fill_rect(Rect::from_xywh(60, 60, 20, 20), &[0.0, 1.0, 0.0, 1.0]);
+
+        // Uniform-Z static group + same-Z static sibling -> still flattens normally.
+        let mut u_child = Layer::raster("u_child", fmt);
+        u_child.z_depth = -50.0;
+        u_child.surface_mut().unwrap().fill_rect(Rect::from_xywh(70, 10, 20, 20), &[0.8, 0.8, 0.0, 1.0]);
+        let mut uniform_group = Layer::group("UniformGroup", vec![u_child]);
+        uniform_group.z_depth = -50.0;
+        uniform_group.blend = photocraft_color::BlendMode::Normal;
+
+        let mut u_sib = Layer::raster("u_sib", fmt);
+        u_sib.z_depth = -50.0;
+        u_sib.surface_mut().unwrap().fill_rect(Rect::from_xywh(80, 20, 20, 20), &[0.9, 0.5, 0.0, 1.0]);
+
+        doc.layers = vec![bg_a, bg_b, mixed_group, sibling_zero, uniform_group, u_sib];
+
+        flatten_static_spans_for_export(&mut doc);
+
+        // Expect: [flattened bg (Z=200), intact MixedZGroup, sibling_zero (Z=0), flattened uniform span (Z=-50)].
+        assert_eq!(doc.layers.len(), 4, "expected 4 layers after flattening uniform spans only");
+        assert!((doc.layers[0].z_depth - 200.0).abs() < 1e-4);
+        assert!(matches!(doc.layers[0].content, LayerContent::Raster(_)));
+        assert_eq!(doc.layers[1].name, "MixedZGroup");
+        let LayerContent::Group(g) = &doc.layers[1].content else {
+            panic!("mixed-Z PassThrough group must remain unflattened");
+        };
+        assert_eq!(g.children.len(), 2);
+        assert!((g.children[0].z_depth - 300.0).abs() < 1e-4);
+        assert!((g.children[1].z_depth + 150.0).abs() < 1e-4);
+        assert_eq!(doc.layers[2].name, "sibling_zero");
+        assert!((doc.layers[3].z_depth + 50.0).abs() < 1e-4);
+        assert!(matches!(doc.layers[3].content, LayerContent::Raster(_)));
     }
 }

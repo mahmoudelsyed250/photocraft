@@ -1084,6 +1084,46 @@ fn set_motion_blur(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn reverse_depth_range(mp: &mut CameraMultiplane, start_frame: usize, end_frame: usize) -> usize {
+    if end_frame <= start_frame {
+        return 0;
+    }
+    let inside: Vec<CameraDepthKey> = mp
+        .depth_keys
+        .iter()
+        .filter(|k| (start_frame..=end_frame).contains(&k.frame))
+        .cloned()
+        .collect();
+    if inside.len() < 2 {
+        return 0;
+    }
+    let n = inside.len();
+    let orig_frames: Vec<usize> = inside.iter().map(|k| k.frame).collect();
+    let mut new_keys = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut k = inside[n - 1 - i].clone();
+        k.frame = start_frame + (end_frame - orig_frames[n - 1 - i]);
+        if i + 1 < n {
+            let seg_src = &inside[n - 2 - i];
+            k.interp = seg_src.interp.reversed();
+            k.interp_cam_z = seg_src.interp_cam_z.map(CameraInterp::reversed);
+            k.interp_focus_z = seg_src.interp_focus_z.map(CameraInterp::reversed);
+        } else {
+            k.interp = inside[n - 1].interp;
+            k.interp_cam_z = inside[n - 1].interp_cam_z;
+            k.interp_focus_z = inside[n - 1].interp_focus_z;
+        }
+        new_keys.push(k);
+    }
+    mp.depth_keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
+    let count = new_keys.len();
+    for k in new_keys {
+        mp.set_depth_key(k);
+    }
+    mp.normalize();
+    count
+}
+
 fn reverse_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.reverseKeys";
     req_object(cmd, p)?;
@@ -1105,9 +1145,10 @@ fn reverse_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
         let reversed = track.reverse_range(start_f, end_f);
+        let reversed_depth = reverse_depth_range(&mut track.multiplane, start_f as usize, end_f as usize);
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "reversed": reversed, "keyCount": key_count }))
+        Ok(json!({ "reversed": reversed, "reversedDepth": reversed_depth, "keyCount": key_count }))
     })
 }
 
@@ -1194,6 +1235,68 @@ fn stretch_push_forward(track: &mut CameraTrack, start_f: u32, end_f: u32, facto
     stretched
 }
 
+fn stretch_depth_push_forward(mp: &mut CameraMultiplane, start_f: usize, end_f: usize, factor: f64, max_frame: usize) -> usize {
+    let mut before: Vec<CameraDepthKey> = Vec::new();
+    let mut inside: Vec<CameraDepthKey> = Vec::new();
+    let mut after: Vec<CameraDepthKey> = Vec::new();
+    for k in mp.depth_keys.drain(..) {
+        if k.frame < start_f {
+            before.push(k);
+        } else if k.frame <= end_f {
+            inside.push(k);
+        } else {
+            after.push(k);
+        }
+    }
+    if inside.is_empty() {
+        mp.depth_keys = before;
+        mp.depth_keys.extend(after);
+        return 0;
+    }
+    let stretched = inside.len();
+    let mut prev_frame: Option<usize> = None;
+    for k in &mut inside {
+        let rel = ((k.frame - start_f) as f64) * factor;
+        let raw = ((start_f as f64) + rel).round().clamp(0.0, max_frame as f64) as usize;
+        k.frame = match prev_frame {
+            Some(prev) => raw.max(prev.saturating_add(1)),
+            None => raw,
+        };
+        prev_frame = Some(k.frame);
+    }
+    if inside.last().is_some_and(|k| k.frame > max_frame) {
+        let mut limit = max_frame;
+        for k in inside.iter_mut().rev() {
+            k.frame = k.frame.min(limit);
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+    if let Some(last_in) = inside.last().map(|k| k.frame) {
+        let mut prev = last_in;
+        for k in &mut after {
+            if k.frame <= prev {
+                k.frame = prev.saturating_add(1).min(max_frame);
+            }
+            prev = k.frame;
+        }
+    }
+    let mut combined = before;
+    combined.extend(inside);
+    combined.extend(after);
+    if combined.windows(2).any(|w| w[0].frame >= w[1].frame) && combined.last().is_some_and(|k| k.frame >= max_frame) {
+        let mut limit = max_frame;
+        for k in combined.iter_mut().rev() {
+            if k.frame > limit {
+                k.frame = limit;
+            }
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+    mp.depth_keys = combined;
+    mp.normalize();
+    stretched
+}
+
 fn stretch_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.stretchKeys";
     let obj = req_object(cmd, p)?;
@@ -1221,9 +1324,10 @@ fn stretch_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
         let stretched = stretch_push_forward(track, start_f, end_f, factor, max_frame);
+        let stretched_depth = stretch_depth_push_forward(&mut track.multiplane, start_f as usize, end_f as usize, factor, max_frame as usize);
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "stretched": stretched, "keyCount": key_count }))
+        Ok(json!({ "stretched": stretched, "stretchedDepth": stretched_depth, "keyCount": key_count }))
     })
 }
 
@@ -1232,20 +1336,47 @@ enum CopyTarget {
     Range(u32, u32),
 }
 
-fn collect_relative_keys(track: &CameraTrack, target: &CopyTarget) -> Vec<CameraKey> {
-    match target {
+fn collect_relative_keys_and_depth(track: &CameraTrack, target: &CopyTarget) -> (Vec<CameraKey>, Vec<CameraDepthKey>) {
+    let (mut keys, mut depth, origin) = match target {
         CopyTarget::Frames(list) => {
             let wanted: BTreeSet<u32> = list.iter().copied().collect();
-            let mut keys: Vec<CameraKey> = track.keys.iter().filter(|k| wanted.contains(&k.frame)).cloned().collect();
-            if let Some(first_f) = keys.first().map(|k| k.frame) {
-                for k in &mut keys {
-                    k.frame -= first_f;
-                }
-            }
-            keys
+            let keys: Vec<CameraKey> = track.keys.iter().filter(|k| wanted.contains(&k.frame)).cloned().collect();
+            let depth: Vec<CameraDepthKey> = track
+                .multiplane
+                .depth_keys
+                .iter()
+                .filter(|k| u32::try_from(k.frame).is_ok_and(|f| wanted.contains(&f)))
+                .cloned()
+                .collect();
+            let origin = match (keys.first().map(|k| k.frame as usize), depth.first().map(|k| k.frame)) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0,
+            };
+            (keys, depth, origin)
         }
-        CopyTarget::Range(s, e) => track.copy_range(*s, *e),
+        CopyTarget::Range(s, e) => {
+            let keys: Vec<CameraKey> = track.keys.iter().filter(|k| (*s..=*e).contains(&k.frame)).cloned().collect();
+            let (su, eu) = (*s as usize, *e as usize);
+            let depth: Vec<CameraDepthKey> = track
+                .multiplane
+                .depth_keys
+                .iter()
+                .filter(|k| (su..=eu).contains(&k.frame))
+                .cloned()
+                .collect();
+            (keys, depth, su)
+        }
+    };
+    let origin_u32 = origin as u32;
+    for k in &mut keys {
+        k.frame = k.frame.saturating_sub(origin_u32);
     }
+    for k in &mut depth {
+        k.frame = k.frame.saturating_sub(origin);
+    }
+    (keys, depth)
 }
 
 fn parse_copy_target(cmd: &str, p: &Value, duration: usize) -> Result<CopyTarget> {
@@ -1261,6 +1392,31 @@ fn parse_copy_target(cmd: &str, p: &Value, duration: usize) -> Result<CopyTarget
     }
 }
 
+fn store_camera_clipboards(s: &mut Session, rel_keys: &[CameraKey], rel_depth: &[CameraDepthKey]) {
+    if !rel_keys.is_empty() || !rel_depth.is_empty() {
+        s.camera_clipboard = (!rel_keys.is_empty()).then(|| rel_keys.to_vec());
+        s.camera_depth_clipboard = (!rel_depth.is_empty()).then(|| rel_depth.to_vec());
+    }
+}
+
+fn retain_outside_copy_target(track: &mut CameraTrack, target: &CopyTarget) {
+    match target {
+        CopyTarget::Frames(list) => {
+            let wanted: BTreeSet<u32> = list.iter().copied().collect();
+            track.keys.retain(|k| !wanted.contains(&k.frame));
+            track
+                .multiplane
+                .depth_keys
+                .retain(|k| !u32::try_from(k.frame).is_ok_and(|f| wanted.contains(&f)));
+        }
+        CopyTarget::Range(sf, ef) => {
+            track.keys.retain(|k| !(*sf..=*ef).contains(&k.frame));
+            let (su, eu) = (*sf as usize, *ef as usize);
+            track.multiplane.depth_keys.retain(|k| !(su..=eu).contains(&k.frame));
+        }
+    }
+}
+
 fn copy_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.copyKeys";
     req_object(cmd, p)?;
@@ -1272,20 +1428,18 @@ fn copy_keys(s: &mut Session, p: &Value) -> Result<Value> {
         (st.doc.timeline.as_ref().map_or(1, |t| t.duration.max(1)), opt_camera_id(cmd, p)?)
     };
     let target = parse_copy_target(cmd, p, duration)?;
-    let rel_keys = {
+    let (rel_keys, rel_depth) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let track = match (cam_id, &st.doc.cameras) {
             (Some(id), Some(rig)) => rig.camera(id),
             (Some(_), None) => None,
             (None, _) => st.doc.active_camera(),
         };
-        track.map(|t| collect_relative_keys(t, &target)).unwrap_or_default()
+        track.map(|t| collect_relative_keys_and_depth(t, &target)).unwrap_or_default()
     };
-    if !rel_keys.is_empty() {
-        s.camera_clipboard = Some(rel_keys.clone());
-    }
+    store_camera_clipboards(s, &rel_keys, &rel_depth);
     let copied: Vec<Value> = rel_keys.iter().map(key_json).collect();
-    Ok(json!({ "count": copied.len(), "keys": copied }))
+    Ok(json!({ "count": copied.len(), "depthCount": rel_depth.len(), "keys": copied }))
 }
 
 fn cut_keys(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1297,18 +1451,16 @@ fn cut_keys(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cam_id = opt_camera_id(cmd, p)?;
     let target = parse_copy_target(cmd, p, duration)?;
-    let copied = {
+    let (copied, copied_depth) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let track = match (cam_id, &st.doc.cameras) {
             (Some(id), Some(rig)) => rig.camera(id),
             (Some(_), None) => None,
             (None, _) => st.doc.active_camera(),
         };
-        track.map(|t| collect_relative_keys(t, &target)).unwrap_or_default()
+        track.map(|t| collect_relative_keys_and_depth(t, &target)).unwrap_or_default()
     };
-    if !copied.is_empty() {
-        s.camera_clipboard = Some(copied.clone());
-    }
+    store_camera_clipboards(s, &copied, &copied_depth);
     s.edit("Cut Camera Keyframes", move |doc, _| {
         doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
         let track = target_camera_mut(doc, cmd, cam_id)?;
@@ -1316,19 +1468,13 @@ fn cut_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
         let before = track.keys.len();
-        match &target {
-            CopyTarget::Frames(list) => {
-                let wanted: BTreeSet<u32> = list.iter().copied().collect();
-                track.keys.retain(|k| !wanted.contains(&k.frame));
-            }
-            CopyTarget::Range(sf, ef) => {
-                track.keys.retain(|k| !(*sf..=*ef).contains(&k.frame));
-            }
-        }
+        let before_depth = track.multiplane.depth_keys.len();
+        retain_outside_copy_target(track, &target);
         let deleted = before.saturating_sub(track.keys.len());
+        let deleted_depth = before_depth.saturating_sub(track.multiplane.depth_keys.len());
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "cut": deleted, "copied": copied.len(), "keyCount": key_count }))
+        Ok(json!({ "cut": deleted, "cutDepth": deleted_depth, "copied": copied.len(), "keyCount": key_count }))
     })
 }
 
@@ -1384,6 +1530,43 @@ fn apply_locks_for_paste(track: &CameraTrack, at_frame: u32, keys: &[CameraKey],
     filtered
 }
 
+fn paste_depth_keys_with_locks(
+    mp: &mut CameraMultiplane,
+    at_frame: usize,
+    keys: &[CameraDepthKey],
+    max_frame: usize,
+    locks: CameraChannelLocks,
+) -> usize {
+    let mut prepared = Vec::with_capacity(keys.len());
+    for src in keys {
+        let target = at_frame.saturating_add(src.frame);
+        if target > max_frame {
+            continue;
+        }
+        let mut k = src.clone();
+        k.frame = target;
+        if locks.cam_z || locks.focus_z {
+            let base = mp.eval_depth_at(target);
+            if locks.cam_z {
+                k.cam_z = base.cam_z;
+            }
+            if locks.focus_z {
+                k.focus_z = base.focus_z;
+            }
+        }
+        k.sanitize();
+        prepared.push(k);
+    }
+    let count = prepared.len();
+    for k in prepared {
+        mp.set_depth_key(k);
+    }
+    if count > 0 {
+        mp.normalize();
+    }
+    count
+}
+
 fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.pasteKeys";
     let obj = req_object(cmd, p)?;
@@ -1395,7 +1578,7 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cam_id = opt_camera_id(cmd, p)?;
     let at_frame = frame_param(cmd, p, "atFrame", duration, cur_playhead)? as u32;
     let max_frame = (duration - 1) as u32;
-    let parsed = match obj.get("keys").filter(|v| !v.is_null()) {
+    let (parsed, parsed_depth) = match obj.get("keys").filter(|v| !v.is_null()) {
         Some(v) => {
             let arr = v.as_array().ok_or_else(|| bad(cmd, "`keys` must be a JSON array"))?;
             if arr.len() > MAX_REPORTED_KEYS {
@@ -1405,9 +1588,16 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
             for item in arr {
                 out.push(parse_key_object(cmd, item, max_frame)?);
             }
-            out
+            (out, Vec::new())
         }
-        None => s.camera_clipboard.clone().filter(|c| !c.is_empty()).ok_or_else(|| bad(cmd, "camera clipboard is empty"))?,
+        None => {
+            let clip_2d = s.camera_clipboard.clone().unwrap_or_default();
+            let clip_depth = s.camera_depth_clipboard.clone().unwrap_or_default();
+            if clip_2d.is_empty() && clip_depth.is_empty() {
+                return Err(bad(cmd, "camera clipboard is empty"));
+            }
+            (clip_2d, clip_depth)
+        }
     };
     let locks = resolve_target_doc_cam(s, cam_id).map_or(CameraChannelLocks::default(), |(doc_id, cid)| s.camera_channel_locks(doc_id, cid));
 
@@ -1426,9 +1616,17 @@ fn paste_keys(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let pasted = track.paste_keys(at_frame, &effective_keys, max_frame);
+        let pasted_depth = paste_depth_keys_with_locks(&mut track.multiplane, at_frame as usize, &parsed_depth, max_frame as usize, locks);
         let key_count = track.keys.len();
+        let depth_key_count = track.multiplane.depth_keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "pasted": pasted, "frames": pasted_frames, "keyCount": key_count }))
+        Ok(json!({
+            "pasted": pasted,
+            "pastedDepth": pasted_depth,
+            "frames": pasted_frames,
+            "keyCount": key_count,
+            "depthKeyCount": depth_key_count,
+        }))
     })
 }
 
@@ -1491,6 +1689,44 @@ fn place_slid_breakdowns(track: &mut CameraTrack, slid: Vec<(CameraKey, u32)>, o
             track.set_key(k);
         }
     }
+}
+
+fn move_depth_keys_by_delta(mp: &mut CameraMultiplane, wanted: &BTreeSet<u32>, delta: i32, max_frame: i64) -> usize {
+    let mut moving: Vec<CameraDepthKey> = Vec::new();
+    mp.depth_keys.retain(|k| {
+        if u32::try_from(k.frame).is_ok_and(|f| wanted.contains(&f)) {
+            moving.push(k.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if moving.is_empty() {
+        return 0;
+    }
+    let moved = moving.len();
+    let mut prev_frame: Option<usize> = None;
+    for k in &mut moving {
+        let shifted = (k.frame as i64 + i64::from(delta)).clamp(0, max_frame) as usize;
+        k.frame = match prev_frame {
+            Some(prev) => shifted.max(prev.saturating_add(1)),
+            None => shifted,
+        };
+        prev_frame = Some(k.frame);
+    }
+    let max_u = max_frame as usize;
+    if moving.last().is_some_and(|k| k.frame > max_u) {
+        let mut limit = max_u;
+        for k in moving.iter_mut().rev() {
+            k.frame = k.frame.min(limit);
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+    for k in moving {
+        mp.set_depth_key(k);
+    }
+    mp.normalize();
+    moved
 }
 
 fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1577,10 +1813,11 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut occupied: BTreeSet<u32> = track.keys.iter().map(|k| k.frame).collect();
         place_slid_breakdowns(track, slid_keys, &mut occupied, max_frame as u32);
+        let moved_depth = move_depth_keys_by_delta(&mut track.multiplane, &wanted, delta, max_frame);
         track.normalize();
         let key_count = track.keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "moved": moved, "frames": out_frames, "keyCount": key_count }))
+        Ok(json!({ "moved": moved, "movedDepth": moved_depth, "frames": out_frames, "keyCount": key_count }))
     })
 }
 
@@ -1786,6 +2023,22 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn shared_frame_bounds(keys: &[CameraKey], depth_keys: &[CameraDepthKey]) -> Option<(usize, usize)> {
+    let first = match (keys.first().map(|k| k.frame as usize), depth_keys.first().map(|k| k.frame)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }?;
+    let last = match (keys.last().map(|k| k.frame as usize), depth_keys.last().map(|k| k.frame)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }?;
+    Some((first, last))
+}
+
 fn duplicate_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.duplicateKeys";
     req_object(cmd, p)?;
@@ -1811,14 +2064,29 @@ fn duplicate_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
         let src: Vec<CameraKey> = track.keys.iter().filter(|k| wanted.contains(&k.frame)).cloned().collect();
-        let (Some(first), Some(last)) = (src.first().map(|k| k.frame), src.last().map(|k| k.frame)) else {
+        let src_depth: Vec<CameraDepthKey> = track
+            .multiplane
+            .depth_keys
+            .iter()
+            .filter(|k| u32::try_from(k.frame).is_ok_and(|f| wanted.contains(&f)))
+            .cloned()
+            .collect();
+        let Some((first_u, last_u)) = shared_frame_bounds(&src, &src_depth) else {
             return Ok(json!({ "duplicated": 0, "frames": [], "keyCount": track.keys.len() }));
         };
-        let at_frame = last.saturating_add(offset);
+        let at_frame_u = last_u.saturating_add(offset as usize);
+        let at_frame = u32::try_from(at_frame_u).unwrap_or(u32::MAX);
         let rel: Vec<CameraKey> = src
             .into_iter()
             .map(|mut k| {
-                k.frame -= first;
+                k.frame = k.frame.saturating_sub(first_u as u32);
+                k
+            })
+            .collect();
+        let rel_depth: Vec<CameraDepthKey> = src_depth
+            .into_iter()
+            .map(|mut k| {
+                k.frame = k.frame.saturating_sub(first_u);
                 k
             })
             .collect();
@@ -1831,9 +2099,17 @@ fn duplicate_keys(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let duplicated = track.paste_keys(at_frame, &effective, max_frame);
+        let duplicated_depth = paste_depth_keys_with_locks(&mut track.multiplane, at_frame_u, &rel_depth, max_frame as usize, locks);
         let key_count = track.keys.len();
+        let depth_key_count = track.multiplane.depth_keys.len();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "duplicated": duplicated, "frames": out_frames, "keyCount": key_count }))
+        Ok(json!({
+            "duplicated": duplicated,
+            "duplicatedDepth": duplicated_depth,
+            "frames": out_frames,
+            "keyCount": key_count,
+            "depthKeyCount": depth_key_count,
+        }))
     })
 }
 
@@ -1871,10 +2147,15 @@ fn jump_camera_key(s: &mut Session, p: &Value, forward: bool) -> Result<Value> {
             (None, _) => st.doc.active_camera().or(tl.camera.as_ref()),
         };
         let found = track.and_then(|tr| {
+            let iter = tr
+                .keys
+                .iter()
+                .map(|k| (k.frame as usize).min(max_f))
+                .chain(tr.multiplane.depth_keys.iter().map(|k| k.frame.min(max_f)));
             if forward {
-                tr.keys.iter().map(|k| (k.frame as usize).min(max_f)).find(|&f| f > cur)
+                iter.filter(|&f| f > cur).min()
             } else {
-                tr.keys.iter().rev().map(|k| (k.frame as usize).min(max_f)).find(|&f| f < cur)
+                iter.filter(|&f| f < cur).max()
             }
         });
         (cur, found)
@@ -2204,6 +2485,46 @@ fn split_track_at_frame(track: &mut CameraTrack, frame: u32, fps: f32) -> bool {
     false
 }
 
+fn split_depth_track_at_frame(mp: &mut CameraMultiplane, frame: usize) -> bool {
+    if mp.depth_keys.is_empty() || mp.depth_keys.iter().any(|k| k.frame == frame) {
+        return true;
+    }
+    let pose = mp.eval_depth_at(frame);
+    let idx = mp.depth_keys.partition_point(|k| k.frame < frame);
+    let mut new_key = CameraDepthKey {
+        frame,
+        cam_z: pose.cam_z,
+        focus_z: pose.focus_z,
+        interp: CameraInterp::Linear,
+        interp_cam_z: None,
+        interp_focus_z: None,
+    };
+    if idx > 0
+        && let (Some(k0_frame), Some(k1_frame)) =
+            (mp.depth_keys.get(idx - 1).map(|k| k.frame), mp.depth_keys.get(idx).map(|k| k.frame))
+        && k0_frame < frame
+        && frame < k1_frame
+    {
+        let t = ((frame - k0_frame) as f64 / (k1_frame - k0_frame) as f64).clamp(0.0, 1.0);
+        if let Some(k0) = mp.depth_keys.get_mut(idx - 1) {
+            let (lm, rm) = split_interp_pair(k0.interp, t);
+            let (lc, rc) = split_opt_interp(k0.interp_cam_z, t);
+            let (lf, rf) = split_opt_interp(k0.interp_focus_z, t);
+            k0.interp = lm;
+            k0.interp_cam_z = lc;
+            k0.interp_focus_z = lf;
+            k0.sanitize();
+            new_key.interp = rm;
+            new_key.interp_cam_z = rc;
+            new_key.interp_focus_z = rf;
+        }
+    }
+    new_key.sanitize();
+    mp.set_depth_key(new_key);
+    mp.normalize();
+    false
+}
+
 fn split_at(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.splitAt";
     object_param(cmd, p)?;
@@ -2229,7 +2550,10 @@ fn split_at(s: &mut Session, p: &Value) -> Result<Value> {
             if tr.locked {
                 return Err(bad(cmd, format!("camera `{}` is locked", tr.name)));
             }
-            if tr.key_at(frame).is_some() {
+            let already_2d = tr.key_at(frame).is_some();
+            let already_depth =
+                tr.multiplane.depth_keys.is_empty() || tr.multiplane.depth_keys.iter().any(|k| k.frame == frame as usize);
+            if already_2d && already_depth {
                 return Ok(json!({
                     "cameraId": tr.id.0,
                     "frame": frame,
@@ -2246,14 +2570,18 @@ fn split_at(s: &mut Session, p: &Value) -> Result<Value> {
         if track.locked {
             return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
         }
-        let already = split_track_at_frame(track, frame, fps);
+        let already_2d = split_track_at_frame(track, frame, fps);
+        let already_depth = split_depth_track_at_frame(&mut track.multiplane, frame as usize);
+        let already = already_2d && already_depth;
         let id = track.id.0;
         let key_count = track.keys.len();
+        let depth_key_count = track.multiplane.depth_keys.len();
         doc.sync_legacy_timeline_camera();
         Ok(json!({
             "cameraId": id,
             "frame": frame,
             "keyCount": key_count,
+            "depthKeyCount": depth_key_count,
             "alreadyKeyed": already,
         }))
     })
@@ -2305,6 +2633,36 @@ fn remap_span_shakes(shakes: &mut [ImpactShake], old_range: (u32, u32), new_rang
     }
 }
 
+fn remap_span_depth_keys(inside: &mut [CameraDepthKey], start_frame: usize, end_frame: usize, new_start: usize, new_end: usize) {
+    let old_span = (end_frame.saturating_sub(start_frame) as f64).max(1.0);
+    let new_span = (new_end.saturating_sub(new_start) as f64).max(1.0);
+    for k in inside.iter_mut() {
+        let ratio = (k.frame.saturating_sub(start_frame) as f64) / old_span;
+        let raw = (new_start as f64 + ratio * new_span)
+            .round()
+            .clamp(new_start as f64, new_end as f64) as usize;
+        k.frame = raw;
+    }
+    let slots = new_end.saturating_sub(new_start).saturating_add(1);
+    if inside.len() <= slots {
+        let mut prev: Option<usize> = None;
+        for k in inside.iter_mut() {
+            k.frame = match prev {
+                Some(p) => k.frame.max(p.saturating_add(1)),
+                None => k.frame,
+            };
+            prev = Some(k.frame);
+        }
+        if inside.last().is_some_and(|k| k.frame > new_end) {
+            let mut limit = new_end;
+            for k in inside.iter_mut().rev() {
+                k.frame = k.frame.min(limit);
+                limit = k.frame.saturating_sub(1);
+            }
+        }
+    }
+}
+
 fn trim_span(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.camera.trimSpan";
     req_object(cmd, p)?;
@@ -2337,26 +2695,51 @@ fn trim_span(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|k| (start_frame..=end_frame).contains(&k.frame))
             .cloned()
             .collect();
-        if inside.len() < 2 {
+        let (start_u, end_u) = (start_frame as usize, end_frame as usize);
+        let (new_start_u, new_end_u) = (new_start as usize, new_end as usize);
+        let mut inside_depth: Vec<CameraDepthKey> = track
+            .multiplane
+            .depth_keys
+            .iter()
+            .filter(|k| (start_u..=end_u).contains(&k.frame))
+            .cloned()
+            .collect();
+        if inside.len() < 2 && inside_depth.len() < 2 {
             return Err(bad(cmd, "target span must contain at least 2 keyframes"));
         }
         track.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame) && !(new_start..=new_end).contains(&k.frame));
-        remap_span_keys(&mut inside, start_frame, end_frame, new_start, new_end);
-        remap_span_shakes(&mut track.impact_shakes, (start_frame, end_frame), (new_start, new_end), max_frame);
+        track
+            .multiplane
+            .depth_keys
+            .retain(|k| !(start_u..=end_u).contains(&k.frame) && !(new_start_u..=new_end_u).contains(&k.frame));
         let moved_keys = inside.len();
-        for k in inside {
-            track.set_key(k);
+        if !inside.is_empty() {
+            remap_span_keys(&mut inside, start_frame, end_frame, new_start, new_end);
+            for k in inside {
+                track.set_key(k);
+            }
         }
+        let moved_depth_keys = inside_depth.len();
+        if !inside_depth.is_empty() {
+            remap_span_depth_keys(&mut inside_depth, start_u, end_u, new_start_u, new_end_u);
+            for k in inside_depth {
+                track.multiplane.set_depth_key(k);
+            }
+        }
+        remap_span_shakes(&mut track.impact_shakes, (start_frame, end_frame), (new_start, new_end), max_frame);
         track.normalize();
         let id = track.id.0;
         let key_count = track.keys.len();
+        let depth_key_count = track.multiplane.depth_keys.len();
         doc.sync_legacy_timeline_camera();
         Ok(json!({
             "cameraId": id,
             "movedKeys": moved_keys,
+            "movedDepthKeys": moved_depth_keys,
             "startFrame": new_start,
             "endFrame": new_end,
             "keyCount": key_count,
+            "depthKeyCount": depth_key_count,
         }))
     })
 }
@@ -4743,5 +5126,234 @@ mod tests {
         assert_eq!(undone["depthKeyCount"], 2);
         assert_eq!(undone["hasDepthKey"], true);
         assert!((undone["depthPose"]["camZ"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+    }
+
+    fn setup_depth_sync_session() -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 40, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setMultiplane", json!({"enabled": true})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 0, "x": 0.0, "y": 0.0, "zoom": 1.0})).unwrap();
+        s.execute("animation.camera.setKey", json!({"frame": 10, "x": 100.0, "y": 20.0, "zoom": 1.5})).unwrap();
+        s.execute(
+            "animation.camera.setDepthKey",
+            json!({"frame": 0, "camZ": 0.0, "focusZ": 100.0, "interp": "easeIn", "interpCamZ": "easeIn", "interpFocusZ": "easeOut"}),
+        )
+        .unwrap();
+        s.execute("animation.camera.setDepthKey", json!({"frame": 10, "camZ": 300.0, "focusZ": 500.0, "interp": "linear"}))
+            .unwrap();
+        s
+    }
+
+    fn depth_frames(s: &Session) -> Vec<usize> {
+        s.active()
+            .unwrap()
+            .doc
+            .active_camera()
+            .unwrap()
+            .multiplane
+            .depth_keys
+            .iter()
+            .map(|k| k.frame)
+            .collect()
+    }
+
+    fn assert_depth_move_and_trim() {
+        // 1. moveKeys + single Undo.
+        let mut s = setup_depth_sync_session();
+        let past0 = s.active().unwrap().history.past_len();
+        s.execute("animation.camera.moveKeys", json!({"frames": [0, 10], "delta": 4})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past0 + 1);
+        assert_eq!(depth_frames(&s), vec![4, 14]);
+        assert!(s.undo());
+        assert_eq!(depth_frames(&s), vec![0, 10]);
+
+        // 2. trimSpan (combined + depth-only span) + single Undo.
+        let past_trim = s.active().unwrap().history.past_len();
+        s.execute(
+            "animation.camera.trimSpan",
+            json!({"startFrame": 0, "endFrame": 10, "newStartFrame": 2, "newEndFrame": 14}),
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_trim + 1);
+        assert_eq!(depth_frames(&s), vec![2, 14]);
+        assert!(s.undo());
+        assert_eq!(depth_frames(&s), vec![0, 10]);
+
+        s.execute("animation.camera.setDepthKey", json!({"frame": 20, "camZ": 50.0, "focusZ": 60.0})).unwrap();
+        s.execute("animation.camera.setDepthKey", json!({"frame": 28, "camZ": 150.0, "focusZ": 160.0})).unwrap();
+        let past_depth_trim = s.active().unwrap().history.past_len();
+        s.execute(
+            "animation.camera.trimSpan",
+            json!({"startFrame": 20, "endFrame": 28, "newStartFrame": 22, "newEndFrame": 32}),
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_depth_trim + 1);
+        assert_eq!(depth_frames(&s), vec![0, 10, 22, 32]);
+        assert!(s.undo());
+        assert_eq!(depth_frames(&s), vec![0, 10, 20, 28]);
+    }
+
+    fn assert_depth_reverse_and_stretch() {
+        // 3. reverseKeys (values + curve inversion on interp, interp_cam_z, interp_focus_z) + single Undo.
+        let mut s_rev = setup_depth_sync_session();
+        let past_rev = s_rev.active().unwrap().history.past_len();
+        s_rev.execute("animation.camera.reverseKeys", json!({"startFrame": 0, "endFrame": 10})).unwrap();
+        assert_eq!(s_rev.active().unwrap().history.past_len(), past_rev + 1);
+        let dkeys = &s_rev.active().unwrap().doc.active_camera().unwrap().multiplane.depth_keys;
+        assert_eq!(dkeys.len(), 2);
+        assert_eq!(dkeys[0].frame, 0);
+        assert!((dkeys[0].cam_z - 300.0).abs() < 1e-3);
+        assert!((dkeys[0].focus_z - 500.0).abs() < 1e-3);
+        assert_eq!(dkeys[0].interp, CameraInterp::EaseOut);
+        assert_eq!(dkeys[0].interp_cam_z, Some(CameraInterp::EaseOut));
+        assert_eq!(dkeys[0].interp_focus_z, Some(CameraInterp::EaseIn));
+        assert_eq!(dkeys[1].frame, 10);
+        assert!(dkeys[1].cam_z.abs() < 1e-3);
+        assert!((dkeys[1].focus_z - 100.0).abs() < 1e-3);
+        assert!(s_rev.undo());
+        assert!((s_rev.active().unwrap().doc.active_camera().unwrap().multiplane.depth_keys[0].cam_z).abs() < 1e-3);
+
+        // 4. stretchKeys (with collision push-forward) + single Undo.
+        let mut s_str = setup_depth_sync_session();
+        s_str.execute("animation.camera.setDepthKey", json!({"frame": 5, "camZ": 120.0, "focusZ": 220.0})).unwrap();
+        s_str.execute("animation.camera.setDepthKey", json!({"frame": 8, "camZ": 200.0, "focusZ": 300.0})).unwrap();
+        let past_str = s_str.active().unwrap().history.past_len();
+        s_str.execute("animation.camera.stretchKeys", json!({"startFrame": 0, "endFrame": 5, "factor": 2.0})).unwrap();
+        assert_eq!(s_str.active().unwrap().history.past_len(), past_str + 1);
+        assert_eq!(depth_frames(&s_str), vec![0, 10, 11, 12]);
+        assert!(s_str.undo());
+        assert_eq!(depth_frames(&s_str), vec![0, 5, 8, 10]);
+    }
+
+    fn assert_depth_copy_cut_paste() {
+        // 5. copyKeys / cutKeys / pasteKeys + locks + 2D-only stale clipboard clear + explicit JSON keys.
+        let mut s_cp = setup_depth_sync_session();
+        s_cp.execute("animation.camera.copyKeys", json!({"startFrame": 0, "endFrame": 10})).unwrap();
+        assert!(s_cp.camera_depth_clipboard.as_ref().is_some_and(|c| c.len() == 2));
+
+        // Lock camZ, unlock focusZ, paste at frame 15 -> camZ evaluates target (300.0), focusZ pastes (100.0, 500.0).
+        s_cp.execute("animation.camera.setLocks", json!({"lockCamZ": true, "lockFocusZ": false})).unwrap();
+        let past_paste = s_cp.active().unwrap().history.past_len();
+        s_cp.execute("animation.camera.pasteKeys", json!({"atFrame": 15})).unwrap();
+        assert_eq!(s_cp.active().unwrap().history.past_len(), past_paste + 1);
+        let p15 = s_cp.execute("animation.camera.info", json!({"frame": 15})).unwrap();
+        assert!((p15["depthPose"]["camZ"].as_f64().unwrap() - 300.0).abs() < 1e-3, "locked camZ preserved on paste");
+        assert!((p15["depthPose"]["focusZ"].as_f64().unwrap() - 100.0).abs() < 1e-3, "unlocked focusZ pasted");
+        assert!(s_cp.undo());
+        assert_eq!(depth_frames(&s_cp), vec![0, 10]);
+
+        // Lock focusZ, unlock camZ, paste at frame 15 -> focusZ stays 500.0, camZ updates to 0.0.
+        s_cp.execute("animation.camera.setLocks", json!({"lockCamZ": false, "lockFocusZ": true})).unwrap();
+        s_cp.execute("animation.camera.pasteKeys", json!({"atFrame": 15})).unwrap();
+        let p15b = s_cp.execute("animation.camera.info", json!({"frame": 15})).unwrap();
+        assert!(p15b["depthPose"]["camZ"].as_f64().unwrap().abs() < 1e-3, "unlocked camZ pasted");
+        assert!((p15b["depthPose"]["focusZ"].as_f64().unwrap() - 500.0).abs() < 1e-3, "locked focusZ preserved on paste");
+        assert!(s_cp.undo());
+        s_cp.execute("animation.camera.setLocks", json!({"lockCamZ": false, "lockFocusZ": false})).unwrap();
+
+        // Explicit JSON "keys" must not pull stale clipboard depth keys.
+        s_cp.execute("animation.camera.pasteKeys", json!({"atFrame": 20, "keys": [{"frame": 0, "x": 12.0}]}))
+            .unwrap();
+        assert_eq!(depth_frames(&s_cp), vec![0, 10]);
+
+        // 2D-only copy must clear stale depth clipboard.
+        s_cp.execute("animation.camera.copyKeys", json!({"frames": [20]})).unwrap();
+        assert!(s_cp.camera_depth_clipboard.is_none(), "2D-only copy must clear stale depth clipboard");
+        s_cp.execute("animation.camera.pasteKeys", json!({"atFrame": 25})).unwrap();
+        assert_eq!(depth_frames(&s_cp), vec![0, 10]);
+
+        // cutKeys removes both 2D and depth keys and populates clipboards; single Undo restores both.
+        let past_cut = s_cp.active().unwrap().history.past_len();
+        s_cp.execute("animation.camera.cutKeys", json!({"frames": [0, 10]})).unwrap();
+        assert_eq!(s_cp.active().unwrap().history.past_len(), past_cut + 1);
+        assert!(depth_frames(&s_cp).is_empty());
+        assert!(s_cp.camera_depth_clipboard.as_ref().is_some_and(|c| c.len() == 2));
+        assert!(s_cp.undo());
+        assert_eq!(depth_frames(&s_cp), vec![0, 10]);
+    }
+
+    fn assert_depth_duplicate() {
+        // 6. duplicateKeys (including locks + single Undo).
+        let mut s_dup = setup_depth_sync_session();
+        s_dup.execute("animation.camera.setLocks", json!({"lockCamZ": true, "lockFocusZ": false})).unwrap();
+        let past_dup = s_dup.active().unwrap().history.past_len();
+        s_dup.execute("animation.camera.duplicateKeys", json!({"frames": [0, 10], "offset": 3})).unwrap();
+        assert_eq!(s_dup.active().unwrap().history.past_len(), past_dup + 1);
+        assert_eq!(depth_frames(&s_dup), vec![0, 10, 13, 23]);
+        let d13 = s_dup.execute("animation.camera.info", json!({"frame": 13})).unwrap();
+        assert!((d13["depthPose"]["camZ"].as_f64().unwrap() - 300.0).abs() < 1e-3, "locked camZ preserved on duplicate");
+        assert!((d13["depthPose"]["focusZ"].as_f64().unwrap() - 100.0).abs() < 1e-3, "unlocked focusZ duplicated");
+        assert!(s_dup.undo());
+        assert_eq!(depth_frames(&s_dup), vec![0, 10]);
+    }
+
+    fn assert_depth_split_and_nav() {
+        // 7. splitAt curve continuity + alreadyKeyed when both keyed + single Undo.
+        let mut s_sp = Session::new();
+        s_sp.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s_sp.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+        s_sp.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s_sp.execute("animation.camera.setMultiplane", json!({"enabled": true})).unwrap();
+        s_sp.execute("animation.camera.setKey", json!({"frame": 0, "x": 0.0})).unwrap();
+        s_sp.execute("animation.camera.setKey", json!({"frame": 20, "x": 200.0})).unwrap();
+        s_sp.execute(
+            "animation.camera.setDepthKey",
+            json!({"frame": 0, "camZ": 0.0, "focusZ": 0.0, "interp": {"bezier": {"cp1": [0.2, 0.85], "cp2": [0.75, 0.15]}}}),
+        )
+        .unwrap();
+        s_sp.execute("animation.camera.setDepthKey", json!({"frame": 20, "camZ": 400.0, "focusZ": 200.0}))
+            .unwrap();
+        let before_samples: Vec<CameraDepthPose> = [3.0, 7.0, 10.0, 14.0, 17.0]
+            .into_iter()
+            .map(|t| s_sp.active().unwrap().doc.active_camera().unwrap().multiplane.eval_depth_at_f64(t))
+            .collect();
+        let past_sp = s_sp.active().unwrap().history.past_len();
+        let sp_res = s_sp.execute("animation.camera.splitAt", json!({"frame": 10})).unwrap();
+        assert_eq!(sp_res["alreadyKeyed"], false);
+        assert_eq!(s_sp.active().unwrap().history.past_len(), past_sp + 1);
+        assert_eq!(depth_frames(&s_sp), vec![0, 10, 20]);
+        let after_samples: Vec<CameraDepthPose> = [3.0, 7.0, 10.0, 14.0, 17.0]
+            .into_iter()
+            .map(|t| s_sp.active().unwrap().doc.active_camera().unwrap().multiplane.eval_depth_at_f64(t))
+            .collect();
+        for (a, b) in before_samples.iter().zip(&after_samples) {
+            assert!((a.cam_z - b.cam_z).abs() < 0.05, "bezier split broke camZ curve: {a:?} vs {b:?}");
+            assert!((a.focus_z - b.focus_z).abs() < 0.05, "bezier split broke focusZ curve: {a:?} vs {b:?}");
+        }
+        let sp_again = s_sp.execute("animation.camera.splitAt", json!({"frame": 10})).unwrap();
+        assert_eq!(sp_again["alreadyKeyed"], true);
+        assert!(s_sp.undo());
+        assert_eq!(depth_frames(&s_sp), vec![0, 20]);
+
+        // 8. prevKey / nextKey land on depth-only keyframes as well as 2D keyframes.
+        let mut s_nav = Session::new();
+        s_nav.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s_nav.execute("timeline.create", json!({"duration": 30, "fps": 24.0})).unwrap();
+        s_nav.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+        s_nav.execute("animation.camera.setMultiplane", json!({"enabled": true})).unwrap();
+        s_nav.execute("animation.camera.setKey", json!({"frame": 0, "x": 0.0})).unwrap();
+        s_nav.execute("animation.camera.setDepthKey", json!({"frame": 7, "camZ": 150.0, "focusZ": 50.0})).unwrap();
+        s_nav.execute("animation.camera.setKey", json!({"frame": 15, "x": 90.0})).unwrap();
+        assert_eq!(s_nav.active().unwrap().doc.timeline.as_ref().unwrap().current, 0);
+        let n1 = s_nav.execute("animation.camera.nextKey", json!({})).unwrap();
+        assert_eq!(n1["frame"], 7);
+        assert_eq!(n1["moved"], true);
+        let n2 = s_nav.execute("animation.camera.nextKey", json!({})).unwrap();
+        assert_eq!(n2["frame"], 15);
+        let p1 = s_nav.execute("animation.camera.prevKey", json!({})).unwrap();
+        assert_eq!(p1["frame"], 7);
+        let p2 = s_nav.execute("animation.camera.prevKey", json!({})).unwrap();
+        assert_eq!(p2["frame"], 0);
+    }
+
+    #[test]
+    fn test_depth_keys_sync_across_bulk_and_navigation_commands() {
+        assert_depth_move_and_trim();
+        assert_depth_reverse_and_stretch();
+        assert_depth_copy_cut_paste();
+        assert_depth_duplicate();
+        assert_depth_split_and_nav();
     }
 }

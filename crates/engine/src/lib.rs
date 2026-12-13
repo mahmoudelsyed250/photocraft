@@ -259,6 +259,8 @@ pub struct Session {
     pub audio_clipboard: Option<animation_audio_cmds::AudioClipboard>,
     /// 2D Camera keyframes copied with `animation.camera.copyKeys` / `animation.camera.cutKeys`.
     pub camera_clipboard: Option<Vec<photocraft_doc::CameraKey>>,
+    /// 2.5D Camera depth keyframes copied with `animation.camera.copyKeys` / `animation.camera.cutKeys`.
+    pub camera_depth_clipboard: Option<Vec<photocraft_doc::CameraDepthKey>>,
     /// Automatically break held cels on paint/edit into a separate downstream hold in one undo step.
     pub auto_unlink_held: bool,
     /// Automatically classify newly drawn/inserted cels as Key / Breakdown / In-Between from neighbors.
