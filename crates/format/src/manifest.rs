@@ -315,6 +315,40 @@ pub struct LayerM {
     /// The layer's own XMP packet (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<String>,
+    /// Procedural animation FX (missing in older files = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_fx: Option<LayerAnimFxM>,
+}
+
+/// Painted Anim FX motion pin mask; its pixels live in the tile store like a layer mask.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimFxMaskM {
+    pub surface: SurfaceM,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub feather_px: f32,
+}
+
+/// A layer's procedural animation FX. Sanitized on load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerAnimFxM {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub timing: photocraft_doc::AnimFxTiming,
+    #[serde(default)]
+    pub wave: photocraft_doc::AnimFxWave,
+    #[serde(default)]
+    pub turbulence: photocraft_doc::AnimFxTurbulence,
+    #[serde(default)]
+    pub light_rays: photocraft_doc::AnimFxLightRays,
+    #[serde(default)]
+    pub water: photocraft_doc::AnimFxWater,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_mask: Option<AnimFxMaskM>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

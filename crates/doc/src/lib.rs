@@ -11,6 +11,7 @@
 pub mod adjust;
 pub mod advanced;
 pub mod analysis;
+pub mod anim_fx;
 pub mod audio;
 pub mod blend_if;
 pub mod camera;
@@ -34,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use adjust::Adjustment;
 pub use advanced::{AdvancedBlending, Knockout};
 pub use analysis::{CountGroup, Measurement, MeasurementScale, Note, Ruler};
+pub use anim_fx::{AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx, MotionAnchorMode};
 pub use audio::{
     AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioMarker, AudioMarkerId, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, FadeCurve,
     MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES, MAX_AUDIO_PCM_BYTES, MAX_AUDIO_SAMPLES, MAX_SAMPLE_RATE, PEAK_PYRAMID_BIN_SIZES, PEAKS_PER_SECOND, PeakBin,
@@ -708,6 +710,9 @@ pub struct Layer {
     pub z_depth: f32,
     /// Keep visual layer scale 1:1 on stage (`cam_z == 0.0`) regardless of `z_depth`.
     pub maintain_size: bool,
+    /// Non-destructive procedural animation FX (wave, turbulence, motion pin mask, light rays,
+    /// water, timing). Boxed and `None` by default, so ordinary layers pay one pointer.
+    pub anim_fx: Option<Box<LayerAnimFx>>,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -749,8 +754,14 @@ impl Layer {
             ignore_camera: false,
             z_depth: 0.0,
             maintain_size: true,
+            anim_fx: None,
             xmp: None,
         }
+    }
+
+    /// Whether the layer carries switched-on procedural animation FX.
+    pub fn has_active_anim_fx(&self) -> bool {
+        self.anim_fx.as_deref().is_some_and(LayerAnimFx::is_active)
     }
     pub fn raster(name: impl Into<String>, format: PixelFormat) -> Self {
         Self::new(name, LayerContent::Raster(Surface::new(format)))
@@ -1125,6 +1136,20 @@ impl Document {
         false
     }
 
+    /// True when at least one layer (at any nesting depth) has active procedural animation FX.
+    pub fn has_active_anim_fx(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.has_active_anim_fx() {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
     /// Deterministic camera active at `frame` (cut track override -> active camera -> legacy timeline mirror).
     pub fn active_camera_at(&self, frame: usize) -> Option<&CameraTrack> {
         if let Some(rig) = &self.cameras
@@ -1189,6 +1214,11 @@ impl Document {
             }
             if let Some(cache) = &layer.fill_cache {
                 visit(&cache.surface);
+            }
+            if let Some(fx) = layer.anim_fx.as_deref()
+                && let Some(mask) = &fx.motion_mask
+            {
+                visit(&mask.surface);
             }
             if let LayerContent::Smart(smart) = &layer.content
                 && let Some(mask) = &smart.filter_mask

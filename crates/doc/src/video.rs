@@ -127,12 +127,15 @@ pub struct FrameOverride {
     /// Clamped to `0..=1` on insert; a NaN is refused.
     pub opacity: Option<f32>,
     pub blend: Option<BlendMode>,
+    /// Turns the layer's procedural Anim FX on (`Some(true)`) or off (`Some(false)`) on this frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_enabled: Option<bool>,
 }
 
 impl FrameOverride {
     /// Whether every field is unset, i.e. the override changes nothing.
     pub fn is_noop(&self) -> bool {
-        self.visible.is_none() && self.opacity.is_none() && self.blend.is_none()
+        self.visible.is_none() && self.opacity.is_none() && self.blend.is_none() && self.fx_enabled.is_none()
     }
 }
 

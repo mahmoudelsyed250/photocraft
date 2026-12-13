@@ -172,6 +172,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         ignore_camera,
         z_depth,
         maintain_size,
+        anim_fx,
         xmp: _,
     } = a;
     *id == b.id
@@ -192,6 +193,11 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         && match (fill_cache, &b.fill_cache) {
             (None, None) => true,
             (Some(x), Some(y)) => x.fill == y.fill,
+            _ => false,
+        }
+        && match (anim_fx.as_deref(), b.anim_fx.as_deref()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.scalars_equal(y),
             _ => false,
         }
         && match (content, &b.content) {
@@ -215,6 +221,10 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         }
         && match (fill_cache, &b.fill_cache) {
             (Some(x), Some(y)) => surf(&x.surface, &y.surface, 0.0),
+            _ => true,
+        }
+        && match (anim_fx.as_deref().and_then(|fx| fx.motion_mask.as_ref()), b.anim_fx.as_deref().and_then(|fx| fx.motion_mask.as_ref())) {
+            (Some(mx), Some(my)) => surf(&mx.surface, &my.surface, mx.feather_px),
             _ => true,
         }
 }
@@ -806,6 +816,7 @@ fn inert_at(layers: &[Layer], k: usize) -> bool {
         && !photocraft_compose::effects::has_effects(l)
         && l.fill_cache.is_none()
         && l.video.is_none()
+        && !l.has_active_anim_fx()
         && l.advanced == photocraft_doc::AdvancedBlending::default()
         && (l.clipped || layers.get(k + 1).is_none_or(|above| !above.clipped))
 }

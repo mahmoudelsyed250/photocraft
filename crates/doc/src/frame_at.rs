@@ -25,6 +25,8 @@ pub struct FrameProps {
     pub visible: bool,
     pub opacity: f32,
     pub blend: BlendMode,
+    /// Whether the layer's procedural Anim FX are switched on at this frame (`false` without any).
+    pub fx_enabled: bool,
 }
 
 /// A document resolved to one frame.
@@ -84,7 +86,7 @@ impl Document {
     /// The layer's visible/opacity/blend on `frame`: its own values, with any frame override
     /// applied. A non-finite stored opacity is ignored rather than reaching the compositor.
     pub fn props_at(&self, layer: &Layer, frame: usize) -> FrameProps {
-        let mut props = FrameProps { visible: layer.visible, opacity: layer.opacity, blend: layer.blend };
+        let mut props = layer_props(layer);
         let Some(v) = &layer.video else { return props };
         let Some(o) = v.overrides.at(frame.min(v.len().saturating_sub(1))) else { return props };
         if let Some(visible) = o.visible {
@@ -95,6 +97,9 @@ impl Document {
         }
         if let Some(blend) = o.blend {
             props.blend = blend;
+        }
+        if let Some(fx_en) = o.fx_enabled {
+            props.fx_enabled = fx_en;
         }
         props
     }
@@ -115,6 +120,7 @@ impl Document {
         self.color_table.is_some().hash(&mut h);
         self.duotone.is_some().hash(&mut h);
         let fps = self.timeline.as_ref().map_or(24.0, |t| t.fps);
+        let scene_duration = self.timeline.as_ref().map_or(24, |t| t.duration.max(1));
         if let Some(cam) = self.active_camera_at(frame).filter(|c| c.enabled) {
             1u8.hash(&mut h);
             cam.id.hash(&mut h);
@@ -135,7 +141,7 @@ impl Document {
         }
         let mut stack: Vec<(&Layer, usize)> = self.layers.iter().map(|l| (l, 0usize)).collect();
         while let Some((l, depth)) = stack.pop() {
-            self.hash_layer_into_stamp(l, frame, &mut h);
+            self.hash_layer_into_stamp(l, frame, fps, scene_duration, &mut h);
             if depth < MAX_GROUP_DEPTH
                 && let LayerContent::Group(g) = &l.content
             {
@@ -147,12 +153,28 @@ impl Document {
         h.finish()
     }
 
-    fn hash_layer_into_stamp(&self, l: &Layer, frame: usize, h: &mut impl Hasher) {
+    fn hash_layer_into_stamp(&self, l: &Layer, frame: usize, fps: f32, scene_duration: usize, h: &mut impl Hasher) {
         l.id.hash(h);
         let props = self.props_at(l, frame);
         props.visible.hash(h);
         canon_f32_bits(props.opacity).hash(h);
         (props.blend as u8).hash(h);
+        props.fx_enabled.hash(h);
+        if let Some(fx) = l.anim_fx.as_deref() {
+            true.hash(h);
+            fx.hash_scalars_into(h);
+            if let Some(m) = &fx.motion_mask {
+                hash_surface_ptrs(&m.surface, h);
+            }
+            // Only running effects make the stamp depend on time, so held frames keep sharing it.
+            if props.fx_enabled && fx.has_any_effect() {
+                let (phase, env) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
+                canon_f32_bits(phase).hash(h);
+                canon_f32_bits(env).hash(h);
+            }
+        } else {
+            false.hash(h);
+        }
         canon_f32_bits(l.fill_opacity).hash(h);
         l.clipped.hash(h);
         l.ignore_camera.hash(h);
@@ -839,8 +861,7 @@ fn resolve_layer(layer: &mut Layer, frame: usize, depth: usize) {
         }
         .cloned();
         // Properties come from the frame, before the layer is changed.
-        let props = FrameProps { visible: layer.visible, opacity: layer.opacity, blend: layer.blend };
-        let props = override_props(v, at, props);
+        let props = override_props(v, at, layer_props(layer));
         if let Some(surface) = shown
             && let LayerContent::Raster(s) = &mut layer.content
         {
@@ -849,6 +870,9 @@ fn resolve_layer(layer: &mut Layer, frame: usize, depth: usize) {
         layer.visible = props.visible;
         layer.opacity = props.opacity;
         layer.blend = props.blend;
+        if let Some(fx) = layer.anim_fx.as_deref_mut() {
+            fx.enabled = props.fx_enabled;
+        }
     }
     if let LayerContent::Group(g) = &mut layer.content {
         for child in &mut g.children {
@@ -869,7 +893,15 @@ fn override_props(v: &crate::VideoData, frame: usize, mut props: FrameProps) -> 
     if let Some(blend) = o.blend {
         props.blend = blend;
     }
+    if let Some(fx_en) = o.fx_enabled {
+        props.fx_enabled = fx_en;
+    }
     props
+}
+
+/// The layer's own frame properties, before any override.
+fn layer_props(layer: &Layer) -> FrameProps {
+    FrameProps { visible: layer.visible, opacity: layer.opacity, blend: layer.blend, fx_enabled: layer.anim_fx.as_deref().is_some_and(|fx| fx.enabled) }
 }
 
 #[cfg(test)]
@@ -948,7 +980,7 @@ mod tests {
     fn overrides_shade_one_frame_only() {
         let mut doc = animated();
         let v = doc.layers[0].video.as_mut().expect("video layer");
-        v.overrides.set(1, FrameOverride { visible: Some(false), opacity: Some(0.5), blend: Some(BlendMode::Multiply) });
+        v.overrides.set(1, FrameOverride { visible: Some(false), opacity: Some(0.5), blend: Some(BlendMode::Multiply), fx_enabled: None });
 
         let props = doc.props_at(&doc.layers[0], 1);
         assert!(!props.visible);
@@ -976,7 +1008,7 @@ mod tests {
         let mut doc = animated();
         let v = doc.layers[0].video.as_mut().expect("video layer");
         // `set` sanitises, so write the map directly: a hand-built document may hold this.
-        v.overrides.frames.insert(0, FrameOverride { visible: None, opacity: Some(f32::NAN), blend: None });
+        v.overrides.frames.insert(0, FrameOverride { visible: None, opacity: Some(f32::NAN), blend: None, fx_enabled: None });
         assert_eq!(doc.props_at(&doc.layers[0], 0).opacity, 1.0);
     }
 
@@ -1138,6 +1170,59 @@ mod tests {
         assert_ne!(s_link0, doc.content_stamp(0), "linked transform edit must change content_stamp");
         doc.layers[0].video.as_mut().expect("video").cels[1].linked_index = Some(1);
         assert_ne!(s_link0, doc.content_stamp(0), "cel linked_index edit must change content_stamp");
+    }
+
+    #[test]
+    fn anim_fx_and_frame_override_fx_enabled_drive_props_and_content_stamp() {
+        use crate::{AnimFxWave, LayerAnimFx};
+        let wavy = || LayerAnimFx { wave: AnimFxWave { enabled: true, ..Default::default() }, ..Default::default() };
+
+        // A static raster layer with active Anim FX changes its stamp every frame.
+        let mut still = Layer::raster("Grass", PixelFormat::RGBA8);
+        still.surface_mut().expect("raster").write_pixel(0, 0, &[0.0, 1.0, 0.0, 1.0]);
+        let mut doc = doc_with(still);
+        doc.timeline = Some(crate::Timeline::new(48, 24.0));
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3), "no Anim FX: held frames share a stamp");
+        doc.layers[0].anim_fx = Some(Box::new(LayerAnimFx::default()));
+        assert!(!doc.has_active_anim_fx());
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3), "Anim FX with no effect switched on stays time-invariant");
+        doc.layers[0].anim_fx = Some(Box::new(wavy()));
+        assert!(doc.has_active_anim_fx());
+        assert_ne!(doc.content_stamp(2), doc.content_stamp(3), "active Anim FX vary the stamp on a static layer");
+        // Seamless loop: frame 0 and frame 48 (one loop later) match.
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(48));
+        let before = doc.content_stamp(2);
+        doc.layers[0].anim_fx.as_mut().expect("fx").wave.amplitude_px = 30.0;
+        assert_ne!(before, doc.content_stamp(2), "editing an Anim FX parameter changes the stamp");
+        let before = doc.content_stamp(2);
+        doc.layers[0].anim_fx.as_mut().expect("fx").enabled = false;
+        assert_ne!(before, doc.content_stamp(2));
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3), "master switch off: time-invariant again");
+
+        // A held drawing on a video layer with a per-frame fx_enabled override.
+        let mut layer = layer_with(vec![red()], vec![CelId(1); 4]);
+        layer.anim_fx = Some(Box::new(wavy()));
+        let mut doc = doc_with(layer);
+        doc.timeline = Some(crate::Timeline::new(48, 24.0));
+        let v = doc.layers[0].video.as_mut().expect("video layer");
+        v.overrides.set(2, FrameOverride { fx_enabled: Some(false), ..Default::default() });
+        v.overrides.set(3, FrameOverride { fx_enabled: Some(false), ..Default::default() });
+
+        assert!(doc.props_at(&doc.layers[0], 1).fx_enabled);
+        assert!(!doc.props_at(&doc.layers[0], 2).fx_enabled);
+        let at = doc.frame_at(2);
+        assert!(!at.doc().layers[0].anim_fx.as_ref().expect("fx").enabled, "frame_at applies the override");
+        let at = doc.frame_at(1);
+        assert!(at.doc().layers[0].anim_fx.as_ref().expect("fx").enabled);
+        assert!(doc.layers[0].anim_fx.as_ref().expect("fx").enabled, "the original is untouched");
+
+        assert_ne!(doc.content_stamp(0), doc.content_stamp(1), "FX running on a held drawing vary the stamp");
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3), "FX disabled on these frames: held drawing, same stamp");
+
+        // The same held track without Anim FX keeps identical stamps.
+        doc.layers[0].anim_fx = None;
+        assert!(!doc.props_at(&doc.layers[0], 1).fx_enabled);
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
     }
 
     #[test]

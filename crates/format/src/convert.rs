@@ -12,7 +12,7 @@ use photocraft_geom::{TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile, decode_pixel, encode_pixel};
 
 use crate::manifest::{
-    AudioAssetM, AudioTimelineM, ChannelM, CompAppearanceM, CompStateM, ContentM, DocM, EffectsM, FillCacheM, Hash, LayerCompM, LayerM,
+    AnimFxMaskM, AudioAssetM, AudioTimelineM, ChannelM, CompAppearanceM, CompStateM, ContentM, DocM, EffectsM, FillCacheM, Hash, LayerAnimFxM, LayerCompM, LayerM,
     MaskM, MetadataM, NamedPathM, PatternM, SmartSourceM, SurfaceM, TileRef, VectorPreviewM,
 };
 use crate::{FormatError, Result};
@@ -257,6 +257,27 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         z_depth: l.z_depth,
         maintain_size: l.maintain_size,
         xmp: l.xmp.as_deref().map(str::to_string),
+        anim_fx: l.anim_fx.as_deref().map(|fx| anim_fx_m(fx, sink)),
+    }
+}
+
+/// Anim FX to the manifest; the motion mask's pixels go to the tile store, never into JSON.
+fn anim_fx_m(fx: &photocraft_doc::LayerAnimFx, sink: &mut dyn Sink) -> LayerAnimFxM {
+    // Destructured so a new `LayerAnimFx` field fails to compile here until it is saved.
+    let photocraft_doc::LayerAnimFx { enabled, timing, wave, turbulence, light_rays, water, motion_mask } = fx;
+    LayerAnimFxM {
+        enabled: *enabled,
+        timing: *timing,
+        wave: *wave,
+        turbulence: *turbulence,
+        light_rays: *light_rays,
+        water: *water,
+        motion_mask: motion_mask.as_ref().map(|m| AnimFxMaskM {
+            surface: surface_m(&m.surface, sink),
+            enabled: m.enabled,
+            invert: m.invert,
+            feather_px: m.feather_px,
+        }),
     }
 }
 
@@ -671,6 +692,31 @@ impl Loader<'_> {
         for (k, h) in &m.psd_blocks {
             psd_blocks.push((key4(k)?, self.fetch.blob(h)?));
         }
+        let anim_fx = match &m.anim_fx {
+            Some(fm) => {
+                let motion_mask = match &fm.motion_mask {
+                    Some(mm) => Some(photocraft_doc::AnimFxMask {
+                        surface: self.surface(&mm.surface)?,
+                        enabled: mm.enabled,
+                        invert: mm.invert,
+                        feather_px: mm.feather_px,
+                    }),
+                    None => None,
+                };
+                let mut fx = photocraft_doc::LayerAnimFx {
+                    enabled: fm.enabled,
+                    timing: fm.timing,
+                    wave: fm.wave,
+                    turbulence: fm.turbulence,
+                    light_rays: fm.light_rays,
+                    water: fm.water,
+                    motion_mask,
+                };
+                fx.sanitize();
+                Some(Box::new(fx))
+            }
+            None => None,
+        };
         Ok(Layer {
             id: self.id(m.id),
             name: m.name.clone(),
@@ -702,6 +748,7 @@ impl Loader<'_> {
             ignore_camera: m.ignore_camera,
             z_depth: photocraft_doc::camera::clamp_depth_z(m.z_depth),
             maintain_size: m.maintain_size,
+            anim_fx,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -1122,5 +1169,86 @@ mod tests {
         let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
         assert_eq!(legacy_layer.z_depth, 0.0);
         assert!(legacy_layer.maintain_size);
+    }
+
+    #[test]
+    fn pcraft_round_trips_layer_anim_fx_motion_mask_and_fx_enabled_override() {
+        use photocraft_doc::{
+            AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Cel, CelId, FrameOverride, LayerAnimFx, MotionAnchorMode,
+            VideoData,
+        };
+
+        let mut doc = Document::new("anim-fx", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(48, 24.0));
+        let fmt = doc.pixel_format();
+        let mut mask = AnimFxMask::full_motion();
+        mask.surface.write_pixel(3, 60, &[0.0]);
+        mask.surface.write_pixel(10, 61, &[0.5]);
+        mask.invert = true;
+        mask.feather_px = 6.5;
+        let fx = LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming {
+                speed: 1.5,
+                phase_offset: -0.25,
+                seamless_loop: true,
+                loop_frames: 36,
+                start_frame: 2,
+                end_frame: Some(40),
+                fade_in_frames: 4,
+                fade_out_frames: 6,
+            },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 14.0,
+                wavelength_px: 220.0,
+                frequency_hz: 0.9,
+                angle_deg: 30.0,
+                sway_bias: 0.4,
+                anchor_mode: MotionAnchorMode::Bottom,
+                anchor_softness: 0.8,
+            },
+            turbulence: AnimFxTurbulence { enabled: true, strength_px: 6.0, scale_px: 90.0, speed_hz: 0.3, octaves: 3, swirl_amount: -0.5, seed: 42 },
+            light_rays: AnimFxLightRays { enabled: true, source_x: 0.2, source_y: -0.1, samples: 32, color_rgb: [0.9, 0.8, 0.6], ..Default::default() },
+            water: AnimFxWater { enabled: true, horizon_y: 0.55, wave_amplitude_px: 9.0, tint_rgb: [0.1, 0.3, 0.5], ..Default::default() },
+            motion_mask: Some(mask),
+        };
+        let mut layer = photocraft_doc::Layer::raster("Grass", fmt);
+        layer.video = Some(VideoData::from_cels(vec![Cel::blank(fmt), Cel::blank(fmt)], vec![CelId(1); 4], 24.0));
+        layer.video.as_mut().expect("video").overrides.set(2, FrameOverride { fx_enabled: Some(false), ..Default::default() });
+        layer.anim_fx = Some(Box::new(fx));
+        doc.layers.push(layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save anim fx");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let lm = &manifest.document.layers[0];
+        let fm = lm.anim_fx.as_ref().expect("anim_fx in manifest");
+        assert!(!fm.motion_mask.as_ref().expect("mask manifest").surface.tiles.is_empty(), "mask pixels go to the tile store");
+        let json = serde_json::to_string(fm).expect("anim fx json");
+        assert!(json.len() < 4096, "no pixels inlined in JSON");
+
+        let loaded = crate::load_from_bytes(&bytes).expect("load anim fx");
+        let l = &loaded.layers[0];
+        assert_eq!(l.anim_fx, doc.layers[0].anim_fx, "every Anim FX field and mask pixel round-trips");
+        let m = l.anim_fx.as_ref().and_then(|fx| fx.motion_mask.as_ref()).expect("loaded mask");
+        assert_eq!(m.surface.pixel(3, 60), vec![0.0]);
+        assert!((m.surface.pixel(10, 61)[0] - 0.5).abs() < 0.01);
+        assert_eq!(m.surface.pixel(0, 0), vec![1.0]);
+        let v = l.video.as_ref().expect("loaded video");
+        assert_eq!(v.overrides.at(2).and_then(|o| o.fx_enabled), Some(false));
+        assert!(!loaded.props_at(l, 2).fx_enabled);
+        assert!(loaded.props_at(l, 1).fx_enabled);
+
+        // Legacy LayerM JSON without `anim_fx` loads as none.
+        let mut legacy_val = serde_json::to_value(lm).expect("layer json");
+        legacy_val.as_object_mut().expect("layer json object").remove("anim_fx");
+        let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
+        assert!(legacy_layer.anim_fx.is_none());
+        // Legacy FrameOverride JSON without `fxEnabled` loads as none.
+        let legacy_override: FrameOverride = serde_json::from_str(r#"{"visible":false,"opacity":0.5}"#).expect("legacy override");
+        assert_eq!(legacy_override.fx_enabled, None);
+        assert_eq!(legacy_override.visible, Some(false));
+        let fresh = serde_json::to_string(&FrameOverride { opacity: Some(0.5), ..Default::default() }).expect("override json");
+        assert!(!fresh.contains("fxEnabled"), "an unset fx_enabled is not written");
     }
 }
