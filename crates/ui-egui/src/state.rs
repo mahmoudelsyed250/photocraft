@@ -94,6 +94,8 @@ pub struct Panels {
     #[serde(default)]
     pub multiplane: bool,
     #[serde(default)]
+    pub anim_fx: bool,
+    #[serde(default)]
     pub audio_studio: bool,
     #[serde(default)]
     pub anim_tools: bool,
@@ -171,6 +173,7 @@ impl Default for Panels {
             camera_presets: false,
             camera_monitor: false,
             multiplane: false,
+            anim_fx: false,
             audio_studio: false,
             anim_tools: false,
             character: false,

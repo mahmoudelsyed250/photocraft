@@ -13,6 +13,7 @@ use crate::{PhotocraftApp, icons, widgets};
 
 pub mod actions;
 pub mod adjust_ui;
+pub(super) mod anim_fx_studio;
 pub mod apply_color;
 pub(super) mod audio_studio;
 pub(crate) mod blend_preview;

@@ -1,0 +1,1316 @@
+//! Independent dockable/floating Anim FX Studio panel:
+//! Motion (Wave / Wind Sway, Swirl & Turbulence, Motion Pin Mask),
+//! Volumetric Light Rays, and Water Reflection, plus shared Timing & Seamless Loop.
+
+use std::hash::{Hash, Hasher};
+
+use egui::{CornerRadius, RichText, Sense, Stroke, vec2};
+use photocraft_doc::anim_fx::{
+    AnimFxMask, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES,
+    MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES,
+    MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
+};
+use photocraft_doc::LayerId;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::PhotocraftApp;
+use crate::theme::Tokens;
+
+const PRESETS: [(&str, &str); 6] = [
+    ("gentleBreeze", "Gentle Breeze"),
+    ("strongWind", "Strong Wind"),
+    ("underwaterSwirl", "Underwater Swirl"),
+    ("sunbeams", "Sunbeams"),
+    ("lakeReflection", "Lake Reflection"),
+    ("flagFlutter", "Flag Flutter"),
+];
+
+const ANCHOR_MODES: [(MotionAnchorMode, &str, &str); 6] = [
+    (MotionAnchorMode::None, "None", "none"),
+    (MotionAnchorMode::Bottom, "Bottom", "bottom"),
+    (MotionAnchorMode::Top, "Top", "top"),
+    (MotionAnchorMode::Left, "Left", "left"),
+    (MotionAnchorMode::Right, "Right", "right"),
+    (MotionAnchorMode::Center, "Center", "center"),
+];
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimFxUiState {
+    pub reset_mask_on_preset: bool,
+    #[serde(default = "default_true")]
+    pub pin_selection_mode: bool,
+}
+
+impl Default for AnimFxUiState {
+    fn default() -> Self {
+        Self {
+            reset_mask_on_preset: false,
+            pin_selection_mode: true,
+        }
+    }
+}
+
+/// Live transient Anim FX slider drag preview on a layer without creating Undo spam.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AnimFxLivePreview {
+    pub doc_id: u64,
+    pub layer_id: u64,
+    pub fx: LayerAnimFx,
+}
+
+impl AnimFxLivePreview {
+    pub(crate) fn preview_hash(&self, revision: u64) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        revision.hash(&mut h);
+        self.doc_id.hash(&mut h);
+        self.layer_id.hash(&mut h);
+        self.fx.hash_scalars_into(&mut h);
+        h.finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLayerFxSnap {
+    id: LayerId,
+    name: String,
+    fx: LayerAnimFx,
+    has_fx: bool,
+    locked: bool,
+    is_video: bool,
+    video_len: usize,
+    frame_override: Option<bool>,
+    effective_fx_enabled: bool,
+}
+
+struct AnimFxSnapshot {
+    doc_id: u64,
+    active_layer: Option<ActiveLayerFxSnap>,
+    has_selection: bool,
+    frame: usize,
+    has_timeline: bool,
+    scene_duration: usize,
+}
+
+#[derive(Default)]
+struct AnimFxCollect {
+    set_reset_mask_on_preset: Option<bool>,
+    set_pin_selection_mode: Option<bool>,
+    set_live_preview: Option<Option<AnimFxLivePreview>>,
+    commands: Vec<(&'static str, Value)>,
+}
+
+fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
+    let st = app.session.active()?;
+    let doc = &st.doc;
+    let has_timeline = doc.timeline.is_some();
+    let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let scene_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+    let active_layer = st.active_layer.and_then(|id| {
+        let layer = doc.layer(id)?;
+        let locks = doc.effective_locks(id);
+        let locked = locks.all || locks.pixels;
+        let has_fx = layer.anim_fx.is_some();
+        let fx = layer.anim_fx.as_deref().cloned().unwrap_or_default();
+        let is_video = layer.video.is_some();
+        let video_len = layer.video.as_ref().map_or(0, |v| v.len());
+        let frame_override = layer.video.as_ref().and_then(|v| {
+            if v.is_empty() {
+                None
+            } else {
+                v.overrides.at(frame.min(v.len().saturating_sub(1))).and_then(|o| o.fx_enabled)
+            }
+        });
+        let effective_fx_enabled = doc.props_at(layer, frame).fx_enabled;
+        Some(ActiveLayerFxSnap {
+            id,
+            name: layer.name.clone(),
+            fx,
+            has_fx,
+            locked,
+            is_video,
+            video_len,
+            frame_override,
+            effective_fx_enabled,
+        })
+    });
+    Some(AnimFxSnapshot {
+        doc_id: doc.id.0,
+        active_layer,
+        has_selection: doc.selection.is_some(),
+        frame,
+        has_timeline,
+        scene_duration,
+    })
+}
+
+fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return "Layer".to_owned();
+    }
+    if trimmed.len() <= max_chars || max_chars <= 2 {
+        return trimmed.to_owned();
+    }
+    let mut cut = trimmed.chars().take(max_chars - 2).collect::<String>();
+    cut.push_str("..");
+    cut
+}
+
+fn rgb_f32_to_u8(rgb: [f32; 3]) -> [u8; 3] {
+    [
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn rgb_u8_to_f32(rgb: [u8; 3]) -> [f32; 3] {
+    [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0]
+}
+
+#[derive(Clone, Copy)]
+struct DragF32Draft {
+    baseline: f32,
+    value: f32,
+}
+
+struct DragF32Result {
+    value: f32,
+    dragging: bool,
+    cancelled: bool,
+    committed: Option<f32>,
+}
+
+fn drag_f32_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    stored: f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &str,
+) -> DragF32Result {
+    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(id));
+    let baseline = existing.map_or(stored, |draft| draft.baseline);
+    let mut val = existing.map_or(stored, |draft| draft.value);
+    let resp = ui.add(
+        egui::DragValue::new(&mut val)
+            .speed(speed)
+            .range(range)
+            .fixed_decimals(decimals)
+            .suffix(suffix),
+    );
+    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    if resp.dragged() {
+        if esc {
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+            return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
+        return DragF32Result { value: val, dragging: true, cancelled: false, committed: None };
+    }
+    if resp.drag_stopped() || resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
+        return DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
+    }
+    if esc && resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+        return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
+    }
+    if resp.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
+        return DragF32Result { value: val, dragging: false, cancelled: false, committed: None };
+    }
+    if !resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+    }
+    DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+}
+
+#[derive(Clone, Copy)]
+struct DragU32Draft {
+    baseline: u32,
+    value: u32,
+}
+
+struct DragU32Result {
+    value: u32,
+    dragging: bool,
+    cancelled: bool,
+    committed: Option<u32>,
+}
+
+fn drag_u32_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    stored: u32,
+    speed: f64,
+    range: std::ops::RangeInclusive<u32>,
+    suffix: &str,
+) -> DragU32Result {
+    let existing = ui.ctx().data(|d| d.get_temp::<DragU32Draft>(id));
+    let baseline = existing.map_or(stored, |draft| draft.baseline);
+    let mut val = existing.map_or(stored, |draft| draft.value);
+    let resp = ui.add(egui::DragValue::new(&mut val).speed(speed).range(range).suffix(suffix));
+    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    if resp.dragged() {
+        if esc {
+            ui.ctx().data_mut(|d| d.remove::<DragU32Draft>(id));
+            return DragU32Result { value: baseline, dragging: false, cancelled: true, committed: None };
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, DragU32Draft { baseline, value: val }));
+        return DragU32Result { value: val, dragging: true, cancelled: false, committed: None };
+    }
+    if resp.drag_stopped() || resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragU32Draft>(id));
+        let committed = (!esc && val != baseline).then_some(val);
+        return DragU32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
+    }
+    if esc && resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragU32Draft>(id));
+        return DragU32Result { value: baseline, dragging: false, cancelled: true, committed: None };
+    }
+    if resp.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, DragU32Draft { baseline, value: val }));
+        return DragU32Result { value: val, dragging: false, cancelled: false, committed: None };
+    }
+    if !resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragU32Draft>(id));
+    }
+    DragU32Result { value: val, dragging: false, cancelled: false, committed: None }
+}
+
+fn apply_fx_drag_result(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    res: &DragF32Result,
+    out: &mut AnimFxCollect,
+    preview_fn: impl FnOnce(&mut LayerAnimFx, f32),
+    commit_fn: impl FnOnce(f32) -> (&'static str, Value),
+) {
+    if res.dragging {
+        let mut fx = layer.fx.clone();
+        preview_fn(&mut fx, res.value);
+        fx.sanitize();
+        out.set_live_preview = Some(Some(AnimFxLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: layer.id.0,
+            fx,
+        }));
+    } else if res.cancelled {
+        out.set_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        out.set_live_preview = Some(None);
+        out.commands.push(commit_fn(v));
+    }
+}
+
+fn apply_fx_u32_drag_result(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    res: &DragU32Result,
+    out: &mut AnimFxCollect,
+    preview_fn: impl FnOnce(&mut LayerAnimFx, u32),
+    commit_fn: impl FnOnce(u32) -> (&'static str, Value),
+) {
+    if res.dragging {
+        let mut fx = layer.fx.clone();
+        preview_fn(&mut fx, res.value);
+        fx.sanitize();
+        out.set_live_preview = Some(Some(AnimFxLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: layer.id.0,
+            fx,
+        }));
+    } else if res.cancelled {
+        out.set_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        out.set_live_preview = Some(None);
+        out.commands.push(commit_fn(v));
+    }
+}
+
+fn anchor_mode_label(mode: MotionAnchorMode) -> &'static str {
+    ANCHOR_MODES.iter().find(|(m, _, _)| *m == mode).map_or("None", |(_, lbl, _)| *lbl)
+}
+
+fn section_header_with_reset(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    icon: &str,
+    title: &str,
+    reset_label: &str,
+    reset_tip: &str,
+    can_reset: bool,
+) -> bool {
+    let mut reset_clicked = false;
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        crate::icons::paint(ui, icon_rect, icon, 12.0, t.accent_text);
+        ui.label(RichText::new(tl!(title)).size(11.0).strong().color(t.text));
+        ui.add_enabled_ui(can_reset, |ui| {
+            if crate::icons::button_with_icon_size(ui, "rotate-cw", 18.0, 11.0, false, tl!(reset_label))
+                .on_hover_text(tl!(reset_tip))
+                .clicked()
+            {
+                reset_clicked = true;
+            }
+        });
+    });
+    ui.add_space(2.0);
+    reset_clicked
+}
+
+fn compact_pill_button(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).size(10.0).color(if active { t.accent_text } else { t.text }))
+        .fill(if active { t.accent_soft } else { t.field })
+        .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
+        .corner_radius(CornerRadius::from(t.radius_sm));
+    ui.add(btn)
+}
+
+fn draw_presets_menu_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let resp = crate::icons::button_with_icon_size(ui, "sparkles", 20.0, 12.0, false, tl!("Anim FX Presets"))
+        .on_hover_text(tl!("Apply Anim FX Preset"));
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(170.0);
+        for (preset_id, label) in PRESETS {
+            if ui.button(RichText::new(tl!(label)).size(10.5).color(t.text)).clicked() {
+                out.commands.push((
+                    "animation.fx.applyPreset",
+                    json!({
+                        "layer": layer.id.0,
+                        "preset": preset_id,
+                        "resetMask": state.reset_mask_on_preset,
+                    }),
+                ));
+                ui.close();
+            }
+        }
+        ui.separator();
+        let mut reset_mask = state.reset_mask_on_preset;
+        if ui
+            .checkbox(&mut reset_mask, RichText::new(tl!("Reset Motion Mask on Preset")).size(10.0))
+            .changed()
+        {
+            out.set_reset_mask_on_preset = Some(reset_mask);
+        }
+    });
+}
+
+fn draw_frame_fx_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    if !layer.is_video || !snap.has_timeline || snap.frame >= layer.video_len {
+        return;
+    }
+    let (label, active, tip) = match layer.frame_override {
+        Some(true) => ("Frame FX: On*", true, "Per-frame override ON (Left-click: Toggle | Right-click: Clear override)"),
+        Some(false) => ("Frame FX: Off*", false, "Per-frame override OFF (Left-click: Toggle | Right-click: Clear override)"),
+        None if layer.effective_fx_enabled => ("Frame FX: On", true, "Frame Anim FX active (Left-click: Toggle override)"),
+        None => ("Frame FX: Off", false, "Frame Anim FX off (Left-click: Toggle override)"),
+    };
+    let stroke_col = if layer.frame_override.is_some() {
+        t.warning
+    } else if active {
+        t.accent
+    } else {
+        t.field_border
+    };
+    let btn = egui::Button::new(RichText::new(label).size(10.0).color(if active { t.accent_text } else { t.text_dim }))
+        .fill(if active { t.accent_soft } else { t.field })
+        .stroke(Stroke::new(1.0, stroke_col))
+        .corner_radius(CornerRadius::from(t.radius_sm));
+    let resp = ui.add(btn).on_hover_text(tl!(tip));
+    if resp.clicked() {
+        out.commands.push(("animation.fx.frame.setEnabled", json!({ "layer": layer.id.0, "frame": snap.frame })));
+    } else if resp.secondary_clicked() && layer.frame_override.is_some() {
+        out.commands.push((
+            "animation.fx.frame.setEnabled",
+            json!({ "layer": layer.id.0, "frame": snap.frame, "enabled": Value::Null }),
+        ));
+    }
+}
+
+fn draw_header_bar(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        let name = sanitize_ascii_truncated(&layer.name, 16);
+        ui.label(RichText::new(name).size(10.5).strong().color(t.text));
+        if layer.locked {
+            let (lock_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            crate::icons::paint(ui, lock_rect, "lock", 11.0, t.warning);
+        }
+        ui.add_enabled_ui(!layer.locked, |ui| {
+            let mut enabled = layer.fx.enabled;
+            if ui.checkbox(&mut enabled, RichText::new(tl!("Anim FX")).size(10.5).strong()).changed() {
+                out.commands.push(("animation.fx.set", json!({ "layer": layer.id.0, "enabled": enabled })));
+            }
+            draw_presets_menu_button(ui, t, layer, state, out);
+            draw_frame_fx_button(ui, t, snap, layer, out);
+            ui.add_enabled_ui(layer.has_fx, |ui| {
+                if crate::icons::button_with_icon_size(ui, "trash", 20.0, 12.0, false, tl!("Clear All Anim FX"))
+                    .on_hover_text(tl!("Clear all Anim FX from this layer"))
+                    .clicked()
+                {
+                    out.commands.push(("animation.fx.clear", json!({ "layer": layer.id.0 })));
+                }
+            });
+        });
+    });
+    if layer.locked {
+        ui.add_space(2.0);
+        ui.label(RichText::new(tl!("Layer pixels locked. Unlock layer to edit Anim FX.")).size(10.0).color(t.warning));
+    }
+    ui.separator();
+}
+
+fn draw_wave_sliders(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let w = layer.fx.wave;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Amplitude")).size(10.5).color(t.text_dim));
+        let amp = drag_f32_control(ui, egui::Id::unique(("afx-wave-amp", lid)), w.amplitude_px, 0.5, 0.0..=MAX_ANIM_FX_AMPLITUDE_PX, 1, " px");
+        apply_fx_drag_result(snap, layer, &amp, out, |fx, v| fx.wave.amplitude_px = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "wave": { "amplitudePx": v } }))
+        });
+        ui.label(RichText::new(tl!("Wavelength")).size(10.5).color(t.text_dim));
+        let wl = drag_f32_control(ui, egui::Id::unique(("afx-wave-len", lid)), w.wavelength_px, 2.0, MIN_WAVELENGTH_PX..=MAX_WAVELENGTH_PX, 1, " px");
+        apply_fx_drag_result(snap, layer, &wl, out, |fx, v| fx.wave.wavelength_px = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "wave": { "wavelengthPx": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Freq")).size(10.5).color(t.text_dim));
+        let fr = drag_f32_control(ui, egui::Id::unique(("afx-wave-freq", lid)), w.frequency_hz, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
+        apply_fx_drag_result(snap, layer, &fr, out, |fx, v| fx.wave.frequency_hz = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "wave": { "frequencyHz": v } }))
+        });
+        ui.label(RichText::new(tl!("Angle")).size(10.5).color(t.text_dim));
+        let ang = drag_f32_control(ui, egui::Id::unique(("afx-wave-angle", lid)), w.angle_deg, 1.0, 0.0..=360.0, 1, " deg");
+        apply_fx_drag_result(snap, layer, &ang, out, |fx, v| fx.wave.angle_deg = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "wave": { "angleDeg": v } }))
+        });
+        ui.label(RichText::new(tl!("Sway Bias")).size(10.5).color(t.text_dim));
+        let bias = drag_f32_control(ui, egui::Id::unique(("afx-wave-bias", lid)), w.sway_bias, 0.02, -1.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &bias, out, |fx, v| fx.wave.sway_bias = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "wave": { "swayBias": v } }))
+        });
+    });
+}
+
+fn draw_wave_anchor_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let w = layer.fx.wave;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Anchor")).size(10.5).color(t.text_dim));
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique(("afx-wave-anchor", lid)))
+            .width(74.0)
+            .selected_text(tl!(anchor_mode_label(w.anchor_mode)))
+            .show_ui(ui, |ui| {
+                for (mode, label, key) in ANCHOR_MODES {
+                    if ui.selectable_label(w.anchor_mode == mode, tl!(label)).clicked() {
+                        out.commands.push(("animation.fx.set", json!({ "layer": lid, "wave": { "anchorMode": key } })));
+                    }
+                }
+            });
+        ui.add_enabled_ui(w.anchor_mode != MotionAnchorMode::None, |ui| {
+            ui.label(RichText::new(tl!("Softness")).size(10.5).color(t.text_dim));
+            let soft = drag_f32_control(ui, egui::Id::unique(("afx-wave-soft", lid)), w.anchor_softness, 0.02, 0.0..=1.0, 2, "");
+            apply_fx_drag_result(snap, layer, &soft, out, |fx, v| fx.wave.anchor_softness = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "wave": { "anchorSoftness": v } }))
+            });
+        });
+    });
+}
+
+fn draw_wave_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    if section_header_with_reset(ui, t, "spline", "Wave / Wind Sway", "Reset Wave", "Reset Wave parameters", !layer.locked) {
+        out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "wave" })));
+    }
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        let mut enabled = layer.fx.wave.enabled;
+        if ui.checkbox(&mut enabled, RichText::new(tl!("Enabled")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "wave": { "enabled": enabled } })));
+        }
+        draw_wave_sliders(ui, t, snap, layer, out);
+        draw_wave_anchor_row(ui, t, snap, layer, out);
+    });
+}
+
+fn draw_turbulence_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let tu = layer.fx.turbulence;
+    if section_header_with_reset(ui, t, "wand", "Swirl & Turbulence", "Reset Turbulence", "Reset Turbulence parameters", !layer.locked) {
+        out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "turbulence" })));
+    }
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        let mut enabled = tu.enabled;
+        if ui.checkbox(&mut enabled, RichText::new(tl!("Enabled")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "turbulence": { "enabled": enabled } })));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(RichText::new(tl!("Strength")).size(10.5).color(t.text_dim));
+            let st = drag_f32_control(ui, egui::Id::unique(("afx-turb-str", lid)), tu.strength_px, 0.5, 0.0..=MAX_ANIM_FX_AMPLITUDE_PX, 1, " px");
+            apply_fx_drag_result(snap, layer, &st, out, |fx, v| fx.turbulence.strength_px = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "strengthPx": v } }))
+            });
+            ui.label(RichText::new(tl!("Scale")).size(10.5).color(t.text_dim));
+            let sc = drag_f32_control(ui, egui::Id::unique(("afx-turb-scale", lid)), tu.scale_px, 2.0, MIN_WAVELENGTH_PX..=MAX_WAVELENGTH_PX, 1, " px");
+            apply_fx_drag_result(snap, layer, &sc, out, |fx, v| fx.turbulence.scale_px = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "scalePx": v } }))
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(RichText::new(tl!("Speed")).size(10.5).color(t.text_dim));
+            let sp = drag_f32_control(ui, egui::Id::unique(("afx-turb-spd", lid)), tu.speed_hz, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
+            apply_fx_drag_result(snap, layer, &sp, out, |fx, v| fx.turbulence.speed_hz = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "speedHz": v } }))
+            });
+            ui.label(RichText::new(tl!("Octaves")).size(10.5).color(t.text_dim));
+            let oct = drag_u32_control(
+                ui,
+                egui::Id::unique(("afx-turb-oct", lid)),
+                u32::from(tu.octaves),
+                0.08,
+                u32::from(MIN_TURBULENCE_OCTAVES)..=u32::from(MAX_TURBULENCE_OCTAVES),
+                "",
+            );
+            apply_fx_u32_drag_result(snap, layer, &oct, out, |fx, v| fx.turbulence.octaves = v as u8, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "octaves": v } }))
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(RichText::new(tl!("Swirl")).size(10.5).color(t.text_dim));
+            let sw = drag_f32_control(ui, egui::Id::unique(("afx-turb-swirl", lid)), tu.swirl_amount, 0.02, -1.0..=1.0, 2, "");
+            apply_fx_drag_result(snap, layer, &sw, out, |fx, v| fx.turbulence.swirl_amount = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "swirlAmount": v } }))
+            });
+            ui.label(RichText::new(tl!("Seed")).size(10.5).color(t.text_dim));
+            let sd = drag_u32_control(ui, egui::Id::unique(("afx-turb-seed", lid)), tu.seed, 1.0, 0..=u32::MAX, "");
+            apply_fx_u32_drag_result(snap, layer, &sd, out, |fx, v| fx.turbulence.seed = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "seed": v } }))
+            });
+            if compact_pill_button(ui, t, "+1", false).on_hover_text(tl!("Next turbulence seed")).clicked() {
+                let next_seed = tu.seed.wrapping_add(1);
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "turbulence": { "seed": next_seed } })));
+            }
+        });
+    });
+}
+
+fn draw_motion_mask_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let has_mask = layer.fx.motion_mask.is_some();
+    egui::CollapsingHeader::new(RichText::new(tl!("Motion Pin Mask")).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique(("afx-mask-collapse", lid)))
+        .default_open(has_mask)
+        .show(ui, |ui| {
+            let mask_enabled = layer.fx.motion_mask.as_ref().is_none_or(|m| m.enabled);
+            let mask_invert = layer.fx.motion_mask.as_ref().is_some_and(|m| m.invert);
+            let mask_feather = layer.fx.motion_mask.as_ref().map_or(0.0, |m| m.feather_px);
+            ui.add_enabled_ui(!layer.locked, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                    let mut en = mask_enabled;
+                    if ui.checkbox(&mut en, RichText::new(tl!("Mask Enabled")).size(10.5)).changed() {
+                        out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "enabled": en })));
+                    }
+                    let mut inv = mask_invert;
+                    if ui.checkbox(&mut inv, RichText::new(tl!("Invert Display")).size(10.5)).changed() {
+                        out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "invertFlag": inv })));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                    ui.label(RichText::new(tl!("Feather")).size(10.5).color(t.text_dim));
+                    let fth = drag_f32_control(ui, egui::Id::unique(("afx-mask-feather", lid)), mask_feather, 0.5, 0.0..=MAX_MASK_FEATHER_PX, 1, " px");
+                    apply_fx_drag_result(
+                        snap,
+                        layer,
+                        &fth,
+                        out,
+                        |fx, v| {
+                            let m = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
+                            m.feather_px = v;
+                        },
+                        |v| ("animation.fx.mask.edit", json!({ "layer": lid, "featherPx": v })),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    for (lbl, op) in [("Pin All", "pinAll"), ("Move All", "moveAll"), ("Invert", "invert")] {
+                        if compact_pill_button(ui, t, tl!(lbl), false).clicked() {
+                            out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "op": op })));
+                        }
+                    }
+                    ui.add_enabled_ui(snap.has_selection, |ui| {
+                        if compact_pill_button(ui, t, tl!("From Sel"), false)
+                            .on_hover_text(tl!("Build motion mask from active selection"))
+                            .clicked()
+                        {
+                            out.commands.push((
+                                "animation.fx.mask.edit",
+                                json!({ "layer": lid, "op": "fromSelection", "pinSelection": state.pin_selection_mode }),
+                            ));
+                        }
+                    });
+                    let mode_lbl = if state.pin_selection_mode { tl!("Pin Sel") } else { tl!("Move Sel") };
+                    if compact_pill_button(ui, t, mode_lbl, state.pin_selection_mode)
+                        .on_hover_text(tl!("Toggle whether From Sel pins or moves the selected pixels"))
+                        .clicked()
+                    {
+                        out.set_pin_selection_mode = Some(!state.pin_selection_mode);
+                    }
+                    ui.add_enabled_ui(has_mask, |ui| {
+                        if compact_pill_button(ui, t, tl!("Clear Mask"), false).clicked() {
+                            out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "op": "clear" })));
+                        }
+                    });
+                });
+            });
+        });
+}
+
+fn draw_light_rays_origin_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let lr = layer.fx.light_rays;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Source X")).size(10.5).color(t.text_dim));
+        let sx = drag_f32_control(ui, egui::Id::unique(("afx-lr-sx", lid)), lr.source_x, 0.01, -1.0..=2.0, 2, "");
+        apply_fx_drag_result(snap, layer, &sx, out, |fx, v| fx.light_rays.source_x = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": v } }))
+        });
+        ui.label(RichText::new(tl!("Source Y")).size(10.5).color(t.text_dim));
+        let sy = drag_f32_control(ui, egui::Id::unique(("afx-lr-sy", lid)), lr.source_y, 0.01, -1.0..=2.0, 2, "");
+        apply_fx_drag_result(snap, layer, &sy, out, |fx, v| fx.light_rays.source_y = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceY": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        for (lbl, ox, oy) in [("Top", 0.5_f32, 0.0_f32), ("TL", 0.0, 0.0), ("TR", 1.0, 0.0), ("Center", 0.5, 0.5)] {
+            let active = (lr.source_x - ox).abs() < 0.01 && (lr.source_y - oy).abs() < 0.01;
+            if compact_pill_button(ui, t, lbl, active).clicked() {
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": ox, "sourceY": oy } })));
+            }
+        }
+    });
+}
+
+fn draw_light_rays_params(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let lr = layer.fx.light_rays;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Intensity")).size(10.5).color(t.text_dim));
+        let inten = drag_f32_control(ui, egui::Id::unique(("afx-lr-int", lid)), lr.intensity, 0.02, 0.0..=3.0, 2, "");
+        apply_fx_drag_result(snap, layer, &inten, out, |fx, v| fx.light_rays.intensity = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "intensity": v } }))
+        });
+        ui.label(RichText::new(tl!("Length")).size(10.5).color(t.text_dim));
+        let len = drag_f32_control(ui, egui::Id::unique(("afx-lr-len", lid)), lr.length, 0.02, 0.05..=2.0, 2, "");
+        apply_fx_drag_result(snap, layer, &len, out, |fx, v| fx.light_rays.length = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "length": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Threshold")).size(10.5).color(t.text_dim));
+        let thr = drag_f32_control(ui, egui::Id::unique(("afx-lr-thr", lid)), lr.threshold, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &thr, out, |fx, v| fx.light_rays.threshold = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "threshold": v } }))
+        });
+        ui.label(RichText::new(tl!("Samples")).size(10.5).color(t.text_dim));
+        let smp = drag_u32_control(
+            ui,
+            egui::Id::unique(("afx-lr-smp", lid)),
+            u32::from(lr.samples),
+            0.25,
+            u32::from(MIN_LIGHT_RAYS_SAMPLES)..=u32::from(MAX_LIGHT_RAYS_SAMPLES),
+            "",
+        );
+        apply_fx_u32_drag_result(snap, layer, &smp, out, |fx, v| fx.light_rays.samples = v as u8, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "samples": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Shimmer")).size(10.5).color(t.text_dim));
+        let sh = drag_f32_control(ui, egui::Id::unique(("afx-lr-sh", lid)), lr.shimmer_amount, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &sh, out, |fx, v| fx.light_rays.shimmer_amount = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "shimmerAmount": v } }))
+        });
+        ui.label(RichText::new(tl!("Shimmer Speed")).size(10.5).color(t.text_dim));
+        let sp = drag_f32_control(ui, egui::Id::unique(("afx-lr-shspd", lid)), lr.shimmer_speed, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
+        apply_fx_drag_result(snap, layer, &sp, out, |fx, v| fx.light_rays.shimmer_speed = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "shimmerSpeed": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        ui.label(RichText::new(tl!("Color")).size(10.5).color(t.text_dim));
+        let mut rgb = rgb_f32_to_u8(lr.color_rgb);
+        if crate::widgets::color_edit_button_srgb(ui, &mut rgb, tl!("Light Rays Color")).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "colorRgb": rgb_u8_to_f32(rgb) } })));
+        }
+        let mut add = lr.blend_additive;
+        if ui.checkbox(&mut add, RichText::new(tl!("Additive Blend")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "blendAdditive": add } })));
+        }
+    });
+}
+
+fn draw_light_rays_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    if section_header_with_reset(ui, t, "sun", "Volumetric Light Rays", "Reset Light Rays", "Reset Light Rays parameters", !layer.locked) {
+        out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "lightRays" })));
+    }
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        let mut enabled = layer.fx.light_rays.enabled;
+        if ui.checkbox(&mut enabled, RichText::new(tl!("Enabled")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "enabled": enabled } })));
+        }
+        draw_light_rays_origin_row(ui, t, snap, layer, out);
+        draw_light_rays_params(ui, t, snap, layer, out);
+    });
+}
+
+fn draw_water_ripple_params(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let wa = layer.fx.water;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Horizon Y")).size(10.5).color(t.text_dim));
+        let hy = drag_f32_control(ui, egui::Id::unique(("afx-wa-hy", lid)), wa.horizon_y, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &hy, out, |fx, v| fx.water.horizon_y = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "horizonY": v } }))
+        });
+        ui.label(RichText::new(tl!("Ripple Amp")).size(10.5).color(t.text_dim));
+        let amp = drag_f32_control(ui, egui::Id::unique(("afx-wa-amp", lid)), wa.wave_amplitude_px, 0.5, 0.0..=MAX_WATER_AMP_PX, 1, " px");
+        apply_fx_drag_result(snap, layer, &amp, out, |fx, v| fx.water.wave_amplitude_px = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "waveAmplitudePx": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Ripple Freq")).size(10.5).color(t.text_dim));
+        let fr = drag_f32_control(ui, egui::Id::unique(("afx-wa-freq", lid)), wa.wave_frequency, 0.5, 1.0..=80.0, 1, "");
+        apply_fx_drag_result(snap, layer, &fr, out, |fx, v| fx.water.wave_frequency = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "waveFrequency": v } }))
+        });
+        ui.label(RichText::new(tl!("Perspective")).size(10.5).color(t.text_dim));
+        let per = drag_f32_control(ui, egui::Id::unique(("afx-wa-persp", lid)), wa.perspective_scale, 0.05, 0.0..=4.0, 2, "");
+        apply_fx_drag_result(snap, layer, &per, out, |fx, v| fx.water.perspective_scale = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "perspectiveScale": v } }))
+        });
+        ui.label(RichText::new(tl!("Speed")).size(10.5).color(t.text_dim));
+        let sp = drag_f32_control(ui, egui::Id::unique(("afx-wa-spd", lid)), wa.speed_hz, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
+        apply_fx_drag_result(snap, layer, &sp, out, |fx, v| fx.water.speed_hz = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "speedHz": v } }))
+        });
+    });
+}
+
+fn draw_water_appearance_params(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let wa = layer.fx.water;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Shimmer")).size(10.5).color(t.text_dim));
+        let sh = drag_f32_control(ui, egui::Id::unique(("afx-wa-sh", lid)), wa.shimmer_strength, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &sh, out, |fx, v| fx.water.shimmer_strength = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "shimmerStrength": v } }))
+        });
+        ui.label(RichText::new(tl!("Reflection")).size(10.5).color(t.text_dim));
+        let refl = drag_f32_control(ui, egui::Id::unique(("afx-wa-refl", lid)), wa.reflection_opacity, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &refl, out, |fx, v| fx.water.reflection_opacity = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "reflectionOpacity": v } }))
+        });
+        ui.label(RichText::new(tl!("Fade Depth")).size(10.5).color(t.text_dim));
+        let fd = drag_f32_control(ui, egui::Id::unique(("afx-wa-fade", lid)), wa.fade_depth, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &fd, out, |fx, v| fx.water.fade_depth = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "fadeDepth": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        ui.label(RichText::new(tl!("Tint")).size(10.5).color(t.text_dim));
+        let mut rgb = rgb_f32_to_u8(wa.tint_rgb);
+        if crate::widgets::color_edit_button_srgb(ui, &mut rgb, tl!("Water Tint Color")).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "water": { "tintRgb": rgb_u8_to_f32(rgb) } })));
+        }
+        ui.label(RichText::new(tl!("Tint Opacity")).size(10.5).color(t.text_dim));
+        let to = drag_f32_control(ui, egui::Id::unique(("afx-wa-tint-op", lid)), wa.tint_opacity, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &to, out, |fx, v| fx.water.tint_opacity = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "water": { "tintOpacity": v } }))
+        });
+    });
+}
+
+fn draw_water_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    if section_header_with_reset(ui, t, "droplet", "Water Reflection", "Reset Water", "Reset Water Reflection parameters", !layer.locked) {
+        out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "water" })));
+    }
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        let mut enabled = layer.fx.water.enabled;
+        if ui.checkbox(&mut enabled, RichText::new(tl!("Enabled")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "water": { "enabled": enabled } })));
+        }
+        draw_water_ripple_params(ui, t, snap, layer, out);
+        draw_water_appearance_params(ui, t, snap, layer, out);
+    });
+}
+
+fn draw_timing_loop_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    tab: usize,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let tm = layer.fx.timing;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Speed")).size(10.5).color(t.text_dim));
+        let spd = drag_f32_control(ui, egui::Id::unique(("afx-tm-spd", tab, lid)), tm.speed, 0.02, 0.0..=MAX_ANIM_FX_SPEED, 2, "");
+        apply_fx_drag_result(snap, layer, &spd, out, |fx, v| fx.timing.speed = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "timing": { "speed": v } }))
+        });
+        ui.label(RichText::new(tl!("Phase")).size(10.5).color(t.text_dim));
+        let ph = drag_f32_control(
+            ui,
+            egui::Id::unique(("afx-tm-phase", tab, lid)),
+            tm.phase_offset,
+            0.02,
+            -MAX_ANIM_FX_PHASE_OFFSET..=MAX_ANIM_FX_PHASE_OFFSET,
+            2,
+            "",
+        );
+        apply_fx_drag_result(snap, layer, &ph, out, |fx, v| fx.timing.phase_offset = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "timing": { "phaseOffset": v } }))
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        let mut seamless = tm.seamless_loop;
+        if ui.checkbox(&mut seamless, RichText::new(tl!("Seamless Loop")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "seamlessLoop": seamless } })));
+        }
+        ui.label(RichText::new(tl!("Loop Frames")).size(10.5).color(t.text_dim));
+        let lf = drag_u32_control(ui, egui::Id::unique(("afx-tm-loop", tab, lid)), tm.loop_frames, 1.0, 0..=MAX_ANIM_FX_LOOP_FRAMES, "");
+        apply_fx_u32_drag_result(snap, layer, &lf, out, |fx, v| fx.timing.loop_frames = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "timing": { "loopFrames": v } }))
+        });
+        ui.label(RichText::new(tl!("0 = Scene")).size(9.5).color(t.text_dim));
+    });
+}
+
+fn draw_timing_range_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    tab: usize,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let tm = layer.fx.timing;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Start Frame")).size(10.5).color(t.text_dim));
+        let sf = drag_u32_control(ui, egui::Id::unique(("afx-tm-start", tab, lid)), tm.start_frame, 1.0, 0..=MAX_ANIM_FX_RANGE_FRAME, "");
+        apply_fx_u32_drag_result(snap, layer, &sf, out, |fx, v| fx.timing.start_frame = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "timing": { "startFrame": v } }))
+        });
+        let mut has_end = tm.end_frame.is_some();
+        if ui.checkbox(&mut has_end, RichText::new(tl!("End Frame")).size(10.5)).changed() {
+            let end_val = if has_end {
+                let fallback = u32::try_from(snap.scene_duration.saturating_sub(1)).unwrap_or(MAX_ANIM_FX_RANGE_FRAME);
+                json!(fallback.max(tm.start_frame).min(MAX_ANIM_FX_RANGE_FRAME))
+            } else {
+                Value::Null
+            };
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "endFrame": end_val } })));
+        }
+        if let Some(end_f) = tm.end_frame {
+            let ef = drag_u32_control(
+                ui,
+                egui::Id::unique(("afx-tm-end", tab, lid)),
+                end_f.max(tm.start_frame),
+                1.0,
+                tm.start_frame..=MAX_ANIM_FX_RANGE_FRAME,
+                "",
+            );
+            apply_fx_u32_drag_result(snap, layer, &ef, out, |fx, v| fx.timing.end_frame = Some(v.max(fx.timing.start_frame)), |v| {
+                ("animation.fx.set", json!({ "layer": lid, "timing": { "endFrame": v } }))
+            });
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Fade In")).size(10.5).color(t.text_dim));
+        let fi = drag_u32_control(ui, egui::Id::unique(("afx-tm-fi", tab, lid)), tm.fade_in_frames, 1.0, 0..=MAX_ANIM_FX_FADE_FRAMES, "");
+        apply_fx_u32_drag_result(snap, layer, &fi, out, |fx, v| fx.timing.fade_in_frames = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "timing": { "fadeInFrames": v } }))
+        });
+        ui.add_enabled_ui(tm.end_frame.is_some(), |ui| {
+            ui.label(RichText::new(tl!("Fade Out")).size(10.5).color(t.text_dim));
+            let fo = drag_u32_control(ui, egui::Id::unique(("afx-tm-fo", tab, lid)), tm.fade_out_frames, 1.0, 0..=MAX_ANIM_FX_FADE_FRAMES, "");
+            apply_fx_u32_drag_result(snap, layer, &fo, out, |fx, v| fx.timing.fade_out_frames = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "timing": { "fadeOutFrames": v } }))
+            });
+        });
+    });
+}
+
+fn draw_timing_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    tab: usize,
+    out: &mut AnimFxCollect,
+) {
+    ui.separator();
+    egui::CollapsingHeader::new(RichText::new(tl!("Timing & Seamless Loop")).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique(("afx-timing-collapse", tab, layer.id.0)))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!layer.locked, |ui| {
+                draw_timing_loop_row(ui, t, snap, layer, tab, out);
+                draw_timing_range_row(ui, t, snap, layer, tab, out);
+            });
+        });
+}
+
+fn draw_motion_tab(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    draw_wave_section(ui, t, snap, layer, out);
+    ui.separator();
+    draw_turbulence_section(ui, t, snap, layer, out);
+    ui.separator();
+    draw_motion_mask_section(ui, t, snap, layer, state, out);
+    draw_timing_section(ui, t, snap, layer, 0, out);
+}
+
+fn draw_light_rays_tab(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    draw_light_rays_section(ui, t, snap, layer, out);
+    draw_timing_section(ui, t, snap, layer, 1, out);
+}
+
+fn draw_water_tab(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    draw_water_section(ui, t, snap, layer, out);
+    draw_timing_section(ui, t, snap, layer, 2, out);
+}
+
+fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: AnimFxCollect) {
+    let ui_state = &mut app.ui.timeline.anim_fx_ui;
+    if let Some(v) = collect.set_reset_mask_on_preset {
+        ui_state.reset_mask_on_preset = v;
+    }
+    if let Some(v) = collect.set_pin_selection_mode {
+        ui_state.pin_selection_mode = v;
+    }
+    if let Some(prev) = collect.set_live_preview {
+        app.ui.timeline.anim_fx_live_preview = prev;
+        ctx.request_repaint();
+    }
+    for (cmd, params) in collect.commands {
+        if let Err(err) = app.run(cmd, params) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+    }
+}
+
+/// Dockable and floating Anim FX Studio tab body (`0`: Motion, `1`: Light Rays, `_`: Water).
+pub fn anim_fx_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
+    let ctx = ui.ctx().clone();
+    let t = Tokens::get(&ctx);
+    let Some(snap) = build_snapshot(app) else {
+        ui.add_space(6.0);
+        ui.label(RichText::new(tl!("Open a document to use Anim FX Studio.")).color(t.text_dim));
+        return;
+    };
+    let Some(layer) = snap.active_layer.as_ref() else {
+        ui.add_space(6.0);
+        ui.label(RichText::new(tl!("Select a layer to edit Anim FX.")).color(t.text_dim));
+        return;
+    };
+
+    let state = app.ui.timeline.anim_fx_ui.clone();
+    let mut collect = AnimFxCollect::default();
+    egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        draw_header_bar(ui, &t, &snap, layer, &state, &mut collect);
+        match tab {
+            0 => {
+                egui::ScrollArea::vertical()
+                    .id_salt(egui::Id::unique("afx-motion-scroll"))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_motion_tab(ui, &t, &snap, layer, &state, &mut collect));
+            }
+            1 => {
+                egui::ScrollArea::vertical()
+                    .id_salt(egui::Id::unique("afx-light-rays-scroll"))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_light_rays_tab(ui, &t, &snap, layer, &mut collect));
+            }
+            _ => {
+                egui::ScrollArea::vertical()
+                    .id_salt(egui::Id::unique("afx-water-scroll"))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_water_tab(ui, &t, &snap, layer, &mut collect));
+            }
+        }
+    });
+    apply_anim_fx_collect(app, &ctx, collect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anim_fx_ui_state_defaults_and_serde_round_trip() {
+        let def = AnimFxUiState::default();
+        assert!(!def.reset_mask_on_preset);
+        assert!(def.pin_selection_mode);
+
+        let from_empty: AnimFxUiState = serde_json::from_str("{}").expect("empty object defaults");
+        assert_eq!(from_empty, def);
+
+        let custom = AnimFxUiState {
+            reset_mask_on_preset: true,
+            pin_selection_mode: false,
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize");
+        let restored: AnimFxUiState = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(restored, custom);
+    }
+
+    #[test]
+    fn anim_fx_docking_group_opens_three_tabs_toggles_and_closes() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        assert!(!app.ui.panels.anim_fx);
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({})).expect("open Anim FX group");
+        assert!(app.ui.panels.anim_fx);
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.animFx"), Some(true));
+        for tab_cmd in ["window.panel.animFxMotion", "window.panel.animFxLightRays", "window.panel.animFxWater"] {
+            assert_eq!(crate::panel_docking::checked(&app, tab_cmd), Some(true), "{tab_cmd} should be open");
+        }
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFxWater", &json!({ "show": true })).expect("activate Water tab");
+        assert_eq!(app.ui.dock_tabs.anim_fx, 2);
+        assert!(crate::panel_docking::is_visible(&app, "window.panel.animFxWater"));
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({ "show": false })).expect("close Anim FX group");
+        assert!(!app.ui.panels.anim_fx);
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.animFx"), Some(false));
+        for tab_cmd in ["window.panel.animFxMotion", "window.panel.animFxLightRays", "window.panel.animFxWater"] {
+            assert_eq!(crate::panel_docking::checked(&app, tab_cmd), Some(false), "{tab_cmd} should be closed");
+        }
+    }
+
+    #[test]
+    fn anim_fx_live_preview_applies_in_display_doc_and_clears_on_escape() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({ "show": true })).expect("open Anim FX");
+
+        let (doc_id, layer_id, committed_arc, undo_before) = {
+            let st = app.session.active().expect("active doc");
+            let lid = st.active_layer.expect("active layer");
+            (st.doc.id.0, lid.0, st.doc.clone(), st.history.entries().len())
+        };
+
+        let mut fx = LayerAnimFx::default();
+        fx.wave.enabled = true;
+        fx.wave.amplitude_px = 18.0;
+        app.ui.timeline.anim_fx_live_preview = Some(AnimFxLivePreview { doc_id, layer_id, fx });
+
+        let (preview_doc, preview_key) = crate::canvas::display_doc(&mut app, 0);
+        assert_ne!(preview_key, 0, "live preview must produce a non-zero preview key");
+        let preview_layer = preview_doc.layer(LayerId(layer_id)).expect("layer in preview");
+        let preview_fx = preview_layer.anim_fx.as_deref().expect("anim_fx in preview");
+        assert!(preview_fx.wave.enabled);
+        assert!((preview_fx.wave.amplitude_px - 18.0).abs() < 1e-4);
+
+        // Committed session doc and Undo stack remain untouched (0 Undo steps).
+        let st_after = app.session.active().expect("active doc");
+        assert!(st_after.doc.layer(LayerId(layer_id)).expect("layer").anim_fx.is_none());
+        assert_eq!(st_after.history.entries().len(), undo_before);
+
+        // Escape cancels the live preview cleanly.
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut escaped = false;
+        let _ = ctx.run_ui(egui::RawInput { events: vec![esc_event], ..Default::default() }, |_| {
+            escaped = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        });
+        assert!(escaped, "Escape should cancel active anim_fx_live_preview");
+        assert!(app.ui.timeline.anim_fx_live_preview.is_none());
+
+        let (restored_doc, restored_key) = crate::canvas::display_doc(&mut app, 0);
+        assert_eq!(restored_key, 0);
+        assert!(std::sync::Arc::ptr_eq(&restored_doc, &committed_arc));
+    }
+
+    #[test]
+    fn anim_fx_snapshot_allows_background_layer_and_blocks_pixel_locked_layer() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64, "background": "white" })).expect("new doc");
+
+        let snap = build_snapshot(&app).expect("snapshot");
+        let bg = snap.active_layer.expect("background layer");
+        assert!(!bg.locked, "Background layer (position-locked only) must remain editable for Anim FX");
+
+        let lid = bg.id;
+        {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = std::sync::Arc::make_mut(&mut st.doc);
+            doc.layer_mut(lid).expect("layer").locks.pixels = true;
+        }
+        let locked_snap = build_snapshot(&app).expect("snapshot after pixel lock");
+        let locked_layer = locked_snap.active_layer.expect("active layer");
+        assert!(locked_layer.locked, "Pixel-locked layer must be reported locked in Anim FX snapshot");
+    }
+}

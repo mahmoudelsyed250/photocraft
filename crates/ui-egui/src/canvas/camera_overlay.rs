@@ -785,11 +785,39 @@ fn apply_live_layer_z_override<'a>(
     (photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish())
 }
 
+fn apply_live_anim_fx_override<'a>(
+    frame_doc: photocraft_doc::FrameAt<'a>,
+    anim_fx_preview: Option<&crate::panels::anim_fx_studio::AnimFxLivePreview>,
+    frame: usize,
+    revision: u64,
+) -> (photocraft_doc::FrameAt<'a>, u64) {
+    let Some(preview) = anim_fx_preview else {
+        return (frame_doc, 0);
+    };
+    let layer_id = photocraft_doc::LayerId(preview.layer_id);
+    if frame_doc.doc().layer(layer_id).is_none() {
+        return (frame_doc, 0);
+    }
+    let mut owned = frame_doc.into_owned();
+    if let Some(layer) = owned.layer_mut(layer_id) {
+        let mut fx = preview.fx.clone();
+        if let Some(v) = &layer.video
+            && !v.is_empty()
+            && let Some(ov_en) = v.overrides.at(frame.min(v.len().saturating_sub(1))).and_then(|o| o.fx_enabled)
+        {
+            fx.enabled = ov_en;
+        }
+        layer.anim_fx = Some(Box::new(fx));
+    }
+    (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
+}
+
 fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
     app.ui.timeline.camera_drag.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_cam.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_layer.is_some()
         || app.ui.timeline.multiplane_live_preview.is_some()
+        || app.ui.timeline.anim_fx_live_preview.is_some()
         || app.ui.timeline.camera_preset_preview.is_some()
 }
 
@@ -816,6 +844,14 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         .filter(|p| p.camera_id == cam.id.0)
         .and_then(|p| p.layer_z_override);
     let (frame_doc, extra_override_hash) = apply_live_layer_z_override(frame_doc, layer_z_override);
+    let anim_fx_preview = app
+        .ui
+        .timeline
+        .anim_fx_live_preview
+        .as_ref()
+        .filter(|p| p.doc_id == doc.id.0);
+    let (frame_doc, anim_fx_hash) = apply_live_anim_fx_override(frame_doc, anim_fx_preview, req.frame, st.revision);
+    let extra_override_hash = extra_override_hash ^ anim_fx_hash;
     let resolved = frame_doc.doc();
 
     let (temp_cam, pose, depth_pose) = build_preview_override_camera(app, cam, req.frame, tl.fps);

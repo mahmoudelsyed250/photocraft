@@ -946,6 +946,7 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     p.camera_presets = false;
     p.camera_monitor = false;
     p.multiplane = false;
+    p.anim_fx = false;
     p.audio_studio = false;
     app.ui.timeline.open = is_motion;
     if is_motion {

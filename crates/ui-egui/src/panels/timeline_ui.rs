@@ -883,6 +883,9 @@ pub struct TimelineUi {
     /// Live transient Multiplane Studio drag preview (settings and/or layer Z override).
     #[serde(default, skip)]
     pub(crate) multiplane_live_preview: Option<crate::canvas::camera_overlay::MultiplaneLivePreview>,
+    /// Live transient Anim FX Studio slider drag preview (without Undo spam).
+    #[serde(default, skip)]
+    pub(crate) anim_fx_live_preview: Option<crate::panels::anim_fx_studio::AnimFxLivePreview>,
     /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
     #[serde(default, skip)]
     pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
@@ -946,6 +949,9 @@ pub struct TimelineUi {
     /// Dockable/floating 2.5D Multiplane Studio panel UI state.
     #[serde(default)]
     pub multiplane_ui: crate::panels::multiplane_studio::MultiplaneUiState,
+    /// Dockable/floating Anim FX Studio panel UI state.
+    #[serde(default)]
+    pub anim_fx_ui: crate::panels::anim_fx_studio::AnimFxUiState,
     /// Floating GPU Picture-in-Picture Camera Monitor over a corner of the canvas.
     #[serde(default)]
     pub camera_pip_monitor: bool,
@@ -1096,6 +1102,7 @@ impl Default for TimelineUi {
             camera_free_preview: None,
             camera_depth_free_preview: None,
             multiplane_live_preview: None,
+            anim_fx_live_preview: None,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
             camera_preview_cache: crate::canvas::camera_overlay::CameraPreviewCachePool::default(),
@@ -1119,6 +1126,7 @@ impl Default for TimelineUi {
             camera_presets_ui: crate::panels::timeline_camera_presets::CameraPresetsUiState::default(),
             camera_monitor_ui: crate::panels::camera_monitor::CameraMonitorUiState::default(),
             multiplane_ui: crate::panels::multiplane_studio::MultiplaneUiState::default(),
+            anim_fx_ui: crate::panels::anim_fx_studio::AnimFxUiState::default(),
             camera_pip_monitor: false,
             camera_pip_width: default_pip_width(),
             camera_pip_offset: [0.0, 0.0],
@@ -2436,6 +2444,10 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 pub fn multiplane_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
     crate::panels::multiplane_studio::multiplane_tab_body(app, ui, tab);
+}
+
+pub fn anim_fx_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
+    crate::panels::anim_fx_studio::anim_fx_tab_body(app, ui, tab);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -5094,6 +5106,17 @@ fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
                 "window.panel.multiplane",
                 s.collected,
             );
+            let afx_lit = anim_fx_btn_lit(s.app);
+            render_compact_panel_icon_button(
+                ui,
+                s.t,
+                "wand-sparkles",
+                tl!("Anim FX Studio"),
+                tl!("Anim FX Studio (Left-click: Open/Focus | Right-click: Close)"),
+                afx_lit,
+                "window.panel.animFx",
+                s.collected,
+            );
             let aud_open = crate::panel_docking::checked(s.app, "window.panel.audioStudio").unwrap_or(false);
             render_compact_panel_icon_button(
                 ui,
@@ -5118,6 +5141,15 @@ fn multiplane_btn_lit(app: &PhotocraftApp) -> bool {
             .active()
             .and_then(|st| crate::canvas::camera_overlay::active_camera_for_edit(&st.doc))
             .is_some_and(|cam| cam.multiplane.enabled)
+}
+
+fn anim_fx_btn_lit(app: &PhotocraftApp) -> bool {
+    crate::panel_docking::checked(app, "window.panel.animFx").unwrap_or(false)
+        || app
+            .session
+            .active()
+            .and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id)))
+            .is_some_and(photocraft_doc::Layer::has_active_anim_fx)
 }
 
 fn anim_tools_lit(app: &PhotocraftApp) -> bool {
@@ -6062,6 +6094,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_free_preview = None;
         app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.multiplane_live_preview = None;
+        app.ui.timeline.anim_fx_live_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6165,6 +6198,7 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
     tl_ui.multiplane_live_preview = None;
+    tl_ui.anim_fx_live_preview = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6214,6 +6248,13 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
     ) {
         app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.multiplane_live_preview = None;
+        return;
+    }
+    if matches!(
+        cmd,
+        "animation.fx.set" | "animation.fx.clear" | "animation.fx.applyPreset" | "animation.fx.mask.edit"
+    ) {
+        app.ui.timeline.anim_fx_live_preview = None;
         return;
     }
     if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
@@ -6533,7 +6574,8 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || crate::panel_docking::is_visible(app, "window.panel.audioStudio")
         || crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
         || crate::panel_docking::is_visible(app, "window.panel.cameraPresets")
-        || crate::panel_docking::is_visible(app, "window.panel.multiplane");
+        || crate::panel_docking::is_visible(app, "window.panel.multiplane")
+        || crate::panel_docking::is_visible(app, "window.panel.animFx");
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
         || app.drag.is_some()
@@ -6555,6 +6597,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
     tl_ui.multiplane_live_preview = None;
+    tl_ui.anim_fx_live_preview = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6621,6 +6664,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.camera_pip_drag.is_some()
         || tl_ui.multiplane_ui.overhead_drag_layer.is_some()
         || tl_ui.multiplane_ui.overhead_drag_cam.is_some()
+        || tl_ui.anim_fx_live_preview.is_some()
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
         || tl_ui.popover_frame.is_some()
@@ -7251,6 +7295,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || crate::panel_docking::checked(app, "window.panel.cameraQuick").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.cameraPresets").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.multiplane").unwrap_or(false)
+        || crate::panel_docking::checked(app, "window.panel.animFx").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.animTools").unwrap_or(false);
 
     if any_studio_open {

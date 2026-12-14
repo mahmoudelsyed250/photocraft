@@ -246,6 +246,9 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     if let Some(shown) = memo_display(app, &snapshot, 1 << 41, || photocraft_engine::mode_cmds::display_document(&snapshot)) {
         return (shown, 1 << 41);
     }
+    if let Some(shown) = apply_anim_fx_live_preview(app, &snapshot, revision) {
+        return shown;
+    }
     // Per-frame visibility/opacity/blend overrides (2D animation FrameOverrides) resolved once per snapshot.
     if has_video_overrides(&snapshot.layers, 0)
         && let Some(shown) = memo_display(app, &snapshot, 1 << 42, || Some(snapshot.frame_resolved().into_owned()))
@@ -253,6 +256,37 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
         return (shown, 1 << 42);
     }
     (snapshot, 0)
+}
+
+fn apply_anim_fx_live_preview(
+    app: &mut PhotocraftApp,
+    snapshot: &std::sync::Arc<Document>,
+    revision: u64,
+) -> Option<(std::sync::Arc<Document>, u64)> {
+    let preview = app.ui.timeline.anim_fx_live_preview.as_ref().filter(|p| p.doc_id == snapshot.id.0)?.clone();
+    let layer_id = photocraft_doc::LayerId(preview.layer_id);
+    snapshot.layer(layer_id)?;
+    let key = (preview.preview_hash(revision) & !(1u64 << 63)) | (1u64 << 43);
+    let doc = memo_display(app, snapshot, key, || {
+        let mut doc = if has_video_overrides(&snapshot.layers, 0) {
+            snapshot.frame_resolved().into_owned()
+        } else {
+            (**snapshot).clone()
+        };
+        let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        if let Some(lm) = doc.layer_mut(layer_id) {
+            let mut fx = preview.fx;
+            if let Some(v) = &lm.video
+                && !v.is_empty()
+                && let Some(ov_en) = v.overrides.at(cur_frame.min(v.len().saturating_sub(1))).and_then(|o| o.fx_enabled)
+            {
+                fx.enabled = ov_en;
+            }
+            lm.anim_fx = Some(Box::new(fx));
+        }
+        Some(doc)
+    })?;
+    Some((doc, key))
 }
 
 fn has_video_overrides(layers: &[photocraft_doc::Layer], depth: usize) -> bool {

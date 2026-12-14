@@ -52,6 +52,9 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("multiplaneStage", "Stage & Lens", Group::Multiplane),
     ("multiplaneFocus", "Focus & Haze", Group::Multiplane),
     ("multiplaneOverhead", "Overhead Map", Group::Multiplane),
+    ("animFxMotion", "Motion", Group::AnimFx),
+    ("animFxLightRays", "Light Rays", Group::AnimFx),
+    ("animFxWater", "Water", Group::AnimFx),
     ("audioStudio", "Audio Studio", Group::AudioStudio),
     ("animColorSuite", "Color Suite", Group::AnimTools),
     ("animMotionGuides", "Motion Guides", Group::AnimTools),
@@ -61,6 +64,7 @@ const PANELS: &[(&str, &str, Group)] = &[
 
 const CAMERA_SETTINGS_TABS: [&str; 3] = ["cameraTransform", "cameraFraming", "cameraShake"];
 const MULTIPLANE_TABS: [&str; 3] = ["multiplaneStage", "multiplaneFocus", "multiplaneOverhead"];
+const ANIM_FX_TABS: [&str; 3] = ["animFxMotion", "animFxLightRays", "animFxWater"];
 const ANIM_TOOLS_TABS: [&str; 4] = ["animColorSuite", "animMotionGuides", "animPoseBank", "animBlueprint"];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
@@ -320,6 +324,12 @@ pub(crate) fn normalize(raw: &str) -> Option<&'static str> {
     }
     if trimmed.eq_ignore_ascii_case("multiplane") {
         return Some("multiplaneStage");
+    }
+    if trimmed.eq_ignore_ascii_case("animFx")
+        || trimmed.eq_ignore_ascii_case("Anim FX")
+        || trimmed.eq_ignore_ascii_case("Anim FX Studio")
+    {
+        return Some("animFxMotion");
     }
     if trimmed.eq_ignore_ascii_case("animTools") || trimmed.eq_ignore_ascii_case("Animation Tools") {
         return Some("animColorSuite");
@@ -631,6 +641,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "cameraPresets" => Some([320.0, 480.0]),
         "cameraMonitor" => Some([440.0, 310.0]),
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => Some([360.0, 480.0]),
+        "animFxMotion" | "animFxLightRays" | "animFxWater" => Some([360.0, 480.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
         _ => None,
     }
@@ -641,6 +652,8 @@ fn aux_group_siblings(panel: &str) -> Option<&'static [&'static str]> {
         Some(&CAMERA_SETTINGS_TABS)
     } else if MULTIPLANE_TABS.contains(&panel) {
         Some(&MULTIPLANE_TABS)
+    } else if ANIM_FX_TABS.contains(&panel) {
+        Some(&ANIM_FX_TABS)
     } else if ANIM_TOOLS_TABS.contains(&panel) {
         Some(&ANIM_TOOLS_TABS)
     } else {
@@ -661,6 +674,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "cameraPresets" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraMonitor" => (area.right() - w - 16.0, area.top() + 44.0),
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => (area.right() - w - 16.0, area.top() + 44.0),
+        "animFxMotion" | "animFxLightRays" | "animFxWater" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
     };
@@ -912,6 +926,9 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
     if trimmed.eq_ignore_ascii_case("multiplane") {
         return Some(toggle_panel_tab_group(app, &MULTIPLANE_TABS, "multiplaneStage", params));
     }
+    if trimmed.eq_ignore_ascii_case("animFx") {
+        return Some(toggle_panel_tab_group(app, &ANIM_FX_TABS, "animFxMotion", params));
+    }
     if trimmed.eq_ignore_ascii_case("animTools") {
         return Some(toggle_panel_tab_group(app, &ANIM_TOOLS_TABS, "animColorSuite", params));
     }
@@ -931,6 +948,9 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "multiplaneStage"
                 | "multiplaneFocus"
                 | "multiplaneOverhead"
+                | "animFxMotion"
+                | "animFxLightRays"
+                | "animFxWater"
                 | "audioStudio"
                 | "animColorSuite"
                 | "animMotionGuides"
@@ -982,6 +1002,9 @@ pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     if trimmed.eq_ignore_ascii_case("multiplane") {
         return Some(MULTIPLANE_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
     }
+    if trimmed.eq_ignore_ascii_case("animFx") {
+        return Some(ANIM_FX_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
+    }
     if trimmed.eq_ignore_ascii_case("animTools") {
         return Some(ANIM_TOOLS_TABS.iter().any(|p| workspace.layout.contains(&(*p).to_string())));
     }
@@ -1000,6 +1023,9 @@ pub(crate) fn is_visible(app: &PhotocraftApp, id: &str) -> bool {
     }
     if trimmed.eq_ignore_ascii_case("multiplane") {
         return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &MULTIPLANE_TABS));
+    }
+    if trimmed.eq_ignore_ascii_case("animFx") {
+        return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &ANIM_FX_TABS));
     }
     if trimmed.eq_ignore_ascii_case("animTools") {
         return app.ui.docking.as_ref().is_some_and(|w| any_tab_visible(app, &w.layout, &ANIM_TOOLS_TABS));
@@ -1953,6 +1979,7 @@ pub(crate) fn prepare_legacy_update(
                 Group::CameraPresets => tabs.camera_presets,
                 Group::CameraMonitor => tabs.camera_monitor,
                 Group::Multiplane => tabs.multiplane,
+                Group::AnimFx => tabs.anim_fx,
                 Group::AudioStudio => tabs.audio_studio,
                 Group::AnimTools => tabs.anim_tools,
             };
@@ -2113,7 +2140,7 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             return;
         }
         let pro = app.ui.theme.is_pro();
-        const AUX_GROUPS: [Group; 9] = [
+        const AUX_GROUPS: [Group; 10] = [
             Group::Timeline,
             Group::CameraStudio,
             Group::CameraSettings,
@@ -2121,6 +2148,7 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             Group::CameraPresets,
             Group::CameraMonitor,
             Group::Multiplane,
+            Group::AnimFx,
             Group::AudioStudio,
             Group::AnimTools,
         ];
