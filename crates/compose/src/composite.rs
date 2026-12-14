@@ -569,6 +569,9 @@ fn shape_parts(layer: &Layer, clipped: &[Layer], rect: Rect, cx: &Ctx) -> Option
 /// the fill's interior effects beneath the vector stroke (psd-tools stroke-composite: a colour
 /// overlay leaves the stroke, the stroke effect covers it).
 fn split_parts(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<(Buffer, Buffer, Option<Vec<f32>>)> {
+    if layer.has_active_anim_fx() {
+        return None;
+    }
     let LayerContent::Shape(sh) = &layer.content else { return None };
     sh.stroke.as_ref()?;
     let (fs, ss) = shape_split::split(sh, cx.canvas, cx.depth)?;

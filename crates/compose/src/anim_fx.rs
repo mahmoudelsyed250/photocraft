@@ -339,6 +339,14 @@ fn blur_mask_weights(src: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
     dst
 }
 
+#[derive(Debug, PartialEq)]
+enum MotionMaskEval {
+    FullMotion,
+    PinnedAll,
+    Uniform(f32),
+    PerPixel(Vec<f32>),
+}
+
 fn read_mask_downscaled(mask: &AnimFxMask, grid: GridSpace) -> Vec<f32> {
     let ch = mask.surface.format().channels().max(1);
     let default_v = clamp_px(mask.surface.default_pixel().first().copied().unwrap_or(1.0));
@@ -347,6 +355,10 @@ fn read_mask_downscaled(mask: &AnimFxMask, grid: GridSpace) -> Vec<f32> {
     let tile_w = (DOWNSAMPLE_STRIP_PIXELS.min(16_384) as u32).min(rw).max(1) as i32;
     for gy in 0..grid.h {
         let sy = (grid.doc_y(gy).round() as i32).clamp(grid.work_rect.y0, grid.work_rect.y1 - 1);
+        let row_rect = Rect::new(grid.work_rect.x0, sy, grid.work_rect.x1, sy + 1);
+        if !mask.surface.has_tiles_in(row_rect) {
+            continue;
+        }
         let row_off = gy * grid.w;
         let mut gx = 0usize;
         while gx < grid.w {
@@ -362,7 +374,10 @@ fn read_mask_downscaled(mask: &AnimFxMask, grid: GridSpace) -> Vec<f32> {
                 sx1 = nx1;
                 gx_end += 1;
             }
-            if let Ok(raw) = mask.surface.try_read_region(Rect::new(sx0, sy, sx1, sy + 1)) {
+            let strip_rect = Rect::new(sx0, sy, sx1, sy + 1);
+            if mask.surface.has_tiles_in(strip_rect)
+                && let Ok(raw) = mask.surface.try_read_region(strip_rect)
+            {
                 for x in gx..gx_end {
                     let sx = (grid.doc_x(x).round() as i32).clamp(sx0, sx1 - 1);
                     let idx = (sx - sx0) as usize * ch;
@@ -378,8 +393,21 @@ fn read_mask_downscaled(mask: &AnimFxMask, grid: GridSpace) -> Vec<f32> {
     weights
 }
 
-fn build_motion_mask_weights(mask: Option<&AnimFxMask>, grid: GridSpace, downscaled: bool) -> Option<Vec<f32>> {
-    let mask = mask.filter(|m| m.enabled)?;
+fn build_motion_mask_weights(mask: Option<&AnimFxMask>, grid: GridSpace, downscaled: bool) -> MotionMaskEval {
+    let Some(mask) = mask.filter(|m| m.enabled) else {
+        return MotionMaskEval::FullMotion;
+    };
+    if mask.surface.tile_count() == 0 || !mask.surface.has_tiles_in(grid.work_rect) {
+        let default_v = clamp_px(mask.surface.default_pixel().first().copied().unwrap_or(1.0));
+        let eff = if mask.invert { 1.0 - default_v } else { default_v };
+        return if eff >= 1.0 - 1e-6 {
+            MotionMaskEval::FullMotion
+        } else if eff <= 1e-6 {
+            MotionMaskEval::PinnedAll
+        } else {
+            MotionMaskEval::Uniform(eff)
+        };
+    }
     let n = grid.w.saturating_mul(grid.h);
     let mut weights = if !downscaled {
         let ch = mask.surface.format().channels().max(1);
@@ -404,7 +432,7 @@ fn build_motion_mask_weights(mask: Option<&AnimFxMask>, grid: GridSpace, downsca
             *w = (1.0 - *w).clamp(0.0, 1.0);
         }
     }
-    Some(weights)
+    MotionMaskEval::PerPixel(weights)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -608,7 +636,7 @@ fn apply_motion_pass(
     fx: &LayerAnimFx,
     src: &Buffer,
     grid: GridSpace,
-    mask_weights: Option<&[f32]>,
+    mask_eval: &MotionMaskEval,
     env: f32,
     frame: usize,
     fps: f32,
@@ -629,7 +657,12 @@ fn apply_motion_pass(
         let row_off = gy * grid.w;
         for (gx, out_px) in out_row.iter_mut().enumerate() {
             let idx = row_off + gx;
-            let mw = mask_weights.and_then(|m| m.get(idx).copied()).unwrap_or(1.0);
+            let mw = match mask_eval {
+                MotionMaskEval::FullMotion => 1.0,
+                MotionMaskEval::PinnedAll => 0.0,
+                MotionMaskEval::Uniform(v) => *v,
+                MotionMaskEval::PerPixel(m) => m.get(idx).copied().unwrap_or(1.0),
+            };
             if mw <= 1e-6 {
                 *out_px = src.px.get(idx).copied().unwrap_or([0.0; 4]);
                 continue;
@@ -983,8 +1016,10 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     let mut buf = render_base_into_grid(layer, grid, downscaled, cx)?;
 
     if fx.wave.enabled || fx.turbulence.enabled {
-        let mask_weights = build_motion_mask_weights(fx.motion_mask.as_ref(), grid, downscaled);
-        buf = apply_motion_pass(layer, fx, &buf, grid, mask_weights.as_deref(), env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        let mask_eval = build_motion_mask_weights(fx.motion_mask.as_ref(), grid, downscaled);
+        if !matches!(mask_eval, MotionMaskEval::PinnedAll) {
+            buf = apply_motion_pass(layer, fx, &buf, grid, &mask_eval, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        }
     }
     if fx.water.enabled {
         buf = apply_water_pass(fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
@@ -1423,5 +1458,122 @@ mod tests {
             max_shadow_diff > 0.3,
             "styled group drop shadow must update across frames when child Anim FX moves, diff={max_shadow_diff}"
         );
+    }
+
+    #[test]
+    fn stroked_shape_with_drop_shadow_applies_anim_fx_and_updates_on_fps_change() {
+        use photocraft_color::{BlendMode, Color};
+        use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, Subpath};
+        use photocraft_doc::{Contour, Effect, Fill, FxCommon, Shadow};
+
+        let mut doc = make_doc_with_timeline(64, 64, 48);
+        let shape = ShapeLayer {
+            path: Path::new(vec![Subpath::polygon(&[(24.0, 10.0), (40.0, 10.0), (40.0, 54.0), (24.0, 54.0)])]),
+            fill: Some(Fill::Solid(Color::rgb(1.0, 0.0, 0.0))),
+            stroke: Some(ShapeStroke {
+                width: 4.0,
+                paint: Fill::Solid(Color::rgb(0.0, 1.0, 0.0)),
+                ..ShapeStroke::default()
+            }),
+            live: None,
+            cache: None,
+            psd_raw: None,
+            ..ShapeLayer::default()
+        };
+        let mut layer = Layer::new("StrokedWaveShape", LayerContent::Shape(shape));
+        layer.effects.enabled = true;
+        layer.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::rgb(0.0, 0.0, 1.0),
+            angle: 0.0,
+            use_global_light: false,
+            distance: 12.0,
+            spread: 0.0,
+            size: 0.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 1.0, phase_offset: 0.0, seamless_loop: false, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 10.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        crate::purge_effect_cache();
+        let f0 = render_at_frame(&doc, doc.bounds(), 0);
+        let f6_24fps = render_at_frame(&doc, doc.bounds(), 6);
+
+        let shape_diff = f0.px.iter().zip(&f6_24fps.px).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+        assert!(shape_diff > 0.3, "stroked shape with Layer Effects must apply Anim FX across frames, diff={shape_diff}");
+
+        // Change Scene FPS without purging fx_cache; cached Drop Shadow must invalidate and reflect the new wave phase.
+        doc.timeline.as_mut().expect("timeline").fps = 12.0;
+        let f6_12fps = render_at_frame(&doc, doc.bounds(), 6);
+        let shadow_diff_fps = f6_24fps.px.iter().zip(&f6_12fps.px).map(|(a, b)| (a[2] - b[2]).abs()).fold(0.0f32, f32::max);
+        assert!(
+            shadow_diff_fps > 0.2,
+            "drop shadow effect map must invalidate when timeline.fps changes, diff={shadow_diff_fps}"
+        );
+    }
+
+    #[test]
+    fn uniform_sparse_motion_mask_fast_paths_full_and_pinned() {
+        let grid = super::GridSpace::new(Rect::new(0, 0, 64, 64), Rect::new(0, 0, 64, 64), 64, 64);
+
+        let mut pinned = AnimFxMask::pinned_all();
+        pinned.feather_px = 12.0;
+        assert_eq!(super::build_motion_mask_weights(Some(&pinned), grid, false), super::MotionMaskEval::PinnedAll);
+
+        let mut full = AnimFxMask::full_motion();
+        full.feather_px = 12.0;
+        assert_eq!(super::build_motion_mask_weights(Some(&full), grid, false), super::MotionMaskEval::FullMotion);
+
+        // End-to-end check: pinned_all produces zero displacement; full_motion matches no mask bit-for-bit.
+        let mut doc = make_doc_with_timeline(64, 64, 48);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::new(26, 8, 38, 56), &[0.9, 0.3, 0.2, 1.0]);
+        let mut layer = Layer::new("Stripe", LayerContent::Raster(surf));
+        doc.layers.push(layer.clone());
+        let plain = render_at_frame(&doc, doc.bounds(), 6);
+
+        let base_fx = LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 8.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        layer.anim_fx = Some(Box::new(LayerAnimFx { motion_mask: Some(pinned), ..base_fx.clone() }));
+        doc.layers[0] = layer.clone();
+        let rendered_pinned = render_at_frame(&doc, doc.bounds(), 6);
+        assert_eq!(rendered_pinned.px, plain.px, "pinned_all fast path must produce zero motion displacement");
+
+        layer.anim_fx = Some(Box::new(LayerAnimFx { motion_mask: None, ..base_fx.clone() }));
+        doc.layers[0] = layer.clone();
+        let rendered_no_mask = render_at_frame(&doc, doc.bounds(), 6);
+        assert!(max_abs_diff(&rendered_no_mask, &plain) > 0.3, "unmasked wave must displace pixels");
+
+        layer.anim_fx = Some(Box::new(LayerAnimFx { motion_mask: Some(full), ..base_fx }));
+        doc.layers[0] = layer;
+        let rendered_full = render_at_frame(&doc, doc.bounds(), 6);
+        assert_eq!(rendered_full.px, rendered_no_mask.px, "full_motion fast path must match no mask bit-for-bit");
     }
 }

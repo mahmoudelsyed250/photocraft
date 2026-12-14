@@ -117,6 +117,14 @@ pub(crate) fn cache_key(doc: photocraft_doc::DocId, display: Option<u32>) -> (ph
 /// `app.canvases` output of the GPU canvas state (one texture per document for all displays).
 pub(crate) const GPU_OUTPUT: u32 = u32::MAX;
 
+/// Preview key returned by [`display_doc`] when per-frame `FrameOverride`s are resolved on the plain document.
+pub(crate) const FRAME_RESOLVED_KEY: u64 = 1u64 << 42;
+
+/// Whether `raw_key` represents the plain committed document (with or without resolved `FrameOverride`s).
+pub(crate) const fn is_plain_doc_key(raw_key: u64) -> bool {
+    raw_key == 0 || raw_key == FRAME_RESOLVED_KEY
+}
+
 /// The document to render: the committed one, or a clone with the live adjustment preview applied.
 pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Arc<Document>, u64) {
     if let Some(shown) = crate::frame_tool::display_doc(app, idx) {
@@ -251,9 +259,9 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     }
     // Per-frame visibility/opacity/blend overrides (2D animation FrameOverrides) resolved once per snapshot.
     if has_video_overrides(&snapshot.layers, 0)
-        && let Some(shown) = memo_display(app, &snapshot, 1 << 42, || Some(snapshot.frame_resolved().into_owned()))
+        && let Some(shown) = memo_display(app, &snapshot, FRAME_RESOLVED_KEY, || Some(snapshot.frame_resolved().into_owned()))
     {
-        return (shown, 1 << 42);
+        return (shown, FRAME_RESOLVED_KEY);
     }
     (snapshot, 0)
 }

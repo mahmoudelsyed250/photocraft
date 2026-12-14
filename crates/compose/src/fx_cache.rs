@@ -246,7 +246,7 @@ pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cx.layer_keys.identity(layer, cx.doc).hash(&mut h);
     if layer_tree_has_active_anim_fx(layer, 0) {
-        cx.anim_frame.hash(&mut h);
+        (cx.anim_frame, cx.anim_fps.to_bits(), cx.anim_duration).hash(&mut h);
     }
     (region.x0, region.y0, region.x1, region.y1).hash(&mut h);
     (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);

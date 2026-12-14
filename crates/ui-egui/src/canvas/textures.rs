@@ -1,4 +1,4 @@
-use super::display::{GPU_OUTPUT, cache_key, canvas_display, display_doc, display_image, texture_key};
+use super::display::{GPU_OUTPUT, cache_key, canvas_display, display_doc, display_image, is_plain_doc_key, texture_key};
 use super::filter_preview::filter_channel_preview;
 use super::navigator::navigator_waits_for_drag;
 use super::strokes::live_stroke;
@@ -120,9 +120,14 @@ pub(crate) fn ensure_texture_in_view(
     view: Option<InView>,
 ) -> Option<CpuTextures> {
     let output = display;
-    let (revision, last_damage, id) = {
+    let (revision, last_damage, id, committed_doc) = {
         let st = app.session.documents().get(idx)?;
-        (st.revision, (st.damage_from(), st.last_damage.map(|r| if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) })), st.doc.id)
+        (
+            st.revision,
+            (st.damage_from(), st.last_damage.map(|r| if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) })),
+            st.doc.id,
+            st.doc.clone(),
+        )
     };
     let (mut doc, mut preview_key) = display_doc(app, idx);
     // A filter dialog's live preview: the GPU canvas draws it from its own texture, but this CPU
@@ -131,7 +136,7 @@ pub(crate) fn ensure_texture_in_view(
     // A preview reduced for a zoomed-out view (a proxy, factor `k`) covers the whole document at
     // its own size. One whose dimensions change otherwise (Image › Rotation) covers its own area,
     // centred on the document's, as the GPU canvas draws it (`preview_bounds`).
-    let committed = app.session.documents().get(idx).map(|st| st.doc.bounds()).unwrap_or(doc.bounds());
+    let committed = committed_doc.bounds();
     let mut bounds = committed;
     let mut reduced = false;
     if let Some((preview, key)) = filter_channel_preview(app, idx, ctx) {
@@ -208,6 +213,7 @@ pub(crate) fn ensure_texture_in_view(
                 cache,
                 CpuFullFrameReq {
                     doc: &doc,
+                    committed_doc: &committed_doc,
                     display: display.as_deref(),
                     id,
                     output,
@@ -261,7 +267,7 @@ const MAX_DETAIL_VIEWS: usize = 4;
 /// Expected CPU canvas texture dimensions, applying the linked-sequence preview divisor while
 /// playing plain video frames so pausing snaps immediately back to full resolution.
 fn expected_cpu_texture_size(doc: &Document, w: u32, h: u32, preview_key: u64, display_key: u64, playing: bool) -> (u32, u32) {
-    if doc.has_video_layers() && preview_key == display_key {
+    if (doc.has_video_layers() || doc.has_active_anim_fx()) && is_plain_doc_key(preview_key ^ display_key) {
         super::playback_cache::linked_playback_target_size(doc, w, h, playing)
     } else {
         (w, h)
@@ -281,6 +287,7 @@ fn linked_playback_cache_state(doc: &Document, cur_frame: usize) -> (u64, bool) 
 
 struct CpuFullFrameReq<'a> {
     doc: &'a Document,
+    committed_doc: &'a Document,
     display: Option<&'a photocraft_engine::display_color::CanvasDisplay>,
     id: photocraft_doc::DocId,
     output: Option<u32>,
@@ -317,7 +324,7 @@ fn upload_cpu_full_frame(
     req: CpuFullFrameReq<'_>,
 ) -> bool {
     let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
-    let can_use_cache = (req.doc.has_video_layers() || req.doc.has_active_anim_fx()) && req.preview_key == req.display_key;
+    let can_use_cache = (req.doc.has_video_layers() || req.doc.has_active_anim_fx()) && is_plain_doc_key(req.preview_key ^ req.display_key);
     let (linked_mix, linked_ready) = if can_use_cache {
         linked_playback_cache_state(req.doc, cur_frame)
     } else {
@@ -333,7 +340,7 @@ fn upload_cpu_full_frame(
     } else {
         req.factor
     };
-    let content_key = can_use_cache.then(|| (req.id, req.doc.content_stamp(cur_frame), req.display_key ^ linked_mix, eff_w, eff_h));
+    let content_key = can_use_cache.then(|| (req.id, req.committed_doc.content_stamp(cur_frame), req.display_key ^ linked_mix, eff_w, eff_h));
     if let Some(k) = content_key
         && let Some((premul, opaque)) = playback_cache.get(k)
         && let Some(img) = super::playback_cache::premul_rgba8_to_color_image(eff_w, eff_h, premul)
@@ -604,7 +611,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     }
     let gpu = app.gpu.clone()?;
     let (doc, raw_key) = display_doc(app, idx);
-    if raw_key != 0 || !doc.has_video_layers() || !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
+    if !is_plain_doc_key(raw_key) || !doc.has_video_layers() || !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
         return None;
     }
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
@@ -623,7 +630,8 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let display_key = texture_key(display.as_deref(), &doc);
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
     let (linked_mix, linked_ready) = linked_playback_cache_state(&doc, cur_frame);
-    let pb_key = (doc.id, doc.content_stamp(cur_frame), (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
+    let committed_stamp = app.session.documents().get(idx)?.doc.content_stamp(cur_frame);
+    let pb_key = (doc.id, committed_stamp, (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
     if let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
@@ -646,6 +654,7 @@ struct GpuPlaybackCacheReq<'a> {
     gpu: &'a crate::gpu_canvas::GpuCanvas,
     id: photocraft_doc::DocId,
     doc: &'a Document,
+    committed_doc: &'a Document,
     revision: u64,
     preview_key: u64,
     display_key: u64,
@@ -665,7 +674,7 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
     let (linked_mix, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
     let pb_key = (
         req.id,
-        req.doc.content_stamp(cur_frame),
+        req.committed_doc.content_stamp(cur_frame),
         (req.display_key ^ (1u64 << 63)) ^ linked_mix,
         req.size[0],
         req.size[1],
@@ -699,9 +708,14 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
 /// Returns false if there is no GPU canvas.
 pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize, visible: DRect) -> bool {
     let Some(gpu) = app.gpu.clone() else { return false };
-    let Some((revision, last_damage, id)) =
+    let Some((revision, last_damage, id, committed_doc)) =
         app.session.documents().get(idx).map(|st| {
-            (st.revision, (st.damage_from(), st.last_damage.map(|r| if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) })), st.doc.id)
+            (
+                st.revision,
+                (st.damage_from(), st.last_damage.map(|r| if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) })),
+                st.doc.id,
+                st.doc.clone(),
+            )
         })
     else {
         return false;
@@ -735,7 +749,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     let preview_key = raw_key ^ display_key;
     // The Navigator may draw this texture while it holds the plain document or a drag preview
     // that updates the full texture (not an adjustment preview composited only where the view is).
-    if raw_key == 0 || navigator_waits_for_drag(app, idx) {
+    if is_plain_doc_key(raw_key) || navigator_waits_for_drag(app, idx) {
         app.navigator_plain.insert(id);
     } else {
         app.navigator_plain.remove(&id);
@@ -800,10 +814,20 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         crate::render_path::note(app, id.0, crate::render_path::Path::Cpu(crate::render_path::CpuReason::CanvasTooLarge { bytes, budget }));
         return false;
     }
-    if raw_key == 0
+    if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
             app,
-            GpuPlaybackCacheReq { gpu: &gpu, id, doc: &doc, revision, preview_key, display_key, size, present },
+            GpuPlaybackCacheReq {
+                gpu: &gpu,
+                id,
+                doc: &doc,
+                committed_doc: &committed_doc,
+                revision,
+                preview_key,
+                display_key,
+                size,
+                present,
+            },
         )
     {
         return true;
@@ -976,5 +1000,52 @@ mod playback_proxy_tests {
             assert_ne!(key, doc_id ^ (1u64 << 62));
             assert_ne!(key, super::super::viewport_pages::stream_key(doc_id));
         }
+    }
+
+    #[test]
+    fn frame_override_doc_uses_plain_doc_key_and_matches_playback_cache_stamp() {
+        use std::sync::Arc;
+        use photocraft_doc::{AnimFxWave, FrameOverride, LayerAnimFx, PixelFormat, Surface, Timeline, VideoData};
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 16, "height": 16 })).expect("new doc");
+        {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = Arc::make_mut(&mut st.doc);
+            doc.timeline = Some(Timeline { fps: 24.0, duration: 12, current: 0, work_start: 0, work_end: 12, ..Default::default() });
+            let layer = &mut doc.layers[0];
+            let mut s0 = Surface::new(PixelFormat::RGBA8);
+            s0.write_pixel(4, 4, &[1.0, 0.2, 0.1, 1.0]);
+            let mut video = VideoData::new(vec![s0], 24.0);
+            video.extend_hold_by(0, 1);
+            video.overrides.set(0, FrameOverride { fx_enabled: Some(false), ..Default::default() });
+            layer.video = Some(video);
+            layer.anim_fx = Some(Box::new(LayerAnimFx {
+                enabled: true,
+                wave: AnimFxWave { enabled: true, ..Default::default() },
+                ..Default::default()
+            }));
+        }
+
+        let (shown, raw_key) = super::display_doc(&mut app, 0);
+        assert_eq!(raw_key, super::super::display::FRAME_RESOLVED_KEY);
+        assert!(super::super::display::is_plain_doc_key(raw_key));
+        assert!(
+            !shown.layers[0].anim_fx.as_deref().expect("resolved anim_fx").enabled,
+            "frame_resolved display copy must disable anim_fx on frame 0"
+        );
+
+        let ctx = egui::Context::default();
+        super::ensure_texture(&mut app, &ctx, 0, None).expect("cpu texture upload");
+
+        let committed = &app.session.documents()[0].doc;
+        assert!(
+            super::super::playback_cache::is_frame_in_playback_cache(&app, committed, 0),
+            "PlaybackCache entry written via ensure_texture must match committed doc content_stamp(0)"
+        );
+        assert!(
+            !super::super::playback_cache::is_frame_in_playback_cache(&app, committed, 1),
+            "unrendered frame 1 with distinct override state must not report cached"
+        );
     }
 }

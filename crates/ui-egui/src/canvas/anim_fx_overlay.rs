@@ -189,6 +189,7 @@ fn process_pin_brush_events(
     xf: &ViewXform,
     base_mode_pin: bool,
     target: (u64, u64),
+    can_start_on_canvas: bool,
 ) -> PinBrushStepOutcome {
     let mut down = active_stroke.is_some();
     let mut committed = Vec::new();
@@ -197,7 +198,7 @@ fn process_pin_brush_events(
     for ev in events {
         match ev {
             egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
-                if !down && canvas_rect.contains(*pos) =>
+                if !down && can_start_on_canvas && canvas_rect.contains(*pos) =>
             {
                 let d = xf.to_doc(*pos);
                 let mut stroke = AnimFxPinStroke {
@@ -251,6 +252,11 @@ fn handle_pin_brush_input(
     {
         app.ui.timeline.anim_fx_pin_stroke = None;
     }
+    let can_start_on_canvas = !egui::Popup::is_any_open(ctx)
+        && (response.is_pointer_button_down_on()
+            || response.clicked_by(PointerButton::Primary)
+            || response.drag_started_by(PointerButton::Primary)
+            || response.dragged_by(PointerButton::Primary));
     let base_mode_pin = app.ui.timeline.anim_fx_ui.pin_brush_mode_pin;
     let outcome = ctx.input(|i| {
         process_pin_brush_events(
@@ -260,6 +266,7 @@ fn handle_pin_brush_input(
             xf,
             base_mode_pin,
             (doc_id, layer_id.0),
+            can_start_on_canvas,
         )
     });
     for stroke in outcome.committed {
@@ -1050,6 +1057,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let mut warmup = ctx.run_ui(egui::RawInput { screen_rect: Some(xf.rect), ..Default::default() }, |ui| {
+            let _ = ui.allocate_rect(xf.rect, egui::Sense::click_and_drag());
+        });
+        warmup.textures_delta.clear();
         let raw = egui::RawInput {
             screen_rect: Some(xf.rect),
             events: vec![
@@ -1158,5 +1169,86 @@ mod tests {
         out.textures_delta.clear();
         assert!(escaped, "Escape must exit Pin Brush even when Anim FX and Timeline panels are closed");
         assert!(!app.ui.timeline.anim_fx_ui.pin_brush_active);
+    }
+
+    #[test]
+    fn pin_brush_does_not_paint_through_overlapping_floating_window() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let (layer_id, undo_before) = {
+            let st = app.session.active().expect("active doc");
+            (st.active_layer.expect("active layer"), st.history.entries().len())
+        };
+        app.ui.timeline.anim_fx_ui.pin_brush_active = true;
+        app.ui.timeline.anim_fx_ui.pin_brush_mode_pin = true;
+        app.ui.timeline.anim_fx_ui.pin_brush_radius = 6.0;
+        app.ui.timeline.anim_fx_ui.pin_brush_hardness = 0.8;
+        app.ui.timeline.anim_fx_ui.pin_brush_strength = 1.0;
+
+        let xf = test_view_xform();
+        let click_pos = xf.to_screen(24.0, 24.0);
+        let panel_rect = Rect::from_center_size(click_pos, vec2(80.0, 80.0));
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+
+        let run_frame = |app: &mut PhotocraftApp, events: Vec<egui::Event>| -> (bool, bool) {
+            let mut panel_hit = false;
+            let mut canvas_down = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(xf.rect), events, ..Default::default() }, |ui| {
+                let response = ui.allocate_rect(xf.rect, egui::Sense::click_and_drag());
+                canvas_down = response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary);
+                let _ = handle_anim_fx_canvas_input(app, &ctx, &response, &xf, egui::Modifiers::NONE);
+                egui::Area::new(egui::Id::unique("pin-brush-test-floating-panel"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel_rect.min)
+                    .show(&ctx, |fui| {
+                        let pr = fui.allocate_rect(panel_rect, egui::Sense::click_and_drag());
+                        panel_hit = pr.is_pointer_button_down_on() || pr.clicked_by(PointerButton::Primary);
+                    });
+            });
+            out.textures_delta.clear();
+            (panel_hit, canvas_down)
+        };
+
+        // Warm-up frame so egui records both the canvas and the overlapping floating Area.
+        let _ = run_frame(&mut app, vec![]);
+        let (panel_hit_press, canvas_down_press) = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(panel_hit_press, "overlapping floating panel must capture the pointer press");
+        assert!(!canvas_down_press, "canvas response behind floating panel must not receive press");
+        assert!(app.ui.timeline.anim_fx_pin_stroke.is_none(), "Pin Brush must not start a stroke through a floating panel");
+
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.ui.timeline.anim_fx_pin_stroke.is_none());
+        let st_after = app.session.active().expect("active doc");
+        assert_eq!(st_after.history.entries().len(), undo_before, "Undo history must remain untouched");
+        assert!(
+            st_after
+                .doc
+                .layer(layer_id)
+                .and_then(|l| l.anim_fx.as_deref())
+                .and_then(|fx| fx.motion_mask.as_ref())
+                .is_none(),
+            "motion_mask must not be created or mutated by clicks on floating panels"
+        );
     }
 }
