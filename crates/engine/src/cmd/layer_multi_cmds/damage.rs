@@ -465,6 +465,19 @@ pub fn selection_only_change(a: &Document, b: &Document) -> bool {
 /// A layer whose only change is in the pixels of its surfaces (raster content, mask, type or
 /// smart-object cache, fill cache) damages only the tiles that changed ([`tile_damage`]), so
 /// undoing a brush dab on a full-canvas layer redraws the dab's tiles, not the canvas (#9329).
+/// Timeline fields that procedural Anim FX evaluation depends on.
+fn timeline_anim_key(doc: &Document) -> Option<(usize, u32, usize)> {
+    doc.timeline.as_ref().map(|t| (t.current, t.fps.to_bits(), t.duration))
+}
+
+fn layer_uses_whole_damage(x: &Layer, y: &Layer, a: &Document, b: &Document, spans_frame: bool) -> bool {
+    spans_frame
+        || x.has_active_anim_fx()
+        || y.has_active_anim_fx()
+        || (photocraft_compose::effects::spans_frame(y)
+            && photocraft_compose::effects_frame(x, a.bounds()) != photocraft_compose::effects_frame(y, b.bounds()))
+}
+
 pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
     if !doc_pixels_equal(a, b) {
         return None;
@@ -578,6 +591,9 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                     return false;
                 }
             }
+            if (x.has_active_anim_fx() || y.has_active_anim_fx()) && timeline_anim_key(a) != timeline_anim_key(b) {
+                return false;
+            }
             // Clipping and channel exclusion on a group change how it composites its children;
             // they have no bounded damage. Channel exclusion on any other layer is per pixel where
             // it draws, which its change bounds below cover.
@@ -613,12 +629,11 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                 let whole = grow(bx, a.bounds()).union(&grow(by, b.bounds()));
                 // Only pixels changed: the changed tiles, grown by what the groups around reach,
                 // never more than the whole extents. Effects laid out over a frame repaint it
-                // everywhere when it moves (#4053), so then the whole extents.
-                let frame_moved = around.spans_frame
-                    || (photocraft_compose::effects::spans_frame(y)
-                        && photocraft_compose::effects_frame(x, a.bounds()) != photocraft_compose::effects_frame(y, b.bounds()));
+                // everywhere when it moves (#4053), and active Anim FX can displace or reflect
+                // pixels across their full reach, so then the whole extents.
+                let use_whole = layer_uses_whole_damage(x, y, a, b, around.spans_frame);
                 let d = match tiles {
-                    Some(t) if !frame_moved => t.inflate(around.reach).intersect(&whole).intersect(&b.bounds()),
+                    Some(t) if !use_whole => t.inflate(around.reach).intersect(&whole).intersect(&b.bounds()),
                     _ => whole,
                 };
                 *out = out.union(&d);
@@ -909,4 +924,69 @@ pub(super) fn shape_pixel_bounds(sh: &photocraft_doc::ShapeLayer, canvas: Rect, 
         top = bottom;
     }
     (!bounds.is_empty()).then_some(bounds)
+}
+
+#[cfg(test)]
+mod anim_fx_damage_tests {
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::{AnimFxWater, AnimFxWave, Document, Layer, LayerAnimFx, Timeline};
+    use photocraft_geom::{Rect, Size};
+
+    use super::step_damage;
+
+    fn make_static_doc(w: u32, h: u32) -> Document {
+        let mut doc = Document::new("anim-fx-damage", Size::new(w, h), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 48, current: 0, work_start: 0, work_end: 48, ..Default::default() });
+        let mut layer = Layer::raster("Static", PixelFormat::RGBA8);
+        if let Some(s) = layer.surface_mut() {
+            s.fill_rect(Rect::new(16, 16, 48, 48), &[1.0, 0.5, 0.2, 1.0]);
+        }
+        doc.layers.push(layer);
+        doc
+    }
+
+    #[test]
+    fn step_damage_marks_timeline_step_and_paint_damaged_for_static_anim_fx() {
+        // (a) Plain static doc: stepping timeline current returns Some(Rect::EMPTY).
+        let plain_a = make_static_doc(512, 512);
+        let mut plain_b = plain_a.clone();
+        if let Some(tl) = plain_b.timeline.as_mut() {
+            tl.current = 1;
+        }
+        assert_eq!(step_damage(&plain_a, &plain_b), Some(Rect::EMPTY));
+
+        // Static doc with active Wave Anim FX: stepping timeline current returns None (unbounded redraw).
+        let mut fx_a = make_static_doc(512, 512);
+        fx_a.layers[0].anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, amplitude_px: 8.0, ..Default::default() },
+            ..Default::default()
+        }));
+        let mut fx_b = fx_a.clone();
+        if let Some(tl) = fx_b.timeline.as_mut() {
+            tl.current = 1;
+        }
+        assert_eq!(step_damage(&fx_a, &fx_b), None);
+
+        // (b) Painting a single tile on a layer with active Water FX expands damage to full canvas
+        // (anim_fx_bounds), rather than narrowing to the touched tile.
+        let mut plain_paint = plain_a.clone();
+        if let Some(s) = plain_paint.layers[0].surface_mut() {
+            s.write_pixel(4, 4, &[0.0, 1.0, 0.0, 1.0]);
+        }
+        let plain_tile_dmg = step_damage(&plain_a, &plain_paint);
+        assert!(plain_tile_dmg.is_some_and(|r| !r.is_empty() && r != plain_a.bounds()));
+
+        let mut water_a = make_static_doc(512, 512);
+        water_a.layers[0].anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            water: AnimFxWater { enabled: true, horizon_y: 0.5, ..Default::default() },
+            ..Default::default()
+        }));
+        let mut water_b = water_a.clone();
+        if let Some(s) = water_b.layers[0].surface_mut() {
+            s.write_pixel(4, 4, &[0.0, 1.0, 0.0, 1.0]);
+        }
+        assert_eq!(step_damage(&water_a, &water_b), Some(water_b.bounds()));
+    }
 }

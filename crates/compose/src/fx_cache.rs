@@ -212,6 +212,20 @@ pub(crate) fn fx_region_bytes(layers: &[Layer], canvas: Rect) -> u64 {
 /// Most bytes one layer's effect maps and source may take to build, whatever the cache budget.
 const MAX_FX_BUILD_BYTES: u64 = if cfg!(target_pointer_width = "64") { 4 << 30 } else { 512 << 20 };
 
+/// Whether `layer` or any visible descendant group child has active procedural Anim FX.
+fn layer_tree_has_active_anim_fx(layer: &Layer, depth: u32) -> bool {
+    if layer.has_active_anim_fx() {
+        return true;
+    }
+    if depth >= PREPARE_DEPTH {
+        return false;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        return g.children.iter().any(|c| c.visible && layer_tree_has_active_anim_fx(c, depth + 1));
+    }
+    false
+}
+
 /// The layer's effect maps over its region (layer bounds grown by the effect reach, within the
 /// canvas grown likewise; see [`effect_region`]), built once per layer state and shared by every
 /// tile. `rect` is what the caller composites the layer over (see [`effect_region`]).
@@ -231,7 +245,7 @@ pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cx.layer_keys.identity(layer, cx.doc).hash(&mut h);
-    if layer.has_active_anim_fx() {
+    if layer_tree_has_active_anim_fx(layer, 0) {
         cx.anim_frame.hash(&mut h);
     }
     (region.x0, region.y0, region.x1, region.y1).hash(&mut h);

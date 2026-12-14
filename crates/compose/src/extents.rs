@@ -71,27 +71,29 @@ fn frame_stroke_bounds(layer: &Layer, canvas: Rect) -> Rect {
 /// children count with their own effects (a child's outside stroke shapes the group's drop
 /// shadow and must not be cut off at the child's pixels, #3274).
 pub fn effect_source_bounds(layer: &Layer, canvas: Rect) -> Rect {
-    if layer.frame.is_some() {
-        return layer_bounds(layer, canvas);
-    }
-    match &layer.content {
-        // A Frame's stroke is part of the group's content its effects are built from.
-        LayerContent::Group(g) if g.artboard.is_none() && !advanced::shapeless(layer) => {
-            g.children.iter().filter(|c| c.visible).fold(frame_stroke_bounds(layer, canvas), |acc, c| {
-                let m = if effects::has_effects(c) { effects::margin(c) } else { 0 };
-                let b = effect_source_bounds(c, canvas);
-                let b = if b.is_empty() { b } else { b.inflate(m) };
-                if b.is_empty() {
-                    acc
-                } else if acc.is_empty() {
-                    b
-                } else {
-                    acc.union(&b)
-                }
-            })
+    let base = if layer.frame.is_some() {
+        layer_bounds(layer, canvas)
+    } else {
+        match &layer.content {
+            // A Frame's stroke is part of the group's content its effects are built from.
+            LayerContent::Group(g) if g.artboard.is_none() && !advanced::shapeless(layer) => {
+                g.children.iter().filter(|c| c.visible).fold(frame_stroke_bounds(layer, canvas), |acc, c| {
+                    let m = if effects::has_effects(c) { effects::margin(c) } else { 0 };
+                    let b = effect_source_bounds(c, canvas);
+                    let b = if b.is_empty() { b } else { b.inflate(m) };
+                    if b.is_empty() {
+                        acc
+                    } else if acc.is_empty() {
+                        b
+                    } else {
+                        acc.union(&b)
+                    }
+                })
+            }
+            _ => layer_bounds(layer, canvas),
         }
-        _ => layer_bounds(layer, canvas),
-    }
+    };
+    if layer.has_active_anim_fx() { join(base, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { base }
 }
 
 /// The path a shape layer's effects are shaped by: its fill path. Photoshop builds a filled

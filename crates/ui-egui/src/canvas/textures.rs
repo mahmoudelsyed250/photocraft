@@ -317,7 +317,7 @@ fn upload_cpu_full_frame(
     req: CpuFullFrameReq<'_>,
 ) -> bool {
     let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
-    let can_use_cache = req.doc.has_video_layers() && req.preview_key == req.display_key;
+    let can_use_cache = (req.doc.has_video_layers() || req.doc.has_active_anim_fx()) && req.preview_key == req.display_key;
     let (linked_mix, linked_ready) = if can_use_cache {
         linked_playback_cache_state(req.doc, cur_frame)
     } else {
@@ -345,7 +345,7 @@ fn upload_cpu_full_frame(
     if req.playing && can_use_cache && !linked_ready && cache.texture.is_some() {
         return false;
     }
-    let full = photocraft_compose::render_reduced(req.doc, eff_w, eff_h);
+    let full = photocraft_compose::render_reduced_at_frame(req.doc, eff_w, eff_h, cur_frame);
     let t1 = crate::gpu_canvas::now_ms();
     let img = display_image(req.display, &full);
     cache.texture_opaque = img.pixels.iter().all(|p| p.is_opaque());
@@ -655,7 +655,7 @@ struct GpuPlaybackCacheReq<'a> {
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
     if !app.ui.timeline.playing
-        || !req.doc.has_video_layers()
+        || (!req.doc.has_video_layers() && !req.doc.has_active_anim_fx())
         || req.gpu.format_for(req.doc.depth, req.size) != eframe::wgpu::TextureFormat::Rgba8Unorm
         || (u64::from(req.size[0]) * u64::from(req.size[1])) > 8_000_000
     {
@@ -673,7 +673,7 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
     if let Some((premul, _)) = app.playback_cache.get(pb_key) {
         req.gpu.upload_full(req.id.0, req.size, premul);
     } else if linked_ready {
-        let full = photocraft_compose::render_reduced(req.doc, req.size[0], req.size[1]);
+        let full = photocraft_compose::render_reduced_at_frame(req.doc, req.size[0], req.size[1], cur_frame);
         let premul = crate::gpu_canvas::premultiply_rgba8(&full.px);
         let opaque = full.px.iter().all(|p| p[3] >= 0.999);
         req.gpu.upload_full(req.id.0, req.size, &premul);

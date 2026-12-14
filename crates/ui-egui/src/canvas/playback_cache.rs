@@ -164,7 +164,7 @@ pub(crate) fn linked_playback_target_size(doc: &photocraft_doc::Document, base_w
 
 /// Immediate O(1) check whether `frame` of `doc` is already composited in `app.playback_cache`.
 pub(crate) fn is_frame_in_playback_cache(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document, frame: usize) -> bool {
-    if !doc.has_video_layers() {
+    if !doc.has_video_layers() && !doc.has_active_anim_fx() {
         return false;
     }
     let playing = app.ui.timeline.playing;
@@ -312,5 +312,30 @@ mod tests {
 
         photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Full);
         assert!(!is_frame_in_playback_cache(&app, &doc, 0));
+    }
+
+    #[test]
+    fn playback_cache_recognizes_static_layer_with_active_anim_fx() {
+        use photocraft_doc::{AnimFxWave, LayerAnimFx, Timeline};
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut doc = Document::new("static-anim-fx", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 48, current: 0, work_start: 0, work_end: 48, ..Default::default() });
+        let mut layer = Layer::raster("StaticFx", PixelFormat::RGBA8);
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+        assert!(!doc.has_video_layers());
+        assert!(doc.has_active_anim_fx());
+
+        let (_, cpu_display_key) = super::super::canvas_display(&app, &doc, None);
+        let key = (doc.id, doc.content_stamp(3), cpu_display_key, 64, 64);
+        app.playback_cache.insert(key, vec![255; 64 * 64 * 4], true);
+
+        assert!(is_frame_in_playback_cache(&app, &doc, 3));
+        assert!(!is_frame_in_playback_cache(&app, &doc, 4));
     }
 }

@@ -58,6 +58,9 @@ pub fn plan(doc: &Document) -> Result<Plan<'_>, Unsupported> {
     if doc.mode == photocraft_color::ColorMode::Multichannel {
         return Err(Unsupported("Multichannel inks (printed on the CPU)".into()));
     }
+    if doc.has_active_anim_fx() {
+        return Err(Unsupported("Procedural Anim FX (composited on the CPU)".into()));
+    }
     let mut p = Planner::new(DocCtx::of(doc));
     let root = p.clear();
     // Start at the topmost layer that hides everything beneath it (an opaque fill layer): the
@@ -75,3 +78,35 @@ pub fn plan(doc: &Document) -> Result<Plan<'_>, Unsupported> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod anim_fx_tests {
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::{AnimFxWave, Document, Layer, LayerAnimFx};
+    use photocraft_geom::Size;
+
+    use super::{Unsupported, plan};
+
+    #[test]
+    fn plan_rejects_active_anim_fx_for_cpu_fallback() {
+        let mut doc = Document::new("anim-fx-gpu", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.layers.push(Layer::raster("Layer 1", PixelFormat::RGBA8));
+
+        // Plain document without Anim FX plans on GPU.
+        assert!(plan(&doc).is_ok());
+
+        // Disabled Anim FX stays on GPU.
+        doc.layers[0].anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: false,
+            wave: AnimFxWave { enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        assert!(plan(&doc).is_ok());
+
+        // Active Anim FX on a visible layer falls back to CPU.
+        if let Some(fx) = doc.layers[0].anim_fx.as_deref_mut() {
+            fx.enabled = true;
+        }
+        assert!(matches!(plan(&doc), Err(Unsupported(_))));
+    }
+}

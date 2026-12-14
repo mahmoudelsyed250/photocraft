@@ -403,7 +403,7 @@ fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut Uni
         acc.upper_flattenable = false;
         return;
     }
-    if layer.video.is_some() {
+    if layer.video.is_some() || layer.has_active_anim_fx() {
         acc.is_static = false;
     }
     if layer.advanced.knockout != Knockout::None {
@@ -997,6 +997,7 @@ fn layer_is_fast_rgba8_eligible(layer: &photocraft_doc::Layer) -> bool {
         || layer.excluded_channels != 0
         || layer.blend_if != BlendIf::default()
         || layer.advanced != AdvancedBlending::default()
+        || layer.has_active_anim_fx()
     {
         return false;
     }
@@ -1404,7 +1405,7 @@ fn compose_playblast_frame(
     let fps = base.timeline.as_ref().map_or(24.0, |t| t.fps);
     let cam = if opts.use_camera { base.active_camera_at(frame).filter(|c| c.enabled) } else { None };
     let buf = match cam {
-        None => photocraft_compose::render_reduced(resolved_doc, opts.out_w, opts.out_h),
+        None => photocraft_compose::render_reduced_at_frame(resolved_doc, opts.out_w, opts.out_h, frame),
         Some(track) => {
             let is_trivial = !track.has_shake()
                 && !track.motion_blur.enabled
@@ -1415,7 +1416,7 @@ fn compose_playblast_frame(
                 && (opts.resample == CameraResampleQuality::Bilinear
                     || (opts.out_w == base.size.width && opts.out_h == base.size.height))
             {
-                photocraft_compose::render_reduced(resolved_doc, opts.out_w, opts.out_h)
+                photocraft_compose::render_reduced_at_frame(resolved_doc, opts.out_w, opts.out_h, frame)
             } else {
                 photocraft_compose::camera::render_camera_frame_with_quality(
                     resolved_doc,
@@ -4313,5 +4314,69 @@ mod tests {
         assert_eq!(doc.layers[2].name, "sibling_zero");
         assert!((doc.layers[3].z_depth + 50.0).abs() < 1e-4);
         assert!(matches!(doc.layers[3].content, LayerContent::Raster(_)));
+    }
+
+    #[test]
+    fn playblast_preserves_and_animates_static_layer_anim_fx() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{AnimFxTiming, AnimFxWave, Layer, LayerAnimFx, Timeline};
+
+        let size = Size::new(64, 64);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("anim-fx-playblast", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 48, current: 0, work_start: 0, work_end: 48, ..Default::default() });
+
+        let mut bg = Layer::raster("Background", fmt);
+        bg.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 64), &[0.1, 0.1, 0.2, 1.0]);
+
+        let mut fg = Layer::raster("WavingForeground", fmt);
+        fg.surface_mut().unwrap().fill_rect(Rect::from_xywh(28, 8, 8, 48), &[1.0, 0.3, 0.1, 1.0]);
+        fg.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 8.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+
+        doc.layers = vec![bg, fg];
+        assert!(!doc.has_video_layers());
+        assert!(doc.has_active_anim_fx());
+
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: false,
+            resample: CameraResampleQuality::Bilinear,
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::Balanced,
+        };
+        assert!(!is_fast_rgba8_eligible(&doc, opts), "active Anim FX must bypass flat fast RGBA8 path");
+
+        let mut flattened = doc.clone();
+        flatten_static_spans_for_export(&mut flattened);
+        assert_eq!(flattened.layers.len(), 2, "static Anim FX layer must not be flattened into background");
+        assert!(flattened.layers[1].anim_fx.is_some(), "Anim FX config must survive static-span flattening");
+
+        let f0 = render_playblast_frame(&flattened, 0, size.width, size.height, false, CameraResampleQuality::Bilinear);
+        let f6 = render_playblast_frame(&flattened, 6, size.width, size.height, false, CameraResampleQuality::Bilinear);
+        let f24 = render_playblast_frame(&flattened, 24, size.width, size.height, false, CameraResampleQuality::Bilinear);
+
+        let max_diff = f0
+            .px
+            .iter()
+            .zip(&f6.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 0.2, "playblast frame 0 vs frame 6 must animate static Anim FX layer, diff={max_diff}");
+        assert_eq!(f0.px, f24.px, "playblast frame 0 vs loop_frames must match bit-for-bit");
     }
 }

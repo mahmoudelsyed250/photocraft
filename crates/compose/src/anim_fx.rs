@@ -1046,11 +1046,13 @@ fn slice_prepared(prepared: &PreparedAnimFx, rect: Rect) -> Buffer {
     let pgrid = PremulGrid { rect: Rect::from_xywh(0, 0, gw as u32, gh as u32), stride: gw, px: premul };
     let scale_x = gw as f64 / f64::from(prepared.work_rect.width().max(1));
     let scale_y = gh as f64 / f64::from(prepared.work_rect.height().max(1));
+    let max_sx = gw.saturating_sub(1) as f64;
+    let max_sy = gh.saturating_sub(1) as f64;
     for y in inter.y0..inter.y1 {
-        let sy = (f64::from(y - prepared.work_rect.y0) + 0.5) * scale_y - 0.5;
+        let sy = ((f64::from(y - prepared.work_rect.y0) + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
         let dy = (y - rect.y0) as usize;
         for x in inter.x0..inter.x1 {
-            let sx = (f64::from(x - prepared.work_rect.x0) + 0.5) * scale_x - 0.5;
+            let sx = ((f64::from(x - prepared.work_rect.x0) + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
             let dx = (x - rect.x0) as usize;
             if let Some(dst) = out.px.get_mut(dy * ow + dx) {
                 *dst = unpremultiply(sample_bilinear_premul_grid(pgrid, sx, sy));
@@ -1343,5 +1345,83 @@ mod tests {
         let m24 = render_camera_frame_with_quality(&doc, &cam_mp, 24, 24.0, 64, 64, CameraResampleQuality::Bilinear);
         assert!(max_abs_diff(&m0, &m6) > 0.1, "2.5D multiplane must produce distinct frames without stale cache hits");
         assert_eq!(m0.px, m24.px, "2.5D multiplane seamless loop must match at frame 0 and loop_frames");
+    }
+
+    #[test]
+    fn downscaled_slice_preserves_opaque_outer_border_without_alpha_drop() {
+        let work_rect = Rect::from_xywh(0, 0, 2500, 2000);
+        let grid_rect = Rect::from_xywh(0, 0, 250, 200);
+        let fill = [0.8, 0.4, 0.2, 1.0];
+        let buf = super::Buffer::filled(grid_rect, fill);
+        let premul = super::precompute_premul(&buf.px);
+        let prepared = super::PreparedAnimFx { work_rect, buf, downscaled: true, premul_downscaled: Some(premul) };
+
+        let top_left = super::slice_prepared(&prepared, Rect::from_xywh(0, 0, 4, 4));
+        assert!(
+            top_left.get(0, 0)[3] >= 0.999,
+            "outer border pixel (0, 0) must keep full opacity, got {:?}",
+            top_left.get(0, 0)
+        );
+
+        let bottom_right = super::slice_prepared(&prepared, Rect::from_xywh(2496, 1996, 4, 4));
+        assert!(
+            bottom_right.get(2499, 1999)[3] >= 0.999,
+            "outer border pixel (2499, 1999) must keep full opacity, got {:?}",
+            bottom_right.get(2499, 1999)
+        );
+    }
+
+    #[test]
+    fn styled_group_with_anim_fx_child_updates_effect_maps_across_frames() {
+        use photocraft_color::{BlendMode, Color};
+        use photocraft_doc::{Contour, Effect, FxCommon, Shadow};
+
+        let mut doc = make_doc_with_timeline(64, 64, 48);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::new(28, 10, 36, 54), &[1.0, 0.0, 0.0, 1.0]);
+        let mut child = Layer::new("WavingChild", LayerContent::Raster(surf));
+        child.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 10.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+
+        let mut group = Layer::group("StyledGroup", vec![child]);
+        group.effects.enabled = true;
+        group.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::rgb(0.0, 0.0, 1.0),
+            angle: 0.0,
+            use_global_light: false,
+            distance: 12.0,
+            spread: 0.0,
+            size: 0.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        doc.layers.push(group);
+
+        crate::purge_effect_cache();
+        let f0 = render_at_frame(&doc, doc.bounds(), 0);
+        let f6 = render_at_frame(&doc, doc.bounds(), 6);
+
+        let max_blue_f0 = f0.px.iter().map(|p| p[2]).fold(0.0f32, f32::max);
+        assert!(max_blue_f0 > 0.5, "group drop shadow should render blue pixels at frame 0, max_blue={max_blue_f0}");
+
+        let max_shadow_diff = f0.px.iter().zip(&f6.px).map(|(a, b)| (a[2] - b[2]).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_shadow_diff > 0.3,
+            "styled group drop shadow must update across frames when child Anim FX moves, diff={max_shadow_diff}"
+        );
     }
 }
