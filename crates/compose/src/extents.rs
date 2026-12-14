@@ -373,7 +373,10 @@ pub(crate) fn shapeless_stroke_bounds(layer: &Layer) -> Option<Rect> {
 /// isolated group needs; see [`change_bounds`] for the document-level question).
 pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
     if layer.frame.is_some() {
-        let bounds = layer_bounds(layer, canvas);
+        let mut bounds = layer_bounds(layer, canvas);
+        if layer.has_active_anim_fx() {
+            bounds = join(bounds, crate::anim_fx::anim_fx_bounds(layer, canvas));
+        }
         return Some(if bounds.is_empty() { bounds } else { bounds.inflate(effects::margin(layer)).intersect(&canvas) });
     }
     if !transparent_outside(layer) {
@@ -398,6 +401,7 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
         LayerContent::Adjustment(_) => Rect::EMPTY,
         _ => layer_bounds(layer, canvas),
     };
+    let own = if layer.has_active_anim_fx() { join(own, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { own };
     if own.is_empty() {
         return Some(Rect::EMPTY);
     }

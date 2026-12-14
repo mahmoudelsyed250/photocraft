@@ -72,6 +72,15 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
     // Blend If and knockout change the composite a styled group's shape comes from.
     layer.advanced.hash(h);
     layer.blend_if.hash(h);
+    if let Some(fx) = layer.anim_fx.as_deref() {
+        true.hash(h);
+        fx.hash_scalars_into(h);
+        if let Some(m) = &fx.motion_mask {
+            surface_fp(&m.surface, pin).hash(h);
+        }
+    } else {
+        false.hash(h);
+    }
     h.write_u8(0xfe);
 }
 
@@ -222,6 +231,9 @@ pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cx.layer_keys.identity(layer, cx.doc).hash(&mut h);
+    if layer.has_active_anim_fx() {
+        cx.anim_frame.hash(&mut h);
+    }
     (region.x0, region.y0, region.x1, region.y1).hash(&mut h);
     (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);
     let key = h.finish();

@@ -1,6 +1,6 @@
 use super::composite::composite_stack_at;
 use super::content::RENDER_TILE;
-use super::ctx::{Ctx, RenderVectorMasks, prepare_effects, prepare_tones};
+use super::ctx::{Ctx, RenderVectorMasks, prepare_anim_fx, prepare_effects, prepare_tones};
 use super::{Buffer, Document, Layer, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
 
 /// Every layer the compositor draws, groups before their children: hidden layers and everything
@@ -29,6 +29,18 @@ pub fn render(doc: &Document, rect: Rect) -> Buffer {
 /// (a hostile canvas size is up to 300000 px a side) return an empty buffer instead of aborting
 /// on allocation; callers wanting more render in pieces.
 pub const MAX_RENDER_PIXELS: u64 = 1 << 30;
+
+/// Composite the whole document over `rect` at an explicit animation `frame`.
+pub fn render_at_frame(doc: &Document, rect: Rect, frame: usize) -> Buffer {
+    render_tiled_at_frame(doc, rect, RENDER_TILE, frame)
+}
+
+/// [`render_at_frame`] with an explicit tile size (tests check tile independence).
+pub fn render_tiled_at_frame(doc: &Document, rect: Rect, tile: i32, frame: usize) -> Buffer {
+    let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
+    let cx = Ctx::for_doc_at_frame(doc, &patterns, frame);
+    render_tiled_with(doc, rect, tile, &cx)
+}
 
 /// [`render`] with an explicit tile size (tests check tile independence).
 pub fn render_tiled(doc: &Document, rect: Rect, tile: i32) -> Buffer {
@@ -71,6 +83,10 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
     }
     // Effect maps are built once, here, before any tile needs them (#276).
     prepare_effects(&doc.layers, rect, cx, |f| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
+    });
+    // Cross-tile procedural Anim FX are evaluated once per active layer before parallel tiling.
+    prepare_anim_fx(&doc.layers, rect, cx, |f| {
         photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
     });
     let run = |t: Rect| {
@@ -164,13 +180,26 @@ pub const BAND_PIXELS: u64 = 8 << 20;
 /// a band render in parallel). Peak memory is one band instead of the whole composite, so huge
 /// documents can be exported or displayed without a full-size float copy. `band_rows` of 0 picks
 /// about [`BAND_PIXELS`] per band; bands are whole multiples of [`RENDER_TILE`] rows.
-pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, mut sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+    render_bands_at_frame(doc, rect, band_rows, None, sink)
+}
+
+pub(crate) fn render_bands_at_frame<E>(
+    doc: &Document,
+    rect: Rect,
+    band_rows: i32,
+    anim_frame: Option<usize>,
+    mut sink: impl FnMut(Buffer) -> Result<(), E>,
+) -> Result<(), E> {
     if rect.is_empty() {
         return Ok(());
     }
     // Keep prepared pixels and compiled vector masks across bands without retaining any rendered band.
     let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
-    let cx = Ctx::for_doc(doc, &patterns);
+    let cx = match anim_frame {
+        Some(f) => Ctx::for_doc_at_frame(doc, &patterns, f),
+        None => Ctx::for_doc(doc, &patterns),
+    };
     let rows = band_rows_for(rect.width(), band_rows);
     let mut y = rect.y0;
     while y < rect.y1 {
@@ -327,6 +356,10 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             tone_luts: prepare_tones(std::slice::from_ref(layer), 0),
             doc: None,
             layer_keys: Default::default(),
+            anim_frame: 0,
+            anim_fps: 24.0,
+            anim_duration: 24,
+            anim_fx_buffers: Default::default(),
         },
         advanced::Scope::ROOT,
     );

@@ -60,6 +60,12 @@ pub(crate) struct Ctx<'a> {
     pub(crate) doc: Option<&'a Document>,
     /// Effect-map identities of this render's document layers (see [`LayerKeys`]).
     pub(crate) layer_keys: LayerKeys,
+    /// Animation frame, fps, and scene duration for procedural Anim FX evaluation.
+    pub(crate) anim_frame: usize,
+    pub(crate) anim_fps: f32,
+    pub(crate) anim_duration: usize,
+    /// Prepared Anim FX buffers keyed by in-doc layer address, built once before parallel tiles.
+    pub(crate) anim_fx_buffers: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<crate::anim_fx::PreparedAnimFx>>>,
 }
 
 /// Memo of [`layer_identity`] for the layers of the document being rendered. The identity depends
@@ -78,9 +84,14 @@ pub(crate) struct LayerKeys {
 }
 
 impl LayerKeys {
+    pub(crate) fn is_in_doc(&self, layer: &Layer, doc: Option<&Document>) -> bool {
+        let addr = std::ptr::from_ref(layer) as usize;
+        doc.is_some_and(|d| self.in_doc.get_or_init(|| doc_layer_addresses(d)).contains(&addr))
+    }
+
     pub(crate) fn identity(&self, layer: &Layer, doc: Option<&Document>) -> u64 {
         let addr = std::ptr::from_ref(layer) as usize;
-        let in_doc = doc.is_some_and(|d| self.in_doc.get_or_init(|| doc_layer_addresses(d)).contains(&addr));
+        let in_doc = self.is_in_doc(layer, doc);
         if in_doc {
             let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
             // Computing an identity only hashes immutable layer data; it does not run Rayon
@@ -116,6 +127,13 @@ fn doc_layer_addresses(doc: &Document) -> std::collections::HashSet<usize> {
 
 impl<'a> Ctx<'a> {
     pub(crate) fn for_doc(doc: &'a Document, patterns: &'a pattern::PreparedPatterns<'a>) -> Self {
+        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        Self::for_doc_at_frame(doc, patterns, frame)
+    }
+
+    pub(crate) fn for_doc_at_frame(doc: &'a Document, patterns: &'a pattern::PreparedPatterns<'a>, frame: usize) -> Self {
+        let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
+        let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
         Self {
             doc: Some(doc),
             canvas: doc.bounds(),
@@ -130,6 +148,10 @@ impl<'a> Ctx<'a> {
             fx_over_budget: fx_over_budget(&doc.layers, doc.bounds()),
             layer_keys: Default::default(),
             tone_luts: prepare_tones(&doc.layers, 0),
+            anim_frame: frame,
+            anim_fps,
+            anim_duration,
+            anim_fx_buffers: Default::default(),
         }
     }
 
@@ -199,6 +221,38 @@ pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
         return;
     }
     todo.iter().for_each(build);
+}
+
+/// Prepare active Anim FX buffers for every visible layer in `layers` whose FX bounds intersect
+/// `rect` once before parallel tile rendering (children before parent groups).
+pub(crate) fn prepare_anim_fx(layers: &[Layer], rect: Rect, cx: &Ctx, setting: impl Fn(&mut dyn FnMut()) + Sync) {
+    let mut todo = Vec::new();
+    anim_fx_layers(layers, rect, cx.canvas, 0, &mut todo);
+    for l in todo {
+        setting(&mut || {
+            crate::anim_fx::prepare_layer(l, cx);
+        });
+    }
+}
+
+fn anim_fx_layers<'l>(layers: &'l [Layer], rect: Rect, canvas: Rect, depth: u32, out: &mut Vec<&'l Layer>) {
+    let mut base_visible = true;
+    for l in layers {
+        if !l.clipped {
+            base_visible = l.visible;
+        }
+        if !l.visible || !base_visible {
+            continue;
+        }
+        if let LayerContent::Group(g) = &l.content
+            && depth < PREPARE_DEPTH
+        {
+            anim_fx_layers(&g.children, rect, canvas, depth + 1, out);
+        }
+        if l.has_active_anim_fx() && !crate::anim_fx::anim_fx_bounds(l, canvas).intersect(&rect).is_empty() {
+            out.push(l);
+        }
+    }
 }
 
 /// The visible layers of `layers` (groups included) with effects that can reach `rect`.

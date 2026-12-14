@@ -139,7 +139,9 @@ pub fn proxy_document(doc: &Document, k: u32) -> Document {
 /// Nonempty paths can still anchor fill layouts even when their mask density is zero.
 pub fn proxy_faithful(doc: &Document) -> bool {
     // Hidden layers (and what they hold) are not composited, so they don't count.
-    crate::visible_layers(&doc.layers).iter().all(|l| !crate::effects::has_effects(l) && l.vector_mask.as_ref().is_none_or(|v| !v.enabled || v.path.is_empty()))
+    crate::visible_layers(&doc.layers)
+        .iter()
+        .all(|l| !crate::effects::has_effects(l) && !l.has_active_anim_fx() && l.vector_mask.as_ref().is_none_or(|v| !v.enabled || v.path.is_empty()))
 }
 
 #[cfg(test)]

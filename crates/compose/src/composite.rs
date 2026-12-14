@@ -128,6 +128,7 @@ pub fn occludes_below(layer: &Layer, mode: photocraft_color::ColorMode) -> bool 
         && !layer.mask.as_ref().is_some_and(|m| m.enabled)
         && !layer.vector_mask.as_ref().is_some_and(|m| m.enabled)
         && !effects::has_effects(layer)
+        && !layer.has_active_anim_fx()
         && layer.excluded_channels == 0
         && !blend_if_active(layer, mode)
 }
@@ -367,6 +368,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         && layer.blend == BlendMode::PassThrough
         && layer.fill_opacity >= 1.0
         && !effects::has_effects(layer)
+        && !layer.has_active_anim_fx()
         && !clip_base_adjusts
         && !blend_if_active(layer, cx.mode)
     {
@@ -476,7 +478,9 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         recycle_mask(hide);
         return;
     }
-    if let Some((mut content, stroke, mask)) = shape_parts(layer, clipped, rect, cx) {
+    if !layer.has_active_anim_fx()
+        && let Some((mut content, stroke, mask)) = shape_parts(layer, clipped, rect, cx)
+    {
         advanced::composite_clipped(clipped, &mut content, cx);
         for (i, (p, s)) in content.px.iter_mut().zip(&stroke.px).enumerate() {
             *p = psblend::composite(BlendMode::Normal, *p, *s, 1.0);
@@ -486,7 +490,8 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         recycle_mask(mask);
         return;
     }
-    if !matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_))
+    if !layer.has_active_anim_fx()
+        && !matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_))
         && let Some(s) = layer.surface()
         && layer.blend == BlendMode::Normal
         && opacity >= 1.0
@@ -509,7 +514,8 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
     }
     // The row-at-a-time fast path blends like `blend_into_fill`; Transparency Shapes Layer off
     // with one of the special eight needs `blend_layer_into`'s per-pixel mask split.
-    if clipped.is_empty()
+    if !layer.has_active_anim_fx()
+        && clipped.is_empty()
         && (layer.advanced.transparency_shapes || !psblend::fill_is_special(layer.blend))
         && let Some(surf) = pixel_surface(layer)
     {

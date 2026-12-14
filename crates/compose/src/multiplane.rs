@@ -201,19 +201,43 @@ fn canonical_z(z: f32) -> f32 {
     if c == 0.0 { 0.0 } else { c }
 }
 
-fn layer_has_video(layer: &Layer, depth: usize) -> bool {
+fn layer_is_time_varying(layer: &Layer, depth: usize) -> bool {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return true;
     }
-    if layer.video.is_some() {
+    if layer.video.is_some() || layer.has_active_anim_fx() {
         return true;
     }
     layer
         .children()
-        .is_some_and(|children| children.iter().any(|c| layer_has_video(c, depth + 1)))
+        .is_some_and(|children| children.iter().any(|c| layer_is_time_varying(c, depth + 1)))
 }
 
-fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode) -> u64 {
+#[inline]
+fn canon_f32_bits(v: f32) -> u32 {
+    if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usize, depth: usize, h: &mut DefaultHasher) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    if let Some(fx) = layer.anim_fx.as_deref()
+        && fx.is_active()
+    {
+        let (phase, env) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
+        (true, canon_f32_bits(phase), canon_f32_bits(env)).hash(h);
+    }
+    if let Some(children) = layer.children() {
+        for c in children {
+            if c.visible {
+                hash_anim_fx_time(c, frame, fps, scene_duration, depth + 1, h);
+            }
+        }
+    }
+}
+
+fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode, frame: usize, fps: f32, scene_duration: usize) -> u64 {
     let mut h = DefaultHasher::new();
     doc.id.0.hash(&mut h);
     (doc.size.width, doc.size.height).hash(&mut h);
@@ -224,7 +248,7 @@ fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode)
     format!("{blend:?}").hash(&mut h);
     let doc_bounds = doc.bounds();
     for layer in layers {
-        let lb = crate::layer_bounds(layer, doc_bounds);
+        let lb = layer_bounds_with_anim_fx(layer, doc_bounds, 0);
         (
             layer.id.0,
             layer.visible,
@@ -241,6 +265,7 @@ fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode)
             .hash(&mut h);
         format!("{:?}", layer.blend).hash(&mut h);
         crate::fx_cache::layer_identity(layer, &mut h, &mut |_| {});
+        hash_anim_fx_time(layer, frame, fps, scene_duration, 0, &mut h);
     }
     h.finish()
 }
@@ -258,10 +283,31 @@ fn collect_plane_tile_pins(_doc: &Document, layers: &[Layer]) -> (Vec<Weak<Tile>
     (pins, readable)
 }
 
+fn layer_bounds_with_anim_fx(layer: &Layer, doc_bounds: Rect, depth: usize) -> Rect {
+    let mut lb = crate::layer_bounds(layer, doc_bounds);
+    if layer.has_active_anim_fx() {
+        let fx_b = crate::anim_fx::anim_fx_bounds(layer, doc_bounds);
+        if !fx_b.is_empty() {
+            lb = if lb.is_empty() { fx_b } else { lb.union(&fx_b) };
+        }
+    }
+    if depth < MAX_GROUP_DEPTH
+        && let Some(children) = layer.children()
+    {
+        for c in children.iter().filter(|c| c.visible) {
+            let cb = layer_bounds_with_anim_fx(c, doc_bounds, depth + 1);
+            if !cb.is_empty() {
+                lb = if lb.is_empty() { cb } else { lb.union(&cb) };
+            }
+        }
+    }
+    lb
+}
+
 fn plane_content_bounds(layers: &[Layer], doc_bounds: Rect) -> Rect {
     let mut acc = Rect::EMPTY;
     for layer in layers {
-        let lb = crate::layer_bounds(layer, doc_bounds);
+        let lb = layer_bounds_with_anim_fx(layer, doc_bounds, 0);
         if !lb.is_empty() {
             acc = if acc.is_empty() { lb } else { acc.union(&lb) };
         }
@@ -299,6 +345,7 @@ fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize) ->
     let transparent_shell = base.mask.is_none()
         && base.vector_mask.is_none()
         && !crate::effects::has_effects(base)
+        && !base.has_active_anim_fx()
         && g.artboard.is_none()
         && base.frame.is_none()
         && base.blend_if.is_default()
@@ -326,7 +373,7 @@ fn push_depth_unit(unit_layers: Vec<Layer>, z_depth: f32, maintain_size: bool, d
     };
     let blend = if base.blend == BlendMode::PassThrough { BlendMode::Normal } else { base.blend };
     let z_bits = z_depth.to_bits();
-    let unit_static = unit_layers.iter().all(|l| !layer_has_video(l, 0));
+    let unit_static = unit_layers.iter().all(|l| !layer_is_time_varying(l, 0));
 
     let merge_with_prev = !is_adjustment
         && blend == BlendMode::Normal
@@ -393,12 +440,12 @@ fn collect_depth_planes(layers: &[Layer], depth: usize, ancestor_opacity: f32, d
     }
 }
 
-fn group_depth_planes(doc: &Document) -> Vec<DepthPlane> {
+fn group_depth_planes(doc: &Document, frame: usize, fps: f32, scene_duration: usize) -> Vec<DepthPlane> {
     let mut planes: Vec<DepthPlane> = Vec::new();
     collect_depth_planes(&doc.layers, 0, 1.0, doc.bounds(), &mut planes);
     planes.sort_by(|a, b| b.z_depth.total_cmp(&a.z_depth));
     for plane in &mut planes {
-        plane.fingerprint = compute_plane_fingerprint(doc, &plane.layers, plane.blend);
+        plane.fingerprint = compute_plane_fingerprint(doc, &plane.layers, plane.blend, frame, fps, scene_duration);
     }
     planes
 }
@@ -500,6 +547,7 @@ fn build_plane_document(doc: &Document, plane: &DepthPlane, strip_ignored: bool)
     sub.patterns = doc.patterns.clone();
     sub.color_table = doc.color_table.clone();
     sub.duotone = doc.duotone.clone();
+    sub.timeline = doc.timeline.clone();
     sub.layers = plane.layers.clone();
     if plane.blend != BlendMode::Normal
         && let Some(first) = sub.layers.first_mut()
@@ -640,6 +688,7 @@ fn fetch_or_render_oversized_plane(
     doc: &Document,
     plane: &DepthPlane,
     out_size: Size,
+    frame: usize,
     frame_tag: u64,
     strip_ignored: bool,
 ) -> (Arc<Buffer>, SourceMapping) {
@@ -658,7 +707,7 @@ fn fetch_or_render_oversized_plane(
 
     let generation = photocraft_raster::spill::read_error_generation();
     let sub = build_plane_document(doc, plane, strip_ignored);
-    let mut src = crate::render_reduced(&sub, reduced_w, reduced_h);
+    let mut src = crate::render_reduced_at_frame(&sub, reduced_w, reduced_h, frame);
     premultiply_buffer_in_place(&mut src);
     let map = reduced_source_mapping(doc.size, &src);
     let arc = Arc::new(src);
@@ -677,13 +726,14 @@ fn fetch_or_render_plane(
     plane: &DepthPlane,
     out_size: Size,
     mip_level: u8,
+    frame: usize,
     frame_tag: u64,
 ) -> (Arc<Buffer>, SourceMapping) {
     let bounds = plane.content_bounds;
     let content_pixels = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
     let strip_ignored = doc.has_camera_ignored_layers();
     if content_pixels > CROP_RENDER_MAX_PIXELS {
-        return fetch_or_render_oversized_plane(doc, plane, out_size, frame_tag, strip_ignored);
+        return fetch_or_render_oversized_plane(doc, plane, out_size, frame, frame_tag, strip_ignored);
     }
 
     let mip_scale = 1.0 / f64::from(1u32 << mip_level.min(2));
@@ -730,7 +780,7 @@ fn fetch_or_render_plane(
 
     let generation = photocraft_raster::spill::read_error_generation();
     let sub = build_plane_document(doc, plane, strip_ignored);
-    let mut rendered = crate::render(&sub, bounds);
+    let mut rendered = crate::render_at_frame(&sub, bounds, frame);
     premultiply_buffer_in_place(&mut rendered);
     let final_buf = build_mip_from_base(rendered, mip_level);
     let arc = Arc::new(final_buf);
@@ -1040,6 +1090,7 @@ struct RenderPlaneCtx<'a> {
     shutter: &'a [(CameraPose, CameraDepthPose)],
     out_size: Size,
     quality: CameraResampleQuality,
+    frame: usize,
     frame_tag: u64,
 }
 
@@ -1158,7 +1209,7 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
     }
 
     let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, plane.content_bounds);
-    let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, ctx.out_size, mip_level, ctx.frame_tag);
+    let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, ctx.out_size, mip_level, ctx.frame, ctx.frame_tag);
     let premul = resample_plane_premul(&src_buf, map, ctx.doc.size, &active, ctx.shutter.len(), ctx.out_size, ctx.quality);
     let (blur_px, haze_factor, near_alpha) = average_plane_fx(&active);
     let preview_scale = (ctx.out_size.width.max(1) as f32 / ctx.doc.size.width.max(1) as f32)
@@ -1189,12 +1240,14 @@ pub fn render_multiplane_frame_with_quality(
 
     let out_size = Size::new(out_w, out_h);
     let mut out = Buffer::transparent(Rect::from_size(out_size));
-    let planes = group_depth_planes(doc);
+    let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
+    let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+    let planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
     if planes.is_empty() {
         return out;
     }
     let shutter = collect_shutter_samples(track, frame, fps);
-    let ctx = RenderPlaneCtx { doc, track, shutter: &shutter, out_size, quality, frame_tag: next_render_tag() };
+    let ctx = RenderPlaneCtx { doc, track, shutter: &shutter, out_size, quality, frame, frame_tag: next_render_tag() };
 
     for plane in &planes {
         if plane.is_adjustment {

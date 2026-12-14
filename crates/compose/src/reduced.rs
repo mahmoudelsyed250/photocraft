@@ -1,6 +1,6 @@
 use super::content::RENDER_TILE;
 use super::ctx::Ctx;
-use super::render::{band_rows_for, render, render_bands, render_tiled_with};
+use super::render::{band_rows_for, render, render_at_frame, render_bands_at_frame, render_tiled_with};
 use super::{Buffer, Document, Rect, Rgba8Image, pattern, proxy, uniform};
 use photocraft_raster::Interrupt;
 
@@ -46,6 +46,11 @@ pub fn thumbnail_proxy(doc: &Document, max_side: u32) -> Option<Document> {
 /// document size), rendered in bands so no full-size composite is held.
 pub fn render_reduced(doc: &Document, w: u32, h: u32) -> Buffer {
     render_reduced_in_bands(doc, doc.bounds(), w, h, None, 0)
+}
+
+/// [`render_reduced`] evaluated at an explicit animation `frame`.
+pub fn render_reduced_at_frame(doc: &Document, w: u32, h: u32, frame: usize) -> Buffer {
+    render_reduced_with_frame(doc, doc.bounds(), w, h, None, 0, true, Some(frame), &mut ReducedStats::default())
 }
 
 /// [`render_reduced`] of any area of the document plane, `rect`, which may lie past the canvas
@@ -107,7 +112,22 @@ pub(crate) fn render_reduced_with(
     uniform: bool,
     stats: &mut ReducedStats,
 ) -> Buffer {
-    match render_reduced_cells(doc, b, Cells::Fit(w, h), damage, band_rows, uniform, stats, Interrupt::NONE) {
+    render_reduced_with_frame(doc, b, w, h, damage, band_rows, uniform, None, stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reduced_with_frame(
+    doc: &Document,
+    b: Rect,
+    w: u32,
+    h: u32,
+    damage: Option<Rect>,
+    band_rows: i32,
+    uniform: bool,
+    anim_frame: Option<usize>,
+    stats: &mut ReducedStats,
+) -> Buffer {
+    match render_reduced_cells_at_frame(doc, b, Cells::Fit(w, h), damage, band_rows, uniform, anim_frame, stats, Interrupt::NONE) {
         Ok(buf) => buf,
         // Only an interrupt fails a reduction, and this one has none.
         Err(_) => Buffer::transparent(Rect::EMPTY),
@@ -134,6 +154,21 @@ pub(crate) fn render_reduced_cells(
     damage: Option<Rect>,
     band_rows: i32,
     uniform: bool,
+    stats: &mut ReducedStats,
+    interrupt: Interrupt<'_>,
+) -> Result<Buffer, String> {
+    render_reduced_cells_at_frame(doc, b, cells, damage, band_rows, uniform, None, stats, interrupt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reduced_cells_at_frame(
+    doc: &Document,
+    b: Rect,
+    cells: Cells,
+    damage: Option<Rect>,
+    band_rows: i32,
+    uniform: bool,
+    anim_frame: Option<usize>,
     stats: &mut ReducedStats,
     interrupt: Interrupt<'_>,
 ) -> Result<Buffer, String> {
@@ -178,7 +213,10 @@ pub(crate) fn render_reduced_cells(
     let (sy0, sy1) = (span(oy0, fh, h).0, span(oy0 + oh - 1, fh, h).1);
     let src = Rect::new(b.x0 + sx0 as i32, b.y0 + sy0 as i32, b.x0 + sx1 as i32, b.y0 + sy1 as i32);
     if (w, h) == (fw, fh) {
-        let mut px = render(doc, src);
+        let mut px = match anim_frame {
+            Some(f) => render_at_frame(doc, src, f),
+            None => render(doc, src),
+        };
         px.rect = out;
         return Ok(px);
     }
@@ -227,7 +265,10 @@ pub(crate) fn render_reduced_cells(
         // (#4017). Tiles lie on the document's tile grid whatever `damage` is, so a damage
         // render sums exactly what the whole reduction does.
         let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
-        let cx = Ctx::for_doc(doc, &patterns);
+        let cx = match anim_frame {
+            Some(f) => Ctx::for_doc_at_frame(doc, &patterns, f),
+            None => Ctx::for_doc(doc, &patterns),
+        };
         let t = RENDER_TILE as usize;
         // The document tile grid (the surfaces' own), in `b`-relative coordinates: the start of
         // the tile holding `v` (negative when `b` starts inside a tile).
@@ -305,7 +346,7 @@ pub(crate) fn render_reduced_cells(
             y = y1;
         }
     } else {
-        render_bands(doc, src, band_rows, |band| -> Result<(), String> {
+        render_bands_at_frame(doc, src, band_rows, anim_frame, |band| -> Result<(), String> {
             interrupt.check().map_err(|e| e.to_string())?;
             stats.composited += band.px.len() as u64;
             let (by0, by1) = ((band.rect.y0 - b.y0) as usize, (band.rect.y1 - b.y0) as usize);

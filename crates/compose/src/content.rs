@@ -26,9 +26,21 @@ fn scratch_reuse_preserves_pixels() {
     }
 }
 
-/// Render a layer's own content (no blending into the backdrop yet) into an isolated buffer.
+/// Render a layer's own content (no blending into the backdrop yet) into an isolated buffer,
+/// evaluating any active procedural Anim FX on the layer.
 /// Returns None for layers that operate on the backdrop (adjustments, pass-through groups).
 pub(crate) fn render_content(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
+    if layer.has_active_anim_fx()
+        && let Some(buf) = crate::anim_fx::slice_or_eval(layer, rect, cx)
+    {
+        return Some(buf);
+    }
+    render_content_raw(layer, rect, cx)
+}
+
+/// Render a layer's raw content (before procedural Anim FX) into an isolated buffer.
+/// Returns None for layers that operate on the backdrop (adjustments, pass-through groups).
+pub(crate) fn render_content_raw(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
     let mut buf = match &layer.content {
         LayerContent::Group(g) => {
             let mut b = Buffer::transparent(rect);
@@ -164,6 +176,9 @@ pub(crate) fn render_fill(f: &Fill, rect: Rect, canvas: Rect, patterns: &pattern
 /// could reach in from outside). Clipped layers depend on the base, so they
 /// vanish with it.
 pub(crate) fn empty_in(layer: &Layer, rect: Rect) -> bool {
+    if layer.has_active_anim_fx() {
+        return false;
+    }
     if effects::has_effects(layer) {
         // Effects reach at most `margin` beyond the layer's pixels (when it is transparent
         // outside them; a group's from its children with their effects): render tiles away from a

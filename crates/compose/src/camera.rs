@@ -425,7 +425,7 @@ fn collect_shutter_poses(track: &CameraTrack, frame: usize, fps: f32) -> Vec<Cam
         .collect()
 }
 
-fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], out_w: u32, out_h: u32, quality: CameraResampleQuality) -> Buffer {
+fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], frame: usize, out_w: u32, out_h: u32, quality: CameraResampleQuality) -> Buffer {
     let out_size = Size::new(out_w, out_h);
     let pad = match quality {
         CameraResampleQuality::Bilinear => 2,
@@ -440,26 +440,26 @@ fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], out_w:
     }
     let crop_pixels = u64::from(crop_rect.width()).saturating_mul(u64::from(crop_rect.height()));
     if crop_pixels <= CROP_RENDER_MAX_PIXELS {
-        let src = crate::render(scene_doc, crop_rect);
+        let src = crate::render_at_frame(scene_doc, crop_rect, frame);
         resample_poses(&src, scene_doc.size, poses, out_w, out_h, true, quality)
     } else {
         let src_w = out_w.saturating_mul(2).clamp(1, scene_doc.size.width.max(1));
         let src_h = out_h.saturating_mul(2).clamp(1, scene_doc.size.height.max(1));
-        let src = crate::render_reduced(scene_doc, src_w, src_h);
+        let src = crate::render_reduced_at_frame(scene_doc, src_w, src_h, frame);
         resample_poses(&src, scene_doc.size, poses, out_w, out_h, false, quality)
     }
 }
 
-fn render_hud_screen_space(hud_doc: &Document, out_w: u32, out_h: u32, quality: CameraResampleQuality) -> Buffer {
+fn render_hud_screen_space(hud_doc: &Document, frame: usize, out_w: u32, out_h: u32, quality: CameraResampleQuality) -> Buffer {
     if out_w == hud_doc.size.width && out_h == hud_doc.size.height && hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
-        return crate::render(hud_doc, hud_doc.bounds());
+        return crate::render_at_frame(hud_doc, hud_doc.bounds(), frame);
     }
     let hud_src = if hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
-        crate::render(hud_doc, hud_doc.bounds())
+        crate::render_at_frame(hud_doc, hud_doc.bounds(), frame)
     } else {
         let sw = out_w.clamp(1, hud_doc.size.width.max(1));
         let sh = out_h.clamp(1, hud_doc.size.height.max(1));
-        crate::render_reduced(hud_doc, sw, sh)
+        crate::render_reduced_at_frame(hud_doc, sw, sh, frame)
     };
     apply_camera_to_buffer_with_quality(&hud_src, hud_doc.size, CameraPose::default(), out_w, out_h, quality)
 }
@@ -486,18 +486,18 @@ pub fn render_camera_frame_with_quality(
         let mut out = crate::multiplane::render_multiplane_frame_with_quality(doc, track, frame, fps, out_w, out_h, quality);
         if doc.has_camera_ignored_layers() {
             let hud_doc = extract_hud_doc(doc);
-            let hud_buf = render_hud_screen_space(&hud_doc, out_w, out_h, quality);
+            let hud_buf = render_hud_screen_space(&hud_doc, frame, out_w, out_h, quality);
             composite_straight_over(&mut out, &hud_buf);
         }
         return out;
     }
     let poses = collect_shutter_poses(track, frame, fps);
     if !doc.has_camera_ignored_layers() {
-        return render_scene_through_poses(doc, &poses, out_w, out_h, quality);
+        return render_scene_through_poses(doc, &poses, frame, out_w, out_h, quality);
     }
     let (scene_doc, hud_doc) = split_scene_and_hud(doc);
-    let mut out = render_scene_through_poses(&scene_doc, &poses, out_w, out_h, quality);
-    let hud_buf = render_hud_screen_space(&hud_doc, out_w, out_h, quality);
+    let mut out = render_scene_through_poses(&scene_doc, &poses, frame, out_w, out_h, quality);
+    let hud_buf = render_hud_screen_space(&hud_doc, frame, out_w, out_h, quality);
     composite_straight_over(&mut out, &hud_buf);
     out
 }
