@@ -1,0 +1,1706 @@
+//! Procedural Anim FX engine commands: configure layer FX parameters, apply curated presets,
+//! paint or edit the sparse motion pin mask, toggle per-frame `fx_enabled` overrides, and query
+//! effective Anim FX state.
+
+use photocraft_doc::anim_fx::{
+    AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES,
+    MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_LIGHT_RAYS_SAMPLES,
+    MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
+    MotionAnchorMode,
+};
+use photocraft_doc::{Document, FrameOverride, LayerId, PixelFormat, Rect, Surface};
+use serde_json::{Map, Value, json};
+
+use crate::animation_cmds::{LayerFrameTargets, resolve_multi_targets};
+use crate::commands::{CommandSpec, layer_param};
+use crate::timeline_cmds::MAX_DURATION;
+use crate::video_cmds::{store, sync};
+use crate::{EngineError, Result, Session};
+
+const MAX_MASK_POINTS: usize = 4_096;
+const MAX_MASK_COORD: f32 = 1_000_000.0;
+const MAX_MASK_DABS: usize = 8_192;
+const MASK_BAND_ROWS: i32 = 64;
+
+fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
+    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
+}
+
+fn has_doc(s: &Session) -> std::result::Result<(), String> {
+    if s.active().is_some() { Ok(()) } else { Err("no document".into()) }
+}
+
+fn has_layer_target(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    if s.active().is_some_and(|st| st.active_layer.is_some()) { Ok(()) } else { Err("no active layer".into()) }
+}
+
+fn has_video_target(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    if s.active().is_some_and(|st| st.doc.has_video_layers()) { Ok(()) } else { Err("no animation layer in document".into()) }
+}
+
+/// Checks ONLY `locks.all || locks.pixels` so default Background layers (which lock position only)
+/// remain editable for non-destructive Anim FX.
+fn ensure_fx_layer_unlocked(doc: &Document, id: LayerId) -> Result<()> {
+    let layer = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let locks = doc.effective_locks(id);
+    if locks.all || locks.pixels {
+        return Err(EngineError::Other(format!("Could not complete your request because the layer \"{}\" is locked", layer.name)));
+    }
+    Ok(())
+}
+
+// ---------- strict JSON readers ----------
+
+fn object_param<'a>(cmd: &str, p: &'a Value) -> Result<&'a Map<String, Value>> {
+    p.as_object().ok_or_else(|| bad(cmd, "expected a JSON object"))
+}
+
+fn opt_root_object<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a Map<String, Value>>> {
+    match p {
+        Value::Object(m) => Ok(Some(m)),
+        Value::Null => Ok(None),
+        _ => Err(bad(cmd, "expected a JSON object")),
+    }
+}
+
+fn opt_obj<'a>(cmd: &str, obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a Map<String, Value>>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Object(m)) => Ok(Some(m)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a JSON object, got {v}"))),
+    }
+}
+
+fn opt_bool(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a boolean, got {v}"))),
+    }
+}
+
+fn opt_f32(cmd: &str, obj: &Map<String, Value>, key: &str, lo: f32, hi: f32) -> Result<Option<f32>> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    let Some(x) = v.as_f64() else {
+        return Err(bad(cmd, format!("`{key}` must be a finite number in {lo}..={hi}, got {v}")));
+    };
+    let n = x as f32;
+    if x.is_finite() && n.is_finite() && (lo..=hi).contains(&n) && !(lo == 0.0 && x < 0.0) {
+        Ok(Some(n))
+    } else {
+        Err(bad(cmd, format!("`{key}` must be a finite number in {lo}..={hi}, got {v}")))
+    }
+}
+
+fn opt_u8(cmd: &str, obj: &Map<String, Value>, key: &str, lo: u8, hi: u8) -> Result<Option<u8>> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    let n = v
+        .as_u64()
+        .and_then(|u| u8::try_from(u).ok())
+        .filter(|n| (lo..=hi).contains(n))
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be an integer in {lo}..={hi}, got {v}")))?;
+    Ok(Some(n))
+}
+
+fn opt_u32(cmd: &str, obj: &Map<String, Value>, key: &str, lo: u32, hi: u32) -> Result<Option<u32>> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    let n = v
+        .as_u64()
+        .and_then(|u| u32::try_from(u).ok())
+        .filter(|n| (lo..=hi).contains(n))
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be an integer in {lo}..={hi}, got {v}")))?;
+    Ok(Some(n))
+}
+
+fn opt_rgb(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<[f32; 3]>> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    let arr = v.as_array().filter(|a| a.len() == 3).ok_or_else(|| bad(cmd, format!("`{key}` must be [r, g, b] in 0..=1, got {v}")))?;
+    let mut out = [0.0f32; 3];
+    for (slot, item) in out.iter_mut().zip(arr) {
+        let Some(x) = item.as_f64() else {
+            return Err(bad(cmd, format!("`{key}` channels must be finite numbers in 0..=1, got {v}")));
+        };
+        let c = x as f32;
+        if !(x.is_finite() && c.is_finite() && (0.0..=1.0).contains(&c)) {
+            return Err(bad(cmd, format!("`{key}` channels must be finite numbers in 0..=1, got {v}")));
+        }
+        *slot = c;
+    }
+    Ok(Some(out))
+}
+
+fn opt_frame_param(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Option<usize>> {
+    let Some(v) = obj.and_then(|m| m.get("frame")).filter(|v| !v.is_null()) else { return Ok(None) };
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n <= MAX_DURATION)
+        .map(Some)
+        .ok_or_else(|| bad(cmd, format!("`frame` must be an integer in 0..={MAX_DURATION}, got {v}")))
+}
+
+fn parse_anchor_mode(cmd: &str, s: &str) -> Result<MotionAnchorMode> {
+    match s {
+        "none" => Ok(MotionAnchorMode::None),
+        "bottom" => Ok(MotionAnchorMode::Bottom),
+        "top" => Ok(MotionAnchorMode::Top),
+        "left" => Ok(MotionAnchorMode::Left),
+        "right" => Ok(MotionAnchorMode::Right),
+        "center" => Ok(MotionAnchorMode::Center),
+        _ => Err(bad(cmd, format!("unknown `anchorMode` {s:?} (none|bottom|top|left|right|center)"))),
+    }
+}
+
+// ---------- patch structs for animation.fx.set ----------
+
+#[derive(Default)]
+struct TimingPatch {
+    speed: Option<f32>,
+    phase_offset: Option<f32>,
+    seamless_loop: Option<bool>,
+    loop_frames: Option<u32>,
+    start_frame: Option<u32>,
+    end_frame: Option<Option<u32>>,
+    fade_in_frames: Option<u32>,
+    fade_out_frames: Option<u32>,
+}
+
+impl TimingPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        let end_frame = match o.get("endFrame") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .filter(|n| *n <= MAX_ANIM_FX_RANGE_FRAME)
+                    .ok_or_else(|| bad(cmd, format!("`endFrame` must be null or an integer in 0..={MAX_ANIM_FX_RANGE_FRAME}, got {v}")))?;
+                Some(Some(n))
+            }
+        };
+        Ok(Self {
+            speed: opt_f32(cmd, o, "speed", 0.0, MAX_ANIM_FX_SPEED)?,
+            phase_offset: opt_f32(cmd, o, "phaseOffset", -MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_PHASE_OFFSET)?,
+            seamless_loop: opt_bool(cmd, o, "seamlessLoop")?,
+            loop_frames: opt_u32(cmd, o, "loopFrames", 0, MAX_ANIM_FX_LOOP_FRAMES)?,
+            start_frame: opt_u32(cmd, o, "startFrame", 0, MAX_ANIM_FX_RANGE_FRAME)?,
+            end_frame,
+            fade_in_frames: opt_u32(cmd, o, "fadeInFrames", 0, MAX_ANIM_FX_FADE_FRAMES)?,
+            fade_out_frames: opt_u32(cmd, o, "fadeOutFrames", 0, MAX_ANIM_FX_FADE_FRAMES)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.speed.is_none()
+            && self.phase_offset.is_none()
+            && self.seamless_loop.is_none()
+            && self.loop_frames.is_none()
+            && self.start_frame.is_none()
+            && self.end_frame.is_none()
+            && self.fade_in_frames.is_none()
+            && self.fade_out_frames.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxTiming) {
+        if let Some(v) = self.speed {
+            dst.speed = v;
+        }
+        if let Some(v) = self.phase_offset {
+            dst.phase_offset = v;
+        }
+        if let Some(v) = self.seamless_loop {
+            dst.seamless_loop = v;
+        }
+        if let Some(v) = self.loop_frames {
+            dst.loop_frames = v;
+        }
+        if let Some(v) = self.start_frame {
+            dst.start_frame = v;
+        }
+        if let Some(v) = self.end_frame {
+            dst.end_frame = v;
+        }
+        if let Some(v) = self.fade_in_frames {
+            dst.fade_in_frames = v;
+        }
+        if let Some(v) = self.fade_out_frames {
+            dst.fade_out_frames = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct WavePatch {
+    enabled: Option<bool>,
+    amplitude_px: Option<f32>,
+    wavelength_px: Option<f32>,
+    frequency_hz: Option<f32>,
+    angle_deg: Option<f32>,
+    sway_bias: Option<f32>,
+    anchor_mode: Option<MotionAnchorMode>,
+    anchor_softness: Option<f32>,
+}
+
+impl WavePatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        let anchor_mode = match o.get("anchorMode") {
+            None => None,
+            Some(Value::String(s)) => Some(parse_anchor_mode(cmd, s)?),
+            Some(v) => return Err(bad(cmd, format!("`anchorMode` must be a string, got {v}"))),
+        };
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            amplitude_px: opt_f32(cmd, o, "amplitudePx", 0.0, MAX_ANIM_FX_AMPLITUDE_PX)?,
+            wavelength_px: opt_f32(cmd, o, "wavelengthPx", MIN_WAVELENGTH_PX, MAX_WAVELENGTH_PX)?,
+            frequency_hz: opt_f32(cmd, o, "frequencyHz", 0.0, MAX_ANIM_FX_FREQ_HZ)?,
+            angle_deg: opt_f32(cmd, o, "angleDeg", -360.0, 360.0)?,
+            sway_bias: opt_f32(cmd, o, "swayBias", -1.0, 1.0)?,
+            anchor_mode,
+            anchor_softness: opt_f32(cmd, o, "anchorSoftness", 0.0, 1.0)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.amplitude_px.is_none()
+            && self.wavelength_px.is_none()
+            && self.frequency_hz.is_none()
+            && self.angle_deg.is_none()
+            && self.sway_bias.is_none()
+            && self.anchor_mode.is_none()
+            && self.anchor_softness.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxWave) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.amplitude_px {
+            dst.amplitude_px = v;
+        }
+        if let Some(v) = self.wavelength_px {
+            dst.wavelength_px = v;
+        }
+        if let Some(v) = self.frequency_hz {
+            dst.frequency_hz = v;
+        }
+        if let Some(v) = self.angle_deg {
+            dst.angle_deg = v;
+        }
+        if let Some(v) = self.sway_bias {
+            dst.sway_bias = v;
+        }
+        if let Some(v) = self.anchor_mode {
+            dst.anchor_mode = v;
+        }
+        if let Some(v) = self.anchor_softness {
+            dst.anchor_softness = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurbulencePatch {
+    enabled: Option<bool>,
+    strength_px: Option<f32>,
+    scale_px: Option<f32>,
+    speed_hz: Option<f32>,
+    octaves: Option<u8>,
+    swirl_amount: Option<f32>,
+    seed: Option<u32>,
+}
+
+impl TurbulencePatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            strength_px: opt_f32(cmd, o, "strengthPx", 0.0, MAX_ANIM_FX_AMPLITUDE_PX)?,
+            scale_px: opt_f32(cmd, o, "scalePx", MIN_WAVELENGTH_PX, MAX_WAVELENGTH_PX)?,
+            speed_hz: opt_f32(cmd, o, "speedHz", 0.0, MAX_ANIM_FX_FREQ_HZ)?,
+            octaves: opt_u8(cmd, o, "octaves", MIN_TURBULENCE_OCTAVES, MAX_TURBULENCE_OCTAVES)?,
+            swirl_amount: opt_f32(cmd, o, "swirlAmount", -1.0, 1.0)?,
+            seed: opt_u32(cmd, o, "seed", 0, u32::MAX)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.strength_px.is_none()
+            && self.scale_px.is_none()
+            && self.speed_hz.is_none()
+            && self.octaves.is_none()
+            && self.swirl_amount.is_none()
+            && self.seed.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxTurbulence) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.strength_px {
+            dst.strength_px = v;
+        }
+        if let Some(v) = self.scale_px {
+            dst.scale_px = v;
+        }
+        if let Some(v) = self.speed_hz {
+            dst.speed_hz = v;
+        }
+        if let Some(v) = self.octaves {
+            dst.octaves = v;
+        }
+        if let Some(v) = self.swirl_amount {
+            dst.swirl_amount = v;
+        }
+        if let Some(v) = self.seed {
+            dst.seed = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct LightRaysPatch {
+    enabled: Option<bool>,
+    source_x: Option<f32>,
+    source_y: Option<f32>,
+    intensity: Option<f32>,
+    length: Option<f32>,
+    threshold: Option<f32>,
+    samples: Option<u8>,
+    shimmer_amount: Option<f32>,
+    shimmer_speed: Option<f32>,
+    color_rgb: Option<[f32; 3]>,
+    blend_additive: Option<bool>,
+}
+
+impl LightRaysPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            source_x: opt_f32(cmd, o, "sourceX", -1.0, 2.0)?,
+            source_y: opt_f32(cmd, o, "sourceY", -1.0, 2.0)?,
+            intensity: opt_f32(cmd, o, "intensity", 0.0, 3.0)?,
+            length: opt_f32(cmd, o, "length", 0.05, 2.0)?,
+            threshold: opt_f32(cmd, o, "threshold", 0.0, 1.0)?,
+            samples: opt_u8(cmd, o, "samples", MIN_LIGHT_RAYS_SAMPLES, MAX_LIGHT_RAYS_SAMPLES)?,
+            shimmer_amount: opt_f32(cmd, o, "shimmerAmount", 0.0, 1.0)?,
+            shimmer_speed: opt_f32(cmd, o, "shimmerSpeed", 0.0, MAX_ANIM_FX_FREQ_HZ)?,
+            color_rgb: opt_rgb(cmd, o, "colorRgb")?,
+            blend_additive: opt_bool(cmd, o, "blendAdditive")?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.source_x.is_none()
+            && self.source_y.is_none()
+            && self.intensity.is_none()
+            && self.length.is_none()
+            && self.threshold.is_none()
+            && self.samples.is_none()
+            && self.shimmer_amount.is_none()
+            && self.shimmer_speed.is_none()
+            && self.color_rgb.is_none()
+            && self.blend_additive.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxLightRays) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.source_x {
+            dst.source_x = v;
+        }
+        if let Some(v) = self.source_y {
+            dst.source_y = v;
+        }
+        if let Some(v) = self.intensity {
+            dst.intensity = v;
+        }
+        if let Some(v) = self.length {
+            dst.length = v;
+        }
+        if let Some(v) = self.threshold {
+            dst.threshold = v;
+        }
+        if let Some(v) = self.samples {
+            dst.samples = v;
+        }
+        if let Some(v) = self.shimmer_amount {
+            dst.shimmer_amount = v;
+        }
+        if let Some(v) = self.shimmer_speed {
+            dst.shimmer_speed = v;
+        }
+        if let Some(v) = self.color_rgb {
+            dst.color_rgb = v;
+        }
+        if let Some(v) = self.blend_additive {
+            dst.blend_additive = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct WaterPatch {
+    enabled: Option<bool>,
+    horizon_y: Option<f32>,
+    wave_amplitude_px: Option<f32>,
+    wave_frequency: Option<f32>,
+    perspective_scale: Option<f32>,
+    speed_hz: Option<f32>,
+    shimmer_strength: Option<f32>,
+    tint_rgb: Option<[f32; 3]>,
+    tint_opacity: Option<f32>,
+    reflection_opacity: Option<f32>,
+    fade_depth: Option<f32>,
+}
+
+impl WaterPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            horizon_y: opt_f32(cmd, o, "horizonY", 0.0, 1.0)?,
+            wave_amplitude_px: opt_f32(cmd, o, "waveAmplitudePx", 0.0, MAX_WATER_AMP_PX)?,
+            wave_frequency: opt_f32(cmd, o, "waveFrequency", 1.0, 80.0)?,
+            perspective_scale: opt_f32(cmd, o, "perspectiveScale", 0.0, 4.0)?,
+            speed_hz: opt_f32(cmd, o, "speedHz", 0.0, MAX_ANIM_FX_FREQ_HZ)?,
+            shimmer_strength: opt_f32(cmd, o, "shimmerStrength", 0.0, 1.0)?,
+            tint_rgb: opt_rgb(cmd, o, "tintRgb")?,
+            tint_opacity: opt_f32(cmd, o, "tintOpacity", 0.0, 1.0)?,
+            reflection_opacity: opt_f32(cmd, o, "reflectionOpacity", 0.0, 1.0)?,
+            fade_depth: opt_f32(cmd, o, "fadeDepth", 0.0, 1.0)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.horizon_y.is_none()
+            && self.wave_amplitude_px.is_none()
+            && self.wave_frequency.is_none()
+            && self.perspective_scale.is_none()
+            && self.speed_hz.is_none()
+            && self.shimmer_strength.is_none()
+            && self.tint_rgb.is_none()
+            && self.tint_opacity.is_none()
+            && self.reflection_opacity.is_none()
+            && self.fade_depth.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxWater) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.horizon_y {
+            dst.horizon_y = v;
+        }
+        if let Some(v) = self.wave_amplitude_px {
+            dst.wave_amplitude_px = v;
+        }
+        if let Some(v) = self.wave_frequency {
+            dst.wave_frequency = v;
+        }
+        if let Some(v) = self.perspective_scale {
+            dst.perspective_scale = v;
+        }
+        if let Some(v) = self.speed_hz {
+            dst.speed_hz = v;
+        }
+        if let Some(v) = self.shimmer_strength {
+            dst.shimmer_strength = v;
+        }
+        if let Some(v) = self.tint_rgb {
+            dst.tint_rgb = v;
+        }
+        if let Some(v) = self.tint_opacity {
+            dst.tint_opacity = v;
+        }
+        if let Some(v) = self.reflection_opacity {
+            dst.reflection_opacity = v;
+        }
+        if let Some(v) = self.fade_depth {
+            dst.fade_depth = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MaskMetaPatch {
+    enabled: Option<bool>,
+    invert: Option<bool>,
+    feather_px: Option<f32>,
+}
+
+impl MaskMetaPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            invert: opt_bool(cmd, o, "invert")?,
+            feather_px: opt_f32(cmd, o, "featherPx", 0.0, MAX_MASK_FEATHER_PX)?,
+        })
+    }
+
+    fn apply(&self, dst: &mut AnimFxMask) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.invert {
+            dst.invert = v;
+        }
+        if let Some(v) = self.feather_px {
+            dst.feather_px = v;
+        }
+    }
+}
+
+struct FxSetPatch {
+    enabled: Option<bool>,
+    timing: Option<TimingPatch>,
+    wave: Option<WavePatch>,
+    turbulence: Option<TurbulencePatch>,
+    light_rays: Option<LightRaysPatch>,
+    water: Option<WaterPatch>,
+    motion_mask: Option<MaskMetaPatch>,
+}
+
+impl FxSetPatch {
+    fn parse(cmd: &str, obj: &Map<String, Value>) -> Result<Self> {
+        let enabled = opt_bool(cmd, obj, "enabled")?;
+        let timing = opt_obj(cmd, obj, "timing")?.map(|o| TimingPatch::parse(cmd, o)).transpose()?;
+        let wave = opt_obj(cmd, obj, "wave")?.map(|o| WavePatch::parse(cmd, o)).transpose()?;
+        let turbulence = opt_obj(cmd, obj, "turbulence")?.map(|o| TurbulencePatch::parse(cmd, o)).transpose()?;
+        let light_rays = opt_obj(cmd, obj, "lightRays")?.map(|o| LightRaysPatch::parse(cmd, o)).transpose()?;
+        let water = opt_obj(cmd, obj, "water")?.map(|o| WaterPatch::parse(cmd, o)).transpose()?;
+        let motion_mask = opt_obj(cmd, obj, "motionMask")?.map(|o| MaskMetaPatch::parse(cmd, o)).transpose()?;
+        let has_any = enabled.is_some()
+            || timing.as_ref().is_some_and(|p| !p.is_empty())
+            || wave.as_ref().is_some_and(|p| !p.is_empty())
+            || turbulence.as_ref().is_some_and(|p| !p.is_empty())
+            || light_rays.as_ref().is_some_and(|p| !p.is_empty())
+            || water.as_ref().is_some_and(|p| !p.is_empty())
+            || motion_mask.is_some();
+        if !has_any {
+            return Err(bad(cmd, "expected at least one Anim FX update key"));
+        }
+        Ok(Self { enabled, timing, wave, turbulence, light_rays, water, motion_mask })
+    }
+
+    fn apply(&self, fx: &mut LayerAnimFx) {
+        if let Some(v) = self.enabled {
+            fx.enabled = v;
+        }
+        if let Some(p) = &self.timing {
+            p.apply(&mut fx.timing);
+        }
+        if let Some(p) = &self.wave {
+            p.apply(&mut fx.wave);
+        }
+        if let Some(p) = &self.turbulence {
+            p.apply(&mut fx.turbulence);
+        }
+        if let Some(p) = &self.light_rays {
+            p.apply(&mut fx.light_rays);
+        }
+        if let Some(p) = &self.water {
+            p.apply(&mut fx.water);
+        }
+        if let Some(p) = &self.motion_mask {
+            let mask = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
+            p.apply(mask);
+        }
+        fx.sanitize();
+    }
+}
+
+// ---------- command 1: animation.fx.set ----------
+
+fn fx_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.set";
+    let obj = object_param(cmd, p)?;
+    let patch = FxSetPatch::parse(cmd, obj)?;
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_fx_layer_unlocked(doc, id)?;
+        if let Some(cur) = doc.layer(id).and_then(|l| l.anim_fx.as_deref()) {
+            let mut preview = cur.clone();
+            patch.apply(&mut preview);
+            if preview.scalars_equal(cur) {
+                return Ok(json!({
+                    "layer": id.0,
+                    "enabled": cur.enabled,
+                    "active": cur.is_active(),
+                    "hasMotionMask": cur.motion_mask.is_some(),
+                }));
+            }
+        }
+    }
+    s.edit("Set Anim FX", move |doc, _| {
+        ensure_fx_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let fx = layer.anim_fx.get_or_insert_with(|| Box::new(LayerAnimFx::default()));
+        patch.apply(fx);
+        Ok(json!({
+            "layer": id.0,
+            "enabled": fx.enabled,
+            "active": fx.is_active(),
+            "hasMotionMask": fx.motion_mask.is_some(),
+        }))
+    })
+}
+
+// ---------- command 2: animation.fx.clear ----------
+
+#[derive(Clone, Copy)]
+enum ClearEffect {
+    Wave,
+    Turbulence,
+    LightRays,
+    Water,
+    MotionMask,
+}
+
+fn parse_clear_effect(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Option<ClearEffect>> {
+    match obj.and_then(|m| m.get("effect")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "wave" => Ok(Some(ClearEffect::Wave)),
+            "turbulence" => Ok(Some(ClearEffect::Turbulence)),
+            "lightRays" => Ok(Some(ClearEffect::LightRays)),
+            "water" => Ok(Some(ClearEffect::Water)),
+            "motionMask" => Ok(Some(ClearEffect::MotionMask)),
+            _ => Err(bad(cmd, format!("unknown `effect` {s:?} (wave|turbulence|lightRays|water|motionMask)"))),
+        },
+        Some(v) => Err(bad(cmd, format!("`effect` must be a string or null, got {v}"))),
+    }
+}
+
+fn clear_is_noop(fx: Option<&LayerAnimFx>, effect: Option<ClearEffect>) -> bool {
+    match (fx, effect) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(fx), Some(ClearEffect::Wave)) => fx.wave == AnimFxWave::default(),
+        (Some(fx), Some(ClearEffect::Turbulence)) => fx.turbulence == AnimFxTurbulence::default(),
+        (Some(fx), Some(ClearEffect::LightRays)) => fx.light_rays == AnimFxLightRays::default(),
+        (Some(fx), Some(ClearEffect::Water)) => fx.water == AnimFxWater::default(),
+        (Some(fx), Some(ClearEffect::MotionMask)) => fx.motion_mask.is_none(),
+    }
+}
+
+fn fx_clear(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.clear";
+    let obj = opt_root_object(cmd, p)?;
+    let effect = parse_clear_effect(cmd, obj)?;
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_fx_layer_unlocked(doc, id)?;
+        let fx = doc.layer(id).and_then(|l| l.anim_fx.as_deref());
+        if clear_is_noop(fx, effect) {
+            return Ok(json!({ "layer": id.0, "cleared": false, "hasAnimFx": fx.is_some() }));
+        }
+    }
+    s.edit("Clear Anim FX", move |doc, _| {
+        ensure_fx_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        match effect {
+            None => layer.anim_fx = None,
+            Some(kind) => {
+                if let Some(fx) = layer.anim_fx.as_deref_mut() {
+                    match kind {
+                        ClearEffect::Wave => fx.wave = AnimFxWave::default(),
+                        ClearEffect::Turbulence => fx.turbulence = AnimFxTurbulence::default(),
+                        ClearEffect::LightRays => fx.light_rays = AnimFxLightRays::default(),
+                        ClearEffect::Water => fx.water = AnimFxWater::default(),
+                        ClearEffect::MotionMask => fx.motion_mask = None,
+                    }
+                    fx.sanitize();
+                }
+            }
+        }
+        Ok(json!({ "layer": id.0, "cleared": true, "hasAnimFx": layer.anim_fx.is_some() }))
+    })
+}
+
+// ---------- command 3: animation.fx.applyPreset ----------
+
+#[derive(Clone, Copy)]
+enum AnimFxPreset {
+    GentleBreeze,
+    StrongWind,
+    UnderwaterSwirl,
+    Sunbeams,
+    LakeReflection,
+    FlagFlutter,
+}
+
+impl AnimFxPreset {
+    fn parse(cmd: &str, name: &str) -> Result<Self> {
+        match name {
+            "gentleBreeze" => Ok(Self::GentleBreeze),
+            "strongWind" => Ok(Self::StrongWind),
+            "underwaterSwirl" => Ok(Self::UnderwaterSwirl),
+            "sunbeams" => Ok(Self::Sunbeams),
+            "lakeReflection" => Ok(Self::LakeReflection),
+            "flagFlutter" => Ok(Self::FlagFlutter),
+            _ => Err(bad(
+                cmd,
+                format!("unknown `preset` {name:?} (gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter)"),
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::GentleBreeze => "gentleBreeze",
+            Self::StrongWind => "strongWind",
+            Self::UnderwaterSwirl => "underwaterSwirl",
+            Self::Sunbeams => "sunbeams",
+            Self::LakeReflection => "lakeReflection",
+            Self::FlagFlutter => "flagFlutter",
+        }
+    }
+
+    fn build(self) -> LayerAnimFx {
+        let mut fx = LayerAnimFx { enabled: true, timing: AnimFxTiming { seamless_loop: true, ..AnimFxTiming::default() }, ..LayerAnimFx::default() };
+        match self {
+            Self::GentleBreeze => {
+                fx.wave = AnimFxWave {
+                    enabled: true,
+                    amplitude_px: 8.0,
+                    wavelength_px: 180.0,
+                    frequency_hz: 0.45,
+                    angle_deg: 0.0,
+                    sway_bias: 0.15,
+                    anchor_mode: MotionAnchorMode::Bottom,
+                    anchor_softness: 0.7,
+                };
+            }
+            Self::StrongWind => {
+                fx.wave = AnimFxWave {
+                    enabled: true,
+                    amplitude_px: 22.0,
+                    wavelength_px: 140.0,
+                    frequency_hz: 1.1,
+                    sway_bias: 0.45,
+                    anchor_mode: MotionAnchorMode::Bottom,
+                    anchor_softness: 0.65,
+                    ..AnimFxWave::default()
+                };
+                fx.turbulence = AnimFxTurbulence {
+                    enabled: true,
+                    strength_px: 8.0,
+                    scale_px: 110.0,
+                    speed_hz: 0.7,
+                    octaves: 2,
+                    swirl_amount: 0.25,
+                    ..AnimFxTurbulence::default()
+                };
+            }
+            Self::UnderwaterSwirl => {
+                fx.wave = AnimFxWave { enabled: true, amplitude_px: 6.0, wavelength_px: 200.0, frequency_hz: 0.35, ..AnimFxWave::default() };
+                fx.turbulence = AnimFxTurbulence {
+                    enabled: true,
+                    strength_px: 14.0,
+                    scale_px: 130.0,
+                    speed_hz: 0.35,
+                    octaves: 3,
+                    swirl_amount: 0.65,
+                    ..AnimFxTurbulence::default()
+                };
+            }
+            Self::Sunbeams => {
+                fx.light_rays = AnimFxLightRays {
+                    enabled: true,
+                    source_x: 0.5,
+                    source_y: 0.0,
+                    intensity: 0.85,
+                    length: 0.75,
+                    threshold: 0.30,
+                    samples: 28,
+                    shimmer_amount: 0.30,
+                    shimmer_speed: 0.4,
+                    color_rgb: [1.0, 0.94, 0.76],
+                    blend_additive: true,
+                };
+            }
+            Self::LakeReflection => {
+                fx.water = AnimFxWater {
+                    enabled: true,
+                    horizon_y: 0.62,
+                    wave_amplitude_px: 12.0,
+                    wave_frequency: 18.0,
+                    perspective_scale: 1.6,
+                    speed_hz: 0.75,
+                    shimmer_strength: 0.30,
+                    tint_rgb: [0.16, 0.34, 0.48],
+                    tint_opacity: 0.28,
+                    reflection_opacity: 0.85,
+                    fade_depth: 0.25,
+                };
+            }
+            Self::FlagFlutter => {
+                fx.wave = AnimFxWave {
+                    enabled: true,
+                    amplitude_px: 16.0,
+                    wavelength_px: 120.0,
+                    frequency_hz: 1.4,
+                    angle_deg: 0.0,
+                    sway_bias: 0.2,
+                    anchor_mode: MotionAnchorMode::Left,
+                    anchor_softness: 0.55,
+                };
+            }
+        }
+        fx.sanitize();
+        fx
+    }
+}
+
+fn fx_apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.applyPreset";
+    let obj = object_param(cmd, p)?;
+    let preset_name = obj.get("preset").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`preset` must be a preset name string"))?;
+    let preset = AnimFxPreset::parse(cmd, preset_name)?;
+    let reset_mask = opt_bool(cmd, obj, "resetMask")?.unwrap_or(false);
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_fx_layer_unlocked(doc, id)?;
+        if let Some(cur) = doc.layer(id).and_then(|l| l.anim_fx.as_deref()) {
+            let mut next = preset.build();
+            if !reset_mask {
+                next.motion_mask = cur.motion_mask.clone();
+            }
+            next.sanitize();
+            if next.scalars_equal(cur) {
+                return Ok(json!({
+                    "layer": id.0,
+                    "preset": preset.as_str(),
+                    "active": cur.is_active(),
+                    "hasMotionMask": cur.motion_mask.is_some(),
+                }));
+            }
+        }
+    }
+    s.edit("Apply Anim FX Preset", move |doc, _| {
+        ensure_fx_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let existing_mask = if reset_mask { None } else { layer.anim_fx.as_deref().and_then(|fx| fx.motion_mask.clone()) };
+        let mut fx = preset.build();
+        fx.motion_mask = existing_mask;
+        fx.sanitize();
+        let active = fx.is_active();
+        let has_mask = fx.motion_mask.is_some();
+        layer.anim_fx = Some(Box::new(fx));
+        Ok(json!({
+            "layer": id.0,
+            "preset": preset.as_str(),
+            "active": active,
+            "hasMotionMask": has_mask,
+        }))
+    })
+}
+
+// ---------- command 4: animation.fx.mask.paint ----------
+
+fn parse_paint_points(cmd: &str, obj: &Map<String, Value>) -> Result<Vec<(f32, f32)>> {
+    let arr = obj
+        .get("points")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= MAX_MASK_POINTS)
+        .ok_or_else(|| bad(cmd, format!("`points` must be an array of 1..={MAX_MASK_POINTS} [x, y] pairs")))?;
+    let mut pts = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(|| bad(cmd, "each point must be [x, y]"))?;
+        let (Some(x), Some(y)) = (pair.first().and_then(Value::as_f64), pair.get(1).and_then(Value::as_f64)) else {
+            return Err(bad(cmd, "point coordinates must be finite numbers"));
+        };
+        let (xf, yf) = (x as f32, y as f32);
+        if !(x.is_finite()
+            && y.is_finite()
+            && xf.is_finite()
+            && yf.is_finite()
+            && (-MAX_MASK_COORD..=MAX_MASK_COORD).contains(&xf)
+            && (-MAX_MASK_COORD..=MAX_MASK_COORD).contains(&yf))
+        {
+            return Err(bad(cmd, format!("point coordinates must be finite within ±{MAX_MASK_COORD}")));
+        }
+        pts.push((xf, yf));
+    }
+    Ok(pts)
+}
+
+fn sample_stroke_dabs(points: &[(f32, f32)], radius: f32) -> Vec<(f32, f32)> {
+    let spacing = (radius * 0.25).max(1.0);
+    let mut dabs = Vec::with_capacity(points.len());
+    if let Some(&first) = points.first() {
+        dabs.push(first);
+    }
+    'outer: for seg in points.windows(2) {
+        if dabs.len() >= MAX_MASK_DABS {
+            break;
+        }
+        let (Some(&a), Some(&b)) = (seg.first(), seg.get(1)) else { continue };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let dist = dx.hypot(dy);
+        if dist <= 0.0 || !dist.is_finite() {
+            continue;
+        }
+        let steps = (dist / spacing).ceil().min(MAX_MASK_DABS as f32) as usize;
+        for i in 1..=steps {
+            if dabs.len() >= MAX_MASK_DABS {
+                break 'outer;
+            }
+            let t = (i as f32 / steps as f32).min(1.0);
+            dabs.push((a.0 + dx * t, a.1 + dy * t));
+        }
+    }
+    dabs
+}
+
+fn dab_rect(cx: f32, cy: f32, radius: f32) -> Rect {
+    Rect::new((cx - radius).floor() as i32, (cy - radius).floor() as i32, (cx + radius).ceil() as i32, (cy + radius).ceil() as i32)
+}
+
+fn dab_falloff(norm: f32, radius: f32, hardness: f32) -> f32 {
+    if !norm.is_finite() || norm >= 1.0 {
+        return 0.0;
+    }
+    let inner = if hardness >= 1.0 { (radius - 1.0).max(0.0) / radius } else { hardness };
+    if norm <= inner {
+        return 1.0;
+    }
+    let span = (1.0 - inner).max(1e-6);
+    let t = ((norm - inner) / span).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+#[derive(Clone, Copy)]
+struct DabBrush {
+    radius: f32,
+    hardness: f32,
+    strength: f32,
+    target: f32,
+}
+
+fn stamp_dab(surface: &mut Surface, channels: usize, center: (f32, f32), dab: Rect, brush: DabBrush) -> Result<()> {
+    let mut data = surface.try_read_region(dab)?;
+    let w_px = dab.width() as usize;
+    let (cx, cy) = center;
+    for y in dab.y0..dab.y1 {
+        let dy = (y as f32 + 0.5) - cy;
+        let row = ((y - dab.y0) as usize).saturating_mul(w_px);
+        for x in dab.x0..dab.x1 {
+            let dx = (x as f32 + 0.5) - cx;
+            let w = dab_falloff(dx.hypot(dy) / brush.radius, brush.radius, brush.hardness) * brush.strength;
+            if w > 0.0 {
+                let idx = (row + (x - dab.x0) as usize).saturating_mul(channels);
+                if let Some(px) = data.get_mut(idx) {
+                    *px = (*px + (brush.target - *px) * w).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    surface.try_write_region(dab, &data)?;
+    Ok(())
+}
+
+fn fx_mask_paint(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.mask.paint";
+    let obj = object_param(cmd, p)?;
+    let points = parse_paint_points(cmd, obj)?;
+    let (pin, mode_str) = match obj.get("mode") {
+        None => (true, "pin"),
+        Some(Value::String(m)) if m == "pin" => (true, "pin"),
+        Some(Value::String(m)) if m == "move" => (false, "move"),
+        Some(v) => return Err(bad(cmd, format!("`mode` must be \"pin\" or \"move\", got {v}"))),
+    };
+    let radius = opt_f32(cmd, obj, "radius", 1.0, 500.0)?.unwrap_or(32.0);
+    let hardness = opt_f32(cmd, obj, "hardness", 0.0, 1.0)?.unwrap_or(0.5);
+    let strength = opt_f32(cmd, obj, "strength", 0.01, 1.0)?.unwrap_or(1.0);
+    let id = layer_param(s, p)?;
+
+    let clipped: Vec<(f32, f32, Rect)> = {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_fx_layer_unlocked(doc, id)?;
+        let bounds = doc.bounds();
+        sample_stroke_dabs(&points, radius)
+            .into_iter()
+            .filter_map(|(cx, cy)| {
+                let r = dab_rect(cx, cy, radius).intersect(&bounds);
+                (!r.is_empty()).then_some((cx, cy, r))
+            })
+            .collect()
+    };
+
+    if clipped.is_empty() {
+        return Ok(json!({ "layer": id.0, "mode": mode_str, "dabs": 0, "touchedBounds": Value::Null }));
+    }
+
+    let dab_count = clipped.len();
+    let brush = DabBrush { radius, hardness, strength, target: if pin { 0.0f32 } else { 1.0f32 } };
+    s.edit("Paint Anim FX Motion Mask", move |doc, _| {
+        ensure_fx_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let fx = layer.anim_fx.get_or_insert_with(|| Box::new(LayerAnimFx::default()));
+        let mask = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
+        mask.sanitize();
+        let channels = mask.surface.channels().max(1);
+        let mut touched = Rect::EMPTY;
+        for (cx, cy, dab) in clipped {
+            stamp_dab(&mut mask.surface, channels, (cx, cy), dab, brush)?;
+            touched = touched.union(&dab);
+        }
+        fx.sanitize();
+        Ok(json!({
+            "layer": id.0,
+            "mode": mode_str,
+            "dabs": dab_count,
+            "touchedBounds": [touched.x0, touched.y0, touched.x1, touched.y1],
+            "hasMotionMask": true,
+        }))
+    })
+}
+
+// ---------- command 5: animation.fx.mask.edit ----------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaskEditOp {
+    PinAll,
+    MoveAll,
+    Invert,
+    Clear,
+    FromSelection,
+}
+
+fn parse_mask_edit_op(cmd: &str, obj: &Map<String, Value>) -> Result<Option<MaskEditOp>> {
+    match obj.get("op") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "pinAll" => Ok(Some(MaskEditOp::PinAll)),
+            "moveAll" => Ok(Some(MaskEditOp::MoveAll)),
+            "invert" => Ok(Some(MaskEditOp::Invert)),
+            "clear" => Ok(Some(MaskEditOp::Clear)),
+            "fromSelection" => Ok(Some(MaskEditOp::FromSelection)),
+            _ => Err(bad(cmd, format!("unknown `op` {s:?} (pinAll|moveAll|invert|clear|fromSelection)"))),
+        },
+        Some(v) => Err(bad(cmd, format!("`op` must be a string or null, got {v}"))),
+    }
+}
+
+fn mask_surface_from_selection(selection: &Surface, bounds: Rect, pin_selection: bool) -> Result<Surface> {
+    let outside = if pin_selection { 1.0f32 } else { 0.0f32 };
+    let mut surface = Surface::with_default(PixelFormat::GRAY8, &[outside]);
+    if bounds.is_empty() {
+        return Ok(surface);
+    }
+    let sel_channels = selection.channels().max(1);
+    let default_empty = selection.default_pixel().first().copied().unwrap_or(0.0) <= 0.0;
+    let mut y = bounds.y0;
+    while y < bounds.y1 {
+        let y1 = y.saturating_add(MASK_BAND_ROWS).min(bounds.y1);
+        let band = Rect::new(bounds.x0, y, bounds.x1, y1);
+        y = y1;
+        if default_empty && !selection.has_tiles_in(band) {
+            continue;
+        }
+        let src = selection.try_read_region(band)?;
+        let px_count = (band.width() as usize).saturating_mul(band.height() as usize);
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(px_count)
+            .map_err(|_| photocraft_raster::AllocationError::NotEnoughMemory { bytes: px_count.saturating_mul(std::mem::size_of::<f32>()) })?;
+        dst.resize(px_count, outside);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let a = src.get(i.saturating_mul(sel_channels)).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            *slot = if pin_selection { 1.0 - a } else { a };
+        }
+        surface.try_write_region(band, &dst)?;
+    }
+    Ok(surface)
+}
+
+fn mask_edit_reply(id: LayerId, mask: Option<&AnimFxMask>) -> Value {
+    match mask {
+        Some(m) => json!({ "layer": id.0, "hasMotionMask": true, "enabled": m.enabled, "invert": m.invert, "featherPx": m.feather_px }),
+        None => json!({ "layer": id.0, "hasMotionMask": false, "enabled": false, "invert": false, "featherPx": 0.0 }),
+    }
+}
+
+fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.mask.edit";
+    let obj = object_param(cmd, p)?;
+    let op = parse_mask_edit_op(cmd, obj)?;
+    let pin_selection = opt_bool(cmd, obj, "pinSelection")?.unwrap_or(true);
+    let enabled = opt_bool(cmd, obj, "enabled")?;
+    let invert_flag = if obj.contains_key("invertFlag") { opt_bool(cmd, obj, "invertFlag")? } else { opt_bool(cmd, obj, "invert")? };
+    let feather_px = opt_f32(cmd, obj, "featherPx", 0.0, MAX_MASK_FEATHER_PX)?;
+    if op.is_none() && enabled.is_none() && invert_flag.is_none() && feather_px.is_none() {
+        return Err(bad(cmd, "expected at least one of `op`, `enabled`, `invertFlag`, or `featherPx`"));
+    }
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_fx_layer_unlocked(doc, id)?;
+        if op == Some(MaskEditOp::FromSelection) && doc.selection.is_none() {
+            return Err(bad(cmd, "no active selection"));
+        }
+        let existing = doc.layer(id).and_then(|l| l.anim_fx.as_deref()).and_then(|fx| fx.motion_mask.as_ref());
+        if op == Some(MaskEditOp::Clear) && existing.is_none() {
+            return Ok(mask_edit_reply(id, None));
+        }
+        if op.is_none()
+            && let Some(m) = existing
+            && enabled.is_none_or(|v| v == m.enabled)
+            && invert_flag.is_none_or(|v| v == m.invert)
+            && feather_px.is_none_or(|v| v.to_bits() == m.feather_px.to_bits())
+        {
+            return Ok(mask_edit_reply(id, Some(m)));
+        }
+    }
+
+    s.edit("Edit Anim FX Motion Mask", move |doc, _| {
+        ensure_fx_layer_unlocked(doc, id)?;
+        let built_selection = if op == Some(MaskEditOp::FromSelection) {
+            let sel = doc.selection.as_ref().ok_or_else(|| bad(cmd, "no active selection"))?;
+            Some(mask_surface_from_selection(sel, doc.bounds(), pin_selection)?)
+        } else {
+            None
+        };
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let fx = layer.anim_fx.get_or_insert_with(|| Box::new(LayerAnimFx::default()));
+        match op {
+            Some(MaskEditOp::PinAll) => fx.motion_mask = Some(AnimFxMask::pinned_all()),
+            Some(MaskEditOp::MoveAll) => fx.motion_mask = Some(AnimFxMask::full_motion()),
+            Some(MaskEditOp::Clear) => fx.motion_mask = None,
+            Some(MaskEditOp::Invert) => {
+                let mask = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
+                mask.sanitize();
+                mask.surface.map_color(|v| (1.0 - v).clamp(0.0, 1.0));
+            }
+            Some(MaskEditOp::FromSelection) => {
+                if let Some(surface) = built_selection {
+                    fx.motion_mask = Some(AnimFxMask { surface, ..AnimFxMask::full_motion() });
+                }
+            }
+            None => {
+                if fx.motion_mask.is_none() {
+                    fx.motion_mask = Some(AnimFxMask::full_motion());
+                }
+            }
+        }
+        if let Some(mask) = &mut fx.motion_mask {
+            if let Some(v) = enabled {
+                mask.enabled = v;
+            }
+            if let Some(v) = invert_flag {
+                mask.invert = v;
+            }
+            if let Some(v) = feather_px {
+                mask.feather_px = v;
+            }
+        }
+        fx.sanitize();
+        Ok(mask_edit_reply(id, fx.motion_mask.as_ref()))
+    })
+}
+
+// ---------- command 6: animation.fx.frame.setEnabled ----------
+
+#[derive(Clone, Copy)]
+enum FrameFxMode {
+    Toggle,
+    Set(bool),
+    Clear,
+}
+
+fn parse_frame_fx_mode(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<FrameFxMode> {
+    match obj.and_then(|m| m.get("enabled")) {
+        None => Ok(FrameFxMode::Toggle),
+        Some(Value::Null) => Ok(FrameFxMode::Clear),
+        Some(Value::Bool(b)) => Ok(FrameFxMode::Set(*b)),
+        Some(v) => Err(bad(cmd, format!("`enabled` must be a boolean or null, got {v}"))),
+    }
+}
+
+fn validate_video_targets(cmd: &str, doc: &Document, targets: &LayerFrameTargets) -> Result<()> {
+    for (lid, frames) in targets {
+        ensure_fx_layer_unlocked(doc, *lid)?;
+        let layer = doc.layer(*lid).ok_or(EngineError::NoLayer(*lid))?;
+        let v = layer.video.as_ref().ok_or_else(|| bad(cmd, format!("layer {} is not an animation layer", lid.0)))?;
+        for &f in frames {
+            if f >= v.len() {
+                return Err(bad(cmd, format!("frame {f} is outside layer {}'s {} frames", lid.0, v.len())));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_frame_fx_desired(doc: &Document, targets: &LayerFrameTargets, mode: FrameFxMode) -> Option<bool> {
+    match mode {
+        FrameFxMode::Set(b) => Some(b),
+        FrameFxMode::Clear => None,
+        FrameFxMode::Toggle => {
+            let all_disabled = targets
+                .iter()
+                .all(|(lid, frames)| doc.layer(*lid).is_some_and(|layer| frames.iter().all(|&f| !doc.props_at(layer, f).fx_enabled)));
+            Some(all_disabled)
+        }
+    }
+}
+
+fn frame_fx_is_noop(doc: &Document, targets: &LayerFrameTargets, desired: Option<bool>) -> bool {
+    targets.iter().all(|(lid, frames)| {
+        doc.layer(*lid)
+            .and_then(|l| l.video.as_ref())
+            .is_some_and(|v| frames.iter().all(|&f| v.overrides.at(f).and_then(|o| o.fx_enabled) == desired))
+    })
+}
+
+fn fx_frame_set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.frame.setEnabled";
+    let obj = opt_root_object(cmd, p)?;
+    let mode = parse_frame_fx_mode(cmd, obj)?;
+    let requested_frame = opt_frame_param(cmd, obj)?;
+    let fallback_layer = if p.get("targets").is_some_and(|v| !v.is_null()) { LayerId(0) } else { layer_param(s, p)? };
+
+    let targets: LayerFrameTargets = {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let cur = requested_frame.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+        let targets = match resolve_multi_targets(cmd, p, fallback_layer)? {
+            Some(t) => t,
+            None => vec![(fallback_layer, vec![cur])],
+        };
+        validate_video_targets(cmd, doc, &targets)?;
+        let desired = compute_frame_fx_desired(doc, &targets, mode);
+        if frame_fx_is_noop(doc, &targets, desired) {
+            return Ok(json!({ "updated": 0, "enabled": desired }));
+        }
+        targets
+    };
+
+    s.edit("Set Frame Anim FX Override", move |doc, _| {
+        validate_video_targets(cmd, doc, &targets)?;
+        store(doc);
+        let desired = compute_frame_fx_desired(doc, &targets, mode);
+        let mut updated = 0usize;
+        for (lid, frames) in &targets {
+            let v = doc.layer_mut(*lid).and_then(|l| l.video.as_mut()).ok_or_else(|| bad(cmd, format!("layer {} is not an animation layer", lid.0)))?;
+            for &f in frames {
+                let mut ov = v.overrides.at(f).cloned().unwrap_or_else(FrameOverride::default);
+                ov.fx_enabled = desired;
+                v.overrides.set(f, ov);
+                updated += 1;
+            }
+            v.touch();
+        }
+        sync(doc);
+        Ok(json!({ "updated": updated, "enabled": desired }))
+    })
+}
+
+// ---------- command 7: animation.fx.get ----------
+
+fn fx_get(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.get";
+    let obj = opt_root_object(cmd, p)?;
+    let id = layer_param(s, p)?;
+    let requested_frame = opt_frame_param(cmd, obj)?;
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    let layer = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let frame = requested_frame.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+    let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
+    let scene_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+    let effective_fx_enabled = doc.props_at(layer, frame).fx_enabled;
+
+    let Some(fx) = layer.anim_fx.as_deref() else {
+        return Ok(json!({
+            "layer": id.0,
+            "hasAnimFx": false,
+            "animFx": Value::Null,
+            "hasMotionMask": false,
+            "motionMaskMeta": Value::Null,
+            "frame": frame,
+            "effectiveFxEnabled": effective_fx_enabled,
+            "phase": 0.0f32,
+            "envelope": 0.0f32,
+        }));
+    };
+
+    let (phase, envelope) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
+    let mask_meta = fx.motion_mask.as_ref().map(|m| json!({ "enabled": m.enabled, "invert": m.invert, "featherPx": m.feather_px }));
+    Ok(json!({
+        "layer": id.0,
+        "hasAnimFx": true,
+        "animFx": {
+            "enabled": fx.enabled,
+            "active": fx.is_active(),
+            "timing": fx.timing,
+            "wave": fx.wave,
+            "turbulence": fx.turbulence,
+            "lightRays": fx.light_rays,
+            "water": fx.water,
+        },
+        "hasMotionMask": fx.motion_mask.is_some(),
+        "motionMaskMeta": mask_meta,
+        "frame": frame,
+        "effectiveFxEnabled": effective_fx_enabled,
+        "phase": phase,
+        "envelope": envelope,
+    }))
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec {
+            id: "animation.fx.set",
+            label: "Set Anim FX",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..200?,"wavelengthPx":8..2000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-1..1?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..200?,"scalePx":8..2000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..120?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..64?}?}"##,
+            enabled: has_layer_target,
+            run: fx_set,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.clear",
+            label: "Clear Anim FX",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"effect":"wave|turbulence|lightRays|water|motionMask"|null?}"##,
+            enabled: has_layer_target,
+            run: fx_clear,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.applyPreset",
+            label: "Apply Anim FX Preset",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"preset":"gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter","resetMask":bool=false}"##,
+            enabled: has_layer_target,
+            run: fx_apply_preset,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.mask.paint",
+            label: "Paint Anim FX Motion Mask",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"points":[[x,y],...],"mode":"pin|move"="pin","radius":1..500=32,"hardness":0..1=0.5,"strength":0.01..1=1}"##,
+            enabled: has_layer_target,
+            run: fx_mask_paint,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.mask.edit",
+            label: "Edit Anim FX Motion Mask",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"op":"pinAll|moveAll|invert|clear|fromSelection"?,"pinSelection":bool=true,"enabled":bool?,"invertFlag":bool?,"featherPx":0..64?}"##,
+            enabled: has_layer_target,
+            run: fx_mask_edit,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.frame.setEnabled",
+            label: "Set Frame Anim FX Override",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":usize?,"frames":[usize]?,"targets":[{"layer":id,"frames":[usize]}]?,"enabled":bool|null?}"##,
+            enabled: has_video_target,
+            run: fx_frame_set_enabled,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.get",
+            label: "Get Anim FX",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":usize?}"##,
+            enabled: has_layer_target,
+            run: fx_get,
+            journal: false,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_doc_session(width: u32, height: u32) -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", json!({ "width": width, "height": height })).unwrap();
+        s
+    }
+
+    fn active_layer_id(s: &Session) -> LayerId {
+        s.active().unwrap().active_layer.unwrap()
+    }
+
+    fn mask_sample(s: &Session, id: LayerId, x: i32, y: i32) -> f32 {
+        let doc = &s.active().unwrap().doc;
+        let mask = doc.layer(id).unwrap().anim_fx.as_deref().unwrap().motion_mask.as_ref().unwrap();
+        mask.surface.try_read_region(Rect::from_xywh(x, y, 1, 1)).unwrap()[0]
+    }
+
+    fn assert_fx_set_and_get(s: &mut Session, bg_id: LayerId) {
+        let res = s
+            .execute(
+                "animation.fx.set",
+                json!({
+                    "enabled": true,
+                    "timing": { "speed": 1.0, "seamlessLoop": true, "loopFrames": 0, "startFrame": 5, "endFrame": 30, "fadeInFrames": 5, "fadeOutFrames": 5 },
+                    "lightRays": { "enabled": true, "intensity": 2.5, "samples": 32 },
+                    "motionMask": { "enabled": true, "featherPx": 6.0 }
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["layer"], bg_id.0);
+        assert_eq!(res["enabled"], true);
+        assert_eq!(res["active"], true);
+        assert_eq!(res["hasMotionMask"], true);
+
+        let got = s.execute("animation.fx.get", json!({ "frame": 10 })).unwrap();
+        assert_eq!(got["hasAnimFx"], true);
+        assert_eq!(got["animFx"]["active"], true);
+        assert_eq!(got["animFx"]["lightRays"]["intensity"], 2.5);
+        assert_eq!(got["animFx"]["lightRays"]["samples"], 32);
+        assert_eq!(got["hasMotionMask"], true);
+        assert_eq!(got["motionMaskMeta"]["featherPx"], 6.0);
+        assert_eq!(got["effectiveFxEnabled"], true);
+        assert!((got["phase"].as_f64().unwrap() - 0.5).abs() < 1e-5);
+        assert!((got["envelope"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+
+        let got_before_start = s.execute("animation.fx.get", json!({ "frame": 2 })).unwrap();
+        assert_eq!(got_before_start["envelope"].as_f64().unwrap(), 0.0);
+
+        s.execute("animation.fx.set", json!({ "timing": { "endFrame": null } })).unwrap();
+        let after_null = s.execute("animation.fx.get", json!({ "frame": 35 })).unwrap();
+        assert!(after_null["animFx"]["timing"]["endFrame"].is_null());
+        assert!((after_null["envelope"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+    }
+
+    fn assert_presets_and_clear_round_trip(s: &mut Session) {
+        for preset in ["gentleBreeze", "sunbeams", "lakeReflection", "underwaterSwirl"] {
+            let p_res = s.execute("animation.fx.applyPreset", json!({ "preset": preset })).unwrap();
+            assert_eq!(p_res["preset"], preset);
+            assert_eq!(p_res["active"], true);
+            assert_eq!(p_res["hasMotionMask"], true);
+        }
+        let reset_res = s.execute("animation.fx.applyPreset", json!({ "preset": "gentleBreeze", "resetMask": true })).unwrap();
+        assert_eq!(reset_res["hasMotionMask"], false);
+
+        s.execute("animation.fx.set", json!({ "lightRays": { "enabled": true, "intensity": 1.2 } })).unwrap();
+        let c1 = s.execute("animation.fx.clear", json!({ "effect": "wave" })).unwrap();
+        assert_eq!(c1["cleared"], true);
+        assert_eq!(c1["hasAnimFx"], true);
+        let g1 = s.execute("animation.fx.get", json!({})).unwrap();
+        assert_eq!(g1["animFx"]["wave"]["enabled"], false);
+        assert_eq!(g1["animFx"]["lightRays"]["enabled"], true);
+
+        let noop_wave = s.execute("animation.fx.clear", json!({ "effect": "wave" })).unwrap();
+        assert_eq!(noop_wave["cleared"], false);
+
+        let rev_before_full = s.active().unwrap().revision;
+        let c_full = s.execute("animation.fx.clear", json!({})).unwrap();
+        assert_eq!(c_full["cleared"], true);
+        assert_eq!(c_full["hasAnimFx"], false);
+        let rev_after_full = s.active().unwrap().revision;
+        assert!(rev_after_full > rev_before_full);
+
+        let c_noop = s.execute("animation.fx.clear", json!({})).unwrap();
+        assert_eq!(c_noop["cleared"], false);
+        assert_eq!(s.active().unwrap().revision, rev_after_full);
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.fx.get", json!({})).unwrap()["hasAnimFx"], true);
+        assert_eq!(s.execute("edit.redo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.fx.get", json!({})).unwrap()["hasAnimFx"], false);
+    }
+
+    #[test]
+    fn anim_fx_set_preset_clear_and_undo_redo_round_trip() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 40, "fps": 20.0 })).unwrap();
+        let bg_id = active_layer_id(&s);
+        assert_fx_set_and_get(&mut s, bg_id);
+        assert_presets_and_clear_round_trip(&mut s);
+    }
+
+    #[test]
+    fn anim_fx_mask_paint_and_edit_operations() {
+        let mut s = new_doc_session(256, 256);
+        let id = active_layer_id(&s);
+
+        // Off-canvas stroke is a no-op with no undo step.
+        let rev_before = s.active().unwrap().revision;
+        let off = s
+            .execute(
+                "animation.fx.mask.paint",
+                json!({ "points": [[-200.0, -200.0], [-180.0, -180.0]], "radius": 10.0 }),
+            )
+            .unwrap();
+        assert_eq!(off["dabs"], 0);
+        assert!(off["touchedBounds"].is_null());
+        assert_eq!(s.active().unwrap().revision, rev_before);
+        assert!(s.active().unwrap().doc.layer(id).unwrap().anim_fx.is_none());
+
+        // Paint pin stroke in center; untouched pixels remain sparse (1.0).
+        let pin_res = s
+            .execute(
+                "animation.fx.mask.paint",
+                json!({ "points": [[32.0, 32.0]], "mode": "pin", "radius": 10.0, "hardness": 0.5, "strength": 1.0 }),
+            )
+            .unwrap();
+        assert_eq!(pin_res["dabs"], 1);
+        assert_eq!(pin_res["hasMotionMask"], true);
+        assert!(mask_sample(&s, id, 32, 32) < 0.05, "center pinned to 0");
+        let edge = mask_sample(&s, id, 39, 32);
+        assert!(edge > 0.05 && edge < 0.95, "soft falloff at rim, got {edge}");
+        assert!((mask_sample(&s, id, 220, 220) - 1.0).abs() < 1e-3, "far pixel untouched");
+        let tile_count = s.active().unwrap().doc.layer(id).unwrap().anim_fx.as_deref().unwrap().motion_mask.as_ref().unwrap().surface.tile_count();
+        assert!(tile_count <= 4, "sparse mask should not materialize full canvas, got {tile_count}");
+
+        // Restore motion in "move" mode.
+        s.execute(
+            "animation.fx.mask.paint",
+            json!({ "points": [[32.0, 32.0]], "mode": "move", "radius": 10.0, "hardness": 0.5, "strength": 1.0 }),
+        )
+        .unwrap();
+        assert!(mask_sample(&s, id, 32, 32) > 0.95, "center restored to 1");
+
+        // pinAll -> invert -> moveAll.
+        s.execute("animation.fx.mask.edit", json!({ "op": "pinAll" })).unwrap();
+        assert!(mask_sample(&s, id, 10, 10) < 0.05);
+        s.execute("animation.fx.mask.edit", json!({ "op": "invert" })).unwrap();
+        assert!(mask_sample(&s, id, 10, 10) > 0.95);
+        s.execute("animation.fx.mask.edit", json!({ "op": "moveAll" })).unwrap();
+        assert!(mask_sample(&s, id, 10, 10) > 0.95);
+
+        // fromSelection with pinSelection: true and false after select.rect.
+        s.execute("select.rect", json!({ "x": 16, "y": 16, "width": 32, "height": 32 })).unwrap();
+        s.execute("animation.fx.mask.edit", json!({ "op": "fromSelection", "pinSelection": true })).unwrap();
+        assert!(mask_sample(&s, id, 24, 24) < 0.05, "selected area pinned");
+        assert!(mask_sample(&s, id, 4, 4) > 0.95, "outside selection moves");
+
+        s.execute("animation.fx.mask.edit", json!({ "op": "fromSelection", "pinSelection": false })).unwrap();
+        assert!(mask_sample(&s, id, 24, 24) > 0.95, "selected area moves");
+        assert!(mask_sample(&s, id, 4, 4) < 0.05, "outside selection pinned");
+
+        // featherPx + invertFlag, then clear, then 1-step Undo.
+        let meta = s.execute("animation.fx.mask.edit", json!({ "featherPx": 12.0, "invertFlag": true })).unwrap();
+        assert_eq!(meta["featherPx"], 12.0);
+        assert_eq!(meta["invert"], true);
+
+        let cleared = s.execute("animation.fx.mask.edit", json!({ "op": "clear" })).unwrap();
+        assert_eq!(cleared["hasMotionMask"], false);
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let restored = s.execute("animation.fx.get", json!({})).unwrap();
+        assert_eq!(restored["hasMotionMask"], true);
+        assert_eq!(restored["motionMaskMeta"]["featherPx"], 12.0);
+        assert_eq!(restored["motionMaskMeta"]["invert"], true);
+    }
+
+    #[test]
+    fn anim_fx_frame_override_set_clear_and_undo() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 6, "fps": 24.0 })).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let vid_id = active_layer_id(&s);
+        s.execute("animation.fx.set", json!({ "wave": { "enabled": true } })).unwrap();
+
+        let fx_at = |s: &Session, f: usize| {
+            let doc = &s.active().unwrap().doc;
+            doc.props_at(doc.layer(vid_id).unwrap(), f).fx_enabled
+        };
+        assert!(fx_at(&s, 0) && fx_at(&s, 1) && fx_at(&s, 2));
+
+        // Explicitly disable frame 1.
+        let r1 = s.execute("animation.fx.frame.setEnabled", json!({ "frame": 1, "enabled": false })).unwrap();
+        assert_eq!(r1["updated"], 1);
+        assert_eq!(r1["enabled"], false);
+        assert!(fx_at(&s, 0) && !fx_at(&s, 1) && fx_at(&s, 2));
+
+        // Uniform batch toggle on mixed frames [0, 1, 2] -> all disabled.
+        let r2 = s.execute("animation.fx.frame.setEnabled", json!({ "frames": [0, 1, 2] })).unwrap();
+        assert_eq!(r2["enabled"], false);
+        assert!(!fx_at(&s, 0) && !fx_at(&s, 1) && !fx_at(&s, 2));
+
+        // Uniform batch toggle when all are disabled -> all enabled.
+        let r3 = s.execute("animation.fx.frame.setEnabled", json!({ "frames": [0, 1, 2] })).unwrap();
+        assert_eq!(r3["enabled"], true);
+        assert!(fx_at(&s, 0) && fx_at(&s, 1) && fx_at(&s, 2));
+
+        // Clear via enabled: null.
+        let r4 = s.execute("animation.fx.frame.setEnabled", json!({ "frames": [0, 1, 2], "enabled": null })).unwrap();
+        assert!(r4["enabled"].is_null());
+        assert!(s.active().unwrap().doc.layer(vid_id).unwrap().video.as_ref().unwrap().overrides.is_empty());
+
+        // 1-step Undo restores the explicit overrides.
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let v = s.active().unwrap().doc.layer(vid_id).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.overrides.at(0).and_then(|o| o.fx_enabled), Some(true));
+        assert_eq!(v.overrides.at(1).and_then(|o| o.fx_enabled), Some(true));
+        assert_eq!(v.overrides.at(2).and_then(|o| o.fx_enabled), Some(true));
+    }
+
+    #[test]
+    fn anim_fx_commands_reject_hostile_params_and_locked_layers() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 6, "fps": 24.0 })).unwrap();
+        let bg_id = active_layer_id(&s);
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let vid_id = active_layer_id(&s);
+
+        let rev0 = s.active().unwrap().revision;
+        for (cmd, params) in [
+            ("animation.fx.set", json!({})),
+            ("animation.fx.set", json!({ "wave": {} })),
+            ("animation.fx.set", json!(42)),
+            ("animation.fx.set", json!({ "wave": { "amplitudePx": -1.0 } })),
+            ("animation.fx.set", json!({ "wave": { "amplitudePx": f32::NAN } })),
+            ("animation.fx.set", json!({ "wave": { "amplitudePx": f32::INFINITY } })),
+            ("animation.fx.set", json!({ "wave": { "amplitudePx": "NaN" } })),
+            ("animation.fx.set", json!({ "wave": { "amplitudePx": 1e308 } })),
+            ("animation.fx.set", json!({ "wave": { "anchorMode": "diagonal" } })),
+            ("animation.fx.set", json!({ "lightRays": { "intensity": 3.5 } })),
+            ("animation.fx.set", json!({ "lightRays": { "samples": 2 } })),
+            ("animation.fx.set", json!({ "water": { "waveFrequency": 0.5 } })),
+            ("animation.fx.clear", json!({ "effect": "smoke" })),
+            ("animation.fx.applyPreset", json!({ "preset": "tornado" })),
+            ("animation.fx.mask.paint", json!({ "points": [] })),
+            ("animation.fx.mask.paint", json!({ "points": [[2_000_000.0, 0.0]] })),
+            ("animation.fx.mask.paint", json!({ "points": [[10.0, 10.0]], "radius": 0.5 })),
+            ("animation.fx.mask.paint", json!({ "points": [[10.0, 10.0]], "mode": "erase" })),
+            ("animation.fx.mask.edit", json!({})),
+            ("animation.fx.mask.edit", json!({ "op": "blurAll" })),
+            ("animation.fx.mask.edit", json!({ "op": "fromSelection" })),
+            ("animation.fx.frame.setEnabled", json!({ "layer": bg_id.0, "frame": 0, "enabled": false })),
+            ("animation.fx.frame.setEnabled", json!({ "layer": vid_id.0, "frame": 999, "enabled": false })),
+        ] {
+            assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} should reject {params}");
+        }
+        assert_eq!(s.active().unwrap().revision, rev0, "rejected calls must not mutate document");
+
+        // Lock pixels on the video layer: all mutating Anim FX commands (including off-canvas mask.paint) must fail.
+        s.execute("layer.setProps", json!({ "layer": vid_id.0, "locks": { "pixels": true } })).unwrap();
+        let rev_locked = s.active().unwrap().revision;
+        for (cmd, params) in [
+            ("animation.fx.set", json!({ "layer": vid_id.0, "wave": { "enabled": true } })),
+            ("animation.fx.applyPreset", json!({ "layer": vid_id.0, "preset": "gentleBreeze" })),
+            ("animation.fx.clear", json!({ "layer": vid_id.0 })),
+            ("animation.fx.mask.paint", json!({ "layer": vid_id.0, "points": [[-500.0, -500.0]], "radius": 8.0 })),
+            ("animation.fx.mask.edit", json!({ "layer": vid_id.0, "op": "pinAll" })),
+            ("animation.fx.frame.setEnabled", json!({ "layer": vid_id.0, "frame": 0, "enabled": false })),
+        ] {
+            assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} should reject locked layer");
+        }
+        assert_eq!(s.active().unwrap().revision, rev_locked);
+    }
+}
