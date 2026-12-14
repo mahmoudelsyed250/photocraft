@@ -571,6 +571,10 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             app.ui.dock.collapsed.retain(|g| *g != crate::dock::Group::Properties);
             continue;
         }
+        if id == "ui.openAnimFx" {
+            app.ui.timeline.pending_open_anim_fx = true;
+            continue;
+        }
         if p.is_null() || id == "layer.newFillLayer.solidColor" || id == photocraft_engine::pattern_fill_cmds::CREATE {
             // Context-menu items and the Layers footer's Solid Color… and Pattern… actions behave
             // like their menu-bar twins: a new Solid Color fill opens its picker, a new Pattern

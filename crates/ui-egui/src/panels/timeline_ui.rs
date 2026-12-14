@@ -886,6 +886,15 @@ pub struct TimelineUi {
     /// Live transient Anim FX Studio slider drag preview (without Undo spam).
     #[serde(default, skip)]
     pub(crate) anim_fx_live_preview: Option<crate::panels::anim_fx_studio::AnimFxLivePreview>,
+    /// Active on-canvas Anim FX Motion Pin Mask brush stroke.
+    #[serde(default, skip)]
+    pub(crate) anim_fx_pin_stroke: Option<crate::canvas::anim_fx_overlay::AnimFxPinStroke>,
+    /// Active on-canvas Anim FX gizmo drag (Light Rays origin or Water horizon).
+    #[serde(default, skip)]
+    pub(crate) anim_fx_gizmo_drag: Option<crate::canvas::anim_fx_overlay::AnimFxGizmoDrag>,
+    /// Deferred request to open Anim FX Studio panel outside DockArea rendering.
+    #[serde(default, skip)]
+    pub(crate) pending_open_anim_fx: bool,
     /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
     #[serde(default, skip)]
     pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
@@ -1103,6 +1112,9 @@ impl Default for TimelineUi {
             camera_depth_free_preview: None,
             multiplane_live_preview: None,
             anim_fx_live_preview: None,
+            anim_fx_pin_stroke: None,
+            anim_fx_gizmo_drag: None,
+            pending_open_anim_fx: false,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
             camera_preview_cache: crate::canvas::camera_overlay::CameraPreviewCachePool::default(),
@@ -1196,6 +1208,22 @@ impl TimelineUi {
             && doc.layer(anchor).is_none()
         {
             self.stack_layer_anchor = None;
+        }
+        if self.anim_fx_live_preview.as_ref().is_some_and(|p| p.doc_id != doc.id.0) {
+            self.anim_fx_live_preview = None;
+        }
+        if self.anim_fx_pin_stroke.as_ref().is_some_and(|s| s.doc_id != doc.id.0) {
+            self.anim_fx_pin_stroke = None;
+            self.anim_fx_ui.pin_brush_active = false;
+        }
+        if let Some(drag) = self.anim_fx_gizmo_drag {
+            let drag_doc = match drag {
+                crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::LightRaysOrigin { doc_id, .. }
+                | crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::WaterHorizon { doc_id, .. } => doc_id,
+            };
+            if drag_doc != doc.id.0 {
+                self.anim_fx_gizmo_drag = None;
+            }
         }
     }
 
@@ -1637,6 +1665,20 @@ pub(crate) fn paint_hidden_frame_badge(painter: &egui::Painter, t: &Tokens, rect
     if pad.width() >= 4.0 && pad.height() >= 4.0 {
         painter.line_segment([pad.left_bottom(), pad.right_top()], Stroke::new(1.2, t.text_dim));
         painter.circle_filled(pos2(rect.left() + 4.0, rect.top() + 4.0), 2.0, t.text_dim);
+    }
+}
+
+/// Paints a subtle bottom-left per-frame Anim FX override bar/dot inside a cell body.
+pub(crate) fn paint_fx_override_badge(painter: &egui::Painter, t: &Tokens, rect: Rect, fx_enabled: bool) {
+    let color = if fx_enabled { t.accent_text } else { t.warning };
+    if rect.width() >= 10.0 && rect.height() >= 8.0 {
+        let bar = Rect::from_min_max(
+            pos2(rect.left() + 2.0, (rect.bottom() - 4.0).max(rect.top() + 1.0)),
+            pos2((rect.left() + 7.0).min(rect.right() - 2.0), rect.bottom() - 1.5),
+        );
+        painter.rect_filled(bar, egui::CornerRadius::from(1.0), color);
+    } else if rect.width() >= 4.0 && rect.height() >= 4.0 {
+        painter.circle_filled(pos2(rect.left() + 2.5, rect.bottom() - 2.5), 1.5, color);
     }
 }
 
@@ -2968,6 +3010,7 @@ fn paint_empty_slot(
     p: f32,
     i: usize,
     hidden_override: bool,
+    fx_override: Option<bool>,
 ) {
     let slot_rect = Rect::from_min_size(pos2(strip_rect.left() + i as f32 * p, strip_rect.top()), vec2(p, CELL_H));
     let body_rect = Rect::from_min_size(pos2(slot_rect.left(), slot_rect.top() + SUBHEADER_H), vec2(p, CELL_H - SUBHEADER_H)).shrink2(vec2(1.0, 1.5));
@@ -2975,6 +3018,9 @@ fn paint_empty_slot(
     painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
     if hidden_override {
         paint_hidden_frame_badge(painter, t, body_rect);
+    }
+    if let Some(fx_on) = fx_override {
+        paint_fx_override_badge(painter, t, body_rect, fx_on);
     }
 }
 
@@ -3018,12 +3064,20 @@ fn paint_drawn_block(
 
     if let Some(vid) = video {
         for f in head..=tail {
-            if vid.overrides.at(f).and_then(|o| o.visible) == Some(false) {
+            let ov = vid.overrides.at(f);
+            let is_hidden = ov.and_then(|o| o.visible) == Some(false);
+            let fx_ov = ov.and_then(|o| o.fx_enabled);
+            if is_hidden || fx_ov.is_some() {
                 let slot_body = Rect::from_min_max(
                     pos2(strip_rect.left() + f as f32 * p + 1.0, body_rect.top()),
                     pos2(strip_rect.left() + (f + 1) as f32 * p - 1.0, body_rect.bottom()),
                 );
-                paint_hidden_frame_badge(painter, t, slot_body);
+                if is_hidden {
+                    paint_hidden_frame_badge(painter, t, slot_body);
+                }
+                if let Some(fx_on) = fx_ov {
+                    paint_fx_override_badge(painter, t, slot_body, fx_on);
+                }
             }
         }
     }
@@ -3161,8 +3215,10 @@ fn paint_strip_visuals(
         let cid = v.and_then(|video| video.cel_at(i)).unwrap_or(CelId::EMPTY);
         if cid.is_empty() {
             let sel = selected_frames.contains(&i);
-            let hidden = v.is_some_and(|video| video.overrides.at(i).and_then(|o| o.visible) == Some(false));
-            paint_empty_slot(painter, t, strip_rect, p, i, hidden);
+            let ov = v.and_then(|video| video.overrides.at(i));
+            let hidden = ov.and_then(|o| o.visible) == Some(false);
+            let fx_ov = ov.and_then(|o| o.fx_enabled);
+            paint_empty_slot(painter, t, strip_rect, p, i, hidden, fx_ov);
             if sel {
                 visual_sel.insert(i);
             }
@@ -3531,6 +3587,7 @@ pub(crate) fn show_cell_context_menu(
     r_from: usize,
     r_to: usize,
     link_tracks: bool,
+    has_anim_fx: bool,
     out: &mut StripActions,
 ) {
     resp.context_menu(|ui| {
@@ -3563,6 +3620,11 @@ pub(crate) fn show_cell_context_menu(
         if ui.button(tl!("Hide / Unhide Selected Frame(s)")).clicked() {
             out.stop = true;
             out.actions.push(("animation.frame.toggleVisible", json!({ "targets": targets_json })));
+            ui.close();
+        }
+        if has_anim_fx && ui.button(tl!("Toggle Anim FX on Selected Frame(s)")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.fx.frame.setEnabled", json!({ "targets": targets_json })));
             ui.close();
         }
         if let Some((merge_layers, merge_frames)) = &multi_layer_merge
@@ -3691,6 +3753,11 @@ fn interact_strip_zoomed_out(
     if v.is_some() {
         let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
         let ctx_at = context_frame.unwrap_or(at);
+        let has_anim_fx = app
+            .session
+            .active()
+            .and_then(|s| s.doc.layer(layer_id))
+            .is_some_and(|l| l.anim_fx.is_some());
         show_cell_context_menu(
             &resp,
             len,
@@ -3704,6 +3771,7 @@ fn interact_strip_zoomed_out(
             row_sel.first().copied().unwrap_or(ctx_at),
             row_sel.last().copied().unwrap_or(ctx_at),
             app.ui.timeline.link_tracks,
+            has_anim_fx,
             out,
         );
     }
@@ -3813,6 +3881,9 @@ fn interact_strip_cells(
 
         if v.is_some() {
             let ctx_at = context_frame.unwrap_or(at);
+            let has_anim_fx = doc_opt
+                .and_then(|doc| doc.layer(layer_id))
+                .is_some_and(|l| l.anim_fx.is_some());
             show_cell_context_menu(
                 &resp,
                 len,
@@ -3826,6 +3897,7 @@ fn interact_strip_cells(
                 range_from.unwrap_or(ctx_at),
                 range_to.unwrap_or(ctx_at),
                 link_tracks,
+                has_anim_fx,
                 out,
             );
         }
@@ -6095,6 +6167,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.multiplane_live_preview = None;
         app.ui.timeline.anim_fx_live_preview = None;
+        app.ui.timeline.anim_fx_pin_stroke = None;
+        app.ui.timeline.anim_fx_gizmo_drag = None;
+        app.ui.timeline.anim_fx_ui.pin_brush_active = false;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6191,14 +6266,13 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     }
 }
 
-pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
+fn clear_camera_only_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_view_active = false;
     tl_ui.camera_edit_on_canvas = false;
     tl_ui.camera_drag = None;
     tl_ui.camera_free_preview = None;
     tl_ui.camera_depth_free_preview = None;
     tl_ui.multiplane_live_preview = None;
-    tl_ui.anim_fx_live_preview = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6207,13 +6281,24 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_pip_rect = None;
 }
 
+pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
+    clear_camera_only_modes(tl_ui);
+    tl_ui.anim_fx_live_preview = None;
+    tl_ui.anim_fx_pin_stroke = None;
+    tl_ui.anim_fx_gizmo_drag = None;
+    tl_ui.anim_fx_ui.pin_brush_active = false;
+}
+
 fn sync_camera_modes_with_doc(app: &mut PhotocraftApp, doc_opt: Option<&Document>) {
-    match doc_opt.and_then(crate::canvas::camera_overlay::active_camera_for_edit) {
+    match doc_opt {
         None => clear_camera_interaction_modes(&mut app.ui.timeline),
-        Some(cam) if !cam.enabled => {
-            app.ui.timeline.camera_view_active = false;
-        }
-        Some(_) => {}
+        Some(doc) => match crate::canvas::camera_overlay::active_camera_for_edit(doc) {
+            None => clear_camera_only_modes(&mut app.ui.timeline),
+            Some(cam) if !cam.enabled => {
+                app.ui.timeline.camera_view_active = false;
+            }
+            Some(_) => {}
+        },
     }
 }
 
@@ -6252,7 +6337,7 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
     }
     if matches!(
         cmd,
-        "animation.fx.set" | "animation.fx.clear" | "animation.fx.applyPreset" | "animation.fx.mask.edit"
+        "animation.fx.set" | "animation.fx.clear" | "animation.fx.applyPreset" | "animation.fx.mask.edit" | "animation.fx.mask.paint"
     ) {
         app.ui.timeline.anim_fx_live_preview = None;
         return;
@@ -6598,6 +6683,9 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_depth_free_preview = None;
     tl_ui.multiplane_live_preview = None;
     tl_ui.anim_fx_live_preview = None;
+    tl_ui.anim_fx_pin_stroke = None;
+    tl_ui.anim_fx_gizmo_drag = None;
+    tl_ui.anim_fx_ui.pin_brush_active = false;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6665,6 +6753,9 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.multiplane_ui.overhead_drag_layer.is_some()
         || tl_ui.multiplane_ui.overhead_drag_cam.is_some()
         || tl_ui.anim_fx_live_preview.is_some()
+        || tl_ui.anim_fx_pin_stroke.is_some()
+        || tl_ui.anim_fx_gizmo_drag.is_some()
+        || tl_ui.anim_fx_ui.pin_brush_active
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
         || tl_ui.popover_frame.is_some()
@@ -6687,7 +6778,14 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
     if has_preset_preview {
         crate::panels::timeline_camera_presets::clear_preset_preview_state(&mut app.ui.timeline);
     } else if has_drag {
-        if app.ui.timeline.camera_drag_to_frame {
+        if app.ui.timeline.anim_fx_pin_stroke.is_some() || app.ui.timeline.anim_fx_gizmo_drag.is_some() {
+            app.ui.timeline.anim_fx_pin_stroke = None;
+            app.ui.timeline.anim_fx_gizmo_drag = None;
+            app.ui.timeline.anim_fx_live_preview = None;
+        } else if app.ui.timeline.anim_fx_ui.pin_brush_active {
+            app.ui.timeline.anim_fx_ui.pin_brush_active = false;
+            app.ui.timeline.anim_fx_live_preview = None;
+        } else if app.ui.timeline.camera_drag_to_frame {
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
         } else {
@@ -7273,9 +7371,29 @@ fn render_delete_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, t: 
     }
 }
 
+fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
+    if app.ui.timeline.pending_open_anim_fx {
+        app.ui.timeline.pending_open_anim_fx = false;
+        let _ = crate::panel_docking::command(app, "window.panel.animFx", &json!({ "show": true }));
+    }
+    if app.ui.timeline.anim_fx_live_preview.is_some()
+        && app.ui.timeline.anim_fx_gizmo_drag.is_none()
+        && !crate::panel_docking::is_visible(app, "window.panel.animFx")
+    {
+        app.ui.timeline.anim_fx_live_preview = None;
+    }
+    if app.ui.timeline.anim_fx_ui.pin_brush_active
+        && crate::canvas::anim_fx_overlay::anim_fx_pin_brush_ready(app).is_none()
+    {
+        app.ui.timeline.anim_fx_ui.pin_brush_active = false;
+        app.ui.timeline.anim_fx_pin_stroke = None;
+    }
+}
+
 /// Render the floating Timeline window (when not docked bottom), Scene Settings, Studio windows, and playback tick.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     flush_pending_panel_cmds(app, ctx);
+    sync_anim_fx_window_state(app);
     if app.ui.docking.is_some() {
         app.ui.timeline.open = crate::panel_docking::checked(app, "window.panel.timeline").unwrap_or(false);
     }
@@ -7319,7 +7437,13 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     audio_studio_window(app, ctx);
     update_timeline_focus_on_press(app, ctx, any_studio_open);
 
-    if any_studio_open || app.ui.timeline.pending_audio_drop.is_some() || app.ui.timeline.marker_editor.is_some() {
+    if any_studio_open
+        || app.ui.timeline.pending_audio_drop.is_some()
+        || app.ui.timeline.marker_editor.is_some()
+        || app.ui.timeline.anim_fx_ui.pin_brush_active
+        || app.ui.timeline.anim_fx_pin_stroke.is_some()
+        || app.ui.timeline.anim_fx_gizmo_drag.is_some()
+    {
         pending_audio_drop_window(app, ctx);
         let mut marker_out = crate::panels::timeline_audio::AudioMenuResult::default();
         crate::panels::timeline_audio::marker_editor_window(ctx, &t, &mut app.ui.timeline.marker_editor, &mut marker_out);

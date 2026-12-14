@@ -23,7 +23,8 @@ use crate::theme::Tokens;
 use crate::timeline_ui::{
     CELL_H, ScrubDragState, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection,
     TimelineViewMode, clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill,
-    paint_coalesced_cel_blocks, paint_hidden_frame_badge, paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range,
+    paint_coalesced_cel_blocks, paint_fx_override_badge, paint_hidden_frame_badge, paint_move_ghosts, paint_selection_runs, playhead_color,
+    selection_multi_layer_range,
     selection_targets_value, shift_selection_frames, show_cell_context_menu, start_cell_drag, update_cell_drag,
 };
 
@@ -55,6 +56,7 @@ pub(crate) struct StackRowInfo {
     pub visible: bool,
     pub is_video: bool,
     pub is_group: bool,
+    pub has_anim_fx: bool,
     pub depth: usize,
     pub collapsed: bool,
     pub descendant_video_ids: Vec<LayerId>,
@@ -157,6 +159,7 @@ fn collect_tree_rows(
                 visible: layer.visible,
                 is_video: false,
                 is_group: true,
+                has_anim_fx: layer.anim_fx.is_some(),
                 depth,
                 collapsed,
                 descendant_video_ids: desc_videos,
@@ -175,6 +178,7 @@ fn collect_tree_rows(
                     visible: layer.visible,
                     is_video: false,
                     is_group: false,
+                    has_anim_fx: layer.anim_fx.is_some(),
                     depth,
                     collapsed: false,
                     descendant_video_ids: Vec::new(),
@@ -193,6 +197,7 @@ fn collect_tree_rows(
                 visible: layer.visible,
                 is_video: true,
                 is_group: false,
+                has_anim_fx: layer.anim_fx.is_some(),
                 depth,
                 collapsed: false,
                 descendant_video_ids: Vec::new(),
@@ -537,8 +542,12 @@ fn paint_stack_row_cells(
             let slot_rect = Rect::from_min_size(pos2(row_rect.left() + i as f32 * p, row_rect.top()), vec2(p, ROW_H)).shrink2(vec2(1.0, 2.0));
             painter.rect_filled(slot_rect, egui::CornerRadius::from(2.0), empty_slot_fill(t));
             painter.rect_stroke(slot_rect, egui::CornerRadius::from(2.0), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
-            if v.overrides.at(i).and_then(|o| o.visible) == Some(false) {
+            let ov = v.overrides.at(i);
+            if ov.and_then(|o| o.visible) == Some(false) {
                 paint_hidden_frame_badge(painter, t, slot_rect);
+            }
+            if let Some(fx_on) = ov.and_then(|o| o.fx_enabled) {
+                paint_fx_override_badge(painter, t, slot_rect, fx_on);
             }
             if row_sel.is_some_and(|s| s.contains(&i)) {
                 visual_sel.insert(i);
@@ -570,12 +579,20 @@ fn paint_stack_row_cells(
             painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), fill);
             painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, border_col), StrokeKind::Inside);
             for f in head..=tail {
-                if v.overrides.at(f).and_then(|o| o.visible) == Some(false) {
+                let ov = v.overrides.at(f);
+                let is_hidden = ov.and_then(|o| o.visible) == Some(false);
+                let fx_ov = ov.and_then(|o| o.fx_enabled);
+                if is_hidden || fx_ov.is_some() {
                     let slot_rect = Rect::from_min_max(
                         pos2(row_rect.left() + f as f32 * p + 1.0, body_rect.top()),
                         pos2(row_rect.left() + (f + 1) as f32 * p - 1.0, body_rect.bottom()),
                     );
-                    paint_hidden_frame_badge(painter, t, slot_rect);
+                    if is_hidden {
+                        paint_hidden_frame_badge(painter, t, slot_rect);
+                    }
+                    if let Some(fx_on) = fx_ov {
+                        paint_fx_override_badge(painter, t, slot_rect, fx_on);
+                    }
                 }
             }
 
@@ -1594,6 +1611,7 @@ fn interact_stack_row_zoomed_out(
             row_sel.first().copied().unwrap_or(ctx_at),
             row_sel.last().copied().unwrap_or(ctx_at),
             link_tracks,
+            row.has_anim_fx,
             out,
         );
     }
@@ -1707,6 +1725,7 @@ fn interact_stack_row(
                 range_from.unwrap_or(ctx_at),
                 range_to.unwrap_or(ctx_at),
                 link_tracks,
+                row.has_anim_fx,
                 out,
             );
         }
@@ -1875,6 +1894,7 @@ fn resolve_pinned_active_layer(doc: &Document, active_layer: Option<LayerId>) ->
         visible: pick.visible,
         is_video: true,
         is_group: false,
+        has_anim_fx: pick.anim_fx.is_some(),
         depth: 0,
         collapsed: false,
         descendant_video_ids: Vec::new(),

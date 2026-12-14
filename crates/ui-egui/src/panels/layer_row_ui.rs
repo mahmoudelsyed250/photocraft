@@ -41,6 +41,7 @@ pub enum Indicator {
     Link,
     IgnoreCamera,
     RefLayer,
+    AnimFx,
     AnimBadge,
     Blend,
 }
@@ -98,6 +99,11 @@ pub fn shows_ignore_camera_badge(l: &Layer, has_timeline: bool) -> bool {
     has_timeline && l.ignore_camera
 }
 
+/// Whether `l` shows the Anim FX clickable icon badge (only when at least one Anim FX effect is enabled).
+pub fn shows_anim_fx_badge(l: &Layer) -> bool {
+    l.anim_fx.as_deref().is_some_and(photocraft_doc::LayerAnimFx::has_any_effect)
+}
+
 /// Width the always-shown indicators of `l` take at the row's right (blend label excluded).
 pub fn reserved_width(l: &Layer) -> f32 {
     reserved_width_in(l, false)
@@ -134,6 +140,9 @@ pub fn reserved_width_with_ref(l: &Layer, has_timeline: bool, is_ref_layer: bool
         w += ICON_W + GAP;
     }
     if shows_ignore_camera_badge(l, has_timeline) {
+        w += ICON_W + GAP;
+    }
+    if shows_anim_fx_badge(l) {
         w += ICON_W + GAP;
     }
     if shows_anim_badge(l, has_timeline) {
@@ -189,6 +198,68 @@ pub fn indicators(
     indicators_with_ref(ui, painter, row, name_left, l, fx_open, has_timeline, false, actions)
 }
 
+fn paint_anim_fx_indicator(
+    ui: &egui::Ui,
+    t: &Tokens,
+    r: Rect,
+    l: &Layer,
+    actions: &mut Vec<(String, Value)>,
+) -> bool {
+    let color = if l.has_active_anim_fx() { t.accent } else { t.text_faint };
+    icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "wand-sparkles", 12.0, color);
+    let resp = ui.interact(r, ui.scope_id().with(("row-anim-fx", l.id.0)), Sense::click());
+    let clicked = resp.clicked();
+    if clicked {
+        actions.push(("layer.select".into(), json!({"layer": l.id.0, "mode": "replace"})));
+        actions.push(("ui.openAnimFx".into(), Value::Null));
+    }
+    let name = l.name.clone();
+    let resp = resp.on_hover_text(tl!("Anim FX — click to open Anim FX Studio"));
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Anim FX {name}")));
+    clicked
+}
+
+fn paint_anim_badge_indicator(
+    ui: &egui::Ui,
+    painter: &Painter,
+    t: &Tokens,
+    r: Rect,
+    l: &Layer,
+    actions: &mut Vec<(String, Value)>,
+) -> bool {
+    let is_anim = l.video.is_some();
+    let pill = Rect::from_center_size(r.center(), vec2(r.width(), 16.0));
+    let resp = ui.interact(pill, ui.scope_id().with(("row-anim-badge", l.id.0)), Sense::click());
+    let (fill, border, fg) = if is_anim {
+        if resp.hovered() {
+            (t.accent, t.accent, t.primary_text)
+        } else {
+            (t.accent_soft, t.accent_border, t.accent_text)
+        }
+    } else if resp.hovered() {
+        (t.hover, t.field_border, t.text)
+    } else {
+        (t.field, t.field_border, t.text_dim)
+    };
+    painter.rect_filled(pill, egui::CornerRadius::from(t.radius_sm), fill);
+    painter.rect_stroke(pill, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let text = if is_anim { "ANIM" } else { "STATIC" };
+    let g = painter.layout_no_wrap(text.into(), theme::semibold(9.0), fg);
+    painter.galley(pos2(pill.center().x - g.size().x / 2.0, pill.center().y - g.size().y / 2.0), g, fg);
+    let clicked = resp.clicked();
+    if clicked {
+        actions.push(("animation.layer.toggleKind".into(), json!({"layer": l.id.0})));
+    }
+    let tip = if is_anim {
+        tl!("Animation layer — click to convert or safely extract a static copy")
+    } else {
+        tl!("Static layer — click to convert to an animation layer at the current frame")
+    };
+    let resp = resp.on_hover_text(tip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{text} {}", l.name)));
+    clicked
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn indicators_with_ref(
     ui: &egui::Ui,
@@ -236,6 +307,9 @@ pub fn indicators_with_ref(
     if shows_ignore_camera_badge(l, has_timeline) {
         items.push((Indicator::IgnoreCamera, ICON_W));
     }
+    if shows_anim_fx_badge(l) {
+        items.push((Indicator::AnimFx, ICON_W));
+    }
     if shows_anim_badge(l, has_timeline) {
         items.push((Indicator::AnimBadge, ANIM_BADGE_W));
     }
@@ -265,37 +339,15 @@ pub fn indicators_with_ref(
                 ui.interact(r, ui.scope_id().with(("row-ref-layer", l.id.0)), Sense::hover())
                     .on_hover_text(tl!("Reference Layer for Smart Fill"));
             }
-            Indicator::AnimBadge => {
-                let is_anim = l.video.is_some();
-                let pill = Rect::from_center_size(r.center(), vec2(r.width(), 16.0));
-                let resp = ui.interact(pill, ui.scope_id().with(("row-anim-badge", l.id.0)), Sense::click());
-                let (fill, border, fg) = if is_anim {
-                    if resp.hovered() {
-                        (t.accent, t.accent, t.primary_text)
-                    } else {
-                        (t.accent_soft, t.accent_border, t.accent_text)
-                    }
-                } else if resp.hovered() {
-                    (t.hover, t.field_border, t.text)
-                } else {
-                    (t.field, t.field_border, t.text_dim)
-                };
-                painter.rect_filled(pill, egui::CornerRadius::from(t.radius_sm), fill);
-                painter.rect_stroke(pill, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, border), egui::StrokeKind::Inside);
-                let text = if is_anim { "ANIM" } else { "STATIC" };
-                let g = painter.layout_no_wrap(text.into(), theme::semibold(9.0), fg);
-                painter.galley(pos2(pill.center().x - g.size().x / 2.0, pill.center().y - g.size().y / 2.0), g, fg);
-                if resp.clicked() {
+            Indicator::AnimFx => {
+                if paint_anim_fx_indicator(ui, &t, r, l, actions) {
                     clicked = true;
-                    actions.push(("animation.layer.toggleKind".into(), json!({"layer": l.id.0})));
                 }
-                let tip = if is_anim {
-                    tl!("Animation layer — click to convert or safely extract a static copy")
-                } else {
-                    tl!("Static layer — click to convert to an animation layer at the current frame")
-                };
-                let resp = resp.on_hover_text(tip);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{text} {}", l.name)));
+            }
+            Indicator::AnimBadge => {
+                if paint_anim_badge_indicator(ui, painter, &t, r, l, actions) {
+                    clicked = true;
+                }
             }
             Indicator::Fx => {
                 if let Some(g) = fx_galley.clone() {
@@ -588,3 +640,36 @@ mod rename_tests;
 
 #[cfg(test)]
 mod edit_tests;
+
+#[cfg(test)]
+mod anim_fx_tests {
+    use super::*;
+
+    #[test]
+    fn anim_fx_layer_indicator_only_shown_when_layer_has_effects() {
+        let mut session = photocraft_engine::Session::new();
+        session.execute("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let st = session.active().expect("active doc");
+        let lid = st.active_layer.expect("active layer");
+        let mut layer = st.doc.layer(lid).expect("layer").clone();
+
+        let base_width = reserved_width_with_ref(&layer, false, false);
+        assert!(!shows_anim_fx_badge(&layer), "default layer without anim_fx must not show badge");
+
+        layer.anim_fx = Some(Box::new(photocraft_doc::LayerAnimFx::default()));
+        assert!(!shows_anim_fx_badge(&layer), "default LayerAnimFx with no enabled effects must not show badge");
+        assert!(
+            (reserved_width_with_ref(&layer, false, false) - base_width).abs() < 1e-4,
+            "reserved_width_with_ref must stay unchanged when no Anim FX effect is enabled"
+        );
+
+        let mut enabled_fx = photocraft_doc::LayerAnimFx::default();
+        enabled_fx.wave.enabled = true;
+        layer.anim_fx = Some(Box::new(enabled_fx));
+        assert!(shows_anim_fx_badge(&layer), "layer with enabled Anim FX effect must show badge");
+        assert!(
+            (reserved_width_with_ref(&layer, false, false) - (base_width + ICON_W + GAP)).abs() < 1e-4,
+            "reserved_width_with_ref must account for AnimFx icon width + gap when shown"
+        );
+    }
+}

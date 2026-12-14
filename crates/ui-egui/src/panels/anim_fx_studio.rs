@@ -39,12 +39,50 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn default_pin_radius() -> f32 {
+    32.0
+}
+
+fn default_pin_hardness() -> f32 {
+    0.5
+}
+
+fn default_pin_strength() -> f32 {
+    1.0
+}
+
+pub(crate) fn sanitize_pin_radius(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(1.0, 500.0) } else { default_pin_radius() }
+}
+
+pub(crate) fn sanitize_pin_hardness(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { default_pin_hardness() }
+}
+
+pub(crate) fn sanitize_pin_strength(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.01, 1.0) } else { default_pin_strength() }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnimFxUiState {
     pub reset_mask_on_preset: bool,
     #[serde(default = "default_true")]
     pub pin_selection_mode: bool,
+    #[serde(default, skip)]
+    pub pin_brush_active: bool,
+    #[serde(default = "default_true")]
+    pub pin_brush_mode_pin: bool,
+    #[serde(default = "default_pin_radius")]
+    pub pin_brush_radius: f32,
+    #[serde(default = "default_pin_hardness")]
+    pub pin_brush_hardness: f32,
+    #[serde(default = "default_pin_strength")]
+    pub pin_brush_strength: f32,
+    #[serde(default = "default_true")]
+    pub show_mask_overlay: bool,
+    #[serde(default = "default_true")]
+    pub show_canvas_gizmos: bool,
 }
 
 impl Default for AnimFxUiState {
@@ -52,7 +90,24 @@ impl Default for AnimFxUiState {
         Self {
             reset_mask_on_preset: false,
             pin_selection_mode: true,
+            pin_brush_active: false,
+            pin_brush_mode_pin: true,
+            pin_brush_radius: default_pin_radius(),
+            pin_brush_hardness: default_pin_hardness(),
+            pin_brush_strength: default_pin_strength(),
+            show_mask_overlay: true,
+            show_canvas_gizmos: true,
         }
+    }
+}
+
+impl AnimFxUiState {
+    pub(crate) fn sanitized_pin_brush(&self) -> (f32, f32, f32) {
+        (
+            sanitize_pin_radius(self.pin_brush_radius),
+            sanitize_pin_hardness(self.pin_brush_hardness),
+            sanitize_pin_strength(self.pin_brush_strength),
+        )
     }
 }
 
@@ -101,6 +156,13 @@ struct AnimFxSnapshot {
 struct AnimFxCollect {
     set_reset_mask_on_preset: Option<bool>,
     set_pin_selection_mode: Option<bool>,
+    set_pin_brush_active: Option<bool>,
+    set_pin_brush_mode_pin: Option<bool>,
+    set_pin_brush_radius: Option<f32>,
+    set_pin_brush_hardness: Option<f32>,
+    set_pin_brush_strength: Option<f32>,
+    set_show_mask_overlay: Option<bool>,
+    set_show_canvas_gizmos: Option<bool>,
     set_live_preview: Option<Option<AnimFxLivePreview>>,
     commands: Vec<(&'static str, Value)>,
 }
@@ -386,6 +448,35 @@ fn compact_pill_button(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool)
     ui.add(btn)
 }
 
+fn compact_icon_pill_button(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str, active: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(10.0),
+        if active { t.accent_text } else { t.text },
+    );
+    let desired = vec2((galley.size().x + 26.0).max(52.0), 20.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let enabled = ui.is_enabled();
+    let (fill, border, fg) = if !enabled {
+        (t.field, t.field_border, t.text_faint)
+    } else if active {
+        (t.accent_soft, t.accent, t.accent_text)
+    } else if resp.hovered() {
+        (t.hover, t.field_border, t.text)
+    } else {
+        (t.field, t.field_border, t.text)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
+    p.rect_stroke(rect, CornerRadius::from(t.radius_sm), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.center().y - 6.0), vec2(12.0, 12.0));
+    crate::icons::paint(ui, icon_rect, icon, 11.0, fg);
+    p.galley(egui::pos2(icon_rect.right() + 4.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    let accessible = label.to_owned();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.clone()));
+    resp
+}
+
 fn draw_presets_menu_button(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -482,6 +573,19 @@ fn draw_header_bar(
             }
             draw_presets_menu_button(ui, t, layer, state, out);
             draw_frame_fx_button(ui, t, snap, layer, out);
+            if crate::icons::button_with_icon_size(
+                ui,
+                "move",
+                20.0,
+                12.0,
+                state.show_canvas_gizmos,
+                tl!("Toggle Anim FX Canvas Gizmos"),
+            )
+            .on_hover_text(tl!("Toggle Anim FX canvas gizmos (Light Rays origin & Water horizon)"))
+            .clicked()
+            {
+                out.set_show_canvas_gizmos = Some(!state.show_canvas_gizmos);
+            }
             ui.add_enabled_ui(layer.has_fx, |ui| {
                 if crate::icons::button_with_icon_size(ui, "trash", 20.0, 12.0, false, tl!("Clear All Anim FX"))
                     .on_hover_text(tl!("Clear all Anim FX from this layer"))
@@ -664,6 +768,74 @@ fn draw_turbulence_section(
     });
 }
 
+fn draw_pin_brush_controls(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    locked: bool,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let (mut radius, mut hardness, mut strength) = state.sanitized_pin_brush();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.add_enabled_ui(!locked, |ui| {
+            if compact_icon_pill_button(ui, t, "brush", tl!("Pin Brush"), state.pin_brush_active)
+                .on_hover_text(tl!("Paint Motion Pin Mask directly on canvas (Alt flips Pin/Move, Esc exits)"))
+                .clicked()
+            {
+                out.set_pin_brush_active = Some(!state.pin_brush_active);
+            }
+            if compact_pill_button(ui, t, tl!("Pin"), state.pin_brush_mode_pin)
+                .on_hover_text(tl!("Pin pixels in place (0.0 motion)"))
+                .clicked()
+                && !state.pin_brush_mode_pin
+            {
+                out.set_pin_brush_mode_pin = Some(true);
+            }
+            if compact_pill_button(ui, t, tl!("Move"), !state.pin_brush_mode_pin)
+                .on_hover_text(tl!("Allow pixels to move (1.0 motion)"))
+                .clicked()
+                && state.pin_brush_mode_pin
+            {
+                out.set_pin_brush_mode_pin = Some(false);
+            }
+        });
+        let eye_icon = if state.show_mask_overlay { "eye" } else { "eye-off" };
+        if compact_icon_pill_button(ui, t, eye_icon, tl!("Show Mask"), state.show_mask_overlay)
+            .on_hover_text(tl!("Toggle translucent rubylith Motion Pin Mask overlay on canvas"))
+            .clicked()
+        {
+            out.set_show_mask_overlay = Some(!state.show_mask_overlay);
+        }
+    });
+    ui.add_enabled_ui(!locked, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(RichText::new(tl!("Size")).size(10.0).color(t.text_dim));
+            if ui
+                .add(egui::DragValue::new(&mut radius).speed(1.0).range(1.0..=500.0).fixed_decimals(0).suffix(" px"))
+                .changed()
+            {
+                out.set_pin_brush_radius = Some(sanitize_pin_radius(radius));
+            }
+            ui.label(RichText::new(tl!("Hardness")).size(10.0).color(t.text_dim));
+            if ui
+                .add(egui::DragValue::new(&mut hardness).speed(0.02).range(0.0..=1.0).fixed_decimals(2))
+                .changed()
+            {
+                out.set_pin_brush_hardness = Some(sanitize_pin_hardness(hardness));
+            }
+            ui.label(RichText::new(tl!("Strength")).size(10.0).color(t.text_dim));
+            if ui
+                .add(egui::DragValue::new(&mut strength).speed(0.02).range(0.01..=1.0).fixed_decimals(2))
+                .changed()
+            {
+                out.set_pin_brush_strength = Some(sanitize_pin_strength(strength));
+            }
+        });
+    });
+}
+
 fn draw_motion_mask_section(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -681,6 +853,8 @@ fn draw_motion_mask_section(
             let mask_enabled = layer.fx.motion_mask.as_ref().is_none_or(|m| m.enabled);
             let mask_invert = layer.fx.motion_mask.as_ref().is_some_and(|m| m.invert);
             let mask_feather = layer.fx.motion_mask.as_ref().map_or(0.0, |m| m.feather_px);
+            draw_pin_brush_controls(ui, t, layer.locked, state, out);
+            ui.add_space(2.0);
             ui.add_enabled_ui(!layer.locked, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
@@ -1135,6 +1309,7 @@ fn draw_water_tab(
 }
 
 fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: AnimFxCollect) {
+    let mut repaint = false;
     let ui_state = &mut app.ui.timeline.anim_fx_ui;
     if let Some(v) = collect.set_reset_mask_on_preset {
         ui_state.reset_mask_on_preset = v;
@@ -1142,8 +1317,48 @@ fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: 
     if let Some(v) = collect.set_pin_selection_mode {
         ui_state.pin_selection_mode = v;
     }
+    if let Some(v) = collect.set_pin_brush_active {
+        ui_state.pin_brush_active = v;
+        if v {
+            app.ui.timeline.anim_fx_gizmo_drag = None;
+        } else {
+            app.ui.timeline.anim_fx_pin_stroke = None;
+        }
+        repaint = true;
+    }
+    if let Some(v) = collect.set_pin_brush_mode_pin {
+        app.ui.timeline.anim_fx_ui.pin_brush_mode_pin = v;
+        repaint = true;
+    }
+    if let Some(v) = collect.set_pin_brush_radius {
+        app.ui.timeline.anim_fx_ui.pin_brush_radius = sanitize_pin_radius(v);
+        repaint = true;
+    }
+    if let Some(v) = collect.set_pin_brush_hardness {
+        app.ui.timeline.anim_fx_ui.pin_brush_hardness = sanitize_pin_hardness(v);
+    }
+    if let Some(v) = collect.set_pin_brush_strength {
+        app.ui.timeline.anim_fx_ui.pin_brush_strength = sanitize_pin_strength(v);
+    }
+    if let Some(v) = collect.set_show_mask_overlay {
+        app.ui.timeline.anim_fx_ui.show_mask_overlay = v;
+        repaint = true;
+    }
+    if let Some(v) = collect.set_show_canvas_gizmos {
+        app.ui.timeline.anim_fx_ui.show_canvas_gizmos = v;
+        if !v {
+            app.ui.timeline.anim_fx_gizmo_drag = None;
+        }
+        repaint = true;
+    }
+    if !collect.commands.is_empty() && collect.set_live_preview.is_none() {
+        app.ui.timeline.anim_fx_live_preview = None;
+    }
     if let Some(prev) = collect.set_live_preview {
         app.ui.timeline.anim_fx_live_preview = prev;
+        repaint = true;
+    }
+    if repaint {
         ctx.request_repaint();
     }
     for (cmd, params) in collect.commands {
@@ -1206,6 +1421,13 @@ mod tests {
         let def = AnimFxUiState::default();
         assert!(!def.reset_mask_on_preset);
         assert!(def.pin_selection_mode);
+        assert!(!def.pin_brush_active);
+        assert!(def.pin_brush_mode_pin);
+        assert!((def.pin_brush_radius - 32.0).abs() < 1e-4);
+        assert!((def.pin_brush_hardness - 0.5).abs() < 1e-4);
+        assert!((def.pin_brush_strength - 1.0).abs() < 1e-4);
+        assert!(def.show_mask_overlay);
+        assert!(def.show_canvas_gizmos);
 
         let from_empty: AnimFxUiState = serde_json::from_str("{}").expect("empty object defaults");
         assert_eq!(from_empty, def);
@@ -1213,10 +1435,19 @@ mod tests {
         let custom = AnimFxUiState {
             reset_mask_on_preset: true,
             pin_selection_mode: false,
+            pin_brush_active: true,
+            pin_brush_mode_pin: false,
+            pin_brush_radius: 64.0,
+            pin_brush_hardness: 0.25,
+            pin_brush_strength: 0.75,
+            show_mask_overlay: false,
+            show_canvas_gizmos: false,
         };
         let encoded = serde_json::to_string(&custom).expect("serialize");
         let restored: AnimFxUiState = serde_json::from_str(&encoded).expect("deserialize");
-        assert_eq!(restored, custom);
+        assert!(!restored.pin_brush_active, "transient pin_brush_active must not persist across launches");
+        let expected = AnimFxUiState { pin_brush_active: false, ..custom };
+        assert_eq!(restored, expected);
     }
 
     #[test]
