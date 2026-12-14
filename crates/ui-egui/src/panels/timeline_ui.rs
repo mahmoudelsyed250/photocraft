@@ -6660,7 +6660,10 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
         || crate::panel_docking::is_visible(app, "window.panel.cameraPresets")
         || crate::panel_docking::is_visible(app, "window.panel.multiplane")
-        || crate::panel_docking::is_visible(app, "window.panel.animFx");
+        || crate::panel_docking::is_visible(app, "window.panel.animFx")
+        || app.ui.timeline.anim_fx_ui.pin_brush_active
+        || app.ui.timeline.anim_fx_pin_stroke.is_some()
+        || app.ui.timeline.anim_fx_gizmo_drag.is_some();
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
         || app.drag.is_some()

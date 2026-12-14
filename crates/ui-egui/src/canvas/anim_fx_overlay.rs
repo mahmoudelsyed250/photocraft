@@ -19,6 +19,8 @@ use crate::theme::Tokens;
 
 const MAX_MASK_CACHE: usize = 4;
 const MAX_MASK_SIDE: usize = 1024;
+const BAND_OUT_ROWS: usize = 64;
+const MAX_BAND_READ_PIXELS: usize = 2_097_152;
 const MAX_PIN_STROKE_POINTS: usize = 4096;
 const LIGHT_RAYS_HIT_RADIUS: f32 = 14.0;
 const WATER_HORIZON_HIT_BAND: f32 = 12.0;
@@ -127,7 +129,14 @@ pub(crate) fn anim_fx_gizmos_visible(app: &PhotocraftApp) -> Option<(u64, LayerI
         .filter(|p| p.doc_id == st.doc.id.0 && p.layer_id == layer_id.0)
         .map(|p| p.fx.clone())
         .or_else(|| layer.anim_fx.as_deref().cloned())?;
-    if !fx.light_rays.enabled && !fx.water.enabled {
+    let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let effective_enabled = layer
+        .video
+        .as_ref()
+        .and_then(|v| v.overrides.at(frame.min(v.len().saturating_sub(1))))
+        .and_then(|o| o.fx_enabled)
+        .unwrap_or(fx.enabled);
+    if !effective_enabled || (!fx.light_rays.enabled && !fx.water.enabled) {
         return None;
     }
     Some((st.doc.id.0, layer_id, fx, [st.doc.size.width, st.doc.size.height]))
@@ -168,12 +177,68 @@ fn commit_pin_stroke(app: &mut PhotocraftApp, stroke: AnimFxPinStroke) {
     }
 }
 
+struct PinBrushStepOutcome {
+    committed: Vec<AnimFxPinStroke>,
+    changed: bool,
+}
+
+fn process_pin_brush_events(
+    active_stroke: &mut Option<AnimFxPinStroke>,
+    events: &[egui::Event],
+    canvas_rect: Rect,
+    xf: &ViewXform,
+    base_mode_pin: bool,
+    target: (u64, u64),
+) -> PinBrushStepOutcome {
+    let mut down = active_stroke.is_some();
+    let mut committed = Vec::new();
+    let mut changed = false;
+
+    for ev in events {
+        match ev {
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
+                if !down && canvas_rect.contains(*pos) =>
+            {
+                let d = xf.to_doc(*pos);
+                let mut stroke = AnimFxPinStroke {
+                    doc_id: target.0,
+                    layer_id: target.1,
+                    mode_pin: base_mode_pin ^ modifiers.alt,
+                    points: Vec::new(),
+                };
+                push_pin_stroke_point(&mut stroke.points, [d[0] as f32, d[1] as f32]);
+                *active_stroke = Some(stroke);
+                down = true;
+                changed = true;
+            }
+            egui::Event::PointerMoved(pos) if down => {
+                if let Some(stroke) = active_stroke.as_mut() {
+                    let d = xf.to_doc(*pos);
+                    push_pin_stroke_point(&mut stroke.points, [d[0] as f32, d[1] as f32]);
+                    changed = true;
+                }
+            }
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } if down => {
+                if let Some(mut stroke) = active_stroke.take() {
+                    let d = xf.to_doc(*pos);
+                    push_pin_stroke_point(&mut stroke.points, [d[0] as f32, d[1] as f32]);
+                    committed.push(stroke);
+                }
+                down = false;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    PinBrushStepOutcome { committed, changed }
+}
+
 fn handle_pin_brush_input(
     app: &mut PhotocraftApp,
     ctx: &egui::Context,
     response: &egui::Response,
     xf: &ViewXform,
-    mods: egui::Modifiers,
     doc_id: u64,
     layer_id: LayerId,
 ) -> bool {
@@ -186,50 +251,30 @@ fn handle_pin_brush_input(
     {
         app.ui.timeline.anim_fx_pin_stroke = None;
     }
-    let primary_down = ctx.input(|i| i.pointer.primary_down());
-    let active_on_canvas = primary_down
-        && (response.is_pointer_button_down_on()
-            || response.drag_started_by(PointerButton::Primary)
-            || response.dragged_by(PointerButton::Primary)
-            || app.ui.timeline.anim_fx_pin_stroke.is_some());
-    if active_on_canvas {
-        if app.ui.timeline.anim_fx_pin_stroke.is_none() {
-            let mode_pin = app.ui.timeline.anim_fx_ui.pin_brush_mode_pin ^ mods.alt;
-            app.ui.timeline.anim_fx_pin_stroke = Some(AnimFxPinStroke {
-                doc_id,
-                layer_id: layer_id.0,
-                mode_pin,
-                points: Vec::new(),
-            });
-        }
-        let moved: Vec<Pos2> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|ev| match ev {
-                    egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
-                    | egui::Event::PointerMoved(pos) => Some(*pos),
-                    _ => None,
-                })
-                .collect()
-        });
-        if let Some(stroke) = app.ui.timeline.anim_fx_pin_stroke.as_mut() {
-            if moved.is_empty() {
-                if let Some(p) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
-                    let d = xf.to_doc(p);
-                    push_pin_stroke_point(&mut stroke.points, [d[0] as f32, d[1] as f32]);
-                }
-            } else {
-                for p in moved {
-                    let d = xf.to_doc(p);
-                    push_pin_stroke_point(&mut stroke.points, [d[0] as f32, d[1] as f32]);
-                }
-            }
-        }
-        ctx.request_repaint();
-    } else if !primary_down
+    let base_mode_pin = app.ui.timeline.anim_fx_ui.pin_brush_mode_pin;
+    let outcome = ctx.input(|i| {
+        process_pin_brush_events(
+            &mut app.ui.timeline.anim_fx_pin_stroke,
+            &i.events,
+            response.rect,
+            xf,
+            base_mode_pin,
+            (doc_id, layer_id.0),
+        )
+    });
+    for stroke in outcome.committed {
+        commit_pin_stroke(app, stroke);
+    }
+    let down = app.ui.timeline.anim_fx_pin_stroke.is_some();
+    let mut repaint = outcome.changed || down;
+    if down
+        && !ctx.input(|i| i.pointer.primary_down())
         && let Some(stroke) = app.ui.timeline.anim_fx_pin_stroke.take()
     {
         commit_pin_stroke(app, stroke);
+        repaint = true;
+    }
+    if repaint {
         ctx.request_repaint();
     }
     true
@@ -397,10 +442,10 @@ pub(crate) fn handle_anim_fx_canvas_input(
     ctx: &egui::Context,
     response: &egui::Response,
     xf: &ViewXform,
-    mods: egui::Modifiers,
+    _mods: egui::Modifiers,
 ) -> bool {
     if let Some((doc_id, layer_id)) = anim_fx_pin_brush_ready(app) {
-        return handle_pin_brush_input(app, ctx, response, xf, mods, doc_id, layer_id);
+        return handle_pin_brush_input(app, ctx, response, xf, doc_id, layer_id);
     }
     if app.ui.timeline.anim_fx_pin_stroke.is_some() {
         app.ui.timeline.anim_fx_pin_stroke = None;
@@ -408,10 +453,148 @@ pub(crate) fn handle_anim_fx_canvas_input(
     handle_gizmo_drag_input(app, ctx, response, xf)
 }
 
+#[inline]
+fn mask_sample_to_color(raw: f32, invert: bool) -> Color32 {
+    let clamped = raw.clamp(0.0, 1.0);
+    let eff = if invert { 1.0 - clamped } else { clamped };
+    let alpha = ((1.0 - eff).clamp(0.0, 1.0) * 140.0).round() as u8;
+    if alpha == 0 {
+        Color32::TRANSPARENT
+    } else {
+        Color32::from_rgba_unmultiplied(235, 45, 55, alpha)
+    }
+}
+
+fn fill_mask_band_exact(
+    mask: &AnimFxMask,
+    pixels: &mut [Color32],
+    tw: usize,
+    ty_range: std::ops::Range<usize>,
+    doc_w_i32: i32,
+    ch: usize,
+) {
+    let y0 = ty_range.start as i32;
+    let y1 = (ty_range.end - 1) as i32;
+    let doc_band = photocraft_geom::Rect::new(0, y0, doc_w_i32, y1.saturating_add(1));
+    if !mask.surface.has_tiles_in(doc_band) {
+        return;
+    }
+    if let Ok(buf) = mask.surface.try_read_region(doc_band) {
+        let stride = tw * ch;
+        for (row_idx, ty) in ty_range.enumerate() {
+            let src_row = &buf[row_idx * stride..(row_idx + 1) * stride];
+            let out_row = &mut pixels[ty * tw..(ty + 1) * tw];
+            for (tx, dst) in out_row.iter_mut().enumerate() {
+                *dst = mask_sample_to_color(src_row[tx * ch], mask.invert);
+            }
+        }
+        return;
+    }
+    let sample_ch = ch.min(8);
+    let mut sample = [0.0f32; 8];
+    for ty in ty_range {
+        let y = ty as i32;
+        let out_row = &mut pixels[ty * tw..(ty + 1) * tw];
+        for (tx, dst) in out_row.iter_mut().enumerate() {
+            mask.surface.read_pixel(tx as i32, y, &mut sample[..sample_ch]);
+            *dst = mask_sample_to_color(sample[0], mask.invert);
+        }
+    }
+}
+
+struct MaskDownsampleCtx {
+    tw: usize,
+    doc_w_i32: i32,
+    max_x: i32,
+    max_y: i32,
+    sx_scale: f32,
+    sy_scale: f32,
+    ch: usize,
+}
+
+fn fill_mask_band_downsampled(
+    mask: &AnimFxMask,
+    pixels: &mut [Color32],
+    ty_range: std::ops::Range<usize>,
+    cfg: &MaskDownsampleCtx,
+) {
+    let y0 = (((ty_range.start as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
+    let y1 = ((((ty_range.end - 1) as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
+    let doc_band = photocraft_geom::Rect::new(0, y0, cfg.doc_w_i32, y1.saturating_add(1));
+    if !mask.surface.has_tiles_in(doc_band) {
+        return;
+    }
+    let band_pixels = (doc_band.width() as usize).saturating_mul(doc_band.height() as usize);
+    if band_pixels <= MAX_BAND_READ_PIXELS
+        && let Ok(buf) = mask.surface.try_read_region(doc_band)
+    {
+        let band_w = doc_band.width() as usize;
+        for ty in ty_range {
+            let y = (((ty as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
+            let row_base = (y - y0) as usize * band_w * cfg.ch;
+            let out_row = &mut pixels[ty * cfg.tw..(ty + 1) * cfg.tw];
+            for (tx, dst) in out_row.iter_mut().enumerate() {
+                let x = (((tx as f32 + 0.5) * cfg.sx_scale).floor() as i32).clamp(0, cfg.max_x) as usize;
+                *dst = mask_sample_to_color(buf[row_base + x * cfg.ch], mask.invert);
+            }
+        }
+        return;
+    }
+    fill_mask_band_downsampled_rows(mask, pixels, ty_range, cfg);
+}
+
+fn fill_mask_band_downsampled_rows(
+    mask: &AnimFxMask,
+    pixels: &mut [Color32],
+    ty_range: std::ops::Range<usize>,
+    cfg: &MaskDownsampleCtx,
+) {
+    let sample_ch = cfg.ch.min(8);
+    let mut sample = [0.0f32; 8];
+    for ty in ty_range {
+        let y = (((ty as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
+        let row_rect = photocraft_geom::Rect::new(0, y, cfg.doc_w_i32, y.saturating_add(1));
+        if !mask.surface.has_tiles_in(row_rect) {
+            continue;
+        }
+        let out_row = &mut pixels[ty * cfg.tw..(ty + 1) * cfg.tw];
+        if (row_rect.width() as usize) <= MAX_BAND_READ_PIXELS
+            && let Ok(row_buf) = mask.surface.try_read_region(row_rect)
+        {
+            for (tx, dst) in out_row.iter_mut().enumerate() {
+                let x = (((tx as f32 + 0.5) * cfg.sx_scale).floor() as i32).clamp(0, cfg.max_x) as usize;
+                *dst = mask_sample_to_color(row_buf[x * cfg.ch], mask.invert);
+            }
+        } else {
+            for (tx, dst) in out_row.iter_mut().enumerate() {
+                let x = (((tx as f32 + 0.5) * cfg.sx_scale).floor() as i32).clamp(0, cfg.max_x);
+                mask.surface.read_pixel(x, y, &mut sample[..sample_ch]);
+                *dst = mask_sample_to_color(sample[0], mask.invert);
+            }
+        }
+    }
+}
+
 fn build_mask_overlay_image(mask: &AnimFxMask, doc_w: u32, doc_h: u32) -> Option<egui::ColorImage> {
     if doc_w == 0 || doc_h == 0 {
         return None;
     }
+    let default_raw = mask.surface.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    let default_eff = if mask.invert { 1.0 - default_raw } else { default_raw };
+    let default_alpha = ((1.0 - default_eff).clamp(0.0, 1.0) * 140.0).round() as u8;
+    let default_col = if default_alpha == 0 {
+        Color32::TRANSPARENT
+    } else {
+        Color32::from_rgba_unmultiplied(235, 45, 55, default_alpha)
+    };
+    if mask.surface.tile_count() == 0 {
+        return if default_alpha == 0 {
+            None
+        } else {
+            Some(egui::ColorImage::new([1, 1], vec![default_col]))
+        };
+    }
+
     let max_dim = doc_w.max(doc_h) as f32;
     let (tw, th) = if max_dim > MAX_MASK_SIDE as f32 {
         let s = MAX_MASK_SIDE as f32 / max_dim;
@@ -422,27 +605,28 @@ fn build_mask_overlay_image(mask: &AnimFxMask, doc_w: u32, doc_h: u32) -> Option
     } else {
         (doc_w as usize, doc_h as usize)
     };
-    let fmt = mask.surface.format();
-    let ch = fmt.channels().clamp(1, 8);
-    let sx_scale = doc_w as f32 / tw as f32;
-    let sy_scale = doc_h as f32 / th as f32;
-    let max_x = i32::try_from(doc_w - 1).unwrap_or(i32::MAX);
-    let max_y = i32::try_from(doc_h - 1).unwrap_or(i32::MAX);
-    let mut pixels = Vec::with_capacity(tw.saturating_mul(th));
-    let mut sample = [0.0f32; 8];
-    for ty in 0..th {
-        let y = (((ty as f32 + 0.5) * sy_scale).floor() as i32).clamp(0, max_y);
-        for tx in 0..tw {
-            let x = (((tx as f32 + 0.5) * sx_scale).floor() as i32).clamp(0, max_x);
-            mask.surface.read_pixel(x, y, &mut sample[..ch]);
-            let raw = sample[0].clamp(0.0, 1.0);
-            let effective_weight = if mask.invert { 1.0 - raw } else { raw };
-            let alpha = ((1.0 - effective_weight).clamp(0.0, 1.0) * 140.0).round() as u8;
-            pixels.push(if alpha == 0 {
-                Color32::TRANSPARENT
-            } else {
-                Color32::from_rgba_unmultiplied(235, 45, 55, alpha)
-            });
+    let ch = mask.surface.format().channels().max(1);
+    let doc_w_i32 = i32::try_from(doc_w).unwrap_or(i32::MAX);
+    let mut pixels = vec![default_col; tw.saturating_mul(th)];
+
+    if tw == doc_w as usize && th == doc_h as usize {
+        for ty0 in (0..th).step_by(BAND_OUT_ROWS) {
+            let ty1 = (ty0 + BAND_OUT_ROWS).min(th);
+            fill_mask_band_exact(mask, &mut pixels, tw, ty0..ty1, doc_w_i32, ch);
+        }
+    } else {
+        let cfg = MaskDownsampleCtx {
+            tw,
+            doc_w_i32,
+            max_x: doc_w_i32.saturating_sub(1),
+            max_y: i32::try_from(doc_h).unwrap_or(i32::MAX).saturating_sub(1),
+            sx_scale: doc_w as f32 / tw as f32,
+            sy_scale: doc_h as f32 / th as f32,
+            ch,
+        };
+        for ty0 in (0..th).step_by(BAND_OUT_ROWS) {
+            let ty1 = (ty0 + BAND_OUT_ROWS).min(th);
+            fill_mask_band_downsampled(mask, &mut pixels, ty0..ty1, &cfg);
         }
     }
     Some(egui::ColorImage::new([tw, th], pixels))
@@ -551,7 +735,8 @@ fn paint_live_pin_stroke(app: &PhotocraftApp, painter: &egui::Painter, xf: &View
 }
 
 fn paint_pin_brush_banner(app: &PhotocraftApp, painter: &egui::Painter, rect: Rect, t: &Tokens) {
-    let text = if app.ui.timeline.anim_fx_ui.pin_brush_mode_pin {
+    let effective_pin = app.ui.timeline.anim_fx_ui.pin_brush_mode_pin ^ painter.ctx().input(|i| i.modifiers.alt);
+    let text = if effective_pin {
         tl!("ANIM FX PIN BRUSH (Pin | Alt: Move | Esc: Done)")
     } else {
         tl!("ANIM FX PIN BRUSH (Move | Alt: Pin | Esc: Done)")
@@ -559,7 +744,7 @@ fn paint_pin_brush_banner(app: &PhotocraftApp, painter: &egui::Painter, rect: Re
     let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(11.0), t.text);
     let pill_size = galley.size() + vec2(18.0, 10.0);
     let pill = Rect::from_center_size(pos2(rect.center().x, rect.top() + 18.0), pill_size);
-    let border_col = if app.ui.timeline.anim_fx_ui.pin_brush_mode_pin {
+    let border_col = if effective_pin {
         Color32::from_rgb(235, 70, 80)
     } else {
         Color32::from_rgb(65, 205, 115)
@@ -843,5 +1028,135 @@ mod tests {
         let inserted = cache.insert(key, Some(handle));
         assert_eq!(inserted, Some(expected_id));
         assert_eq!(cache.lookup(&key), Some(Some(expected_id)));
+    }
+
+    #[test]
+    fn pin_brush_ignores_pre_press_hover_moves_and_commits_single_frame_tap() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let (layer_id, undo_before) = {
+            let st = app.session.active().expect("active doc");
+            (st.active_layer.expect("active layer"), st.history.entries().len())
+        };
+        app.ui.timeline.anim_fx_ui.pin_brush_active = true;
+        app.ui.timeline.anim_fx_ui.pin_brush_mode_pin = true;
+        app.ui.timeline.anim_fx_ui.pin_brush_radius = 6.0;
+        app.ui.timeline.anim_fx_ui.pin_brush_hardness = 0.8;
+        app.ui.timeline.anim_fx_ui.pin_brush_strength = 1.0;
+
+        let xf = test_view_xform();
+        let far_point = xf.to_screen(56.0, 56.0);
+        let tap = xf.to_screen(12.0, 12.0);
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let raw = egui::RawInput {
+            screen_rect: Some(xf.rect),
+            events: vec![
+                egui::Event::PointerMoved(far_point),
+                egui::Event::PointerButton {
+                    pos: tap,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: tap,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut handled = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let response = ui.allocate_rect(xf.rect, egui::Sense::click_and_drag());
+            handled = handle_anim_fx_canvas_input(&mut app, &ctx, &response, &xf, egui::Modifiers::NONE);
+        });
+        out.textures_delta.clear();
+
+        assert!(handled, "Pin Brush must handle primary tap input");
+        assert!(app.ui.timeline.anim_fx_pin_stroke.is_none(), "single-frame tap must commit and clear stroke");
+        let st_after = app.session.active().expect("active doc");
+        assert_eq!(st_after.history.entries().len(), undo_before + 1, "single-frame tap must commit 1 Undo step");
+        let mask = st_after
+            .doc
+            .layer(layer_id)
+            .and_then(|l| l.anim_fx.as_deref())
+            .and_then(|fx| fx.motion_mask.as_ref())
+            .expect("motion mask must exist after tap");
+        let mut px = [1.0f32; 4];
+        let ch = mask.surface.format().channels().clamp(1, 4);
+        mask.surface.read_pixel(12, 12, &mut px[..ch]);
+        assert!(px[0] < 0.05, "tapped pixel must be pinned (< 0.05), got {}", px[0]);
+        mask.surface.read_pixel(56, 56, &mut px[..ch]);
+        assert!(px[0] > 0.95, "pre-press hover point must remain unpinned (> 0.95), got {}", px[0]);
+    }
+
+    #[test]
+    fn mask_overlay_fast_paths_uniform_sparse_masks() {
+        let full = AnimFxMask::full_motion();
+        assert_eq!(full.surface.tile_count(), 0);
+        assert!(!full.invert);
+        assert!(
+            build_mask_overlay_image(&full, 512, 512).is_none(),
+            "uniform full_motion mask must return None"
+        );
+
+        let pinned = AnimFxMask::pinned_all();
+        assert_eq!(pinned.surface.tile_count(), 0);
+        assert!(!pinned.invert);
+        let img = build_mask_overlay_image(&pinned, 512, 512).expect("uniform pinned_all mask must return 1x1 image");
+        assert_eq!(img.size, [1, 1], "uniform pinned_all fast path must emit a 1x1 rubylith image");
+        assert_eq!(img.pixels.len(), 1);
+        assert_eq!(img.pixels[0].a(), 140, "uniform pinned_all alpha must be 140");
+        assert_eq!(img.pixels[0], Color32::from_rgba_unmultiplied(235, 45, 55, 140));
+    }
+
+    #[test]
+    fn gizmos_hidden_when_master_fx_disabled_and_escape_exits_pin_brush_with_panels_closed() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 100, "height": 100 })).expect("new doc");
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({ "show": true }))
+            .expect("open Anim FX");
+        app.run(
+            "animation.fx.set",
+            json!({
+                "enabled": true,
+                "lightRays": { "enabled": true, "sourceX": 0.5, "sourceY": 0.2 },
+            }),
+        )
+        .expect("enable light rays");
+        assert!(anim_fx_gizmos_visible(&app).is_some(), "gizmos must show when master FX and Light Rays are enabled");
+
+        app.run("animation.fx.set", json!({ "enabled": false })).expect("disable master FX");
+        assert!(anim_fx_gizmos_visible(&app).is_none(), "gizmos must hide when master fx.enabled is false");
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({ "show": false }))
+            .expect("close Anim FX");
+        let _ = crate::panel_docking::command(&mut app, "window.panel.timeline", &json!({ "show": false }))
+            .expect("close Timeline");
+        app.ui.timeline.open = false;
+        assert!(!crate::panel_docking::is_visible(&app, "window.panel.animFx"));
+        assert!(!app.ui.timeline.open);
+
+        app.ui.timeline.anim_fx_ui.pin_brush_active = true;
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut escaped = false;
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![esc_event], ..Default::default() }, |_| {
+            escaped = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        });
+        out.textures_delta.clear();
+        assert!(escaped, "Escape must exit Pin Brush even when Anim FX and Timeline panels are closed");
+        assert!(!app.ui.timeline.anim_fx_ui.pin_brush_active);
     }
 }
