@@ -1467,7 +1467,7 @@ mod tests {
         use photocraft_doc::{Contour, Effect, Fill, FxCommon, Shadow};
 
         let mut doc = make_doc_with_timeline(64, 64, 48);
-        let shape = ShapeLayer {
+        let mut shape = ShapeLayer {
             path: Path::new(vec![Subpath::polygon(&[(24.0, 10.0), (40.0, 10.0), (40.0, 54.0), (24.0, 54.0)])]),
             fill: Some(Fill::Solid(Color::rgb(1.0, 0.0, 0.0))),
             stroke: Some(ShapeStroke {
@@ -1480,6 +1480,10 @@ mod tests {
             psd_raw: None,
             ..ShapeLayer::default()
         };
+        shape.cache = Some(
+            photocraft_vector::CompiledShape::new(&shape, photocraft_vector::DEFAULT_TOLERANCE, doc.bounds())
+                .render(doc.pixel_format(), doc.bounds()),
+        );
         let mut layer = Layer::new("StrokedWaveShape", LayerContent::Shape(shape));
         layer.effects.enabled = true;
         layer.effects.items.push(Effect::DropShadow(Shadow {
@@ -1525,6 +1529,133 @@ mod tests {
             shadow_diff_fps > 0.2,
             "drop shadow effect map must invalidate when timeline.fps changes, diff={shadow_diff_fps}"
         );
+    }
+
+    #[test]
+    fn filled_unstroked_shape_drop_shadow_moves_with_anim_fx() {
+        use photocraft_color::{BlendMode, Color};
+        use photocraft_doc::vector::{Path, ShapeLayer, Subpath};
+        use photocraft_doc::{Contour, Effect, Fill, FxCommon, Shadow};
+
+        let mut doc = make_doc_with_timeline(64, 64, 48);
+        let mut shape = ShapeLayer {
+            path: Path::new(vec![Subpath::polygon(&[(24.0, 10.0), (40.0, 10.0), (40.0, 54.0), (24.0, 54.0)])]),
+            fill: Some(Fill::Solid(Color::rgb(1.0, 0.0, 0.0))),
+            stroke: None,
+            live: None,
+            cache: None,
+            psd_raw: None,
+            ..ShapeLayer::default()
+        };
+        shape.cache = Some(
+            photocraft_vector::CompiledShape::new(&shape, photocraft_vector::DEFAULT_TOLERANCE, doc.bounds())
+                .render(doc.pixel_format(), doc.bounds()),
+        );
+        let mut layer = Layer::new("FilledWaveShape", LayerContent::Shape(shape));
+        layer.effects.enabled = true;
+        layer.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::rgb(0.0, 0.0, 1.0),
+            angle: 0.0,
+            use_global_light: false,
+            distance: 12.0,
+            spread: 0.0,
+            size: 0.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 1.0, phase_offset: 0.0, seamless_loop: true, loop_frames: 24, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 10.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        assert!(
+            crate::effect_outline(&doc.layers[0]).is_none(),
+            "filled shape with active Anim FX must bypass static effect_outline"
+        );
+
+        crate::purge_effect_cache();
+        let f0 = render_at_frame(&doc, doc.bounds(), 0);
+        let f6 = render_at_frame(&doc, doc.bounds(), 6);
+
+        let max_blue_f0 = f0.px.iter().map(|p| p[2]).fold(0.0f32, f32::max);
+        assert!(max_blue_f0 > 0.5, "drop shadow should render blue pixels at frame 0, max_blue={max_blue_f0}");
+
+        let shadow_diff = f0.px.iter().zip(&f6.px).map(|(a, b)| (a[2] - b[2]).abs()).fold(0.0f32, f32::max);
+        assert!(
+            shadow_diff > 0.2,
+            "filled unstroked shape drop shadow must move with Wave Anim FX across frames, diff={shadow_diff}"
+        );
+    }
+
+    #[test]
+    fn cmyk_doc_with_active_anim_fx_defers_to_rgb_compositor() {
+        use photocraft_color::{BlendMode, Color};
+        use photocraft_doc::{Contour, Effect, FxCommon, Shadow};
+
+        let mut doc = Document::new("cmyk-anim-fx", Size::new(32, 32), ColorMode::Cmyk, SampleType::U8);
+        let mut surf = Surface::new(PixelFormat::CMYKA8);
+        surf.fill_rect(Rect::new(8, 8, 24, 24), &[0.0, 0.8, 0.9, 0.1, 1.0]);
+        let layer = Layer::new("CmykWave", LayerContent::Raster(surf));
+        doc.layers.push(layer);
+
+        let wave_fx = LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 8.0,
+                wavelength_px: 24.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Plain CMYK layer: handled natively by cmyk::supports until Anim FX is active.
+        assert!(crate::cmyk::supports(&doc), "plain CMYK layer without Anim FX should use native ink path");
+        assert!(crate::cmyk::renders_inks(&doc), "plain CMYK layer without Anim FX should render inks");
+
+        doc.layers[0].anim_fx = Some(Box::new(wave_fx.clone()));
+        assert!(!crate::cmyk::supports(&doc), "plain CMYK layer with active Anim FX must defer to RGB compositor");
+        assert!(!crate::cmyk::renders_inks(&doc), "plain CMYK layer with active Anim FX must not render via CMYK inks");
+
+        // Styled CMYK layer with Drop Shadow: handled by cmyk::split::supports until Anim FX is active.
+        doc.layers[0].anim_fx = None;
+        doc.layers[0].effects.enabled = true;
+        doc.layers[0].effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::rgb(0.0, 0.0, 0.0),
+            angle: 0.0,
+            use_global_light: false,
+            distance: 6.0,
+            spread: 0.0,
+            size: 0.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        assert!(!crate::cmyk::supports(&doc), "styled CMYK layer should use split path rather than plain path");
+        assert!(crate::cmyk::split::supports(&doc), "styled CMYK layer without Anim FX should use cmyk::split");
+        assert!(crate::cmyk::renders_inks(&doc), "styled CMYK layer without Anim FX should render inks");
+
+        doc.layers[0].anim_fx = Some(Box::new(wave_fx));
+        assert!(!crate::cmyk::split::supports(&doc), "styled CMYK layer with active Anim FX must defer to RGB compositor");
+        assert!(!crate::cmyk::renders_inks(&doc), "styled CMYK layer with active Anim FX must not render via CMYK inks");
     }
 
     #[test]
