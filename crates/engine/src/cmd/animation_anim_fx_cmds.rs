@@ -1026,7 +1026,16 @@ fn fx_mask_paint(s: &mut Session, p: &Value) -> Result<Value> {
     let clipped: Vec<(f32, f32, Rect)> = {
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         ensure_fx_layer_unlocked(doc, id)?;
-        let bounds = doc.bounds();
+        let existing_tiles = doc
+            .layer(id)
+            .and_then(|l| l.anim_fx.as_deref())
+            .and_then(|fx| fx.motion_mask.as_ref())
+            .map_or(Rect::EMPTY, |m| m.surface.tile_bounds());
+        let bounds = if crate::brush_cmds::layer_non_identity_xform(doc, Some(id)).is_some() {
+            crate::brush_cmds::paintable_area_for_layer(doc, Some(id), doc.bounds(), existing_tiles)
+        } else {
+            doc.bounds()
+        };
         sample_stroke_dabs(&points, radius)
             .into_iter()
             .filter_map(|(cx, cy)| {
@@ -2070,5 +2079,31 @@ mod tests {
         assert_set_enabled_layer_scope(&mut s, anim_id);
         assert_set_enabled_all_layers_and_timing(&mut s, anim_id, group_static_id, locked_id);
         assert_set_enabled_hostile_params(&mut s);
+    }
+
+    #[test]
+    fn mask_paint_on_transformed_layer_accepts_negative_rest_pose_dabs() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 6, "fps": 12.0 })).unwrap();
+        let id = active_layer_id(&s);
+
+        // Untransformed off-canvas stroke must remain a 0-dab no-op.
+        let off = s
+            .execute("animation.fx.mask.paint", json!({ "layer": id.0, "points": [[-20.0, 32.0]], "radius": 8.0, "hardness": 1.0 }))
+            .unwrap();
+        assert_eq!(off["dabs"], 0, "untransformed off-canvas stroke must stay 0-dab no-op");
+
+        // Translate layer by PosX = +40 so rest-pose (-20, 32) maps to visible canvas (20, 32).
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 0, "channel": "posX", "value": 40.0, "interp": "hold" }))
+            .unwrap();
+        let painted = s
+            .execute(
+                "animation.fx.mask.paint",
+                json!({ "layer": id.0, "points": [[-20.0, 32.0]], "mode": "pin", "radius": 8.0, "hardness": 1.0, "strength": 1.0 }),
+            )
+            .unwrap();
+        assert!(painted["dabs"].as_u64().unwrap_or(0) > 0, "transformed layer must accept negative rest-pose dabs, got {painted}");
+        let val = mask_sample(&s, id, -20, 32);
+        assert!(val < 0.1, "rest-pose (-20, 32) must be pinned < 0.1, got {val}");
     }
 }

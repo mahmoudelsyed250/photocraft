@@ -45,8 +45,7 @@ struct MaskOverlayKey {
     layer_id: u64,
     surface_fp: u64,
     invert: bool,
-    width: u32,
-    height: u32,
+    rect: photocraft_geom::Rect,
 }
 
 struct MaskCacheEntry {
@@ -496,17 +495,39 @@ fn mask_sample_to_color(raw: f32, invert: bool) -> Color32 {
     }
 }
 
+fn mask_overlay_rect(doc: &Document, layer_id: LayerId, mask: &AnimFxMask) -> photocraft_geom::Rect {
+    let doc_rect = doc.bounds();
+    if doc_rect.is_empty() || mask.surface.tile_count() == 0 {
+        return doc_rect;
+    }
+    let tile_bounds = mask.surface.tile_bounds();
+    if tile_bounds.is_empty() {
+        return doc_rect;
+    }
+    let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
+    let extends_outside = tile_bounds.x0 < doc_rect.x0
+        || tile_bounds.y0 < doc_rect.y0
+        || tile_bounds.x1 > doc_rect.x1
+        || tile_bounds.y1 > doc_rect.y1;
+    if !affine_is_identity(&world) || extends_outside {
+        doc_rect.union(&tile_bounds).intersect(&doc_rect.inflate(8192))
+    } else {
+        doc_rect
+    }
+}
+
 fn fill_mask_band_exact(
     mask: &AnimFxMask,
     pixels: &mut [Color32],
     tw: usize,
     ty_range: std::ops::Range<usize>,
-    doc_w_i32: i32,
+    rect: photocraft_geom::Rect,
     ch: usize,
 ) {
-    let y0 = ty_range.start as i32;
-    let y1 = (ty_range.end - 1) as i32;
-    let doc_band = photocraft_geom::Rect::new(0, y0, doc_w_i32, y1.saturating_add(1));
+    let y0 = rect.y0.saturating_add(ty_range.start as i32);
+    let y1 = rect.y0.saturating_add(ty_range.end as i32);
+    let doc_band = photocraft_geom::Rect::new(rect.x0, y0, rect.x1, y1);
     if !mask.surface.has_tiles_in(doc_band) {
         return;
     }
@@ -524,10 +545,11 @@ fn fill_mask_band_exact(
     let sample_ch = ch.min(8);
     let mut sample = [0.0f32; 8];
     for ty in ty_range {
-        let y = ty as i32;
+        let y = rect.y0.saturating_add(ty as i32);
         let out_row = &mut pixels[ty * tw..(ty + 1) * tw];
         for (tx, dst) in out_row.iter_mut().enumerate() {
-            mask.surface.read_pixel(tx as i32, y, &mut sample[..sample_ch]);
+            let x = rect.x0.saturating_add(tx as i32);
+            mask.surface.read_pixel(x, y, &mut sample[..sample_ch]);
             *dst = mask_sample_to_color(sample[0], mask.invert);
         }
     }
@@ -535,12 +557,30 @@ fn fill_mask_band_exact(
 
 struct MaskDownsampleCtx {
     tw: usize,
-    doc_w_i32: i32,
+    rect: photocraft_geom::Rect,
     max_x: i32,
     max_y: i32,
     sx_scale: f32,
     sy_scale: f32,
     ch: usize,
+}
+
+impl MaskDownsampleCtx {
+    #[inline]
+    fn sample_x(&self, tx: usize) -> i32 {
+        self.rect
+            .x0
+            .saturating_add(((tx as f32 + 0.5) * self.sx_scale).floor() as i32)
+            .clamp(self.rect.x0, self.max_x)
+    }
+
+    #[inline]
+    fn sample_y(&self, ty: usize) -> i32 {
+        self.rect
+            .y0
+            .saturating_add(((ty as f32 + 0.5) * self.sy_scale).floor() as i32)
+            .clamp(self.rect.y0, self.max_y)
+    }
 }
 
 fn fill_mask_band_downsampled(
@@ -549,9 +589,9 @@ fn fill_mask_band_downsampled(
     ty_range: std::ops::Range<usize>,
     cfg: &MaskDownsampleCtx,
 ) {
-    let y0 = (((ty_range.start as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
-    let y1 = ((((ty_range.end - 1) as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
-    let doc_band = photocraft_geom::Rect::new(0, y0, cfg.doc_w_i32, y1.saturating_add(1));
+    let y0 = cfg.sample_y(ty_range.start);
+    let y1 = cfg.sample_y(ty_range.end - 1);
+    let doc_band = photocraft_geom::Rect::new(cfg.rect.x0, y0, cfg.rect.x1, y1.saturating_add(1));
     if !mask.surface.has_tiles_in(doc_band) {
         return;
     }
@@ -561,12 +601,12 @@ fn fill_mask_band_downsampled(
     {
         let band_w = doc_band.width() as usize;
         for ty in ty_range {
-            let y = (((ty as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
-            let row_base = (y - y0) as usize * band_w * cfg.ch;
+            let y = cfg.sample_y(ty);
+            let row_base = y.abs_diff(y0) as usize * band_w * cfg.ch;
             let out_row = &mut pixels[ty * cfg.tw..(ty + 1) * cfg.tw];
             for (tx, dst) in out_row.iter_mut().enumerate() {
-                let x = (((tx as f32 + 0.5) * cfg.sx_scale).floor() as i32).clamp(0, cfg.max_x) as usize;
-                *dst = mask_sample_to_color(buf[row_base + x * cfg.ch], mask.invert);
+                let col = cfg.sample_x(tx).abs_diff(cfg.rect.x0) as usize;
+                *dst = mask_sample_to_color(buf[row_base + col * cfg.ch], mask.invert);
             }
         }
         return;
@@ -583,8 +623,8 @@ fn fill_mask_band_downsampled_rows(
     let sample_ch = cfg.ch.min(8);
     let mut sample = [0.0f32; 8];
     for ty in ty_range {
-        let y = (((ty as f32 + 0.5) * cfg.sy_scale).floor() as i32).clamp(0, cfg.max_y);
-        let row_rect = photocraft_geom::Rect::new(0, y, cfg.doc_w_i32, y.saturating_add(1));
+        let y = cfg.sample_y(ty);
+        let row_rect = photocraft_geom::Rect::new(cfg.rect.x0, y, cfg.rect.x1, y.saturating_add(1));
         if !mask.surface.has_tiles_in(row_rect) {
             continue;
         }
@@ -593,12 +633,12 @@ fn fill_mask_band_downsampled_rows(
             && let Ok(row_buf) = mask.surface.try_read_region(row_rect)
         {
             for (tx, dst) in out_row.iter_mut().enumerate() {
-                let x = (((tx as f32 + 0.5) * cfg.sx_scale).floor() as i32).clamp(0, cfg.max_x) as usize;
-                *dst = mask_sample_to_color(row_buf[x * cfg.ch], mask.invert);
+                let col = cfg.sample_x(tx).abs_diff(cfg.rect.x0) as usize;
+                *dst = mask_sample_to_color(row_buf[col * cfg.ch], mask.invert);
             }
         } else {
             for (tx, dst) in out_row.iter_mut().enumerate() {
-                let x = (((tx as f32 + 0.5) * cfg.sx_scale).floor() as i32).clamp(0, cfg.max_x);
+                let x = cfg.sample_x(tx);
                 mask.surface.read_pixel(x, y, &mut sample[..sample_ch]);
                 *dst = mask_sample_to_color(sample[0], mask.invert);
             }
@@ -606,10 +646,11 @@ fn fill_mask_band_downsampled_rows(
     }
 }
 
-fn build_mask_overlay_image(mask: &AnimFxMask, doc_w: u32, doc_h: u32) -> Option<egui::ColorImage> {
-    if doc_w == 0 || doc_h == 0 {
+fn build_mask_overlay_image(mask: &AnimFxMask, rect: photocraft_geom::Rect) -> Option<egui::ColorImage> {
+    if rect.is_empty() {
         return None;
     }
+    let (rect_w, rect_h) = (rect.width(), rect.height());
     let default_raw = mask.surface.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
     let default_eff = if mask.invert { 1.0 - default_raw } else { default_raw };
     let default_alpha = ((1.0 - default_eff).clamp(0.0, 1.0) * 140.0).round() as u8;
@@ -626,33 +667,32 @@ fn build_mask_overlay_image(mask: &AnimFxMask, doc_w: u32, doc_h: u32) -> Option
         };
     }
 
-    let max_dim = doc_w.max(doc_h) as f32;
+    let max_dim = rect_w.max(rect_h) as f32;
     let (tw, th) = if max_dim > MAX_MASK_SIDE as f32 {
         let s = MAX_MASK_SIDE as f32 / max_dim;
         (
-            ((doc_w as f32 * s).round() as usize).clamp(1, MAX_MASK_SIDE),
-            ((doc_h as f32 * s).round() as usize).clamp(1, MAX_MASK_SIDE),
+            ((rect_w as f32 * s).round() as usize).clamp(1, MAX_MASK_SIDE),
+            ((rect_h as f32 * s).round() as usize).clamp(1, MAX_MASK_SIDE),
         )
     } else {
-        (doc_w as usize, doc_h as usize)
+        (rect_w as usize, rect_h as usize)
     };
     let ch = mask.surface.format().channels().max(1);
-    let doc_w_i32 = i32::try_from(doc_w).unwrap_or(i32::MAX);
     let mut pixels = vec![default_col; tw.saturating_mul(th)];
 
-    if tw == doc_w as usize && th == doc_h as usize {
+    if tw == rect_w as usize && th == rect_h as usize {
         for ty0 in (0..th).step_by(BAND_OUT_ROWS) {
             let ty1 = (ty0 + BAND_OUT_ROWS).min(th);
-            fill_mask_band_exact(mask, &mut pixels, tw, ty0..ty1, doc_w_i32, ch);
+            fill_mask_band_exact(mask, &mut pixels, tw, ty0..ty1, rect, ch);
         }
     } else {
         let cfg = MaskDownsampleCtx {
             tw,
-            doc_w_i32,
-            max_x: doc_w_i32.saturating_sub(1),
-            max_y: i32::try_from(doc_h).unwrap_or(i32::MAX).saturating_sub(1),
-            sx_scale: doc_w as f32 / tw as f32,
-            sy_scale: doc_h as f32 / th as f32,
+            rect,
+            max_x: rect.x1.saturating_sub(1),
+            max_y: rect.y1.saturating_sub(1),
+            sx_scale: rect_w as f32 / tw as f32,
+            sy_scale: rect_h as f32 / th as f32,
             ch,
         };
         for ty0 in (0..th).step_by(BAND_OUT_ROWS) {
@@ -663,13 +703,20 @@ fn build_mask_overlay_image(mask: &AnimFxMask, doc_w: u32, doc_h: u32) -> Option
     Some(egui::ColorImage::new([tw, th], pixels))
 }
 
-fn paint_mask_overlay_quad(painter: &egui::Painter, xf: &ViewXform, id: egui::TextureId, doc: &Document, layer_id: LayerId) {
+fn paint_mask_overlay_quad(
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    id: egui::TextureId,
+    doc: &Document,
+    layer_id: LayerId,
+    rect: photocraft_geom::Rect,
+) {
     let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
     let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
     if !affine_is_identity(&world) {
-        let (w, h) = (f64::from(doc.size.width), f64::from(doc.size.height));
+        let (x0, y0, x1, y1) = (f64::from(rect.x0), f64::from(rect.y0), f64::from(rect.x1), f64::from(rect.y1));
         let mut mesh = egui::Mesh::with_texture(id);
-        for (dx, dy, u, v) in [(0.0, 0.0, 0.0, 0.0), (w, 0.0, 1.0, 0.0), (w, h, 1.0, 1.0), (0.0, h, 0.0, 1.0)] {
+        for (dx, dy, u, v) in [(x0, y0, 0.0, 0.0), (x1, y0, 1.0, 0.0), (x1, y1, 1.0, 1.0), (x0, y1, 0.0, 1.0)] {
             let p = world.apply(photocraft_geom::Point::new(dx, dy));
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: xf.to_screen(p.x as f32, p.y as f32),
@@ -685,8 +732,8 @@ fn paint_mask_overlay_quad(painter: &egui::Painter, xf: &ViewXform, id: egui::Te
             xf,
             id,
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            [0.0, 0.0],
-            [doc.size.width as f32, doc.size.height as f32],
+            [rect.x0 as f32, rect.y0 as f32],
+            [rect.width() as f32, rect.height() as f32],
             Color32::WHITE,
         );
     }
@@ -724,7 +771,8 @@ pub(crate) fn paint_anim_fx_mask_overlay(
     else {
         return;
     };
-    if doc.size.width == 0 || doc.size.height == 0 {
+    let rect = mask_overlay_rect(doc, layer.id, mask);
+    if rect.is_empty() {
         return;
     }
 
@@ -734,15 +782,14 @@ pub(crate) fn paint_anim_fx_mask_overlay(
         layer_id: layer.id.0,
         surface_fp: fp,
         invert: mask.invert,
-        width: doc.size.width,
-        height: doc.size.height,
+        rect,
     };
     let cache = mask_overlay_cache(ctx);
     let hit = cache.lock().unwrap_or_else(PoisonError::into_inner).lookup(&key);
     let tex_id = match hit {
         Some(v) => v,
         None => {
-            let handle = build_mask_overlay_image(mask, doc.size.width, doc.size.height).map(|img| {
+            let handle = build_mask_overlay_image(mask, rect).map(|img| {
                 ctx.load_texture(
                     format!("anim-fx-mask-{}-{}-{fp:x}", doc.id.0, layer.id.0),
                     img,
@@ -754,7 +801,7 @@ pub(crate) fn paint_anim_fx_mask_overlay(
     };
 
     if let Some(id) = tex_id {
-        paint_mask_overlay_quad(painter, xf, id, doc, layer.id);
+        paint_mask_overlay_quad(painter, xf, id, doc, layer.id, rect);
     }
 }
 
@@ -1059,12 +1106,13 @@ mod tests {
         mask.surface.try_write_region(pinned_region, &vec![0.0f32; 16 * 16 * ch]).expect("write pinned block");
 
         // Verify MAX_MASK_SIDE downsampling cap on large document dimensions.
-        let big_img = build_mask_overlay_image(&mask, 4096, 2048).expect("build downsampled overlay");
+        let big_img = build_mask_overlay_image(&mask, photocraft_geom::Rect::new(0, 0, 4096, 2048)).expect("build downsampled overlay");
         assert_eq!(big_img.size[0], MAX_MASK_SIDE);
         assert_eq!(big_img.size[1], MAX_MASK_SIDE / 2);
 
         // Verify rubylith alpha mapping: pinned (0.0) -> alpha 140, unpinned (1.0) -> alpha 0.
-        let img = build_mask_overlay_image(&mask, 64, 64).expect("build 64x64 overlay");
+        let rect_64 = photocraft_geom::Rect::new(0, 0, 64, 64);
+        let img = build_mask_overlay_image(&mask, rect_64).expect("build 64x64 overlay");
         let pinned_px = img.pixels[4 * 64 + 4];
         let unpinned_px = img.pixels[48 * 64 + 48];
         assert_eq!(pinned_px.a(), 140, "pinned weight 0.0 must map to translucent red alpha 140");
@@ -1073,7 +1121,7 @@ mod tests {
         // Verify cache lookup reuses the same TextureId for an unchanged fingerprint.
         let ctx = egui::Context::default();
         let fp = crate::surface_fingerprint(&mask.surface);
-        let key = MaskOverlayKey { doc_id: 1, layer_id: 2, surface_fp: fp, invert: false, width: 64, height: 64 };
+        let key = MaskOverlayKey { doc_id: 1, layer_id: 2, surface_fp: fp, invert: false, rect: rect_64 };
         let handle = ctx.load_texture("test-anim-fx-mask", img, egui::TextureOptions::LINEAR);
         let expected_id = handle.id();
         let mut cache = MaskOverlayCache::default();
@@ -1156,14 +1204,15 @@ mod tests {
         assert_eq!(full.surface.tile_count(), 0);
         assert!(!full.invert);
         assert!(
-            build_mask_overlay_image(&full, 512, 512).is_none(),
+            build_mask_overlay_image(&full, photocraft_geom::Rect::new(0, 0, 512, 512)).is_none(),
             "uniform full_motion mask must return None"
         );
 
         let pinned = AnimFxMask::pinned_all();
         assert_eq!(pinned.surface.tile_count(), 0);
         assert!(!pinned.invert);
-        let img = build_mask_overlay_image(&pinned, 512, 512).expect("uniform pinned_all mask must return 1x1 image");
+        let img = build_mask_overlay_image(&pinned, photocraft_geom::Rect::new(0, 0, 512, 512))
+            .expect("uniform pinned_all mask must return 1x1 image");
         assert_eq!(img.size, [1, 1], "uniform pinned_all fast path must emit a 1x1 rubylith image");
         assert_eq!(img.pixels.len(), 1);
         assert_eq!(img.pixels[0].a(), 140, "uniform pinned_all alpha must be 140");
@@ -1393,5 +1442,36 @@ mod tests {
         assert!(px[0] < 0.1, "inverse-transformed rest-pose ({rx}, {ry}) must be pinned (< 0.1), got {}", px[0]);
         mask.surface.read_pixel(42, 32, &mut px[..ch]);
         assert!(px[0] > 0.9, "raw canvas coordinate (42, 32) in rest-pose mask must remain unpinned (> 0.9), got {}", px[0]);
+    }
+
+    #[test]
+    fn mask_overlay_covers_negative_rest_pose_tiles_on_transformed_layer() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 6, "fps": 12.0 })).expect("timeline");
+        let layer_id = app.session.active().expect("active doc").active_layer.expect("active layer");
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 0, "channel": "posX", "value": 40.0, "interp": "hold" }))
+            .expect("posX");
+
+        let mut mask = AnimFxMask::full_motion();
+        let ch = mask.surface.format().channels();
+        let neg_region = photocraft_geom::Rect::new(-24, 8, 0, 24);
+        mask.surface
+            .try_write_region(neg_region, &vec![0.0f32; 24 * 16 * ch])
+            .expect("write negative rest-pose mask tiles");
+
+        let doc = &app.session.active().expect("active doc").doc;
+        let rect = mask_overlay_rect(doc, layer_id, &mask);
+        assert!(rect.x0 < 0, "mask_overlay_rect must extend to negative x0, got {rect:?}");
+        assert!(rect.contains(-12, 16), "mask_overlay_rect must include (-12, 16), got {rect:?}");
+
+        let img = build_mask_overlay_image(&mask, rect).expect("build overlay image for negative rest-pose tiles");
+        let tx = (-12i32).abs_diff(rect.x0) as usize;
+        let ty = 16i32.abs_diff(rect.y0) as usize;
+        let pinned_px = img.pixels[ty * img.size[0] + tx];
+        assert_eq!(pinned_px.a(), 140, "negative rest-pose pinned pixel (-12, 16) must map to rubylith alpha 140, got {pinned_px:?}");
+        let unpinned_tx = 32i32.abs_diff(rect.x0) as usize;
+        let unpinned_ty = 48i32.abs_diff(rect.y0) as usize;
+        assert_eq!(img.pixels[unpinned_ty * img.size[0] + unpinned_tx].a(), 0, "unpinned pixel must stay transparent");
     }
 }

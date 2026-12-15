@@ -90,31 +90,147 @@ pub(crate) fn check_coords(pts: &[StrokePoint], cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `(world, inverse)` when `id` carries a non-identity finite world transform at the
+/// current timeline frame; `None` for identity transforms, channel targets, or singular matrices.
+pub(crate) fn layer_non_identity_xform(
+    doc: &photocraft_doc::Document,
+    id: Option<photocraft_doc::LayerId>,
+) -> Option<(photocraft_geom::Affine, photocraft_geom::Affine)> {
+    let layer_id = id?;
+    let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
+    if !world.m.iter().all(|a| a.is_finite()) {
+        return None;
+    }
+    let is_identity = world
+        .m
+        .iter()
+        .zip(photocraft_geom::Affine::IDENTITY.m)
+        .all(|(&a, b)| (a - b).abs() <= 1e-5);
+    if is_identity {
+        return None;
+    }
+    world.inverse().map(|inv| (world, inv))
+}
+
 /// Where a stroke can change pixels: the canvas plus any pixels the layer already holds past its
 /// edge (a moved layer keeps them, #5067), expanded by the inverse-mapped canvas bounds when the
 /// target layer carries a non-identity [`photocraft_doc::LayerMotion`] world transform so strokes
 /// painted onto visible canvas positions whose rest-pose coordinates lie outside the canvas are
 /// never clipped.
-fn paintable_area_for_layer(doc: &photocraft_doc::Document, id: Option<photocraft_doc::LayerId>, canvas: Rect, tile_bounds: Rect) -> Rect {
+pub(crate) fn paintable_area_for_layer(doc: &photocraft_doc::Document, id: Option<photocraft_doc::LayerId>, canvas: Rect, tile_bounds: Rect) -> Rect {
     let mut area = canvas.union(&tile_bounds);
-    if let Some(layer_id) = id {
-        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-        let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
-        let is_identity = world
-            .m
-            .iter()
-            .zip(photocraft_geom::Affine::IDENTITY.m)
-            .all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-5);
-        if !is_identity
-            && let Some(inv) = world.inverse()
-        {
-            let mapped = photocraft_compose::transform_rect_bounds(canvas, &inv);
-            if !mapped.is_empty() {
-                area = area.union(&mapped.inflate(4));
-            }
+    if let Some((_, inv)) = layer_non_identity_xform(doc, id) {
+        let mapped = photocraft_compose::transform_rect_bounds(canvas, &inv);
+        if !mapped.is_empty() {
+            area = area.union(&mapped.inflate(4));
         }
     }
     area
+}
+
+const MAX_LAYER_SPACE_SELECTION_PIXELS: u64 = 4_194_304;
+const SELECTION_WARP_BAND_ROWS: i32 = 64;
+
+fn bilinear_sample_channel0(surf: &Surface, fx: f64, fy: f64) -> f32 {
+    if !fx.is_finite() || !fy.is_finite() {
+        return 0.0;
+    }
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let tx = (fx - x0) as f32;
+    let ty = (fy - y0) as f32;
+    let ix0 = x0.clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX - 1)) as i32;
+    let iy0 = y0.clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX - 1)) as i32;
+    let ix1 = ix0.saturating_add(1);
+    let iy1 = iy0.saturating_add(1);
+    let v00 = surf.sample_channel(ix0, iy0, 0);
+    let v10 = surf.sample_channel(ix1, iy0, 0);
+    let v01 = surf.sample_channel(ix0, iy1, 0);
+    let v11 = surf.sample_channel(ix1, iy1, 0);
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    (top + (bot - top) * ty).clamp(0.0, 1.0)
+}
+
+fn fill_selection_warp_band(
+    sel: &Surface,
+    world: &photocraft_geom::Affine,
+    band: Rect,
+    default_px: &[f32],
+    default_val: f32,
+    band_buf: &mut Vec<f32>,
+) -> bool {
+    let ch = default_px.len().max(1);
+    let w = band.width() as usize;
+    let h = band.height() as usize;
+    band_buf.clear();
+    band_buf.reserve(w.saturating_mul(h).saturating_mul(ch));
+    let mut any_diff = false;
+    for y in band.y0..band.y1 {
+        let py = f64::from(y) + 0.5;
+        for x in band.x0..band.x1 {
+            let wp = world.apply(photocraft_geom::Point::new(f64::from(x) + 0.5, py));
+            let v = bilinear_sample_channel0(sel, wp.x - 0.5, wp.y - 0.5);
+            if (v - default_val).abs() > 1e-6 {
+                any_diff = true;
+            }
+            band_buf.push(v);
+            for &extra in default_px.iter().skip(1) {
+                band_buf.push(extra);
+            }
+        }
+    }
+    any_diff
+}
+
+/// Evaluates `doc.selection` in the rest-pose pixel space of layer `id` when `id` has an active
+/// non-identity [`photocraft_doc::LayerMotion`] world transform. Returns `sel.cloned()` immediately
+/// when no selection or no non-identity transform is active.
+pub(crate) fn selection_in_layer_space(
+    doc: &photocraft_doc::Document,
+    id: Option<photocraft_doc::LayerId>,
+    sel: Option<&Surface>,
+    clip: Rect,
+) -> Option<Surface> {
+    let sel = sel?;
+    let Some((world, inv)) = layer_non_identity_xform(doc, id) else {
+        return Some(sel.clone());
+    };
+    let default_px = sel.default_pixel();
+    let default_val = default_px.first().copied().unwrap_or(0.0);
+    let mut out = Surface::with_default(sel.format(), &default_px);
+    let mut sample_rect = if default_val <= 0.0 {
+        photocraft_compose::transform_rect_bounds(sel.content_bounds(), &inv).inflate(2).intersect(&clip)
+    } else {
+        clip
+    };
+    if sample_rect.is_empty() {
+        return Some(out);
+    }
+    let fits = |r: Rect| u64::from(r.width()).saturating_mul(u64::from(r.height())) <= MAX_LAYER_SPACE_SELECTION_PIXELS;
+    if !fits(sample_rect) {
+        let fallback = doc.bounds().union(&photocraft_compose::transform_rect_bounds(doc.bounds(), &inv));
+        sample_rect = sample_rect.intersect(&fallback);
+        if !fits(sample_rect) {
+            return Some(sel.clone());
+        }
+    }
+    if sample_rect.is_empty() {
+        return Some(out);
+    }
+    let mut band_buf = Vec::new();
+    let mut y = sample_rect.y0;
+    while y < sample_rect.y1 {
+        let y1 = y.saturating_add(SELECTION_WARP_BAND_ROWS).min(sample_rect.y1);
+        let band = Rect::new(sample_rect.x0, y, sample_rect.x1, y1);
+        y = y1;
+        if fill_selection_warp_band(sel, &world, band, &default_px, default_val, &mut band_buf) {
+            let _ = out.try_write_region(band, &band_buf);
+        }
+    }
+    out.prune();
+    Some(out)
 }
 
 /// Deep-merge `patch` into `base` (objects merge key by key; anything else replaces).
@@ -316,12 +432,15 @@ fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushS
                 *surf = l.surface;
                 return Ok(l.bounds);
             }
-            let sel = doc.selection.clone();
             let table = crate::mode_cmds::paint_color_table(doc, p);
             let canvas = doc.bounds();
             let base_clip = paintable_area_for_layer(doc, id, canvas, Rect::EMPTY);
+            let clip = {
+                let (surf, _) = crate::channel_cmds::target_surface(doc, id, p)?;
+                base_clip.union(&surf.tile_bounds())
+            };
+            let sel = selection_in_layer_space(doc, id, doc.selection.as_ref(), clip);
             let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
-            let clip = base_clip.union(&surf.tile_bounds());
             let mut brush = brush;
             erase_locked(&mut brush, lock, bg);
             if auto_erase {
@@ -516,9 +635,12 @@ fn fill_region(s: &mut Session, p: &Value, label: &str, brush: BrushSettings, pt
     let cmyk = doc_cmyk_space(s);
     let dmg = photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || {
         s.edit(label, |doc, _| {
-            let sel = doc.selection.clone();
             let canvas = doc.bounds();
-            let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
+            let tile_bounds = {
+                let (surf, _) = crate::channel_cmds::target_surface(doc, id, p)?;
+                surf.tile_bounds()
+            };
+            let paintable = paintable_area_for_layer(doc, id, canvas, tile_bounds);
             // The polygon's whole-pixel bounds, grown by the feather's reach (3σ) so a soft edge
             // fades out instead of being clipped.
             let (mut bx0, mut by0, mut bx1, mut by1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -540,10 +662,12 @@ fn fill_region(s: &mut Session, p: &Value, label: &str, brush: BrushSettings, pt
                 ix(bx1.ceil()).saturating_add(pad),
                 ix(by1.ceil()).saturating_add(pad),
             )
-            .intersect(&canvas);
+            .intersect(&paintable);
             if bounds.is_empty() {
                 return Ok(Rect::new(0, 0, 0, 0));
             }
+            let sel = selection_in_layer_space(doc, id, doc.selection.as_ref(), bounds);
+            let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
             let (w, h) = (bounds.width() as usize, bounds.height() as usize);
             // The coverage, its feathered copy (and the blur's scratch), the selection read and
             // the mask are each a buffer over the whole region, which can be the whole canvas:
@@ -665,12 +789,15 @@ impl LiveStroke {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let base = (st.doc.id, st.revision);
         let mut doc = (*st.doc).clone();
-        let sel = doc.selection.clone();
         let table = crate::mode_cmds::paint_color_table(&doc, p);
         let canvas = doc.bounds();
         let base_clip = paintable_area_for_layer(&doc, layer, canvas, Rect::EMPTY);
+        let clip = {
+            let (surf, _) = crate::channel_cmds::target_surface(&mut doc, layer, p)?;
+            base_clip.union(&surf.tile_bounds())
+        };
+        let sel = selection_in_layer_space(&doc, layer, doc.selection.as_ref(), clip);
         let (surf, lock) = crate::channel_cmds::target_surface(&mut doc, layer, p)?;
-        let clip = base_clip.union(&surf.tile_bounds());
         let bg = crate::color_cmds::swatch_in_doc(s, s.tools.background);
         erase_locked(&mut brush, lock, bg);
         if pencil && flag(p, "autoErase", false) {
@@ -1548,5 +1675,51 @@ mod motion_paint_tests {
         let comp = photocraft_compose::render_at_frame(doc, doc.bounds(), 0);
         let vis_px = comp.get(20, 32);
         assert!(vis_px[0] > 0.9 && vis_px[3] > 0.9, "translated layer must composite onto visible canvas (20, 32), got {vis_px:?}");
+    }
+
+    #[test]
+    fn stroke_and_live_stroke_on_transformed_layer_respect_canvas_space_selection() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 64, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        let lid = s.active().unwrap().active_layer.unwrap();
+        s.execute("animation.motion.setKey", json!({"layer": lid.0, "frame": 0, "channel": "posX", "value": 32.0, "interp": "hold"}))
+            .unwrap();
+        // Select canvas rect [40..56, 16..32] -> corresponds to rest-pose [8..24, 16..32].
+        s.execute("select.rect", json!({"x": 40, "y": 16, "width": 16, "height": 16})).unwrap();
+
+        let p_in = json!({
+            "points": [[16.0, 24.0]],
+            "size": 8.0,
+            "hardness": 1.0,
+            "color": "#ff0000",
+            "brush": {"smoothing": {"enabled": false}}
+        });
+        let p_out = json!({
+            "points": [[-16.0, 24.0]],
+            "size": 8.0,
+            "hardness": 1.0,
+            "color": "#00ff00",
+            "brush": {"smoothing": {"enabled": false}}
+        });
+
+        // LiveStroke: inside selection paints, outside selection stays transparent.
+        let live_in = super::LiveStroke::begin(&s, &p_in).unwrap();
+        let comp_live_in = photocraft_compose::render_at_frame(&live_in.doc, live_in.doc.bounds(), 0);
+        assert!(comp_live_in.get(48, 24)[0] > 0.9 && comp_live_in.get(48, 24)[3] > 0.9, "LiveStroke inside selection must paint canvas (48, 24)");
+
+        let live_out = super::LiveStroke::begin(&s, &p_out).unwrap();
+        let comp_live_out = photocraft_compose::render_at_frame(&live_out.doc, live_out.doc.bounds(), 0);
+        assert!(comp_live_out.get(16, 24)[3] < 0.05, "LiveStroke outside selection must not paint canvas (16, 24)");
+
+        // Committed paint.stroke: inside paints, outside stays untouched.
+        s.execute("paint.stroke", p_in).unwrap();
+        s.execute("paint.stroke", p_out).unwrap();
+        let doc = &s.active().unwrap().doc;
+        let comp = photocraft_compose::render_at_frame(doc, doc.bounds(), 0);
+        let inside = comp.get(48, 24);
+        let outside = comp.get(16, 24);
+        assert!(inside[0] > 0.9 && inside[3] > 0.9, "committed stroke must paint inside canvas selection [40..56], got {inside:?}");
+        assert!(outside[3] < 0.05, "committed stroke must leave outside canvas [8..24] untouched, got {outside:?}");
     }
 }

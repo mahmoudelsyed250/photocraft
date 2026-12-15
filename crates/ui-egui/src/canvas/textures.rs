@@ -438,11 +438,52 @@ fn render_detail(
     Some(DetailTexture { texture, plan, out, revision: now.0, preview_key: now.1, rendered: true })
 }
 
+fn layer_in_active_anim_fx_chain(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>) -> bool {
+    if !doc.has_active_anim_fx() {
+        return false;
+    }
+    let Some(lid) = active_layer else {
+        return true;
+    };
+    let Some(path) = doc.path_of(lid) else {
+        return true;
+    };
+    if (1..=path.len()).any(|depth| doc.layer_at(&path[..depth]).is_some_and(photocraft_doc::Layer::has_active_anim_fx)) {
+        return true;
+    }
+    let Some((&idx, parent_path)) = path.split_last() else {
+        return false;
+    };
+    let siblings: &[photocraft_doc::Layer] = if parent_path.is_empty() {
+        &doc.layers
+    } else if let Some(children) = doc.layer_at(parent_path).and_then(photocraft_doc::Layer::children) {
+        children
+    } else {
+        return false;
+    };
+    let mut base = idx;
+    while base > 0 && siblings[base].clipped {
+        base -= 1;
+    }
+    let has_clipped_above = siblings.get(base + 1).is_some_and(|l| l.clipped);
+    if !siblings[idx].clipped && !has_clipped_above {
+        return false;
+    }
+    if siblings[base].has_active_anim_fx() {
+        return true;
+    }
+    siblings
+        .iter()
+        .skip(base + 1)
+        .take_while(|sib| sib.clipped)
+        .any(|sib| sib.visible && sib.has_active_anim_fx())
+}
+
 fn project_stroke_damage(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>, r: DRect) -> DRect {
     if r.is_empty() {
         return r;
     }
-    if doc.has_active_anim_fx() {
+    if layer_in_active_anim_fx_chain(doc, active_layer) {
         return doc.bounds();
     }
     if let Some(lid) = active_layer {
@@ -1080,5 +1121,37 @@ mod playback_proxy_tests {
             !super::super::playback_cache::is_frame_in_playback_cache(&app, committed, 1),
             "unrendered frame 1 with distinct override state must not report cached"
         );
+    }
+
+    #[test]
+    fn live_stroke_damage_stays_local_on_static_layer_when_other_layer_has_anim_fx() {
+        use photocraft_doc::{AnimFxWave, LayerAnimFx};
+        use std::sync::Arc;
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 256, "height": 256 })).expect("new doc");
+        app.run("layer.new.layer", serde_json::json!({ "name": "StaticPaint" })).expect("second layer");
+
+        let (fx_layer_id, plain_layer_id) = {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = Arc::make_mut(&mut st.doc);
+            let l0 = doc.layers[0].id;
+            let l1 = doc.layers[1].id;
+            doc.layers[0].anim_fx = Some(Box::new(LayerAnimFx {
+                enabled: true,
+                wave: AnimFxWave { enabled: true, ..Default::default() },
+                ..Default::default()
+            }));
+            (l0, l1)
+        };
+
+        let doc = &app.session.active().expect("active doc").doc;
+        let local_dab = super::DRect::new(100, 100, 120, 120);
+        let dmg_plain = super::project_stroke_damage(doc, Some(plain_layer_id), local_dab);
+        assert_eq!(dmg_plain, local_dab, "plain layer outside Anim FX chain must keep local dab damage");
+        assert_ne!(dmg_plain, doc.bounds(), "plain layer must not trigger full-canvas redraw");
+
+        let dmg_fx = super::project_stroke_damage(doc, Some(fx_layer_id), local_dab);
+        assert_eq!(dmg_fx, doc.bounds(), "layer with active Anim FX must redraw full doc bounds");
     }
 }

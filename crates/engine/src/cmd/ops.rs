@@ -234,6 +234,9 @@ pub(crate) fn layer_copy(doc: &Document, id: LayerId, add_copy: bool) -> Result<
 /// group's opacity, blend mode (Pass Through becomes Normal), clipping and locks; the group's mask
 /// and style are applied to the pixels.
 pub(super) fn merge_group(s: &mut Session, id: LayerId) -> Result<Value> {
+    if s.active().is_some_and(|st| crate::animation_bake_cmds::group_needs_animated_merge(&st.doc, id)) {
+        return crate::animation_bake_cmds::merge_group_animated(s, id);
+    }
     s.edit("Merge Group", |doc, active| {
         let group = doc.layer(id).ok_or(EngineError::NoLayer(id))?.clone();
         if !group.visible {
