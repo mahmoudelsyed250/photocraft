@@ -27,15 +27,32 @@ fn scratch_reuse_preserves_pixels() {
 }
 
 /// Render a layer's own content (no blending into the backdrop yet) into an isolated buffer,
-/// evaluating any active procedural Anim FX on the layer.
+/// evaluating any active procedural Anim FX on the layer in rest-pose space.
 /// Returns None for layers that operate on the backdrop (adjustments, pass-through groups).
-pub(crate) fn render_content(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
+pub(crate) fn render_content_untransformed(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
     if layer.has_active_anim_fx()
         && let Some(buf) = crate::anim_fx::slice_or_eval(layer, rect, cx)
     {
         return Some(buf);
     }
     render_content_raw(layer, rect, cx)
+}
+
+/// Render a layer's content with `world_affine` applied (single premultiplied bilinear resample
+/// when non-identity; direct rest-pose evaluation otherwise).
+pub(crate) fn render_content_with_motion(layer: &Layer, rect: Rect, world_affine: photocraft_geom::Affine, cx: &Ctx) -> Option<Buffer> {
+    if !crate::motion::affine_is_identity(&world_affine) {
+        crate::motion::render_transformed_content(layer, rect, world_affine, cx)
+    } else {
+        render_content_untransformed(layer, rect, cx)
+    }
+}
+
+/// Render a layer's own content (no blending into the backdrop yet) into an isolated buffer,
+/// evaluating any active procedural Anim FX on the layer.
+/// Returns None for layers that operate on the backdrop (adjustments, pass-through groups).
+pub(crate) fn render_content(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
+    render_content_with_motion(layer, rect, photocraft_geom::Affine::IDENTITY, cx)
 }
 
 /// Render a layer's raw content (before procedural Anim FX) into an isolated buffer.
@@ -176,7 +193,7 @@ pub(crate) fn render_fill(f: &Fill, rect: Rect, canvas: Rect, patterns: &pattern
 /// could reach in from outside). Clipped layers depend on the base, so they
 /// vanish with it.
 pub(crate) fn empty_in(layer: &Layer, rect: Rect) -> bool {
-    if layer.has_active_anim_fx() {
+    if layer.has_active_anim_fx() || layer.has_active_anim_motion() {
         return false;
     }
     if effects::has_effects(layer) {

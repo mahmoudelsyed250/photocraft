@@ -1,4 +1,6 @@
-use super::content::{render_content, surface_to_buffer};
+use photocraft_geom::Affine;
+
+use super::content::{render_content_with_motion, surface_to_buffer};
 use super::ctx::Ctx;
 use super::{BlendMode, Document, Layer, LayerContent, Rect, adjustment_quantum, advanced, bounds, effects, masks, shape_split};
 
@@ -93,7 +95,11 @@ pub fn effect_source_bounds(layer: &Layer, canvas: Rect) -> Rect {
             _ => layer_bounds(layer, canvas),
         }
     };
-    if layer.has_active_anim_fx() { join(base, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { base }
+    let mut out = if layer.has_active_anim_fx() { join(base, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { base };
+    if layer.has_active_anim_motion() {
+        out = join(out, canvas);
+    }
+    out
 }
 
 /// The path a shape layer's effects are shaped by: its fill path. Photoshop builds a filled
@@ -103,7 +109,7 @@ pub fn effect_source_bounds(layer: &Layer, canvas: Rect) -> Rect {
 /// past the path (their pixels give the outline: psd-tools double-stroke-effects), and shapes
 /// with a density or feather.
 pub fn effect_outline(layer: &Layer) -> Option<&photocraft_doc::vector::Path> {
-    if layer.has_active_anim_fx() {
+    if layer.has_active_anim_fx() || layer.has_active_anim_motion() {
         return None;
     }
     let LayerContent::Shape(sh) = &layer.content else { return None };
@@ -119,14 +125,20 @@ pub fn effect_outline(layer: &Layer) -> Option<&photocraft_doc::vector::Path> {
 /// fill is opaque (it can differ from ours by a fraction of a pixel: psd-tools shape-fx2), the
 /// path where the fill fades out (psd-tools stroke-effects).
 pub(crate) fn effect_shape(layer: &Layer, rect: Rect, cx: &Ctx) -> Vec<f32> {
+    effect_shape_with_motion(layer, rect, Affine::IDENTITY, cx)
+}
+
+/// [`effect_shape`] with `world_affine` applied when non-identity.
+pub(crate) fn effect_shape_with_motion(layer: &Layer, rect: Rect, world_affine: Affine, cx: &Ctx) -> Vec<f32> {
     let n = rect.width() as usize * rect.height() as usize;
     // Transparency Shapes Layer off: the effects take the whole layer as their shape (its masks
     // still apply).
     if !layer.advanced.transparency_shapes {
         return mask_vals(layer, rect, cx).unwrap_or_else(|| vec![1.0; n]);
     }
-    let Some(path) = effect_outline(layer).filter(|_| n > 0) else {
-        return render_content(layer, rect, cx).map(|b| b.px.iter().map(|p| p[3]).collect()).unwrap_or_else(|| vec![0.0; n]);
+    let has_spatial = !crate::motion::affine_is_identity(&world_affine);
+    let Some(path) = (!has_spatial).then(|| effect_outline(layer).filter(|_| n > 0)).flatten() else {
+        return render_content_with_motion(layer, rect, world_affine, cx).map(|b| b.px.iter().map(|p| p[3]).collect()).unwrap_or_else(|| vec![0.0; n]);
     };
     // Unmasked: the masks scale the shape, they aren't the fill's transparency.
     let a: Vec<f32> = layer.surface().map(|s| surface_to_buffer(s, rect).px.iter().map(|p| p[3]).collect()).unwrap_or_else(|| vec![0.0; n]);
@@ -382,6 +394,9 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
         if layer.has_active_anim_fx() {
             bounds = join(bounds, crate::anim_fx::anim_fx_bounds(layer, canvas));
         }
+        if layer.has_active_anim_motion() {
+            bounds = join(bounds, canvas);
+        }
         return Some(if bounds.is_empty() { bounds } else { bounds.inflate(effects::margin(layer)).intersect(&canvas) });
     }
     if !transparent_outside(layer) {
@@ -407,6 +422,7 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
         _ => layer_bounds(layer, canvas),
     };
     let own = if layer.has_active_anim_fx() { join(own, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { own };
+    let own = if layer.has_active_anim_motion() { join(own, canvas) } else { own };
     if own.is_empty() {
         return Some(Rect::EMPTY);
     }

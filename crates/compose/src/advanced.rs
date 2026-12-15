@@ -30,32 +30,41 @@
 use std::borrow::Cow;
 
 use photocraft_doc::{Knockout, Layer, LayerContent};
-use photocraft_geom::Rect;
+use photocraft_geom::{Affine, Rect};
 
+use crate::content::render_content_with_motion;
 use crate::extents::recycle_mask;
-use crate::{Buffer, Ctx, composite_atop, composite_layer, effects, mask_vals, render_content};
+use crate::motion::{layer_local_affine, layer_local_pose};
+use crate::{Buffer, Ctx, composite_atop, composite_layer, effects, mask_vals};
 
 /// Where a layer stack sits, for knockouts: at the document's top level, and/or inside an
 /// isolated (non-pass-through) group. Photoshop stops a deep knockout at the bottom of the
 /// innermost isolated group around it (psd-tools knockout-deep-nested renders exactly like
 /// knockout-shallow-nested), while pass-through groups let it reach the Background
 /// (knockout-deep-nested-pt renders like knockout-deep-normal).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Scope {
     /// The document's top-level stack: a shallow knockout there reaches the Background.
     pub root: bool,
     /// Inside an isolated group: deep knockouts stop at its (transparent) bottom.
     pub isolated: bool,
+    /// Accumulated world affine transform inherited from enclosing PassThrough groups.
+    pub world_affine: Affine,
 }
 
 impl Scope {
-    pub const ROOT: Scope = Scope { root: true, isolated: false };
+    pub const ROOT: Scope = Scope { root: true, isolated: false, world_affine: Affine::IDENTITY };
     /// An isolated group's own stack (it starts from a transparent buffer).
-    pub const ISOLATED: Scope = Scope { root: false, isolated: true };
+    pub const ISOLATED: Scope = Scope { root: false, isolated: true, world_affine: Affine::IDENTITY };
 
     /// The stack of a pass-through group inside this one.
     pub fn pass_through(self) -> Scope {
-        Scope { root: false, isolated: self.isolated }
+        Scope { root: false, isolated: self.isolated, world_affine: self.world_affine }
+    }
+
+    /// The stack of a pass-through group with an updated accumulated world affine transform.
+    pub fn pass_through_with_affine(self, world_affine: Affine) -> Scope {
+        Scope { root: false, isolated: self.isolated, world_affine }
     }
 }
 
@@ -130,13 +139,13 @@ pub(crate) fn needs_floor(layers: &[Layer]) -> bool {
 
 /// The shape a layer knocks out over `rect` (row-major): its content's alpha with its masks;
 /// with Transparency Shapes Layer off (and for adjustment layers) just the masks.
-fn knockout_shape(layer: &Layer, rect: Rect, cx: &Ctx) -> Vec<f32> {
+fn knockout_shape(layer: &Layer, rect: Rect, world_affine: Affine, cx: &Ctx) -> Vec<f32> {
     let n = rect.width() as usize * rect.height() as usize;
     let masks = || mask_vals(layer, rect, cx).unwrap_or_else(|| vec![1.0; n]);
     if !layer.advanced.transparency_shapes {
         return masks();
     }
-    match render_content(layer, rect, cx) {
+    match render_content_with_motion(layer, rect, world_affine, cx) {
         Some(b) => b.px.iter().map(|p| p[3]).collect(),
         None => masks(),
     }
@@ -150,11 +159,19 @@ fn knockout_shape(layer: &Layer, rect: Rect, cx: &Ctx) -> Vec<f32> {
 ///
 /// `clip_alpha` keeps alpha from growing (clipped layers stay inside their base's alpha; a
 /// knockout to transparency may still lower it).
-pub(crate) fn knockout(layer: &Layer, backdrop: &mut Buffer, target: &Buffer, clip_alpha: bool, cx: &Ctx, draw: impl FnOnce(&mut Buffer)) {
+pub(crate) fn knockout(
+    layer: &Layer,
+    backdrop: &mut Buffer,
+    target: &Buffer,
+    clip_alpha: bool,
+    world_affine: Affine,
+    cx: &Ctx,
+    draw: impl FnOnce(&mut Buffer),
+) {
     // Coverage knocks out proportionally. (Photoshop knocks out a little more at anti-aliased
     // shape edges: psd-tools knockout-isolated-groups differs on 0.45 % of its pixels, along
     // ellipse edges; a binary shape matched worse.)
-    let shape = knockout_shape(layer, backdrop.rect, cx);
+    let shape = knockout_shape(layer, backdrop.rect, world_affine, cx);
     if target.rect != backdrop.rect || shape.len() != backdrop.px.len() {
         // Never reached (targets are built over the backdrop's rect); compositing without the
         // knockout beats a wrong pixel or a panic.
@@ -172,13 +189,14 @@ pub(crate) fn knockout(layer: &Layer, backdrop: &mut Buffer, target: &Buffer, cl
             }
         }
     }
-    let knocked = (layer.opacity < 1.0).then(|| backdrop.clone());
+    let eff_opacity = (layer.opacity * layer_local_pose(layer, cx.anim_frame).opacity).clamp(0.0, 1.0);
+    let knocked = (eff_opacity < 1.0).then(|| backdrop.clone());
     draw(backdrop);
     let Some(knocked) = knocked else {
         recycle_mask(Some(shape));
         return;
     };
-    let rest = 1.0 - layer.opacity.clamp(0.0, 1.0);
+    let rest = 1.0 - eff_opacity;
     for (((p, b), k), s) in backdrop.px.iter_mut().zip(&before.px).zip(&knocked.px).zip(&shape) {
         if *s <= 0.0 {
             continue;
@@ -198,12 +216,15 @@ pub(crate) fn knockout(layer: &Layer, backdrop: &mut Buffer, target: &Buffer, cl
 /// Clipped Layers as Group on). The grouped clipping layers composite in isolation, like an
 /// isolated group, so a clipped layer's knockout (shallow or deep) stops at the bottom of the
 /// clipping group: the base's content.
-pub(crate) fn composite_clipped(clipped: &[Layer], base: &mut Buffer, cx: &Ctx) {
+pub(crate) fn composite_clipped(clipped: &[Layer], base: &mut Buffer, parent_affine: Affine, cx: &Ctx) {
     let floor = clipped.iter().any(|c| c.visible && c.advanced.knockout != Knockout::None).then(|| base.clone());
     for c in clipped.iter().filter(|c| c.visible) {
         match &floor {
-            Some(f) if c.advanced.knockout != Knockout::None => knockout(c, base, f, true, cx, |b| composite_atop(c, b, cx)),
-            _ => composite_atop(c, base, cx),
+            Some(f) if c.advanced.knockout != Knockout::None => {
+                let child_world = layer_local_affine(c, cx.canvas, cx.anim_frame).then(&parent_affine);
+                knockout(c, base, f, true, child_world, cx, |b| composite_atop(c, b, parent_affine, cx));
+            }
+            _ => composite_atop(c, base, parent_affine, cx),
         }
     }
 }
@@ -223,8 +244,10 @@ pub(crate) fn composite_clipped_individually(layer: &Layer, clipped: &[Layer], b
     let n = backdrop.px.len();
     let floor = clipped.iter().any(|c| c.visible && c.advanced.knockout == Knockout::Shallow).then(|| backdrop.clone());
     composite_layer(layer, &[], backdrop, cx, ko, scope);
-    let op = layer.opacity.clamp(0.0, 1.0);
-    let clip: Vec<f32> = match render_content(layer, rect, cx) {
+    let pose = layer_local_pose(layer, cx.anim_frame);
+    let op = (layer.opacity * pose.opacity).clamp(0.0, 1.0);
+    let world_affine = layer_local_affine(layer, cx.canvas, cx.anim_frame).then(&scope.world_affine);
+    let clip: Vec<f32> = match render_content_with_motion(layer, rect, world_affine, cx) {
         Some(b) => b.px.iter().map(|p| p[3] * op).collect(),
         None => {
             let mv = mask_vals(layer, rect, cx);

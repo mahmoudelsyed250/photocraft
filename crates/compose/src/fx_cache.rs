@@ -1,6 +1,9 @@
+use photocraft_geom::Affine;
+
 use super::composite::texture_ctx;
 use super::ctx::{Ctx, PREPARE_DEPTH};
-use super::extents::{effect_shape, effect_source_bounds};
+use super::extents::{effect_shape_with_motion, effect_source_bounds, layer_bounds};
+use super::motion::{affine_is_identity, has_descendant_motion, transform_rect_bounds};
 use super::{Layer, LayerContent, Rect, Surface, advanced, effects};
 
 // ---------------------------------------------------------------------------------------------
@@ -81,6 +84,7 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
     } else {
         false.hash(h);
     }
+    layer.anim_motion.as_deref().map(|m| m.enabled).hash(h);
     h.write_u8(0xfe);
 }
 
@@ -152,6 +156,43 @@ fn fx_cache() -> &'static std::sync::Mutex<FxCache> {
     C.get_or_init(|| std::sync::Mutex::new(FxCache { map: Default::default(), order: Default::default(), bytes: 0 }))
 }
 
+fn join_rect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() {
+        b
+    } else if b.is_empty() {
+        a
+    } else {
+        a.union(&b)
+    }
+}
+
+fn tight_untransformed_effect_source_bounds(layer: &Layer, cx: &Ctx) -> Rect {
+    if advanced::shapeless(layer) || matches!(layer.content, LayerContent::Fill(_)) {
+        return cx.canvas;
+    }
+    let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
+    let base = if layer.frame.is_some() {
+        layer_bounds(layer, cx.canvas)
+    } else {
+        match &layer.content {
+            LayerContent::Group(g) if g.artboard.is_some() => layer_bounds(layer, cx.canvas),
+            LayerContent::Group(_) if has_descendant_motion(layer, 0) => effect_source_bounds(layer, cx.canvas),
+            LayerContent::Group(g) => {
+                let mut acc = layer_bounds(layer, cx.canvas);
+                for c in g.children.iter().filter(|c| c.visible) {
+                    let m = if effects::has_effects(c) { effects::margin(c) } else { 0 };
+                    let b = effect_source_bounds(c, unbounded);
+                    let b = if b.is_empty() { b } else { b.inflate(m) };
+                    acc = join_rect(acc, b);
+                }
+                acc
+            }
+            _ => layer_bounds(layer, unbounded),
+        }
+    };
+    if layer.has_active_anim_fx() { join_rect(base, crate::anim_fx::anim_fx_bounds_at(layer, cx.canvas, cx.anim_frame)) } else { base }
+}
+
 /// Where `layer`'s effect maps are built (see [`effect_maps`]) and whether that is clipped to the
 /// rectangle being rendered rather than the whole region.
 ///
@@ -164,9 +205,23 @@ fn fx_cache() -> &'static std::sync::Mutex<FxCache> {
 /// Only when `rect`, what
 /// the caller composites the layer over, lies within the render rectangle: a group's effect shape
 /// (or anything else rendering children over a wider area) gets the whole region.
+#[cfg(test)]
 pub(crate) fn effect_region(layer: &Layer, rect: Rect, cx: &Ctx) -> (Rect, bool) {
+    effect_region_with_motion(layer, rect, Affine::IDENTITY, cx)
+}
+
+/// [`effect_region`] projected through `world_affine` when non-identity so transformed 4K layers
+/// keep tight drop-shadow regions instead of allocating full-canvas effect maps.
+pub(crate) fn effect_region_with_motion(layer: &Layer, rect: Rect, world_affine: Affine, cx: &Ctx) -> (Rect, bool) {
     let m = effects::margin(layer);
-    let region = effect_source_bounds(layer, cx.canvas).inflate(m).intersect(&cx.canvas.inflate(m));
+    let has_spatial = !affine_is_identity(&world_affine);
+    let region = if has_spatial || layer.has_active_anim_motion() {
+        let base = tight_untransformed_effect_source_bounds(layer, cx);
+        let moved = if has_spatial { transform_rect_bounds(base, &world_affine) } else { base };
+        if moved.is_empty() { Rect::EMPTY } else { moved.inflate(m).intersect(&cx.canvas.inflate(m)) }
+    } else {
+        effect_source_bounds(layer, cx.canvas).inflate(m).intersect(&cx.canvas.inflate(m))
+    };
     let clip = *cx.fx_clip.lock().unwrap_or_else(|e| e.into_inner());
     match clip {
         Some(c) if c.contains_rect(&rect) && (advanced::shapeless(layer) || cx.fx_over_budget) && effects::maps_are_local(layer) => {
@@ -226,12 +281,78 @@ fn layer_tree_has_active_anim_fx(layer: &Layer, depth: u32) -> bool {
     false
 }
 
+/// Whether `layer` or any visible descendant group child has active keyframed motion.
+fn layer_tree_has_active_anim_motion(layer: &Layer, depth: u32) -> bool {
+    if layer.has_active_anim_motion() {
+        return true;
+    }
+    if depth >= PREPARE_DEPTH {
+        return false;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        return g.children.iter().any(|c| c.visible && layer_tree_has_active_anim_motion(c, depth + 1));
+    }
+    false
+}
+
+fn canon_f64_bits(v: f64) -> u64 {
+    if v.is_nan() || v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+}
+
+fn canon_f32_bits(v: f32) -> u32 {
+    if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn hash_layer_tree_motion(layer: &Layer, frame: usize, depth: u32, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.is_active()) {
+        true.hash(h);
+        m.hash_at(frame, layer.z_depth, h);
+    } else {
+        false.hash(h);
+    }
+    if depth >= PREPARE_DEPTH {
+        return;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        for c in g.children.iter().filter(|c| c.visible) {
+            hash_layer_tree_motion(c, frame, depth + 1, h);
+        }
+    }
+}
+
+fn hash_layer_tree_anim_fx_time(layer: &Layer, cx: &Ctx, depth: u32, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    if let Some(fx) = crate::anim_fx::effective_anim_fx(layer, cx.anim_frame)
+        && fx.is_active()
+    {
+        let (phase, env) = fx.timing.eval_time_and_envelope(cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        (true, canon_f32_bits(phase), canon_f32_bits(env)).hash(h);
+    } else {
+        false.hash(h);
+    }
+    if depth >= PREPARE_DEPTH {
+        return;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        for c in g.children.iter().filter(|c| c.visible) {
+            hash_layer_tree_anim_fx_time(c, cx, depth + 1, h);
+        }
+    }
+}
+
 /// The layer's effect maps over its region (layer bounds grown by the effect reach, within the
-/// canvas grown likewise; see [`effect_region`]), built once per layer state and shared by every
-/// tile. `rect` is what the caller composites the layer over (see [`effect_region`]).
+/// canvas grown likewise; see [`effect_region_with_motion`]), built once per layer state and shared
+/// by every tile. `rect` is what the caller composites the layer over.
 pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc<effects::FxMaps> {
+    effect_maps_with_motion(layer, rect, Affine::IDENTITY, cx)
+}
+
+/// [`effect_maps`] for a layer composited with `world_affine`, keying the cache on the evaluated
+/// transform and motion pose so held frames share cached maps.
+pub(crate) fn effect_maps_with_motion(layer: &Layer, rect: Rect, world_affine: Affine, cx: &Ctx) -> std::sync::Arc<effects::FxMaps> {
     use std::hash::{Hash, Hasher};
-    let (mut region, clipped) = effect_region(layer, rect, cx);
+    let (mut region, clipped) = effect_region_with_motion(layer, rect, world_affine, cx);
     // Non-local effects keep their whole source region, which a few distant pixels stretch over
     // the canvas: past the cap the effects are left out instead of allocating it.
     let region_px = u64::from(region.width()) * u64::from(region.height());
@@ -240,13 +361,23 @@ pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc
     }
     static NO_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *NO_CACHE.get_or_init(|| std::env::var_os("PHOTOCRAFT_FX_NOCACHE").is_some()) {
-        let shape = if region.is_empty() { Vec::new() } else { effect_shape(layer, region, cx) };
+        let shape = if region.is_empty() { Vec::new() } else { effect_shape_with_motion(layer, region, world_affine, cx) };
         return std::sync::Arc::new(effects::build_maps_prepared(layer, shape, region, &cx.light, &texture_ctx(layer, region, cx), cx.patterns));
     }
+    let has_spatial = !affine_is_identity(&world_affine);
+    let has_fx_tree = layer_tree_has_active_anim_fx(layer, 0);
+    let has_motion_tree = layer_tree_has_active_anim_motion(layer, 0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cx.layer_keys.identity(layer, cx.doc).hash(&mut h);
-    if layer_tree_has_active_anim_fx(layer, 0) {
+    if has_fx_tree {
         (cx.anim_frame, cx.anim_fps.to_bits(), cx.anim_duration).hash(&mut h);
+        hash_layer_tree_anim_fx_time(layer, cx, 0, &mut h);
+    }
+    if has_motion_tree || has_spatial {
+        for v in world_affine.m {
+            canon_f64_bits(v).hash(&mut h);
+        }
+        hash_layer_tree_motion(layer, cx.anim_frame, 0, &mut h);
     }
     (region.x0, region.y0, region.x1, region.y1).hash(&mut h);
     (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);
@@ -255,13 +386,13 @@ pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc
     if let Some((m, _)) = cx.fx_maps.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return m.clone();
     }
-    let maps = cached_effect_maps(layer, region, key, cx);
+    let maps = cached_effect_maps(layer, region, world_affine, key, cx);
     cx.fx_maps.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert((maps, clipped)).0.clone()
 }
 
-fn build_fx_slot_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx, slot: &FxSlot) -> std::sync::Arc<effects::FxMaps> {
+fn build_fx_slot_maps(layer: &Layer, region: Rect, world_affine: Affine, key: u64, cx: &Ctx, slot: &FxSlot) -> std::sync::Arc<effects::FxMaps> {
     let generation = photocraft_raster::spill::read_error_generation();
-    let shape: Vec<f32> = if region.is_empty() { Vec::new() } else { effect_shape(layer, region, cx) };
+    let shape: Vec<f32> = if region.is_empty() { Vec::new() } else { effect_shape_with_motion(layer, region, world_affine, cx) };
     let maps = effects::build_maps_prepared(layer, shape, region, &cx.light, &texture_ctx(layer, region, cx), cx.patterns);
     let mut pin = Vec::new();
     let mut readable = true;
@@ -317,7 +448,7 @@ fn evict_fx_cache_over_budget(key: u64) {
 /// the same layer; had it blocked on a once-init held further up its own stack, it would deadlock.
 /// Instead a miss builds the maps here and the first finished build is kept. Renders build every
 /// layer's maps before their parallel tiles (`prepare_effects`), so tiles rarely miss.
-fn cached_effect_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx) -> std::sync::Arc<effects::FxMaps> {
+fn cached_effect_maps(layer: &Layer, region: Rect, world_affine: Affine, key: u64, cx: &Ctx) -> std::sync::Arc<effects::FxMaps> {
     let slot = {
         let mut c = fx_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = c.map.get(&key) {
@@ -331,7 +462,7 @@ fn cached_effect_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx) -> std::s
     };
     let maps = match slot.get() {
         Some(e) => e.maps.clone(),
-        None => build_fx_slot_maps(layer, region, key, cx, &slot),
+        None => build_fx_slot_maps(layer, region, world_affine, key, cx, &slot),
     };
     // Evict the oldest entries over budget (never the one just used).
     evict_fx_cache_over_budget(key);

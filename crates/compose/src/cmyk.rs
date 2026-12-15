@@ -86,6 +86,7 @@ fn plain(l: &Layer) -> bool {
         && l.fill_opacity.is_finite()
         && !super::effects::has_effects(l)
         && !l.has_active_anim_fx()
+        && !l.has_active_anim_motion()
         && l.advanced.knockout == Knockout::None
         && l.excluded_channels == 0
         && l.blend_if.is_default()

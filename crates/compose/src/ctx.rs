@@ -1,6 +1,10 @@
+use photocraft_geom::Affine;
+
+use super::composite::blend_if_active;
 use super::content::empty_in;
-use super::fx_cache::{effect_maps, fx_over_budget, layer_identity};
-use super::{Buffer, Document, Layer, LayerContent, Rect, adjust, advanced, effects, pattern};
+use super::fx_cache::{effect_maps_with_motion, fx_over_budget, layer_identity};
+use super::motion::{affine_is_identity, layer_local_affine};
+use super::{BlendMode, Buffer, Document, Layer, LayerContent, Rect, adjust, advanced, effects, pattern};
 
 type VectorMaskSlot = std::sync::Arc<std::sync::OnceLock<photocraft_vector::CompiledVectorMask>>;
 
@@ -208,10 +212,10 @@ pub(crate) const PREPARE_DEPTH: u32 = 64;
 /// wait on each other (`cached_effect_maps`), so building them in parallel can't deadlock.
 pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: impl Fn(&mut dyn FnMut()) + Sync) {
     let mut todo = Vec::new();
-    effect_layers(layers, rect, 0, &mut todo);
-    let build = |l: &std::borrow::Cow<Layer>| {
+    effect_layers_with_motion(layers, rect, cx, Affine::IDENTITY, 0, &mut todo);
+    let build = |(l, world_affine): &(std::borrow::Cow<'_, Layer>, Affine)| {
         setting(&mut || {
-            let _ = effect_maps(l, rect, cx);
+            let _ = effect_maps_with_motion(l, rect, *world_affine, cx);
         });
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -227,7 +231,7 @@ pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
 /// `rect` once before parallel tile rendering (children before parent groups).
 pub(crate) fn prepare_anim_fx(layers: &[Layer], rect: Rect, cx: &Ctx, setting: impl Fn(&mut dyn FnMut()) + Sync) {
     let mut todo = Vec::new();
-    anim_fx_layers(layers, rect, cx.canvas, 0, &mut todo);
+    anim_fx_layers(layers, rect, cx.canvas, cx.anim_frame, false, 0, &mut todo);
     for l in todo {
         setting(&mut || {
             crate::anim_fx::prepare_layer(l, cx);
@@ -235,7 +239,7 @@ pub(crate) fn prepare_anim_fx(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
     }
 }
 
-fn anim_fx_layers<'l>(layers: &'l [Layer], rect: Rect, canvas: Rect, depth: u32, out: &mut Vec<&'l Layer>) {
+fn anim_fx_layers<'l>(layers: &'l [Layer], rect: Rect, canvas: Rect, frame: usize, ancestor_motion: bool, depth: u32, out: &mut Vec<&'l Layer>) {
     let mut base_visible = true;
     for l in layers {
         if !l.clipped {
@@ -244,18 +248,80 @@ fn anim_fx_layers<'l>(layers: &'l [Layer], rect: Rect, canvas: Rect, depth: u32,
         if !l.visible || !base_visible {
             continue;
         }
+        let has_motion = ancestor_motion || l.has_active_anim_motion();
         if let LayerContent::Group(g) = &l.content
             && depth < PREPARE_DEPTH
         {
-            anim_fx_layers(&g.children, rect, canvas, depth + 1, out);
+            anim_fx_layers(&g.children, rect, canvas, frame, has_motion, depth + 1, out);
         }
-        if l.has_active_anim_fx() && !crate::anim_fx::anim_fx_bounds(l, canvas).intersect(&rect).is_empty() {
-            out.push(l);
+        if l.has_active_anim_fx() {
+            let fx_bounds = crate::anim_fx::anim_fx_bounds_at(l, canvas, frame);
+            if has_motion || !fx_bounds.intersect(&rect).is_empty() {
+                out.push(l);
+            }
+        }
+    }
+}
+
+/// Whether a PassThrough group propagates `world_affine` directly into its children (Cutout Rig)
+/// rather than rendering isolated in rest pose first.
+fn group_passes_through_motion(layers: &[Layer], idx: usize, l: &Layer, g: &photocraft_doc::Group, has_spatial: bool, cx: &Ctx) -> bool {
+    if l.frame.is_some()
+        || l.blend != BlendMode::PassThrough
+        || l.fill_opacity < 1.0
+        || effects::has_effects(l)
+        || l.has_active_anim_fx()
+        || blend_if_active(l, cx.mode)
+    {
+        return false;
+    }
+    let has_clipped = !l.clipped
+        && layers
+            .get(idx + 1..)
+            .is_some_and(|rest| rest.iter().take_while(|c| c.clipped).any(|c| c.visible));
+    let clip_base_adjusts = has_clipped && g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_)));
+    if clip_base_adjusts {
+        return false;
+    }
+    !(has_spatial && (l.mask.as_ref().is_some_and(|m| m.enabled) || l.vector_mask.as_ref().is_some_and(|vm| vm.enabled) || has_clipped))
+}
+
+/// Collects visible layers with effects alongside their effective world affine so pre-built effect
+/// maps match each layer's composited transform.
+fn effect_layers_with_motion<'l>(
+    layers: &'l [Layer],
+    rect: Rect,
+    cx: &Ctx,
+    parent_affine: Affine,
+    depth: u32,
+    out: &mut Vec<(std::borrow::Cow<'l, Layer>, Affine)>,
+) {
+    let mut base_visible = true;
+    for (idx, l) in layers.iter().enumerate() {
+        if !l.clipped {
+            base_visible = l.visible;
+        }
+        // A clipping group is drawn only when its base is.
+        if !l.visible || !base_visible {
+            continue;
+        }
+        let world_affine = layer_local_affine(l, cx.canvas, cx.anim_frame).then(&parent_affine);
+        let has_spatial = !affine_is_identity(&world_affine);
+        if effects::has_effects(l) && (has_spatial || !empty_in(l, rect)) {
+            // A mask that hides the effects is left out of the shape they are built from.
+            out.push((advanced::effects_source(l), world_affine));
+        }
+        if let LayerContent::Group(g) = &l.content
+            && depth < PREPARE_DEPTH
+        {
+            let child_parent = if group_passes_through_motion(layers, idx, l, g, has_spatial, cx) { world_affine } else { Affine::IDENTITY };
+            effect_layers_with_motion(&g.children, rect, cx, child_parent, depth + 1, out);
         }
     }
 }
 
 /// The visible layers of `layers` (groups included) with effects that can reach `rect`.
+#[cfg(test)]
 pub(crate) fn effect_layers<'l>(layers: &'l [Layer], rect: Rect, depth: u32, out: &mut Vec<std::borrow::Cow<'l, Layer>>) {
     let mut base_visible = true;
     for l in layers {

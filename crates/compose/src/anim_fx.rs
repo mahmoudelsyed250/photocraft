@@ -102,14 +102,28 @@ fn sanitize_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Document-space bounds that `layer`'s active Anim FX can affect within `canvas`.
-pub(crate) fn anim_fx_bounds(layer: &Layer, canvas: Rect) -> Rect {
-    if !layer.has_active_anim_fx() || canvas.is_empty() {
+/// Evaluates `layer`'s effective [`LayerAnimFx`] at `frame`, applying any enabled keyed FX scalar
+/// overrides from `layer.anim_motion` without mutating the document.
+pub(crate) fn effective_anim_fx(layer: &Layer, frame: usize) -> Option<std::borrow::Cow<'_, LayerAnimFx>> {
+    let fx = layer.anim_fx.as_deref()?;
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.enabled && m.has_fx_keys()) {
+        Some(std::borrow::Cow::Owned(m.eval_fx_at(fx, frame)))
+    } else {
+        Some(std::borrow::Cow::Borrowed(fx))
+    }
+}
+
+/// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` at `frame`.
+pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
+    if canvas.is_empty() {
         return Rect::EMPTY;
     }
-    let Some(fx) = layer.anim_fx.as_deref() else {
+    let Some(fx) = effective_anim_fx(layer, frame) else {
         return Rect::EMPTY;
     };
+    if !fx.is_active() {
+        return Rect::EMPTY;
+    }
     if fx.water.enabled || fx.light_rays.enabled {
         return canvas;
     }
@@ -122,6 +136,11 @@ pub(crate) fn anim_fx_bounds(layer: &Layer, canvas: Rect) -> Rect {
     let turb_strength = if fx.turbulence.enabled { finite_clamp(fx.turbulence.strength_px, 8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
     let max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength).ceil() as i32 + 2;
     base.inflate(max_disp).intersect(&canvas)
+}
+
+/// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` (at frame 0).
+pub(crate) fn anim_fx_bounds(layer: &Layer, canvas: Rect) -> Rect {
+    anim_fx_bounds_at(layer, canvas, 0)
 }
 
 /// Exact angular phase (radians) for an effect oscillating at `hz`.
@@ -999,7 +1018,7 @@ fn apply_light_rays_pass(fx: &LayerAnimFx, src: &Buffer, grid: GridSpace, env: f
 /// Evaluates all enabled Anim FX passes for `layer` once over its working region (capped at 4 MP).
 /// Returns `None` when Anim FX is inactive, the timing envelope is 0, or the working bounds are empty.
 pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<PreparedAnimFx>> {
-    let fx = layer.anim_fx.as_deref()?;
+    let fx = effective_anim_fx(layer, cx.anim_frame)?;
     if !fx.is_active() {
         return None;
     }
@@ -1007,7 +1026,7 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     if env <= 1e-6 {
         return None;
     }
-    let work_rect = anim_fx_bounds(layer, cx.canvas);
+    let work_rect = anim_fx_bounds_at(layer, cx.canvas, cx.anim_frame);
     if work_rect.is_empty() {
         return None;
     }
@@ -1018,14 +1037,14 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     if fx.wave.enabled || fx.turbulence.enabled {
         let mask_eval = build_motion_mask_weights(fx.motion_mask.as_ref(), grid, downscaled);
         if !matches!(mask_eval, MotionMaskEval::PinnedAll) {
-            buf = apply_motion_pass(layer, fx, &buf, grid, &mask_eval, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+            buf = apply_motion_pass(layer, &fx, &buf, grid, &mask_eval, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
         }
     }
     if fx.water.enabled {
-        buf = apply_water_pass(fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        buf = apply_water_pass(&fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
     }
     if fx.light_rays.enabled {
-        buf = apply_light_rays_pass(fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        buf = apply_light_rays_pass(&fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
     }
 
     let premul_downscaled = if downscaled { Some(precompute_premul(&buf.px)) } else { None };
@@ -1101,7 +1120,7 @@ fn slice_prepared(prepared: &PreparedAnimFx, rect: Rect) -> Buffer {
 /// slices `rect` out of it. Returns `None` when Anim FX is inactive or has zero envelope so the
 /// caller falls back to `render_content_raw`.
 pub(crate) fn slice_or_eval(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
-    let fx = layer.anim_fx.as_deref()?;
+    let fx = effective_anim_fx(layer, cx.anim_frame)?;
     if !fx.is_active() {
         return None;
     }

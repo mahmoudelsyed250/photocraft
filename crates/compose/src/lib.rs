@@ -29,6 +29,7 @@ pub mod filter_mask;
 pub mod gradient_fill;
 pub mod lut_rows;
 pub mod masks;
+pub mod motion;
 pub mod multichannel;
 pub mod native;
 pub mod native_lab;
@@ -47,6 +48,7 @@ use photocraft_raster::{Rgba8Image, Surface};
 use psblend as blend;
 
 pub use advanced::advanced_active;
+pub use motion::{default_layer_pivot, layer_effective_z, layer_world_affine};
 
 mod composite;
 mod content;
@@ -61,9 +63,9 @@ pub use composite::{adjustment_quantum, blend_if_active, occludes_below, text_ga
 use composite::{blend_into_fill, blend_into_g, branchless_floor, composite_layer_plain, composite_pixel_layer, pixel_surface, quantize};
 use composite::{composite_atop, composite_layer, composite_stack_at, dissolve_noise};
 #[cfg(test)]
-use content::render_fill;
+use content::{render_content, render_fill};
 pub use content::{RENDER_TILE, channel_weights, fill_frame, layer_shape, render_fill_content, stroke_frame, surface_to_buffer};
-use content::{empty_in, render_content};
+use content::empty_in;
 use ctx::{Ctx, prepare_effects};
 #[cfg(test)]
 use ctx::{LayerKeys, PREPARE_DEPTH, effect_layers, prepare_tones};

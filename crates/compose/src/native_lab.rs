@@ -37,6 +37,7 @@ fn simple(layer: &Layer) -> bool {
         && layer.advanced.is_default()
         && layer.video.is_none()
         && !layer.has_active_anim_fx()
+        && !layer.has_active_anim_motion()
 }
 
 /// One step of a native stack, at the layer's opacity × fill, through its mask.
@@ -71,7 +72,8 @@ fn collect<'a>(layers: &'a [Layer], depth: SampleType, adjustments: bool, items:
                     && layer.excluded_channels == 0
                     && layer.blend_if.is_default()
                     && layer.advanced.is_default()
-                    && !layer.has_active_anim_fx();
+                    && !layer.has_active_anim_fx()
+                    && !layer.has_active_anim_motion();
                 match layer.blend {
                     BlendMode::PassThrough if open => collect(&g.children, depth, adjustments, items, level + 1)?,
                     BlendMode::Normal if open => collect(&g.children, depth, false, items, level + 1)?,

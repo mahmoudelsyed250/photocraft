@@ -1133,11 +1133,14 @@ impl Document {
         false
     }
 
-    /// True when at least one layer (at any nesting depth) sits off the neutral `Z = 0` stage plane.
+    /// True when at least one layer (at any nesting depth) sits off the neutral `Z = 0` stage plane
+    /// or has an enabled keyframed `DepthZ` motion track.
     pub fn has_depth_layers(&self) -> bool {
         let mut stack: Vec<&Layer> = self.layers.iter().collect();
         while let Some(layer) = stack.pop() {
-            if layer.z_depth.abs() > 1e-4 {
+            if layer.z_depth.abs() > 1e-4
+                || layer.anim_motion.as_deref().is_some_and(|m| m.enabled && m.track(AnimChannelId::DepthZ).is_some_and(|t| !t.is_empty()))
+            {
                 return true;
             }
             if let Some(children) = layer.children() {

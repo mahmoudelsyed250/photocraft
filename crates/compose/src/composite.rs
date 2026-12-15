@@ -1,7 +1,12 @@
-use super::content::{channel_weights, empty_in, render_content, restore_channels, surface_to_buffer};
+use std::borrow::Cow;
+
+use photocraft_geom::Affine;
+
+use super::content::{channel_weights, empty_in, render_content, render_content_with_motion, restore_channels, surface_to_buffer};
 use super::ctx::Ctx;
 use super::extents::{effects_frame, mask_k, mask_vals, recycle_mask, shapeless_stroke_bounds};
-use super::fx_cache::effect_maps;
+use super::fx_cache::effect_maps_with_motion;
+use super::motion::{affine_is_identity, layer_local_affine, layer_local_pose, transform_rect_bounds};
 use super::{BlendMode, Buffer, Fill, Layer, LayerContent, Rect, Surface, advanced, blend, effects, psblend, shape_split};
 
 /// Composite an isolated group's sibling list (bottom→top) onto `backdrop` (its own buffer).
@@ -129,6 +134,7 @@ pub fn occludes_below(layer: &Layer, mode: photocraft_color::ColorMode) -> bool 
         && !layer.vector_mask.as_ref().is_some_and(|m| m.enabled)
         && !effects::has_effects(layer)
         && !layer.has_active_anim_fx()
+        && !layer.has_active_anim_motion()
         && layer.excluded_channels == 0
         && !blend_if_active(layer, mode)
 }
@@ -209,7 +215,7 @@ thread_local! {
 /// is mixed back towards `before` (the backdrop without it) where the ranges hide the layer.
 /// Mixing premultiplied colour by `k` equals compositing the layer at `k` × its alpha, since
 /// every blend mode's source-over result is linear in the source alpha.
-fn apply_blend_if(layer: &Layer, before: &Buffer, out: &mut Buffer, cx: &Ctx) {
+fn apply_blend_if(layer: &Layer, before: &Buffer, out: &mut Buffer, world_affine: Affine, cx: &Ctx) {
     // "This Layer" is the layer's own colour. An adjustment layer (no content of its own) is
     // judged by its result at full strength, before Opacity and its mask mix it in, as Photoshop
     // does (#9542). Groups nested deeper than `MAX_BLEND_IF_GROUP_DEPTH` Blend Ifs are judged by
@@ -225,7 +231,7 @@ fn apply_blend_if(layer: &Layer, before: &Buffer, out: &mut Buffer, cx: &Ctx) {
         None
     } else {
         BLEND_IF_GROUPS.with(|d| d.set(nested + u32::from(is_group)));
-        let own = render_content(layer, out.rect, cx);
+        let own = render_content_with_motion(layer, out.rect, world_affine, cx);
         BLEND_IF_GROUPS.with(|d| d.set(nested));
         own
     };
@@ -260,8 +266,9 @@ pub(crate) fn composite_layer(layer: &Layer, clipped: &[Layer], backdrop: &mut B
     let w = channel_weights(layer, cx.mode);
     let blend_if = blend_if_active(layer, cx.mode);
     let before = (w.is_some() || blend_if).then(|| backdrop.clone());
+    let world_affine = layer_local_affine(layer, cx.canvas, cx.anim_frame).then(&scope.world_affine);
     match ko {
-        Some(target) => advanced::knockout(layer, backdrop, target, false, cx, |b| composite_layer_any(layer, clipped, b, cx, scope)),
+        Some(target) => advanced::knockout(layer, backdrop, target, false, world_affine, cx, |b| composite_layer_any(layer, clipped, b, cx, scope)),
         None => composite_layer_any(layer, clipped, backdrop, cx, scope),
     }
     if let Some(before) = &before {
@@ -269,7 +276,7 @@ pub(crate) fn composite_layer(layer: &Layer, clipped: &[Layer], backdrop: &mut B
             restore_channels(backdrop, before, w);
         }
         if blend_if {
-            apply_blend_if(layer, before, backdrop, cx);
+            apply_blend_if(layer, before, backdrop, world_affine, cx);
         }
     }
 }
@@ -343,15 +350,87 @@ pub(crate) fn composite_pixel_layer(layer: &Layer, surf: &Surface, backdrop: &mu
     recycle_mask(mv);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn composite_passthrough_group(
+    layer: &Layer,
+    children: &[Layer],
+    clipped: &[Layer],
+    backdrop: &mut Buffer,
+    cx: &Ctx,
+    scope: advanced::Scope,
+    world_affine: Affine,
+    opacity: f32,
+) {
+    let rect = backdrop.rect;
+    let needs_mix = opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some();
+    let has_clipped = clipped.iter().any(|c| c.visible);
+    // Children can draw directly unless mixing or clipping needs the original backdrop.
+    let before = (needs_mix || has_clipped).then(|| backdrop.clone());
+    let child_scope = if world_affine == scope.world_affine { scope.pass_through() } else { scope.pass_through_with_affine(world_affine) };
+    composite_stack_at(children, backdrop, cx, child_scope);
+    if needs_mix && let Some(before) = &before {
+        let mv = mask_vals(layer, rect, cx);
+        for (i, (p, a)) in backdrop.px.iter_mut().zip(&before.px).enumerate() {
+            let k = opacity * mask_k(&mv, i);
+            let b = *p;
+            // Coverage mixes premultiplied colour; the stored buffer remains straight alpha.
+            let wa = a[3] * (1.0 - k);
+            let wb = b[3] * k;
+            let alpha = wa + wb;
+            *p = if alpha > 0.0 {
+                let c = |c: usize| (a[c] * wa + b[c] * wb) / alpha;
+                [c(0), c(1), c(2), alpha]
+            } else {
+                [0.0; 4]
+            };
+        }
+        recycle_mask(mv);
+    }
+    // A Frame's stroke over the frame's content, at the group's opacity.
+    if let Some(stroke) = shape_split::frame_stroke(layer, cx.canvas, cx.depth) {
+        blend_into(backdrop, &surface_to_buffer(&stroke, rect), BlendMode::Normal, opacity);
+    }
+    // Layers clipped to a pass-through group sit atop the group's
+    // isolated rendering; their effect (isolated result with vs. without
+    // them, each placed over the original backdrop) is added to the
+    // pass-through result. Exact when the children blend Normal, close
+    // otherwise (matches psd-tools clipping-mask3/4/5).
+    if has_clipped && let (Some(before), Some(iso)) = (before, render_content(layer, rect, cx)) {
+        let mut clipped_iso = iso.clone();
+        advanced::composite_clipped(clipped, &mut clipped_iso, scope.world_affine, cx);
+        let mut without = before.clone();
+        blend_into(&mut without, &iso, BlendMode::Normal, opacity);
+        let mut with = before;
+        blend_into(&mut with, &clipped_iso, BlendMode::Normal, opacity);
+        for ((p, w), wo) in backdrop.px.iter_mut().zip(&with.px).zip(&without.px) {
+            // Work premultiplied so transparent areas stay consistent.
+            let pa = p[3];
+            let mut pm = [p[0] * pa, p[1] * pa, p[2] * pa, pa];
+            for c in 0..3 {
+                pm[c] += w[c] * w[3] - wo[c] * wo[3];
+            }
+            pm[3] += w[3] - wo[3];
+            let a = pm[3].clamp(0.0, 1.0);
+            *p = if a > 0.0 { [(pm[0] / a).clamp(0.0, 1.0), (pm[1] / a).clamp(0.0, 1.0), (pm[2] / a).clamp(0.0, 1.0), a] } else { [0.0; 4] };
+        }
+    }
+}
+
 pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: &mut Buffer, cx: &Ctx, scope: advanced::Scope) {
     let rect = backdrop.rect;
+    let pose = layer_local_pose(layer, cx.anim_frame);
+    let effective_layer_opacity = (layer.opacity * pose.opacity).clamp(0.0, 1.0);
+    let opacity = effective_layer_opacity * layer.fill_opacity;
+    let world_affine = layer_local_affine(layer, cx.canvas, cx.anim_frame).then(&scope.world_affine);
+    let has_spatial_motion = !affine_is_identity(&world_affine);
+    let has_motion_opacity = (pose.opacity - 1.0).abs() > 1e-4;
+
     // A TSL-off stroke base that is transparent here can still have visible clipped siblings;
     // keep the full clipping path for it instead of the stroke-bounds shortcut. Other bases keep
     // the usual skip (their clipped layers vanish with them).
-    if (clipped.is_empty() || shapeless_stroke_bounds(layer).is_none()) && empty_in(layer, rect) {
+    if !has_spatial_motion && (clipped.is_empty() || shapeless_stroke_bounds(layer).is_none()) && empty_in(layer, rect) {
         return;
     }
-    let opacity = layer.opacity * layer.fill_opacity;
 
     // Pass-through groups composite their children straight into the backdrop. Below 100% fill
     // Photoshop renders the group isolated, like Normal (psd-tools passthrough_fill_*: an
@@ -361,8 +440,14 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
     // while such a group's blend modes still reach the backdrop (passthrough_clipping_mask_blendmode).
     // A group with Blend If renders isolated too: an adjustment inside it no longer changes the
     // layers beneath (#9554).
-    let clip_base_adjusts = clipped.iter().any(|c| c.visible)
+    // Cutout Rigging: when a PassThrough group has spatial motion without a mask, vector mask, or
+    // visible clipped siblings, propagate `world_affine` down into children so nested rig groups
+    // resample each leaf exactly once.
+    let has_clipped = clipped.iter().any(|c| c.visible);
+    let clip_base_adjusts = has_clipped
         && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
+    let motion_needs_iso = has_spatial_motion
+        && (layer.mask.as_ref().is_some_and(|m| m.enabled) || layer.vector_mask.as_ref().is_some_and(|vm| vm.enabled) || has_clipped);
     if let LayerContent::Group(g) = &layer.content
         && layer.frame.is_none()
         && layer.blend == BlendMode::PassThrough
@@ -371,58 +456,9 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         && !layer.has_active_anim_fx()
         && !clip_base_adjusts
         && !blend_if_active(layer, cx.mode)
+        && !motion_needs_iso
     {
-        let needs_mix = opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some();
-        let has_clipped = clipped.iter().any(|c| c.visible);
-        // Children can draw directly unless mixing or clipping needs the original backdrop.
-        let before = (needs_mix || has_clipped).then(|| backdrop.clone());
-        composite_stack_at(&g.children, backdrop, cx, scope.pass_through());
-        if needs_mix && let Some(before) = &before {
-            let mv = mask_vals(layer, rect, cx);
-            for (i, (p, a)) in backdrop.px.iter_mut().zip(&before.px).enumerate() {
-                let k = opacity * mask_k(&mv, i);
-                let b = *p;
-                // Coverage mixes premultiplied colour; the stored buffer remains straight alpha.
-                let wa = a[3] * (1.0 - k);
-                let wb = b[3] * k;
-                let alpha = wa + wb;
-                *p = if alpha > 0.0 {
-                    let c = |c: usize| (a[c] * wa + b[c] * wb) / alpha;
-                    [c(0), c(1), c(2), alpha]
-                } else {
-                    [0.0; 4]
-                };
-            }
-            recycle_mask(mv);
-        }
-        // A Frame's stroke over the frame's content, at the group's opacity.
-        if let Some(stroke) = shape_split::frame_stroke(layer, cx.canvas, cx.depth) {
-            blend_into(backdrop, &surface_to_buffer(&stroke, rect), BlendMode::Normal, opacity);
-        }
-        // Layers clipped to a pass-through group sit atop the group's
-        // isolated rendering; their effect (isolated result with vs. without
-        // them, each placed over the original backdrop) is added to the
-        // pass-through result. Exact when the children blend Normal, close
-        // otherwise (matches psd-tools clipping-mask3/4/5).
-        if has_clipped && let (Some(before), Some(iso)) = (before, render_content(layer, rect, cx)) {
-            let mut clipped_iso = iso.clone();
-            advanced::composite_clipped(clipped, &mut clipped_iso, cx);
-            let mut without = before.clone();
-            blend_into(&mut without, &iso, BlendMode::Normal, opacity);
-            let mut with = before;
-            blend_into(&mut with, &clipped_iso, BlendMode::Normal, opacity);
-            for ((p, w), wo) in backdrop.px.iter_mut().zip(&with.px).zip(&without.px) {
-                // Work premultiplied so transparent areas stay consistent.
-                let pa = p[3];
-                let mut pm = [p[0] * pa, p[1] * pa, p[2] * pa, pa];
-                for c in 0..3 {
-                    pm[c] += w[c] * w[3] - wo[c] * wo[3];
-                }
-                pm[3] += w[3] - wo[3];
-                let a = pm[3].clamp(0.0, 1.0);
-                *p = if a > 0.0 { [(pm[0] / a).clamp(0.0, 1.0), (pm[1] / a).clamp(0.0, 1.0), (pm[2] / a).clamp(0.0, 1.0), a] } else { [0.0; 4] };
-            }
-        }
+        composite_passthrough_group(layer, &g.children, clipped, backdrop, cx, scope, world_affine, opacity);
         return;
     }
 
@@ -437,7 +473,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         adjusted.px.copy_from_slice(&backdrop.px);
         cx.apply_adjustment(adj, &mut adjusted);
         // Clipped layers onto an adjustment are uncommon; they composite atop the adjusted result.
-        advanced::composite_clipped(clipped, &mut adjusted, cx);
+        advanced::composite_clipped(clipped, &mut adjusted, scope.world_affine, cx);
         if layer.blend == BlendMode::Dissolve {
             // An adjustment has no standalone source alpha. Its effective coverage comes from its
             // own opacity and mask, not a continuous RGB mix (#3050).
@@ -454,8 +490,11 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         } else {
             // Fill below 100% in one of the special eight changes the blend itself and leaves
             // coverage to Opacity, as for a pixel layer (psblend::composite_fill, #9501).
-            let (k, fill) =
-                if layer.fill_opacity < 1.0 && psblend::fill_is_special(layer.blend) { (layer.opacity, layer.fill_opacity) } else { (opacity, 1.0) };
+            let (k, fill) = if layer.fill_opacity < 1.0 && psblend::fill_is_special(layer.blend) {
+                (effective_layer_opacity, layer.fill_opacity)
+            } else {
+                (opacity, 1.0)
+            };
             match &mv {
                 Some(m) => blend_back(&mut backdrop.px, &adjusted.px, m.iter().map(|v| k * v), layer.blend, fill),
                 None => blend_back(&mut backdrop.px, &adjusted.px, std::iter::repeat(k), layer.blend, fill),
@@ -471,31 +510,34 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         let src = advanced::effects_source(layer);
         let hide = advanced::hiding_mask(layer, rect, cx);
         let before = hide.as_ref().map(|_| backdrop.clone());
-        composite_layer_effects(&src, clipped, backdrop, cx);
+        composite_layer_effects(&src, clipped, backdrop, world_affine, scope.world_affine, effective_layer_opacity, cx);
         if let (Some(m), Some(b)) = (&hide, &before) {
             advanced::apply_hiding_mask(backdrop, b, m);
         }
         recycle_mask(hide);
         return;
     }
+    let no_motion_fast = !has_spatial_motion && !has_motion_opacity;
     if !layer.has_active_anim_fx()
+        && no_motion_fast
         && let Some((mut content, stroke, mask)) = shape_parts(layer, clipped, rect, cx)
     {
-        advanced::composite_clipped(clipped, &mut content, cx);
+        advanced::composite_clipped(clipped, &mut content, scope.world_affine, cx);
         for (i, (p, s)) in content.px.iter_mut().zip(&stroke.px).enumerate() {
             *p = psblend::composite(BlendMode::Normal, *p, *s, 1.0);
             p[3] *= mask_k(&mask, i);
         }
-        blend_layer_into(backdrop, &content, layer, cx, 1.0);
+        blend_layer_into(backdrop, &content, layer, effective_layer_opacity, cx, 1.0);
         recycle_mask(mask);
         return;
     }
     if !layer.has_active_anim_fx()
+        && no_motion_fast
         && !matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_))
         && let Some(s) = layer.surface()
         && layer.blend == BlendMode::Normal
         && opacity >= 1.0
-        && !clipped.iter().any(|c| c.visible)
+        && !has_clipped
         && layer.mask.is_none()
         && layer.vector_mask.is_none()
         && text_gamma(layer) == 1.0
@@ -515,34 +557,59 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
     // The row-at-a-time fast path blends like `blend_into_fill`; Transparency Shapes Layer off
     // with one of the special eight needs `blend_layer_into`'s per-pixel mask split.
     if !layer.has_active_anim_fx()
+        && no_motion_fast
         && clipped.is_empty()
         && (layer.advanced.transparency_shapes || !psblend::fill_is_special(layer.blend))
         && let Some(surf) = pixel_surface(layer)
     {
         return composite_pixel_layer(layer, surf, backdrop, cx);
     }
-    let Some(mut content) = render_content(layer, rect, cx) else { return };
-    advanced::composite_clipped(clipped, &mut content, cx);
-    blend_layer_into(backdrop, &content, layer, cx, text_gamma(layer));
+    let Some(mut content) = render_content_with_motion(layer, rect, world_affine, cx) else { return };
+    advanced::composite_clipped(clipped, &mut content, scope.world_affine, cx);
+    blend_layer_into(backdrop, &content, layer, effective_layer_opacity, cx, text_gamma(layer));
+}
+
+/// Returns `layer` borrowed when `effective_opacity` matches `layer.opacity`, or an owned clone
+/// with `opacity = effective_opacity` so effects fade cleanly with motion opacity.
+fn layer_with_effective_opacity(layer: &Layer, effective_opacity: f32) -> Cow<'_, Layer> {
+    if (effective_opacity - layer.opacity).abs() <= 1e-4 {
+        Cow::Borrowed(layer)
+    } else {
+        let mut owned = layer.clone();
+        owned.opacity = effective_opacity;
+        Cow::Owned(owned)
+    }
 }
 
 /// A layer with effects (and its clipping group) onto `backdrop`.
-fn composite_layer_effects(layer: &Layer, clipped: &[Layer], backdrop: &mut Buffer, cx: &Ctx) {
+fn composite_layer_effects(
+    layer: &Layer,
+    clipped: &[Layer],
+    backdrop: &mut Buffer,
+    world_affine: Affine,
+    parent_affine: Affine,
+    effective_opacity: f32,
+    cx: &Ctx,
+) {
     let rect = backdrop.rect;
+    let has_spatial = !affine_is_identity(&world_affine);
     // Neighbourhoods are already captured by the full-region effect maps;
     // content and effect application only need the output rectangle.
     // A stroked shape's vector stroke stays above its clipped layers and interior effects.
-    let (mut content, parts) = match split_parts(layer, rect, cx) {
+    let (mut content, parts) = match if has_spatial { None } else { split_parts(layer, rect, cx) } {
         Some((fill, stroke, mask)) => (fill, Some((stroke, mask))),
         None => {
-            let Some(content) = render_content(layer, rect, cx) else { return };
+            let Some(content) = render_content_with_motion(layer, rect, world_affine, cx) else { return };
             (content, None)
         }
     };
-    advanced::composite_clipped(clipped, &mut content, cx);
+    advanced::composite_clipped(clipped, &mut content, parent_affine, cx);
     let vstroke = parts.as_ref().map(|(s, m)| effects::VectorStroke { stroke: s, mask: m.as_deref() });
-    let maps = effect_maps(layer, rect, cx);
-    effects::composite_with_effects_prepared(layer, &content, backdrop, &maps, effects_frame(layer, cx.canvas), cx.patterns, vstroke);
+    let maps = effect_maps_with_motion(layer, rect, world_affine, cx);
+    let base_frame = effects_frame(layer, cx.canvas);
+    let fx_frame = if has_spatial { transform_rect_bounds(base_frame, &world_affine) } else { base_frame };
+    let eff_layer = layer_with_effective_opacity(layer, effective_opacity);
+    effects::composite_with_effects_prepared(&eff_layer, &content, backdrop, &maps, fx_frame, cx.patterns, vstroke);
     if let Some((_, mask)) = parts {
         recycle_mask(mask);
     }
@@ -569,7 +636,7 @@ fn shape_parts(layer: &Layer, clipped: &[Layer], rect: Rect, cx: &Ctx) -> Option
 /// the fill's interior effects beneath the vector stroke (psd-tools stroke-composite: a colour
 /// overlay leaves the stroke, the stroke effect covers it).
 fn split_parts(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<(Buffer, Buffer, Option<Vec<f32>>)> {
-    if layer.has_active_anim_fx() {
+    if layer.has_active_anim_fx() || layer.has_active_anim_motion() {
         return None;
     }
     let LayerContent::Shape(sh) = &layer.content else { return None };
@@ -585,29 +652,33 @@ pub(crate) fn texture_ctx<'a>(layer: &Layer, region: Rect, cx: &Ctx<'a>) -> effe
 
 /// Composite `layer` onto `base` restricted to the base's alpha (clipping mask semantics),
 /// honouring its channel restrictions and Blend If.
-pub(crate) fn composite_atop(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
+pub(crate) fn composite_atop(layer: &Layer, base: &mut Buffer, parent_affine: Affine, cx: &Ctx) {
     let w = channel_weights(layer, cx.mode);
     let blend_if = blend_if_active(layer, cx.mode);
     let before = (w.is_some() || blend_if).then(|| base.clone());
-    composite_atop_any(layer, base, cx);
+    let child_world = layer_local_affine(layer, cx.canvas, cx.anim_frame).then(&parent_affine);
+    composite_atop_any(layer, base, child_world, cx);
     if let Some(before) = &before {
         if let Some(w) = w {
             restore_channels(base, before, w);
         }
         if blend_if {
-            apply_blend_if(layer, before, base, cx);
+            apply_blend_if(layer, before, base, child_world, cx);
         }
     }
 }
 
-fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
+fn composite_atop_any(layer: &Layer, base: &mut Buffer, child_world: Affine, cx: &Ctx) {
     let rect = base.rect;
+    let pose = layer_local_pose(layer, cx.anim_frame);
+    let effective_layer_opacity = (layer.opacity * pose.opacity).clamp(0.0, 1.0);
+    let has_spatial = !affine_is_identity(&child_world);
     if let LayerContent::Adjustment(adj) = &layer.content {
         let mut adjusted = base.clone();
         cx.apply_adjustment(adj, &mut adjusted);
         let mv = mask_vals(layer, rect, cx);
         for (i, p) in base.px.iter_mut().enumerate() {
-            let k = layer.opacity * layer.fill_opacity * mask_k(&mv, i);
+            let k = effective_layer_opacity * layer.fill_opacity * mask_k(&mv, i);
             let a = adjusted.px[i];
             if layer.blend == BlendMode::Dissolve {
                 let x = rect.x0 + (i % rect.width() as usize) as i32;
@@ -633,10 +704,10 @@ fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
         let hide = advanced::hiding_mask(layer, rect, cx);
         let src = advanced::effects_source(layer);
         let layer = src.as_ref();
-        let (content, parts) = match split_parts(layer, rect, cx) {
+        let (content, parts) = match if has_spatial { None } else { split_parts(layer, rect, cx) } {
             Some((fill, stroke, mask)) => (fill, Some((stroke, mask))),
             None => {
-                let Some(content) = render_content(layer, rect, cx) else {
+                let Some(content) = render_content_with_motion(layer, rect, child_world, cx) else {
                     recycle_mask(hide);
                     return;
                 };
@@ -645,8 +716,11 @@ fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
         };
         let vstroke = parts.as_ref().map(|(s, m)| effects::VectorStroke { stroke: s, mask: m.as_deref() });
         let mut opaque = Buffer { rect, px: base.px.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect() };
-        let maps = effect_maps(layer, rect, cx);
-        effects::composite_with_effects_prepared(layer, &content, &mut opaque, &maps, effects_frame(layer, cx.canvas), cx.patterns, vstroke);
+        let maps = effect_maps_with_motion(layer, rect, child_world, cx);
+        let base_frame = effects_frame(layer, cx.canvas);
+        let fx_frame = if has_spatial { transform_rect_bounds(base_frame, &child_world) } else { base_frame };
+        let eff_layer = layer_with_effective_opacity(layer, effective_layer_opacity);
+        effects::composite_with_effects_prepared(&eff_layer, &content, &mut opaque, &maps, fx_frame, cx.patterns, vstroke);
         if let Some((_, mask)) = parts {
             recycle_mask(mask);
         }
@@ -662,8 +736,8 @@ fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
         }
         return;
     }
-    let Some(content) = render_content(layer, rect, cx) else { return };
-    let opacity = layer.opacity * layer.fill_opacity;
+    let Some(content) = render_content_with_motion(layer, rect, child_world, cx) else { return };
+    let opacity = effective_layer_opacity * layer.fill_opacity;
     let gamma = text_gamma(layer);
     for (i, p) in base.px.iter_mut().enumerate() {
         let alpha = p[3];
@@ -698,8 +772,8 @@ pub(crate) fn blend_into(backdrop: &mut Buffer, src: &Buffer, mode: BlendMode, o
 /// masks) inside the blend, as Fill: Photoshop composites a pixel of alpha `a` at Fill `f` as
 /// an opaque one at Fill `a × f`, covering the backdrop with Opacity × masks only. Other modes
 /// look the same either way (#5692).
-fn blend_layer_into(backdrop: &mut Buffer, src: &Buffer, layer: &Layer, cx: &Ctx, gamma: f32) {
-    let (mode, opacity, fill) = (layer.blend, layer.opacity, layer.fill_opacity);
+fn blend_layer_into(backdrop: &mut Buffer, src: &Buffer, layer: &Layer, opacity: f32, cx: &Ctx, gamma: f32) {
+    let (mode, fill) = (layer.blend, layer.fill_opacity);
     if layer.advanced.transparency_shapes || !psblend::fill_is_special(mode) {
         return blend_into_fill(backdrop, src, mode, opacity, fill, gamma);
     }

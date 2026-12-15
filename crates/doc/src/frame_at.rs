@@ -168,7 +168,12 @@ impl Document {
             }
             // Only running effects make the stamp depend on time, so held frames keep sharing it.
             if props.fx_enabled && fx.has_any_effect() {
-                let (phase, env) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
+                let (phase, env) = if let Some(m) = l.anim_motion.as_deref().filter(|m| m.is_active() && m.has_fx_keys()) {
+                    let eff_fx = m.eval_fx_at(fx, frame);
+                    eff_fx.timing.eval_time_and_envelope(frame, fps, scene_duration)
+                } else {
+                    fx.timing.eval_time_and_envelope(frame, fps, scene_duration)
+                };
                 canon_f32_bits(phase).hash(h);
                 canon_f32_bits(env).hash(h);
             }
@@ -1291,5 +1296,46 @@ mod tests {
         assert_ne!(before_disable, doc.content_stamp(1));
         assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
         assert_eq!(doc.content_stamp(1), doc.content_stamp(5));
+    }
+
+    #[test]
+    fn content_stamp_tracks_keyed_fx_timing_speed_and_has_depth_layers_tracks_keyed_z() {
+        use crate::{AnimChannelId, AnimFxTiming, AnimFxWave, CameraInterp, LayerAnimFx, LayerMotion, ScalarKey};
+
+        let mut layer = Layer::raster("Banner", PixelFormat::RGBA8);
+        layer.surface_mut().expect("raster").write_pixel(0, 0, &[0.2, 0.7, 1.0, 1.0]);
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 0.0, seamless_loop: false, ..Default::default() },
+            wave: AnimFxWave { enabled: true, amplitude_px: 12.0, ..Default::default() },
+            ..Default::default()
+        }));
+        let mut doc = doc_with(layer);
+        doc.timeline = Some(crate::Timeline::new(24, 24.0));
+
+        // Base speed is 0.0 without keyed FX overrides: frames share the same stamp.
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3));
+
+        // Key FxTimingSpeed from 0.0 at frame 0 to 2.0 held from frame 2 onward.
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::FxTimingSpeed, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::FxTimingSpeed, ScalarKey { frame: 2, value: 2.0, interp: CameraInterp::Hold, breakdown: false });
+        doc.layers[0].anim_motion = Some(Box::new(motion));
+
+        // Even across the held speed=2.0 segment (frames 2, 3, 4), the evaluated timing phase advances.
+        assert_ne!(doc.content_stamp(0), doc.content_stamp(1));
+        assert_ne!(doc.content_stamp(2), doc.content_stamp(3), "keyed FxTimingSpeed must invalidate content_stamp across held speed frames");
+        assert_ne!(doc.content_stamp(3), doc.content_stamp(4));
+
+        // Keying DepthZ on a neutral z_depth = 0.0 layer makes has_depth_layers() return true.
+        assert_eq!(doc.layers[0].z_depth, 0.0);
+        assert!(!doc.has_depth_layers());
+        doc.layers[0].anim_motion.as_mut().expect("motion").set_key(
+            AnimChannelId::DepthZ,
+            ScalarKey { frame: 0, value: -120.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        assert!(doc.has_depth_layers());
+        doc.layers[0].anim_motion.as_mut().expect("motion").enabled = false;
+        assert!(!doc.has_depth_layers(), "disabled anim_motion must not count as a depth layer");
     }
 }
