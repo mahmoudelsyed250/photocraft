@@ -1,0 +1,1288 @@
+//! Per-layer keyframed motion commands: author, edit, shift, clear, toggle, and inspect
+//! [`LayerMotion`] scalar tracks and transform pivot with atomic 1-Undo history and strict
+//! hostile-input validation.
+
+use std::collections::BTreeMap;
+
+use photocraft_doc::camera::{CameraInterp, MAX_BEZIER_Y};
+use photocraft_doc::motion::{AnimChannelId, LayerMotion, LayerTransformPose, MAX_MOTION_CHANNELS, MAX_MOTION_OFFSET_PX, MAX_SCALAR_KEYS, ScalarKey};
+use photocraft_doc::{Document, LayerId};
+use serde_json::{Map, Value, json};
+
+use crate::commands::{CommandSpec, layer_param};
+use crate::timeline_cmds::MAX_DURATION;
+use crate::{EngineError, Result, Session};
+
+const MAX_FRAME_LIST: usize = 10_000;
+const MAX_CHANNEL_LIST: usize = 256;
+const MAX_FRAME_U32: u32 = MAX_DURATION as u32;
+
+fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
+    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
+}
+
+fn has_doc(s: &Session) -> std::result::Result<(), String> {
+    if s.active().is_some() { Ok(()) } else { Err("no document".into()) }
+}
+
+fn has_layer_target(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    if s.active().is_some_and(|st| st.active_layer.is_some()) { Ok(()) } else { Err("no active layer".into()) }
+}
+
+/// Checks ONLY `locks.all || locks.pixels` so default Background layers (which lock position only)
+/// remain editable for non-destructive motion.
+fn ensure_motion_layer_unlocked(doc: &Document, id: LayerId) -> Result<()> {
+    let layer = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let locks = doc.effective_locks(id);
+    if locks.all || locks.pixels {
+        return Err(EngineError::Other(format!("Could not complete your request because the layer \"{}\" is locked", layer.name)));
+    }
+    Ok(())
+}
+
+fn default_frame(doc: &Document) -> u32 {
+    doc.timeline.as_ref().map_or(0, |t| t.current.min(MAX_DURATION) as u32)
+}
+
+// ---------- strict JSON readers ----------
+
+fn object_param<'a>(cmd: &str, p: &'a Value) -> Result<&'a Map<String, Value>> {
+    p.as_object().ok_or_else(|| bad(cmd, "expected a JSON object"))
+}
+
+fn opt_root_object<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a Map<String, Value>>> {
+    match p {
+        Value::Object(m) => Ok(Some(m)),
+        Value::Null => Ok(None),
+        _ => Err(bad(cmd, "expected a JSON object")),
+    }
+}
+
+fn opt_bool(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a boolean, got {v}"))),
+    }
+}
+
+fn req_bool(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<bool> {
+    match obj.get(key) {
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a boolean, got {v}"))),
+        None => Err(bad(cmd, format!("missing `{key}`"))),
+    }
+}
+
+fn parse_f32_in_range(cmd: &str, label: &str, v: &Value, lo: f32, hi: f32) -> Result<f32> {
+    let Some(x) = v.as_f64() else {
+        return Err(bad(cmd, format!("`{label}` must be a finite number in {lo}..={hi}, got {v}")));
+    };
+    let n = x as f32;
+    if x.is_finite() && n.is_finite() && (lo..=hi).contains(&n) && !(lo == 0.0 && x < 0.0) {
+        Ok(n)
+    } else {
+        Err(bad(cmd, format!("`{label}` must be a finite number in {lo}..={hi}, got {v}")))
+    }
+}
+
+fn parse_channel_id(cmd: &str, raw: &str) -> Result<AnimChannelId> {
+    AnimChannelId::from_id(raw).ok_or_else(|| bad(cmd, format!("unknown motion channel {raw:?}")))
+}
+
+fn parse_channel_value(cmd: &str, ch: AnimChannelId, v: &Value) -> Result<f32> {
+    let (_, lo, hi) = ch.bounds();
+    parse_f32_in_range(cmd, ch.id(), v, lo, hi)
+}
+
+fn parse_u32_frame(cmd: &str, v: &Value, label: &str) -> Result<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n <= MAX_FRAME_U32)
+        .ok_or_else(|| bad(cmd, format!("`{label}` must be an integer in 0..={MAX_FRAME_U32}, got {v}")))
+}
+
+fn opt_frame(cmd: &str, obj: Option<&Map<String, Value>>, key: &str) -> Result<Option<u32>> {
+    let Some(v) = obj.and_then(|m| m.get(key)).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    parse_u32_frame(cmd, v, key).map(Some)
+}
+
+fn parse_frames_array(cmd: &str, v: &Value) -> Result<Vec<u32>> {
+    let arr = v
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= MAX_FRAME_LIST)
+        .ok_or_else(|| bad(cmd, format!("`frames` must be a non-empty array of at most {MAX_FRAME_LIST} frame indices")))?;
+    let mut frames = Vec::with_capacity(arr.len());
+    for item in arr {
+        frames.push(parse_u32_frame(cmd, item, "frames[]")?);
+    }
+    frames.sort_unstable();
+    frames.dedup();
+    Ok(frames)
+}
+
+fn parse_frame_list(cmd: &str, obj: Option<&Map<String, Value>>, fallback: u32) -> Result<Vec<u32>> {
+    let single = obj.and_then(|m| m.get("frame")).filter(|v| !v.is_null());
+    let multi = obj.and_then(|m| m.get("frames")).filter(|v| !v.is_null());
+    match (single, multi) {
+        (Some(_), Some(_)) => Err(bad(cmd, "specify either `frame` or `frames`, not both")),
+        (Some(v), None) => Ok(vec![parse_u32_frame(cmd, v, "frame")?]),
+        (None, Some(v)) => parse_frames_array(cmd, v),
+        (None, None) => Ok(vec![fallback]),
+    }
+}
+
+fn parse_opt_channels(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Option<Vec<AnimChannelId>>> {
+    let single = obj.and_then(|m| m.get("channel")).filter(|v| !v.is_null());
+    let multi = obj.and_then(|m| m.get("channels")).filter(|v| !v.is_null());
+    match (single, multi) {
+        (Some(_), Some(_)) => Err(bad(cmd, "specify either `channel` or `channels`, not both")),
+        (Some(v), None) => {
+            let s = v.as_str().ok_or_else(|| bad(cmd, format!("`channel` must be a string, got {v}")))?;
+            Ok(Some(vec![parse_channel_id(cmd, s)?]))
+        }
+        (None, Some(v)) => {
+            let arr = v
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= MAX_CHANNEL_LIST)
+                .ok_or_else(|| bad(cmd, format!("`channels` must be a non-empty array of at most {MAX_CHANNEL_LIST} channel ids")))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| bad(cmd, format!("`channels[]` entries must be strings, got {item}")))?;
+                out.push(parse_channel_id(cmd, s)?);
+            }
+            out.sort_unstable();
+            out.dedup();
+            Ok(Some(out))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_interp(cmd: &str, v: &Value) -> Result<CameraInterp> {
+    if let Some(s) = v.as_str() {
+        return match s {
+            "hold" => Ok(CameraInterp::Hold),
+            "linear" => Ok(CameraInterp::Linear),
+            "easeIn" => Ok(CameraInterp::EaseIn),
+            "easeOut" => Ok(CameraInterp::EaseOut),
+            "easeInOut" => Ok(CameraInterp::EaseInOut),
+            _ => Err(bad(cmd, format!("unknown `interp` {s:?} (hold|linear|easeIn|easeOut|easeInOut|{{\"bezier\":[x1,y1,x2,y2]}})",))),
+        };
+    }
+    if let Some(obj) = v.as_object()
+        && obj.len() == 1
+        && let Some(arr) = obj.get("bezier").and_then(Value::as_array)
+        && let [v_x1, v_y1, v_x2, v_y2] = arr.as_slice()
+    {
+        let x1 = parse_f32_in_range(cmd, "interp.bezier[0]", v_x1, 0.0, 1.0)?;
+        let y1 = parse_f32_in_range(cmd, "interp.bezier[1]", v_y1, -MAX_BEZIER_Y, MAX_BEZIER_Y)?;
+        let x2 = parse_f32_in_range(cmd, "interp.bezier[2]", v_x2, 0.0, 1.0)?;
+        let y2 = parse_f32_in_range(cmd, "interp.bezier[3]", v_y2, -MAX_BEZIER_Y, MAX_BEZIER_Y)?;
+        return Ok(CameraInterp::Bezier { cp1: [x1, y1], cp2: [x2, y2] });
+    }
+    Err(bad(cmd, r#"`interp` must be "hold"|"linear"|"easeIn"|"easeOut"|"easeInOut" or {"bezier":[x1,y1,x2,y2]}"#))
+}
+
+fn opt_interp(cmd: &str, obj: &Map<String, Value>) -> Result<Option<CameraInterp>> {
+    match obj.get("interp") {
+        None => Ok(None),
+        Some(v) => parse_interp(cmd, v).map(Some),
+    }
+}
+
+fn parse_pivot_param(cmd: &str, obj: &Map<String, Value>) -> Result<Option<[f32; 2]>> {
+    let Some(v) = obj.get("pivot") else {
+        return Err(bad(cmd, "missing `pivot` (expected [x, y] or null)"));
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some([vx, vy]) = v.as_array().map(Vec::as_slice) else {
+        return Err(bad(cmd, format!("`pivot` must be [x, y] or null, got {v}")));
+    };
+    let x = parse_f32_in_range(cmd, "pivot[0]", vx, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX)?;
+    let y = parse_f32_in_range(cmd, "pivot[1]", vy, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX)?;
+    Ok(Some([x, y]))
+}
+
+fn prune_if_empty(slot: &mut Option<Box<LayerMotion>>) {
+    if slot.as_deref().is_some_and(LayerMotion::is_empty) {
+        *slot = None;
+    }
+}
+
+fn resolve_target_channels(motion: &LayerMotion, explicit: Option<&[AnimChannelId]>) -> Vec<AnimChannelId> {
+    match explicit {
+        Some(list) => list.to_vec(),
+        None => motion.tracks.keys().copied().collect(),
+    }
+}
+
+// ---------- command 1: animation.motion.setKey ----------
+
+fn parse_set_key_entries(cmd: &str, obj: &Map<String, Value>) -> Result<BTreeMap<AnimChannelId, f32>> {
+    let has_channel = obj.contains_key("channel");
+    let has_value = obj.contains_key("value");
+    let has_single = has_channel || has_value;
+    let has_batch = obj.contains_key("channels");
+
+    if has_single && has_batch {
+        return Err(bad(cmd, "specify either `channel`+`value` or `channels`, not both"));
+    }
+    if !has_single && !has_batch {
+        return Err(bad(cmd, "expected `channel`+`value` or `channels`"));
+    }
+
+    let mut entries = BTreeMap::new();
+    if has_single {
+        let ch_v = obj.get("channel").ok_or_else(|| bad(cmd, "missing `channel`"))?;
+        let ch_s = ch_v.as_str().ok_or_else(|| bad(cmd, format!("`channel` must be a string, got {ch_v}")))?;
+        let val_v = obj.get("value").ok_or_else(|| bad(cmd, "missing `value`"))?;
+        let ch = parse_channel_id(cmd, ch_s)?;
+        let val = parse_channel_value(cmd, ch, val_v)?;
+        entries.insert(ch, val);
+    } else {
+        let Some(map) = obj.get("channels").and_then(Value::as_object) else {
+            return Err(bad(cmd, "`channels` must be a non-empty JSON object"));
+        };
+        if map.is_empty() || map.len() > MAX_MOTION_CHANNELS {
+            return Err(bad(cmd, format!("`channels` must contain 1..={MAX_MOTION_CHANNELS} entries")));
+        }
+        for (k, v) in map {
+            let ch = parse_channel_id(cmd, k)?;
+            let val = parse_channel_value(cmd, ch, v)?;
+            entries.insert(ch, val);
+        }
+    }
+    Ok(entries)
+}
+
+fn apply_set_keys(
+    cmd: &str,
+    motion: &mut LayerMotion,
+    frame: u32,
+    entries: &BTreeMap<AnimChannelId, f32>,
+    interp: Option<CameraInterp>,
+    breakdown: Option<bool>,
+) -> Result<usize> {
+    let mut updated = 0usize;
+    for (&ch, &value) in entries {
+        let existing = motion.track(ch).and_then(|t| t.key_at(frame)).copied();
+        if existing.is_none() && motion.track(ch).is_some_and(|t| t.len() >= MAX_SCALAR_KEYS) {
+            return Err(bad(cmd, format!("channel `{}` reached maximum keyframe count ({MAX_SCALAR_KEYS})", ch.id())));
+        }
+        if existing.is_none() && motion.track(ch).is_none() && motion.tracks.len() >= MAX_MOTION_CHANNELS {
+            return Err(bad(cmd, format!("layer reached maximum motion channel count ({MAX_MOTION_CHANNELS})")));
+        }
+        let next = match existing {
+            Some(prev) => ScalarKey {
+                frame,
+                value,
+                interp: interp.unwrap_or(prev.interp),
+                breakdown: breakdown.unwrap_or(prev.breakdown),
+            },
+            None => ScalarKey {
+                frame,
+                value,
+                interp: interp.unwrap_or(CameraInterp::Linear),
+                breakdown: breakdown.unwrap_or(false),
+            },
+        };
+        if existing != Some(next) {
+            motion.set_key(ch, next);
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+fn motion_set_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setKey";
+    let obj = object_param(cmd, p)?;
+    let entries = parse_set_key_entries(cmd, obj)?;
+    let interp = opt_interp(cmd, obj)?;
+    let breakdown = opt_bool(cmd, obj, "breakdown")?;
+    let requested_frame = opt_frame(cmd, Some(obj), "frame")?;
+    let id = layer_param(s, p)?;
+
+    let frame = {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let frame = requested_frame.unwrap_or_else(|| default_frame(doc));
+        let before = doc.layer(id).and_then(|l| l.anim_motion.as_deref());
+        let mut preview = before.cloned().unwrap_or_default();
+        let updated = apply_set_keys(cmd, &mut preview, frame, &entries, interp, breakdown)?;
+        if updated == 0 && before == Some(&preview) {
+            return Ok(json!({
+                "layer": id.0,
+                "frame": frame,
+                "updated": 0,
+                "active": preview.is_active(),
+            }));
+        }
+        frame
+    };
+
+    s.edit("Set Motion Keyframe", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let motion = layer.anim_motion.get_or_insert_with(|| Box::new(LayerMotion::default()));
+        let updated = apply_set_keys(cmd, motion, frame, &entries, interp, breakdown)?;
+        let active = motion.is_active();
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "frame": frame,
+            "updated": updated,
+            "active": active,
+        }))
+    })
+}
+
+// ---------- command 2: animation.motion.deleteKey ----------
+
+fn apply_delete_keys(motion: &mut LayerMotion, frames: &[u32], channels: Option<&[AnimChannelId]>) -> usize {
+    let targets = resolve_target_channels(motion, channels);
+    let mut deleted = 0usize;
+    for ch in targets {
+        for &frame in frames {
+            if motion.delete_key(ch, frame) {
+                deleted += 1;
+            }
+        }
+    }
+    deleted
+}
+
+fn motion_delete_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.deleteKey";
+    let obj = opt_root_object(cmd, p)?;
+    let channels = parse_opt_channels(cmd, obj)?;
+    let id = layer_param(s, p)?;
+
+    let frames = {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let frames = parse_frame_list(cmd, obj, default_frame(doc))?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "deleted": 0, "hasMotion": false }));
+        };
+        let mut preview = before.clone();
+        let deleted = apply_delete_keys(&mut preview, &frames, channels.as_deref());
+        let after = (!preview.is_empty()).then_some(preview);
+        if deleted == 0 && after.as_ref() == Some(before) {
+            return Ok(json!({ "layer": id.0, "deleted": 0, "hasMotion": true }));
+        }
+        frames
+    };
+
+    s.edit("Delete Motion Keyframe", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let deleted = layer.anim_motion.as_deref_mut().map_or(0, |m| apply_delete_keys(m, &frames, channels.as_deref()));
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "deleted": deleted,
+            "hasMotion": layer.anim_motion.is_some(),
+        }))
+    })
+}
+
+// ---------- command 3: animation.motion.moveKeys ----------
+
+fn parse_move_spec(cmd: &str, obj: &Map<String, Value>) -> Result<(Vec<u32>, i64)> {
+    let has_frames = obj.get("frames").is_some_and(|v| !v.is_null());
+    let has_from = obj.get("fromFrame").is_some_and(|v| !v.is_null());
+    let (frames, from_frame) = match (has_frames, has_from) {
+        (true, true) => return Err(bad(cmd, "specify either `frames` or `fromFrame`, not both")),
+        (false, false) => return Err(bad(cmd, "expected `frames` or `fromFrame`")),
+        (true, false) => {
+            let v = obj.get("frames").ok_or_else(|| bad(cmd, "missing `frames`"))?;
+            (parse_frames_array(cmd, v)?, None)
+        }
+        (false, true) => {
+            let v = obj.get("fromFrame").ok_or_else(|| bad(cmd, "missing `fromFrame`"))?;
+            let f = parse_u32_frame(cmd, v, "fromFrame")?;
+            (vec![f], Some(f))
+        }
+    };
+
+    let has_delta = obj.get("delta").is_some_and(|v| !v.is_null());
+    let has_to = obj.get("toFrame").is_some_and(|v| !v.is_null());
+    let delta = match (has_delta, has_to) {
+        (true, true) => return Err(bad(cmd, "specify either `delta` or `toFrame`, not both")),
+        (false, false) => return Err(bad(cmd, "expected `delta` or `toFrame`")),
+        (true, false) => {
+            let v = obj.get("delta").ok_or_else(|| bad(cmd, "missing `delta`"))?;
+            let d = v
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| bad(cmd, format!("`delta` must be a 32-bit signed integer, got {v}")))?;
+            i64::from(d)
+        }
+        (false, true) => {
+            let from = from_frame.ok_or_else(|| bad(cmd, "`toFrame` requires `fromFrame` (use `delta` with `frames`)"))?;
+            let v = obj.get("toFrame").ok_or_else(|| bad(cmd, "missing `toFrame`"))?;
+            let to = parse_u32_frame(cmd, v, "toFrame")?;
+            i64::from(to) - i64::from(from)
+        }
+    };
+
+    for &f in &frames {
+        let target = i64::from(f) + delta;
+        if target < 0 || target > i64::from(MAX_FRAME_U32) {
+            return Err(bad(cmd, format!("shifted frame {target} (from {f} by {delta}) is out of range 0..={MAX_FRAME_U32}")));
+        }
+    }
+    Ok((frames, delta))
+}
+
+fn apply_move_keys(motion: &mut LayerMotion, frames: &[u32], delta: i64, channels: Option<&[AnimChannelId]>) -> usize {
+    if delta == 0 {
+        return 0;
+    }
+    let targets = resolve_target_channels(motion, channels);
+    let mut moved = 0usize;
+    for ch in targets {
+        let Some(track) = motion.tracks.get_mut(&ch) else {
+            continue;
+        };
+        let extracted: Vec<ScalarKey> = track.keys.iter().copied().filter(|k| frames.binary_search(&k.frame).is_ok()).collect();
+        if extracted.is_empty() {
+            continue;
+        }
+        track.keys.retain(|k| frames.binary_search(&k.frame).is_err());
+        let (def, min, max) = ch.bounds();
+        for mut k in extracted {
+            k.frame = (i64::from(k.frame) + delta) as u32;
+            track.set_key(k, def, min, max);
+            moved += 1;
+        }
+    }
+    motion.tracks.retain(|_, t| !t.is_empty());
+    moved
+}
+
+fn motion_move_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.moveKeys";
+    let obj = object_param(cmd, p)?;
+    let (frames, delta) = parse_move_spec(cmd, obj)?;
+    let channels = parse_opt_channels(cmd, Some(obj))?;
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        if delta == 0 {
+            return Ok(json!({ "layer": id.0, "moved": 0 }));
+        }
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "moved": 0 }));
+        };
+        let mut preview = before.clone();
+        let moved = apply_move_keys(&mut preview, &frames, delta, channels.as_deref());
+        if moved == 0 && &preview == before {
+            return Ok(json!({ "layer": id.0, "moved": 0 }));
+        }
+    }
+
+    s.edit("Move Motion Keyframes", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let moved = layer.anim_motion.as_deref_mut().map_or(0, |m| apply_move_keys(m, &frames, delta, channels.as_deref()));
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "moved": moved,
+        }))
+    })
+}
+
+// ---------- command 4: animation.motion.setInterp ----------
+
+fn apply_set_interp(
+    motion: &mut LayerMotion,
+    frames: &[u32],
+    channels: Option<&[AnimChannelId]>,
+    interp: Option<CameraInterp>,
+    breakdown: Option<bool>,
+) -> usize {
+    let targets = resolve_target_channels(motion, channels);
+    let mut updated = 0usize;
+    for ch in targets {
+        let Some(track) = motion.track_mut(ch) else {
+            continue;
+        };
+        for &frame in frames {
+            let Some(key) = track.key_at_mut(frame) else {
+                continue;
+            };
+            let next_interp = interp.unwrap_or(key.interp);
+            let next_breakdown = breakdown.unwrap_or(key.breakdown);
+            if key.interp != next_interp || key.breakdown != next_breakdown {
+                key.interp = next_interp;
+                key.breakdown = next_breakdown;
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
+fn motion_set_interp(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setInterp";
+    let obj = object_param(cmd, p)?;
+    let interp = opt_interp(cmd, obj)?;
+    let breakdown = opt_bool(cmd, obj, "breakdown")?;
+    if interp.is_none() && breakdown.is_none() {
+        return Err(bad(cmd, "expected at least one of `interp` or `breakdown`"));
+    }
+    let channels = parse_opt_channels(cmd, Some(obj))?;
+    let id = layer_param(s, p)?;
+
+    let frames = {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let frames = parse_frame_list(cmd, Some(obj), default_frame(doc))?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "updated": 0 }));
+        };
+        let mut preview = before.clone();
+        let updated = apply_set_interp(&mut preview, &frames, channels.as_deref(), interp, breakdown);
+        if updated == 0 && &preview == before {
+            return Ok(json!({ "layer": id.0, "updated": 0 }));
+        }
+        frames
+    };
+
+    s.edit("Set Motion Keyframe Interpolation", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let updated = layer
+            .anim_motion
+            .as_deref_mut()
+            .map_or(0, |m| apply_set_interp(m, &frames, channels.as_deref(), interp, breakdown));
+        Ok(json!({
+            "layer": id.0,
+            "updated": updated,
+        }))
+    })
+}
+
+// ---------- command 5: animation.motion.setPivot ----------
+
+fn pivot_json(pivot: Option<[f32; 2]>) -> Value {
+    match pivot {
+        Some([x, y]) => json!([x, y]),
+        None => Value::Null,
+    }
+}
+
+fn motion_set_pivot(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setPivot";
+    let obj = object_param(cmd, p)?;
+    let pivot = parse_pivot_param(cmd, obj)?;
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let before = doc.layer(id).and_then(|l| l.anim_motion.as_deref());
+        let after = match (before, pivot) {
+            (None, None) => None,
+            (None, Some(pt)) => Some(LayerMotion { pivot: Some(pt), ..LayerMotion::default() }),
+            (Some(cur), next) => {
+                let mut preview = cur.clone();
+                preview.pivot = next;
+                (!preview.is_empty()).then_some(preview)
+            }
+        };
+        if before == after.as_ref() {
+            return Ok(json!({
+                "layer": id.0,
+                "pivot": pivot_json(pivot),
+                "hasMotion": before.is_some(),
+            }));
+        }
+    }
+
+    s.edit("Set Motion Pivot", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        match pivot {
+            Some(pt) => {
+                let motion = layer.anim_motion.get_or_insert_with(|| Box::new(LayerMotion::default()));
+                motion.pivot = Some(pt);
+            }
+            None => {
+                if let Some(motion) = layer.anim_motion.as_deref_mut() {
+                    motion.pivot = None;
+                }
+            }
+        }
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "pivot": pivot_json(pivot),
+            "hasMotion": layer.anim_motion.is_some(),
+        }))
+    })
+}
+
+// ---------- command 6: animation.motion.setEnabled ----------
+
+fn motion_set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setEnabled";
+    let obj = object_param(cmd, p)?;
+    let enabled = req_bool(cmd, obj, "enabled")?;
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let Some(cur) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "enabled": enabled, "active": false, "changed": false }));
+        };
+        if cur.enabled == enabled {
+            return Ok(json!({ "layer": id.0, "enabled": cur.enabled, "active": cur.is_active(), "changed": false }));
+        }
+    }
+
+    s.edit("Set Motion Enabled", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let Some(motion) = layer.anim_motion.as_deref_mut() else {
+            return Ok(json!({ "layer": id.0, "enabled": enabled, "active": false, "changed": false }));
+        };
+        motion.enabled = enabled;
+        let active = motion.is_active();
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "enabled": enabled,
+            "active": active,
+            "changed": true,
+        }))
+    })
+}
+
+// ---------- command 7: animation.motion.clearTrack ----------
+
+#[derive(Clone)]
+enum ClearTarget {
+    All,
+    Transform,
+    Fx,
+    Channels(Vec<AnimChannelId>),
+}
+
+fn parse_clear_target(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<ClearTarget> {
+    let channels = parse_opt_channels(cmd, obj)?;
+    let scope = match obj.and_then(|m| m.get("scope")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.as_str() {
+            "all" => Some(ClearTarget::All),
+            "transform" => Some(ClearTarget::Transform),
+            "fx" => Some(ClearTarget::Fx),
+            _ => return Err(bad(cmd, format!("unknown `scope` {s:?} (transform|fx|all)"))),
+        },
+        Some(v) => return Err(bad(cmd, format!("`scope` must be a string, got {v}"))),
+    };
+    match (channels, scope) {
+        (Some(_), Some(_)) => Err(bad(cmd, "specify either `channel`/`channels` or `scope`, not both")),
+        (Some(list), None) => Ok(ClearTarget::Channels(list)),
+        (None, Some(sc)) => Ok(sc),
+        (None, None) => Ok(ClearTarget::All),
+    }
+}
+
+fn apply_clear_target(motion: &mut LayerMotion, target: &ClearTarget, keep_pivot: bool) {
+    match target {
+        ClearTarget::All => {
+            motion.tracks.clear();
+            if !keep_pivot {
+                motion.pivot = None;
+            }
+        }
+        ClearTarget::Transform => {
+            motion.tracks.retain(|ch, _| !ch.is_transform());
+            if !keep_pivot {
+                motion.pivot = None;
+            }
+        }
+        ClearTarget::Fx => {
+            motion.tracks.retain(|ch, _| !ch.is_fx());
+        }
+        ClearTarget::Channels(list) => {
+            for &ch in list {
+                let _ = motion.clear_channel(ch);
+            }
+        }
+    }
+}
+
+fn motion_clear_track(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.clearTrack";
+    let obj = opt_root_object(cmd, p)?;
+    let target = parse_clear_target(cmd, obj)?;
+    let keep_pivot = obj.map_or(Ok(None), |m| opt_bool(cmd, m, "keepPivot"))?.unwrap_or(false);
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "cleared": false, "hasMotion": false }));
+        };
+        let mut preview = before.clone();
+        apply_clear_target(&mut preview, &target, keep_pivot);
+        let after = (!preview.is_empty()).then_some(preview);
+        if after.as_ref() == Some(before) {
+            return Ok(json!({ "layer": id.0, "cleared": false, "hasMotion": true }));
+        }
+    }
+
+    s.edit("Clear Motion Track", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        if let Some(motion) = layer.anim_motion.as_deref_mut() {
+            apply_clear_target(motion, &target, keep_pivot);
+        }
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "cleared": true,
+            "hasMotion": layer.anim_motion.is_some(),
+        }))
+    })
+}
+
+// ---------- command 8: animation.motion.get ----------
+
+fn pose_json(pose: LayerTransformPose) -> Value {
+    json!({
+        "posX": pose.pos_x,
+        "posY": pose.pos_y,
+        "depthZ": pose.depth_z,
+        "scaleX": pose.scale_x,
+        "scaleY": pose.scale_y,
+        "rotation": pose.rotation,
+        "opacity": pose.opacity,
+        "pivot": pivot_json(pose.pivot),
+    })
+}
+
+fn motion_get(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.get";
+    let obj = opt_root_object(cmd, p)?;
+    let requested_frame = opt_frame(cmd, obj, "frame")?;
+    let id = layer_param(s, p)?;
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    let layer = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let frame = requested_frame.unwrap_or_else(|| default_frame(doc));
+
+    let Some(motion) = layer.anim_motion.as_deref() else {
+        return Ok(json!({
+            "layer": id.0,
+            "frame": frame,
+            "hasMotion": false,
+            "enabled": false,
+            "active": false,
+            "pivot": Value::Null,
+            "keyFrames": [],
+            "pose": pose_json(LayerTransformPose::default()),
+            "tracks": {},
+        }));
+    };
+
+    let pose = motion.eval_transform_at(frame as usize, layer.z_depth);
+    let tracks = serde_json::to_value(&motion.tracks).unwrap_or_else(|_| json!({}));
+    Ok(json!({
+        "layer": id.0,
+        "frame": frame,
+        "hasMotion": true,
+        "enabled": motion.enabled,
+        "active": motion.is_active(),
+        "pivot": pivot_json(motion.pivot),
+        "keyFrames": motion.all_key_frames(),
+        "pose": pose_json(pose),
+        "tracks": tracks,
+    }))
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec {
+            id: "animation.motion.setKey",
+            label: "Set Motion Keyframe",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":u32?,"channel":str,"value":f32,"interp":"hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?} | {"layer":id?,"frame":u32?,"channels":{"posX":f32,...},"interp":...,"breakdown":bool?}"##,
+            enabled: has_layer_target,
+            run: motion_set_key,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.deleteKey",
+            label: "Delete Motion Keyframe",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":u32?,"frames":[u32]?,"channel":str?,"channels":[str]?}"##,
+            enabled: has_layer_target,
+            run: motion_delete_key,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.moveKeys",
+            label: "Move Motion Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frames":[u32]|"fromFrame":u32,"delta":i32|"toFrame":u32,"channel":str?,"channels":[str]?}"##,
+            enabled: has_layer_target,
+            run: motion_move_keys,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.setInterp",
+            label: "Set Motion Keyframe Interpolation",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":u32?,"frames":[u32]?,"channel":str?,"channels":[str]?,"interp":"hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?}"##,
+            enabled: has_layer_target,
+            run: motion_set_interp,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.setPivot",
+            label: "Set Motion Pivot",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"pivot":[x,y]|null}"##,
+            enabled: has_layer_target,
+            run: motion_set_pivot,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.setEnabled",
+            label: "Set Motion Enabled",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"enabled":bool}"##,
+            enabled: has_layer_target,
+            run: motion_set_enabled,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.clearTrack",
+            label: "Clear Motion Track",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"channel":str?,"channels":[str]?,"scope":"transform|fx|all"?,"keepPivot":bool=false}"##,
+            enabled: has_layer_target,
+            run: motion_clear_track,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.get",
+            label: "Get Motion",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":u32?}"##,
+            enabled: has_layer_target,
+            run: motion_get,
+            journal: false,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_doc_session(width: u32, height: u32) -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", json!({ "width": width, "height": height })).unwrap();
+        s
+    }
+
+    fn active_layer_id(s: &Session) -> LayerId {
+        s.active().unwrap().active_layer.unwrap()
+    }
+
+    fn assert_motion_set_and_get(s: &mut Session, bg_id: LayerId) {
+        // Single-channel setKey on Background layer (position-locked only -> editable).
+        let r0 = s
+            .execute("animation.motion.setKey", json!({ "frame": 0, "channel": "posX", "value": 0.0, "interp": "linear" }))
+            .unwrap();
+        assert_eq!(r0["layer"], bg_id.0);
+        assert_eq!(r0["frame"], 0);
+        assert_eq!(r0["updated"], 1);
+        assert_eq!(r0["active"], true);
+
+        let r1 = s
+            .execute("animation.motion.setKey", json!({ "frame": 10, "channel": "posX", "value": 100.0 }))
+            .unwrap();
+        assert_eq!(r1["updated"], 1);
+
+        // Batch multi-channel setKey with explicit interp + breakdown.
+        let r_batch = s
+            .execute(
+                "animation.motion.setKey",
+                json!({
+                    "frame": 0,
+                    "channels": { "posY": 20.0, "scaleX": 2.0, "opacity": 0.5, "depthZ": -15.0, "fxWaveAmplitude": 12.0 },
+                    "interp": "easeInOut",
+                    "breakdown": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(r_batch["updated"], 5);
+        assert_eq!(r_batch["active"], true);
+
+        // Evaluate pose at in-between frame 5.
+        let got = s.execute("animation.motion.get", json!({ "frame": 5 })).unwrap();
+        assert_eq!(got["layer"], bg_id.0);
+        assert_eq!(got["frame"], 5);
+        assert_eq!(got["hasMotion"], true);
+        assert_eq!(got["enabled"], true);
+        assert_eq!(got["active"], true);
+        assert_eq!(got["keyFrames"], json!([0, 10]));
+        assert!((got["pose"]["posX"].as_f64().unwrap() - 50.0).abs() < 1e-4);
+        assert!((got["pose"]["posY"].as_f64().unwrap() - 20.0).abs() < 1e-4);
+        assert!((got["pose"]["scaleX"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+        assert!((got["pose"]["opacity"].as_f64().unwrap() - 0.5).abs() < 1e-4);
+        assert!((got["pose"]["depthZ"].as_f64().unwrap() - (-15.0)).abs() < 1e-4);
+        assert_eq!(got["tracks"]["posX"]["keys"].as_array().unwrap().len(), 2);
+
+        // Updating value at existing frame preserves interp and breakdown when omitted.
+        let r_upd = s
+            .execute("animation.motion.setKey", json!({ "frame": 0, "channel": "posY", "value": 40.0 }))
+            .unwrap();
+        assert_eq!(r_upd["updated"], 1);
+        let key_y = s
+            .active()
+            .unwrap()
+            .doc
+            .layer(bg_id)
+            .unwrap()
+            .anim_motion
+            .as_deref()
+            .unwrap()
+            .track(AnimChannelId::PosY)
+            .unwrap()
+            .key_at(0)
+            .copied()
+            .unwrap();
+        assert_eq!(key_y.value, 40.0);
+        assert_eq!(key_y.interp, CameraInterp::EaseInOut);
+        assert!(key_y.breakdown);
+
+        // 0-Undo no-op on identical setKey.
+        let rev_before = s.active().unwrap().revision;
+        let r_noop = s
+            .execute("animation.motion.setKey", json!({ "frame": 0, "channel": "posY", "value": 40.0 }))
+            .unwrap();
+        assert_eq!(r_noop["updated"], 0);
+        assert_eq!(s.active().unwrap().revision, rev_before);
+    }
+
+    fn assert_motion_pivot_and_enabled(s: &mut Session) {
+        let p_res = s.execute("animation.motion.setPivot", json!({ "pivot": [64.0, 32.0] })).unwrap();
+        assert_eq!(p_res["pivot"], json!([64.0, 32.0]));
+        assert_eq!(p_res["hasMotion"], true);
+        let rev_after_pivot = s.active().unwrap().revision;
+        s.execute("animation.motion.setPivot", json!({ "pivot": [64.0, 32.0] })).unwrap();
+        assert_eq!(s.active().unwrap().revision, rev_after_pivot);
+
+        let e_off = s.execute("animation.motion.setEnabled", json!({ "enabled": false })).unwrap();
+        assert_eq!(e_off["enabled"], false);
+        assert_eq!(e_off["active"], false);
+        assert_eq!(e_off["changed"], true);
+        let got_off = s.execute("animation.motion.get", json!({ "frame": 5 })).unwrap();
+        assert_eq!(got_off["pose"]["posX"], 0.0);
+
+        let rev_after_off = s.active().unwrap().revision;
+        let e_off_noop = s.execute("animation.motion.setEnabled", json!({ "enabled": false })).unwrap();
+        assert_eq!(e_off_noop["changed"], false);
+        assert_eq!(s.active().unwrap().revision, rev_after_off);
+
+        let e_on = s.execute("animation.motion.setEnabled", json!({ "enabled": true })).unwrap();
+        assert_eq!(e_on["active"], true);
+        assert_eq!(e_on["changed"], true);
+    }
+
+    fn assert_motion_clear_delete_and_undo(s: &mut Session, bg_id: LayerId) {
+        // clearTrack with keepPivot: true clears all keys while preserving pivot.
+        let c_keep = s.execute("animation.motion.clearTrack", json!({ "keepPivot": true })).unwrap();
+        assert_eq!(c_keep["cleared"], true);
+        assert_eq!(c_keep["hasMotion"], true);
+        let got_keep = s.execute("animation.motion.get", json!({})).unwrap();
+        assert_eq!(got_keep["pivot"], json!([64.0, 32.0]));
+        assert_eq!(got_keep["keyFrames"], json!([]));
+
+        // 1-step Undo restores all cleared tracks; Redo clears them again.
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.motion.get", json!({})).unwrap()["keyFrames"], json!([0, 10]));
+        assert_eq!(s.execute("edit.redo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.motion.get", json!({})).unwrap()["keyFrames"], json!([]));
+
+        // clearTrack without keepPivot prunes anim_motion to None.
+        let c_all = s.execute("animation.motion.clearTrack", json!({})).unwrap();
+        assert_eq!(c_all["cleared"], true);
+        assert_eq!(c_all["hasMotion"], false);
+        assert!(s.active().unwrap().doc.layer(bg_id).unwrap().anim_motion.is_none());
+
+        // 0-Undo no-op clearTrack when anim_motion is None.
+        let rev_none = s.active().unwrap().revision;
+        let c_noop = s.execute("animation.motion.clearTrack", json!({})).unwrap();
+        assert_eq!(c_noop["cleared"], false);
+        assert_eq!(c_noop["hasMotion"], false);
+        assert_eq!(s.active().unwrap().revision, rev_none);
+
+        // deleteKey prunes empty anim_motion and undoes/redoes atomically in 1 step.
+        s.execute("animation.motion.setKey", json!({ "frame": 3, "channel": "rotation", "value": 45.0 })).unwrap();
+        let d_miss_rev = s.active().unwrap().revision;
+        let d_miss = s.execute("animation.motion.deleteKey", json!({ "frame": 9 })).unwrap();
+        assert_eq!(d_miss["deleted"], 0);
+        assert_eq!(s.active().unwrap().revision, d_miss_rev);
+
+        let d_hit = s.execute("animation.motion.deleteKey", json!({ "frame": 3 })).unwrap();
+        assert_eq!(d_hit["deleted"], 1);
+        assert_eq!(d_hit["hasMotion"], false);
+        assert!(s.active().unwrap().doc.layer(bg_id).unwrap().anim_motion.is_none());
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.motion.get", json!({ "frame": 3 })).unwrap()["pose"]["rotation"], 45.0);
+        assert_eq!(s.execute("edit.redo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.motion.get", json!({ "frame": 3 })).unwrap()["hasMotion"], false);
+    }
+
+    #[test]
+    fn motion_set_get_delete_clear_and_atomic_undo_redo() {
+        let mut s = new_doc_session(128, 128);
+        s.execute("timeline.create", json!({ "duration": 24, "fps": 24.0 })).unwrap();
+        let bg_id = active_layer_id(&s);
+        assert_motion_set_and_get(&mut s, bg_id);
+        assert_motion_pivot_and_enabled(&mut s);
+        assert_motion_clear_delete_and_undo(&mut s, bg_id);
+    }
+
+    #[test]
+    fn motion_move_keys_handles_adjacent_shift_and_set_interp_bezier() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 20, "fps": 24.0 })).unwrap();
+        let id = active_layer_id(&s);
+
+        s.execute("animation.motion.setKey", json!({ "frame": 2, "channels": { "posX": 20.0, "posY": 200.0 } })).unwrap();
+        s.execute("animation.motion.setKey", json!({ "frame": 3, "channel": "posX", "value": 30.0 })).unwrap();
+
+        // Shift adjacent frames [2, 3] by +1 -> [3, 4] without clobbering key at 3.
+        let mv_pos = s.execute("animation.motion.moveKeys", json!({ "frames": [2, 3], "delta": 1 })).unwrap();
+        assert_eq!(mv_pos["layer"], id.0);
+        assert_eq!(mv_pos["moved"], 3);
+        let motion = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert_eq!(motion.track(AnimChannelId::PosX).unwrap().key_at(2), None);
+        assert_eq!(motion.track(AnimChannelId::PosX).unwrap().key_at(3).map(|k| k.value), Some(20.0));
+        assert_eq!(motion.track(AnimChannelId::PosX).unwrap().key_at(4).map(|k| k.value), Some(30.0));
+        assert_eq!(motion.track(AnimChannelId::PosY).unwrap().key_at(3).map(|k| k.value), Some(200.0));
+
+        // Negative shift on single channel posX via fromFrame + toFrame (4 -> 10, then [3, 10] by -2 -> [1, 8]).
+        let mv_to = s
+            .execute("animation.motion.moveKeys", json!({ "fromFrame": 4, "toFrame": 10, "channel": "posX" }))
+            .unwrap();
+        assert_eq!(mv_to["moved"], 1);
+        let mv_neg = s
+            .execute("animation.motion.moveKeys", json!({ "frames": [3, 10], "delta": -2, "channel": "posX" }))
+            .unwrap();
+        assert_eq!(mv_neg["moved"], 2);
+        let motion = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert_eq!(motion.track(AnimChannelId::PosX).unwrap().key_at(1).map(|k| k.value), Some(20.0));
+        assert_eq!(motion.track(AnimChannelId::PosX).unwrap().key_at(8).map(|k| k.value), Some(30.0));
+        assert_eq!(motion.track(AnimChannelId::PosY).unwrap().key_at(3).map(|k| k.value), Some(200.0));
+
+        // setInterp with Bezier overshoot + breakdown; non-existent frame 5 is not created.
+        let si = s
+            .execute(
+                "animation.motion.setInterp",
+                json!({
+                    "frames": [1, 5],
+                    "channel": "posX",
+                    "interp": { "bezier": [0.25, 1.8, 0.75, 1.8] },
+                    "breakdown": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(si["updated"], 1);
+        let k1 = s
+            .active()
+            .unwrap()
+            .doc
+            .layer(id)
+            .unwrap()
+            .anim_motion
+            .as_deref()
+            .unwrap()
+            .track(AnimChannelId::PosX)
+            .unwrap()
+            .key_at(1)
+            .copied()
+            .unwrap();
+        assert_eq!(k1.interp, CameraInterp::Bezier { cp1: [0.25, 1.8], cp2: [0.75, 1.8] });
+        assert!(k1.breakdown);
+        assert_eq!(
+            s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap().track(AnimChannelId::PosX).unwrap().key_at(5),
+            None
+        );
+
+        let mid = s.execute("animation.motion.get", json!({ "frame": 4 })).unwrap()["pose"]["posX"].as_f64().unwrap();
+        assert!(mid > 30.0, "Bezier Y overshoot should exceed 30.0, got {mid}");
+
+        // Undo rolls back setInterp, then negative shift, then toFrame shift, then adjacent +1 shift.
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let k1_after_undo = s
+            .active()
+            .unwrap()
+            .doc
+            .layer(id)
+            .unwrap()
+            .anim_motion
+            .as_deref()
+            .unwrap()
+            .track(AnimChannelId::PosX)
+            .unwrap()
+            .key_at(1)
+            .copied()
+            .unwrap();
+        assert_eq!(k1_after_undo.interp, CameraInterp::Linear);
+        assert!(!k1_after_undo.breakdown);
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let restored = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert_eq!(restored.track(AnimChannelId::PosX).unwrap().key_at(2).map(|k| k.value), Some(20.0));
+        assert_eq!(restored.track(AnimChannelId::PosX).unwrap().key_at(3).map(|k| k.value), Some(30.0));
+    }
+
+    #[test]
+    fn motion_duplicate_layer_clones_anim_motion_independently() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("layer.new.layer", json!({ "name": "Hero" })).unwrap();
+        let orig_id = active_layer_id(&s);
+
+        s.execute("animation.motion.setKey", json!({ "layer": orig_id.0, "frame": 0, "channels": { "posX": 12.0, "rotation": 15.0 } }))
+            .unwrap();
+        s.execute("animation.motion.setKey", json!({ "layer": orig_id.0, "frame": 8, "channel": "posX", "value": 92.0 }))
+            .unwrap();
+        s.execute("animation.motion.setPivot", json!({ "layer": orig_id.0, "pivot": [16.0, 24.0] })).unwrap();
+
+        let dup_res = s.execute("layer.duplicate", json!({ "layer": orig_id.0 })).unwrap();
+        let dup_id = LayerId(dup_res["layer"].as_u64().unwrap());
+        assert_ne!(dup_id, orig_id);
+
+        let orig_before = s.execute("animation.motion.get", json!({ "layer": orig_id.0, "frame": 4 })).unwrap();
+        let dup_before = s.execute("animation.motion.get", json!({ "layer": dup_id.0, "frame": 4 })).unwrap();
+        assert_eq!(dup_before["hasMotion"], true);
+        assert_eq!(dup_before["pivot"], orig_before["pivot"]);
+        assert_eq!(dup_before["keyFrames"], orig_before["keyFrames"]);
+        assert_eq!(dup_before["pose"], orig_before["pose"]);
+        assert_eq!(dup_before["tracks"], orig_before["tracks"]);
+
+        // Mutating the duplicate leaves the original completely untouched.
+        s.execute("animation.motion.setKey", json!({ "layer": dup_id.0, "frame": 8, "channel": "posX", "value": -50.0 })).unwrap();
+        s.execute("animation.motion.setPivot", json!({ "layer": dup_id.0, "pivot": [4.0, 8.0] })).unwrap();
+
+        let orig_after = s.execute("animation.motion.get", json!({ "layer": orig_id.0, "frame": 4 })).unwrap();
+        let dup_after = s.execute("animation.motion.get", json!({ "layer": dup_id.0, "frame": 4 })).unwrap();
+        assert_eq!(orig_after["pose"], orig_before["pose"]);
+        assert_eq!(orig_after["pivot"], json!([16.0, 24.0]));
+        assert_eq!(dup_after["pivot"], json!([4.0, 8.0]));
+        assert_ne!(dup_after["pose"]["posX"], orig_after["pose"]["posX"]);
+    }
+
+    #[test]
+    fn motion_commands_reject_hostile_params_and_locked_layers() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("layer.new.layer", json!({ "name": "MotionTarget" })).unwrap();
+        let id = active_layer_id(&s);
+
+        let rev0 = s.active().unwrap().revision;
+        for (cmd, params) in [
+            ("animation.motion.setKey", json!(42)),
+            ("animation.motion.setKey", json!({})),
+            ("animation.motion.setKey", json!({ "channel": "posX" })),
+            ("animation.motion.setKey", json!({ "value": 10.0 })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 10.0, "channels": { "posY": 5.0 } })),
+            ("animation.motion.setKey", json!({ "channels": {} })),
+            ("animation.motion.setKey", json!({ "channel": "unknownChannel", "value": 1.0 })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": f32::NAN })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": f32::INFINITY })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": "NaN" })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1e308 })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 200_000.0 })),
+            ("animation.motion.setKey", json!({ "channel": "opacity", "value": 1.5 })),
+            ("animation.motion.setKey", json!({ "channel": "opacity", "value": -0.01 })),
+            ("animation.motion.setKey", json!({ "channel": "scaleX", "value": 0.001 })),
+            ("animation.motion.setKey", json!({ "channel": "scaleX", "value": 200.0 })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "frame": MAX_DURATION + 1 })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "frame": -1 })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "interp": "cubic" })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "interp": { "bezier": [-0.1, 0.0, 0.5, 1.0] } })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "interp": { "bezier": [0.2, 0.0, 1.1, 1.0] } })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "interp": { "bezier": [0.2, 6.0, 0.8, 1.0] } })),
+            ("animation.motion.setKey", json!({ "channel": "posX", "value": 1.0, "interp": { "bezier": [0.2, 0.0, 0.8] } })),
+            ("animation.motion.deleteKey", json!("bad")),
+            ("animation.motion.deleteKey", json!({ "frames": [] })),
+            ("animation.motion.deleteKey", json!({ "frame": 0, "frames": [0] })),
+            ("animation.motion.deleteKey", json!({ "channel": "bogus" })),
+            ("animation.motion.moveKeys", json!({})),
+            ("animation.motion.moveKeys", json!({ "frames": [], "delta": 1 })),
+            ("animation.motion.moveKeys", json!({ "fromFrame": 2, "delta": -5 })),
+            ("animation.motion.moveKeys", json!({ "fromFrame": MAX_DURATION, "delta": 1 })),
+            ("animation.motion.moveKeys", json!({ "frames": [1, 2], "toFrame": 5 })),
+            ("animation.motion.moveKeys", json!({ "fromFrame": 1, "delta": 1, "toFrame": 2 })),
+            ("animation.motion.moveKeys", json!({ "fromFrame": 1, "toFrame": MAX_DURATION + 1 })),
+            ("animation.motion.setInterp", json!({})),
+            ("animation.motion.setInterp", json!({ "frame": 0 })),
+            ("animation.motion.setInterp", json!({ "interp": { "bezier": [0.5, -10.0, 0.5, 1.0] } })),
+            ("animation.motion.setPivot", json!({})),
+            ("animation.motion.setPivot", json!({ "pivot": [200_000.0, 0.0] })),
+            ("animation.motion.setPivot", json!({ "pivot": [f32::NAN, 0.0] })),
+            ("animation.motion.setPivot", json!({ "pivot": [1.0] })),
+            ("animation.motion.setEnabled", json!({})),
+            ("animation.motion.setEnabled", json!({ "enabled": "yes" })),
+            ("animation.motion.clearTrack", json!({ "scope": "video" })),
+            ("animation.motion.clearTrack", json!({ "channel": "posX", "scope": "all" })),
+            ("animation.motion.clearTrack", json!({ "keepPivot": 1 })),
+            ("animation.motion.get", json!(123)),
+            ("animation.motion.get", json!({ "frame": MAX_DURATION + 1 })),
+        ] {
+            assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} should reject {params}");
+        }
+        assert_eq!(s.active().unwrap().revision, rev0, "rejected calls must not mutate document");
+
+        // Lock pixels on the layer: every mutating motion command must fail without bumping revision.
+        s.execute("layer.setProps", json!({ "layer": id.0, "locks": { "pixels": true } })).unwrap();
+        let rev_locked = s.active().unwrap().revision;
+        for (cmd, params) in [
+            ("animation.motion.setKey", json!({ "layer": id.0, "frame": 0, "channel": "posX", "value": 10.0 })),
+            ("animation.motion.deleteKey", json!({ "layer": id.0, "frame": 0 })),
+            ("animation.motion.moveKeys", json!({ "layer": id.0, "fromFrame": 0, "delta": 1 })),
+            ("animation.motion.setInterp", json!({ "layer": id.0, "frame": 0, "interp": "hold" })),
+            ("animation.motion.setPivot", json!({ "layer": id.0, "pivot": [10.0, 10.0] })),
+            ("animation.motion.setEnabled", json!({ "layer": id.0, "enabled": false })),
+            ("animation.motion.clearTrack", json!({ "layer": id.0 })),
+        ] {
+            assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} should reject pixel-locked layer");
+        }
+        assert_eq!(s.active().unwrap().revision, rev_locked);
+
+        // Read-only get still succeeds on locked layers.
+        assert!(s.execute("animation.motion.get", json!({ "layer": id.0 })).is_ok());
+    }
+}

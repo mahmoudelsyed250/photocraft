@@ -61,6 +61,7 @@ mod adjust_params;
 pub mod align_cmds;
 pub mod analysis_cmds;
 pub mod animation_anim_fx_cmds;
+pub mod animation_motion_cmds;
 pub mod animation_audio_cmds;
 pub mod animation_bake_cmds;
 pub mod animation_bank_cmds;
@@ -1484,6 +1485,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::trap_cmds::specs());
     v.extend(crate::timeline_cmds::specs());
     v.extend(crate::animation_anim_fx_cmds::specs());
+    v.extend(crate::animation_motion_cmds::specs());
     v.extend(crate::animation_audio_cmds::specs());
     v.extend(crate::animation_cmds::specs());
     v.extend(crate::animation_bake_cmds::specs());
