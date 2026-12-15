@@ -1,13 +1,15 @@
 //! On-canvas Anim FX interaction & visualization:
 //! - Interactive Motion Pin Mask Brush (`Pin` / `Move`, `Alt` flip, live stroke preview, 1-Undo commit).
 //! - Cached translucent rubylith overlay for `motion_mask` (`MAX_MASK_CACHE = 4`, `MAX_MASK_SIDE = 1024`).
-//! - Direct canvas gizmos for Light Rays sun origin (`source_x`/`source_y`) and Water horizon (`horizon_y`).
+//! - Direct canvas gizmos for Light Rays sun origin (`source_x`/`source_y`), Water horizon (`horizon_y`),
+//!   and Auto Cel-Shading Light Direction (`light_angle_deg`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::anim_fx::{AnimFxMask, LayerAnimFx};
+use photocraft_doc::motion::AnimChannelId;
 use photocraft_doc::{Document, LayerId};
 use serde_json::json;
 
@@ -15,6 +17,7 @@ use super::paint::paint_mapped_image_at;
 use super::view_xform::ViewXform;
 use crate::PhotocraftApp;
 use crate::panels::anim_fx_studio::AnimFxLivePreview;
+use crate::panels::layer_motion_panel::{ChannelKeyState, channel_key_state, preview_motion_with_channels};
 use crate::theme::Tokens;
 
 const MAX_MASK_CACHE: usize = 4;
@@ -24,6 +27,8 @@ const MAX_BAND_READ_PIXELS: usize = 2_097_152;
 const MAX_PIN_STROKE_POINTS: usize = 4096;
 const LIGHT_RAYS_HIT_RADIUS: f32 = 14.0;
 const WATER_HORIZON_HIT_BAND: f32 = 12.0;
+const CEL_LIGHT_RING_RADIUS: f32 = 56.0;
+const CEL_LIGHT_HIT_RADIUS: f32 = 14.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AnimFxPinStroke {
@@ -37,6 +42,15 @@ pub(crate) struct AnimFxPinStroke {
 pub(crate) enum AnimFxGizmoDrag {
     LightRaysOrigin { doc_id: u64, layer_id: u64, start_x: f32, start_y: f32 },
     WaterHorizon { doc_id: u64, layer_id: u64, start_y: f32 },
+    CelLightAngle {
+        doc_id: u64,
+        layer_id: u64,
+        frame: usize,
+        start_angle_deg: f32,
+        current_angle_deg: f32,
+        keyed: bool,
+        moved: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,6 +123,7 @@ pub(crate) fn anim_fx_gizmos_visible(app: &PhotocraftApp) -> Option<(u64, LayerI
         || app.ui.timeline.anim_fx_ui.pin_brush_active
         || app.ui.timeline.camera_view_active
         || app.ui.timeline.camera_edit_on_canvas
+        || app.ui.timeline.layer_motion_ui.edit_on_canvas
         || !crate::panel_docking::is_visible(app, "window.panel.animFx")
     {
         return None;
@@ -120,22 +135,37 @@ pub(crate) fn anim_fx_gizmos_visible(app: &PhotocraftApp) -> Option<(u64, LayerI
     if locks.all || locks.pixels {
         return None;
     }
-    let fx = app
+    let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let fx = if let Some(prev) = app
         .ui
         .timeline
         .anim_fx_live_preview
         .as_ref()
         .filter(|p| p.doc_id == st.doc.id.0 && p.layer_id == layer_id.0)
-        .map(|p| p.fx.clone())
-        .or_else(|| layer.anim_fx.as_deref().cloned())?;
-    let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    {
+        prev.fx.clone()
+    } else {
+        let base_fx = layer.anim_fx.as_deref()?;
+        let motion_preview = app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == st.doc.id.0 && p.layer_id == layer_id.0 && p.frame == frame);
+        let eff_motion = motion_preview.map(|p| &p.motion).or(layer.anim_motion.as_deref());
+        if let Some(m) = eff_motion.filter(|m| m.enabled && m.has_fx_keys()) {
+            m.eval_fx_at(base_fx, frame)
+        } else {
+            base_fx.clone()
+        }
+    };
     let effective_enabled = layer
         .video
         .as_ref()
         .and_then(|v| v.overrides.at(frame.min(v.len().saturating_sub(1))))
         .and_then(|o| o.fx_enabled)
         .unwrap_or(fx.enabled);
-    if !effective_enabled || (!fx.light_rays.enabled && !fx.water.enabled) {
+    if !effective_enabled || (!fx.light_rays.enabled && !fx.water.enabled && !fx.cel_shading.enabled) {
         return None;
     }
     Some((st.doc.id.0, layer_id, fx, [st.doc.size.width, st.doc.size.height]))
@@ -347,6 +377,134 @@ fn hit_water_horizon_handle(pos: Pos2, xf: &ViewXform, fx: &LayerAnimFx, doc_siz
     pill.contains(pos) || dist_to_segment(pos, a, b) <= WATER_HORIZON_HIT_BAND
 }
 
+fn cel_light_center_and_handle(
+    doc: &Document,
+    layer_id: LayerId,
+    frame: usize,
+    rest_pose: bool,
+    xf: &ViewXform,
+    angle_deg: f32,
+) -> (Pos2, Pos2) {
+    let bounds = doc
+        .layer(layer_id)
+        .map(|l| photocraft_compose::layer_bounds(l, doc.bounds()))
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| doc.bounds());
+    let cx = f64::from(bounds.x0) + f64::from(bounds.width()) * 0.5;
+    let cy = f64::from(bounds.y0) + f64::from(bounds.height()) * 0.5;
+    let world = if rest_pose {
+        photocraft_geom::Affine::IDENTITY
+    } else {
+        photocraft_compose::layer_world_affine(doc, layer_id, frame)
+    };
+    let pt = world.apply(photocraft_geom::Point::new(cx, cy));
+    let center = xf.to_screen(pt.x as f32, pt.y as f32);
+    let rad = angle_deg.to_radians();
+    let handle = center + vec2(rad.cos(), rad.sin()) * CEL_LIGHT_RING_RADIUS;
+    (center, handle)
+}
+
+fn cel_light_gizmo_points(app: &PhotocraftApp, layer_id: LayerId, fx: &LayerAnimFx, xf: &ViewXform) -> Option<(Pos2, Pos2)> {
+    if !fx.cel_shading.enabled {
+        return None;
+    }
+    let st = app.session.active()?;
+    let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
+    Some(cel_light_center_and_handle(&st.doc, layer_id, frame, rest_pose, xf, fx.cel_shading.light_angle_deg))
+}
+
+fn hit_cel_light_handle(pos: Pos2, _center: Pos2, handle: Pos2) -> bool {
+    pos.distance(handle) <= CEL_LIGHT_HIT_RADIUS
+}
+
+fn cel_angle_from_pointer(center: Pos2, pointer: Pos2, snap_shift: bool) -> f32 {
+    let d = pointer - center;
+    if d.length_sq() <= 1e-4 {
+        return 0.0;
+    }
+    let raw = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+    if snap_shift {
+        ((raw / 15.0).round() * 15.0).rem_euclid(360.0)
+    } else {
+        raw
+    }
+}
+
+fn apply_cel_light_drag_preview(
+    app: &mut PhotocraftApp,
+    drag: AnimFxGizmoDrag,
+    base_fx: &LayerAnimFx,
+    xf: &ViewXform,
+    pos: Pos2,
+    snap_shift: bool,
+) -> AnimFxGizmoDrag {
+    let AnimFxGizmoDrag::CelLightAngle {
+        doc_id,
+        layer_id,
+        frame,
+        start_angle_deg,
+        keyed,
+        mut moved,
+        ..
+    } = drag
+    else {
+        return drag;
+    };
+    let Some((center, committed_motion)) = app
+        .session
+        .active()
+        .filter(|st| st.doc.id.0 == doc_id)
+        .map(|st| {
+            let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
+            let (c, _) = cel_light_center_and_handle(&st.doc, LayerId(layer_id), frame, rest_pose, xf, start_angle_deg);
+            let m = st
+                .doc
+                .layer(LayerId(layer_id))
+                .and_then(|l| l.anim_motion.as_deref())
+                .cloned()
+                .unwrap_or_default();
+            (c, m)
+        })
+    else {
+        return drag;
+    };
+    let angle = cel_angle_from_pointer(center, pos, snap_shift);
+    let diff = ((angle - start_angle_deg + 180.0).rem_euclid(360.0) - 180.0).abs();
+    moved |= diff > 1e-3;
+    if !keyed {
+        let mut fx = base_fx.clone();
+        fx.cel_shading.light_angle_deg = angle;
+        fx.sanitize();
+        app.ui.timeline.anim_fx_live_preview = Some(AnimFxLivePreview { doc_id, layer_id, fx });
+    } else {
+        let base_motion = app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc_id && p.layer_id == layer_id && p.frame == frame)
+            .map_or(committed_motion, |p| p.motion.clone());
+        app.ui.timeline.layer_motion_live_preview = Some(preview_motion_with_channels(
+            doc_id,
+            layer_id,
+            frame,
+            &base_motion,
+            &[(AnimChannelId::FxCelLightAngle, angle)],
+            true,
+        ));
+    }
+    AnimFxGizmoDrag::CelLightAngle {
+        doc_id,
+        layer_id,
+        frame,
+        start_angle_deg,
+        current_angle_deg: angle,
+        keyed,
+        moved,
+    }
+}
+
 fn apply_gizmo_drag_preview(
     app: &mut PhotocraftApp,
     drag: AnimFxGizmoDrag,
@@ -354,7 +512,11 @@ fn apply_gizmo_drag_preview(
     xf: &ViewXform,
     pos: Pos2,
     doc_size: [u32; 2],
-) {
+    snap_shift: bool,
+) -> AnimFxGizmoDrag {
+    if matches!(drag, AnimFxGizmoDrag::CelLightAngle { .. }) {
+        return apply_cel_light_drag_preview(app, drag, base_fx, xf, pos, snap_shift);
+    }
     let d = xf.to_doc(pos);
     let w = doc_size[0].max(1) as f32;
     let h = doc_size[1].max(1) as f32;
@@ -376,12 +538,112 @@ fn apply_gizmo_drag_preview(
             }
             (doc_id, layer_id)
         }
+        AnimFxGizmoDrag::CelLightAngle { .. } => return drag,
     };
     fx.sanitize();
     app.ui.timeline.anim_fx_live_preview = Some(AnimFxLivePreview { doc_id, layer_id, fx });
+    drag
+}
+
+fn commit_cel_light_drag(
+    app: &mut PhotocraftApp,
+    doc_id: u64,
+    layer_id: u64,
+    frame: usize,
+    current_angle_deg: f32,
+    keyed: bool,
+    moved: bool,
+) {
+    let Some((committed_fx, committed_motion)) = app
+        .session
+        .active()
+        .filter(|st| st.doc.id.0 == doc_id)
+        .and_then(|st| st.doc.layer(LayerId(layer_id)))
+        .map(|l| {
+            (
+                l.anim_fx.as_deref().cloned().unwrap_or_default(),
+                l.anim_motion.as_deref().cloned().unwrap_or_default(),
+            )
+        })
+    else {
+        return;
+    };
+    if !moved {
+        if keyed {
+            let committed_angle = committed_motion.eval_fx_at(&committed_fx, frame).cel_shading.light_angle_deg.rem_euclid(360.0);
+            let should_clear = app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| {
+                p.dragging
+                    || (p.doc_id == doc_id
+                        && p.layer_id == layer_id
+                        && p.frame == frame
+                        && ((p.motion.eval_fx_at(&committed_fx, frame).cel_shading.light_angle_deg.rem_euclid(360.0)
+                            - committed_angle
+                            + 180.0)
+                            .rem_euclid(360.0)
+                            - 180.0)
+                            .abs()
+                            <= 1e-3)
+            });
+            if should_clear {
+                app.ui.timeline.layer_motion_live_preview = None;
+            }
+        }
+        return;
+    }
+    let angle = current_angle_deg.rem_euclid(360.0);
+    if !keyed {
+        if let Err(err) = app.run("animation.fx.set", json!({ "layer": layer_id, "celShading": { "lightAngleDeg": angle } })) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+        return;
+    }
+    let key_state = channel_key_state(&committed_motion, AnimChannelId::FxCelLightAngle, frame as u32);
+    if app.ui.timeline.layer_motion_ui.auto_key || key_state == ChannelKeyState::Keyed {
+        app.ui.timeline.layer_motion_live_preview = None;
+        let params = json!({
+            "layer": layer_id,
+            "frame": frame as u32,
+            "channel": AnimChannelId::FxCelLightAngle.id(),
+            "value": angle,
+        });
+        if let Err(err) = app.run("animation.motion.setKey", params) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+    } else {
+        let base_motion = app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc_id && p.layer_id == layer_id && p.frame == frame)
+            .map_or(committed_motion, |p| p.motion.clone());
+        app.ui.timeline.layer_motion_live_preview = Some(preview_motion_with_channels(
+            doc_id,
+            layer_id,
+            frame,
+            &base_motion,
+            &[(AnimChannelId::FxCelLightAngle, angle)],
+            false,
+        ));
+    }
 }
 
 fn commit_gizmo_drag(app: &mut PhotocraftApp, drag: AnimFxGizmoDrag, preview: Option<AnimFxLivePreview>) {
+    if let AnimFxGizmoDrag::CelLightAngle {
+        doc_id,
+        layer_id,
+        frame,
+        current_angle_deg,
+        keyed,
+        moved,
+        ..
+    } = drag
+    {
+        commit_cel_light_drag(app, doc_id, layer_id, frame, current_angle_deg, keyed, moved);
+        return;
+    }
     let Some(prev) = preview else {
         return;
     };
@@ -401,6 +663,7 @@ fn commit_gizmo_drag(app: &mut PhotocraftApp, drag: AnimFxGizmoDrag, preview: Op
             }
             (doc_id, json!({ "layer": layer_id, "water": { "horizonY": ny } }))
         }
+        AnimFxGizmoDrag::CelLightAngle { .. } => return,
     };
     if app.session.active().is_none_or(|st| st.doc.id.0 != doc_id) {
         return;
@@ -411,20 +674,70 @@ fn commit_gizmo_drag(app: &mut PhotocraftApp, drag: AnimFxGizmoDrag, preview: Op
     }
 }
 
+fn try_start_gizmo_drag(
+    app: &PhotocraftApp,
+    doc_id: u64,
+    layer_id: LayerId,
+    fx: &LayerAnimFx,
+    doc_size: [u32; 2],
+    xf: &ViewXform,
+    pos: Pos2,
+) -> Option<AnimFxGizmoDrag> {
+    if hit_light_rays_handle(pos, xf, fx, doc_size) {
+        return Some(AnimFxGizmoDrag::LightRaysOrigin {
+            doc_id,
+            layer_id: layer_id.0,
+            start_x: fx.light_rays.source_x,
+            start_y: fx.light_rays.source_y,
+        });
+    }
+    if hit_water_horizon_handle(pos, xf, fx, doc_size) {
+        return Some(AnimFxGizmoDrag::WaterHorizon {
+            doc_id,
+            layer_id: layer_id.0,
+            start_y: fx.water.horizon_y,
+        });
+    }
+    let (center, handle) = cel_light_gizmo_points(app, layer_id, fx, xf)?;
+    if hit_cel_light_handle(pos, center, handle) {
+        let frame = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.current);
+        let keyed = app
+            .session
+            .active()
+            .and_then(|st| st.doc.layer(layer_id))
+            .and_then(|l| l.anim_motion.as_deref())
+            .is_some_and(|m| channel_key_state(m, AnimChannelId::FxCelLightAngle, frame as u32) != ChannelKeyState::Static);
+        let start_angle_deg = fx.cel_shading.light_angle_deg.rem_euclid(360.0);
+        return Some(AnimFxGizmoDrag::CelLightAngle {
+            doc_id,
+            layer_id: layer_id.0,
+            frame,
+            start_angle_deg,
+            current_angle_deg: start_angle_deg,
+            keyed,
+            moved: false,
+        });
+    }
+    None
+}
+
 fn handle_gizmo_drag_input(
     app: &mut PhotocraftApp,
     ctx: &egui::Context,
     response: &egui::Response,
     xf: &ViewXform,
+    mods: egui::Modifiers,
 ) -> bool {
     let Some((doc_id, layer_id, fx, doc_size)) = anim_fx_gizmos_visible(app) else {
         app.ui.timeline.anim_fx_gizmo_drag = None;
         return false;
     };
+    let cur_frame = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.current);
     if let Some(drag) = app.ui.timeline.anim_fx_gizmo_drag {
         let matches = match drag {
             AnimFxGizmoDrag::LightRaysOrigin { doc_id: d, layer_id: l, .. }
             | AnimFxGizmoDrag::WaterHorizon { doc_id: d, layer_id: l, .. } => d == doc_id && l == layer_id.0,
+            AnimFxGizmoDrag::CelLightAngle { doc_id: d, layer_id: l, frame: f, .. } => d == doc_id && l == layer_id.0 && f == cur_frame,
         };
         if !matches {
             app.ui.timeline.anim_fx_gizmo_drag = None;
@@ -437,20 +750,7 @@ fn handle_gizmo_drag_input(
         && ((response.is_pointer_button_down_on() && primary_pressed) || response.drag_started_by(PointerButton::Primary))
         && let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
     {
-        if hit_light_rays_handle(pos, xf, &fx, doc_size) {
-            app.ui.timeline.anim_fx_gizmo_drag = Some(AnimFxGizmoDrag::LightRaysOrigin {
-                doc_id,
-                layer_id: layer_id.0,
-                start_x: fx.light_rays.source_x,
-                start_y: fx.light_rays.source_y,
-            });
-        } else if hit_water_horizon_handle(pos, xf, &fx, doc_size) {
-            app.ui.timeline.anim_fx_gizmo_drag = Some(AnimFxGizmoDrag::WaterHorizon {
-                doc_id,
-                layer_id: layer_id.0,
-                start_y: fx.water.horizon_y,
-            });
-        }
+        app.ui.timeline.anim_fx_gizmo_drag = try_start_gizmo_drag(app, doc_id, layer_id, &fx, doc_size, xf, pos);
     }
 
     let Some(drag) = app.ui.timeline.anim_fx_gizmo_drag else {
@@ -458,7 +758,8 @@ fn handle_gizmo_drag_input(
     };
     if primary_down {
         if let Some(pos) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
-            apply_gizmo_drag_preview(app, drag, &fx, xf, pos, doc_size);
+            let updated = apply_gizmo_drag_preview(app, drag, &fx, xf, pos, doc_size, mods.shift);
+            app.ui.timeline.anim_fx_gizmo_drag = Some(updated);
         }
         ctx.request_repaint();
     } else {
@@ -476,7 +777,7 @@ pub(crate) fn handle_anim_fx_canvas_input(
     ctx: &egui::Context,
     response: &egui::Response,
     xf: &ViewXform,
-    _mods: egui::Modifiers,
+    mods: egui::Modifiers,
 ) -> bool {
     if let Some((doc_id, layer_id)) = anim_fx_pin_brush_ready(app) {
         return handle_pin_brush_input(app, ctx, response, xf, doc_id, layer_id);
@@ -484,7 +785,7 @@ pub(crate) fn handle_anim_fx_canvas_input(
     if app.ui.timeline.anim_fx_pin_stroke.is_some() {
         app.ui.timeline.anim_fx_pin_stroke = None;
     }
-    handle_gizmo_drag_input(app, ctx, response, xf)
+    handle_gizmo_drag_input(app, ctx, response, xf, mods)
 }
 
 #[inline]
@@ -938,7 +1239,78 @@ fn paint_water_horizon_gizmo(
     painter.galley(pill.center() - g.size() * 0.5, g, t.text);
 }
 
-/// Paints live Pin Brush stroke feedback, top-center status pill, and Light Rays / Water canvas gizmos.
+fn paint_cel_light_gizmo(
+    app: &PhotocraftApp,
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    layer_id: LayerId,
+    fx: &LayerAnimFx,
+    t: &Tokens,
+) {
+    let Some((center, handle)) = cel_light_gizmo_points(app, layer_id, fx, xf) else {
+        return;
+    };
+    let dragging = matches!(app.ui.timeline.anim_fx_gizmo_drag, Some(AnimFxGizmoDrag::CelLightAngle { .. }));
+    let hovered = dragging
+        || painter
+            .ctx()
+            .input(|i| i.pointer.hover_pos().is_some_and(|p| hit_cel_light_handle(p, center, handle)));
+
+    // Subtle dashed compass circle around the layer center.
+    let ring_dark = Color32::from_black_alpha(120);
+    let ring_fg = if dragging || hovered {
+        Color32::from_rgba_unmultiplied(255, 218, 108, 210)
+    } else {
+        Color32::from_rgba_unmultiplied(245, 214, 128, 140)
+    };
+    let dashes = 24usize;
+    let step = std::f32::consts::TAU / dashes as f32;
+    for i in 0..dashes {
+        let a0 = i as f32 * step;
+        let a1 = a0 + step * 0.55;
+        let p0 = center + vec2(a0.cos(), a0.sin()) * CEL_LIGHT_RING_RADIUS;
+        let p1 = center + vec2(a1.cos(), a1.sin()) * CEL_LIGHT_RING_RADIUS;
+        painter.line_segment([p0, p1], Stroke::new(2.4, ring_dark));
+        painter.line_segment([p0, p1], Stroke::new(1.1, ring_fg));
+    }
+
+    // Directional arrow from sun handle toward center.
+    let rad = fx.cel_shading.light_angle_deg.to_radians();
+    let dir = vec2(rad.cos(), rad.sin());
+    let perp = vec2(-dir.y, dir.x);
+    let outline = Color32::from_black_alpha(190);
+    let sun_fg = if dragging || hovered {
+        Color32::from_rgb(255, 220, 96)
+    } else {
+        Color32::from_rgb(245, 198, 72)
+    };
+    let arrow_start = handle - dir * 9.0;
+    let arrow_tip = center + dir * 7.0;
+    let barb_l = arrow_tip + dir * 8.0 + perp * 4.5;
+    let barb_r = arrow_tip + dir * 8.0 - perp * 4.5;
+    for seg in [[arrow_start, arrow_tip], [arrow_tip, barb_l], [arrow_tip, barb_r]] {
+        painter.line_segment(seg, Stroke::new(3.0, outline));
+        painter.line_segment(seg, Stroke::new(1.5, sun_fg));
+    }
+    painter.circle_filled(center, 3.0, outline);
+    painter.circle_filled(center, 1.8, ring_fg);
+
+    // Golden sun handle dot with dark contrast outline.
+    painter.circle_filled(handle, 8.0, outline);
+    painter.circle_filled(handle, 6.2, sun_fg);
+    painter.circle_filled(handle, 2.2, Color32::from_rgb(255, 250, 224));
+
+    if hovered {
+        let deg = fx.cel_shading.light_angle_deg.rem_euclid(360.0).round() as i32 % 360;
+        let g = painter.layout_no_wrap(format!("{deg}°"), FontId::proportional(10.5), t.text);
+        let tag = Rect::from_min_size(handle + vec2(12.0, -g.size().y * 0.5 - 3.0), g.size() + vec2(10.0, 6.0));
+        painter.rect_filled(tag, CornerRadius::from(t.radius_sm), t.card.gamma_multiply(0.92));
+        painter.rect_stroke(tag, CornerRadius::from(t.radius_sm), Stroke::new(1.0, sun_fg), StrokeKind::Inside);
+        painter.galley(tag.min + vec2(5.0, 3.0), g, t.text);
+    }
+}
+
+/// Paints live Pin Brush stroke feedback, top-center status pill, and Light Rays / Water / Cel Light canvas gizmos.
 pub(crate) fn paint_anim_fx_gizmos_and_banner(
     app: &PhotocraftApp,
     painter: &egui::Painter,
@@ -950,9 +1322,10 @@ pub(crate) fn paint_anim_fx_gizmos_and_banner(
     if anim_fx_pin_brush_ready(app).is_some() {
         paint_pin_brush_banner(app, painter, rect, t);
     }
-    if let Some((_, _, fx, doc_size)) = anim_fx_gizmos_visible(app) {
+    if let Some((_, layer_id, fx, doc_size)) = anim_fx_gizmos_visible(app) {
         paint_water_horizon_gizmo(app, painter, xf, &fx, doc_size, t);
         paint_light_rays_gizmo(app, painter, xf, &fx, doc_size, t);
+        paint_cel_light_gizmo(app, painter, xf, layer_id, &fx, t);
     }
 }
 
@@ -975,9 +1348,9 @@ pub(crate) fn anim_fx_owns_cursor(
         painter.circle_filled(pos, 1.5, col);
         return Some(CursorIcon::None);
     }
-    let (_, _, fx, doc_size) = anim_fx_gizmos_visible(app)?;
+    let (_, layer_id, fx, doc_size) = anim_fx_gizmos_visible(app)?;
     match app.ui.timeline.anim_fx_gizmo_drag {
-        Some(AnimFxGizmoDrag::LightRaysOrigin { .. }) => return Some(CursorIcon::Grabbing),
+        Some(AnimFxGizmoDrag::LightRaysOrigin { .. } | AnimFxGizmoDrag::CelLightAngle { .. }) => return Some(CursorIcon::Grabbing),
         Some(AnimFxGizmoDrag::WaterHorizon { .. }) => return Some(CursorIcon::ResizeVertical),
         None => {}
     }
@@ -987,6 +1360,11 @@ pub(crate) fn anim_fx_owns_cursor(
     }
     if hit_water_horizon_handle(pos, xf, &fx, doc_size) {
         return Some(CursorIcon::ResizeVertical);
+    }
+    if let Some((center, handle)) = cel_light_gizmo_points(app, layer_id, &fx, xf)
+        && hit_cel_light_handle(pos, center, handle)
+    {
+        return Some(CursorIcon::Grab);
     }
     None
 }
@@ -1077,7 +1455,7 @@ mod tests {
         // Simulate Light Rays origin drag -> updates live preview without touching Document or Undo.
         let lr_drag = AnimFxGizmoDrag::LightRaysOrigin { doc_id, layer_id: layer_id.0, start_x: 0.5, start_y: 0.2 };
         app.ui.timeline.anim_fx_gizmo_drag = Some(lr_drag);
-        apply_gizmo_drag_preview(&mut app, lr_drag, &base_fx, &xf, xf.to_screen(80.0, 30.0), [100, 100]);
+        let _ = apply_gizmo_drag_preview(&mut app, lr_drag, &base_fx, &xf, xf.to_screen(80.0, 30.0), [100, 100], false);
         let prev_lr = app.ui.timeline.anim_fx_live_preview.as_ref().expect("light rays live preview");
         assert!((prev_lr.fx.light_rays.source_x - 0.8).abs() < 1e-3);
         assert!((prev_lr.fx.light_rays.source_y - 0.3).abs() < 1e-3);
@@ -1085,7 +1463,7 @@ mod tests {
         // Simulate Water horizon drag -> updates live preview without touching Document or Undo.
         let wa_drag = AnimFxGizmoDrag::WaterHorizon { doc_id, layer_id: layer_id.0, start_y: 0.6 };
         app.ui.timeline.anim_fx_gizmo_drag = Some(wa_drag);
-        apply_gizmo_drag_preview(&mut app, wa_drag, &base_fx, &xf, xf.to_screen(50.0, 75.0), [100, 100]);
+        let _ = apply_gizmo_drag_preview(&mut app, wa_drag, &base_fx, &xf, xf.to_screen(50.0, 75.0), [100, 100], false);
         let prev_wa = app.ui.timeline.anim_fx_live_preview.as_ref().expect("water live preview");
         assert!((prev_wa.fx.water.horizon_y - 0.75).abs() < 1e-3);
 
@@ -1490,5 +1868,137 @@ mod tests {
         let unpinned_tx = 32i32.abs_diff(rect.x0) as usize;
         let unpinned_ty = 48i32.abs_diff(rect.y0) as usize;
         assert_eq!(img.pixels[unpinned_ty * img.size[0] + unpinned_tx].a(), 0, "unpinned pixel must stay transparent");
+    }
+
+    #[test]
+    fn cel_light_gizmo_drag_snaps_with_shift_routes_keyed_vs_static_and_hides_in_layer_motion_edit() {
+        // 1) cel_angle_from_pointer 15-deg Shift snap check.
+        let c = pos2(100.0, 100.0);
+        let raw_pt = c + vec2(37.0_f32.to_radians().cos(), 37.0_f32.to_radians().sin()) * 56.0;
+        let unsnapped = cel_angle_from_pointer(c, raw_pt, false);
+        let snapped = cel_angle_from_pointer(c, raw_pt, true);
+        assert!((unsnapped - 37.0).abs() < 0.2, "unsnapped angle should be ~37 deg, got {unsnapped}");
+        assert!((snapped - 30.0).abs() < 1e-3, "Shift snap should quantize 37 deg to 30 deg, got {snapped}");
+        let raw_pt2 = c + vec2(38.0_f32.to_radians().cos(), 38.0_f32.to_radians().sin()) * 56.0;
+        assert!((cel_angle_from_pointer(c, raw_pt2, true) - 45.0).abs() < 1e-3, "Shift snap should quantize 38 deg to 45 deg");
+
+        // 2) Setup doc + timeline + Cel Shading + Anim FX panel visible.
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 100, "height": 100 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFxCelShading", &json!({ "show": true }))
+            .expect("open Cel Shading tab");
+        app.run("animation.fx.set", json!({ "celShading": { "enabled": true, "lightAngleDeg": 225.0 } }))
+            .expect("enable cel shading");
+
+        assert!(anim_fx_gizmos_visible(&app).is_some(), "Cel Light gizmo must be visible when Cel Shading enabled");
+        app.ui.timeline.layer_motion_ui.edit_on_canvas = true;
+        assert!(
+            anim_fx_gizmos_visible(&app).is_none(),
+            "Anim FX gizmos must hide while layer_motion_ui.edit_on_canvas is active"
+        );
+        app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
+
+        let (doc_id, layer_id, base_fx, undo_before) = {
+            let st = app.session.active().expect("active doc");
+            let lid = st.active_layer.expect("active layer");
+            let fx = st.doc.layer(lid).and_then(|l| l.anim_fx.as_deref()).cloned().expect("fx");
+            (st.doc.id.0, lid, fx, st.history.entries().len())
+        };
+        let xf = test_view_xform();
+        let (center, _) = cel_light_gizmo_points(&app, layer_id, &base_fx, &xf).expect("cel gizmo points");
+
+        // 3) Static drag preview + 1-Undo animation.fx.set commit (with Shift snap to 315 deg).
+        let static_drag = AnimFxGizmoDrag::CelLightAngle {
+            doc_id,
+            layer_id: layer_id.0,
+            frame: 0,
+            start_angle_deg: 225.0,
+            current_angle_deg: 225.0,
+            keyed: false,
+            moved: false,
+        };
+        let ptr_312 = center + vec2(312.0_f32.to_radians().cos(), 312.0_f32.to_radians().sin()) * CEL_LIGHT_RING_RADIUS;
+        let updated_static = apply_gizmo_drag_preview(&mut app, static_drag, &base_fx, &xf, ptr_312, [100, 100], true);
+        let prev = app.ui.timeline.anim_fx_live_preview.as_ref().expect("static live preview");
+        assert!((prev.fx.cel_shading.light_angle_deg - 315.0).abs() < 1e-3);
+        assert_eq!(app.session.active().expect("doc").history.entries().len(), undo_before);
+
+        let taken_prev = app.ui.timeline.anim_fx_live_preview.take();
+        commit_gizmo_drag(&mut app, updated_static, taken_prev);
+        let st_after_static = app.session.active().expect("doc");
+        assert_eq!(st_after_static.history.entries().len(), undo_before + 1, "static commit must add 1 Undo step");
+        let committed_ang = st_after_static
+            .doc
+            .layer(layer_id)
+            .and_then(|l| l.anim_fx.as_deref())
+            .expect("fx")
+            .cel_shading
+            .light_angle_deg;
+        assert!((committed_ang - 315.0).abs() < 1e-3, "static commit must update light_angle_deg to 315, got {committed_ang}");
+
+        // 4) Keyed FxCelLightAngle drag preview -> single-press Esc cancel clears both drag & layer_motion_live_preview.
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 0, "channel": "fxCelLightAngle", "value": 180.0 }))
+            .expect("key F0");
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 10, "channel": "fxCelLightAngle", "value": 300.0 }))
+            .expect("key F10");
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+
+        let fx_f5 = anim_fx_gizmos_visible(&app).expect("visible at F5").2;
+        assert!((fx_f5.cel_shading.light_angle_deg - 240.0).abs() < 1e-2, "anim_fx_gizmos_visible must evaluate keyed FxCelLightAngle at F5");
+
+        let keyed_drag = AnimFxGizmoDrag::CelLightAngle {
+            doc_id,
+            layer_id: layer_id.0,
+            frame: 5,
+            start_angle_deg: 240.0,
+            current_angle_deg: 240.0,
+            keyed: true,
+            moved: false,
+        };
+        let ptr_90 = center + vec2(0.0, CEL_LIGHT_RING_RADIUS);
+        let updated_keyed = apply_gizmo_drag_preview(&mut app, keyed_drag, &fx_f5, &xf, ptr_90, [100, 100], false);
+        app.ui.timeline.anim_fx_gizmo_drag = Some(updated_keyed);
+        assert!(
+            app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging),
+            "keyed Cel Light drag must populate dragging layer_motion_live_preview"
+        );
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut escaped = false;
+        let _ = ctx.run_ui(egui::RawInput { events: vec![esc_event], ..Default::default() }, |_| {
+            escaped = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        });
+        assert!(escaped, "single Esc must cancel keyed Cel Light gizmo drag");
+        assert!(app.ui.timeline.anim_fx_gizmo_drag.is_none(), "Esc must clear anim_fx_gizmo_drag");
+        assert!(
+            app.ui.timeline.layer_motion_live_preview.is_none(),
+            "single Esc must clear dragging layer_motion_live_preview"
+        );
+
+        // 5) Keyed commit with Auto-Key ON -> commits animation.motion.setKey at F5.
+        app.ui.timeline.layer_motion_ui.auto_key = true;
+        let updated_keyed_commit = apply_gizmo_drag_preview(&mut app, keyed_drag, &fx_f5, &xf, ptr_90, [100, 100], true);
+        commit_gizmo_drag(&mut app, updated_keyed_commit, None);
+        assert!(app.ui.timeline.layer_motion_live_preview.is_none(), "Auto-Key commit must clear live preview");
+        let f5_key = app
+            .session
+            .active()
+            .expect("doc")
+            .doc
+            .layer(layer_id)
+            .and_then(|l| l.anim_motion.as_deref())
+            .and_then(|m| m.track(AnimChannelId::FxCelLightAngle))
+            .and_then(|tr| tr.key_at(5))
+            .expect("F5 key committed");
+        assert!((f5_key.value - 90.0).abs() < 1e-2, "F5 FxCelLightAngle key must be 90 deg, got {}", f5_key.value);
     }
 }

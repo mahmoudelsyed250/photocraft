@@ -955,7 +955,7 @@ fn paint_layer_frame_field(
     if f_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(f_draft_id, f_1based));
     }
-    let f_commit = (f_resp.drag_stopped() || (f_resp.lost_focus() && !esc_pressed)) && f_1based.saturating_sub(1) != orig_frame;
+    let f_commit = (f_resp.drag_stopped() || f_resp.lost_focus()) && !esc_pressed && f_1based.saturating_sub(1) != orig_frame;
     if f_commit && has_key && !ctx.locked {
         let nf = f_1based.saturating_sub(1).min((tl.duration.max(1) - 1) as u32);
         res.stop = true;
@@ -1028,7 +1028,7 @@ fn paint_layer_value_field(
             )));
         }
     }
-    let v_commit = (v_resp.drag_stopped() || (v_resp.lost_focus() && !esc_pressed)) && (val_edit - baseline).abs() > 1e-4;
+    let v_commit = (v_resp.drag_stopped() || v_resp.lost_focus()) && !esc_pressed && (val_edit - baseline).abs() > 1e-4;
     if v_commit && !ctx.locked {
         let clean = clamp_channel_val(ch, val_edit);
         res.stop = true;

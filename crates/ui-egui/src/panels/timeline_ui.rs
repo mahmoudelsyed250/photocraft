@@ -1320,7 +1320,8 @@ impl TimelineUi {
         if let Some(drag) = self.anim_fx_gizmo_drag {
             let drag_doc = match drag {
                 crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::LightRaysOrigin { doc_id, .. }
-                | crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::WaterHorizon { doc_id, .. } => doc_id,
+                | crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::WaterHorizon { doc_id, .. }
+                | crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::CelLightAngle { doc_id, .. } => doc_id,
             };
             if drag_doc != doc.id.0 {
                 self.anim_fx_gizmo_drag = None;
@@ -7094,6 +7095,9 @@ fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
         tl_ui.anim_fx_pin_stroke = None;
         tl_ui.anim_fx_gizmo_drag = None;
         tl_ui.anim_fx_live_preview = None;
+        if tl_ui.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging) {
+            tl_ui.layer_motion_live_preview = None;
+        }
     } else if tl_ui.anim_fx_ui.pin_brush_active {
         tl_ui.anim_fx_ui.pin_brush_active = false;
         tl_ui.anim_fx_live_preview = None;

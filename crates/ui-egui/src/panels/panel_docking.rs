@@ -55,6 +55,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("animFxMotion", "Motion", Group::AnimFx),
     ("animFxLightRays", "Light Rays", Group::AnimFx),
     ("animFxWater", "Water", Group::AnimFx),
+    ("animFxCelShading", "Cel Shading", Group::AnimFx),
     ("audioStudio", "Audio Studio", Group::AudioStudio),
     ("animColorSuite", "Color Suite", Group::AnimTools),
     ("animMotionGuides", "Motion Guides", Group::AnimTools),
@@ -65,7 +66,7 @@ const PANELS: &[(&str, &str, Group)] = &[
 
 const CAMERA_SETTINGS_TABS: [&str; 3] = ["cameraTransform", "cameraFraming", "cameraShake"];
 const MULTIPLANE_TABS: [&str; 3] = ["multiplaneStage", "multiplaneFocus", "multiplaneOverhead"];
-const ANIM_FX_TABS: [&str; 3] = ["animFxMotion", "animFxLightRays", "animFxWater"];
+const ANIM_FX_TABS: [&str; 4] = ["animFxMotion", "animFxLightRays", "animFxWater", "animFxCelShading"];
 const ANIM_TOOLS_TABS: [&str; 4] = ["animColorSuite", "animMotionGuides", "animPoseBank", "animBlueprint"];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
@@ -642,7 +643,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "cameraPresets" => Some([320.0, 480.0]),
         "cameraMonitor" => Some([440.0, 310.0]),
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => Some([360.0, 480.0]),
-        "animFxMotion" | "animFxLightRays" | "animFxWater" => Some([360.0, 480.0]),
+        "animFxMotion" | "animFxLightRays" | "animFxWater" | "animFxCelShading" => Some([360.0, 480.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
         "layerMotion" => Some([300.0, 440.0]),
         _ => None,
@@ -676,7 +677,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "cameraPresets" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraMonitor" => (area.right() - w - 16.0, area.top() + 44.0),
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => (area.right() - w - 16.0, area.top() + 44.0),
-        "animFxMotion" | "animFxLightRays" | "animFxWater" => (area.right() - w - 16.0, area.top() + 44.0),
+        "animFxMotion" | "animFxLightRays" | "animFxWater" | "animFxCelShading" => (area.right() - w - 16.0, area.top() + 44.0),
         "layerMotion" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
@@ -954,6 +955,7 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "animFxMotion"
                 | "animFxLightRays"
                 | "animFxWater"
+                | "animFxCelShading"
                 | "audioStudio"
                 | "animColorSuite"
                 | "animMotionGuides"

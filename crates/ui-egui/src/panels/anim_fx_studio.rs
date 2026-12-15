@@ -1,14 +1,16 @@
 //! Independent dockable/floating Anim FX Studio panel:
 //! Motion (Wave / Wind Sway, Swirl & Turbulence, Motion Pin Mask),
-//! Volumetric Light Rays, and Water Reflection, plus shared Timing & Seamless Loop.
+//! Volumetric Light Rays, Water Reflection, and Auto Cel-Shading & Rim-Light,
+//! plus shared Timing & Seamless Loop.
 
 use std::hash::{Hash, Hasher};
 
 use egui::{CornerRadius, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::anim_fx::{
     AnimFxMask, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES,
-    MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES,
-    MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
+    MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
+    MAX_CEL_SHADOW_WIDTH_PX, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX,
+    MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
 };
 use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH};
@@ -22,13 +24,15 @@ use crate::panels::layer_motion_panel::{
 };
 use crate::theme::Tokens;
 
-const PRESETS: [(&str, &str); 6] = [
+const PRESETS: [(&str, &str); 8] = [
     ("gentleBreeze", "Gentle Breeze"),
     ("strongWind", "Strong Wind"),
     ("underwaterSwirl", "Underwater Swirl"),
     ("sunbeams", "Sunbeams"),
     ("lakeReflection", "Lake Reflection"),
     ("flagFlutter", "Flag Flutter"),
+    ("animeCelDay", "Anime Cel Day"),
+    ("dramaticRim", "Dramatic Rim"),
 ];
 
 const ANCHOR_MODES: [(MotionAnchorMode, &str, &str); 6] = [
@@ -774,7 +778,7 @@ fn draw_header_bar(
                 state.show_canvas_gizmos,
                 tl!("Toggle Anim FX Canvas Gizmos"),
             )
-            .on_hover_text(tl!("Toggle Anim FX canvas gizmos (Light Rays origin & Water horizon)"))
+            .on_hover_text(tl!("Toggle Anim FX canvas gizmos (Light Rays, Water horizon, Cel Light)"))
             .clicked()
             {
                 out.set_show_canvas_gizmos = Some(!state.show_canvas_gizmos);
@@ -1651,6 +1655,476 @@ fn draw_water_section(
     });
 }
 
+#[derive(Clone, Copy)]
+struct CelDialDraft {
+    baseline: f32,
+    angle: f32,
+}
+
+fn cel_dial_angle_deg(center: egui::Pos2, ptr: egui::Pos2, snap_shift: bool) -> f32 {
+    let d = ptr - center;
+    if d.length_sq() <= 1e-4 {
+        return 0.0;
+    }
+    let raw = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+    if snap_shift {
+        ((raw / 15.0).round() * 15.0).rem_euclid(360.0)
+    } else {
+        raw
+    }
+}
+
+fn apply_cel_light_angle_preset(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    angle_deg: f32,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let frame = snap.frame as u32;
+    let angle = angle_deg.rem_euclid(360.0);
+    let key_state = channel_key_state(&layer.committed_motion, AnimChannelId::FxCelLightAngle, frame);
+    if key_state == ChannelKeyState::Static {
+        out.set_live_preview = Some(None);
+        out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "lightAngleDeg": angle } })));
+        return;
+    }
+    if layer.locked {
+        return;
+    }
+    if snap.auto_key || key_state == ChannelKeyState::Keyed {
+        out.set_motion_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({ "layer": lid, "frame": frame, "channel": AnimChannelId::FxCelLightAngle.id(), "value": angle }),
+        ));
+    } else {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            lid,
+            snap.frame,
+            &layer.effective_motion,
+            &[(AnimChannelId::FxCelLightAngle, angle)],
+            false,
+        )));
+    }
+}
+
+fn apply_cel_light_angle_drag(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    angle_deg: f32,
+    dragging: bool,
+    cancelled: bool,
+    committed: Option<f32>,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let frame = snap.frame as u32;
+    let key_state = channel_key_state(&layer.committed_motion, AnimChannelId::FxCelLightAngle, frame);
+    if key_state == ChannelKeyState::Static {
+        if dragging {
+            let mut fx = layer.fx.clone();
+            fx.cel_shading.light_angle_deg = angle_deg.rem_euclid(360.0);
+            fx.sanitize();
+            out.set_live_preview = Some(Some(AnimFxLivePreview { doc_id: snap.doc_id, layer_id: lid, fx }));
+        } else if cancelled {
+            out.set_live_preview = Some(None);
+        } else if let Some(v) = committed {
+            out.set_live_preview = Some(None);
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "lightAngleDeg": v.rem_euclid(360.0) } })));
+        }
+        return;
+    }
+    if layer.locked {
+        return;
+    }
+    if dragging {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            lid,
+            snap.frame,
+            &layer.effective_motion,
+            &[(AnimChannelId::FxCelLightAngle, angle_deg.rem_euclid(360.0))],
+            true,
+        )));
+    } else if cancelled {
+        out.set_motion_live_preview = Some(None);
+    } else if let Some(v) = committed {
+        let angle = v.rem_euclid(360.0);
+        if snap.auto_key || key_state == ChannelKeyState::Keyed {
+            out.set_motion_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": lid, "frame": frame, "channel": AnimChannelId::FxCelLightAngle.id(), "value": angle }),
+            ));
+        } else {
+            out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+                snap.doc_id,
+                lid,
+                snap.frame,
+                &layer.effective_motion,
+                &[(AnimChannelId::FxCelLightAngle, angle)],
+                false,
+            )));
+        }
+    }
+}
+
+fn paint_cel_light_dial(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, angle_deg: f32, highlighted: bool, enabled: bool) {
+    let p = ui.painter();
+    let center = rect.center();
+    let radius = 17.0_f32;
+    let ring_col = if enabled && highlighted { t.accent } else { t.field_border };
+    p.circle_filled(center, radius, t.field);
+    p.circle_stroke(center, radius, Stroke::new(1.2, ring_col));
+
+    let rad = angle_deg.to_radians();
+    let dir = vec2(rad.cos(), rad.sin());
+
+    // Muted opposite-side shadow arc.
+    let shadow_mid = rad + std::f32::consts::PI;
+    let arc_pts: Vec<egui::Pos2> = (0..=8)
+        .map(|i| {
+            let a = shadow_mid - 0.72 + 1.44 * (i as f32 / 8.0);
+            center + vec2(a.cos(), a.sin()) * (radius - 2.0)
+        })
+        .collect();
+    p.add(egui::Shape::line(arc_pts, Stroke::new(2.2, t.text_dim.gamma_multiply(0.45))));
+
+    // Directional arrow from sun handle toward center.
+    let sun_pos = center + dir * radius;
+    let arrow_start = sun_pos - dir * 4.5;
+    let arrow_tip = center + dir * 2.5;
+    let perp = vec2(-dir.y, dir.x);
+    let arrow_col = if enabled { t.text_dim } else { t.text_faint };
+    p.line_segment([arrow_start, arrow_tip], Stroke::new(1.2, arrow_col));
+    p.line_segment([arrow_tip, arrow_tip + dir * 4.0 + perp * 2.5], Stroke::new(1.2, arrow_col));
+    p.line_segment([arrow_tip, arrow_tip + dir * 4.0 - perp * 2.5], Stroke::new(1.2, arrow_col));
+    p.circle_filled(center, 1.8, arrow_col);
+
+    // Golden sun handle dot.
+    let sun_col = if enabled {
+        egui::Color32::from_rgb(255, 214, 96)
+    } else {
+        t.text_faint
+    };
+    p.circle_filled(sun_pos, 4.6, egui::Color32::from_black_alpha(180));
+    p.circle_filled(sun_pos, 3.6, sun_col);
+}
+
+fn draw_cel_light_dial(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let dial_id = egui::Id::unique(("afx-cel-dial", layer.id.0));
+    let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click_and_drag());
+    let enabled = ui.is_enabled();
+    let resp = resp.on_hover_text(tl!("Light Direction Dial (Drag/Click, Shift: 15-deg snap, Esc: Cancel)"));
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, tl!("Cel Light Direction Dial").to_owned()));
+
+    let existing = ui.ctx().data(|d| d.get_temp::<CelDialDraft>(dial_id));
+    let stored = layer.display_fx.cel_shading.light_angle_deg.rem_euclid(360.0);
+    let baseline = existing.map_or(stored, |dr| dr.baseline);
+    let mut display_angle = existing.map_or(stored, |dr| dr.angle);
+
+    if enabled {
+        let (esc, shift) = ui.ctx().input(|i| (i.key_pressed(egui::Key::Escape), i.modifiers.shift));
+        if resp.dragged() {
+            if esc {
+                ui.ctx().data_mut(|d| d.remove::<CelDialDraft>(dial_id));
+                display_angle = baseline;
+                apply_cel_light_angle_drag(snap, layer, baseline, false, true, None, out);
+            } else if let Some(ptr) = resp.interact_pointer_pos() {
+                let ang = cel_dial_angle_deg(rect.center(), ptr, shift);
+                display_angle = ang;
+                ui.ctx().data_mut(|d| d.insert_temp(dial_id, CelDialDraft { baseline, angle: ang }));
+                apply_cel_light_angle_drag(snap, layer, ang, true, false, None, out);
+            }
+        } else if resp.drag_stopped() {
+            ui.ctx().data_mut(|d| d.remove::<CelDialDraft>(dial_id));
+            if esc {
+                display_angle = baseline;
+                apply_cel_light_angle_drag(snap, layer, baseline, false, true, None, out);
+            } else {
+                let final_ang = resp.interact_pointer_pos().map_or(display_angle, |ptr| cel_dial_angle_deg(rect.center(), ptr, shift));
+                display_angle = final_ang;
+                let diff = ((final_ang - baseline + 180.0).rem_euclid(360.0) - 180.0).abs();
+                let changed = diff > 1e-3;
+                apply_cel_light_angle_drag(
+                    snap,
+                    layer,
+                    final_ang,
+                    false,
+                    !changed && existing.is_some(),
+                    changed.then_some(final_ang),
+                    out,
+                );
+            }
+        } else if resp.clicked() && !esc {
+            ui.ctx().data_mut(|d| d.remove::<CelDialDraft>(dial_id));
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                let ang = cel_dial_angle_deg(rect.center(), ptr, shift);
+                display_angle = ang;
+                apply_cel_light_angle_preset(snap, layer, ang, out);
+            }
+        } else if existing.is_some() {
+            ui.ctx().data_mut(|d| d.remove::<CelDialDraft>(dial_id));
+        }
+    } else if existing.is_some() {
+        ui.ctx().data_mut(|d| d.remove::<CelDialDraft>(dial_id));
+    }
+
+    paint_cel_light_dial(ui, t, rect, display_angle, resp.hovered() || resp.dragged(), enabled);
+}
+
+fn draw_cel_light_direction_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let cs = layer.display_fx.cel_shading;
+    let fctx = FxControlCtx { t, snap, layer };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        draw_cel_light_dial(ui, t, snap, layer, out);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                ui.label(RichText::new(tl!("Light")).size(10.5).color(t.text_dim));
+                keyable_fx_drag_control(
+                    ui,
+                    &fctx,
+                    KeyableFxFieldSpec {
+                        id: egui::Id::unique(("afx-cel-ang", lid)),
+                        ch: AnimChannelId::FxCelLightAngle,
+                        stored: cs.light_angle_deg.rem_euclid(360.0),
+                        speed: 1.0,
+                        range: 0.0..=360.0,
+                        decimals: 1,
+                        suffix: " deg",
+                    },
+                    out,
+                    |fx, v| fx.cel_shading.light_angle_deg = v,
+                    |v| ("animation.fx.set", json!({ "layer": lid, "celShading": { "lightAngleDeg": v } })),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                let cur_ang = cs.light_angle_deg.rem_euclid(360.0);
+                for (lbl, deg) in [("TL", 225.0_f32), ("Top", 270.0), ("TR", 315.0), ("L", 180.0), ("R", 0.0)] {
+                    let active = ((cur_ang - deg + 180.0).rem_euclid(360.0) - 180.0).abs() < 1.0;
+                    if compact_pill_button(ui, t, lbl, active).clicked() {
+                        apply_cel_light_angle_preset(snap, layer, deg, out);
+                    }
+                }
+            });
+        });
+    });
+}
+
+fn draw_cel_shadow_rows(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let cs = layer.display_fx.cel_shading;
+    let fctx = FxControlCtx { t, snap, layer };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Width")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-cel-shw", lid)),
+                ch: AnimChannelId::FxCelShadowWidth,
+                stored: cs.shadow_width_px,
+                speed: 0.5,
+                range: 0.0..=MAX_CEL_SHADOW_WIDTH_PX,
+                decimals: 1,
+                suffix: " px",
+            },
+            out,
+            |fx, v| fx.cel_shading.shadow_width_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "celShading": { "shadowWidthPx": v } })),
+        );
+        ui.label(RichText::new(tl!("Softness")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-cel-shs", lid)),
+                ch: AnimChannelId::FxCelShadowSoftness,
+                stored: cs.shadow_softness,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.cel_shading.shadow_softness = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "celShading": { "shadowSoftness": v } })),
+        );
+        ui.label(RichText::new(tl!("Opacity")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-cel-sho", lid)),
+                ch: AnimChannelId::FxCelShadowOpacity,
+                stored: cs.shadow_opacity,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.cel_shading.shadow_opacity = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "celShading": { "shadowOpacity": v } })),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        ui.label(RichText::new(tl!("Shadow")).size(10.5).color(t.text_dim));
+        let mut rgb = rgb_f32_to_u8(cs.shadow_color_rgb);
+        if crate::widgets::color_edit_button_srgb(ui, &mut rgb, tl!("Cel Shadow Color")).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "shadowColorRgb": rgb_u8_to_f32(rgb) } })));
+        }
+        let mut mul = cs.shadow_multiply;
+        if ui.checkbox(&mut mul, RichText::new(tl!("Multiply")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "shadowMultiply": mul } })));
+        }
+        ui.label(RichText::new(tl!("Preserve Ink")).size(10.5).color(t.text_dim));
+        let ink = drag_f32_control(ui, egui::Id::unique(("afx-cel-ink", lid)), cs.preserve_lineart, 0.01, 0.0..=1.0, 2, "");
+        apply_fx_drag_result(snap, layer, &ink, out, |fx, v| fx.cel_shading.preserve_lineart = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "celShading": { "preserveLineart": v } }))
+        });
+    });
+}
+
+fn draw_cel_shading_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    if section_header_with_reset(ui, t, "sun", "Auto Cel-Shading", "Reset Cel Shading", "Reset Cel Shading parameters", !layer.locked) {
+        out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "celShading" })));
+    }
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            let mut enabled = layer.fx.cel_shading.enabled;
+            if ui.checkbox(&mut enabled, RichText::new(tl!("Enabled")).size(10.5)).changed() {
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "enabled": enabled } })));
+            }
+            for (lbl, preset_id) in [("Anime Day", "animeCelDay"), ("Dramatic Rim", "dramaticRim")] {
+                if compact_pill_button(ui, t, tl!(lbl), false).clicked() {
+                    out.commands.push((
+                        "animation.fx.applyPreset",
+                        json!({
+                            "layer": lid,
+                            "preset": preset_id,
+                            "resetMask": state.reset_mask_on_preset,
+                        }),
+                    ));
+                }
+            }
+        });
+        draw_cel_light_direction_row(ui, t, snap, layer, out);
+        draw_cel_shadow_rows(ui, t, snap, layer, out);
+    });
+}
+
+fn draw_cel_rim_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let cs = layer.display_fx.cel_shading;
+    let fctx = FxControlCtx { t, snap, layer };
+    ui.separator();
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        let mut rim_en = cs.rim_enabled;
+        if ui.checkbox(&mut rim_en, RichText::new(tl!("Rim Light")).size(10.5).strong()).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "rimEnabled": rim_en } })));
+        }
+        ui.add_enabled_ui(cs.rim_enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                ui.label(RichText::new(tl!("Width")).size(10.5).color(t.text_dim));
+                keyable_fx_drag_control(
+                    ui,
+                    &fctx,
+                    KeyableFxFieldSpec {
+                        id: egui::Id::unique(("afx-cel-rimw", lid)),
+                        ch: AnimChannelId::FxCelRimWidth,
+                        stored: cs.rim_width_px,
+                        speed: 0.5,
+                        range: 0.0..=MAX_CEL_RIM_WIDTH_PX,
+                        decimals: 1,
+                        suffix: " px",
+                    },
+                    out,
+                    |fx, v| fx.cel_shading.rim_width_px = v,
+                    |v| ("animation.fx.set", json!({ "layer": lid, "celShading": { "rimWidthPx": v } })),
+                );
+                ui.label(RichText::new(tl!("Intensity")).size(10.5).color(t.text_dim));
+                keyable_fx_drag_control(
+                    ui,
+                    &fctx,
+                    KeyableFxFieldSpec {
+                        id: egui::Id::unique(("afx-cel-rimi", lid)),
+                        ch: AnimChannelId::FxCelRimIntensity,
+                        stored: cs.rim_intensity,
+                        speed: 0.02,
+                        range: 0.0..=MAX_CEL_RIM_INTENSITY,
+                        decimals: 2,
+                        suffix: "",
+                    },
+                    out,
+                    |fx, v| fx.cel_shading.rim_intensity = v,
+                    |v| ("animation.fx.set", json!({ "layer": lid, "celShading": { "rimIntensity": v } })),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                ui.label(RichText::new(tl!("Softness")).size(10.5).color(t.text_dim));
+                let rsoft = drag_f32_control(ui, egui::Id::unique(("afx-cel-rims", lid)), cs.rim_softness, 0.01, 0.0..=1.0, 2, "");
+                apply_fx_drag_result(snap, layer, &rsoft, out, |fx, v| fx.cel_shading.rim_softness = v, |v| {
+                    ("animation.fx.set", json!({ "layer": lid, "celShading": { "rimSoftness": v } }))
+                });
+                ui.label(RichText::new(tl!("Rim Color")).size(10.5).color(t.text_dim));
+                let mut rgb = rgb_f32_to_u8(cs.rim_color_rgb);
+                if crate::widgets::color_edit_button_srgb(ui, &mut rgb, tl!("Cel Rim Color")).changed() {
+                    out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "rimColorRgb": rgb_u8_to_f32(rgb) } })));
+                }
+                let mut add = cs.rim_additive;
+                if ui.checkbox(&mut add, RichText::new(tl!("Additive")).size(10.5)).changed() {
+                    out.commands.push(("animation.fx.set", json!({ "layer": lid, "celShading": { "rimAdditive": add } })));
+                }
+            });
+        });
+    });
+}
+
 fn draw_timing_loop_row(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1826,6 +2300,19 @@ fn draw_water_tab(
     draw_timing_section(ui, t, snap, layer, 2, out);
 }
 
+fn draw_cel_shading_tab(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    draw_cel_shading_section(ui, t, snap, layer, state, out);
+    draw_cel_rim_section(ui, t, snap, layer, out);
+    draw_timing_section(ui, t, snap, layer, 3, out);
+}
+
 fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: AnimFxCollect) {
     let mut repaint = false;
     let ui_state = &mut app.ui.timeline.anim_fx_ui;
@@ -1901,7 +2388,7 @@ fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: 
     }
 }
 
-/// Dockable and floating Anim FX Studio tab body (`0`: Motion, `1`: Light Rays, `_`: Water).
+/// Dockable and floating Anim FX Studio tab body (`0`: Motion, `1`: Light Rays, `2`: Water, `_`: Cel Shading).
 pub fn anim_fx_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
     let ctx = ui.ctx().clone();
     let t = Tokens::get(&ctx);
@@ -1933,11 +2420,17 @@ pub fn anim_fx_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) 
                     .auto_shrink([false, false])
                     .show(ui, |ui| draw_light_rays_tab(ui, &t, &snap, layer, &mut collect));
             }
-            _ => {
+            2 => {
                 egui::ScrollArea::vertical()
                     .id_salt(egui::Id::unique("afx-water-scroll"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| draw_water_tab(ui, &t, &snap, layer, &mut collect));
+            }
+            _ => {
+                egui::ScrollArea::vertical()
+                    .id_salt(egui::Id::unique("afx-cel-shading-scroll"))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_cel_shading_tab(ui, &t, &snap, layer, &state, &mut collect));
             }
         }
     });
@@ -2462,14 +2955,21 @@ mod tests {
     }
 
     #[test]
-    fn anim_fx_docking_group_opens_three_tabs_toggles_and_closes() {
+    fn anim_fx_docking_group_opens_four_tabs_toggles_and_closes() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         assert!(!app.ui.panels.anim_fx);
+
+        let all_tabs = [
+            "window.panel.animFxMotion",
+            "window.panel.animFxLightRays",
+            "window.panel.animFxWater",
+            "window.panel.animFxCelShading",
+        ];
 
         let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({})).expect("open Anim FX group");
         assert!(app.ui.panels.anim_fx);
         assert_eq!(crate::panel_docking::checked(&app, "window.panel.animFx"), Some(true));
-        for tab_cmd in ["window.panel.animFxMotion", "window.panel.animFxLightRays", "window.panel.animFxWater"] {
+        for tab_cmd in all_tabs {
             assert_eq!(crate::panel_docking::checked(&app, tab_cmd), Some(true), "{tab_cmd} should be open");
         }
 
@@ -2477,10 +2977,14 @@ mod tests {
         assert_eq!(app.ui.dock_tabs.anim_fx, 2);
         assert!(crate::panel_docking::is_visible(&app, "window.panel.animFxWater"));
 
+        let _ = crate::panel_docking::command(&mut app, "window.panel.animFxCelShading", &json!({ "show": true })).expect("activate Cel Shading tab");
+        assert_eq!(app.ui.dock_tabs.anim_fx, 3);
+        assert!(crate::panel_docking::is_visible(&app, "window.panel.animFxCelShading"));
+
         let _ = crate::panel_docking::command(&mut app, "window.panel.animFx", &json!({ "show": false })).expect("close Anim FX group");
         assert!(!app.ui.panels.anim_fx);
         assert_eq!(crate::panel_docking::checked(&app, "window.panel.animFx"), Some(false));
-        for tab_cmd in ["window.panel.animFxMotion", "window.panel.animFxLightRays", "window.panel.animFxWater"] {
+        for tab_cmd in all_tabs {
             assert_eq!(crate::panel_docking::checked(&app, tab_cmd), Some(false), "{tab_cmd} should be closed");
         }
     }
@@ -2773,5 +3277,83 @@ mod tests {
         let eval_fx = prev.motion.eval_fx_at(&layer_ak_off.fx, 5);
         assert!((eval_fx.light_rays.source_x - 0.5).abs() < 1e-4);
         assert!((eval_fx.light_rays.source_y - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cel_shading_tab_presets_and_light_angle_respect_keyed_vs_static_routing() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("animation.fx.set", json!({ "celShading": { "enabled": true, "lightAngleDeg": 225.0 } }))
+            .expect("enable cel shading");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+
+        // (a) Render Cel Shading tab cleanly at 220px width in a headless egui_kittest::Harness.
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 520.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    anim_fx_tab_body(app, ui, 3);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+        assert!(h.query_by_label("Anime Day").is_some(), "Anime Day quick preset pill must render at 220px width");
+        assert!(h.query_by_label("Dramatic Rim").is_some(), "Dramatic Rim quick preset pill must render at 220px width");
+        assert!(h.query_by_label("Cel Light Direction Dial").is_some(), "Light Compass Dial must render at 220px width");
+
+        // (b) apply_cel_light_angle_preset routes to animation.fx.set when FxCelLightAngle is static.
+        let app = h.state_mut();
+        let snap_static = build_snapshot(app).expect("static snap");
+        let layer_static = snap_static.active_layer.as_ref().expect("layer");
+        let mut out_static = AnimFxCollect::default();
+        apply_cel_light_angle_preset(&snap_static, layer_static, 315.0, &mut out_static);
+        assert_eq!(out_static.commands.len(), 1);
+        assert_eq!(out_static.commands[0].0, "animation.fx.set");
+        assert_eq!(out_static.commands[0].1["celShading"]["lightAngleDeg"], 315.0);
+
+        // Key FxCelLightAngle at F0 (180) and F10 (300), seek to F5 (InBetween).
+        app.run(
+            "animation.motion.setKey",
+            json!({ "layer": lid.0, "frame": 0, "channel": "fxCelLightAngle", "value": 180.0 }),
+        )
+        .expect("key F0");
+        app.run(
+            "animation.motion.setKey",
+            json!({ "layer": lid.0, "frame": 10, "channel": "fxCelLightAngle", "value": 300.0 }),
+        )
+        .expect("key F10");
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+
+        // Auto-Key ON on in-between F5 -> commits animation.motion.setKey.
+        app.ui.timeline.layer_motion_ui.auto_key = true;
+        let snap_ak_on = build_snapshot(app).expect("snap ak on");
+        let layer_ak_on = snap_ak_on.active_layer.as_ref().expect("layer");
+        let mut out_ak_on = AnimFxCollect::default();
+        apply_cel_light_angle_preset(&snap_ak_on, layer_ak_on, 270.0, &mut out_ak_on);
+        assert_eq!(out_ak_on.commands.len(), 1);
+        assert_eq!(out_ak_on.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_ak_on.commands[0].1["channel"], "fxCelLightAngle");
+        assert_eq!(out_ak_on.commands[0].1["frame"], 5);
+        assert_eq!(out_ak_on.commands[0].1["value"], 270.0);
+        assert_eq!(out_ak_on.set_motion_live_preview, Some(None));
+
+        // Auto-Key OFF on in-between F5 -> resting LayerMotionLivePreview { dragging: false }, 0 commands.
+        app.ui.timeline.layer_motion_ui.auto_key = false;
+        let snap_ak_off = build_snapshot(app).expect("snap ak off");
+        let layer_ak_off = snap_ak_off.active_layer.as_ref().expect("layer");
+        let mut out_ak_off = AnimFxCollect::default();
+        apply_cel_light_angle_preset(&snap_ak_off, layer_ak_off, 180.0, &mut out_ak_off);
+        assert!(out_ak_off.commands.is_empty(), "Auto-Key OFF on in-between frame must not commit setKey");
+        let prev = out_ak_off
+            .set_motion_live_preview
+            .expect("must set live preview")
+            .expect("must be Some(preview)");
+        assert!(!prev.dragging, "resting preview must have dragging == false");
+        let eval_fx = prev.motion.eval_fx_at(&layer_ak_off.fx, 5);
+        assert!((eval_fx.cel_shading.light_angle_deg - 180.0).abs() < 1e-4);
     }
 }

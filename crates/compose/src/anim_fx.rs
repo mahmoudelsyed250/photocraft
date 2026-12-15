@@ -115,6 +115,20 @@ pub(crate) fn effective_anim_fx(layer: &Layer, frame: usize) -> Option<std::borr
     }
 }
 
+fn cel_shading_blur_pad(cs: &AnimFxCelShading) -> i32 {
+    let sh_opacity = finite_clamp(cs.shadow_opacity, 0.45, 0.0, 1.0);
+    let sh_w = finite_clamp(cs.shadow_width_px, 16.0, 0.0, MAX_CEL_SHADOW_WIDTH_PX);
+    let sh_soft = finite_clamp(cs.shadow_softness, 0.08, 0.0, 1.0);
+    let sh_blur = if sh_opacity > 1e-6 && sh_w > 1e-4 { 0.8 + sh_soft * sh_w * 0.35 } else { 0.0 };
+
+    let rim_int = finite_clamp(cs.rim_intensity, 0.75, 0.0, MAX_CEL_RIM_INTENSITY);
+    let rim_w = finite_clamp(cs.rim_width_px, 5.0, 0.0, MAX_CEL_RIM_WIDTH_PX);
+    let rim_soft = finite_clamp(cs.rim_softness, 0.10, 0.0, 1.0);
+    let rim_blur = if cs.rim_enabled && rim_int > 1e-6 && rim_w > 1e-4 { 0.8 + rim_soft * rim_w * 0.35 } else { 0.0 };
+
+    (sh_blur.max(rim_blur) * 1.5).ceil().clamp(2.0, 48.0) as i32
+}
+
 /// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` at `frame`.
 pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
     if canvas.is_empty() {
@@ -152,7 +166,7 @@ pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Re
     let turb_strength = if fx.turbulence.enabled { finite_clamp(fx.turbulence.strength_px, 8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
     let mut max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength).ceil() as i32 + 2;
     if fx.cel_shading.enabled {
-        max_disp = max_disp.max(2);
+        max_disp = max_disp.max(cel_shading_blur_pad(&fx.cel_shading));
     }
     let inflated = base.inflate(max_disp);
     if is_unbounded { inflated } else { inflated.intersect(&canvas) }
@@ -2033,5 +2047,84 @@ mod tests {
         let t16 = render_tiled_at_frame(&doc, doc.bounds(), 16, 0);
         let t256 = render_tiled_at_frame(&doc, doc.bounds(), 256, 0);
         assert_eq!(t16.px, t256.px, "cel shading tiled render must be bit-for-bit tile-independent");
+    }
+
+    #[test]
+    fn cel_shading_high_softness_isolated_silhouette_keeps_full_shadow_and_cropped_edge_stays_clean() {
+        // (a) Isolated 64x64 tile-aligned square inside a 200x200 canvas with shadow_softness = 1.0, shadow_width_px = 40.0.
+        let mut doc = make_doc_with_timeline(200, 200, 24);
+        let base_rgb = [0.80_f32, 0.70_f32, 0.60_f32];
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::new(64, 64, 128, 128), &[base_rgb[0], base_rgb[1], base_rgb[2], 1.0]);
+        let mut layer = Layer::new("IsolatedSquare", LayerContent::Raster(surf));
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            cel_shading: AnimFxCelShading {
+                enabled: true,
+                light_angle_deg: 225.0,
+                shadow_width_px: 40.0,
+                shadow_softness: 1.0,
+                shadow_color_rgb: [0.10, 0.10, 0.20],
+                shadow_opacity: 0.80,
+                shadow_multiply: true,
+                rim_enabled: false,
+                preserve_lineart: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        let base_bounds = crate::layer_bounds(&doc.layers[0], doc.bounds());
+        let fx_bounds = super::anim_fx_bounds_at(&doc.layers[0], doc.bounds(), 0);
+        // sh_blur = 0.8 + 1.0 * 40.0 * 0.35 = 14.8 -> cel_pad = ceil(14.8 * 1.5) = 23.
+        assert_eq!(
+            fx_bounds,
+            base_bounds.inflate(23).intersect(&doc.bounds()),
+            "cel shading bounds must inflate by full Gaussian half-kernel pad (23px)"
+        );
+
+        let rendered = render_at_frame(&doc, doc.bounds(), 0);
+        // Right-middle edge pixel (125, 96) samples shifted (+28.3, +28.3) -> near outer border of work_rect;
+        // with full cel_pad, blurred border alpha is ~0 so shadow reaches full darkening (~0.224 red, no leak attenuation).
+        let edge_px = rendered.get(125, 96);
+        assert!(
+            edge_px[0] < 0.27,
+            "isolated silhouette shadow edge at softness=1.0 must darken fully without border-leak attenuation, got {edge_px:?}"
+        );
+
+        // (b) Layer painted flush against the canvas bottom-right edge must produce zero false shadow along that border.
+        let mut cropped_doc = make_doc_with_timeline(80, 80, 24);
+        let mut cropped_surf = Surface::new(PixelFormat::RGBA8);
+        cropped_surf.fill_rect(Rect::new(16, 16, 80, 80), &[base_rgb[0], base_rgb[1], base_rgb[2], 1.0]);
+        let mut cropped_layer = Layer::new("CroppedEdge", LayerContent::Raster(cropped_surf));
+        cropped_layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            cel_shading: AnimFxCelShading {
+                enabled: true,
+                light_angle_deg: 225.0,
+                shadow_width_px: 16.0,
+                shadow_softness: 0.2,
+                shadow_color_rgb: [0.10, 0.10, 0.20],
+                shadow_opacity: 0.70,
+                shadow_multiply: true,
+                rim_enabled: false,
+                preserve_lineart: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        cropped_doc.layers.push(cropped_layer);
+
+        let cropped_out = render_at_frame(&cropped_doc, cropped_doc.bounds(), 0);
+        for (px, py) in [(76, 76), (79, 79), (79, 50), (50, 79)] {
+            let got = cropped_out.get(px, py);
+            for c in 0..3 {
+                assert!(
+                    (got[c] - base_rgb[c]).abs() < 0.01,
+                    "viewport-cropped edge ({px},{py}) ch {c} must have zero false shadow: got {got:?}, expected {base_rgb:?}"
+                );
+            }
+        }
     }
 }
