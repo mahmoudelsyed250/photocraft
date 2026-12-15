@@ -4,13 +4,13 @@
 
 use std::hash::{Hash, Hasher};
 
-use egui::{CornerRadius, RichText, Sense, Stroke, vec2};
+use egui::{CornerRadius, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::anim_fx::{
     AnimFxMask, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES,
     MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES,
     MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
 };
-use photocraft_doc::LayerId;
+use photocraft_doc::{Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +51,14 @@ fn default_pin_strength() -> f32 {
     1.0
 }
 
+fn default_quick_range_from() -> u32 {
+    1
+}
+
+fn default_quick_range_to() -> u32 {
+    24
+}
+
 pub(crate) fn sanitize_pin_radius(v: f32) -> f32 {
     if v.is_finite() { v.clamp(1.0, 500.0) } else { default_pin_radius() }
 }
@@ -83,6 +91,10 @@ pub struct AnimFxUiState {
     pub show_mask_overlay: bool,
     #[serde(default = "default_true")]
     pub show_canvas_gizmos: bool,
+    #[serde(default = "default_quick_range_from", skip)]
+    pub quick_range_from: u32,
+    #[serde(default = "default_quick_range_to", skip)]
+    pub quick_range_to: u32,
 }
 
 impl Default for AnimFxUiState {
@@ -97,6 +109,8 @@ impl Default for AnimFxUiState {
             pin_brush_strength: default_pin_strength(),
             show_mask_overlay: true,
             show_canvas_gizmos: true,
+            quick_range_from: default_quick_range_from(),
+            quick_range_to: default_quick_range_to(),
         }
     }
 }
@@ -1412,6 +1426,479 @@ pub fn anim_fx_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) 
     apply_anim_fx_collect(app, &ctx, collect);
 }
 
+// ---------- Compact Timeline Row 3 Quick Anim FX Split-Button ----------
+
+#[derive(Default)]
+pub(crate) struct AnimFxQuickMenuResult {
+    pub actions: Vec<(&'static str, Value)>,
+    pub open_studio: bool,
+    pub set_quick_range: Option<(u32, u32)>,
+}
+
+struct QuickActiveLayer {
+    id: LayerId,
+    name: String,
+    locked: bool,
+    has_any_effect: bool,
+    fx_enabled: bool,
+    effective_fx_enabled: bool,
+    frame_override: Option<bool>,
+    is_video: bool,
+    video_len: usize,
+}
+
+#[derive(Default)]
+struct SceneFxCounts {
+    total_unlocked: usize,
+    active_at_frame: usize,
+    total: usize,
+}
+
+#[derive(Default)]
+struct SelectedFxTargets {
+    targets: Vec<(LayerId, Vec<usize>)>,
+    cell_count: usize,
+    any_override: bool,
+}
+
+struct QuickToolbarSnap {
+    cur_frame: usize,
+    scene_duration: usize,
+    active: Option<QuickActiveLayer>,
+    scene: SceneFxCounts,
+    selected: SelectedFxTargets,
+}
+
+fn collect_scene_fx_counts(doc: &Document, layers: &[Layer], cur_frame: usize, depth: usize, counts: &mut SceneFxCounts) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    for layer in layers {
+        if layer.anim_fx.as_deref().is_some_and(LayerAnimFx::has_any_effect) {
+            counts.total += 1;
+            let locks = doc.effective_locks(layer.id);
+            if !(locks.all || locks.pixels) {
+                counts.total_unlocked += 1;
+            }
+            if doc.props_at(layer, cur_frame).fx_enabled {
+                counts.active_at_frame += 1;
+            }
+        }
+        if let LayerContent::Group(g) = &layer.content {
+            collect_scene_fx_counts(doc, &g.children, cur_frame, depth + 1, counts);
+        }
+    }
+}
+
+fn collect_selected_fx_targets(doc: &Document, selection: &crate::panels::timeline_ui::TimelineSelection) -> SelectedFxTargets {
+    let mut out = SelectedFxTargets::default();
+    let crate::panels::timeline_ui::TimelineSelection::Drawing(map) = selection else {
+        return out;
+    };
+    for (&lid, frames) in map {
+        let Some(layer) = doc.layer(lid) else { continue };
+        let locks = doc.effective_locks(lid);
+        if locks.all || locks.pixels {
+            continue;
+        }
+        if !layer.anim_fx.as_deref().is_some_and(LayerAnimFx::has_any_effect) {
+            continue;
+        }
+        let Some(v) = layer.video.as_ref() else { continue };
+        let valid: Vec<usize> = frames.iter().copied().filter(|&f| f < v.len()).collect();
+        if valid.is_empty() {
+            continue;
+        }
+        if valid.iter().any(|&f| v.overrides.at(f).and_then(|o| o.fx_enabled).is_some()) {
+            out.any_override = true;
+        }
+        out.cell_count += valid.len();
+        out.targets.push((lid, valid));
+    }
+    out
+}
+
+fn build_quick_active_layer(doc: &Document, id: LayerId, cur_frame: usize) -> Option<QuickActiveLayer> {
+    let layer = doc.layer(id)?;
+    let locks = doc.effective_locks(id);
+    let locked = locks.all || locks.pixels;
+    let has_any_effect = layer.anim_fx.as_deref().is_some_and(LayerAnimFx::has_any_effect);
+    let fx_enabled = layer.anim_fx.as_deref().is_some_and(|fx| fx.enabled);
+    let effective_fx_enabled = has_any_effect && doc.props_at(layer, cur_frame).fx_enabled;
+    let is_video = layer.video.is_some();
+    let video_len = layer.video.as_ref().map_or(0, |v| v.len());
+    let frame_override = layer
+        .video
+        .as_ref()
+        .filter(|v| cur_frame < v.len())
+        .and_then(|v| v.overrides.at(cur_frame).and_then(|o| o.fx_enabled));
+    Some(QuickActiveLayer {
+        id,
+        name: layer.name.clone(),
+        locked,
+        has_any_effect,
+        fx_enabled,
+        effective_fx_enabled,
+        frame_override,
+        is_video,
+        video_len,
+    })
+}
+
+fn build_quick_toolbar_snap(app: &PhotocraftApp, selection: &crate::panels::timeline_ui::TimelineSelection) -> QuickToolbarSnap {
+    let Some(st) = app.session.active() else {
+        return QuickToolbarSnap {
+            cur_frame: 0,
+            scene_duration: 24,
+            active: None,
+            scene: SceneFxCounts::default(),
+            selected: SelectedFxTargets::default(),
+        };
+    };
+    let doc = &st.doc;
+    let cur_frame = doc.timeline.as_ref().map_or(0, |tl| tl.current);
+    let scene_duration = doc.timeline.as_ref().map_or(24, |tl| tl.duration.max(1));
+    let active = st.active_layer.and_then(|id| build_quick_active_layer(doc, id, cur_frame));
+    let mut scene = SceneFxCounts::default();
+    collect_scene_fx_counts(doc, &doc.layers, cur_frame, 0, &mut scene);
+    let selected = collect_selected_fx_targets(doc, selection);
+    QuickToolbarSnap { cur_frame, scene_duration, active, scene, selected }
+}
+
+fn collect_quick_icon_click(
+    active: Option<&QuickActiveLayer>,
+    cur_frame: usize,
+    left_clicked: bool,
+    right_clicked: bool,
+    out: &mut AnimFxQuickMenuResult,
+) {
+    if left_clicked {
+        match active {
+            Some(layer) if layer.has_any_effect => {
+                if !layer.locked {
+                    out.actions.push((
+                        "animation.fx.setEnabled",
+                        json!({ "enabled": true, "scope": "layer", "layer": layer.id.0, "clearFrame": cur_frame }),
+                    ));
+                }
+            }
+            _ => {
+                out.open_studio = true;
+            }
+        }
+    } else if right_clicked
+        && let Some(layer) = active
+        && layer.has_any_effect
+        && !layer.locked
+    {
+        out.actions.push((
+            "animation.fx.setEnabled",
+            json!({ "enabled": false, "scope": "layer", "layer": layer.id.0, "clearFrame": cur_frame }),
+        ));
+    }
+}
+
+fn quick_toolbar_visual_style(t: &Tokens, active: Option<&QuickActiveLayer>, hovered: bool) -> (egui::Color32, Stroke, egui::Color32) {
+    match active {
+        Some(layer) if layer.has_any_effect && layer.effective_fx_enabled => (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text),
+        Some(layer) if layer.has_any_effect => (t.field, Stroke::new(1.0, t.warning), t.warning),
+        _ if hovered => (t.hover, Stroke::new(1.0, t.field_border), t.text),
+        _ => (t.field, Stroke::new(1.0, t.field_border), t.icon),
+    }
+}
+
+fn quick_toolbar_icon_tooltip(active: Option<&QuickActiveLayer>) -> &'static str {
+    match active {
+        Some(layer) if layer.has_any_effect && layer.locked => tl!("Anim FX: Active layer is locked"),
+        Some(layer) if layer.has_any_effect => tl!("Anim FX (Left-click: Enable | Right-click: Mute)"),
+        _ => tl!("Anim FX (Left-click: Open Anim FX Studio)"),
+    }
+}
+
+fn quick_status_badge(t: &Tokens, active: Option<&QuickActiveLayer>) -> (&'static str, egui::Color32) {
+    match active {
+        Some(layer) if !layer.has_any_effect => (tl!("No FX"), t.text_dim),
+        Some(layer) if layer.frame_override == Some(false) => (tl!("Frame OFF*"), t.warning),
+        Some(layer) if layer.effective_fx_enabled => (tl!("ON"), t.accent_text),
+        Some(_) => (tl!("OFF"), t.warning),
+        None => (tl!("No FX"), t.text_dim),
+    }
+}
+
+fn draw_quick_popup_header(ui: &mut egui::Ui, t: &Tokens, active: Option<&QuickActiveLayer>, out: &mut AnimFxQuickMenuResult) {
+    let name = active.map_or_else(|| tl!("No Layer").to_owned(), |l| sanitize_ascii_truncated(&l.name, 20));
+    let (badge, badge_color) = quick_status_badge(t, active);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+        ui.label(RichText::new(name).size(11.0).strong().color(t.text));
+        ui.label(RichText::new(badge).size(10.0).strong().color(badge_color));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if compact_pill_button(ui, t, tl!("Studio"), false).clicked() {
+                out.open_studio = true;
+                ui.close();
+            }
+        });
+    });
+    if active.is_some_and(|l| l.locked) {
+        ui.label(RichText::new(tl!("Layer locked")).size(10.0).color(t.warning));
+    }
+}
+
+fn draw_quick_popup_selected_row(ui: &mut egui::Ui, t: &Tokens, selected: &SelectedFxTargets, out: &mut AnimFxQuickMenuResult) {
+    let targets_json: Vec<Value> = selected
+        .targets
+        .iter()
+        .map(|(lid, frames)| json!({ "layer": lid.0, "frames": frames }))
+        .collect();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        ui.label(RichText::new(format!("Selected ({}f)", selected.cell_count)).size(10.5).color(t.text_dim));
+        if compact_pill_button(ui, t, tl!("ON"), false).clicked() {
+            out.actions.push(("animation.fx.frame.setEnabled", json!({ "targets": targets_json, "enabled": true })));
+            ui.close();
+        }
+        if compact_pill_button(ui, t, tl!("OFF"), false).clicked() {
+            out.actions.push(("animation.fx.frame.setEnabled", json!({ "targets": targets_json, "enabled": false })));
+            ui.close();
+        }
+        ui.add_enabled_ui(selected.any_override, |ui| {
+            if compact_pill_button(ui, t, tl!("Clear"), false).clicked() {
+                out.actions.push(("animation.fx.frame.setEnabled", json!({ "targets": targets_json, "enabled": Value::Null })));
+                ui.close();
+            }
+        });
+    });
+}
+
+fn draw_quick_popup_playhead_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cur_frame: usize,
+    layer: &QuickActiveLayer,
+    out: &mut AnimFxQuickMenuResult,
+) {
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.label(RichText::new(format!("Frame F{}", cur_frame + 1)).size(10.5).color(t.text_dim));
+            if compact_pill_button(ui, t, tl!("ON"), layer.frame_override == Some(true)).clicked() {
+                out.actions.push((
+                    "animation.fx.frame.setEnabled",
+                    json!({ "layer": layer.id.0, "frame": cur_frame, "enabled": true }),
+                ));
+                ui.close();
+            }
+            if compact_pill_button(ui, t, tl!("OFF"), layer.frame_override == Some(false)).clicked() {
+                out.actions.push((
+                    "animation.fx.frame.setEnabled",
+                    json!({ "layer": layer.id.0, "frame": cur_frame, "enabled": false }),
+                ));
+                ui.close();
+            }
+            ui.add_enabled_ui(layer.frame_override.is_some(), |ui| {
+                if compact_pill_button(ui, t, tl!("Clear*"), false).clicked() {
+                    out.actions.push((
+                        "animation.fx.frame.setEnabled",
+                        json!({ "layer": layer.id.0, "frame": cur_frame, "enabled": Value::Null }),
+                    ));
+                    ui.close();
+                }
+            });
+        });
+    });
+}
+
+fn draw_quick_popup_range_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &QuickToolbarSnap,
+    layer: &QuickActiveLayer,
+    ui_state: &AnimFxUiState,
+    out: &mut AnimFxQuickMenuResult,
+) {
+    let max_f = if layer.is_video { layer.video_len.max(1) } else { snap.scene_duration.max(1) } as u32;
+    let mut from = ui_state.quick_range_from.clamp(1, max_f);
+    let mut to = ui_state.quick_range_to.clamp(1, max_f);
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.label(RichText::new(tl!("Range")).size(10.5).color(t.text_dim));
+            let r_from = ui.add(egui::DragValue::new(&mut from).range(1..=max_f).prefix("F").speed(0.2));
+            ui.label(RichText::new("-").size(10.5).color(t.text_dim));
+            let r_to = ui.add(egui::DragValue::new(&mut to).range(1..=max_f).prefix("F").speed(0.2));
+            if r_from.changed() || r_to.changed() {
+                out.set_quick_range = Some((from, to));
+            }
+            let (lo, hi) = (from.min(to), from.max(to));
+            let (f0, f1) = ((lo - 1) as usize, (hi - 1) as usize);
+            if compact_pill_button(ui, t, tl!("ON"), false).clicked() {
+                if layer.is_video {
+                    let frames: Vec<usize> = (f0..=f1).collect();
+                    out.actions.push(("animation.fx.frame.setEnabled", json!({ "layer": layer.id.0, "frames": frames, "enabled": true })));
+                } else {
+                    out.actions.push((
+                        "animation.fx.set",
+                        json!({ "layer": layer.id.0, "enabled": true, "timing": { "startFrame": f0 as u32, "endFrame": f1 as u32 } }),
+                    ));
+                }
+                ui.close();
+            }
+            if layer.is_video {
+                if compact_pill_button(ui, t, tl!("OFF"), false).clicked() {
+                    let frames: Vec<usize> = (f0..=f1).collect();
+                    out.actions.push(("animation.fx.frame.setEnabled", json!({ "layer": layer.id.0, "frames": frames, "enabled": false })));
+                    ui.close();
+                }
+            } else {
+                let off_btn = egui::Button::new(RichText::new(tl!("OFF")).size(10.0).color(t.text_faint))
+                    .fill(t.field)
+                    .stroke(Stroke::new(1.0, t.field_border))
+                    .corner_radius(CornerRadius::from(t.radius_sm));
+                ui.add_enabled(false, off_btn)
+                    .on_disabled_hover_text(tl!("Per-frame range mute requires an ANIM layer (STATIC layers use Start/End active range)"));
+            }
+        });
+    });
+}
+
+fn draw_quick_popup_active_layer_section(ui: &mut egui::Ui, t: &Tokens, layer: &QuickActiveLayer, out: &mut AnimFxQuickMenuResult) {
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.label(RichText::new(tl!("Active Layer")).size(10.5).color(t.text_dim));
+            if compact_pill_button(ui, t, tl!("All ON"), layer.fx_enabled).clicked() {
+                out.actions.push((
+                    "animation.fx.setEnabled",
+                    json!({
+                        "enabled": true,
+                        "scope": "layer",
+                        "layer": layer.id.0,
+                        "clearAllOverrides": true,
+                        "resetTimingRange": true
+                    }),
+                ));
+                ui.close();
+            }
+            if compact_pill_button(ui, t, tl!("All OFF"), !layer.fx_enabled).clicked() {
+                out.actions.push((
+                    "animation.fx.setEnabled",
+                    json!({
+                        "enabled": false,
+                        "scope": "layer",
+                        "layer": layer.id.0,
+                        "clearAllOverrides": true
+                    }),
+                ));
+                ui.close();
+            }
+        });
+    });
+}
+
+fn draw_quick_popup_scene_section(ui: &mut egui::Ui, t: &Tokens, scene: &SceneFxCounts, out: &mut AnimFxQuickMenuResult) {
+    ui.separator();
+    let label = if scene.total == 0 {
+        tl!("No Anim FX in scene").to_owned()
+    } else {
+        format!("Scene ({}/{} ON)", scene.active_at_frame, scene.total)
+    };
+    ui.label(RichText::new(label).size(10.5).color(t.text_dim));
+    ui.add_enabled_ui(scene.total_unlocked > 0, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            if compact_pill_button(ui, t, tl!("All Layers ON"), false).clicked() {
+                out.actions.push((
+                    "animation.fx.setEnabled",
+                    json!({
+                        "enabled": true,
+                        "scope": "allLayers",
+                        "clearAllOverrides": true,
+                        "resetTimingRange": true
+                    }),
+                ));
+                ui.close();
+            }
+            if compact_pill_button(ui, t, tl!("All Layers OFF"), false).clicked() {
+                out.actions.push((
+                    "animation.fx.setEnabled",
+                    json!({
+                        "enabled": false,
+                        "scope": "allLayers",
+                        "clearAllOverrides": true
+                    }),
+                ));
+                ui.close();
+            }
+        });
+    });
+}
+
+fn draw_quick_popup_body(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &QuickToolbarSnap,
+    ui_state: &AnimFxUiState,
+    out: &mut AnimFxQuickMenuResult,
+) {
+    ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
+    draw_quick_popup_header(ui, t, snap.active.as_ref(), out);
+    if let Some(layer) = snap.active.as_ref().filter(|l| l.has_any_effect) {
+        ui.separator();
+        if snap.selected.cell_count > 0 {
+            draw_quick_popup_selected_row(ui, t, &snap.selected, out);
+        } else if layer.is_video && snap.cur_frame < layer.video_len {
+            draw_quick_popup_playhead_row(ui, t, snap.cur_frame, layer, out);
+        }
+        draw_quick_popup_range_section(ui, t, snap, layer, ui_state, out);
+        draw_quick_popup_active_layer_section(ui, t, layer, out);
+    }
+    draw_quick_popup_scene_section(ui, t, &snap.scene, out);
+}
+
+pub(crate) fn anim_fx_toolbar_dropdown(
+    app: &PhotocraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    selection: &crate::panels::timeline_ui::TimelineSelection,
+    out: &mut AnimFxQuickMenuResult,
+) {
+    let snap = build_quick_toolbar_snap(app, selection);
+    let (rect, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+    let icon_rect = egui::Rect::from_min_max(rect.min, pos2(rect.left() + 23.0, rect.bottom()));
+    let arrow_rect = egui::Rect::from_min_max(pos2(rect.left() + 23.0, rect.top()), rect.max);
+
+    let icon_tip = quick_toolbar_icon_tooltip(snap.active.as_ref());
+    let icon_resp = ui
+        .interact(icon_rect, egui::Id::unique("afx-quick-icon-toggle"), Sense::click())
+        .on_hover_text(icon_tip);
+    icon_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Quick Anim FX Toggle")));
+
+    let arrow_resp = ui
+        .interact(arrow_rect, egui::Id::unique("afx-quick-menu-open"), Sense::click())
+        .on_hover_text(tl!("Anim FX Quick Scope Menu"));
+    arrow_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Anim FX Quick Scope Menu")));
+
+    let hovered = icon_resp.hovered() || arrow_resp.hovered();
+    let (fill, stroke, icon_tint) = quick_toolbar_visual_style(t, snap.active.as_ref(), hovered);
+    ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+    ui.painter().line_segment(
+        [pos2(icon_rect.right(), rect.top() + 3.0), pos2(icon_rect.right(), rect.bottom() - 3.0)],
+        Stroke::new(1.0, t.field_border),
+    );
+    crate::icons::paint(ui, icon_rect, "wand-sparkles", 12.0, icon_tint);
+    crate::icons::paint(ui, arrow_rect, "chevron-down", 9.0, icon_tint);
+
+    collect_quick_icon_click(snap.active.as_ref(), snap.cur_frame, icon_resp.clicked(), icon_resp.secondary_clicked(), out);
+
+    egui::Popup::menu(&arrow_resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(220.0);
+            draw_quick_popup_body(ui, t, &snap, &app.ui.timeline.anim_fx_ui, out);
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,6 +1915,8 @@ mod tests {
         assert!((def.pin_brush_strength - 1.0).abs() < 1e-4);
         assert!(def.show_mask_overlay);
         assert!(def.show_canvas_gizmos);
+        assert_eq!(def.quick_range_from, 1);
+        assert_eq!(def.quick_range_to, 24);
 
         let from_empty: AnimFxUiState = serde_json::from_str("{}").expect("empty object defaults");
         assert_eq!(from_empty, def);
@@ -1442,11 +1931,15 @@ mod tests {
             pin_brush_strength: 0.75,
             show_mask_overlay: false,
             show_canvas_gizmos: false,
+            quick_range_from: 5,
+            quick_range_to: 12,
         };
         let encoded = serde_json::to_string(&custom).expect("serialize");
         let restored: AnimFxUiState = serde_json::from_str(&encoded).expect("deserialize");
         assert!(!restored.pin_brush_active, "transient pin_brush_active must not persist across launches");
-        let expected = AnimFxUiState { pin_brush_active: false, ..custom };
+        assert_eq!(restored.quick_range_from, 1, "transient quick_range_from must reset to default");
+        assert_eq!(restored.quick_range_to, 24, "transient quick_range_to must reset to default");
+        let expected = AnimFxUiState { pin_brush_active: false, quick_range_from: 1, quick_range_to: 24, ..custom };
         assert_eq!(restored, expected);
     }
 
@@ -1543,5 +2036,64 @@ mod tests {
         let locked_snap = build_snapshot(&app).expect("snapshot after pixel lock");
         let locked_layer = locked_snap.active_layer.expect("active layer");
         assert!(locked_layer.locked, "Pixel-locked layer must be reported locked in Anim FX snapshot");
+    }
+
+    fn assert_quick_click_without_fx(app: &PhotocraftApp) {
+        let snap = build_quick_toolbar_snap(app, &crate::panels::timeline_ui::TimelineSelection::None);
+        assert!(!snap.active.as_ref().expect("active layer").has_any_effect);
+        assert_eq!(snap.scene.total, 0);
+
+        let mut left = AnimFxQuickMenuResult::default();
+        collect_quick_icon_click(snap.active.as_ref(), snap.cur_frame, true, false, &mut left);
+        assert!(left.open_studio);
+        assert!(left.actions.is_empty());
+
+        let mut right = AnimFxQuickMenuResult::default();
+        collect_quick_icon_click(snap.active.as_ref(), snap.cur_frame, false, true, &mut right);
+        assert!(!right.open_studio);
+        assert!(right.actions.is_empty());
+    }
+
+    fn assert_quick_click_with_fx(app: &mut PhotocraftApp) {
+        app.run("animation.fx.set", json!({ "wave": { "enabled": true } })).expect("set wave");
+        let lid = app.session.active().expect("active doc").active_layer.expect("active layer");
+        let snap = build_quick_toolbar_snap(app, &crate::panels::timeline_ui::TimelineSelection::None);
+        let active = snap.active.as_ref().expect("active layer");
+        assert!(active.has_any_effect && active.effective_fx_enabled);
+        assert_eq!((snap.cur_frame, snap.scene.total, snap.scene.active_at_frame), (3, 1, 1));
+
+        let mut left = AnimFxQuickMenuResult::default();
+        collect_quick_icon_click(snap.active.as_ref(), snap.cur_frame, true, false, &mut left);
+        assert!(!left.open_studio);
+        assert_eq!(
+            left.actions,
+            vec![("animation.fx.setEnabled", json!({ "enabled": true, "scope": "layer", "layer": lid.0, "clearFrame": 3 }))]
+        );
+
+        let mut right = AnimFxQuickMenuResult::default();
+        collect_quick_icon_click(snap.active.as_ref(), snap.cur_frame, false, true, &mut right);
+        assert!(!right.open_studio);
+        assert_eq!(
+            right.actions,
+            vec![("animation.fx.setEnabled", json!({ "enabled": false, "scope": "layer", "layer": lid.0, "clearFrame": 3 }))]
+        );
+
+        app.run("layer.setProps", json!({ "layer": lid.0, "locks": { "pixels": true } })).expect("lock pixels");
+        let snap_locked = build_quick_toolbar_snap(app, &crate::panels::timeline_ui::TimelineSelection::None);
+        assert!(snap_locked.active.as_ref().expect("active").locked);
+        let mut locked_out = AnimFxQuickMenuResult::default();
+        collect_quick_icon_click(snap_locked.active.as_ref(), snap_locked.cur_frame, true, false, &mut locked_out);
+        collect_quick_icon_click(snap_locked.active.as_ref(), snap_locked.cur_frame, false, true, &mut locked_out);
+        assert!(!locked_out.open_studio && locked_out.actions.is_empty());
+    }
+
+    #[test]
+    fn quick_toolbar_click_collects_atomic_enable_disable_or_opens_studio() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("timeline.goToFrame", json!({ "frame": 3 })).expect("seek frame 3");
+        assert_quick_click_without_fx(&app);
+        assert_quick_click_with_fx(&mut app);
     }
 }

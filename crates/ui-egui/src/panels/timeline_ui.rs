@@ -4534,6 +4534,7 @@ struct TimelineFrameCollect {
     force_scroll_to_playhead: bool,
     anim_tools: crate::panels::timeline_anim_tools::AnimToolsCollect,
     anim_3b: crate::panels::timeline_anim_3b::Anim3bCollect,
+    anim_fx_quick: crate::panels::anim_fx_studio::AnimFxQuickMenuResult,
 }
 
 impl TimelineFrameCollect {
@@ -4651,6 +4652,16 @@ impl TimelineFrameCollect {
             self.scrubbed_frame = Some(cf);
             self.scrub_is_drag = c.scrub_is_drag;
         }
+    }
+
+    fn merge_anim_fx_quick(&mut self, afx: crate::panels::anim_fx_studio::AnimFxQuickMenuResult) {
+        if afx.open_studio {
+            self.panel_commands.push(("window.panel.animFx", true));
+        }
+        if afx.set_quick_range.is_some() {
+            self.anim_fx_quick.set_quick_range = afx.set_quick_range;
+        }
+        self.anim_fx_quick.actions.extend(afx.actions);
     }
 }
 
@@ -5404,6 +5415,10 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
             "window.panel.cameraPresets",
             s.collected,
         );
+
+        let mut afx_out = crate::panels::anim_fx_studio::AnimFxQuickMenuResult::default();
+        crate::panels::anim_fx_studio::anim_fx_toolbar_dropdown(s.app, ui, s.t, s.selection, &mut afx_out);
+        s.collected.merge_anim_fx_quick(afx_out);
     });
 }
 
@@ -6409,6 +6424,22 @@ pub(crate) fn apply_move_clips_to_new_track(app: &mut PhotocraftApp, items: Vec<
     }
 }
 
+fn apply_anim_fx_quick(app: &mut PhotocraftApp, afx: crate::panels::anim_fx_studio::AnimFxQuickMenuResult) {
+    if let Some((from, to)) = afx.set_quick_range {
+        app.ui.timeline.anim_fx_ui.quick_range_from = from;
+        app.ui.timeline.anim_fx_ui.quick_range_to = to;
+    }
+    if !afx.actions.is_empty() {
+        app.ui.timeline.anim_fx_live_preview = None;
+        for (cmd, params) in afx.actions {
+            if let Err(e) = app.run(cmd, params) {
+                app.ui.status = e;
+                app.ui.status_error = true;
+            }
+        }
+    }
+}
+
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
     apply_timeline_toggles(app, ctx, tl, &c);
     apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play, c.scrubbed_frame.is_some());
@@ -6515,6 +6546,7 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     }
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, c.anim_tools);
     crate::panels::timeline_anim_3b::apply_anim_3b_collect(app, ctx, c.anim_3b);
+    apply_anim_fx_quick(app, c.anim_fx_quick);
     let (doc_cloned, active_layer) = match app.session.active() {
         Some(st) => {
             if let Some((_, fp_frame, _)) = app.ui.timeline.camera_free_preview

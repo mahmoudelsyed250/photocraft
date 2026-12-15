@@ -8,7 +8,7 @@ use photocraft_doc::anim_fx::{
     MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
     MotionAnchorMode,
 };
-use photocraft_doc::{Document, FrameOverride, LayerId, PixelFormat, Rect, Surface};
+use photocraft_doc::{Document, FrameOverride, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, PixelFormat, Rect, Surface};
 use serde_json::{Map, Value, json};
 
 use crate::animation_cmds::{LayerFrameTargets, resolve_multi_targets};
@@ -1302,7 +1302,210 @@ fn fx_frame_set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-// ---------- command 7: animation.fx.get ----------
+// ---------- command 7: animation.fx.setEnabled ----------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FxEnableScope {
+    Layer,
+    AllLayers,
+}
+
+#[derive(Clone, Copy)]
+struct FxSetEnabledOpts {
+    enabled: bool,
+    clear_frame: Option<usize>,
+    clear_all_overrides: bool,
+    reset_timing_range: bool,
+}
+
+fn req_bool(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<bool> {
+    match obj.get(key) {
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a boolean, got {v}"))),
+        None => Err(bad(cmd, format!("missing required boolean `{key}`"))),
+    }
+}
+
+fn parse_enable_scope(cmd: &str, obj: &Map<String, Value>) -> Result<FxEnableScope> {
+    match obj.get("scope") {
+        None => Ok(FxEnableScope::Layer),
+        Some(Value::String(s)) if s == "layer" => Ok(FxEnableScope::Layer),
+        Some(Value::String(s)) if s == "allLayers" => Ok(FxEnableScope::AllLayers),
+        Some(v) => Err(bad(cmd, format!("`scope` must be \"layer\" or \"allLayers\", got {v}"))),
+    }
+}
+
+fn opt_clear_frame(cmd: &str, obj: &Map<String, Value>) -> Result<Option<usize>> {
+    let Some(v) = obj.get("clearFrame") else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n <= MAX_DURATION)
+        .map(Some)
+        .ok_or_else(|| bad(cmd, format!("`clearFrame` must be an integer in 0..={MAX_DURATION}, got {v}")))
+}
+
+fn collect_fx_layer_ids_in_tree(layers: &[Layer], depth: usize, out: &mut Vec<LayerId>) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    for layer in layers {
+        if layer.anim_fx.as_deref().is_some_and(LayerAnimFx::has_any_effect) {
+            out.push(layer.id);
+        }
+        if let LayerContent::Group(g) = &layer.content {
+            collect_fx_layer_ids_in_tree(&g.children, depth + 1, out);
+        }
+    }
+}
+
+fn layer_overrides_would_change(layer: &Layer, opts: FxSetEnabledOpts) -> bool {
+    let Some(v) = layer.video.as_ref() else { return false };
+    if opts.clear_all_overrides {
+        return v.overrides.frames.values().any(|o| o.fx_enabled.is_some());
+    }
+    opts.clear_frame
+        .is_some_and(|f| v.overrides.at(f).and_then(|o| o.fx_enabled) == Some(!opts.enabled))
+}
+
+fn layer_fx_would_change(layer: &Layer, opts: FxSetEnabledOpts) -> bool {
+    let Some(fx) = layer.anim_fx.as_deref() else { return false };
+    if fx.enabled != opts.enabled {
+        return true;
+    }
+    if opts.reset_timing_range && (fx.timing.start_frame != 0 || fx.timing.end_frame.is_some()) {
+        return true;
+    }
+    layer_overrides_would_change(layer, opts)
+}
+
+fn clear_layer_fx_overrides(layer: &mut Layer, opts: FxSetEnabledOpts) -> bool {
+    let Some(v) = layer.video.as_mut() else { return false };
+    let mut changed = false;
+    if opts.clear_all_overrides {
+        let keys: Vec<usize> = v
+            .overrides
+            .frames
+            .iter()
+            .filter_map(|(&k, o)| o.fx_enabled.is_some().then_some(k as usize))
+            .collect();
+        for f in keys {
+            if let Some(mut ov) = v.overrides.at(f).cloned() {
+                ov.fx_enabled = None;
+                v.overrides.set(f, ov);
+                changed = true;
+            }
+        }
+    } else if let Some(f) = opts.clear_frame
+        && let Some(mut ov) = v.overrides.at(f).cloned()
+        && ov.fx_enabled == Some(!opts.enabled)
+    {
+        ov.fx_enabled = None;
+        v.overrides.set(f, ov);
+        changed = true;
+    }
+    if changed {
+        v.touch();
+    }
+    changed
+}
+
+fn apply_fx_enabled_to_layer(layer: &mut Layer, opts: FxSetEnabledOpts) -> bool {
+    if !layer_fx_would_change(layer, opts) {
+        return false;
+    }
+    if let Some(fx) = layer.anim_fx.as_deref_mut() {
+        fx.enabled = opts.enabled;
+        if opts.reset_timing_range {
+            fx.timing.start_frame = 0;
+            fx.timing.end_frame = None;
+        }
+        fx.sanitize();
+    }
+    let _ = clear_layer_fx_overrides(layer, opts);
+    true
+}
+
+fn resolve_fx_enable_targets(
+    s: &Session,
+    p: &Value,
+    scope: FxEnableScope,
+) -> Result<(Vec<LayerId>, usize)> {
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    match scope {
+        FxEnableScope::Layer => {
+            let id = layer_param(s, p)?;
+            ensure_fx_layer_unlocked(doc, id)?;
+            let has_fx = doc.layer(id).and_then(|l| l.anim_fx.as_deref()).is_some_and(LayerAnimFx::has_any_effect);
+            Ok((if has_fx { vec![id] } else { Vec::new() }, 0))
+        }
+        FxEnableScope::AllLayers => {
+            let mut all_ids = Vec::new();
+            collect_fx_layer_ids_in_tree(&doc.layers, 0, &mut all_ids);
+            let mut unlocked = Vec::with_capacity(all_ids.len());
+            let mut skipped_locked = 0usize;
+            for id in all_ids {
+                let locks = doc.effective_locks(id);
+                if locks.all || locks.pixels {
+                    skipped_locked += 1;
+                } else {
+                    unlocked.push(id);
+                }
+            }
+            Ok((unlocked, skipped_locked))
+        }
+    }
+}
+
+fn fx_set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.fx.setEnabled";
+    let obj = object_param(cmd, p)?;
+    let opts = FxSetEnabledOpts {
+        enabled: req_bool(cmd, obj, "enabled")?,
+        clear_frame: opt_clear_frame(cmd, obj)?,
+        clear_all_overrides: opt_bool(cmd, obj, "clearAllOverrides")?.unwrap_or(false),
+        reset_timing_range: opt_bool(cmd, obj, "resetTimingRange")?.unwrap_or(false),
+    };
+    let scope = parse_enable_scope(cmd, obj)?;
+    let (targets, skipped_locked) = resolve_fx_enable_targets(s, p, scope)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let would_change = targets.iter().any(|&id| doc.layer(id).is_some_and(|l| layer_fx_would_change(l, opts)));
+        if !would_change {
+            return Ok(json!({ "updated": 0, "skippedLocked": skipped_locked, "enabled": opts.enabled }));
+        }
+    }
+
+    s.edit("Set Anim FX Enabled", move |doc, _| {
+        if scope == FxEnableScope::Layer {
+            for &id in &targets {
+                ensure_fx_layer_unlocked(doc, id)?;
+            }
+        }
+        let touches_video = targets
+            .iter()
+            .any(|&id| doc.layer(id).is_some_and(|l| layer_overrides_would_change(l, opts)));
+        if touches_video {
+            store(doc);
+        }
+        let mut updated = 0usize;
+        for &id in &targets {
+            if let Some(layer) = doc.layer_mut(id)
+                && apply_fx_enabled_to_layer(layer, opts)
+            {
+                updated += 1;
+            }
+        }
+        if touches_video {
+            sync(doc);
+        }
+        Ok(json!({ "updated": updated, "skippedLocked": skipped_locked, "enabled": opts.enabled }))
+    })
+}
+
+// ---------- command 8: animation.fx.get ----------
 
 fn fx_get(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.fx.get";
@@ -1413,6 +1616,16 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r##"{"layer":id?,"frame":usize?,"frames":[usize]?,"targets":[{"layer":id,"frames":[usize]}]?,"enabled":bool|null?}"##,
             enabled: has_video_target,
             run: fx_frame_set_enabled,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.fx.setEnabled",
+            label: "Set Anim FX Enabled",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"enabled":bool,"scope":"layer|allLayers"="layer","layer":id?,"clearFrame":usize?,"clearAllOverrides":bool=false,"resetTimingRange":bool=false}"##,
+            enabled: has_doc,
+            run: fx_set_enabled,
             journal: true,
         },
         CommandSpec {
@@ -1702,5 +1915,160 @@ mod tests {
             assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} should reject locked layer");
         }
         assert_eq!(s.active().unwrap().revision, rev_locked);
+    }
+
+    fn setup_set_enabled_test_scene() -> (Session, LayerId, LayerId, LayerId) {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 24, "fps": 24.0 })).unwrap();
+
+        // 1) ANIM layer with Wave FX and per-frame fx_enabled overrides on frames 1 & 2.
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let anim_id = active_layer_id(&s);
+        s.execute("animation.fx.set", json!({ "layer": anim_id.0, "wave": { "enabled": true } })).unwrap();
+        s.execute("animation.fx.frame.setEnabled", json!({ "layer": anim_id.0, "frames": [1, 2], "enabled": false })).unwrap();
+
+        // 2) STATIC layer inside a Group with Light Rays FX + custom timing range.
+        let group_static_id = s
+            .edit("Add Group With Static Layer", |doc, active| {
+                let child = Layer::raster("Static In Group", doc.pixel_format());
+                let cid = child.id;
+                doc.layers.push(Layer::group("FX Group", vec![child]));
+                *active = Some(cid);
+                Ok(cid)
+            })
+            .unwrap();
+        s.execute(
+            "animation.fx.set",
+            json!({
+                "layer": group_static_id.0,
+                "lightRays": { "enabled": true, "intensity": 1.1 },
+                "timing": { "startFrame": 4, "endFrame": 10 }
+            }),
+        )
+        .unwrap();
+
+        // 3) Pixel-locked layer with Water FX.
+        let locked_id = s
+            .edit("Add Locked FX Layer", |doc, active| {
+                let layer = Layer::raster("Locked Water", doc.pixel_format());
+                let lid = layer.id;
+                doc.layers.push(layer);
+                *active = Some(lid);
+                Ok(lid)
+            })
+            .unwrap();
+        s.execute("animation.fx.set", json!({ "layer": locked_id.0, "water": { "enabled": true } })).unwrap();
+        s.execute("layer.setProps", json!({ "layer": locked_id.0, "locks": { "pixels": true } })).unwrap();
+
+        (s, anim_id, group_static_id, locked_id)
+    }
+
+    fn assert_set_enabled_layer_scope(s: &mut Session, anim_id: LayerId) {
+        // scope: "layer" with enabled: true, clearFrame: 1 clears frame 1 override while preserving frame 2.
+        let r1 = s
+            .execute(
+                "animation.fx.setEnabled",
+                json!({ "enabled": true, "scope": "layer", "layer": anim_id.0, "clearFrame": 1 }),
+            )
+            .unwrap();
+        assert_eq!(r1["updated"], 1);
+        assert_eq!(r1["skippedLocked"], 0);
+        assert_eq!(r1["enabled"], true);
+        let v = s.active().unwrap().doc.layer(anim_id).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.overrides.at(1).and_then(|o| o.fx_enabled), None);
+        assert_eq!(v.overrides.at(2).and_then(|o| o.fx_enabled), Some(false));
+
+        // scope: "layer" with enabled: false, clearAllOverrides: true disables layer and removes all overrides in 1 Undo step.
+        let r2 = s
+            .execute(
+                "animation.fx.setEnabled",
+                json!({ "enabled": false, "scope": "layer", "layer": anim_id.0, "clearAllOverrides": true }),
+            )
+            .unwrap();
+        assert_eq!(r2["updated"], 1);
+        assert_eq!(r2["enabled"], false);
+        let layer = s.active().unwrap().doc.layer(anim_id).unwrap();
+        assert!(!layer.anim_fx.as_deref().unwrap().enabled);
+        assert!(layer.video.as_ref().unwrap().overrides.is_empty());
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let layer = s.active().unwrap().doc.layer(anim_id).unwrap();
+        assert!(layer.anim_fx.as_deref().unwrap().enabled);
+        assert_eq!(layer.video.as_ref().unwrap().overrides.at(2).and_then(|o| o.fx_enabled), Some(false));
+    }
+
+    fn assert_set_enabled_all_layers_and_timing(s: &mut Session, anim_id: LayerId, group_static_id: LayerId, locked_id: LayerId) {
+        // scope: "allLayers" with enabled: false, clearAllOverrides: true disables both unlocked FX layers
+        // (including nested group child), skips locked layer, and reverts all in 1 edit.undo.
+        let r3 = s
+            .execute(
+                "animation.fx.setEnabled",
+                json!({ "enabled": false, "scope": "allLayers", "clearAllOverrides": true }),
+            )
+            .unwrap();
+        assert_eq!(r3["updated"], 2);
+        assert_eq!(r3["skippedLocked"], 1);
+        assert_eq!(r3["enabled"], false);
+        let doc = &s.active().unwrap().doc;
+        assert!(!doc.layer(anim_id).unwrap().anim_fx.as_deref().unwrap().enabled);
+        assert!(doc.layer(anim_id).unwrap().video.as_ref().unwrap().overrides.is_empty());
+        assert!(!doc.layer(group_static_id).unwrap().anim_fx.as_deref().unwrap().enabled);
+        assert!(doc.layer(locked_id).unwrap().anim_fx.as_deref().unwrap().enabled);
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let doc = &s.active().unwrap().doc;
+        assert!(doc.layer(anim_id).unwrap().anim_fx.as_deref().unwrap().enabled);
+        assert_eq!(doc.layer(anim_id).unwrap().video.as_ref().unwrap().overrides.at(2).and_then(|o| o.fx_enabled), Some(false));
+        assert!(doc.layer(group_static_id).unwrap().anim_fx.as_deref().unwrap().enabled);
+
+        // scope: "allLayers" with enabled: true, resetTimingRange: true restores start_frame == 0 and end_frame == None
+        // on the static FX layer, and repeats as a 0-Undo no-op when already ON.
+        let r4 = s
+            .execute(
+                "animation.fx.setEnabled",
+                json!({ "enabled": true, "scope": "allLayers", "resetTimingRange": true }),
+            )
+            .unwrap();
+        assert_eq!(r4["updated"], 1);
+        assert_eq!(r4["skippedLocked"], 1);
+        let timing = &s.active().unwrap().doc.layer(group_static_id).unwrap().anim_fx.as_deref().unwrap().timing;
+        assert_eq!(timing.start_frame, 0);
+        assert_eq!(timing.end_frame, None);
+
+        let rev_after_reset = s.active().unwrap().revision;
+        let r4_noop = s
+            .execute(
+                "animation.fx.setEnabled",
+                json!({ "enabled": true, "scope": "allLayers", "resetTimingRange": true }),
+            )
+            .unwrap();
+        assert_eq!(r4_noop["updated"], 0);
+        assert_eq!(r4_noop["skippedLocked"], 1);
+        assert_eq!(s.active().unwrap().revision, rev_after_reset);
+    }
+
+    fn assert_set_enabled_hostile_params(s: &mut Session) {
+        let rev_before = s.active().unwrap().revision;
+        for params in [
+            json!({}),
+            json!(123),
+            json!({ "scope": "allLayers" }),
+            json!({ "enabled": "yes" }),
+            json!({ "enabled": true, "scope": "scene" }),
+            json!({ "enabled": true, "clearFrame": 9_999_999 }),
+            json!({ "enabled": true, "clearAllOverrides": "true" }),
+            json!({ "enabled": true, "resetTimingRange": 1 }),
+        ] {
+            assert!(s.execute("animation.fx.setEnabled", params.clone()).is_err(), "must reject {params}");
+        }
+        assert_eq!(s.active().unwrap().revision, rev_before);
+    }
+
+    #[test]
+    fn anim_fx_set_enabled_layer_and_all_layers_atomic_undo_and_override_clearing() {
+        let (mut s, anim_id, group_static_id, locked_id) = setup_set_enabled_test_scene();
+        assert_set_enabled_layer_scope(&mut s, anim_id);
+        assert_set_enabled_all_layers_and_timing(&mut s, anim_id, group_static_id, locked_id);
+        assert_set_enabled_hostile_params(&mut s);
     }
 }
