@@ -235,8 +235,34 @@ pub fn flatten_to_surface(doc: &Document, fmt: photocraft_color::PixelFormat, ba
     composite_to_surface(doc, doc.bounds(), fmt, background)
 }
 
+/// [`flatten_to_surface`] evaluated at an explicit animation `frame`.
+pub fn flatten_to_surface_at_frame(doc: &Document, fmt: photocraft_color::PixelFormat, background: Option<[f32; 3]>, frame: usize) -> Surface {
+    composite_to_surface_at_frame(doc, doc.bounds(), fmt, background, frame)
+}
+
 /// [`flatten_to_surface`] over `rect` only (the rest of the surface stays empty).
 pub fn composite_to_surface(doc: &Document, rect: Rect, fmt: photocraft_color::PixelFormat, background: Option<[f32; 3]>) -> Surface {
+    composite_to_surface_with_frame(doc, rect, fmt, background, None)
+}
+
+/// [`composite_to_surface`] evaluated at an explicit animation `frame`.
+pub fn composite_to_surface_at_frame(
+    doc: &Document,
+    rect: Rect,
+    fmt: photocraft_color::PixelFormat,
+    background: Option<[f32; 3]>,
+    frame: usize,
+) -> Surface {
+    composite_to_surface_with_frame(doc, rect, fmt, background, Some(frame))
+}
+
+fn composite_to_surface_with_frame(
+    doc: &Document,
+    rect: Rect,
+    fmt: photocraft_color::PixelFormat,
+    background: Option<[f32; 3]>,
+    anim_frame: Option<usize>,
+) -> Surface {
     let paper = background.is_some_and(|bg| bg == [1.0; 3]);
     if (background.is_none() || paper)
         && let Some(s) = native::flatten_cmyk(doc, rect, fmt, paper)
@@ -258,7 +284,7 @@ pub fn composite_to_surface(doc: &Document, rect: Rect, fmt: photocraft_color::P
     let mut s = Surface::new(fmt);
     let n = fmt.channels();
     let empty = s.default_pixel();
-    let _ = render_bands(doc, rect, 0, |band| -> Result<(), ()> {
+    let _ = render_bands_at_frame(doc, rect, 0, anim_frame, |band| -> Result<(), ()> {
         let band = match background {
             Some(bg) => band.over_background(bg),
             None => band,

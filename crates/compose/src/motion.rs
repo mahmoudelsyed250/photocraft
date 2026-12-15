@@ -88,7 +88,7 @@ pub(crate) fn affine_is_identity(aff: &Affine) -> bool {
 
 /// Integer floor/ceil bounding box of `rect`'s 4 corners transformed through `aff`, clamped safely
 /// to `i32` quarter-range bounds so subsequent `width`/`height`/`inflate` cannot overflow.
-pub(crate) fn transform_rect_bounds(rect: Rect, aff: &Affine) -> Rect {
+pub fn transform_rect_bounds(rect: Rect, aff: &Affine) -> Rect {
     if rect.is_empty() {
         return Rect::EMPTY;
     }

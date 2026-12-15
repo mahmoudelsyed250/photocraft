@@ -48,7 +48,7 @@ use photocraft_raster::{Rgba8Image, Surface};
 use psblend as blend;
 
 pub use advanced::advanced_active;
-pub use motion::{default_layer_pivot, layer_effective_z, layer_world_affine};
+pub use motion::{default_layer_pivot, layer_effective_z, layer_world_affine, transform_rect_bounds};
 
 mod composite;
 mod content;
@@ -92,8 +92,9 @@ use render::in_blend_space;
 use render::render_tiled_with;
 pub(crate) use render::visible_layers;
 pub use render::{
-    BAND_PIXELS, MAX_RENDER_PIXELS, band_rows_for, cmyk_space, composite_to_surface, composite_to_surface_with_interrupt, flatten, flatten_to_surface, render,
-    render_at_frame, render_bands, render_layer, render_layer_in, render_tiled, render_tiled_at_frame,
+    BAND_PIXELS, MAX_RENDER_PIXELS, band_rows_for, cmyk_space, composite_to_surface, composite_to_surface_at_frame, composite_to_surface_with_interrupt,
+    flatten, flatten_to_surface, flatten_to_surface_at_frame, render, render_at_frame, render_bands, render_layer, render_layer_in, render_tiled,
+    render_tiled_at_frame,
 };
 
 /// Straight-alpha RGBA float buffer covering a rectangle.

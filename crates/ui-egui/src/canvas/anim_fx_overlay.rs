@@ -154,18 +154,42 @@ fn push_pin_stroke_point(points: &mut Vec<[f32; 2]>, pt: [f32; 2]) {
     points.push(pt);
 }
 
+fn affine_is_identity(aff: &photocraft_geom::Affine) -> bool {
+    aff.m.iter().zip(photocraft_geom::Affine::IDENTITY.m).all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-5)
+}
+
 fn commit_pin_stroke(app: &mut PhotocraftApp, stroke: AnimFxPinStroke) {
     if stroke.points.is_empty() {
         return;
     }
-    if app.session.active().is_none_or(|st| st.doc.id.0 != stroke.doc_id) {
+    let Some(st) = app.session.active().filter(|st| st.doc.id.0 == stroke.doc_id) else {
         return;
-    }
-    let (radius, hardness, strength) = app.ui.timeline.anim_fx_ui.sanitized_pin_brush();
+    };
+    let (mut radius, hardness, strength) = app.ui.timeline.anim_fx_ui.sanitized_pin_brush();
+    let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let world = photocraft_compose::layer_world_affine(&st.doc, LayerId(stroke.layer_id), frame);
+    let points: Vec<[f32; 2]> = if !affine_is_identity(&world)
+        && let Some(inv) = world.inverse()
+    {
+        let sx = world.m[0].hypot(world.m[1]);
+        let sy = world.m[2].hypot(world.m[3]);
+        let avg_scale = ((sx + sy) * 0.5).clamp(0.05, 20.0);
+        radius = (f64::from(radius) / avg_scale).clamp(1.0, 500.0) as f32;
+        stroke
+            .points
+            .iter()
+            .map(|&[x, y]| {
+                let p = inv.apply(photocraft_geom::Point::new(f64::from(x), f64::from(y)));
+                [p.x as f32, p.y as f32]
+            })
+            .collect()
+    } else {
+        stroke.points
+    };
     let mode = if stroke.mode_pin { "pin" } else { "move" };
     let params = json!({
         "layer": stroke.layer_id,
-        "points": stroke.points,
+        "points": points,
         "mode": mode,
         "radius": radius,
         "hardness": hardness,
@@ -639,6 +663,35 @@ fn build_mask_overlay_image(mask: &AnimFxMask, doc_w: u32, doc_h: u32) -> Option
     Some(egui::ColorImage::new([tw, th], pixels))
 }
 
+fn paint_mask_overlay_quad(painter: &egui::Painter, xf: &ViewXform, id: egui::TextureId, doc: &Document, layer_id: LayerId) {
+    let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
+    if !affine_is_identity(&world) {
+        let (w, h) = (f64::from(doc.size.width), f64::from(doc.size.height));
+        let mut mesh = egui::Mesh::with_texture(id);
+        for (dx, dy, u, v) in [(0.0, 0.0, 0.0, 0.0), (w, 0.0, 1.0, 0.0), (w, h, 1.0, 1.0), (0.0, h, 0.0, 1.0)] {
+            let p = world.apply(photocraft_geom::Point::new(dx, dy));
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: xf.to_screen(p.x as f32, p.y as f32),
+                uv: pos2(u, v),
+                color: Color32::WHITE,
+            });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        painter.add(egui::Shape::mesh(mesh));
+    } else {
+        paint_mapped_image_at(
+            painter,
+            xf,
+            id,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            [0.0, 0.0],
+            [doc.size.width as f32, doc.size.height as f32],
+            Color32::WHITE,
+        );
+    }
+}
+
 /// Paints the cached translucent rubylith Motion Pin Mask overlay directly above the canvas composite.
 pub(crate) fn paint_anim_fx_mask_overlay(
     app: &PhotocraftApp,
@@ -701,15 +754,7 @@ pub(crate) fn paint_anim_fx_mask_overlay(
     };
 
     if let Some(id) = tex_id {
-        paint_mapped_image_at(
-            painter,
-            xf,
-            id,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            [0.0, 0.0],
-            [doc.size.width as f32, doc.size.height as f32],
-            Color32::WHITE,
-        );
+        paint_mask_overlay_quad(painter, xf, id, doc, layer.id);
     }
 }
 
@@ -1250,5 +1295,103 @@ mod tests {
                 .is_none(),
             "motion_mask must not be created or mutated by clicks on floating panels"
         );
+    }
+
+    #[test]
+    fn inverse_transform_brush_and_pin_brush_land_under_cursor_on_transformed_layer() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64, "background": "transparent" })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 6, "fps": 12.0 })).expect("timeline");
+        let (doc_id, layer_id) = {
+            let st = app.session.active().expect("active doc");
+            (st.doc.id.0, st.active_layer.expect("active layer"))
+        };
+        app.run("animation.motion.setPivot", json!({ "layer": layer_id.0, "pivot": [32.0, 32.0] })).expect("pivot");
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 0, "channel": "posX", "value": 30.0, "interp": "hold" }))
+            .expect("posX");
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 0, "channel": "rotation", "value": 90.0, "interp": "hold" }))
+            .expect("rotation");
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 0, "channel": "scaleX", "value": 2.0, "interp": "hold" }))
+            .expect("scaleX");
+        app.run("animation.motion.setKey", json!({ "layer": layer_id.0, "frame": 0, "channel": "scaleY", "value": 2.0, "interp": "hold" }))
+            .expect("scaleY");
+
+        let inv = {
+            let st = app.session.active().expect("active doc");
+            photocraft_compose::layer_world_affine(&st.doc, layer_id, 0).inverse().expect("invertible world affine")
+        };
+        let rest_pt = inv.apply(photocraft_geom::Point::new(42.0, 32.0));
+        let (rx, ry) = (rest_pt.x.round() as i32, rest_pt.y.round() as i32);
+        assert!((rx - 42).abs() + (ry - 32).abs() > 6, "rest-pose coord ({rx}, {ry}) must be distinct from canvas (42, 32)");
+
+        app.ui.tool = crate::Tool::Brush;
+        app.run("tools.setColor", json!({ "foreground": "#ff0000" })).expect("fg color");
+        app.run("tools.setBrush", json!({ "size": 8.0, "hardness": 1.0, "opacity": 1.0, "flow": 1.0, "smoothing": { "enabled": false } }))
+            .expect("brush");
+        let rev_before = app.session.active().expect("active doc").revision;
+
+        super::super::tool_input::tool_event(
+            &mut app,
+            super::super::tool_input::ToolEvent::Down { x: 42.0, y: 32.0, pressure: 1.0 },
+            egui::Modifiers::NONE,
+        );
+        let live_key = app.live_stroke.as_ref().expect("live stroke active").display_key();
+        let live_dmg = super::super::textures::damage_since(&app, 0, (rev_before, 0), (rev_before, live_key), 0, (0, None))
+            .expect("live stroke damage");
+        assert!(
+            (live_dmg.x0..live_dmg.x1).contains(&42) && (live_dmg.y0..live_dmg.y1).contains(&32),
+            "live damage_since must project onto visible cursor (42, 32), got {live_dmg:?}"
+        );
+
+        super::super::tool_input::tool_event(
+            &mut app,
+            super::super::tool_input::ToolEvent::Up { x: 42.0, y: 32.0 },
+            egui::Modifiers::NONE,
+        );
+        assert!(app.committed_stroke.is_some(), "transformed brush stroke must commit with fromLive: true");
+        let rev_after = app.session.active().expect("active doc").revision;
+        let commit_dmg = super::super::textures::damage_since(&app, 0, (rev_before, 0), (rev_after, 0), 0, (rev_before, None))
+            .expect("committed stroke damage");
+        assert!(
+            (commit_dmg.x0..commit_dmg.x1).contains(&42) && (commit_dmg.y0..commit_dmg.y1).contains(&32),
+            "committed damage_since must project onto visible cursor (42, 32), got {commit_dmg:?}"
+        );
+
+        {
+            let doc = &app.session.active().expect("active doc").doc;
+            let comp = photocraft_compose::render_at_frame(doc, doc.bounds(), 0);
+            let vis_px = comp.get(42, 32);
+            assert!(vis_px[0] > 0.9 && vis_px[3] > 0.9, "composite pixel at cursor (42, 32) must be painted, got {vis_px:?}");
+            let raw_rest = doc.layer(layer_id).expect("layer").surface().expect("surface").rgba(42, 32);
+            assert!(raw_rest[3] < 0.05, "raw rest-pose pixel (42, 32) must remain unpainted, got {raw_rest:?}");
+        }
+
+        // Pin Brush at visible canvas point (42, 32) must pin rest-pose (rx, ry) and leave raw (42, 32) unpinned.
+        app.ui.timeline.anim_fx_ui.pin_brush_active = true;
+        app.ui.timeline.anim_fx_ui.pin_brush_radius = 6.0;
+        app.ui.timeline.anim_fx_ui.pin_brush_hardness = 1.0;
+        app.ui.timeline.anim_fx_ui.pin_brush_strength = 1.0;
+        commit_pin_stroke(
+            &mut app,
+            AnimFxPinStroke {
+                doc_id,
+                layer_id: layer_id.0,
+                mode_pin: true,
+                points: vec![[42.0, 32.0]],
+            },
+        );
+        let st_after = app.session.active().expect("active doc");
+        let mask = st_after
+            .doc
+            .layer(layer_id)
+            .and_then(|l| l.anim_fx.as_deref())
+            .and_then(|fx| fx.motion_mask.as_ref())
+            .expect("motion mask created");
+        let mut px = [1.0f32; 4];
+        let ch = mask.surface.format().channels().clamp(1, 4);
+        mask.surface.read_pixel(rx, ry, &mut px[..ch]);
+        assert!(px[0] < 0.1, "inverse-transformed rest-pose ({rx}, {ry}) must be pinned (< 0.1), got {}", px[0]);
+        mask.surface.read_pixel(42, 32, &mut px[..ch]);
+        assert!(px[0] > 0.9, "raw canvas coordinate (42, 32) in rest-pose mask must remain unpinned (> 0.9), got {}", px[0]);
     }
 }

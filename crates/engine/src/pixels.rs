@@ -28,10 +28,51 @@ pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat, 
     photocraft_compose::composite_to_surface(solo, area, format, background)
 }
 
+fn layer_has_motion(layer: &Layer) -> bool {
+    if layer.has_active_anim_motion() {
+        return true;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        return g.children.iter().any(|c| c.visible && layer_has_motion(c));
+    }
+    false
+}
+
+fn transformed_motion_reach(solo: &Document, layer: &Layer, canvas: Rect, frame: usize) -> Rect {
+    let mut acc = photocraft_compose::composite_bounds(layer, canvas).unwrap_or(canvas);
+    let margin = if photocraft_compose::effects::has_effects(layer) { photocraft_compose::effects::margin(layer) } else { 0 };
+    let own = photocraft_compose::layer_bounds(layer, canvas);
+    let src = if own.is_empty() { canvas } else { own.inflate(margin) };
+    let world = photocraft_compose::layer_world_affine(solo, layer.id, frame);
+    let mapped = photocraft_compose::transform_rect_bounds(src, &world);
+    if !mapped.is_empty() {
+        acc = acc.union(&mapped);
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        for child in g.children.iter().filter(|c| c.visible) {
+            if layer_has_motion(child) {
+                acc = acc.union(&transformed_motion_reach(solo, child, canvas, frame));
+            } else {
+                let cm = if photocraft_compose::effects::has_effects(child) { photocraft_compose::effects::margin(child) } else { 0 };
+                let cb = photocraft_compose::layer_bounds(child, canvas);
+                if !cb.is_empty() {
+                    let cw = photocraft_compose::layer_world_affine(solo, child.id, frame);
+                    let cmapped = photocraft_compose::transform_rect_bounds(cb.inflate(cm), &cw);
+                    if !cmapped.is_empty() {
+                        acc = acc.union(&cmapped);
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
 /// [`composite_layers`] without cropping to the canvas: pixels of the layers that lie outside it are kept
 /// (merging layers must not lose them, #5067).
 pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::PixelFormat) -> Surface {
     let canvas = solo.bounds();
+    let frame = solo.timeline.as_ref().map_or(0, |t| t.current);
     // The canvas grown to every visible layer's content and effects, so no layer is clipped by `composite_bounds`.
     let reach = solo
         .layers
@@ -40,7 +81,11 @@ pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::Pix
         .map(|layer| {
             let margin = if photocraft_compose::effects::has_effects(layer) { photocraft_compose::effects::margin(layer) } else { 0 };
             let bounds = photocraft_compose::layer_bounds(layer, canvas);
-            if bounds.is_empty() { bounds } else { bounds.inflate(margin) }
+            let mut b = if bounds.is_empty() { bounds } else { bounds.inflate(margin) };
+            if layer_has_motion(layer) {
+                b = b.union(&transformed_motion_reach(solo, layer, canvas, frame));
+            }
+            b
         })
         .filter(|bounds| !bounds.is_empty())
         .fold(canvas, |a, b| a.union(&b));
@@ -558,6 +603,9 @@ pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> Layer {
     let mut tmp = Document::new("merge", doc.size, format.mode, format.sample);
     // The pair is read (and a CMYK one separated again) through the document's own profile.
     tmp.icc_profile = doc.icc_profile.clone();
+    tmp.timeline = doc.timeline.clone();
+    tmp.global_light = doc.global_light;
+    tmp.patterns = doc.patterns.clone();
     tmp.layers = stack;
     // A Background stays canvas-sized; any other layer keeps the pixels outside the canvas (#5067).
     let s = if doc.is_background(lower.id) { composite_layers(&tmp, format, None) } else { composite_layers_uncropped(&tmp, format) };

@@ -882,7 +882,16 @@ fn build() -> Vec<CommandSpec> {
                 below.push(idx - 1);
                 let lower = st.doc.layer_at(&below).ok_or(EngineError::NoLayer(id))?;
                 let upper = st.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-                (lower.video.is_some() || upper.video.is_some()).then_some(vec![lower.id, upper.id])
+                let has_video = lower.video.is_some() || upper.video.is_some();
+                let has_motion_fx = st.doc.timeline.is_some()
+                    && !lower.is_group()
+                    && !upper.is_group()
+                    && !st.doc.is_background(lower.id)
+                    && (lower.has_active_anim_motion()
+                        || lower.has_active_anim_fx()
+                        || upper.has_active_anim_motion()
+                        || upper.has_active_anim_fx());
+                (has_video || has_motion_fx).then_some(vec![lower.id, upper.id])
             };
             if let Some(pair) = anim_pair {
                 return crate::animation_bake_cmds::merge_animation_layers_direct(s, pair, false, None, None);

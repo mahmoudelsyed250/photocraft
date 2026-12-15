@@ -270,6 +270,12 @@ pub(crate) struct LiveStroke {
     pub(super) damage: Vec<DRect>,
     /// Drag points rendered so far.
     fed: usize,
+    /// Forward world affine of the active transformed layer (if non-identity) for mapping
+    /// rest-pose overlays like the smoothing string back into canvas space.
+    paint_world: Option<photocraft_geom::Affine>,
+    /// Inverse world affine of the active transformed layer for mapping pointer coordinates into
+    /// rest-pose coordinates.
+    paint_inv: Option<photocraft_geom::Affine>,
 }
 
 impl LiveStroke {
@@ -285,7 +291,14 @@ impl LiveStroke {
 
     /// See `photocraft_engine::brush_cmds::LiveStroke::smoothing_string`.
     pub(super) fn smoothing_string(&self) -> Option<([f64; 2], [f64; 2])> {
-        self.paint.shown().smoothing_string
+        let (brush, pointer) = self.paint.shown().smoothing_string?;
+        if let Some(world) = self.paint_world {
+            let b = world.apply(photocraft_geom::Point::new(brush[0], brush[1]));
+            let p = world.apply(photocraft_geom::Point::new(pointer[0], pointer[1]));
+            Some(([b.x, b.y], [p.x, p.y]))
+        } else {
+            Some((brush, pointer))
+        }
     }
 
     pub(super) fn display_key(&self) -> u64 {
@@ -338,12 +351,78 @@ pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke
     app.live_stroke.as_ref().filter(|l| app.drag.is_some() && l.doc == st.doc.id && l.revision == st.revision)
 }
 
+/// World-to-rest-pose painting transform `(world, inv, avg_scale)` for the active layer when it
+/// carries a non-identity [`photocraft_doc::LayerMotion`] transform (directly or via an ancestor
+/// rig group). Returns `None` for document-space targets (`"quickMask"` or alpha channels
+/// `{"channel": i}`), identity transforms, or singular matrices.
+pub(super) fn active_layer_paint_xform(app: &PhotocraftApp, target: &serde_json::Value) -> Option<(photocraft_geom::Affine, photocraft_geom::Affine, f64)> {
+    if target.as_str() == Some("quickMask") || target.as_object().is_some_and(|o| o.contains_key("channel")) {
+        return None;
+    }
+    let st = app.session.active()?;
+    let layer_id = st.active_layer?;
+    let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let world = photocraft_compose::layer_world_affine(&st.doc, layer_id, frame);
+    let is_identity = world
+        .m
+        .iter()
+        .zip(photocraft_geom::Affine::IDENTITY.m)
+        .all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-5);
+    if is_identity {
+        return None;
+    }
+    let inv = world.inverse()?;
+    let sx = world.m[0].hypot(world.m[1]);
+    let sy = world.m[2].hypot(world.m[3]);
+    let avg_scale = ((sx + sy) * 0.5).clamp(0.05, 20.0);
+    Some((world, inv, avg_scale))
+}
+
+fn map_point_rows(points: &[Vec<f64>], inv: &photocraft_geom::Affine) -> Vec<Vec<f64>> {
+    points
+        .iter()
+        .map(|row| {
+            let mut out = row.clone();
+            if let (Some(&x), Some(&y)) = (row.first(), row.get(1)) {
+                let p = inv.apply(photocraft_geom::Point::new(x, y));
+                out[0] = p.x;
+                out[1] = p.y;
+            }
+            out
+        })
+        .collect()
+}
+
+fn map_stroke_point(mut sp: photocraft_engine::paint::StrokePoint, inv: Option<photocraft_geom::Affine>) -> photocraft_engine::paint::StrokePoint {
+    if let Some(inv) = inv {
+        let p = inv.apply(photocraft_geom::Point::new(sp.x, sp.y));
+        sp.x = p.x;
+        sp.y = p.y;
+    }
+    sp
+}
+
 /// `paint.stroke` params for a Brush/Eraser drag (shared by the live preview and the commit). The
 /// stroke smoothing is the session brush's (the options bar's Smoothing %), except on a ⇧-click
 /// line, which isn't smoothed (#11887).
 pub(super) fn stroke_params(app: &PhotocraftApp, d: &Drag, points: &[Vec<f64>]) -> serde_json::Value {
     let tool = d.tool;
-    let mut p = json!({ "points": points, "erase": d.erase, "zoom": app.point_zoom(), "target": paint_target(app) });
+    let target = paint_target(app);
+    let xform = active_layer_paint_xform(app, &target);
+    let mapped_points;
+    let pts: &[Vec<f64>] = if let Some((_, inv, _)) = xform {
+        mapped_points = map_point_rows(points, &inv);
+        &mapped_points
+    } else {
+        points
+    };
+    let mut p = json!({ "points": pts, "erase": d.erase, "zoom": app.point_zoom(), "target": target });
+    if let Some((_, _, avg_scale)) = xform
+        && (avg_scale - 1.0).abs() > 1e-3
+        && !crate::eraser_ui::block_mode(app, tool)
+    {
+        p["size"] = json!((f64::from(app.session.tools.brush.size) / avg_scale).clamp(0.5, f64::from(photocraft_engine::paint::MAX_BRUSH_SIZE)));
+    }
     unsmoothed_line(&mut p, d.line);
     if d.clear {
         p["mode"] = json!("clear");
@@ -462,6 +541,21 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
         let p = stroke_params(app, d, &app.stylus.stroke_points(&d.points));
         EngineStroke::Brush(Box::new(photocraft_engine::brush_cmds::LiveStroke::begin_with(&app.session, stroke_command(app, d.tool), &p).ok()?))
     };
+    let uses_stroke_params = d.tool == Tool::MixerBrush
+        || (d.tool != Tool::ColorReplacement
+            && crate::retouch_ui::dab_params(app, d.tool).is_none()
+            && d.tool != Tool::PatternStamp
+            && d.tool != Tool::BackgroundEraser
+            && live_retouch_command(d.tool).is_none());
+    let (paint_world, paint_inv) = if uses_stroke_params {
+        let target = paint_target(app);
+        match active_layer_paint_xform(app, &target) {
+            Some((world, inv, _)) => (Some(world), Some(inv)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let n = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xff_ffff;
     let damage = vec![stroke.bounds()];
     Some(LiveStroke {
@@ -473,6 +567,8 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
         damage,
         fed: if d.tool == Tool::MixerBrush { 1 } else { d.points.len() },
         preview_failed: false,
+        paint_world,
+        paint_inv,
     })
 }
 
@@ -519,7 +615,7 @@ pub(super) fn feed_live_stroke_waiting(app: &mut PhotocraftApp, wait: std::time:
             let mut sp = photocraft_engine::paint::StrokePoint::new(p[0], p[1], p[2] as f32);
             (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
             sp.time = app.stylus.point_ms(i) - t0;
-            Some(sp)
+            Some(map_stroke_point(sp, l.paint_inv))
         })
         .collect();
     l.fed = d.points.len();
@@ -754,7 +850,7 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
             let mut sp = photocraft_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32);
             (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
             sp.time = app.stylus.point_ms(i) - t0;
-            Some(sp)
+            Some(map_stroke_point(sp, l.paint_inv))
         })
         .collect();
     // What the live stroke's thread was still painting, then those points.

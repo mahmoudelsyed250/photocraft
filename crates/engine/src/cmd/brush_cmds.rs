@@ -91,9 +91,30 @@ pub(crate) fn check_coords(pts: &[StrokePoint], cmd: &str) -> Result<()> {
 }
 
 /// Where a stroke can change pixels: the canvas plus any pixels the layer already holds past its
-/// edge (a moved layer keeps them, #5067). Dabs that reach neither are not rasterized.
-fn paintable_area(canvas: Rect, surf: &Surface) -> Rect {
-    canvas.union(&surf.tile_bounds())
+/// edge (a moved layer keeps them, #5067), expanded by the inverse-mapped canvas bounds when the
+/// target layer carries a non-identity [`photocraft_doc::LayerMotion`] world transform so strokes
+/// painted onto visible canvas positions whose rest-pose coordinates lie outside the canvas are
+/// never clipped.
+fn paintable_area_for_layer(doc: &photocraft_doc::Document, id: Option<photocraft_doc::LayerId>, canvas: Rect, tile_bounds: Rect) -> Rect {
+    let mut area = canvas.union(&tile_bounds);
+    if let Some(layer_id) = id {
+        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
+        let is_identity = world
+            .m
+            .iter()
+            .zip(photocraft_geom::Affine::IDENTITY.m)
+            .all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-5);
+        if !is_identity
+            && let Some(inv) = world.inverse()
+        {
+            let mapped = photocraft_compose::transform_rect_bounds(canvas, &inv);
+            if !mapped.is_empty() {
+                area = area.union(&mapped.inflate(4));
+            }
+        }
+    }
+    area
 }
 
 /// Deep-merge `patch` into `base` (objects merge key by key; anything else replaces).
@@ -298,8 +319,9 @@ fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushS
             let sel = doc.selection.clone();
             let table = crate::mode_cmds::paint_color_table(doc, p);
             let canvas = doc.bounds();
+            let base_clip = paintable_area_for_layer(doc, id, canvas, Rect::EMPTY);
             let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
-            let clip = paintable_area(canvas, surf);
+            let clip = base_clip.union(&surf.tile_bounds());
             let mut brush = brush;
             erase_locked(&mut brush, lock, bg);
             if auto_erase {
@@ -646,8 +668,9 @@ impl LiveStroke {
         let sel = doc.selection.clone();
         let table = crate::mode_cmds::paint_color_table(&doc, p);
         let canvas = doc.bounds();
+        let base_clip = paintable_area_for_layer(&doc, layer, canvas, Rect::EMPTY);
         let (surf, lock) = crate::channel_cmds::target_surface(&mut doc, layer, p)?;
-        let clip = paintable_area(canvas, surf);
+        let clip = base_clip.union(&surf.tile_bounds());
         let bg = crate::color_cmds::swatch_in_doc(s, s.tools.background);
         erase_locked(&mut brush, lock, bg);
         if pencil && flag(p, "autoErase", false) {
@@ -1489,3 +1512,41 @@ mod mixer_live_tests;
 #[cfg(test)]
 #[path = "color_replacement_history_name_tests.rs"]
 mod color_replacement_history_name_tests;
+
+#[cfg(test)]
+mod motion_paint_tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    #[test]
+    fn stroke_on_translated_layer_paints_negative_rest_pose_coordinates_without_clipping() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 64, "height": 64, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        let lid = s.active().unwrap().active_layer.unwrap();
+        s.execute("animation.motion.setKey", json!({"layer": lid.0, "frame": 0, "channel": "posX", "value": 40.0, "interp": "hold"}))
+            .unwrap();
+
+        let p = json!({
+            "points": [[-20.0, 32.0]],
+            "size": 8.0,
+            "hardness": 1.0,
+            "color": "#ff0000",
+            "brush": {"smoothing": {"enabled": false}}
+        });
+        // Verify LiveStroke does not clip negative rest-pose coordinates either.
+        let live = super::LiveStroke::begin(&s, &p).unwrap();
+        let live_px = live.doc.layer(lid).unwrap().surface().unwrap().rgba(-20, 32);
+        assert!(live_px[0] > 0.9 && live_px[3] > 0.9, "LiveStroke must paint negative rest-pose coord (-20, 32), got {live_px:?}");
+
+        s.execute("paint.stroke", p).unwrap();
+        let doc = &s.active().unwrap().doc;
+        let rest_px = doc.layer(lid).unwrap().surface().unwrap().rgba(-20, 32);
+        assert!(rest_px[0] > 0.9 && rest_px[3] > 0.9, "stroke must write to surface at (-20, 32), got {rest_px:?}");
+
+        let comp = photocraft_compose::render_at_frame(doc, doc.bounds(), 0);
+        let vis_px = comp.get(20, 32);
+        assert!(vis_px[0] > 0.9 && vis_px[3] > 0.9, "translated layer must composite onto visible canvas (20, 32), got {vis_px:?}");
+    }
+}

@@ -167,7 +167,28 @@ pub(super) fn merge_layers(s: &mut Session) -> Result<Value> {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let ids = top_level(&st.doc, &sel);
         let has_anim = ids.iter().any(|id| st.doc.layer(*id).is_some_and(|l| l.video.is_some()));
-        has_anim.then_some(ids)
+        let can_bake_motion_fx = st.doc.timeline.is_some()
+            && ids.len() >= 2
+            && ids.iter().all(|id| !st.doc.is_background(*id) && st.doc.layer(*id).is_some_and(|l| !l.is_group()));
+        let has_motion_fx = can_bake_motion_fx && {
+            let top_ancestors: std::collections::BTreeSet<LayerId> = ids
+                .last()
+                .and_then(|&tid| st.doc.path_of(tid))
+                .map(|p| (1..p.len()).filter_map(|n| st.doc.layer_at(&p[..n]).map(|a| a.id)).collect())
+                .unwrap_or_default();
+            ids.iter().any(|&id| {
+                let own = st.doc.layer(id).is_some_and(|l| l.has_active_anim_motion() || l.has_active_anim_fx());
+                let unshared_anc = st.doc.path_of(id).is_some_and(|p| {
+                    (1..p.len()).any(|n| {
+                        st.doc
+                            .layer_at(&p[..n])
+                            .is_some_and(|a| !top_ancestors.contains(&a.id) && (a.has_active_anim_motion() || a.has_active_anim_fx()))
+                    })
+                });
+                own || unshared_anc
+            })
+        };
+        (has_anim || has_motion_fx).then_some(ids)
     };
     if let Some(ids) = anim_ids {
         return crate::animation_bake_cmds::merge_animation_layers_direct(s, ids, false, None, None);

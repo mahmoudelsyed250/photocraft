@@ -1,11 +1,14 @@
 //! 2D animation cycle C commands: baking visible layers into frames or new animation layers,
 //! safe animated/static layer toggling, and direct shape/path rasterization onto raster cels.
 
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 
 use photocraft_algo::selection as sel;
 use photocraft_color::{BlendMode, PixelFormat};
-use photocraft_doc::{Cel, CelId, Document, Layer, LayerContent, LayerId, VideoData};
+use photocraft_doc::{Cel, CelId, Document, Layer, LayerAnimFx, LayerContent, LayerId, VideoData};
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 use rayon::prelude::*;
@@ -375,14 +378,15 @@ fn shape_rasterize(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Hash, PartialEq, Eq)]
 enum MergeSlotKey {
     Hidden,
-    Static,
-    Cel(CelId, u32, u8),
-    OrigFrame(usize, u32, u8),
+    Static(u64),
+    Cel(CelId, u32, u8, u64),
+    OrigFrame(usize, u32, u8, u64),
 }
 
 struct PreparedMergeInputs {
     ordered_ids: Vec<LayerId>,
     ancestor_visible: Vec<bool>,
+    rel_ancestors: Vec<Vec<LayerId>>,
     out_len: usize,
     target_frames: Vec<usize>,
     fps: f32,
@@ -435,6 +439,7 @@ fn prepare_merge_inputs(doc: &Document, layer_ids: &[LayerId], frames_filter: Op
     let wanted: BTreeSet<LayerId> = layer_ids.iter().copied().collect();
     let mut ordered_ids = Vec::new();
     let mut ancestor_visible = Vec::new();
+    let mut all_ancestors: Vec<Vec<LayerId>> = Vec::new();
     for (path, _, layer) in doc.walk() {
         if !wanted.contains(&layer.id) {
             continue;
@@ -447,13 +452,21 @@ fn prepare_merge_inputs(doc: &Document, layer_ids: &[LayerId], frames_filter: Op
             return Err(EngineError::Other(format!("Cannot merge animation layers: layer \"{}\" is locked", layer.name)));
         }
         let anc_vis = (1..path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.visible));
+        let ancs: Vec<LayerId> = (1..path.len()).filter_map(|n| doc.layer_at(&path[..n]).map(|a| a.id)).collect();
         ordered_ids.push(layer.id);
         ancestor_visible.push(anc_vis);
+        all_ancestors.push(ancs);
     }
     if ordered_ids.len() < 2 {
         return Err(bad(cmd, "select 2 or more valid layers to merge"));
     }
     let top_id = *ordered_ids.last().ok_or_else(|| bad(cmd, "no top layer"))?;
+    let top_ancestors: BTreeSet<LayerId> = doc
+        .path_of(top_id)
+        .map(|p| (1..p.len()).filter_map(|n| doc.layer_at(&p[..n]).map(|a| a.id)).collect())
+        .unwrap_or_default();
+    let rel_ancestors: Vec<Vec<LayerId>> =
+        all_ancestors.into_iter().map(|ancs| ancs.into_iter().filter(|id| !top_ancestors.contains(id)).collect()).collect();
     let top_layer = doc.layer(top_id).ok_or(EngineError::NoLayer(top_id))?;
     let out_len = ordered_ids
         .iter()
@@ -477,6 +490,7 @@ fn prepare_merge_inputs(doc: &Document, layer_ids: &[LayerId], frames_filter: Op
     Ok(PreparedMergeInputs {
         ordered_ids,
         ancestor_visible,
+        rel_ancestors,
         out_len,
         target_frames,
         fps,
@@ -486,7 +500,62 @@ fn prepare_merge_inputs(doc: &Document, layer_ids: &[LayerId], frames_filter: Op
     })
 }
 
-fn build_slot_keys(doc: &Document, layers: &[&Layer], ancestor_visible: &[bool], frame: usize) -> Option<Vec<MergeSlotKey>> {
+#[inline]
+fn canon_f32_bits(v: f32) -> u32 {
+    if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn layer_merge_anim_fp(doc: &Document, layer: &Layer, rel_ancestors: &[LayerId], frame: usize) -> u64 {
+    let props = doc.props_at(layer, frame);
+    let layer_has_motion = layer.has_active_anim_motion();
+    let layer_has_fx = layer.anim_fx.as_deref().is_some_and(|fx| fx.has_any_effect() && (fx.enabled || props.fx_enabled));
+    let anc_has_anim = rel_ancestors
+        .iter()
+        .filter_map(|&id| doc.layer(id))
+        .any(|a| a.has_active_anim_motion() || a.has_active_anim_fx());
+    if !layer_has_motion && !layer_has_fx && !anc_has_anim {
+        return 0;
+    }
+    let mut h = DefaultHasher::new();
+    let (fps, scene_duration) = doc.timeline.as_ref().map_or((24.0, 24), |t| (t.fps, t.duration.max(1)));
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.is_active()) {
+        true.hash(&mut h);
+        m.hash_at(frame, layer.z_depth, &mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    for &aid in rel_ancestors {
+        if let Some(anc) = doc.layer(aid) {
+            aid.hash(&mut h);
+            canon_f32_bits(anc.opacity).hash(&mut h);
+            if let Some(m) = anc.anim_motion.as_deref().filter(|m| m.is_active()) {
+                true.hash(&mut h);
+                m.hash_at(frame, anc.z_depth, &mut h);
+            } else {
+                false.hash(&mut h);
+            }
+        }
+    }
+    props.fx_enabled.hash(&mut h);
+    if props.fx_enabled
+        && let Some(fx) = layer.anim_fx.as_deref()
+        && fx.has_any_effect()
+    {
+        let eff_fx: Cow<'_, LayerAnimFx> = if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.enabled && m.has_fx_keys()) {
+            Cow::Owned(m.eval_fx_at(fx, frame))
+        } else {
+            Cow::Borrowed(fx)
+        };
+        let (phase, env) = eff_fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
+        canon_f32_bits(phase).hash(&mut h);
+        canon_f32_bits(env).hash(&mut h);
+        eff_fx.hash_scalars_into(&mut h);
+    }
+    let fp = h.finish();
+    if fp == 0 { 1 } else { fp }
+}
+
+fn build_slot_keys(doc: &Document, layers: &[&Layer], ancestor_visible: &[bool], rel_ancestors: &[Vec<LayerId>], frame: usize) -> Option<Vec<MergeSlotKey>> {
     let mut keys = Vec::with_capacity(layers.len());
     let mut any_visible = false;
     for (i, &layer) in layers.iter().enumerate() {
@@ -497,44 +566,77 @@ fn build_slot_keys(doc: &Document, layers: &[&Layer], ancestor_visible: &[bool],
         }
         let op = props.opacity.to_bits();
         let bl = props.blend as u8;
+        let fp = layer_merge_anim_fp(doc, layer, &rel_ancestors[i], frame);
         match &layer.video {
             Some(v) => {
                 if frame >= v.len() {
                     keys.push(MergeSlotKey::Hidden);
                 } else if !v.show_altered && v.original_frames.is_some() {
                     any_visible = true;
-                    keys.push(MergeSlotKey::OrigFrame(frame, op, bl));
+                    keys.push(MergeSlotKey::OrigFrame(frame, op, bl, fp));
                 } else {
                     let cid = v.cel_at(frame).unwrap_or(CelId::EMPTY);
                     if cid.is_empty() {
                         keys.push(MergeSlotKey::Hidden);
                     } else {
                         any_visible = true;
-                        keys.push(MergeSlotKey::Cel(cid, op, bl));
+                        keys.push(MergeSlotKey::Cel(cid, op, bl, fp));
                     }
                 }
             }
             None => {
                 any_visible = true;
-                keys.push(MergeSlotKey::Static);
+                keys.push(MergeSlotKey::Static(fp));
             }
         }
     }
     any_visible.then_some(keys)
 }
 
-fn composite_tuple_frame(doc: &Document, base_solo: &Document, orig_layers: &[&Layer], ancestor_visible: &[bool], frame: usize, fmt: PixelFormat) -> Surface {
+fn wrap_with_relative_ancestors(doc: &Document, mut layer_mut: Layer, rel_ancestors: &[LayerId]) -> Layer {
+    let canvas = doc.bounds();
+    for &aid in rel_ancestors.iter().rev() {
+        let Some(anc) = doc.layer(aid) else { continue };
+        if !anc.has_active_anim_motion() && anc.opacity >= 1.0 {
+            continue;
+        }
+        let mut shell = Layer::group(anc.name.clone(), vec![layer_mut]);
+        shell.opacity = anc.opacity;
+        shell.anim_motion = anc.anim_motion.clone().map(|mut m| {
+            if m.pivot.is_none() {
+                let [px, py] = photocraft_compose::default_layer_pivot(anc, canvas);
+                m.pivot = Some([px as f32, py as f32]);
+            }
+            m
+        });
+        layer_mut = shell;
+    }
+    layer_mut
+}
+
+fn composite_tuple_frame(
+    doc: &Document,
+    base_solo: &Document,
+    orig_layers: &[&Layer],
+    ancestor_visible: &[bool],
+    rel_ancestors: &[Vec<LayerId>],
+    frame: usize,
+    fmt: PixelFormat,
+) -> Surface {
     let mut tmp = base_solo.clone();
-    for (idx, layer_mut) in tmp.layers.iter_mut().enumerate() {
+    let mut resolved = Vec::with_capacity(tmp.layers.len());
+    for (idx, mut layer_mut) in tmp.layers.into_iter().enumerate() {
         let orig = orig_layers[idx];
         let props = doc.props_at(orig, frame);
         if !ancestor_visible[idx] || !props.visible {
             layer_mut.visible = false;
+            resolved.push(layer_mut);
             continue;
         }
         if let Some(v) = &orig.video {
             if frame >= v.len() {
                 layer_mut.visible = false;
+                resolved.push(layer_mut);
                 continue;
             }
             let shown = if v.show_altered || v.original_frames.is_none() {
@@ -549,6 +651,7 @@ fn composite_tuple_frame(doc: &Document, base_solo: &Document, orig_layers: &[&L
             };
             let Some(surf) = shown else {
                 layer_mut.visible = false;
+                resolved.push(layer_mut);
                 continue;
             };
             layer_mut.visible = true;
@@ -561,8 +664,13 @@ fn composite_tuple_frame(doc: &Document, base_solo: &Document, orig_layers: &[&L
             layer_mut.opacity = props.opacity;
             layer_mut.blend = props.blend;
         }
+        if let Some(fx) = layer_mut.anim_fx.as_deref_mut() {
+            fx.enabled = props.fx_enabled;
+        }
+        resolved.push(wrap_with_relative_ancestors(doc, layer_mut, &rel_ancestors[idx]));
     }
-    photocraft_compose::flatten_to_surface(&tmp, fmt, None)
+    tmp.layers = resolved;
+    photocraft_compose::flatten_to_surface_at_frame(&tmp, fmt, None, frame)
 }
 
 pub(crate) fn merge_animation_layers_direct(
@@ -584,7 +692,7 @@ pub(crate) fn merge_animation_layers_direct(
         let mut frame_to_unique: Vec<(usize, Option<usize>)> = Vec::with_capacity(prep.target_frames.len());
 
         for &f in &prep.target_frames {
-            let Some(key) = build_slot_keys(&snap, &orig_layers, &prep.ancestor_visible, f) else {
+            let Some(key) = build_slot_keys(&snap, &orig_layers, &prep.ancestor_visible, &prep.rel_ancestors, f) else {
                 frame_to_unique.push((f, None));
                 continue;
             };
@@ -603,7 +711,7 @@ pub(crate) fn merge_animation_layers_direct(
         base_solo.layers = orig_layers.iter().map(|l| (*l).clone()).collect();
         let surfaces: Vec<Surface> = unique_rep_frames
             .par_iter()
-            .map(|&rep_f| composite_tuple_frame(&snap, &base_solo, &orig_layers, &prep.ancestor_visible, rep_f, prep.fmt))
+            .map(|&rep_f| composite_tuple_frame(&snap, &base_solo, &orig_layers, &prep.ancestor_visible, &prep.rel_ancestors, rep_f, prep.fmt))
             .collect();
         (prep, frame_to_unique, surfaces, is_range)
     };
@@ -1101,5 +1209,116 @@ mod tests {
         assert!(close(rgba(&s2, cap_id, 4, 4), [0.0, 1.0, 0.0, 1.0]), "Static Ink kept");
         assert!(s2.undo());
         assert!(s2.active().unwrap().doc.layer(cap_id).is_none());
+    }
+
+    #[test]
+    fn merge_animation_layers_bakes_layer_motion_per_frame_dedups_holds_and_respects_shared_rig_group() {
+        // Part 1: animation.layers.merge with keyed PosX (Hold 0..=2 at 0.0, Hold 3..=5 at +16.0) + Opacity.
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 48, "height": 32, "depth": 8, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        let l1 = s.active().unwrap().doc.layers[0].id;
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 6, "height": 6})).unwrap();
+        s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        s.execute("layer.new.staticLayer", json!({"name": "Mover"})).unwrap();
+        let l2 = s.active().unwrap().active_layer.unwrap();
+        s.execute("select.rect", json!({"x": 4, "y": 8, "width": 8, "height": 8})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        s.execute("animation.motion.setKey", json!({"layer": l2.0, "frame": 0, "channel": "posX", "value": 0.0, "interp": "hold"})).unwrap();
+        s.execute("animation.motion.setKey", json!({"layer": l2.0, "frame": 3, "channel": "posX", "value": 16.0, "interp": "hold"})).unwrap();
+        s.execute("animation.motion.setKey", json!({"layer": l2.0, "frame": 0, "channel": "opacity", "value": 1.0, "interp": "hold"})).unwrap();
+        s.execute("animation.motion.setKey", json!({"layer": l2.0, "frame": 3, "channel": "opacity", "value": 0.5, "interp": "hold"})).unwrap();
+
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s.execute("animation.layers.merge", json!({"layers": [l1.0, l2.0]})).unwrap();
+        let merged_id = LayerId(res["layer"].as_u64().unwrap());
+        assert_eq!(res["uniqueCels"], 2, "held motion spans 0..=2 and 3..=5 must deduplicate into 2 unique cels");
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1, "merge must be 1 Undo step");
+        {
+            let doc = &s.active().unwrap().doc;
+            let merged = doc.layer(merged_id).unwrap();
+            assert!(merged.anim_motion.is_none(), "merged layer must clear anim_motion");
+            let vm = merged.video.as_ref().unwrap();
+            assert_eq!(vm.cel_at(0), vm.cel_at(1));
+            assert_eq!(vm.cel_at(0), vm.cel_at(2));
+            assert_eq!(vm.cel_at(3), vm.cel_at(4));
+            assert_eq!(vm.cel_at(3), vm.cel_at(5));
+            assert_ne!(vm.cel_at(0), vm.cel_at(3));
+            assert!(close(vm.frame(0).unwrap().rgba(8, 12), [1.0, 0.0, 0.0, 1.0]), "frame 0 keeps rest pixels");
+            assert!(close(vm.frame(0).unwrap().rgba(24, 12), [0.0, 0.0, 0.0, 0.0]), "frame 0 empty at translated spot");
+            assert!(close(vm.frame(3).unwrap().rgba(24, 12), [1.0, 0.0, 0.0, 0.5]), "frame 3 bakes +16 translation and 0.5 opacity");
+            assert!(close(vm.frame(3).unwrap().rgba(8, 12), [0.0, 0.0, 0.0, 0.0]), "frame 3 rest spot empty");
+        }
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_before);
+        assert!(s.active().unwrap().doc.layer(l1).is_some());
+        assert!(s.active().unwrap().doc.layer(l2).unwrap().anim_motion.is_some());
+
+        // Part 2: Sibling merge inside a moving PassThrough Group must NOT double-apply group's translation.
+        let mut s_rig = Session::new();
+        s_rig.execute("file.new", json!({"width": 64, "height": 32, "depth": 8, "background": "transparent"})).unwrap();
+        s_rig.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        let sib_a = s_rig.active().unwrap().doc.layers[0].id;
+        s_rig.execute("layer.select", json!({"layer": sib_a.0})).unwrap();
+        s_rig.execute("select.rect", json!({"x": 4, "y": 8, "width": 8, "height": 8})).unwrap();
+        s_rig.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s_rig.execute("select.deselect", json!({})).unwrap();
+
+        s_rig.execute("layer.new.staticLayer", json!({"name": "SibB"})).unwrap();
+        let sib_b = s_rig.active().unwrap().active_layer.unwrap();
+        s_rig.execute("select.rect", json!({"x": 10, "y": 8, "width": 8, "height": 8})).unwrap();
+        s_rig.execute("edit.fill", json!({"color": "#00ff00"})).unwrap();
+        s_rig.execute("select.deselect", json!({})).unwrap();
+
+        s_rig.execute("layer.select", json!({"layers": [sib_a.0, sib_b.0]})).unwrap();
+        let g_res = s_rig.execute("layer.groupLayers", json!({"name": "Rig"})).unwrap();
+        let rig_id = LayerId(g_res["layer"].as_u64().unwrap());
+        s_rig.execute("animation.motion.setKey", json!({"layer": rig_id.0, "frame": 0, "channel": "posX", "value": 16.0, "interp": "hold"})).unwrap();
+
+        let before_buf = {
+            let doc = &s_rig.active().unwrap().doc;
+            photocraft_compose::render_at_frame(doc, doc.bounds(), 0)
+        };
+        assert!(close(before_buf.get(22, 12), [1.0, 0.0, 0.0, 1.0]), "rig translates sib_a to x=20..28");
+        assert!(close(before_buf.get(30, 12), [0.0, 1.0, 0.0, 1.0]), "rig translates sib_b to x=26..34");
+
+        let rig_merge = s_rig.execute("animation.layers.merge", json!({"layers": [sib_a.0, sib_b.0]})).unwrap();
+        let rig_merged_id = LayerId(rig_merge["layer"].as_u64().unwrap());
+        assert!(s_rig.active().unwrap().doc.layer(rig_merged_id).unwrap().anim_motion.is_none());
+        let after_buf = {
+            let doc = &s_rig.active().unwrap().doc;
+            photocraft_compose::render_at_frame(doc, doc.bounds(), 0)
+        };
+        let max_diff = before_buf
+            .px
+            .iter()
+            .zip(&after_buf.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.02, "sibling merge inside moving group must not double-bake group motion, max_diff={max_diff}");
+
+        // Part 3: layer.mergeDown on two static layers on a timeline where one has active LayerMotion auto-routes.
+        s.execute("layer.select", json!({"layer": l2.0})).unwrap();
+        let past_md = s.active().unwrap().history.past_len();
+        s.execute("layer.mergeDown", json!({})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_md + 1, "mergeDown must take 1 Undo step");
+        let md_id = s.active().unwrap().active_layer.unwrap();
+        {
+            let doc = &s.active().unwrap().doc;
+            let md_layer = doc.layer(md_id).unwrap();
+            let vm = md_layer.video.as_ref().expect("mergeDown with active LayerMotion must auto-route to animated bake");
+            assert!(md_layer.anim_motion.is_none());
+            assert!(close(vm.frame(0).unwrap().rgba(8, 12), [1.0, 0.0, 0.0, 1.0]));
+            assert!(close(vm.frame(3).unwrap().rgba(24, 12), [1.0, 0.0, 0.0, 0.5]));
+        }
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_md);
+        assert!(s.active().unwrap().doc.layer(l1).is_some());
+        assert!(s.active().unwrap().doc.layer(l2).is_some());
     }
 }

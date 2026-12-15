@@ -438,6 +438,35 @@ fn render_detail(
     Some(DetailTexture { texture, plan, out, revision: now.0, preview_key: now.1, rendered: true })
 }
 
+fn project_stroke_damage(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>, r: DRect) -> DRect {
+    if r.is_empty() {
+        return r;
+    }
+    if doc.has_active_anim_fx() {
+        return doc.bounds();
+    }
+    if let Some(lid) = active_layer {
+        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        let world = photocraft_compose::layer_world_affine(doc, lid, frame);
+        let is_identity = world
+            .m
+            .iter()
+            .zip(photocraft_geom::Affine::IDENTITY.m)
+            .all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-5);
+        if !is_identity {
+            return photocraft_compose::transform_rect_bounds(r, &world).inflate(4).intersect(&doc.bounds());
+        }
+    }
+    r
+}
+
+fn stroke_damage_layer(st: &photocraft_engine::DocState) -> Option<photocraft_doc::LayerId> {
+    use photocraft_engine::channel_cmds::ChannelTarget;
+    let doc_space = matches!(st.channel_view.target, ChannelTarget::Alpha(_))
+        || (matches!(st.channel_view.target, ChannelTarget::Composite) && st.doc.quick_mask.is_some());
+    if doc_space { None } else { st.active_layer }
+}
+
 /// What changed since a canvas cache showed (`revision`, `preview key`) `seen`, when only a
 /// rectangle did: the document's damage since revision `damage_from` (one revision, or a whole
 /// command's span: [`photocraft_engine::DocState::damage_from`]), or the live stroke's dabs since
@@ -457,6 +486,7 @@ pub(crate) fn damage_since(
         && let Some(c) = app.committed_stroke.as_ref().filter(|c| c.doc == st.doc.id && c.revision == now.0)
         && let Some(r) = c.since(seen.1 ^ display_key)
     {
+        let r = project_stroke_damage(&st.doc, stroke_damage_layer(st), r);
         let r = if c.relayout.is_empty() {
             r
         } else if r.is_empty() {
@@ -552,6 +582,8 @@ pub(crate) fn damage_since(
     }
     let l = live_stroke(app, idx).filter(|l| seen.0 == now.0 && l.display_key() == now.1)?;
     let r = l.since(seen.1 ^ display_key)?;
+    let target_layer = app.session.documents().get(idx).and_then(stroke_damage_layer);
+    let r = project_stroke_damage(l.doc(), target_layer, r);
     Some(if r.is_empty() { r } else { r.inflate(effect_reach(&l.doc().layers)) })
 }
 
