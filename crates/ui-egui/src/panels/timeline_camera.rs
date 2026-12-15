@@ -3,7 +3,9 @@
 
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::camera::{
-    MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_MOTION_BLUR_SAMPLES, MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM, MIN_MOTION_BLUR_SAMPLES,
+    CameraPostFx, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_MOTION_BLUR_SAMPLES, MAX_POST_FX_BLOOM_INTENSITY,
+    MAX_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_CA_STRENGTH_PX, MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT, MAX_SHUTTER_ANGLE,
+    MIN_CAMERA_ZOOM, MIN_MOTION_BLUR_SAMPLES, MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE,
 };
 use photocraft_doc::{CameraAspectPreset, CameraInterp, CameraPose, CameraTrack, Document, HandheldPreset, Layer, LayerContent, MAX_GROUP_DEPTH, Timeline};
 use photocraft_engine::CameraChannelLocks;
@@ -81,6 +83,7 @@ pub(crate) struct CameraMenuResult {
     pub save_clip_as_preset: Option<(u32, u32, String)>,
     pub set_layer_auto_key: Option<bool>,
     pub set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
+    pub set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
 }
 
 pub(crate) struct CameraDropdownState<'a> {
@@ -100,6 +103,7 @@ pub(crate) struct CameraDropdownState<'a> {
     pub drag_to_frame: bool,
     pub pip_monitor: bool,
     pub stretch_factor: f32,
+    pub post_fx_live_preview: Option<&'a crate::canvas::camera_overlay::CameraPostFxLivePreview>,
 }
 
 fn layer_content_bounds_rec(layer: &Layer, depth: usize) -> Option<photocraft_geom::Rect> {
@@ -1747,12 +1751,464 @@ fn resolve_active_camera<'a>(
     cam_opt
 }
 
+fn post_fx_rgb_button(ui: &mut egui::Ui, label: &str, rgb: &mut [f32; 3]) -> bool {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).small().color(t.text_dim));
+        let changed = ui.color_edit_button_rgb(rgb).changed();
+        if changed {
+            for ch in rgb.iter_mut() {
+                *ch = if ch.is_finite() { ch.clamp(0.0, 1.0) } else { 0.0 };
+            }
+        }
+        changed
+    })
+    .inner
+}
+
+fn post_fx_sub_toggle_payload(cam_id: u64, master_enabled: bool, section_key: &str, next_on: bool) -> Value {
+    if next_on && !master_enabled {
+        json!({ "cameraId": cam_id, "enabled": true, section_key: { "enabled": true } })
+    } else {
+        json!({ "cameraId": cam_id, section_key: { "enabled": next_on } })
+    }
+}
+
+fn push_post_fx_live_or_commit<T: Copy>(
+    cam: &CameraTrack,
+    action: DragAction<T>,
+    apply_draft: impl FnOnce(&mut CameraPostFx, T),
+    commit_payload: impl FnOnce(T) -> Value,
+    res: &mut CameraMenuResult,
+) {
+    match action {
+        DragAction::Idle => {}
+        DragAction::Drafting(v) => {
+            let mut draft = cam.post_fx;
+            apply_draft(&mut draft, v);
+            res.set_post_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraPostFxLivePreview {
+                camera_id: cam.id.0,
+                post_fx: draft,
+            }));
+        }
+        DragAction::Cancelled => {
+            res.set_post_fx_preview = Some(None);
+        }
+        DragAction::Committed(v) => {
+            res.set_post_fx_preview = Some(None);
+            res.actions.push(("animation.camera.setPostFx", commit_payload(v)));
+        }
+    }
+}
+
+struct PostFxF32Spec {
+    salt: &'static str,
+    label: &'static str,
+    stored: f32,
+    speed: f64,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &'static str,
+}
+
+fn post_fx_f32_field(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    scope_id: egui::Id,
+    cam_id: u64,
+    enabled: bool,
+    spec: PostFxF32Spec,
+) -> DragAction<f32> {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(spec.label).small().color(t.text_dim));
+        let id = egui::Id::unique(("cam-pfx-dv", scope_id, cam_id, spec.salt));
+        drag_value_step(ui, id, spec.stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+            let mut dv = egui::DragValue::new(v).speed(spec.speed).range(spec.range);
+            if !spec.suffix.is_empty() {
+                dv = dv.suffix(spec.suffix);
+            }
+            ui.add(dv)
+        })
+        .1
+    })
+    .inner
+}
+
+fn post_fx_seed_field(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    scope_id: egui::Id,
+    cam_id: u64,
+    enabled: bool,
+    stored: u64,
+) -> DragAction<u64> {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Seed").small().color(t.text_dim));
+        let id = egui::Id::unique(("cam-pfx-dv", scope_id, cam_id, "grain-seed"));
+        drag_value_step(ui, id, stored, enabled, |a, b| a != b, |ui, v| {
+            ui.add(egui::DragValue::new(v).speed(1.0).range(0..=999_999))
+        })
+        .1
+    })
+    .inner
+}
+
+fn paint_post_fx_master_and_presets(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam_id: u64,
+    eff_pf: CameraPostFx,
+    res: &mut CameraMenuResult,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let mut enabled = eff_pf.enabled;
+        if ui.checkbox(&mut enabled, tl!("Enable Post-FX")).changed() {
+            res.set_post_fx_preview = Some(None);
+            res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cam_id, "enabled": enabled })));
+        }
+        if ui.add_enabled(!eff_pf.is_default(), egui::Button::new(tl!("Reset")).small()).clicked() {
+            res.set_post_fx_preview = Some(None);
+            res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cam_id, "reset": true })));
+        }
+    });
+    ui.label(RichText::new(tl!("Presets")).small().color(t.text_dim));
+    ui.horizontal_wrapped(|ui| {
+        for (key, label) in [
+            ("clean", "Clean"),
+            ("animeGlow", "Anime Glow"),
+            ("cinematic35mm", "35mm"),
+            ("retroVhs", "Retro VHS"),
+            ("dramaticNoir", "Noir"),
+        ] {
+            if ui.small_button(label).clicked() {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cam_id, "preset": key })));
+            }
+        }
+    });
+}
+
+fn paint_post_fx_bloom_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    eff_pf: CameraPostFx,
+    res: &mut CameraMenuResult,
+) {
+    let scope_id = ui.scope_id();
+    egui::CollapsingHeader::new("Anime HDR Bloom")
+        .id_salt(egui::Id::unique(("cam-pfx-bloom", scope_id, cam.id.0)))
+        .default_open(true)
+        .show(ui, |ui| {
+            let mut on = eff_pf.bloom.enabled;
+            if ui.checkbox(&mut on, "Enabled").changed() {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.setPostFx",
+                    post_fx_sub_toggle_payload(cam.id.0, eff_pf.enabled, "bloom", on),
+                ));
+            }
+            let cid = cam.id.0;
+            let a_thr = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+                salt: "bloom-thr",
+                label: "Threshold",
+                stored: cam.post_fx.bloom.threshold,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_thr, |pf, v| pf.bloom.threshold = v, |v| json!({ "cameraId": cid, "bloom": { "threshold": v } }), res);
+
+            let a_knee = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+                salt: "bloom-knee",
+                label: "Soft Knee",
+                stored: cam.post_fx.bloom.soft_knee,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_knee, |pf, v| pf.bloom.soft_knee = v, |v| json!({ "cameraId": cid, "bloom": { "softKnee": v } }), res);
+
+            let a_int = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+                salt: "bloom-int",
+                label: "Intensity",
+                stored: cam.post_fx.bloom.intensity,
+                speed: 0.02,
+                range: 0.0..=MAX_POST_FX_BLOOM_INTENSITY,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_int, |pf, v| pf.bloom.intensity = v, |v| json!({ "cameraId": cid, "bloom": { "intensity": v } }), res);
+
+            let a_rad = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+                salt: "bloom-rad",
+                label: "Radius",
+                stored: cam.post_fx.bloom.radius_px,
+                speed: 0.5,
+                range: MIN_POST_FX_BLOOM_RADIUS_PX..=MAX_POST_FX_BLOOM_RADIUS_PX,
+                suffix: " px",
+            });
+            push_post_fx_live_or_commit(cam, a_rad, |pf, v| pf.bloom.radius_px = v, |v| json!({ "cameraId": cid, "bloom": { "radiusPx": v } }), res);
+
+            let mut tint = eff_pf.bloom.tint_rgb;
+            if ui.add_enabled_ui(eff_pf.bloom.enabled, |ui| post_fx_rgb_button(ui, "Tint", &mut tint)).inner {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cid, "bloom": { "tintRgb": tint } })));
+            }
+        });
+}
+
+fn paint_post_fx_ca_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    eff_pf: CameraPostFx,
+    res: &mut CameraMenuResult,
+) {
+    let scope_id = ui.scope_id();
+    egui::CollapsingHeader::new("Chromatic Aberration")
+        .id_salt(egui::Id::unique(("cam-pfx-ca", scope_id, cam.id.0)))
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut on = eff_pf.chromatic_aberration.enabled;
+            if ui.checkbox(&mut on, "Enabled").changed() {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.setPostFx",
+                    post_fx_sub_toggle_payload(cam.id.0, eff_pf.enabled, "chromaticAberration", on),
+                ));
+            }
+            let cid = cam.id.0;
+            let a_str = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.chromatic_aberration.enabled, PostFxF32Spec {
+                salt: "ca-str",
+                label: "Strength",
+                stored: cam.post_fx.chromatic_aberration.strength_px,
+                speed: 0.1,
+                range: 0.0..=MAX_POST_FX_CA_STRENGTH_PX,
+                suffix: " px",
+            });
+            push_post_fx_live_or_commit(
+                cam,
+                a_str,
+                |pf, v| pf.chromatic_aberration.strength_px = v,
+                |v| json!({ "cameraId": cid, "chromaticAberration": { "strengthPx": v } }),
+                res,
+            );
+            let mut radial = eff_pf.chromatic_aberration.radial;
+            if ui
+                .add_enabled_ui(eff_pf.chromatic_aberration.enabled, |ui| ui.checkbox(&mut radial, "Radial"))
+                .inner
+                .changed()
+            {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.setPostFx",
+                    json!({ "cameraId": cid, "chromaticAberration": { "radial": radial } }),
+                ));
+            }
+        });
+}
+
+fn paint_post_fx_vignette_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    eff_pf: CameraPostFx,
+    res: &mut CameraMenuResult,
+) {
+    let scope_id = ui.scope_id();
+    egui::CollapsingHeader::new("Vignette")
+        .id_salt(egui::Id::unique(("cam-pfx-vignette", scope_id, cam.id.0)))
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut on = eff_pf.vignette.enabled;
+            if ui.checkbox(&mut on, "Enabled").changed() {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.setPostFx",
+                    post_fx_sub_toggle_payload(cam.id.0, eff_pf.enabled, "vignette", on),
+                ));
+            }
+            let cid = cam.id.0;
+            let a_int = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.vignette.enabled, PostFxF32Spec {
+                salt: "vig-int",
+                label: "Intensity",
+                stored: cam.post_fx.vignette.intensity,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_int, |pf, v| pf.vignette.intensity = v, |v| json!({ "cameraId": cid, "vignette": { "intensity": v } }), res);
+
+            let a_rnd = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.vignette.enabled, PostFxF32Spec {
+                salt: "vig-rnd",
+                label: "Roundness",
+                stored: cam.post_fx.vignette.roundness,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_rnd, |pf, v| pf.vignette.roundness = v, |v| json!({ "cameraId": cid, "vignette": { "roundness": v } }), res);
+
+            let a_fea = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.vignette.enabled, PostFxF32Spec {
+                salt: "vig-fea",
+                label: "Feather",
+                stored: cam.post_fx.vignette.feather,
+                speed: 0.01,
+                range: 0.05..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_fea, |pf, v| pf.vignette.feather = v, |v| json!({ "cameraId": cid, "vignette": { "feather": v } }), res);
+
+            let mut col = eff_pf.vignette.color_rgb;
+            if ui.add_enabled_ui(eff_pf.vignette.enabled, |ui| post_fx_rgb_button(ui, "Color", &mut col)).inner {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cid, "vignette": { "colorRgb": col } })));
+            }
+        });
+}
+
+fn paint_post_fx_grain_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    eff_pf: CameraPostFx,
+    res: &mut CameraMenuResult,
+) {
+    let scope_id = ui.scope_id();
+    egui::CollapsingHeader::new("Film Grain (35mm)")
+        .id_salt(egui::Id::unique(("cam-pfx-grain", scope_id, cam.id.0)))
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut on = eff_pf.film_grain.enabled;
+            if ui.checkbox(&mut on, "Enabled").changed() {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.setPostFx",
+                    post_fx_sub_toggle_payload(cam.id.0, eff_pf.enabled, "filmGrain", on),
+                ));
+            }
+            let cid = cam.id.0;
+            let a_amt = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.film_grain.enabled, PostFxF32Spec {
+                salt: "grain-amt",
+                label: "Amount",
+                stored: cam.post_fx.film_grain.amount,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_amt, |pf, v| pf.film_grain.amount = v, |v| json!({ "cameraId": cid, "filmGrain": { "amount": v } }), res);
+
+            let a_sz = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.film_grain.enabled, PostFxF32Spec {
+                salt: "grain-sz",
+                label: "Size",
+                stored: cam.post_fx.film_grain.size,
+                speed: 0.05,
+                range: MIN_POST_FX_GRAIN_SIZE..=MAX_POST_FX_GRAIN_SIZE,
+                suffix: "x",
+            });
+            push_post_fx_live_or_commit(cam, a_sz, |pf, v| pf.film_grain.size = v, |v| json!({ "cameraId": cid, "filmGrain": { "size": v } }), res);
+
+            ui.horizontal_wrapped(|ui| {
+                let mut colored = eff_pf.film_grain.colored;
+                if ui
+                    .add_enabled_ui(eff_pf.film_grain.enabled, |ui| ui.checkbox(&mut colored, "Colored"))
+                    .inner
+                    .changed()
+                {
+                    res.set_post_fx_preview = Some(None);
+                    res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cid, "filmGrain": { "colored": colored } })));
+                }
+                let mut animated = eff_pf.film_grain.animated;
+                if ui
+                    .add_enabled_ui(eff_pf.film_grain.enabled, |ui| ui.checkbox(&mut animated, "Animated"))
+                    .inner
+                    .changed()
+                {
+                    res.set_post_fx_preview = Some(None);
+                    res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cid, "filmGrain": { "animated": animated } })));
+                }
+            });
+
+            let a_seed = post_fx_seed_field(ui, t, scope_id, cid, eff_pf.film_grain.enabled, cam.post_fx.film_grain.seed);
+            push_post_fx_live_or_commit(cam, a_seed, |pf, v| pf.film_grain.seed = v, |v| json!({ "cameraId": cid, "filmGrain": { "seed": v } }), res);
+        });
+}
+
+fn paint_post_fx_letterbox_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    eff_pf: CameraPostFx,
+    res: &mut CameraMenuResult,
+) {
+    let scope_id = ui.scope_id();
+    egui::CollapsingHeader::new("Cinema Letterbox")
+        .id_salt(egui::Id::unique(("cam-pfx-letterbox", scope_id, cam.id.0)))
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut on = eff_pf.letterbox.enabled;
+            if ui.checkbox(&mut on, "Enabled").changed() {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.setPostFx",
+                    post_fx_sub_toggle_payload(cam.id.0, eff_pf.enabled, "letterbox", on),
+                ));
+            }
+            let cid = cam.id.0;
+            let a_h = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.letterbox.enabled, PostFxF32Spec {
+                salt: "lb-h",
+                label: "Height",
+                stored: cam.post_fx.letterbox.height_pct,
+                speed: 0.2,
+                range: 0.0..=MAX_POST_FX_LETTERBOX_PCT,
+                suffix: "%",
+            });
+            push_post_fx_live_or_commit(cam, a_h, |pf, v| pf.letterbox.height_pct = v, |v| json!({ "cameraId": cid, "letterbox": { "heightPct": v } }), res);
+
+            let a_op = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.letterbox.enabled, PostFxF32Spec {
+                salt: "lb-op",
+                label: "Opacity",
+                stored: cam.post_fx.letterbox.opacity,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                suffix: "",
+            });
+            push_post_fx_live_or_commit(cam, a_op, |pf, v| pf.letterbox.opacity = v, |v| json!({ "cameraId": cid, "letterbox": { "opacity": v } }), res);
+
+            let mut col = eff_pf.letterbox.color_rgb;
+            if ui.add_enabled_ui(eff_pf.letterbox.enabled, |ui| post_fx_rgb_button(ui, "Color", &mut col)).inner {
+                res.set_post_fx_preview = Some(None);
+                res.actions.push(("animation.camera.setPostFx", json!({ "cameraId": cid, "letterbox": { "colorRgb": col } })));
+            }
+        });
+}
+
+fn paint_camera_post_fx_controls(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    live_preview: Option<&crate::canvas::camera_overlay::CameraPostFxLivePreview>,
+    res: &mut CameraMenuResult,
+) {
+    let eff_pf = live_preview
+        .filter(|p| p.camera_id == cam.id.0)
+        .map_or(cam.post_fx, |p| p.post_fx);
+    paint_post_fx_master_and_presets(ui, t, cam.id.0, eff_pf, res);
+    ui.add_space(4.0);
+    paint_post_fx_bloom_section(ui, t, cam, eff_pf, res);
+    paint_post_fx_ca_section(ui, t, cam, eff_pf, res);
+    paint_post_fx_vignette_section(ui, t, cam, eff_pf, res);
+    paint_post_fx_grain_section(ui, t, cam, eff_pf, res);
+    paint_post_fx_letterbox_section(ui, t, cam, eff_pf, res);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_camera_framing_and_shake_col(
     ui: &mut egui::Ui,
     t: &Tokens,
     doc: Option<&Document>,
     cam: &CameraTrack,
     cur: usize,
+    post_fx_live_preview: Option<&crate::canvas::camera_overlay::CameraPostFxLivePreview>,
     res: &mut CameraMenuResult,
 ) {
     camera_aspect_controls(ui, t, doc, cam, res);
@@ -1769,6 +2225,13 @@ fn paint_camera_framing_and_shake_col(
             camera_handheld_shake_controls(ui, t, cam, res);
             ui.separator();
             camera_impact_shake_controls(ui, t, cam, cur, res);
+        });
+    ui.separator();
+    egui::CollapsingHeader::new("Post-FX")
+        .id_salt(egui::Id::unique(("cam-quick-post-fx-collapse", ui.scope_id())))
+        .default_open(false)
+        .show(ui, |ui| {
+            paint_camera_post_fx_controls(ui, t, cam, post_fx_live_preview, res);
         });
 }
 
@@ -1803,7 +2266,7 @@ pub(crate) fn paint_camera_full_settings(
                     cols[0].add_space(4.0);
                     paint_camera_remove_button(&mut cols[0], cam, res);
                     camera_pose_controls(&mut cols[1], t, cam, cur, state, res);
-                    paint_camera_framing_and_shake_col(&mut cols[2], t, state.doc, cam, cur, res);
+                    paint_camera_framing_and_shake_col(&mut cols[2], t, state.doc, cam, cur, state.post_fx_live_preview, res);
                 });
             } else if avail_w >= 500.0 {
                 ui.columns(2, |cols| {
@@ -1812,7 +2275,7 @@ pub(crate) fn paint_camera_full_settings(
                     paint_camera_remove_button(&mut cols[0], cam, res);
                     cols[0].separator();
                     camera_pose_controls(&mut cols[0], t, cam, cur, state, res);
-                    paint_camera_framing_and_shake_col(&mut cols[1], t, state.doc, cam, cur, res);
+                    paint_camera_framing_and_shake_col(&mut cols[1], t, state.doc, cam, cur, state.post_fx_live_preview, res);
                 });
             } else {
                 camera_mode_toggles(ui, cam, state, res);
@@ -1821,7 +2284,7 @@ pub(crate) fn paint_camera_full_settings(
                 ui.separator();
                 camera_pose_controls(ui, t, cam, cur, state, res);
                 ui.separator();
-                paint_camera_framing_and_shake_col(ui, t, state.doc, cam, cur, res);
+                paint_camera_framing_and_shake_col(ui, t, state.doc, cam, cur, state.post_fx_live_preview, res);
             }
         });
     });
@@ -1883,6 +2346,21 @@ pub(crate) fn paint_camera_shake_tab(
     camera_handheld_shake_controls(ui, t, cam, res);
     ui.separator();
     camera_impact_shake_controls(ui, t, cam, cur, res);
+}
+
+pub(crate) fn paint_camera_post_fx_tab(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    state: &CameraDropdownState<'_>,
+    rename_buf: &mut Option<(u64, String)>,
+    res: &mut CameraMenuResult,
+) {
+    let Some(cam) = resolve_active_camera(ui, state, res) else { return };
+    let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
+    paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
+    paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
+    ui.separator();
+    paint_camera_post_fx_controls(ui, t, cam, state.post_fx_live_preview, res);
 }
 
 /// Paints the pinned `"CAM"` label cell in the Multi-Track Stack left header column.
@@ -2962,6 +3440,7 @@ mod tests {
                         drag_to_frame: false,
                         pip_monitor: false,
                         stretch_factor: 1.5,
+                        post_fx_live_preview: None,
                     };
                     let mut res = CameraMenuResult::default();
                     paint_camera_transform_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
@@ -3057,5 +3536,110 @@ mod tests {
         assert_eq!(clips[2], CameraClipSpan { start_frame: 22, end_frame: 30, is_hold: false, label: "Zoom 1.8x".into() });
         assert_eq!(clips[3], CameraClipSpan { start_frame: 30, end_frame: 34, is_hold: true, label: "Hold".into() });
         assert_eq!(clips[4], CameraClipSpan { start_frame: 34, end_frame: 42, is_hold: false, label: "Roll 360".into() });
+    }
+
+    #[test]
+    fn post_fx_tab_docking_presets_auto_master_enable_and_220px_render() {
+        // 1. Docking lifecycle: cameraSettings opens all 4 tabs including cameraPostFx, and cameraPostFx opens/toggles/closes cleanly.
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.last_canvas_rect = Rect::from_min_size(pos2(0.0, 24.0), vec2(1200.0, 720.0));
+
+        app.run("window.panel.cameraSettings", json!({ "show": true })).unwrap();
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.cameraSettings"), Some(true));
+        for panel_id in ["cameraTransform", "cameraFraming", "cameraShake", "cameraPostFx"] {
+            assert_eq!(
+                crate::panel_docking::checked(&app, &format!("window.panel.{panel_id}")),
+                Some(true),
+                "expected {panel_id} to be open when cameraSettings opens"
+            );
+        }
+
+        app.run("window.panel.cameraSettings", json!({ "show": false })).unwrap();
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.cameraPostFx"), Some(false));
+
+        app.run("window.panel.cameraPostFx", json!({ "show": true })).unwrap();
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.cameraPostFx"), Some(true));
+        assert!(crate::panel_docking::is_visible(&app, "window.panel.cameraPostFx"));
+
+        app.run("window.panel.cameraPostFx", json!({})).unwrap();
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.cameraPostFx"), Some(false));
+
+        app.run("window.panel.cameraPostFx", json!({})).unwrap();
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.cameraPostFx"), Some(true));
+
+        app.run("window.panel.cameraPostFx", json!({ "show": false })).unwrap();
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.cameraPostFx"), Some(false));
+
+        // 2. Render paint_camera_post_fx_tab at 220px width and verify preset + Bloom auto-master enable payloads.
+        let cam = CameraTrack { enabled: true, ..CameraTrack::default() };
+        let tl = Timeline { duration: 12, fps: 24.0, current: 0, camera: Some(cam), ..Timeline::default() };
+
+        struct HarnessState {
+            tl: Timeline,
+            rename_buf: Option<(u64, String)>,
+            captured: Vec<(&'static str, Value)>,
+        }
+
+        let mut h = Harness::builder()
+            .with_size(vec2(220.0, 560.0))
+            .with_step_dt(0.016)
+            .build_ui_state(
+                |ui, st: &mut HarnessState| {
+                    if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                        return;
+                    }
+                    let t = Tokens::get(ui.ctx());
+                    let state = CameraDropdownState {
+                        doc: None,
+                        tl: &st.tl,
+                        locks: CameraChannelLocks::default(),
+                        camera_view_active: false,
+                        camera_overlay_visible: true,
+                        camera_edit_on_canvas: false,
+                        camera_auto_key: true,
+                        free_preview: None,
+                        camera_popup_open: false,
+                        active_layer: None,
+                        selected_frame_range: None,
+                        pose_clipboard: None,
+                        ghost_frames: false,
+                        drag_to_frame: false,
+                        pip_monitor: false,
+                        stretch_factor: 1.5,
+                        post_fx_live_preview: None,
+                    };
+                    let mut res = CameraMenuResult::default();
+                    paint_camera_post_fx_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
+                    st.captured.extend(res.actions);
+                },
+                HarnessState { tl, rename_buf: None, captured: Vec::new() },
+            );
+        crate::PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(2);
+
+        h.get_by_label("Anime Glow").click();
+        h.run_steps(1);
+        let (_, preset_params) = h
+            .state()
+            .captured
+            .iter()
+            .find(|(cmd, _)| *cmd == "animation.camera.setPostFx")
+            .expect("clicking Anime Glow should queue animation.camera.setPostFx");
+        assert_eq!(preset_params.get("preset").and_then(Value::as_str), Some("animeGlow"));
+
+        h.state_mut().captured.clear();
+        h.get_by_label("Enabled").click();
+        h.run_steps(1);
+        let (_, bloom_params) = h
+            .state()
+            .captured
+            .iter()
+            .find(|(cmd, _)| *cmd == "animation.camera.setPostFx")
+            .expect("clicking Bloom Enabled should queue animation.camera.setPostFx");
+        assert_eq!(bloom_params.get("enabled").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            bloom_params.get("bloom").and_then(|b| b.get("enabled")).and_then(Value::as_bool),
+            Some(true)
+        );
     }
 }

@@ -51,6 +51,13 @@ pub(crate) struct MultiplaneLivePreview {
     pub layer_z_override: Option<(u64, f32)>,
 }
 
+/// Live transient Camera Post-FX slider drag preview without Undo spam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraPostFxLivePreview {
+    pub camera_id: u64,
+    pub post_fx: photocraft_doc::CameraPostFx,
+}
+
 /// Bucketed cache key `(camera_id, bucket_w, bucket_h)` for multi-viewport preview texture reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PreviewCacheKey {
@@ -718,6 +725,7 @@ fn build_preview_override_camera(
 ) -> (Option<CameraTrack>, CameraPose, photocraft_doc::CameraDepthPose) {
     let preset_preview = app.ui.timeline.camera_preset_preview.as_ref();
     let mp_live = app.ui.timeline.multiplane_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
+    let pf_live = app.ui.timeline.post_fx_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
     let free_preview_base = app
         .ui
         .timeline
@@ -734,7 +742,7 @@ fn build_preview_override_camera(
         cam.eval_final_at(frame, fps)
     };
 
-    let needs_temp = preset_preview.is_some() || mp_live.is_some() || free_preview_base.is_some() || depth_override.is_some();
+    let needs_temp = preset_preview.is_some() || mp_live.is_some() || pf_live.is_some() || free_preview_base.is_some() || depth_override.is_some();
     if !needs_temp {
         return (None, pose, cam.multiplane.eval_depth_at(frame));
     }
@@ -742,6 +750,9 @@ fn build_preview_override_camera(
     let mut temp = cam.clone();
     if let Some(mp) = mp_live {
         temp.multiplane = mp.multiplane.clone();
+    }
+    if let Some(pf) = pf_live {
+        temp.post_fx = pf.post_fx;
     }
     if let Some(preview) = preset_preview {
         temp.enabled = true;
@@ -837,6 +848,7 @@ pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
         || app.ui.timeline.multiplane_ui.overhead_drag_cam.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_layer.is_some()
         || app.ui.timeline.multiplane_live_preview.is_some()
+        || app.ui.timeline.post_fx_live_preview.is_some()
         || app.ui.timeline.anim_fx_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging)
@@ -951,6 +963,7 @@ fn paint_live_camera_frame_preview(
         .camera_preset_preview
         .as_ref()
         .is_some_and(|p| p.enable_multiplane || p.depth_pose.is_some());
+    let pf_live = app.ui.timeline.post_fx_live_preview;
     let aperture = st_cam.aperture;
     let frame = st_cam.frame;
     let Some((cam_id, out_spec)) = app.session.documents().get(idx).and_then(|st| {
@@ -962,7 +975,8 @@ fn paint_live_camera_frame_preview(
             .and_then(|r| r.camera(st_cam.camera_id))
             .or_else(|| active_camera_for_preview(&st.doc, frame))
             .or_else(|| has_preset_preview.then_some(&default_cam))?;
-        let needs_composed = preset_needs_composed || camera_needs_composed_preview(&st.doc, cam);
+        let pf_live_active = pf_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.post_fx.is_active());
+        let needs_composed = preset_needs_composed || pf_live_active || camera_needs_composed_preview(&st.doc, cam);
         if has_preset_preview && !needs_composed {
             return None;
         }
@@ -1020,11 +1034,18 @@ pub(crate) fn finish_camera_view(
         update_camera_view_workspace_nav(app, ctx, rect, ppp, aspect, &st_cam, &view);
     }
     paint_live_camera_frame_preview(app, painter, ctx, rect, idx, &st_cam);
+    let pf_live = app.ui.timeline.post_fx_live_preview;
     let cam_meta = app.session.documents().get(idx).and_then(|st| {
         let cam = st.doc.cameras.as_ref().and_then(|r| r.camera(st_cam.camera_id)).or_else(|| active_camera_for_preview(&st.doc, st_cam.frame))?;
         let mut guides = cam.safe_guides;
         guides.matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ctx, cam);
-        Some((guides, cam.motion_blur))
+        let post_fx_active = cam.enabled
+            && pf_live
+                .as_ref()
+                .filter(|p| p.camera_id == cam.id.0)
+                .map_or(cam.post_fx, |p| p.post_fx)
+                .is_active();
+        Some((guides, cam.motion_blur, post_fx_active))
     });
     let preset_preview = app.ui.timeline.camera_preset_preview.is_some();
     paint_camera_aperture_matte(painter, rect, st_cam.aperture, cam_meta, preset_preview, &Tokens::get(ctx));
@@ -1065,12 +1086,12 @@ pub(crate) fn paint_camera_aperture_matte(
     painter: &egui::Painter,
     canvas_rect: Rect,
     aperture: Rect,
-    cam_meta: Option<(photocraft_doc::CameraSafeGuides, photocraft_doc::CameraMotionBlur)>,
+    cam_meta: Option<(photocraft_doc::CameraSafeGuides, photocraft_doc::CameraMotionBlur, bool)>,
     preset_preview: bool,
     t: &Tokens,
 ) {
     let ap = aperture.intersect(canvas_rect);
-    let (guides, mb) = cam_meta.unwrap_or_default();
+    let (guides, mb, post_fx_active) = cam_meta.unwrap_or_default();
     let matte_alpha = ((u16::from(guides.matte_opacity.min(100)) * 235) / 100) as u8;
     let matte = Color32::from_black_alpha(matte_alpha);
     if ap.top() > canvas_rect.top() {
@@ -1114,6 +1135,14 @@ pub(crate) fn paint_camera_aperture_matte(
             egui::FontId::monospace(9.0),
             t.accent_text,
         );
+        next_x = mb_rect.right() + 4.0;
+    }
+
+    if post_fx_active {
+        let fx_rect = Rect::from_min_size(pos2(next_x, tag_rect.top()), vec2(28.0, 16.0));
+        clipped.rect_filled(fx_rect, CornerRadius::from(3.0), t.card);
+        clipped.rect_stroke(fx_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
+        clipped.text(fx_rect.center(), egui::Align2::CENTER_CENTER, "FX", egui::FontId::monospace(9.0), t.warning);
     }
 }
 
@@ -1254,7 +1283,13 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
         .camera_preset_preview
         .as_ref()
         .is_some_and(|p| p.enable_multiplane || p.depth_pose.is_some());
-    if preset_needs_composed || camera_needs_composed_preview(inp.doc, inp.cam) {
+    let pf_live_active = app
+        .ui
+        .timeline
+        .post_fx_live_preview
+        .as_ref()
+        .is_some_and(|p| p.camera_id == inp.cam.id.0 && inp.cam.enabled && p.post_fx.is_active());
+    if preset_needs_composed || pf_live_active || camera_needs_composed_preview(inp.doc, inp.cam) {
         let out_spec = inp.cam.output_size(inp.doc.size);
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (req_w, req_h) = preview_target_dims(out_spec, inp.monitor_rect, ppp, app.ui.timeline.playing);
@@ -1461,6 +1496,7 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.camera_free_preview = None;
         app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.multiplane_live_preview = None;
+        app.ui.timeline.post_fx_live_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.camera_pip_drag = None;
@@ -1642,5 +1678,63 @@ mod tests {
         assert_eq!(pool.get(k3).map(|c| c.scene_fingerprint), Some(103));
         assert_eq!(pool.get(k4).map(|c| c.scene_fingerprint), Some(104));
         assert_eq!(pool.get(k5).map(|c| c.scene_fingerprint), Some(105));
+    }
+
+    #[test]
+    fn post_fx_live_preview_overrides_camera_triggers_interactive_drag_and_clears_on_escape() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 64, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", serde_json::json!({ "duration": 6, "fps": 24.0 })).unwrap();
+        app.run("animation.camera.enable", serde_json::json!({ "enabled": true })).unwrap();
+
+        let cam = {
+            let doc = &app.session.active().expect("active doc").doc;
+            active_camera_for_edit(doc).expect("active camera").clone()
+        };
+        assert_eq!(cam.post_fx, photocraft_doc::CameraPostFx::default());
+        assert!(!is_preview_interactive_drag(&app));
+
+        let preview_pf = photocraft_doc::CameraPostFx {
+            enabled: true,
+            bloom: photocraft_doc::CameraBloom {
+                enabled: true,
+                intensity: 1.45,
+                radius_px: 32.0,
+                ..photocraft_doc::CameraBloom::default()
+            },
+            ..photocraft_doc::CameraPostFx::default()
+        };
+        app.ui.timeline.post_fx_live_preview = Some(CameraPostFxLivePreview {
+            camera_id: cam.id.0,
+            post_fx: preview_pf,
+        });
+
+        let (temp_cam, _, _) = build_preview_override_camera(&app, &cam, 0, 24.0);
+        let temp_cam = temp_cam.expect("post_fx_live_preview must build override CameraTrack");
+        assert_eq!(temp_cam.post_fx, preview_pf);
+        assert!(is_preview_interactive_drag(&app));
+
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        let handled = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        let _ = ctx.end_pass();
+
+        assert!(handled, "Escape must cancel active post_fx_live_preview");
+        assert!(app.ui.timeline.post_fx_live_preview.is_none());
+        assert!(!is_preview_interactive_drag(&app));
+
+        let committed_pf = active_camera_for_edit(&app.session.active().expect("active doc").doc)
+            .expect("active camera")
+            .post_fx;
+        assert_eq!(committed_pf, photocraft_doc::CameraPostFx::default());
     }
 }

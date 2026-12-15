@@ -46,6 +46,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("cameraTransform", "Transform", Group::CameraSettings),
     ("cameraFraming", "Framing & Blur", Group::CameraSettings),
     ("cameraShake", "Shake", Group::CameraSettings),
+    ("cameraPostFx", "Post-FX", Group::CameraSettings),
     ("cameraQuick", "2D Camera", Group::CameraQuick),
     ("cameraPresets", "Camera Presets", Group::CameraPresets),
     ("cameraMonitor", "Camera Monitor", Group::CameraMonitor),
@@ -64,7 +65,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("layerMotion", "Layer Motion", Group::LayerMotion),
 ];
 
-const CAMERA_SETTINGS_TABS: [&str; 3] = ["cameraTransform", "cameraFraming", "cameraShake"];
+const CAMERA_SETTINGS_TABS: [&str; 4] = ["cameraTransform", "cameraFraming", "cameraShake", "cameraPostFx"];
 const MULTIPLANE_TABS: [&str; 3] = ["multiplaneStage", "multiplaneFocus", "multiplaneOverhead"];
 const ANIM_FX_TABS: [&str; 4] = ["animFxMotion", "animFxLightRays", "animFxWater", "animFxCelShading"];
 const ANIM_TOOLS_TABS: [&str; 4] = ["animColorSuite", "animMotionGuides", "animPoseBank", "animBlueprint"];
@@ -638,7 +639,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
     match panel {
         "audioStudio" => Some([740.0, 250.0]),
         "cameraStudio" => Some([800.0, 340.0]),
-        "cameraTransform" | "cameraFraming" | "cameraShake" => Some([340.0, 440.0]),
+        "cameraTransform" | "cameraFraming" | "cameraShake" | "cameraPostFx" => Some([340.0, 440.0]),
         "cameraQuick" => Some([760.0, 440.0]),
         "cameraPresets" => Some([320.0, 480.0]),
         "cameraMonitor" => Some([440.0, 310.0]),
@@ -679,7 +680,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => (area.right() - w - 16.0, area.top() + 44.0),
         "animFxMotion" | "animFxLightRays" | "animFxWater" | "animFxCelShading" => (area.right() - w - 16.0, area.top() + 44.0),
         "layerMotion" => (area.right() - w - 16.0, area.top() + 44.0),
-        "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
+        "cameraTransform" | "cameraFraming" | "cameraShake" | "cameraPostFx" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
     };
     let mut x = raw_x.clamp(area.left() + 8.0, max_x);
@@ -946,6 +947,7 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "cameraTransform"
                 | "cameraFraming"
                 | "cameraShake"
+                | "cameraPostFx"
                 | "cameraQuick"
                 | "cameraPresets"
                 | "cameraMonitor"

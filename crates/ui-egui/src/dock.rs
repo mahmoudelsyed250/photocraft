@@ -171,7 +171,7 @@ impl Group {
             Group::Brushes => &["Brushes"],
             Group::Timeline => &["Timeline"],
             Group::CameraStudio => &["Camera & Graph"],
-            Group::CameraSettings => &["Transform", "Framing & Blur", "Shake"],
+            Group::CameraSettings => &["Transform", "Framing & Blur", "Shake", "Post-FX"],
             Group::CameraQuick => &["2D Camera"],
             Group::CameraPresets => &["Camera Presets"],
             Group::CameraMonitor => &["Camera Monitor"],
