@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use photocraft_doc::LabelColor;
 use photocraft_doc::camera::{
-    CameraAspectPreset, CameraDepthKey, CameraDepthPose, CameraDof, CameraHaze, CameraId, CameraInterp, CameraKey, CameraMotionBlur, CameraMultiplane,
-    CameraPose, CameraRig, CameraTrack, HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS,
-    MAX_DEPTH_Z, MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP, MAX_SHUTTER_ANGLE,
-    MIN_CAMERA_ZOOM, MIN_FOCAL_LENGTH_MM, MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP,
+    CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraDepthKey, CameraDepthPose, CameraDof, CameraFilmGrain, CameraHaze, CameraId,
+    CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraPose, CameraPostFx, CameraRig, CameraTrack, CameraVignette,
+    HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS, MAX_DEPTH_Z, MAX_DOF_APERTURE,
+    MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP, MAX_POST_FX_BLOOM_INTENSITY,
+    MAX_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_CA_STRENGTH_PX, MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT, MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM,
+    MIN_FOCAL_LENGTH_MM, MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP, MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE,
 };
 use serde_json::{Value, json};
 
@@ -495,6 +497,7 @@ fn camera_info(s: &Session, p: &Value) -> Result<Value> {
         "impactShakes": track.impact_shakes,
         "motionBlur": track.motion_blur,
         "multiplane": track.multiplane,
+        "postFx": track.post_fx,
         "depthPose": track.multiplane.eval_depth_at(frame),
         "hasDepthKey": track.multiplane.depth_keys.iter().any(|k| k.frame == frame),
         "depthKeyCount": track.multiplane.depth_keys.len(),
@@ -595,6 +598,7 @@ fn duplicate_camera(s: &mut Session, p: &Value) -> Result<Value> {
             impact_shakes: src.impact_shakes,
             motion_blur: src.motion_blur,
             multiplane: src.multiplane,
+            post_fx: src.post_fx,
         };
         copy.normalize();
         let key_count = copy.keys.len();
@@ -3273,6 +3277,412 @@ fn set_multiplane(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct BloomPatch {
+    enabled: Option<bool>,
+    threshold: Option<f32>,
+    soft_knee: Option<f32>,
+    intensity: Option<f32>,
+    radius_px: Option<f32>,
+    tint_rgb: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChromaticAberrationPatch {
+    enabled: Option<bool>,
+    strength_px: Option<f32>,
+    radial: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct VignettePatch {
+    enabled: Option<bool>,
+    intensity: Option<f32>,
+    roundness: Option<f32>,
+    feather: Option<f32>,
+    color_rgb: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FilmGrainPatch {
+    enabled: Option<bool>,
+    amount: Option<f32>,
+    size: Option<f32>,
+    colored: Option<bool>,
+    animated: Option<bool>,
+    seed: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LetterboxPatch {
+    enabled: Option<bool>,
+    height_pct: Option<f32>,
+    opacity: Option<f32>,
+    color_rgb: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PostFxPatch {
+    reset: bool,
+    preset: Option<CameraPostFx>,
+    enabled: Option<bool>,
+    bloom: Option<BloomPatch>,
+    chromatic_aberration: Option<ChromaticAberrationPatch>,
+    vignette: Option<VignettePatch>,
+    film_grain: Option<FilmGrainPatch>,
+    letterbox: Option<LetterboxPatch>,
+}
+
+fn apply_post_fx_preset(name: &str) -> Option<CameraPostFx> {
+    match name {
+        "clean" => Some(CameraPostFx::default()),
+        "animeGlow" => Some(CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.68,
+                soft_knee: 0.45,
+                intensity: 0.78,
+                radius_px: 28.0,
+                tint_rgb: [1.0, 0.95, 0.86],
+            },
+            vignette: CameraVignette {
+                enabled: true,
+                intensity: 0.22,
+                roundness: 0.80,
+                feather: 0.65,
+                ..CameraVignette::default()
+            },
+            ..CameraPostFx::default()
+        }),
+        "cinematic35mm" => Some(CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.78,
+                soft_knee: 0.35,
+                intensity: 0.40,
+                radius_px: 20.0,
+                ..CameraBloom::default()
+            },
+            vignette: CameraVignette {
+                enabled: true,
+                intensity: 0.38,
+                roundness: 0.75,
+                feather: 0.55,
+                ..CameraVignette::default()
+            },
+            film_grain: CameraFilmGrain {
+                enabled: true,
+                amount: 0.14,
+                size: 1.25,
+                colored: false,
+                animated: true,
+                ..CameraFilmGrain::default()
+            },
+            letterbox: CameraLetterbox {
+                enabled: true,
+                height_pct: 12.0,
+                opacity: 1.0,
+                ..CameraLetterbox::default()
+            },
+            ..CameraPostFx::default()
+        }),
+        "retroVhs" => Some(CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.65,
+                soft_knee: 0.40,
+                intensity: 0.55,
+                radius_px: 18.0,
+                tint_rgb: [1.0, 0.90, 0.95],
+            },
+            chromatic_aberration: CameraChromaticAberration {
+                enabled: true,
+                strength_px: 4.5,
+                radial: false,
+            },
+            vignette: CameraVignette {
+                enabled: true,
+                intensity: 0.45,
+                roundness: 0.55,
+                feather: 0.50,
+                ..CameraVignette::default()
+            },
+            film_grain: CameraFilmGrain {
+                enabled: true,
+                amount: 0.28,
+                size: 1.8,
+                colored: true,
+                animated: true,
+                ..CameraFilmGrain::default()
+            },
+            ..CameraPostFx::default()
+        }),
+        "dramaticNoir" => Some(CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.74,
+                soft_knee: 0.25,
+                intensity: 0.50,
+                radius_px: 24.0,
+                tint_rgb: [0.92, 0.95, 1.0],
+            },
+            chromatic_aberration: CameraChromaticAberration {
+                enabled: true,
+                strength_px: 1.8,
+                radial: true,
+            },
+            vignette: CameraVignette {
+                enabled: true,
+                intensity: 0.65,
+                roundness: 0.70,
+                feather: 0.48,
+                ..CameraVignette::default()
+            },
+            film_grain: CameraFilmGrain {
+                enabled: true,
+                amount: 0.18,
+                size: 1.35,
+                colored: false,
+                animated: true,
+                ..CameraFilmGrain::default()
+            },
+            letterbox: CameraLetterbox {
+                enabled: true,
+                height_pct: 12.5,
+                opacity: 1.0,
+                ..CameraLetterbox::default()
+            },
+        }),
+        _ => None,
+    }
+}
+
+fn parse_bloom_patch(cmd: &str, v: &Value) -> Result<BloomPatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`bloom` must be a JSON object"))?;
+    Ok(BloomPatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        threshold: opt_f32(cmd, v, "threshold", 0.0, 1.0)?,
+        soft_knee: opt_f32(cmd, v, "softKnee", 0.0, 1.0)?,
+        intensity: opt_f32(cmd, v, "intensity", 0.0, MAX_POST_FX_BLOOM_INTENSITY)?,
+        radius_px: opt_f32(cmd, v, "radiusPx", MIN_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_BLOOM_RADIUS_PX)?,
+        tint_rgb: opt_rgb(cmd, v, "tintRgb")?,
+    })
+}
+
+fn parse_ca_patch(cmd: &str, v: &Value) -> Result<ChromaticAberrationPatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`chromaticAberration` must be a JSON object"))?;
+    Ok(ChromaticAberrationPatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        strength_px: opt_f32(cmd, v, "strengthPx", 0.0, MAX_POST_FX_CA_STRENGTH_PX)?,
+        radial: opt_bool(cmd, v, "radial")?,
+    })
+}
+
+fn parse_vignette_patch(cmd: &str, v: &Value) -> Result<VignettePatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`vignette` must be a JSON object"))?;
+    Ok(VignettePatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        intensity: opt_f32(cmd, v, "intensity", 0.0, 1.0)?,
+        roundness: opt_f32(cmd, v, "roundness", 0.0, 1.0)?,
+        feather: opt_f32(cmd, v, "feather", 0.05, 1.0)?,
+        color_rgb: opt_rgb(cmd, v, "colorRgb")?,
+    })
+}
+
+fn parse_film_grain_patch(cmd: &str, v: &Value) -> Result<FilmGrainPatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`filmGrain` must be a JSON object"))?;
+    let seed = match v.get("seed").filter(|x| !x.is_null()) {
+        Some(sv) => Some(sv.as_u64().ok_or_else(|| bad(cmd, format!("`seed` must be a non-negative integer, got {sv}")))?),
+        None => None,
+    };
+    Ok(FilmGrainPatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        amount: opt_f32(cmd, v, "amount", 0.0, 1.0)?,
+        size: opt_f32(cmd, v, "size", MIN_POST_FX_GRAIN_SIZE, MAX_POST_FX_GRAIN_SIZE)?,
+        colored: opt_bool(cmd, v, "colored")?,
+        animated: opt_bool(cmd, v, "animated")?,
+        seed,
+    })
+}
+
+fn parse_letterbox_patch(cmd: &str, v: &Value) -> Result<LetterboxPatch> {
+    v.as_object().ok_or_else(|| bad(cmd, "`letterbox` must be a JSON object"))?;
+    Ok(LetterboxPatch {
+        enabled: opt_bool(cmd, v, "enabled")?,
+        height_pct: opt_f32(cmd, v, "heightPct", 0.0, MAX_POST_FX_LETTERBOX_PCT)?,
+        opacity: opt_f32(cmd, v, "opacity", 0.0, 1.0)?,
+        color_rgb: opt_rgb(cmd, v, "colorRgb")?,
+    })
+}
+
+fn parse_post_fx_patch(cmd: &str, p: &Value) -> Result<PostFxPatch> {
+    req_object(cmd, p)?;
+    let reset = opt_bool(cmd, p, "reset")?.unwrap_or(false);
+    let preset = match p.get("preset").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let name = v.as_str().ok_or_else(|| bad(cmd, format!("`preset` must be a string, got {v}")))?;
+            Some(apply_post_fx_preset(name).ok_or_else(|| bad(cmd, format!("unknown post-fx preset `{name}`")))?)
+        }
+        None => None,
+    };
+    let enabled = opt_bool(cmd, p, "enabled")?;
+    let bloom = match p.get("bloom").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_bloom_patch(cmd, v)?),
+        None => None,
+    };
+    let chromatic_aberration = match p.get("chromaticAberration").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_ca_patch(cmd, v)?),
+        None => None,
+    };
+    let vignette = match p.get("vignette").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_vignette_patch(cmd, v)?),
+        None => None,
+    };
+    let film_grain = match p.get("filmGrain").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_film_grain_patch(cmd, v)?),
+        None => None,
+    };
+    let letterbox = match p.get("letterbox").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_letterbox_patch(cmd, v)?),
+        None => None,
+    };
+    Ok(PostFxPatch { reset, preset, enabled, bloom, chromatic_aberration, vignette, film_grain, letterbox })
+}
+
+fn apply_bloom_patch(b: &mut CameraBloom, bp: &BloomPatch) {
+    if let Some(v) = bp.enabled {
+        b.enabled = v;
+    }
+    if let Some(v) = bp.threshold {
+        b.threshold = v;
+    }
+    if let Some(v) = bp.soft_knee {
+        b.soft_knee = v;
+    }
+    if let Some(v) = bp.intensity {
+        b.intensity = v;
+    }
+    if let Some(v) = bp.radius_px {
+        b.radius_px = v;
+    }
+    if let Some(v) = bp.tint_rgb {
+        b.tint_rgb = v;
+    }
+}
+
+fn apply_ca_patch(ca: &mut CameraChromaticAberration, cp: &ChromaticAberrationPatch) {
+    if let Some(v) = cp.enabled {
+        ca.enabled = v;
+    }
+    if let Some(v) = cp.strength_px {
+        ca.strength_px = v;
+    }
+    if let Some(v) = cp.radial {
+        ca.radial = v;
+    }
+}
+
+fn apply_vignette_patch(vig: &mut CameraVignette, vp: &VignettePatch) {
+    if let Some(v) = vp.enabled {
+        vig.enabled = v;
+    }
+    if let Some(v) = vp.intensity {
+        vig.intensity = v;
+    }
+    if let Some(v) = vp.roundness {
+        vig.roundness = v;
+    }
+    if let Some(v) = vp.feather {
+        vig.feather = v;
+    }
+    if let Some(v) = vp.color_rgb {
+        vig.color_rgb = v;
+    }
+}
+
+fn apply_film_grain_patch(fg: &mut CameraFilmGrain, gp: &FilmGrainPatch) {
+    if let Some(v) = gp.enabled {
+        fg.enabled = v;
+    }
+    if let Some(v) = gp.amount {
+        fg.amount = v;
+    }
+    if let Some(v) = gp.size {
+        fg.size = v;
+    }
+    if let Some(v) = gp.colored {
+        fg.colored = v;
+    }
+    if let Some(v) = gp.animated {
+        fg.animated = v;
+    }
+    if let Some(v) = gp.seed {
+        fg.seed = v;
+    }
+}
+
+fn apply_letterbox_patch(lb: &mut CameraLetterbox, lp: &LetterboxPatch) {
+    if let Some(v) = lp.enabled {
+        lb.enabled = v;
+    }
+    if let Some(v) = lp.height_pct {
+        lb.height_pct = v;
+    }
+    if let Some(v) = lp.opacity {
+        lb.opacity = v;
+    }
+    if let Some(v) = lp.color_rgb {
+        lb.color_rgb = v;
+    }
+}
+
+fn apply_post_fx_patch(pf: &mut CameraPostFx, patch: &PostFxPatch) {
+    if let Some(b) = patch.enabled {
+        pf.enabled = b;
+    }
+    if let Some(bp) = &patch.bloom {
+        apply_bloom_patch(&mut pf.bloom, bp);
+    }
+    if let Some(cp) = &patch.chromatic_aberration {
+        apply_ca_patch(&mut pf.chromatic_aberration, cp);
+    }
+    if let Some(vp) = &patch.vignette {
+        apply_vignette_patch(&mut pf.vignette, vp);
+    }
+    if let Some(gp) = &patch.film_grain {
+        apply_film_grain_patch(&mut pf.film_grain, gp);
+    }
+    if let Some(lp) = &patch.letterbox {
+        apply_letterbox_patch(&mut pf.letterbox, lp);
+    }
+}
+
+fn set_post_fx(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.setPostFx";
+    let patch = parse_post_fx_patch(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+
+    s.edit("Configure Camera Post-FX", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if patch.reset {
+            track.post_fx = CameraPostFx::default();
+        } else if let Some(preset_pf) = patch.preset {
+            track.post_fx = preset_pf;
+        }
+        apply_post_fx_patch(&mut track.post_fx, &patch);
+        track.post_fx.sanitize();
+        let id = track.id.0;
+        let pf = track.post_fx;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "postFx": pf }))
+    })
+}
+
 struct SetDepthKeyParams {
     cam_id: Option<CameraId>,
     frame: usize,
@@ -3670,7 +4080,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "2D Camera Info",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, frame?:current} → {present, enabled, frame, pose, finalPose, hasKey, keyCount, keys, multiplane, depthPose, hasDepthKey, depthKeyCount, cameras, cuts}"#,
+            params: r#"{cameraId?:u64, frame?:current} → {present, enabled, frame, pose, finalPose, hasKey, keyCount, keys, multiplane, postFx, depthPose, hasDepthKey, depthKeyCount, cameras, cuts}"#,
             enabled: has_timeline,
             journal: false,
             run: |s, p| camera_info(s, p),
@@ -3984,6 +4394,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_timeline,
             journal: true,
             run: set_multiplane,
+        },
+        CommandSpec {
+            id: "animation.camera.setPostFx",
+            label: "Configure Camera Post-FX",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, enabled?:bool, reset?:bool, preset?:"clean"|"animeGlow"|"cinematic35mm"|"retroVhs"|"dramaticNoir", bloom?:{enabled?:bool, threshold?:0..1, softKnee?:0..1, intensity?:0..3, radiusPx?:1..120, tintRgb?:[f32;3]}, chromaticAberration?:{enabled?:bool, strengthPx?:0..32, radial?:bool}, vignette?:{enabled?:bool, intensity?:0..1, roundness?:0..1, feather?:0.05..1, colorRgb?:[f32;3]}, filmGrain?:{enabled?:bool, amount?:0..1, size?:1..4, colored?:bool, animated?:bool, seed?:u64}, letterbox?:{enabled?:bool, heightPct?:0..35, opacity?:0..1, colorRgb?:[f32;3]}} → {cameraId, postFx}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: set_post_fx,
         },
         CommandSpec {
             id: "animation.camera.setDepthKey",
@@ -5355,5 +5775,109 @@ mod tests {
         assert_depth_copy_cut_paste();
         assert_depth_duplicate();
         assert_depth_split_and_nav();
+    }
+
+    #[test]
+    fn camera_set_post_fx_presets_patches_duplicate_undo_and_hostile_rejection() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+
+        // Curated presets + override in 1 atomic Undo step.
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.camera.setPostFx",
+                json!({
+                    "preset": "animeGlow",
+                    "bloom": { "intensity": 1.25 },
+                    "letterbox": { "enabled": true, "heightPct": 10.0 }
+                }),
+            )
+            .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        assert_eq!(res["postFx"]["enabled"], true);
+        assert_eq!(res["postFx"]["bloom"]["enabled"], true);
+        assert!((res["postFx"]["bloom"]["intensity"].as_f64().unwrap() - 1.25).abs() < 1e-4);
+        assert_eq!(res["postFx"]["vignette"]["enabled"], true);
+        assert_eq!(res["postFx"]["letterbox"]["enabled"], true);
+        assert!((res["postFx"]["letterbox"]["heightPct"].as_f64().unwrap() - 10.0).abs() < 1e-4);
+
+        // animation.camera.info reports postFx identically.
+        let info = s.execute("animation.camera.info", json!({})).unwrap();
+        assert_eq!(info["postFx"], res["postFx"]);
+
+        // Test remaining curated presets.
+        for (preset, check_ca, check_grain, check_lb) in [
+            ("cinematic35mm", false, true, true),
+            ("retroVhs", true, true, false),
+            ("dramaticNoir", true, true, true),
+            ("clean", false, false, false),
+        ] {
+            let r = s.execute("animation.camera.setPostFx", json!({"preset": preset})).unwrap();
+            assert_eq!(r["postFx"]["chromaticAberration"]["enabled"], check_ca, "preset {preset} CA");
+            assert_eq!(r["postFx"]["filmGrain"]["enabled"], check_grain, "preset {preset} grain");
+            assert_eq!(r["postFx"]["letterbox"]["enabled"], check_lb, "preset {preset} letterbox");
+        }
+
+        // Nested patch + duplicate preserves post_fx.
+        s.execute(
+            "animation.camera.setPostFx",
+            json!({
+                "enabled": true,
+                "bloom": { "enabled": true, "threshold": 0.6, "softKnee": 0.4, "intensity": 1.1, "radiusPx": 30.0, "tintRgb": [1.0, 0.9, 0.8] },
+                "chromaticAberration": { "enabled": true, "strengthPx": 3.5, "radial": false },
+                "vignette": { "enabled": true, "intensity": 0.5, "roundness": 0.6, "feather": 0.4, "colorRgb": [0.05, 0.02, 0.1] },
+                "filmGrain": { "enabled": true, "amount": 0.2, "size": 2.0, "colored": true, "animated": false, "seed": 99 },
+                "letterbox": { "enabled": true, "heightPct": 14.0, "opacity": 0.9, "colorRgb": [0.02, 0.02, 0.02] }
+            }),
+        )
+        .unwrap();
+        let src_pf = s.active().unwrap().doc.active_camera().unwrap().post_fx;
+        let dup = s.execute("animation.camera.duplicate", json!({"name": "Dup PostFX", "select": true})).unwrap();
+        let dup_id = dup["cameraId"].as_u64().unwrap();
+        let dup_info = s.execute("animation.camera.info", json!({"cameraId": dup_id})).unwrap();
+        let dup_pf: CameraPostFx = serde_json::from_value(dup_info["postFx"].clone()).unwrap();
+        assert_eq!(dup_pf, src_pf, "duplicated camera must preserve post_fx identically");
+
+        // reset: true restores default in 1 Undo step, and undo brings back src_pf.
+        let past_reset = s.active().unwrap().history.past_len();
+        let reset_r = s.execute("animation.camera.setPostFx", json!({"reset": true})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_reset + 1);
+        let reset_pf: CameraPostFx = serde_json::from_value(reset_r["postFx"].clone()).unwrap();
+        assert_eq!(reset_pf, CameraPostFx::default());
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.active_camera().unwrap().post_fx, src_pf);
+
+        // Hostile-input rejection without mutating state.
+        let before_hostile = s.active().unwrap().doc.active_camera().unwrap().post_fx;
+        for bad_params in [
+            json!({"preset": "unknownPreset"}),
+            json!({"preset": 123}),
+            json!({"bloom": {"intensity": 99.0}}),
+            json!({"bloom": {"intensity": 1e308}}),
+            json!({"bloom": {"threshold": "NaN"}}),
+            json!({"bloom": {"radiusPx": 0.1}}),
+            json!({"bloom": {"tintRgb": [1.0, 2.0]}}),
+            json!({"bloom": {"tintRgb": [1.0, -0.1, 0.5]}}),
+            json!({"chromaticAberration": {"strengthPx": -1.0}}),
+            json!({"vignette": {"feather": 0.01}}),
+            json!({"filmGrain": {"size": 10.0}}),
+            json!({"filmGrain": {"seed": -5}}),
+            json!({"letterbox": {"heightPct": 50.0}}),
+            json!({"letterbox": "not-an-object"}),
+            json!({"enabled": "yes"}),
+        ] {
+            assert!(
+                s.execute("animation.camera.setPostFx", bad_params.clone()).is_err(),
+                "expected hostile params to fail: {bad_params}"
+            );
+        }
+        assert_eq!(
+            s.active().unwrap().doc.active_camera().unwrap().post_fx,
+            before_hostile,
+            "rejected hostile inputs must not mutate post_fx"
+        );
     }
 }

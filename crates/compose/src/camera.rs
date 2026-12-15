@@ -482,8 +482,12 @@ pub fn render_camera_frame_with_quality(
     if out_w == 0 || out_h == 0 || doc.size.is_empty() {
         return Buffer::transparent(Rect::EMPTY);
     }
+    let ref_h = track.output_size(doc.size).height.max(1);
     if track.enabled && track.multiplane.enabled {
         let mut out = crate::multiplane::render_multiplane_frame_with_quality(doc, track, frame, fps, out_w, out_h, quality);
+        if track.post_fx.is_active() {
+            crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
+        }
         if doc.has_camera_ignored_layers() {
             let hud_doc = extract_hud_doc(doc);
             let hud_buf = render_hud_screen_space(&hud_doc, frame, out_w, out_h, quality);
@@ -493,10 +497,17 @@ pub fn render_camera_frame_with_quality(
     }
     let poses = collect_shutter_poses(track, frame, fps);
     if !doc.has_camera_ignored_layers() {
-        return render_scene_through_poses(doc, &poses, frame, out_w, out_h, quality);
+        let mut out = render_scene_through_poses(doc, &poses, frame, out_w, out_h, quality);
+        if track.enabled && track.post_fx.is_active() {
+            crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
+        }
+        return out;
     }
     let (scene_doc, hud_doc) = split_scene_and_hud(doc);
     let mut out = render_scene_through_poses(&scene_doc, &poses, frame, out_w, out_h, quality);
+    if track.enabled && track.post_fx.is_active() {
+        crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
+    }
     let hud_buf = render_hud_screen_space(&hud_doc, frame, out_w, out_h, quality);
     composite_straight_over(&mut out, &hud_buf);
     out

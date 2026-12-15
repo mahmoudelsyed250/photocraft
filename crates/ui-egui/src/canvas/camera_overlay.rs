@@ -214,7 +214,7 @@ pub(crate) struct CameraPreviewRequest<'a> {
 
 /// True when the camera preview requires the CPU/multiplane composed path instead of flat 2D GPU blit.
 pub(crate) fn camera_needs_composed_preview(doc: &Document, cam: &CameraTrack) -> bool {
-    cam.multiplane.enabled || cam.motion_blur.enabled || doc.has_camera_ignored_layers()
+    cam.multiplane.enabled || cam.motion_blur.enabled || (cam.enabled && cam.post_fx.is_active()) || doc.has_camera_ignored_layers()
 }
 
 /// Per-frame `Look Through Camera` state passed between `begin_camera_view` and `finish_camera_view`.
@@ -582,6 +582,7 @@ fn live_preview_scene_fingerprint(inp: &SceneFingerprintInput<'_>) -> u64 {
     inp.depth_pose.hash_into(&mut h);
     inp.cam.multiplane.hash_into(&mut h);
     inp.cam.motion_blur.hash_into(&mut h);
+    inp.cam.post_fx.hash_into(&mut h);
     inp.cam.aspect_preset.hash(&mut h);
     inp.preview_divisor.hash(&mut h);
     inp.linked_state_hash.hash(&mut h);

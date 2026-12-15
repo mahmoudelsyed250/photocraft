@@ -21,6 +21,7 @@ pub mod advanced;
 pub mod anim_fx;
 pub mod bounds;
 pub mod camera;
+pub mod camera_post_fx;
 pub mod multiplane;
 pub mod cmyk;
 pub mod effects;

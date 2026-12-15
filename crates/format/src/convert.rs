@@ -1326,4 +1326,77 @@ mod tests {
         let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
         assert!(legacy_layer.anim_motion.is_none());
     }
+
+    #[test]
+    fn test_pcraft_roundtrip_camera_post_fx_and_legacy_default() {
+        use photocraft_doc::{
+            CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraFilmGrain, CameraLetterbox, CameraPostFx, CameraRig, CameraTrack,
+            CameraVignette,
+        };
+
+        let mut doc = Document::new("postfx-doc", photocraft_geom::Size::new(128, 72), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        let mut rig = CameraRig::default();
+        let cam_fx_id = rig.add_camera(Some("Styled"), CameraAspectPreset::Widescreen16x9).expect("cam fx").id;
+        let cam_def_id = rig.add_camera(Some("DefaultCam"), CameraAspectPreset::MatchCanvas).expect("cam def").id;
+        let custom_pf = CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.66,
+                soft_knee: 0.42,
+                intensity: 1.15,
+                radius_px: 32.0,
+                tint_rgb: [1.0, 0.92, 0.84],
+            },
+            chromatic_aberration: CameraChromaticAberration { enabled: true, strength_px: 3.75, radial: false },
+            vignette: CameraVignette {
+                enabled: true,
+                intensity: 0.52,
+                roundness: 0.68,
+                feather: 0.44,
+                color_rgb: [0.05, 0.03, 0.08],
+            },
+            film_grain: CameraFilmGrain {
+                enabled: true,
+                amount: 0.22,
+                size: 1.75,
+                colored: true,
+                animated: false,
+                seed: 1337,
+            },
+            letterbox: CameraLetterbox {
+                enabled: true,
+                height_pct: 13.5,
+                opacity: 0.95,
+                color_rgb: [0.02, 0.02, 0.03],
+            },
+        };
+        if let Some(track) = rig.camera_mut(cam_fx_id) {
+            track.post_fx = custom_pf;
+        }
+        rig.active_camera_id = Some(cam_fx_id);
+        doc.cameras = Some(rig);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+        doc.sync_legacy_timeline_camera();
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save postfx pcraft");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let loaded = crate::load_from_bytes(&bytes).expect("load postfx pcraft");
+
+        assert_eq!(loaded.cameras, doc.cameras);
+        let loaded_rig = loaded.cameras.as_ref().expect("loaded rig");
+        assert_eq!(loaded_rig.camera(cam_fx_id).expect("fx cam").post_fx, custom_pf);
+        assert_eq!(loaded_rig.camera(cam_def_id).expect("default cam").post_fx, CameraPostFx::default());
+
+        // Default CameraTrack omits "postFx" from manifest JSON.
+        let manifest_rig = manifest.document.cameras.as_ref().expect("manifest rig");
+        let def_track_json = serde_json::to_string(manifest_rig.camera(cam_def_id).expect("manifest def cam")).expect("def cam json");
+        assert!(!def_track_json.contains("postFx"), "default CameraTrack must omit postFx: {def_track_json}");
+
+        // Legacy CameraTrack JSON missing "postFx" deserializes cleanly to CameraPostFx::default().
+        let mut legacy_val = serde_json::to_value(manifest_rig.camera(cam_fx_id).expect("manifest fx cam")).expect("fx cam val");
+        legacy_val.as_object_mut().expect("camera json object").remove("postFx");
+        let legacy_track: CameraTrack = serde_json::from_value(legacy_val).expect("deserialize legacy CameraTrack");
+        assert_eq!(legacy_track.post_fx, CameraPostFx::default());
+    }
 }

@@ -70,6 +70,20 @@ pub const DEFAULT_HAZE_END_Z: f32 = 1_200.0;
 pub const DEFAULT_HAZE_DENSITY: f32 = 0.35;
 /// Default Atmospheric Depth Haze tint color `[r, g, b]` (`0.0..=1.0`).
 pub const DEFAULT_HAZE_COLOR_RGB: [f32; 3] = [0.85, 0.90, 0.95];
+/// Maximum Anime HDR Bloom intensity multiplier.
+pub const MAX_POST_FX_BLOOM_INTENSITY: f32 = 3.0;
+/// Minimum Anime HDR Bloom blur radius in pixels.
+pub const MIN_POST_FX_BLOOM_RADIUS_PX: f32 = 1.0;
+/// Maximum Anime HDR Bloom blur radius in pixels.
+pub const MAX_POST_FX_BLOOM_RADIUS_PX: f32 = 120.0;
+/// Maximum Chromatic Aberration channel shift strength in pixels.
+pub const MAX_POST_FX_CA_STRENGTH_PX: f32 = 32.0;
+/// Minimum deterministic Film Grain cell size.
+pub const MIN_POST_FX_GRAIN_SIZE: f32 = 1.0;
+/// Maximum deterministic Film Grain cell size.
+pub const MAX_POST_FX_GRAIN_SIZE: f32 = 4.0;
+/// Maximum Cinema Letterbox bar height percentage per edge.
+pub const MAX_POST_FX_LETTERBOX_PCT: f32 = 35.0;
 
 /// Clamps a Z depth coordinate into `[-MAX_DEPTH_Z, MAX_DEPTH_Z]`, mapping non-finite values to `0.0`.
 pub fn clamp_depth_z(z: f32) -> f32 {
@@ -1108,6 +1122,295 @@ impl CameraMultiplane {
     }
 }
 
+/// Anime HDR Bloom / Glow post-processing settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraBloom {
+    pub enabled: bool,
+    pub threshold: f32,
+    pub soft_knee: f32,
+    pub intensity: f32,
+    pub radius_px: f32,
+    pub tint_rgb: [f32; 3],
+}
+
+impl Default for CameraBloom {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: 0.72,
+            soft_knee: 0.35,
+            intensity: 0.65,
+            radius_px: 24.0,
+            tint_rgb: [1.0, 0.96, 0.90],
+        }
+    }
+}
+
+impl CameraBloom {
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.threshold = finite_clamp(self.threshold, def.threshold, 0.0, 1.0);
+        self.soft_knee = finite_clamp(self.soft_knee, def.soft_knee, 0.0, 1.0);
+        self.intensity = finite_clamp(self.intensity, def.intensity, 0.0, MAX_POST_FX_BLOOM_INTENSITY);
+        self.radius_px = finite_clamp(self.radius_px, def.radius_px, MIN_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_BLOOM_RADIUS_PX);
+        for (ch, d) in self.tint_rgb.iter_mut().zip(def.tint_rgb) {
+            *ch = finite_clamp(*ch, d, 0.0, 1.0);
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.threshold).hash(h);
+            canon_bits(self.soft_knee).hash(h);
+            canon_bits(self.intensity).hash(h);
+            canon_bits(self.radius_px).hash(h);
+            for ch in self.tint_rgb {
+                canon_bits(ch).hash(h);
+            }
+        }
+    }
+}
+
+/// Chromatic Aberration post-processing settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraChromaticAberration {
+    pub enabled: bool,
+    pub strength_px: f32,
+    pub radial: bool,
+}
+
+impl Default for CameraChromaticAberration {
+    fn default() -> Self {
+        Self { enabled: false, strength_px: 2.5, radial: true }
+    }
+}
+
+impl CameraChromaticAberration {
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.strength_px = finite_clamp(self.strength_px, def.strength_px, 0.0, MAX_POST_FX_CA_STRENGTH_PX);
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.strength_px).hash(h);
+            self.radial.hash(h);
+        }
+    }
+}
+
+/// Optical Vignette post-processing settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraVignette {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub roundness: f32,
+    pub feather: f32,
+    pub color_rgb: [f32; 3],
+}
+
+impl Default for CameraVignette {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 0.38,
+            roundness: 0.75,
+            feather: 0.55,
+            color_rgb: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl CameraVignette {
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.intensity = finite_clamp(self.intensity, def.intensity, 0.0, 1.0);
+        self.roundness = finite_clamp(self.roundness, def.roundness, 0.0, 1.0);
+        self.feather = finite_clamp(self.feather, def.feather, 0.05, 1.0);
+        for (ch, d) in self.color_rgb.iter_mut().zip(def.color_rgb) {
+            *ch = finite_clamp(*ch, d, 0.0, 1.0);
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.intensity).hash(h);
+            canon_bits(self.roundness).hash(h);
+            canon_bits(self.feather).hash(h);
+            for ch in self.color_rgb {
+                canon_bits(ch).hash(h);
+            }
+        }
+    }
+}
+
+/// Deterministic Film Grain post-processing settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraFilmGrain {
+    pub enabled: bool,
+    pub amount: f32,
+    pub size: f32,
+    pub colored: bool,
+    pub animated: bool,
+    pub seed: u64,
+}
+
+impl Default for CameraFilmGrain {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            amount: 0.12,
+            size: 1.25,
+            colored: false,
+            animated: true,
+            seed: 1,
+        }
+    }
+}
+
+impl CameraFilmGrain {
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.amount = finite_clamp(self.amount, def.amount, 0.0, 1.0);
+        self.size = finite_clamp(self.size, def.size, MIN_POST_FX_GRAIN_SIZE, MAX_POST_FX_GRAIN_SIZE);
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.amount).hash(h);
+            canon_bits(self.size).hash(h);
+            self.colored.hash(h);
+            self.animated.hash(h);
+            self.seed.hash(h);
+        }
+    }
+}
+
+/// Cinema Letterbox bar post-processing settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraLetterbox {
+    pub enabled: bool,
+    pub height_pct: f32,
+    pub opacity: f32,
+    pub color_rgb: [f32; 3],
+}
+
+impl Default for CameraLetterbox {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            height_pct: 12.0,
+            opacity: 1.0,
+            color_rgb: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl CameraLetterbox {
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.height_pct = finite_clamp(self.height_pct, def.height_pct, 0.0, MAX_POST_FX_LETTERBOX_PCT);
+        self.opacity = finite_clamp(self.opacity, def.opacity, 0.0, 1.0);
+        for (ch, d) in self.color_rgb.iter_mut().zip(def.color_rgb) {
+            *ch = finite_clamp(*ch, d, 0.0, 1.0);
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            canon_bits(self.height_pct).hash(h);
+            canon_bits(self.opacity).hash(h);
+            for ch in self.color_rgb {
+                canon_bits(ch).hash(h);
+            }
+        }
+    }
+}
+
+/// Camera-level cinematic Post-FX stack stored per camera track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraPostFx {
+    pub enabled: bool,
+    pub bloom: CameraBloom,
+    pub chromatic_aberration: CameraChromaticAberration,
+    pub vignette: CameraVignette,
+    pub film_grain: CameraFilmGrain,
+    pub letterbox: CameraLetterbox,
+}
+
+impl CameraPostFx {
+    /// True when at least one sub-effect is enabled.
+    pub fn has_any_effect(&self) -> bool {
+        self.bloom.enabled
+            || self.chromatic_aberration.enabled
+            || self.vignette.enabled
+            || self.film_grain.enabled
+            || self.letterbox.enabled
+    }
+
+    /// True when the master switch and at least one sub-effect are enabled.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.has_any_effect()
+    }
+
+    /// Exact default check so default tracks omit `postFx` when serialized to JSON.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Sanitizes all 5 sub-effect structs into safe bounded ranges.
+    pub fn sanitize(&mut self) {
+        self.bloom.sanitize();
+        self.chromatic_aberration.sanitize();
+        self.vignette.sanitize();
+        self.film_grain.sanitize();
+        self.letterbox.sanitize();
+    }
+
+    /// Feeds canonicalized Post-FX settings into a frame content stamp hasher.
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            self.bloom.hash_into(h);
+            self.chromatic_aberration.hash_into(h);
+            self.vignette.hash_into(h);
+            self.film_grain.hash_into(h);
+            self.letterbox.hash_into(h);
+        }
+    }
+}
+
 /// Optional document-level 2D animation camera track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1125,6 +1428,8 @@ pub struct CameraTrack {
     pub motion_blur: CameraMotionBlur,
     #[serde(default, skip_serializing_if = "CameraMultiplane::is_default")]
     pub multiplane: CameraMultiplane,
+    #[serde(default, skip_serializing_if = "CameraPostFx::is_default")]
+    pub post_fx: CameraPostFx,
 }
 
 impl Default for CameraTrack {
@@ -1142,6 +1447,7 @@ impl Default for CameraTrack {
             impact_shakes: Vec::new(),
             motion_blur: CameraMotionBlur::default(),
             multiplane: CameraMultiplane::default(),
+            post_fx: CameraPostFx::default(),
         }
     }
 }
@@ -1174,6 +1480,7 @@ impl CameraTrack {
         self.handheld.sanitize();
         self.motion_blur.sanitize();
         self.multiplane.normalize();
+        self.post_fx.sanitize();
         self.impact_shakes.truncate(MAX_IMPACT_SHAKES);
         for imp in &mut self.impact_shakes {
             imp.sanitize();
@@ -2019,5 +2326,73 @@ mod tests {
         assert!(track.multiplane.remove_depth_key(0));
         assert!(!track.multiplane.remove_depth_key(999));
         assert_eq!(track.multiplane.depth_keys.len(), 1);
+    }
+
+    #[test]
+    fn camera_post_fx_defaults_sanitize_and_serde_skip_when_default() {
+        let default_track = CameraTrack::default();
+        assert!(default_track.post_fx.is_default());
+        assert!(!default_track.post_fx.has_any_effect());
+        assert!(!default_track.post_fx.is_active());
+        let default_json = serde_json::to_string(&default_track).expect("serialize default track");
+        assert!(!default_json.contains("postFx"), "default postFx must be skipped: {default_json}");
+
+        let mut hostile = CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: f32::NAN,
+                soft_knee: 9.0,
+                intensity: -5.0,
+                radius_px: 999.0,
+                tint_rgb: [f32::INFINITY, -1.0, 2.0],
+            },
+            chromatic_aberration: CameraChromaticAberration { enabled: true, strength_px: 500.0, radial: false },
+            vignette: CameraVignette {
+                enabled: true,
+                intensity: f32::NEG_INFINITY,
+                roundness: 4.0,
+                feather: 0.0,
+                color_rgb: [f32::NAN, 0.5, 5.0],
+            },
+            film_grain: CameraFilmGrain {
+                enabled: true,
+                amount: 3.0,
+                size: 0.1,
+                colored: true,
+                animated: false,
+                seed: 77,
+            },
+            letterbox: CameraLetterbox {
+                enabled: true,
+                height_pct: 90.0,
+                opacity: -2.0,
+                color_rgb: [-0.5, f32::NAN, 1.5],
+            },
+        };
+        hostile.sanitize();
+        assert!(hostile.is_active());
+        assert_eq!(hostile.bloom.threshold, CameraBloom::default().threshold);
+        assert_eq!(hostile.bloom.soft_knee, 1.0);
+        assert_eq!(hostile.bloom.intensity, 0.0);
+        assert_eq!(hostile.bloom.radius_px, MAX_POST_FX_BLOOM_RADIUS_PX);
+        assert_eq!(hostile.bloom.tint_rgb, [1.0, 0.0, 1.0]);
+        assert_eq!(hostile.chromatic_aberration.strength_px, MAX_POST_FX_CA_STRENGTH_PX);
+        assert_eq!(hostile.vignette.intensity, CameraVignette::default().intensity);
+        assert_eq!(hostile.vignette.roundness, 1.0);
+        assert_eq!(hostile.vignette.feather, 0.05);
+        assert_eq!(hostile.vignette.color_rgb, [0.0, 0.5, 1.0]);
+        assert_eq!(hostile.film_grain.amount, 1.0);
+        assert_eq!(hostile.film_grain.size, MIN_POST_FX_GRAIN_SIZE);
+        assert_eq!(hostile.letterbox.height_pct, MAX_POST_FX_LETTERBOX_PCT);
+        assert_eq!(hostile.letterbox.opacity, 0.0);
+        assert_eq!(hostile.letterbox.color_rgb, [0.0, 0.0, 1.0]);
+
+        let mut track = CameraTrack { post_fx: hostile, ..CameraTrack::default() };
+        track.normalize();
+        let encoded = serde_json::to_string(&track).expect("serialize postFx track");
+        assert!(encoded.contains("postFx"), "non-default postFx must serialize");
+        let decoded: CameraTrack = serde_json::from_str(&encoded).expect("deserialize postFx track");
+        assert_eq!(decoded, track);
     }
 }
