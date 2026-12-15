@@ -10,11 +10,16 @@ use photocraft_doc::anim_fx::{
     MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES,
     MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
 };
+use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
+use crate::panels::layer_motion_panel::{
+    ChannelKeyState, LayerMotionLivePreview, MayaChannelMenuCtx, MayaChannelMenuOut, channel_field_style, channel_key_state,
+    preview_motion_with_channels, show_maya_channel_context_menu,
+};
 use crate::theme::Tokens;
 
 const PRESETS: [(&str, &str); 6] = [
@@ -149,6 +154,9 @@ struct ActiveLayerFxSnap {
     id: LayerId,
     name: String,
     fx: LayerAnimFx,
+    display_fx: LayerAnimFx,
+    committed_motion: LayerMotion,
+    effective_motion: LayerMotion,
     has_fx: bool,
     locked: bool,
     is_video: bool,
@@ -164,6 +172,7 @@ struct AnimFxSnapshot {
     frame: usize,
     has_timeline: bool,
     scene_duration: usize,
+    auto_key: bool,
 }
 
 #[derive(Default)]
@@ -178,6 +187,8 @@ struct AnimFxCollect {
     set_show_mask_overlay: Option<bool>,
     set_show_canvas_gizmos: Option<bool>,
     set_live_preview: Option<Option<AnimFxLivePreview>>,
+    set_motion_live_preview: Option<Option<LayerMotionLivePreview>>,
+    open_graph: bool,
     commands: Vec<(&'static str, Value)>,
 }
 
@@ -193,6 +204,19 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         let locked = locks.all || locks.pixels;
         let has_fx = layer.anim_fx.is_some();
         let fx = layer.anim_fx.as_deref().cloned().unwrap_or_default();
+        let committed_motion = layer.anim_motion.as_deref().cloned().unwrap_or_default();
+        let motion_preview = app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc.id.0 && p.layer_id == id.0 && p.frame == frame);
+        let effective_motion = motion_preview.map_or_else(|| committed_motion.clone(), |p| p.motion.clone());
+        let display_fx = if effective_motion.enabled && effective_motion.has_fx_keys() {
+            effective_motion.eval_fx_at(&fx, frame)
+        } else {
+            fx.clone()
+        };
         let is_video = layer.video.is_some();
         let video_len = layer.video.as_ref().map_or(0, |v| v.len());
         let frame_override = layer.video.as_ref().and_then(|v| {
@@ -207,6 +231,9 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
             id,
             name: layer.name.clone(),
             fx,
+            display_fx,
+            committed_motion,
+            effective_motion,
             has_fx,
             locked,
             is_video,
@@ -222,6 +249,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         frame,
         has_timeline,
         scene_duration,
+        auto_key: app.ui.timeline.layer_motion_ui.auto_key,
     })
 }
 
@@ -271,6 +299,79 @@ struct DragF32Result {
     committed: Option<f32>,
 }
 
+struct DragF32Cfg<'a> {
+    id: egui::Id,
+    stored: f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &'a str,
+}
+
+fn drag_f32_inner(
+    ui: &mut egui::Ui,
+    cfg: DragF32Cfg<'_>,
+    style: Option<(egui::Color32, Stroke)>,
+) -> (DragF32Result, egui::Response) {
+    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(cfg.id));
+    let baseline = existing.map_or(cfg.stored, |draft| draft.baseline);
+    let mut val = existing.map_or(cfg.stored, |draft| draft.value);
+    let resp = if let Some((fill, stroke)) = style {
+        ui.scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_fill = fill;
+            w.inactive.weak_bg_fill = fill;
+            w.inactive.bg_stroke = stroke;
+            w.hovered.bg_fill = fill;
+            w.hovered.weak_bg_fill = fill;
+            w.hovered.bg_stroke = stroke;
+            w.active.bg_stroke = stroke;
+            ui.add(
+                egui::DragValue::new(&mut val)
+                    .speed(cfg.speed)
+                    .range(cfg.range)
+                    .fixed_decimals(cfg.decimals)
+                    .suffix(cfg.suffix),
+            )
+        })
+        .inner
+    } else {
+        ui.add(
+            egui::DragValue::new(&mut val)
+                .speed(cfg.speed)
+                .range(cfg.range)
+                .fixed_decimals(cfg.decimals)
+                .suffix(cfg.suffix),
+        )
+    };
+    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    let res = if resp.dragged() {
+        if esc {
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+            DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None }
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(cfg.id, DragF32Draft { baseline, value: val }));
+            DragF32Result { value: val, dragging: true, cancelled: false, committed: None }
+        }
+    } else if resp.drag_stopped() || resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
+        DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed }
+    } else if esc && resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+        DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None }
+    } else if resp.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(cfg.id, DragF32Draft { baseline, value: val }));
+        DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+    } else {
+        if !resp.has_focus() {
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+        }
+        DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+    };
+    (res, resp)
+}
+
 fn drag_f32_control(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -280,42 +381,7 @@ fn drag_f32_control(
     decimals: usize,
     suffix: &str,
 ) -> DragF32Result {
-    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(id));
-    let baseline = existing.map_or(stored, |draft| draft.baseline);
-    let mut val = existing.map_or(stored, |draft| draft.value);
-    let resp = ui.add(
-        egui::DragValue::new(&mut val)
-            .speed(speed)
-            .range(range)
-            .fixed_decimals(decimals)
-            .suffix(suffix),
-    );
-    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-    if resp.dragged() {
-        if esc {
-            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-            return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
-        return DragF32Result { value: val, dragging: true, cancelled: false, committed: None };
-    }
-    if resp.drag_stopped() || resp.lost_focus() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
-        return DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
-    }
-    if esc && resp.has_focus() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-        return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
-    }
-    if resp.changed() {
-        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
-        return DragF32Result { value: val, dragging: false, cancelled: false, committed: None };
-    }
-    if !resp.has_focus() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-    }
-    DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+    drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals, suffix }, None).0
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +459,119 @@ fn apply_fx_drag_result(
     } else if let Some(v) = res.committed {
         out.set_live_preview = Some(None);
         out.commands.push(commit_fn(v));
+    }
+}
+
+fn apply_keyable_fx_drag_result(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    ch: AnimChannelId,
+    res: &DragF32Result,
+    out: &mut AnimFxCollect,
+    preview_fn: impl FnOnce(&mut LayerAnimFx, f32),
+    commit_fn: impl FnOnce(f32) -> (&'static str, Value),
+) {
+    let key_state = channel_key_state(&layer.committed_motion, ch, snap.frame as u32);
+    if key_state == ChannelKeyState::Static {
+        apply_fx_drag_result(snap, layer, res, out, preview_fn, commit_fn);
+        return;
+    }
+    if res.dragging {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            layer.id.0,
+            snap.frame,
+            &layer.effective_motion,
+            &[(ch, res.value)],
+            true,
+        )));
+    } else if res.cancelled {
+        out.set_motion_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        if snap.auto_key || key_state == ChannelKeyState::Keyed {
+            out.set_motion_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": layer.id.0, "frame": snap.frame as u32, "channel": ch.id(), "value": v }),
+            ));
+        } else {
+            out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+                snap.doc_id,
+                layer.id.0,
+                snap.frame,
+                &layer.effective_motion,
+                &[(ch, v)],
+                false,
+            )));
+        }
+    }
+}
+
+struct FxControlCtx<'a> {
+    t: &'a Tokens,
+    snap: &'a AnimFxSnapshot,
+    layer: &'a ActiveLayerFxSnap,
+}
+
+struct KeyableFxFieldSpec<'a> {
+    id: egui::Id,
+    ch: AnimChannelId,
+    stored: f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &'a str,
+}
+
+fn keyable_fx_drag_control(
+    ui: &mut egui::Ui,
+    ctx: &FxControlCtx<'_>,
+    spec: KeyableFxFieldSpec<'_>,
+    out: &mut AnimFxCollect,
+    preview_fn: impl FnOnce(&mut LayerAnimFx, f32),
+    commit_fn: impl Fn(f32) -> (&'static str, Value),
+) {
+    let key_state = channel_key_state(&ctx.layer.committed_motion, spec.ch, ctx.snap.frame as u32);
+    let style = channel_field_style(ctx.t, key_state);
+    let (res, resp) = drag_f32_inner(
+        ui,
+        DragF32Cfg {
+            id: spec.id,
+            stored: spec.stored,
+            speed: spec.speed,
+            range: spec.range,
+            decimals: spec.decimals,
+            suffix: spec.suffix,
+        },
+        Some(style),
+    );
+    apply_keyable_fx_drag_result(ctx.snap, ctx.layer, spec.ch, &res, out, preview_fn, &commit_fn);
+    let reset_raw = spec.ch.bounds().0;
+    let menu_ctx = MayaChannelMenuCtx {
+        doc_id: ctx.snap.doc_id,
+        layer_id: ctx.layer.id,
+        frame: ctx.snap.frame,
+        has_timeline: ctx.snap.has_timeline,
+        locked: ctx.layer.locked,
+        auto_key: ctx.snap.auto_key,
+        committed: &ctx.layer.committed_motion,
+        effective: &ctx.layer.effective_motion,
+        ch: spec.ch,
+        current_raw: spec.stored,
+        reset_raw,
+    };
+    let mut menu_out = MayaChannelMenuOut::default();
+    show_maya_channel_context_menu(&resp, &menu_ctx, &mut menu_out);
+    if let Some(prev) = menu_out.set_live_preview {
+        out.set_motion_live_preview = Some(prev);
+    }
+    if menu_out.open_graph {
+        out.open_graph = true;
+    }
+    out.commands.extend(menu_out.commands);
+    if menu_out.reset_static {
+        out.set_live_preview = Some(None);
+        out.commands.push(commit_fn(reset_raw));
     }
 }
 
@@ -625,37 +804,98 @@ fn draw_wave_sliders(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let w = layer.fx.wave;
+    let w = layer.display_fx.wave;
+    let fctx = FxControlCtx { t, snap, layer };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Amplitude")).size(10.5).color(t.text_dim));
-        let amp = drag_f32_control(ui, egui::Id::unique(("afx-wave-amp", lid)), w.amplitude_px, 0.5, 0.0..=MAX_ANIM_FX_AMPLITUDE_PX, 1, " px");
-        apply_fx_drag_result(snap, layer, &amp, out, |fx, v| fx.wave.amplitude_px = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "wave": { "amplitudePx": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wave-amp", lid)),
+                ch: AnimChannelId::FxWaveAmplitude,
+                stored: w.amplitude_px,
+                speed: 0.5,
+                range: 0.0..=MAX_ANIM_FX_AMPLITUDE_PX,
+                decimals: 1,
+                suffix: " px",
+            },
+            out,
+            |fx, v| fx.wave.amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "wave": { "amplitudePx": v } })),
+        );
         ui.label(RichText::new(tl!("Wavelength")).size(10.5).color(t.text_dim));
-        let wl = drag_f32_control(ui, egui::Id::unique(("afx-wave-len", lid)), w.wavelength_px, 2.0, MIN_WAVELENGTH_PX..=MAX_WAVELENGTH_PX, 1, " px");
-        apply_fx_drag_result(snap, layer, &wl, out, |fx, v| fx.wave.wavelength_px = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "wave": { "wavelengthPx": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wave-len", lid)),
+                ch: AnimChannelId::FxWaveWavelength,
+                stored: w.wavelength_px,
+                speed: 2.0,
+                range: MIN_WAVELENGTH_PX..=MAX_WAVELENGTH_PX,
+                decimals: 1,
+                suffix: " px",
+            },
+            out,
+            |fx, v| fx.wave.wavelength_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "wave": { "wavelengthPx": v } })),
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Freq")).size(10.5).color(t.text_dim));
-        let fr = drag_f32_control(ui, egui::Id::unique(("afx-wave-freq", lid)), w.frequency_hz, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
-        apply_fx_drag_result(snap, layer, &fr, out, |fx, v| fx.wave.frequency_hz = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "wave": { "frequencyHz": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wave-freq", lid)),
+                ch: AnimChannelId::FxWaveFrequency,
+                stored: w.frequency_hz,
+                speed: 0.02,
+                range: 0.0..=MAX_ANIM_FX_FREQ_HZ,
+                decimals: 2,
+                suffix: " Hz",
+            },
+            out,
+            |fx, v| fx.wave.frequency_hz = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "wave": { "frequencyHz": v } })),
+        );
         ui.label(RichText::new(tl!("Angle")).size(10.5).color(t.text_dim));
-        let ang = drag_f32_control(ui, egui::Id::unique(("afx-wave-angle", lid)), w.angle_deg, 1.0, 0.0..=360.0, 1, " deg");
-        apply_fx_drag_result(snap, layer, &ang, out, |fx, v| fx.wave.angle_deg = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "wave": { "angleDeg": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wave-angle", lid)),
+                ch: AnimChannelId::FxWaveAngle,
+                stored: w.angle_deg,
+                speed: 1.0,
+                range: 0.0..=360.0,
+                decimals: 1,
+                suffix: " deg",
+            },
+            out,
+            |fx, v| fx.wave.angle_deg = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "wave": { "angleDeg": v } })),
+        );
         ui.label(RichText::new(tl!("Sway Bias")).size(10.5).color(t.text_dim));
-        let bias = drag_f32_control(ui, egui::Id::unique(("afx-wave-bias", lid)), w.sway_bias, 0.02, -1.0..=1.0, 2, "");
-        apply_fx_drag_result(snap, layer, &bias, out, |fx, v| fx.wave.sway_bias = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "wave": { "swayBias": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wave-bias", lid)),
+                ch: AnimChannelId::FxWaveSwayBias,
+                stored: w.sway_bias,
+                speed: 0.02,
+                range: -1.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.wave.sway_bias = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "wave": { "swayBias": v } })),
+        );
     });
 }
 
@@ -720,7 +960,8 @@ fn draw_turbulence_section(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let tu = layer.fx.turbulence;
+    let tu = layer.display_fx.turbulence;
+    let fctx = FxControlCtx { t, snap, layer };
     if section_header_with_reset(ui, t, "wand", "Swirl & Turbulence", "Reset Turbulence", "Reset Turbulence parameters", !layer.locked) {
         out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "turbulence" })));
     }
@@ -732,23 +973,59 @@ fn draw_turbulence_section(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
             ui.label(RichText::new(tl!("Strength")).size(10.5).color(t.text_dim));
-            let st = drag_f32_control(ui, egui::Id::unique(("afx-turb-str", lid)), tu.strength_px, 0.5, 0.0..=MAX_ANIM_FX_AMPLITUDE_PX, 1, " px");
-            apply_fx_drag_result(snap, layer, &st, out, |fx, v| fx.turbulence.strength_px = v, |v| {
-                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "strengthPx": v } }))
-            });
+            keyable_fx_drag_control(
+                ui,
+                &fctx,
+                KeyableFxFieldSpec {
+                    id: egui::Id::unique(("afx-turb-str", lid)),
+                    ch: AnimChannelId::FxTurbStrength,
+                    stored: tu.strength_px,
+                    speed: 0.5,
+                    range: 0.0..=MAX_ANIM_FX_AMPLITUDE_PX,
+                    decimals: 1,
+                    suffix: " px",
+                },
+                out,
+                |fx, v| fx.turbulence.strength_px = v,
+                |v| ("animation.fx.set", json!({ "layer": lid, "turbulence": { "strengthPx": v } })),
+            );
             ui.label(RichText::new(tl!("Scale")).size(10.5).color(t.text_dim));
-            let sc = drag_f32_control(ui, egui::Id::unique(("afx-turb-scale", lid)), tu.scale_px, 2.0, MIN_WAVELENGTH_PX..=MAX_WAVELENGTH_PX, 1, " px");
-            apply_fx_drag_result(snap, layer, &sc, out, |fx, v| fx.turbulence.scale_px = v, |v| {
-                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "scalePx": v } }))
-            });
+            keyable_fx_drag_control(
+                ui,
+                &fctx,
+                KeyableFxFieldSpec {
+                    id: egui::Id::unique(("afx-turb-scale", lid)),
+                    ch: AnimChannelId::FxTurbScale,
+                    stored: tu.scale_px,
+                    speed: 2.0,
+                    range: MIN_WAVELENGTH_PX..=MAX_WAVELENGTH_PX,
+                    decimals: 1,
+                    suffix: " px",
+                },
+                out,
+                |fx, v| fx.turbulence.scale_px = v,
+                |v| ("animation.fx.set", json!({ "layer": lid, "turbulence": { "scalePx": v } })),
+            );
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
             ui.label(RichText::new(tl!("Speed")).size(10.5).color(t.text_dim));
-            let sp = drag_f32_control(ui, egui::Id::unique(("afx-turb-spd", lid)), tu.speed_hz, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
-            apply_fx_drag_result(snap, layer, &sp, out, |fx, v| fx.turbulence.speed_hz = v, |v| {
-                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "speedHz": v } }))
-            });
+            keyable_fx_drag_control(
+                ui,
+                &fctx,
+                KeyableFxFieldSpec {
+                    id: egui::Id::unique(("afx-turb-spd", lid)),
+                    ch: AnimChannelId::FxTurbSpeed,
+                    stored: tu.speed_hz,
+                    speed: 0.02,
+                    range: 0.0..=MAX_ANIM_FX_FREQ_HZ,
+                    decimals: 2,
+                    suffix: " Hz",
+                },
+                out,
+                |fx, v| fx.turbulence.speed_hz = v,
+                |v| ("animation.fx.set", json!({ "layer": lid, "turbulence": { "speedHz": v } })),
+            );
             ui.label(RichText::new(tl!("Octaves")).size(10.5).color(t.text_dim));
             let oct = drag_u32_control(
                 ui,
@@ -765,10 +1042,22 @@ fn draw_turbulence_section(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
             ui.label(RichText::new(tl!("Swirl")).size(10.5).color(t.text_dim));
-            let sw = drag_f32_control(ui, egui::Id::unique(("afx-turb-swirl", lid)), tu.swirl_amount, 0.02, -1.0..=1.0, 2, "");
-            apply_fx_drag_result(snap, layer, &sw, out, |fx, v| fx.turbulence.swirl_amount = v, |v| {
-                ("animation.fx.set", json!({ "layer": lid, "turbulence": { "swirlAmount": v } }))
-            });
+            keyable_fx_drag_control(
+                ui,
+                &fctx,
+                KeyableFxFieldSpec {
+                    id: egui::Id::unique(("afx-turb-swirl", lid)),
+                    ch: AnimChannelId::FxTurbSwirl,
+                    stored: tu.swirl_amount,
+                    speed: 0.02,
+                    range: -1.0..=1.0,
+                    decimals: 2,
+                    suffix: "",
+                },
+                out,
+                |fx, v| fx.turbulence.swirl_amount = v,
+                |v| ("animation.fx.set", json!({ "layer": lid, "turbulence": { "swirlAmount": v } })),
+            );
             ui.label(RichText::new(tl!("Seed")).size(10.5).color(t.text_dim));
             let sd = drag_u32_control(ui, egui::Id::unique(("afx-turb-seed", lid)), tu.seed, 1.0, 0..=u32::MAX, "");
             apply_fx_u32_drag_result(snap, layer, &sd, out, |fx, v| fx.turbulence.seed = v, |v| {
@@ -940,19 +1229,44 @@ fn draw_light_rays_origin_row(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let lr = layer.fx.light_rays;
+    let lr = layer.display_fx.light_rays;
+    let fctx = FxControlCtx { t, snap, layer };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Source X")).size(10.5).color(t.text_dim));
-        let sx = drag_f32_control(ui, egui::Id::unique(("afx-lr-sx", lid)), lr.source_x, 0.01, -1.0..=2.0, 2, "");
-        apply_fx_drag_result(snap, layer, &sx, out, |fx, v| fx.light_rays.source_x = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-lr-sx", lid)),
+                ch: AnimChannelId::FxLightRaysSourceX,
+                stored: lr.source_x,
+                speed: 0.01,
+                range: -1.0..=2.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.light_rays.source_x = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": v } })),
+        );
         ui.label(RichText::new(tl!("Source Y")).size(10.5).color(t.text_dim));
-        let sy = drag_f32_control(ui, egui::Id::unique(("afx-lr-sy", lid)), lr.source_y, 0.01, -1.0..=2.0, 2, "");
-        apply_fx_drag_result(snap, layer, &sy, out, |fx, v| fx.light_rays.source_y = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceY": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-lr-sy", lid)),
+                ch: AnimChannelId::FxLightRaysSourceY,
+                stored: lr.source_y,
+                speed: 0.01,
+                range: -1.0..=2.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.light_rays.source_y = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceY": v } })),
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
@@ -973,27 +1287,64 @@ fn draw_light_rays_params(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let lr = layer.fx.light_rays;
+    let lr = layer.display_fx.light_rays;
+    let fctx = FxControlCtx { t, snap, layer };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Intensity")).size(10.5).color(t.text_dim));
-        let inten = drag_f32_control(ui, egui::Id::unique(("afx-lr-int", lid)), lr.intensity, 0.02, 0.0..=3.0, 2, "");
-        apply_fx_drag_result(snap, layer, &inten, out, |fx, v| fx.light_rays.intensity = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "intensity": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-lr-int", lid)),
+                ch: AnimChannelId::FxLightRaysIntensity,
+                stored: lr.intensity,
+                speed: 0.02,
+                range: 0.0..=3.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.light_rays.intensity = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lightRays": { "intensity": v } })),
+        );
         ui.label(RichText::new(tl!("Length")).size(10.5).color(t.text_dim));
-        let len = drag_f32_control(ui, egui::Id::unique(("afx-lr-len", lid)), lr.length, 0.02, 0.05..=2.0, 2, "");
-        apply_fx_drag_result(snap, layer, &len, out, |fx, v| fx.light_rays.length = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "length": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-lr-len", lid)),
+                ch: AnimChannelId::FxLightRaysLength,
+                stored: lr.length,
+                speed: 0.02,
+                range: 0.05..=2.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.light_rays.length = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lightRays": { "length": v } })),
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Threshold")).size(10.5).color(t.text_dim));
-        let thr = drag_f32_control(ui, egui::Id::unique(("afx-lr-thr", lid)), lr.threshold, 0.01, 0.0..=1.0, 2, "");
-        apply_fx_drag_result(snap, layer, &thr, out, |fx, v| fx.light_rays.threshold = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "threshold": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-lr-thr", lid)),
+                ch: AnimChannelId::FxLightRaysThreshold,
+                stored: lr.threshold,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.light_rays.threshold = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lightRays": { "threshold": v } })),
+        );
         ui.label(RichText::new(tl!("Samples")).size(10.5).color(t.text_dim));
         let smp = drag_u32_control(
             ui,
@@ -1010,10 +1361,22 @@ fn draw_light_rays_params(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Shimmer")).size(10.5).color(t.text_dim));
-        let sh = drag_f32_control(ui, egui::Id::unique(("afx-lr-sh", lid)), lr.shimmer_amount, 0.01, 0.0..=1.0, 2, "");
-        apply_fx_drag_result(snap, layer, &sh, out, |fx, v| fx.light_rays.shimmer_amount = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "lightRays": { "shimmerAmount": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-lr-sh", lid)),
+                ch: AnimChannelId::FxLightRaysShimmer,
+                stored: lr.shimmer_amount,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.light_rays.shimmer_amount = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lightRays": { "shimmerAmount": v } })),
+        );
         ui.label(RichText::new(tl!("Shimmer Speed")).size(10.5).color(t.text_dim));
         let sp = drag_f32_control(ui, egui::Id::unique(("afx-lr-shspd", lid)), lr.shimmer_speed, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
         apply_fx_drag_result(snap, layer, &sp, out, |fx, v| fx.light_rays.shimmer_speed = v, |v| {
@@ -1063,37 +1426,86 @@ fn draw_water_ripple_params(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let wa = layer.fx.water;
+    let wa = layer.display_fx.water;
+    let fctx = FxControlCtx { t, snap, layer };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Horizon Y")).size(10.5).color(t.text_dim));
-        let hy = drag_f32_control(ui, egui::Id::unique(("afx-wa-hy", lid)), wa.horizon_y, 0.01, 0.0..=1.0, 2, "");
-        apply_fx_drag_result(snap, layer, &hy, out, |fx, v| fx.water.horizon_y = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "water": { "horizonY": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wa-hy", lid)),
+                ch: AnimChannelId::FxWaterHorizonY,
+                stored: wa.horizon_y,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.water.horizon_y = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "water": { "horizonY": v } })),
+        );
         ui.label(RichText::new(tl!("Ripple Amp")).size(10.5).color(t.text_dim));
-        let amp = drag_f32_control(ui, egui::Id::unique(("afx-wa-amp", lid)), wa.wave_amplitude_px, 0.5, 0.0..=MAX_WATER_AMP_PX, 1, " px");
-        apply_fx_drag_result(snap, layer, &amp, out, |fx, v| fx.water.wave_amplitude_px = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "water": { "waveAmplitudePx": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wa-amp", lid)),
+                ch: AnimChannelId::FxWaterAmplitude,
+                stored: wa.wave_amplitude_px,
+                speed: 0.5,
+                range: 0.0..=MAX_WATER_AMP_PX,
+                decimals: 1,
+                suffix: " px",
+            },
+            out,
+            |fx, v| fx.water.wave_amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "water": { "waveAmplitudePx": v } })),
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Ripple Freq")).size(10.5).color(t.text_dim));
-        let fr = drag_f32_control(ui, egui::Id::unique(("afx-wa-freq", lid)), wa.wave_frequency, 0.5, 1.0..=80.0, 1, "");
-        apply_fx_drag_result(snap, layer, &fr, out, |fx, v| fx.water.wave_frequency = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "water": { "waveFrequency": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wa-freq", lid)),
+                ch: AnimChannelId::FxWaterFrequency,
+                stored: wa.wave_frequency,
+                speed: 0.5,
+                range: 1.0..=80.0,
+                decimals: 1,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.water.wave_frequency = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "water": { "waveFrequency": v } })),
+        );
         ui.label(RichText::new(tl!("Perspective")).size(10.5).color(t.text_dim));
         let per = drag_f32_control(ui, egui::Id::unique(("afx-wa-persp", lid)), wa.perspective_scale, 0.05, 0.0..=4.0, 2, "");
         apply_fx_drag_result(snap, layer, &per, out, |fx, v| fx.water.perspective_scale = v, |v| {
             ("animation.fx.set", json!({ "layer": lid, "water": { "perspectiveScale": v } }))
         });
         ui.label(RichText::new(tl!("Speed")).size(10.5).color(t.text_dim));
-        let sp = drag_f32_control(ui, egui::Id::unique(("afx-wa-spd", lid)), wa.speed_hz, 0.02, 0.0..=MAX_ANIM_FX_FREQ_HZ, 2, " Hz");
-        apply_fx_drag_result(snap, layer, &sp, out, |fx, v| fx.water.speed_hz = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "water": { "speedHz": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wa-spd", lid)),
+                ch: AnimChannelId::FxWaterSpeed,
+                stored: wa.speed_hz,
+                speed: 0.02,
+                range: 0.0..=MAX_ANIM_FX_FREQ_HZ,
+                decimals: 2,
+                suffix: " Hz",
+            },
+            out,
+            |fx, v| fx.water.speed_hz = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "water": { "speedHz": v } })),
+        );
     });
 }
 
@@ -1105,19 +1517,44 @@ fn draw_water_appearance_params(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let wa = layer.fx.water;
+    let wa = layer.display_fx.water;
+    let fctx = FxControlCtx { t, snap, layer };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Shimmer")).size(10.5).color(t.text_dim));
-        let sh = drag_f32_control(ui, egui::Id::unique(("afx-wa-sh", lid)), wa.shimmer_strength, 0.01, 0.0..=1.0, 2, "");
-        apply_fx_drag_result(snap, layer, &sh, out, |fx, v| fx.water.shimmer_strength = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "water": { "shimmerStrength": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wa-sh", lid)),
+                ch: AnimChannelId::FxWaterShimmer,
+                stored: wa.shimmer_strength,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.water.shimmer_strength = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "water": { "shimmerStrength": v } })),
+        );
         ui.label(RichText::new(tl!("Reflection")).size(10.5).color(t.text_dim));
-        let refl = drag_f32_control(ui, egui::Id::unique(("afx-wa-refl", lid)), wa.reflection_opacity, 0.01, 0.0..=1.0, 2, "");
-        apply_fx_drag_result(snap, layer, &refl, out, |fx, v| fx.water.reflection_opacity = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "water": { "reflectionOpacity": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-wa-refl", lid)),
+                ch: AnimChannelId::FxWaterReflectionOpacity,
+                stored: wa.reflection_opacity,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.water.reflection_opacity = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "water": { "reflectionOpacity": v } })),
+        );
         ui.label(RichText::new(tl!("Fade Depth")).size(10.5).color(t.text_dim));
         let fd = drag_f32_control(ui, egui::Id::unique(("afx-wa-fade", lid)), wa.fade_depth, 0.01, 0.0..=1.0, 2, "");
         apply_fx_drag_result(snap, layer, &fd, out, |fx, v| fx.water.fade_depth = v, |v| {
@@ -1169,14 +1606,27 @@ fn draw_timing_loop_row(
     out: &mut AnimFxCollect,
 ) {
     let lid = layer.id.0;
-    let tm = layer.fx.timing;
+    let tm = layer.display_fx.timing;
+    let fctx = FxControlCtx { t, snap, layer };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Speed")).size(10.5).color(t.text_dim));
-        let spd = drag_f32_control(ui, egui::Id::unique(("afx-tm-spd", tab, lid)), tm.speed, 0.02, 0.0..=MAX_ANIM_FX_SPEED, 2, "");
-        apply_fx_drag_result(snap, layer, &spd, out, |fx, v| fx.timing.speed = v, |v| {
-            ("animation.fx.set", json!({ "layer": lid, "timing": { "speed": v } }))
-        });
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-tm-spd", tab, lid)),
+                ch: AnimChannelId::FxTimingSpeed,
+                stored: tm.speed,
+                speed: 0.02,
+                range: 0.0..=MAX_ANIM_FX_SPEED,
+                decimals: 2,
+                suffix: "",
+            },
+            out,
+            |fx, v| fx.timing.speed = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "timing": { "speed": v } })),
+        );
         ui.label(RichText::new(tl!("Phase")).size(10.5).color(t.text_dim));
         let ph = drag_f32_control(
             ui,
@@ -1374,6 +1824,17 @@ fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: 
     if let Some(prev) = collect.set_live_preview {
         app.ui.timeline.anim_fx_live_preview = prev;
         repaint = true;
+    }
+    let has_motion_cmd = collect.commands.iter().any(|(cmd, _)| cmd.starts_with("animation.motion."));
+    if has_motion_cmd && collect.set_motion_live_preview.is_none() {
+        app.ui.timeline.layer_motion_live_preview = None;
+    }
+    if let Some(prev) = collect.set_motion_live_preview {
+        app.ui.timeline.layer_motion_live_preview = prev;
+        repaint = true;
+    }
+    if collect.open_graph {
+        crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
     }
     if repaint {
         ctx.request_repaint();
@@ -2098,5 +2559,104 @@ mod tests {
         app.run("timeline.goToFrame", json!({ "frame": 3 })).expect("seek frame 3");
         assert_quick_click_without_fx(&app);
         assert_quick_click_with_fx(&mut app);
+    }
+
+    #[test]
+    fn anim_fx_snapshot_evaluates_keyed_fx_and_routes_keyed_vs_static_commits() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("animation.fx.set", json!({ "wave": { "enabled": true, "amplitudePx": 10.0, "wavelengthPx": 120.0 } }))
+            .expect("enable wave");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+
+        // Author keyed FxWaveAmplitude at F0 (10.0) and F10 (30.0); FxWaveWavelength stays Static.
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 0, "channel": "fxWaveAmplitude", "value": 10.0 }))
+            .expect("key F0");
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 10, "channel": "fxWaveAmplitude", "value": 30.0 }))
+            .expect("key F10");
+
+        // At F0 -> Keyed; at F5 -> InBetween (display_fx.wave.amplitude_px == 20.0).
+        app.run("timeline.setFrame", json!({ "frame": 0 })).expect("seek F0");
+        let snap0 = build_snapshot(&app).expect("snap F0");
+        let layer0 = snap0.active_layer.as_ref().expect("layer F0");
+        assert_eq!(channel_key_state(&layer0.committed_motion, AnimChannelId::FxWaveAmplitude, 0), ChannelKeyState::Keyed);
+        assert_eq!(channel_key_state(&layer0.committed_motion, AnimChannelId::FxWaveWavelength, 0), ChannelKeyState::Static);
+        assert!((layer0.display_fx.wave.amplitude_px - 10.0).abs() < 1e-4);
+
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+        let snap5 = build_snapshot(&app).expect("snap F5");
+        let layer5 = snap5.active_layer.as_ref().expect("layer F5");
+        assert_eq!(channel_key_state(&layer5.committed_motion, AnimChannelId::FxWaveAmplitude, 5), ChannelKeyState::InBetween);
+        assert!((layer5.display_fx.wave.amplitude_px - 20.0).abs() < 1e-4);
+
+        // Live preview overrides display_fx at F5.
+        app.ui.timeline.layer_motion_live_preview = Some(preview_motion_with_channels(
+            snap5.doc_id,
+            lid.0,
+            5,
+            &layer5.committed_motion,
+            &[(AnimChannelId::FxWaveAmplitude, 26.0)],
+            false,
+        ));
+        let snap5_prev = build_snapshot(&app).expect("snap F5 preview");
+        assert!((snap5_prev.active_layer.as_ref().expect("layer").display_fx.wave.amplitude_px - 26.0).abs() < 1e-4);
+        app.ui.timeline.layer_motion_live_preview = None;
+
+        // Static channel (FxWaveWavelength) routes commit to animation.fx.set.
+        let commit_res = DragF32Result { value: 200.0, dragging: false, cancelled: false, committed: Some(200.0) };
+        let mut out_static = AnimFxCollect::default();
+        apply_keyable_fx_drag_result(
+            &snap5,
+            layer5,
+            AnimChannelId::FxWaveWavelength,
+            &commit_res,
+            &mut out_static,
+            |fx, v| fx.wave.wavelength_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid.0, "wave": { "wavelengthPx": v } })),
+        );
+        assert_eq!(out_static.commands.len(), 1);
+        assert_eq!(out_static.commands[0].0, "animation.fx.set");
+        assert!(out_static.set_motion_live_preview.is_none());
+
+        // Keyed channel at in-between F5 with Auto-Key ON -> commits animation.motion.setKey.
+        let mut out_ak_on = AnimFxCollect::default();
+        let amp_commit = DragF32Result { value: 24.0, dragging: false, cancelled: false, committed: Some(24.0) };
+        apply_keyable_fx_drag_result(
+            &snap5,
+            layer5,
+            AnimChannelId::FxWaveAmplitude,
+            &amp_commit,
+            &mut out_ak_on,
+            |fx, v| fx.wave.amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid.0, "wave": { "amplitudePx": v } })),
+        );
+        assert_eq!(out_ak_on.commands.len(), 1);
+        assert_eq!(out_ak_on.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_ak_on.commands[0].1["channel"], "fxWaveAmplitude");
+        assert_eq!(out_ak_on.commands[0].1["frame"], 5);
+        assert_eq!(out_ak_on.set_motion_live_preview, Some(None));
+
+        // Keyed channel at in-between F5 with Auto-Key OFF -> resting LayerMotionLivePreview { dragging: false }, 0 commands.
+        app.ui.timeline.layer_motion_ui.auto_key = false;
+        let snap5_off = build_snapshot(&app).expect("snap F5 auto_key off");
+        let layer5_off = snap5_off.active_layer.as_ref().expect("layer F5 off");
+        let mut out_ak_off = AnimFxCollect::default();
+        apply_keyable_fx_drag_result(
+            &snap5_off,
+            layer5_off,
+            AnimChannelId::FxWaveAmplitude,
+            &amp_commit,
+            &mut out_ak_off,
+            |fx, v| fx.wave.amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid.0, "wave": { "amplitudePx": v } })),
+        );
+        assert!(out_ak_off.commands.is_empty(), "Auto-Key OFF on in-between frame must not commit setKey");
+        let preview = out_ak_off
+            .set_motion_live_preview
+            .expect("must set live preview")
+            .expect("must be Some(preview)");
+        assert!(!preview.dragging, "resting preview must have dragging == false");
+        assert!((preview.motion.eval_fx_at(&layer5_off.fx, 5).wave.amplitude_px - 24.0).abs() < 1e-4);
     }
 }

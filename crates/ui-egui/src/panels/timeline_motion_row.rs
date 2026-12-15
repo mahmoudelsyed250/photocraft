@@ -424,7 +424,14 @@ fn handle_motion_row_click(
     let max_idx = params.len.saturating_sub(1);
     if let Some(kf) = hit_test_motion_key(all_keys, params.first_vis, params.last_vis, params.origin_x, params.p, pos.x) {
         let mods = ui.input(|i| i.modifiers);
-        if mods.ctrl || mods.command {
+        if mods.shift {
+            let anchor = motion_ui.key_anchor.filter(|(alid, _)| *alid == lid).map_or(kf, |(_, f)| f);
+            let existing = motion_ui.selected_keys.as_ref().filter(|(slid, _)| *slid == lid).map(|(_, s)| s);
+            let additive = mods.ctrl || mods.command;
+            let set = select_motion_key_range(all_keys, anchor, kf, existing, additive);
+            *motion_ui.selected_keys = Some((lid, set));
+            *motion_ui.key_anchor = Some((lid, anchor));
+        } else if mods.ctrl || mods.command {
             let mut set = motion_ui
                 .selected_keys
                 .as_ref()
@@ -436,12 +443,6 @@ fn handle_motion_row_click(
             }
             *motion_ui.selected_keys = (!set.is_empty()).then_some((lid, set));
             *motion_ui.key_anchor = Some((lid, kf));
-        } else if mods.shift {
-            let anchor = motion_ui.key_anchor.filter(|(alid, _)| *alid == lid).map_or(kf, |(_, f)| f);
-            let existing = motion_ui.selected_keys.as_ref().filter(|(slid, _)| *slid == lid).map(|(_, s)| s);
-            let set = select_motion_key_range(all_keys, anchor, kf, existing, false);
-            *motion_ui.selected_keys = Some((lid, set));
-            *motion_ui.key_anchor = Some((lid, anchor));
         } else {
             let mut set = BTreeSet::new();
             set.insert(kf);

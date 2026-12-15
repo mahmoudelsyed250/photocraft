@@ -6588,6 +6588,7 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
             | "animation.motion.deleteKey"
             | "animation.motion.moveKeys"
             | "animation.motion.setInterp"
+            | "animation.motion.editKeys"
             | "animation.motion.setPivot"
             | "animation.motion.setEnabled"
             | "animation.motion.clearTrack"
@@ -7729,6 +7730,8 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
     }
     if app.ui.timeline.layer_motion_live_preview.is_some()
         && !crate::panel_docking::is_visible(app, "window.panel.layerMotion")
+        && !crate::panel_docking::is_visible(app, "window.panel.animFx")
+        && !crate::panel_docking::is_visible(app, "window.panel.multiplane")
         && !app.ui.timeline.layer_motion_ui.edit_on_canvas
         && app.ui.timeline.layer_motion_gizmo_drag.is_none()
     {

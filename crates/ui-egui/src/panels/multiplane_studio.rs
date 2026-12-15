@@ -7,12 +7,17 @@ use photocraft_doc::camera::{
     CameraDepthPose, CameraMultiplane, DEFAULT_FOCAL_LENGTH_MM, DEFAULT_NEAR_CLIP, FULL_FRAME_SENSOR_MM, MAX_DEPTH_Z,
     MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_NEAR_CLIP, MIN_FOCAL_LENGTH_MM, MIN_NEAR_CLIP,
 };
+use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Document, Layer, LayerId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 use crate::canvas::camera_overlay;
+use crate::panels::layer_motion_panel::{
+    ChannelKeyState, LayerMotionLivePreview, MayaChannelMenuCtx, MayaChannelMenuOut, channel_field_style, channel_key_state,
+    preview_motion_with_channels, show_maya_channel_context_menu,
+};
 use crate::theme::Tokens;
 
 const OVERHEAD_MIN_SPAN: f32 = 200.0;
@@ -131,7 +136,11 @@ struct ActiveLayerDepthSnap {
     id: u64,
     name: String,
     z_depth: f32,
+    display_z_depth: f32,
     maintain_size: bool,
+    locked: bool,
+    committed_motion: LayerMotion,
+    effective_motion: LayerMotion,
 }
 
 #[derive(Clone, Debug)]
@@ -139,17 +148,23 @@ struct OverheadLayerEntry {
     id: u64,
     name: String,
     z_depth: f32,
+    display_z_depth: f32,
     maintain_size: bool,
     is_active: bool,
+    locked: bool,
+    committed_motion: LayerMotion,
+    effective_motion: LayerMotion,
 }
 
 struct MultiplaneSnapshot {
+    doc_id: u64,
     cam_id: u64,
     cam_name: String,
     has_camera: bool,
     frame: usize,
     doc_size: photocraft_geom::Size,
     auto_key: bool,
+    layer_auto_key: bool,
     multiplane: CameraMultiplane,
     depth_pose: CameraDepthPose,
     has_depth_keys: bool,
@@ -170,7 +185,9 @@ struct MultiplaneCollect {
     set_highlighted_layer: Option<Option<u64>>,
     set_depth_preview: Option<Option<(u64, usize, CameraDepthPose)>>,
     set_mp_live_preview: Option<Option<camera_overlay::MultiplaneLivePreview>>,
+    set_motion_live_preview: Option<Option<LayerMotionLivePreview>>,
     open_camera_monitor: bool,
+    open_graph: bool,
     enable_pick_focus: bool,
     commands: Vec<(&'static str, Value)>,
 }
@@ -223,9 +240,31 @@ fn commit_depth_slider_value(
     }
 }
 
+fn layer_motion_depth_state(
+    doc: &Document,
+    layer: &Layer,
+    frame: usize,
+    live_preview: Option<&LayerMotionLivePreview>,
+) -> (bool, LayerMotion, LayerMotion, f32) {
+    let locks = doc.effective_locks(layer.id);
+    let locked = locks.all || locks.pixels;
+    let committed_motion = layer.anim_motion.as_deref().cloned().unwrap_or_default();
+    let effective_motion = live_preview
+        .filter(|p| p.doc_id == doc.id.0 && p.layer_id == layer.id.0 && p.frame == frame)
+        .map_or_else(|| committed_motion.clone(), |p| p.motion.clone());
+    let display_z_depth = effective_motion
+        .eval_transform_at(frame, layer.z_depth)
+        .depth_z
+        .unwrap_or(layer.z_depth);
+    (locked, committed_motion, effective_motion, display_z_depth)
+}
+
 fn collect_visible_stage_layers(
+    doc: &Document,
     layers: &[Layer],
     active_id: Option<LayerId>,
+    frame: usize,
+    live_preview: Option<&LayerMotionLivePreview>,
     out: &mut Vec<OverheadLayerEntry>,
     depth: usize,
 ) {
@@ -237,14 +276,20 @@ fn collect_visible_stage_layers(
             continue;
         }
         if let Some(children) = layer.children() {
-            collect_visible_stage_layers(children, active_id, out, depth + 1);
+            collect_visible_stage_layers(doc, children, active_id, frame, live_preview, out, depth + 1);
         } else {
+            let (locked, committed_motion, effective_motion, display_z_depth) =
+                layer_motion_depth_state(doc, layer, frame, live_preview);
             out.push(OverheadLayerEntry {
                 id: layer.id.0,
                 name: layer.name.clone(),
                 z_depth: layer.z_depth,
+                display_z_depth,
                 maintain_size: layer.maintain_size,
                 is_active: active_id == Some(layer.id),
+                locked,
+                committed_motion,
+                effective_motion,
             });
         }
     }
@@ -277,25 +322,44 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
     };
     let has_depth_keys = !multiplane.depth_keys.is_empty();
     let has_depth_key_at_frame = multiplane.depth_keys.iter().any(|k| k.frame == frame);
+    let motion_preview = app.ui.timeline.layer_motion_live_preview.as_ref();
     let active_layer = st.active_layer.and_then(|lid| {
-        st.doc.layer(lid).map(|l| ActiveLayerDepthSnap {
-            id: lid.0,
-            name: l.name.clone(),
-            z_depth: l.z_depth,
-            maintain_size: l.maintain_size,
+        st.doc.layer(lid).map(|l| {
+            let (locked, committed_motion, effective_motion, display_z_depth) =
+                layer_motion_depth_state(&st.doc, l, frame, motion_preview);
+            ActiveLayerDepthSnap {
+                id: lid.0,
+                name: l.name.clone(),
+                z_depth: l.z_depth,
+                display_z_depth,
+                maintain_size: l.maintain_size,
+                locked,
+                committed_motion,
+                effective_motion,
+            }
         })
     });
     let mut visible_layers = Vec::new();
-    collect_visible_stage_layers(&st.doc.layers, st.active_layer, &mut visible_layers, 0);
+    collect_visible_stage_layers(
+        &st.doc,
+        &st.doc.layers,
+        st.active_layer,
+        frame,
+        motion_preview,
+        &mut visible_layers,
+        0,
+    );
     let selected = st.selected_layers();
     let selected_layer_ids = collect_selected_stage_ids(&st.doc, &selected);
     Some(MultiplaneSnapshot {
+        doc_id: st.doc.id.0,
         cam_id,
         cam_name,
         has_camera,
         frame,
         doc_size: st.doc.size,
         auto_key: app.ui.timeline.camera_auto_key,
+        layer_auto_key: app.ui.timeline.layer_motion_ui.auto_key,
         multiplane,
         depth_pose,
         has_depth_keys,
@@ -363,6 +427,83 @@ struct DragF32Result {
     committed: Option<f32>,
 }
 
+struct DragF32Cfg<'a> {
+    id: egui::Id,
+    stored: f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &'a str,
+}
+
+fn drag_f32_inner(
+    ui: &mut egui::Ui,
+    cfg: DragF32Cfg<'_>,
+    style: Option<(Color32, Stroke)>,
+    enabled: bool,
+) -> (DragF32Result, egui::Response) {
+    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(cfg.id));
+    let baseline = existing.map_or(cfg.stored, |draft| draft.baseline);
+    let mut val = existing.map_or(cfg.stored, |draft| draft.value);
+    let resp = ui
+        .add_enabled_ui(enabled, |ui| {
+            if let Some((fill, stroke)) = style {
+                ui.scope(|ui| {
+                    let w = &mut ui.visuals_mut().widgets;
+                    w.inactive.bg_fill = fill;
+                    w.inactive.weak_bg_fill = fill;
+                    w.inactive.bg_stroke = stroke;
+                    w.hovered.bg_fill = fill;
+                    w.hovered.weak_bg_fill = fill;
+                    w.hovered.bg_stroke = stroke;
+                    w.active.bg_stroke = stroke;
+                    ui.add(
+                        egui::DragValue::new(&mut val)
+                            .speed(cfg.speed)
+                            .range(cfg.range)
+                            .fixed_decimals(1)
+                            .suffix(cfg.suffix),
+                    )
+                })
+                .inner
+            } else {
+                ui.add(
+                    egui::DragValue::new(&mut val)
+                        .speed(cfg.speed)
+                        .range(cfg.range)
+                        .fixed_decimals(1)
+                        .suffix(cfg.suffix),
+                )
+            }
+        })
+        .inner;
+    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    let res = if resp.dragged() {
+        if esc {
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+            DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None }
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(cfg.id, DragF32Draft { baseline, value: val }));
+            DragF32Result { value: val, dragging: true, cancelled: false, committed: None }
+        }
+    } else if resp.drag_stopped() || resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
+        DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed }
+    } else if esc && resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+        DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None }
+    } else if resp.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(cfg.id, DragF32Draft { baseline, value: val }));
+        DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+    } else {
+        if !resp.has_focus() && !resp.dragged() {
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(cfg.id));
+        }
+        DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+    };
+    (res, resp)
+}
+
 fn drag_f32_control(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -371,47 +512,155 @@ fn drag_f32_control(
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
 ) -> DragF32Result {
-    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(id));
-    let baseline = existing.map_or(stored, |draft| draft.baseline);
-    let mut val = existing.map_or(stored, |draft| draft.value);
-    let resp = ui.add(
-        egui::DragValue::new(&mut val)
-            .speed(speed)
-            .range(range)
-            .fixed_decimals(1)
-            .suffix(suffix),
-    );
-    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-    if resp.dragged() {
-        if esc {
-            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-            return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
+    drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, suffix }, None, true).0
+}
+
+struct LayerZTarget<'a> {
+    id: u64,
+    z_depth: f32,
+    display_z_depth: f32,
+    locked: bool,
+    committed_motion: &'a LayerMotion,
+    effective_motion: &'a LayerMotion,
+}
+
+fn apply_keyable_layer_z_drag_result(
+    snap: &MultiplaneSnapshot,
+    target: &LayerZTarget<'_>,
+    res: &DragF32Result,
+    out: &mut MultiplaneCollect,
+) {
+    let key_state = channel_key_state(target.committed_motion, AnimChannelId::DepthZ, snap.frame as u32);
+    if key_state == ChannelKeyState::Static {
+        if res.dragging {
+            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+                camera_id: snap.cam_id,
+                multiplane: snap.multiplane.clone(),
+                layer_z_override: Some((target.id, res.value)),
+            }));
+        } else if res.cancelled {
+            out.set_mp_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            out.set_mp_live_preview = Some(None);
+            out.commands.push(("layer.setDepth", json!({ "layer": target.id, "zDepth": v })));
         }
-        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
-        return DragF32Result { value: val, dragging: true, cancelled: false, committed: None };
+        return;
     }
-    if resp.drag_stopped() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
-        return DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
+    if res.dragging {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            target.id,
+            snap.frame,
+            target.effective_motion,
+            &[(AnimChannelId::DepthZ, res.value)],
+            true,
+        )));
+    } else if res.cancelled {
+        out.set_motion_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        if snap.layer_auto_key || key_state == ChannelKeyState::Keyed {
+            out.set_motion_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": target.id, "frame": snap.frame as u32, "channel": AnimChannelId::DepthZ.id(), "value": v }),
+            ));
+        } else {
+            out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+                snap.doc_id,
+                target.id,
+                snap.frame,
+                target.effective_motion,
+                &[(AnimChannelId::DepthZ, v)],
+                false,
+            )));
+        }
     }
-    if resp.lost_focus() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
-        return DragF32Result { value: if esc { baseline } else { val }, dragging: false, cancelled: esc, committed };
+}
+
+fn apply_layer_z_quick_preset(
+    snap: &MultiplaneSnapshot,
+    target: &LayerZTarget<'_>,
+    z_val: f32,
+    out: &mut MultiplaneCollect,
+) {
+    let key_state = channel_key_state(target.committed_motion, AnimChannelId::DepthZ, snap.frame as u32);
+    if key_state == ChannelKeyState::Static {
+        out.set_mp_live_preview = Some(None);
+        out.commands.push(("layer.setDepth", json!({ "layer": target.id, "zDepth": z_val })));
+        return;
     }
-    if esc && resp.has_focus() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
-        return DragF32Result { value: baseline, dragging: false, cancelled: true, committed: None };
+    if target.locked {
+        return;
     }
-    if resp.changed() {
-        ui.ctx().data_mut(|d| d.insert_temp(id, DragF32Draft { baseline, value: val }));
-        return DragF32Result { value: val, dragging: false, cancelled: false, committed: None };
+    if snap.layer_auto_key || key_state == ChannelKeyState::Keyed {
+        out.set_motion_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({ "layer": target.id, "frame": snap.frame as u32, "channel": AnimChannelId::DepthZ.id(), "value": z_val }),
+        ));
+    } else {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            target.id,
+            snap.frame,
+            target.effective_motion,
+            &[(AnimChannelId::DepthZ, z_val)],
+            false,
+        )));
     }
-    if !resp.has_focus() && !resp.dragged() {
-        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(id));
+}
+
+fn keyable_layer_z_drag_control(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &MultiplaneSnapshot,
+    id: egui::Id,
+    target: &LayerZTarget<'_>,
+    out: &mut MultiplaneCollect,
+) {
+    let key_state = channel_key_state(target.committed_motion, AnimChannelId::DepthZ, snap.frame as u32);
+    let style = channel_field_style(t, key_state);
+    let enabled = !(key_state != ChannelKeyState::Static && target.locked);
+    let (res, resp) = drag_f32_inner(
+        ui,
+        DragF32Cfg {
+            id,
+            stored: target.display_z_depth,
+            speed: 4.0,
+            range: -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+            suffix: "",
+        },
+        Some(style),
+        enabled,
+    );
+    apply_keyable_layer_z_drag_result(snap, target, &res, out);
+    let reset_raw = if key_state == ChannelKeyState::Static { 0.0 } else { target.z_depth };
+    let menu_ctx = MayaChannelMenuCtx {
+        doc_id: snap.doc_id,
+        layer_id: LayerId(target.id),
+        frame: snap.frame,
+        has_timeline: true,
+        locked: target.locked,
+        auto_key: snap.layer_auto_key,
+        committed: target.committed_motion,
+        effective: target.effective_motion,
+        ch: AnimChannelId::DepthZ,
+        current_raw: target.display_z_depth,
+        reset_raw,
+    };
+    let mut menu_out = MayaChannelMenuOut::default();
+    show_maya_channel_context_menu(&resp, &menu_ctx, &mut menu_out);
+    if let Some(prev) = menu_out.set_live_preview {
+        out.set_motion_live_preview = Some(prev);
     }
-    DragF32Result { value: val, dragging: false, cancelled: false, committed: None }
+    if menu_out.open_graph {
+        out.open_graph = true;
+    }
+    out.commands.extend(menu_out.commands);
+    if menu_out.reset_static {
+        out.set_mp_live_preview = Some(None);
+        out.commands.push(("layer.setDepth", json!({ "layer": target.id, "zDepth": 0.0_f32 })));
+    }
 }
 
 fn apply_mp_drag_result(
@@ -576,31 +825,20 @@ fn draw_active_layer_depth_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multipl
         ui.label(RichText::new(tl!("Select a layer to edit its Z depth.")).size(10.5).color(t.text_dim));
         return;
     };
+    let target = LayerZTarget {
+        id: layer.id,
+        z_depth: layer.z_depth,
+        display_z_depth: layer.display_z_depth,
+        locked: layer.locked,
+        committed_motion: &layer.committed_motion,
+        effective_motion: &layer.effective_motion,
+    };
     let display_name = sanitize_ascii_truncated(&layer.name, 26);
     ui.label(RichText::new(display_name).size(10.5).color(t.text));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Z Depth")).size(10.5).color(t.text_dim));
-        let lz = drag_f32_control(
-            ui,
-            egui::Id::unique(("mp-layer-z", layer.id)),
-            layer.z_depth,
-            4.0,
-            -MAX_DEPTH_Z..=MAX_DEPTH_Z,
-            "",
-        );
-        if lz.dragging {
-            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
-                camera_id: snap.cam_id,
-                multiplane: snap.multiplane.clone(),
-                layer_z_override: Some((layer.id, lz.value)),
-            }));
-        } else if lz.cancelled {
-            out.set_mp_live_preview = Some(None);
-        } else if let Some(v) = lz.committed {
-            out.set_mp_live_preview = Some(None);
-            out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "zDepth": v })));
-        }
+        keyable_layer_z_drag_control(ui, t, snap, egui::Id::unique(("mp-layer-z", layer.id)), &target, out);
         let mut ms = layer.maintain_size;
         if ui
             .checkbox(&mut ms, RichText::new(tl!("Maintain Size")).size(10.5))
@@ -610,16 +848,18 @@ fn draw_active_layer_depth_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multipl
             out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "maintainSize": ms })));
         }
     });
+    let key_state = channel_key_state(&layer.committed_motion, AnimChannelId::DepthZ, snap.frame as u32);
+    let quick_enabled = !(key_state != ChannelKeyState::Static && layer.locked);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
         for (lbl, z_val) in [("-300 FG", -300.0_f32), ("0 Mid", 0.0_f32), ("+500 BG", 500.0_f32)] {
-            let active = (layer.z_depth - z_val).abs() < 0.5;
+            let active = (layer.display_z_depth - z_val).abs() < 0.5;
             let btn = egui::Button::new(RichText::new(lbl).size(10.0).color(if active { t.accent_text } else { t.text }))
                 .fill(if active { t.accent_soft } else { t.field })
                 .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
                 .corner_radius(CornerRadius::from(t.radius_sm));
-            if ui.add(btn).clicked() {
-                out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "zDepth": z_val })));
+            if ui.add_enabled(quick_enabled, btn).clicked() {
+                apply_layer_z_quick_preset(snap, &target, z_val, out);
             }
         }
     });
@@ -710,11 +950,19 @@ fn draw_stage_layer_row(
     layer: &OverheadLayerEntry,
     out: &mut MultiplaneCollect,
 ) {
+    let target = LayerZTarget {
+        id: layer.id,
+        z_depth: layer.z_depth,
+        display_z_depth: layer.display_z_depth,
+        locked: layer.locked,
+        committed_motion: &layer.committed_motion,
+        effective_motion: &layer.effective_motion,
+    };
     ui.push_id(layer.id, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
             let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 3.5, layer_bar_color(layer.z_depth, t));
+            ui.painter().circle_filled(dot_rect.center(), 3.5, layer_bar_color(layer.display_z_depth, t));
 
             let name = sanitize_ascii_truncated(&layer.name, 14);
             let lbl = RichText::new(name).size(10.5).color(if layer.is_active { t.accent_text } else { t.text });
@@ -722,26 +970,7 @@ fn draw_stage_layer_row(
                 out.commands.push(("layer.select", json!({ "layer": layer.id, "mode": "replace" })));
             }
 
-            let lz = drag_f32_control(
-                ui,
-                egui::Id::unique(("mp-stage-layer-z", layer.id)),
-                layer.z_depth,
-                4.0,
-                -MAX_DEPTH_Z..=MAX_DEPTH_Z,
-                "",
-            );
-            if lz.dragging {
-                out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
-                    camera_id: snap.cam_id,
-                    multiplane: snap.multiplane.clone(),
-                    layer_z_override: Some((layer.id, lz.value)),
-                }));
-            } else if lz.cancelled {
-                out.set_mp_live_preview = Some(None);
-            } else if let Some(v) = lz.committed {
-                out.set_mp_live_preview = Some(None);
-                out.commands.push(("layer.setDepth", json!({ "layer": layer.id, "zDepth": v })));
-            }
+            keyable_layer_z_drag_control(ui, t, snap, egui::Id::unique(("mp-stage-layer-z", layer.id)), &target, out);
 
             let mut ms = layer.maintain_size;
             if ui
@@ -1440,11 +1669,22 @@ fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collec
         app.ui.timeline.multiplane_live_preview = mp_prev;
         ctx.request_repaint();
     }
+    let has_motion_cmd = collect.commands.iter().any(|(cmd, _)| cmd.starts_with("animation.motion."));
+    if has_motion_cmd && collect.set_motion_live_preview.is_none() {
+        app.ui.timeline.layer_motion_live_preview = None;
+    }
+    if let Some(prev) = collect.set_motion_live_preview {
+        app.ui.timeline.layer_motion_live_preview = prev;
+        ctx.request_repaint();
+    }
     if collect.enable_pick_focus {
         app.ui.timeline.camera_monitor_ui.pick_focus_active = true;
     }
     if collect.open_camera_monitor {
         crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraMonitor", true);
+    }
+    if collect.open_graph {
+        crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
     }
     for (cmd, params) in collect.commands {
         if let Err(err) = app.run(cmd, params) {
@@ -1575,12 +1815,14 @@ mod tests {
 
     fn test_snapshot(auto_key: bool, has_depth_keys: bool, has_depth_key_at_frame: bool) -> MultiplaneSnapshot {
         MultiplaneSnapshot {
+            doc_id: 1,
             cam_id: 7,
             cam_name: "Camera 1".to_owned(),
             has_camera: true,
             frame: 12,
             doc_size: photocraft_geom::Size { width: 1920, height: 1080 },
             auto_key,
+            layer_auto_key: auto_key,
             multiplane: CameraMultiplane { enabled: true, ..Default::default() },
             depth_pose: CameraDepthPose { cam_z: 100.0, focus_z: 200.0 },
             has_depth_keys,
@@ -1664,5 +1906,109 @@ mod tests {
         let recovered_lens_z = overhead_y_to_z(y_lens, range, plot);
         let recovered_cam_z = photocraft_doc::camera::clamp_depth_z((recovered_lens_z + ref_d).round());
         assert!((recovered_cam_z - cam_z).abs() < 1e-3, "expected {cam_z}, got {recovered_cam_z}");
+    }
+
+    #[test]
+    fn multiplane_layer_z_evaluates_keyed_depth_and_routes_keyed_vs_static_commits() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 128, "height": 128 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+        app.run("layer.setDepth", json!({ "layer": lid.0, "zDepth": 100.0 })).expect("static depth");
+
+        // Static DepthZ -> routes drag commit to layer.setDepth.
+        let snap_static = build_snapshot(&app).expect("static snap");
+        let layer_static = snap_static.active_layer.as_ref().expect("active layer");
+        assert!((layer_static.display_z_depth - 100.0).abs() < 1e-4);
+        assert_eq!(
+            channel_key_state(&layer_static.committed_motion, AnimChannelId::DepthZ, 0),
+            ChannelKeyState::Static
+        );
+        let static_target = LayerZTarget {
+            id: layer_static.id,
+            z_depth: layer_static.z_depth,
+            display_z_depth: layer_static.display_z_depth,
+            locked: layer_static.locked,
+            committed_motion: &layer_static.committed_motion,
+            effective_motion: &layer_static.effective_motion,
+        };
+        let mut out_static = MultiplaneCollect::default();
+        let drag_commit = DragF32Result { value: 250.0, dragging: false, cancelled: false, committed: Some(250.0) };
+        apply_keyable_layer_z_drag_result(&snap_static, &static_target, &drag_commit, &mut out_static);
+        assert_eq!(out_static.commands.len(), 1);
+        assert_eq!(out_static.commands[0].0, "layer.setDepth");
+        assert!(out_static.set_motion_live_preview.is_none());
+
+        // Key DepthZ at F0 (-200.0) and F10 (+200.0), seek to F5 -> display_z_depth == 0.0 (InBetween).
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 0, "channel": "depthZ", "value": -200.0 }))
+            .expect("key F0");
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 10, "channel": "depthZ", "value": 200.0 }))
+            .expect("key F10");
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+
+        let snap5 = build_snapshot(&app).expect("snap F5");
+        let layer5 = snap5.active_layer.as_ref().expect("layer F5");
+        assert!((layer5.display_z_depth - 0.0).abs() < 1e-4);
+        assert_eq!(channel_key_state(&layer5.committed_motion, AnimChannelId::DepthZ, 5), ChannelKeyState::InBetween);
+        let target5 = LayerZTarget {
+            id: layer5.id,
+            z_depth: layer5.z_depth,
+            display_z_depth: layer5.display_z_depth,
+            locked: layer5.locked,
+            committed_motion: &layer5.committed_motion,
+            effective_motion: &layer5.effective_motion,
+        };
+
+        // Auto-Key ON on in-between frame -> commits animation.motion.setKey (depthZ).
+        let mut out_ak_on = MultiplaneCollect::default();
+        apply_keyable_layer_z_drag_result(&snap5, &target5, &drag_commit, &mut out_ak_on);
+        assert_eq!(out_ak_on.commands.len(), 1);
+        assert_eq!(out_ak_on.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_ak_on.commands[0].1["channel"], "depthZ");
+        assert_eq!(out_ak_on.commands[0].1["frame"], 5);
+        assert_eq!(out_ak_on.set_motion_live_preview, Some(None));
+
+        // Auto-Key OFF on in-between frame -> resting LayerMotionLivePreview { dragging: false }, 0 commands.
+        app.ui.timeline.layer_motion_ui.auto_key = false;
+        let snap5_off = build_snapshot(&app).expect("snap F5 off");
+        let layer5_off = snap5_off.active_layer.as_ref().expect("layer F5 off");
+        let target5_off = LayerZTarget {
+            id: layer5_off.id,
+            z_depth: layer5_off.z_depth,
+            display_z_depth: layer5_off.display_z_depth,
+            locked: layer5_off.locked,
+            committed_motion: &layer5_off.committed_motion,
+            effective_motion: &layer5_off.effective_motion,
+        };
+        let mut out_ak_off = MultiplaneCollect::default();
+        apply_keyable_layer_z_drag_result(&snap5_off, &target5_off, &drag_commit, &mut out_ak_off);
+        assert!(out_ak_off.commands.is_empty());
+        let prev = out_ak_off
+            .set_motion_live_preview
+            .expect("must set preview")
+            .expect("must be Some(preview)");
+        assert!(!prev.dragging);
+        assert_eq!(prev.motion.eval_transform_at(5, 100.0).depth_z, Some(250.0));
+
+        // Auto-Key OFF on keyed frame F0 -> still commits animation.motion.setKey (depthZ).
+        app.run("timeline.setFrame", json!({ "frame": 0 })).expect("seek F0");
+        let snap0_off = build_snapshot(&app).expect("snap F0 off");
+        let layer0_off = snap0_off.active_layer.as_ref().expect("layer F0 off");
+        assert!((layer0_off.display_z_depth - (-200.0)).abs() < 1e-4);
+        assert_eq!(channel_key_state(&layer0_off.committed_motion, AnimChannelId::DepthZ, 0), ChannelKeyState::Keyed);
+        let target0_off = LayerZTarget {
+            id: layer0_off.id,
+            z_depth: layer0_off.z_depth,
+            display_z_depth: layer0_off.display_z_depth,
+            locked: layer0_off.locked,
+            committed_motion: &layer0_off.committed_motion,
+            effective_motion: &layer0_off.effective_motion,
+        };
+        let mut out_keyed = MultiplaneCollect::default();
+        apply_layer_z_quick_preset(&snap0_off, &target0_off, -300.0, &mut out_keyed);
+        assert_eq!(out_keyed.commands.len(), 1);
+        assert_eq!(out_keyed.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_keyed.commands[0].1["channel"], "depthZ");
+        assert_eq!(out_keyed.commands[0].1["value"], -300.0);
     }
 }

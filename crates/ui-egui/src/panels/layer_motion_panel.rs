@@ -237,18 +237,26 @@ pub(crate) fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
     cut
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChannelKeyState {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelKeyState {
     Static,
     InBetween,
     Keyed,
 }
 
-fn channel_key_state(motion: &LayerMotion, ch: AnimChannelId, frame: u32) -> ChannelKeyState {
+pub(crate) fn channel_key_state(motion: &LayerMotion, ch: AnimChannelId, frame: u32) -> ChannelKeyState {
     match motion.track(ch) {
         Some(track) if track.key_at(frame).is_some() => ChannelKeyState::Keyed,
         Some(track) if !track.is_empty() => ChannelKeyState::InBetween,
         _ => ChannelKeyState::Static,
+    }
+}
+
+pub(crate) fn channel_field_style(t: &Tokens, state: ChannelKeyState) -> (egui::Color32, Stroke) {
+    match state {
+        ChannelKeyState::Keyed => (t.field, Stroke::new(1.0, t.warning)),
+        ChannelKeyState::InBetween => (t.accent_soft, Stroke::new(1.0, t.accent_border)),
+        ChannelKeyState::Static => (t.field, Stroke::new(1.0, t.field_border)),
     }
 }
 
@@ -288,11 +296,7 @@ fn drag_f32_control(ui: &mut egui::Ui, t: &Tokens, spec: DragFieldSpec<'_>) -> D
     let other_baseline = existing.map_or(spec.other_stored, |draft| draft.other_baseline);
     let mut val = existing.map_or(spec.stored, |draft| draft.value);
 
-    let (fill, stroke) = match spec.state {
-        ChannelKeyState::Keyed => (t.field, Stroke::new(1.0, t.warning)),
-        ChannelKeyState::InBetween => (t.accent_soft, Stroke::new(1.0, t.accent_border)),
-        ChannelKeyState::Static => (t.field, Stroke::new(1.0, t.field_border)),
-    };
+    let (fill, stroke) = channel_field_style(t, spec.state);
     let resp = ui
         .add_enabled_ui(spec.enabled, |ui| {
             ui.scope(|ui| {
@@ -602,37 +606,207 @@ fn render_key_stepper_bar(
     });
 }
 
+pub(crate) fn preview_motion_with_channels(
+    doc_id: u64,
+    layer_id: u64,
+    frame: usize,
+    base: &LayerMotion,
+    entries: &[(AnimChannelId, f32)],
+    dragging: bool,
+) -> LayerMotionLivePreview {
+    let mut motion = base.clone();
+    let f = frame as u32;
+    for &(ch, value) in entries {
+        let existing = motion.track(ch).and_then(|tr| tr.key_at(f)).copied();
+        let (interp, breakdown) = existing.map_or((CameraInterp::Linear, false), |k| (k.interp, k.breakdown));
+        motion.set_key(ch, ScalarKey { frame: f, value, interp, breakdown });
+    }
+    motion.sanitize();
+    LayerMotionLivePreview {
+        doc_id,
+        layer_id,
+        frame,
+        motion,
+        dragging,
+    }
+}
+
 fn preview_with_channel(
     snap: &LayerMotionSnapshot,
     layer: &ActiveLayerMotionSnap,
     entries: &[(AnimChannelId, f32)],
     dragging: bool,
 ) -> LayerMotionLivePreview {
-    let mut motion = layer.effective.clone();
-    let frame = snap.frame as u32;
-    for &(ch, value) in entries {
-        let interp = motion
-            .track(ch)
-            .and_then(|tr| tr.key_at(frame))
-            .map_or(CameraInterp::Linear, |k| k.interp);
-        motion.set_key(
-            ch,
-            ScalarKey {
-                frame,
-                value,
-                interp,
-                breakdown: false,
-            },
-        );
+    preview_motion_with_channels(snap.doc_id, layer.id.0, snap.frame, &layer.effective, entries, dragging)
+}
+
+pub(crate) struct MayaChannelMenuCtx<'a> {
+    pub doc_id: u64,
+    pub layer_id: LayerId,
+    pub frame: usize,
+    pub has_timeline: bool,
+    pub locked: bool,
+    pub auto_key: bool,
+    pub committed: &'a LayerMotion,
+    pub effective: &'a LayerMotion,
+    pub ch: AnimChannelId,
+    pub current_raw: f32,
+    pub reset_raw: f32,
+}
+
+#[derive(Default)]
+pub(crate) struct MayaChannelMenuOut {
+    pub set_live_preview: Option<Option<LayerMotionLivePreview>>,
+    pub open_graph: bool,
+    pub reset_static: bool,
+    pub commands: Vec<(&'static str, Value)>,
+}
+
+fn maya_menu_key_items(
+    ui: &mut egui::Ui,
+    ctx: &MayaChannelMenuCtx<'_>,
+    existing_key: Option<ScalarKey>,
+    out: &mut MayaChannelMenuOut,
+) {
+    let frame = ctx.frame as u32;
+    let ch = ctx.ch;
+    let can_edit = !ctx.locked;
+    if ui.add_enabled(can_edit, egui::Button::new(tl!("Set Key"))).clicked() {
+        out.set_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({ "layer": ctx.layer_id.0, "frame": frame, "channel": ch.id(), "value": ctx.current_raw }),
+        ));
+        ui.close();
     }
-    motion.sanitize();
-    LayerMotionLivePreview {
-        doc_id: snap.doc_id,
-        layer_id: layer.id.0,
-        frame: snap.frame,
-        motion,
-        dragging,
+    let Some(key) = existing_key else {
+        return;
+    };
+    if ui.add_enabled(can_edit, egui::Button::new(tl!("Delete Key"))).clicked() {
+        out.set_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.deleteKey",
+            json!({ "layer": ctx.layer_id.0, "frame": frame, "channel": ch.id() }),
+        ));
+        ui.close();
     }
+    ui.add_enabled_ui(can_edit, |ui| {
+        ui.menu_button(tl!("Interpolation"), |ui| {
+            for &(mode, label, mode_id) in &INTERP_CHOICES {
+                if ui.selectable_label(key.interp == mode, tl!(label)).clicked() {
+                    out.set_live_preview = Some(None);
+                    out.commands.push((
+                        "animation.motion.setInterp",
+                        json!({ "layer": ctx.layer_id.0, "frame": frame, "channel": ch.id(), "interp": mode_id }),
+                    ));
+                    ui.close();
+                }
+            }
+        });
+    });
+    let bd_label = if key.breakdown { tl!("Unmark Breakdown") } else { tl!("Toggle Breakdown") };
+    if ui.add_enabled(can_edit, egui::Button::new(bd_label)).clicked() {
+        out.set_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setInterp",
+            json!({ "layer": ctx.layer_id.0, "frame": frame, "channel": ch.id(), "breakdown": !key.breakdown }),
+        ));
+        ui.close();
+    }
+}
+
+fn maya_menu_nav_and_track_items(
+    ui: &mut egui::Ui,
+    ctx: &MayaChannelMenuCtx<'_>,
+    has_keys: bool,
+    prev_f: Option<u32>,
+    next_f: Option<u32>,
+    out: &mut MayaChannelMenuOut,
+) {
+    let can_edit = !ctx.locked;
+    if ctx.has_timeline && (prev_f.is_some() || next_f.is_some()) {
+        ui.separator();
+        if let Some(pf) = prev_f
+            && ui.button(tl!("Prev Key")).clicked()
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push(("timeline.setFrame", json!({ "frame": pf })));
+            ui.close();
+        }
+        if let Some(nf) = next_f
+            && ui.button(tl!("Next Key")).clicked()
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push(("timeline.setFrame", json!({ "frame": nf })));
+            ui.close();
+        }
+    }
+    if has_keys {
+        ui.separator();
+        if ui.add_enabled(can_edit, egui::Button::new(tl!("Clear Channel"))).clicked() {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.clearTrack",
+                json!({ "layer": ctx.layer_id.0, "channel": ctx.ch.id() }),
+            ));
+            ui.close();
+        }
+        if ui.button(tl!("Open in Graph Editor")).clicked() {
+            out.open_graph = true;
+            ui.close();
+        }
+    }
+}
+
+fn maya_menu_reset_item(
+    ui: &mut egui::Ui,
+    ctx: &MayaChannelMenuCtx<'_>,
+    key_state: ChannelKeyState,
+    existing_key: Option<ScalarKey>,
+    out: &mut MayaChannelMenuOut,
+) {
+    ui.separator();
+    if ui.add_enabled(!ctx.locked, egui::Button::new(tl!("Reset Value"))).clicked() {
+        if key_state == ChannelKeyState::Static {
+            out.reset_static = true;
+        } else if ctx.auto_key || existing_key.is_some() {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": ctx.layer_id.0, "frame": ctx.frame as u32, "channel": ctx.ch.id(), "value": ctx.reset_raw }),
+            ));
+        } else {
+            out.set_live_preview = Some(Some(preview_motion_with_channels(
+                ctx.doc_id,
+                ctx.layer_id.0,
+                ctx.frame,
+                ctx.effective,
+                &[(ctx.ch, ctx.reset_raw)],
+                false,
+            )));
+        }
+        ui.close();
+    }
+}
+
+pub(crate) fn show_maya_channel_context_menu(
+    resp: &egui::Response,
+    ctx: &MayaChannelMenuCtx<'_>,
+    out: &mut MayaChannelMenuOut,
+) {
+    let frame = ctx.frame as u32;
+    let track = ctx.committed.track(ctx.ch);
+    let existing_key = track.and_then(|tr| tr.key_at(frame)).copied();
+    let has_keys = track.is_some_and(|tr| !tr.is_empty());
+    let key_state = channel_key_state(ctx.committed, ctx.ch, frame);
+    let prev_f = track.and_then(|tr| tr.prev_key_frame(frame));
+    let next_f = track.and_then(|tr| tr.next_key_frame(frame));
+
+    resp.context_menu(|ui| {
+        maya_menu_key_items(ui, ctx, existing_key, out);
+        maya_menu_nav_and_track_items(ui, ctx, has_keys, prev_f, next_f, out);
+        maya_menu_reset_item(ui, ctx, key_state, existing_key, out);
+    });
 }
 
 struct ChannelMenuSpec {
@@ -649,95 +823,39 @@ fn render_channel_context_menu(
     spec: ChannelMenuSpec,
     out: &mut LayerMotionCollect,
 ) {
-    let ch = spec.ch;
-    let current_raw = spec.current_raw;
-    let reset_raw = spec.reset_raw;
-    let auto_key = spec.auto_key;
-    let frame = snap.frame as u32;
-    let track = layer.committed.track(ch);
-    let existing_key = track.and_then(|tr| tr.key_at(frame)).copied();
-    let has_keys = track.is_some_and(|tr| !tr.is_empty());
-    let prev_f = track.and_then(|tr| tr.prev_key_frame(frame));
-    let next_f = track.and_then(|tr| tr.next_key_frame(frame));
-    let can_edit = !layer.locked;
-
-    resp.context_menu(|ui| {
-        if ui.add_enabled(can_edit, egui::Button::new(tl!("Set Key"))).clicked() {
+    let ctx = MayaChannelMenuCtx {
+        doc_id: snap.doc_id,
+        layer_id: layer.id,
+        frame: snap.frame,
+        has_timeline: snap.has_timeline,
+        locked: layer.locked,
+        auto_key: spec.auto_key,
+        committed: &layer.committed,
+        effective: &layer.effective,
+        ch: spec.ch,
+        current_raw: spec.current_raw,
+        reset_raw: spec.reset_raw,
+    };
+    let mut menu_out = MayaChannelMenuOut::default();
+    show_maya_channel_context_menu(resp, &ctx, &mut menu_out);
+    if let Some(prev) = menu_out.set_live_preview {
+        out.set_live_preview = Some(prev);
+    }
+    if menu_out.open_graph {
+        out.open_graph = true;
+    }
+    out.commands.extend(menu_out.commands);
+    if menu_out.reset_static {
+        if spec.auto_key {
             out.set_live_preview = Some(None);
             out.commands.push((
                 "animation.motion.setKey",
-                json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": current_raw }),
+                json!({ "layer": layer.id.0, "frame": snap.frame as u32, "channel": spec.ch.id(), "value": spec.reset_raw }),
             ));
-            ui.close();
+        } else {
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(spec.ch, spec.reset_raw)], false)));
         }
-        if existing_key.is_some()
-            && ui.add_enabled(can_edit, egui::Button::new(tl!("Delete Key"))).clicked()
-        {
-            out.set_live_preview = Some(None);
-            out.commands.push((
-                "animation.motion.deleteKey",
-                json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id() }),
-            ));
-            ui.close();
-        }
-        if let Some(key) = existing_key {
-            ui.add_enabled_ui(can_edit, |ui| {
-                ui.menu_button(tl!("Interpolation"), |ui| {
-                    for &(mode, label, mode_id) in &INTERP_CHOICES {
-                        if ui.selectable_label(key.interp == mode, tl!(label)).clicked() {
-                            out.set_live_preview = Some(None);
-                            out.commands.push((
-                                "animation.motion.setInterp",
-                                json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "interp": mode_id }),
-                            ));
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        }
-        if snap.has_timeline && (prev_f.is_some() || next_f.is_some()) {
-            ui.separator();
-            if let Some(pf) = prev_f
-                && ui.button(tl!("Prev Key")).clicked()
-            {
-                out.set_live_preview = Some(None);
-                out.commands.push(("timeline.setFrame", json!({ "frame": pf })));
-                ui.close();
-            }
-            if let Some(nf) = next_f
-                && ui.button(tl!("Next Key")).clicked()
-            {
-                out.set_live_preview = Some(None);
-                out.commands.push(("timeline.setFrame", json!({ "frame": nf })));
-                ui.close();
-            }
-        }
-        if has_keys {
-            ui.separator();
-            if ui.add_enabled(can_edit, egui::Button::new(tl!("Clear Channel"))).clicked() {
-                out.set_live_preview = Some(None);
-                out.commands.push((
-                    "animation.motion.clearTrack",
-                    json!({ "layer": layer.id.0, "channel": ch.id() }),
-                ));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui.add_enabled(can_edit, egui::Button::new(tl!("Reset Value"))).clicked() {
-            if auto_key || existing_key.is_some() {
-                out.set_live_preview = Some(None);
-                out.commands.push((
-                    "animation.motion.setKey",
-                    json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": reset_raw }),
-                ));
-            } else {
-                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, reset_raw)], false)));
-            }
-            ui.close();
-        }
-    });
+    }
 }
 
 fn render_diamond_key_button(

@@ -2,7 +2,7 @@
 //! [`LayerMotion`] scalar tracks and transform pivot with atomic 1-Undo history and strict
 //! hostile-input validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use photocraft_doc::camera::{CameraInterp, MAX_BEZIER_Y};
 use photocraft_doc::motion::{AnimChannelId, LayerMotion, LayerTransformPose, MAX_MOTION_CHANNELS, MAX_MOTION_OFFSET_PX, MAX_SCALAR_KEYS, ScalarKey};
@@ -574,6 +574,166 @@ fn motion_set_interp(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+// ---------- command 4b: animation.motion.editKeys ----------
+
+#[derive(Clone, Copy, Debug)]
+struct MotionKeyEdit {
+    orig_frame: u32,
+    new_frame: u32,
+    value: Option<f32>,
+    interp: Option<CameraInterp>,
+    breakdown: Option<bool>,
+}
+
+fn parse_motion_key_edit(cmd: &str, ch: AnimChannelId, item: &Value) -> Result<MotionKeyEdit> {
+    let obj = item.as_object().ok_or_else(|| bad(cmd, "`edits[]` entries must be JSON objects"))?;
+    let orig_v = obj.get("origFrame").ok_or_else(|| bad(cmd, "missing `edits[].origFrame`"))?;
+    let orig_frame = parse_u32_frame(cmd, orig_v, "edits[].origFrame")?;
+    let new_v = obj.get("newFrame").ok_or_else(|| bad(cmd, "missing `edits[].newFrame`"))?;
+    let new_frame = parse_u32_frame(cmd, new_v, "edits[].newFrame")?;
+    let value = match obj.get("value") {
+        None => None,
+        Some(v) => Some(parse_channel_value(cmd, ch, v)?),
+    };
+    let interp = opt_interp(cmd, obj)?;
+    let breakdown = opt_bool(cmd, obj, "breakdown")?;
+    Ok(MotionKeyEdit { orig_frame, new_frame, value, interp, breakdown })
+}
+
+fn parse_edit_keys_params(cmd: &str, obj: &Map<String, Value>) -> Result<(AnimChannelId, Vec<MotionKeyEdit>, bool)> {
+    let ch_v = obj.get("channel").ok_or_else(|| bad(cmd, "missing `channel`"))?;
+    let ch_s = ch_v.as_str().ok_or_else(|| bad(cmd, format!("`channel` must be a string, got {ch_v}")))?;
+    let ch = parse_channel_id(cmd, ch_s)?;
+
+    let arr = obj
+        .get("edits")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= MAX_FRAME_LIST)
+        .ok_or_else(|| bad(cmd, format!("`edits` must be a non-empty array of at most {MAX_FRAME_LIST} edit objects")))?;
+
+    let mut seen_orig = BTreeSet::new();
+    let mut edits = Vec::with_capacity(arr.len());
+    for item in arr {
+        let edit = parse_motion_key_edit(cmd, ch, item)?;
+        if !seen_orig.insert(edit.orig_frame) {
+            return Err(bad(cmd, format!("duplicate `origFrame` {} in `edits`", edit.orig_frame)));
+        }
+        edits.push(edit);
+    }
+
+    let slide_breakdowns = opt_bool(cmd, obj, "slideBreakdowns")?.unwrap_or(false);
+    Ok((ch, edits, slide_breakdowns))
+}
+
+fn slide_breakdown_frame(orig_keys: &[ScalarKey], idx: usize, moved_frames: &BTreeMap<u32, u32>) -> Option<u32> {
+    let bd = orig_keys.get(idx)?;
+    let prev = orig_keys.get(..idx)?.iter().rfind(|k| !k.breakdown)?;
+    let next = orig_keys.get(idx + 1..)?.iter().find(|k| !k.breakdown)?;
+    let prev_new = moved_frames.get(&prev.frame).copied().unwrap_or(prev.frame);
+    let next_new = moved_frames.get(&next.frame).copied().unwrap_or(next.frame);
+    if prev_new == prev.frame && next_new == next.frame {
+        return None;
+    }
+    let span = f64::from(next.frame) - f64::from(prev.frame);
+    if span <= 0.0 {
+        return None;
+    }
+    let ratio = (f64::from(bd.frame) - f64::from(prev.frame)) / span;
+    let slid = (f64::from(prev_new) + ratio * (f64::from(next_new) - f64::from(prev_new)))
+        .round()
+        .clamp(0.0, f64::from(MAX_FRAME_U32)) as u32;
+    (slid != bd.frame).then_some(slid)
+}
+
+fn apply_edit_keys(motion: &mut LayerMotion, ch: AnimChannelId, edits: &[MotionKeyEdit], slide_breakdowns: bool) -> usize {
+    let Some(track) = motion.tracks.get_mut(&ch) else {
+        return 0;
+    };
+    let orig_keys = track.keys.clone();
+    let edit_map: BTreeMap<u32, MotionKeyEdit> = edits.iter().copied().map(|e| (e.orig_frame, e)).collect();
+
+    let mut moved_frames: BTreeMap<u32, u32> = BTreeMap::new();
+    for k in &orig_keys {
+        if let Some(edit) = edit_map.get(&k.frame)
+            && edit.new_frame != k.frame
+        {
+            moved_frames.insert(k.frame, edit.new_frame);
+        }
+    }
+    let do_slide = slide_breakdowns && !moved_frames.is_empty();
+
+    let mut updated = 0usize;
+    let mut remaining = Vec::with_capacity(orig_keys.len());
+    let mut edited = Vec::with_capacity(edits.len());
+
+    for (idx, &orig) in orig_keys.iter().enumerate() {
+        if let Some(edit) = edit_map.get(&orig.frame) {
+            let next = ScalarKey {
+                frame: edit.new_frame,
+                value: edit.value.unwrap_or(orig.value),
+                interp: edit.interp.unwrap_or(orig.interp),
+                breakdown: edit.breakdown.unwrap_or(orig.breakdown),
+            };
+            if next != orig {
+                updated += 1;
+            }
+            edited.push(next);
+        } else {
+            let mut kept = orig;
+            if do_slide
+                && kept.breakdown
+                && let Some(slid) = slide_breakdown_frame(&orig_keys, idx, &moved_frames)
+            {
+                kept.frame = slid;
+                updated += 1;
+            }
+            remaining.push(kept);
+        }
+    }
+
+    let (def, min, max) = ch.bounds();
+    track.keys = remaining;
+    track.keys.extend(edited);
+    track.normalize(def, min, max);
+    motion.tracks.retain(|_, t| !t.is_empty());
+    updated
+}
+
+fn motion_edit_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.editKeys";
+    let obj = object_param(cmd, p)?;
+    let (ch, edits, slide_breakdowns) = parse_edit_keys_params(cmd, obj)?;
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "channel": ch.id(), "updated": 0 }));
+        };
+        let mut preview = before.clone();
+        let updated = apply_edit_keys(&mut preview, ch, &edits, slide_breakdowns);
+        if updated == 0 && &preview == before {
+            return Ok(json!({ "layer": id.0, "channel": ch.id(), "updated": 0 }));
+        }
+    }
+
+    s.edit("Edit Motion Keyframes", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let updated = layer
+            .anim_motion
+            .as_deref_mut()
+            .map_or(0, |m| apply_edit_keys(m, ch, &edits, slide_breakdowns));
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "channel": ch.id(),
+            "updated": updated,
+        }))
+    })
+}
+
 // ---------- command 5: animation.motion.setPivot ----------
 
 fn pivot_json(pivot: Option<[f32; 2]>) -> Value {
@@ -855,6 +1015,16 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r##"{"layer":id?,"frame":u32?,"frames":[u32]?,"channel":str?,"channels":[str]?,"interp":"hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?}"##,
             enabled: has_layer_target,
             run: motion_set_interp,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.editKeys",
+            label: "Edit Motion Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"channel":str,"edits":[{"origFrame":u32,"newFrame":u32,"value":f32?,"interp":"hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?}],"slideBreakdowns":bool=false}"##,
+            enabled: has_layer_target,
+            run: motion_edit_keys,
             journal: true,
         },
         CommandSpec {
@@ -1284,5 +1454,148 @@ mod tests {
 
         // Read-only get still succeeds on locked layers.
         assert!(s.execute("animation.motion.get", json!({ "layer": id.0 })).is_ok());
+    }
+
+    #[test]
+    fn motion_edit_keys_batches_retime_value_bezier_breakdown_slide_atomically() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 60, "fps": 24.0 })).unwrap();
+        let id = active_layer_id(&s);
+
+        // Author keys at F0 (0.0), F10 (50.0, breakdown), F20 (100.0).
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 0, "channel": "posX", "value": 0.0 })).unwrap();
+        s.execute(
+            "animation.motion.setKey",
+            json!({ "layer": id.0, "frame": 10, "channel": "posX", "value": 50.0, "breakdown": true }),
+        )
+        .unwrap();
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 20, "channel": "posX", "value": 100.0 })).unwrap();
+
+        let hist_before = s.active().unwrap().history.entries().len();
+        // Simultaneous retime + value + Bezier tangent + breakdown edit across F0 & F20, with slideBreakdowns: true.
+        // Moving F20 -> F40 while F0 stays at F0 should slide the midpoint breakdown F10 -> F20 proportionally.
+        // Non-existent origFrame 99 must be ignored (no phantom key created).
+        let res = s
+            .execute(
+                "animation.motion.editKeys",
+                json!({
+                    "layer": id.0,
+                    "channel": "posX",
+                    "edits": [
+                        { "origFrame": 0, "newFrame": 0, "value": 10.0, "interp": { "bezier": [0.25, 1.4, 0.75, 0.8] }, "breakdown": false },
+                        { "origFrame": 20, "newFrame": 40, "value": 180.0, "interp": "easeOut" },
+                        { "origFrame": 99, "newFrame": 35, "value": 500.0 }
+                    ],
+                    "slideBreakdowns": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["layer"], id.0);
+        assert_eq!(res["channel"], "posX");
+        assert!(res["updated"].as_u64().unwrap() >= 2);
+        assert_eq!(
+            s.active().unwrap().history.entries().len(),
+            hist_before + 1,
+            "editKeys must create exactly 1 atomic Undo step"
+        );
+
+        let track = s
+            .active()
+            .unwrap()
+            .doc
+            .layer(id)
+            .unwrap()
+            .anim_motion
+            .as_deref()
+            .unwrap()
+            .track(AnimChannelId::PosX)
+            .unwrap()
+            .clone();
+        assert_eq!(track.len(), 3, "non-existent origFrame must not create phantom keys");
+        let k0 = track.key_at(0).copied().unwrap();
+        assert_eq!(k0.value, 10.0);
+        assert_eq!(k0.interp, CameraInterp::Bezier { cp1: [0.25, 1.4], cp2: [0.75, 0.8] });
+        assert!(!k0.breakdown);
+        let k_bd = track.key_at(20).copied().expect("breakdown key should slide proportionally from F10 to F20");
+        assert_eq!(k_bd.value, 50.0);
+        assert!(k_bd.breakdown);
+        assert_eq!(track.key_at(10), None);
+        let k_end = track.key_at(40).copied().unwrap();
+        assert_eq!(k_end.value, 180.0);
+        assert_eq!(k_end.interp, CameraInterp::EaseOut);
+
+        // 0-Undo no-op on identical edit.
+        let rev_before_noop = s.active().unwrap().revision;
+        let hist_before_noop = s.active().unwrap().history.entries().len();
+        let noop = s
+            .execute(
+                "animation.motion.editKeys",
+                json!({
+                    "layer": id.0,
+                    "channel": "posX",
+                    "edits": [
+                        { "origFrame": 40, "newFrame": 40, "value": 180.0, "interp": "easeOut" }
+                    ],
+                    "slideBreakdowns": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(noop["updated"], 0);
+        assert_eq!(s.active().unwrap().revision, rev_before_noop);
+        assert_eq!(s.active().unwrap().history.entries().len(), hist_before_noop);
+
+        // 1 Undo restores F0/F10/F20 atomically.
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let restored = s
+            .active()
+            .unwrap()
+            .doc
+            .layer(id)
+            .unwrap()
+            .anim_motion
+            .as_deref()
+            .unwrap()
+            .track(AnimChannelId::PosX)
+            .unwrap();
+        assert_eq!(restored.key_at(0).map(|k| k.value), Some(0.0));
+        assert_eq!(restored.key_at(10).map(|k| (k.value, k.breakdown)), Some((50.0, true)));
+        assert_eq!(restored.key_at(20).map(|k| k.value), Some(100.0));
+        assert_eq!(restored.key_at(40), None);
+
+        // Hostile inputs must be rejected without bumping revision.
+        let rev_hostile = s.active().unwrap().revision;
+        for params in [
+            json!({ "channel": "posX", "edits": [] }),
+            json!({ "channel": "bogus", "edits": [{ "origFrame": 0, "newFrame": 1 }] }),
+            json!({
+                "channel": "posX",
+                "edits": [
+                    { "origFrame": 0, "newFrame": 2 },
+                    { "origFrame": 0, "newFrame": 3 }
+                ]
+            }),
+            json!({ "channel": "posX", "edits": [{ "origFrame": 0, "newFrame": 1, "value": 250_000.0 }] }),
+            json!({ "channel": "posX", "edits": [{ "origFrame": 0, "newFrame": 1, "interp": { "bezier": [-0.2, 0.0, 0.5, 1.0] } }] }),
+            json!({ "channel": "posX", "edits": [{ "origFrame": 0, "newFrame": MAX_DURATION + 1 }] }),
+            json!({ "channel": "posX", "edits": [{ "origFrame": 0, "newFrame": 1 }], "slideBreakdowns": "yes" }),
+        ] {
+            assert!(
+                s.execute("animation.motion.editKeys", params.clone()).is_err(),
+                "animation.motion.editKeys should reject {params}"
+            );
+        }
+        assert_eq!(s.active().unwrap().revision, rev_hostile);
+
+        // Pixel-locked layer must be rejected.
+        s.execute("layer.setProps", json!({ "layer": id.0, "locks": { "pixels": true } })).unwrap();
+        let rev_locked = s.active().unwrap().revision;
+        assert!(
+            s.execute(
+                "animation.motion.editKeys",
+                json!({ "layer": id.0, "channel": "posX", "edits": [{ "origFrame": 0, "newFrame": 5 }] })
+            )
+            .is_err()
+        );
+        assert_eq!(s.active().unwrap().revision, rev_locked);
     }
 }
