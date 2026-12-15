@@ -2609,6 +2609,8 @@ fn render_stack_cam_graph_body(
         sync_zoom_scroll: &mut sync_zoom_scroll,
         zoom_scroll_changed: &mut graph_nav_changed,
         sync_reenabled: &mut graph_sync_reenabled,
+        layer_auto_key: ctx.app.ui.timeline.layer_motion_ui.auto_key,
+        layer_motion_live_preview: ctx.app.ui.timeline.layer_motion_live_preview.as_ref(),
     };
     crate::panels::timeline_camera_graph::paint_camera_graph_editor(
         ui,

@@ -188,7 +188,7 @@ struct AnimFxCollect {
     set_show_canvas_gizmos: Option<bool>,
     set_live_preview: Option<Option<AnimFxLivePreview>>,
     set_motion_live_preview: Option<Option<LayerMotionLivePreview>>,
-    open_graph: bool,
+    open_graph: Option<(LayerId, AnimChannelId)>,
     commands: Vec<(&'static str, Value)>,
 }
 
@@ -566,7 +566,7 @@ fn keyable_fx_drag_control(
         out.set_motion_live_preview = Some(prev);
     }
     if menu_out.open_graph {
-        out.open_graph = true;
+        out.open_graph = Some((ctx.layer.id, spec.ch));
     }
     out.commands.extend(menu_out.commands);
     if menu_out.reset_static {
@@ -1221,6 +1221,60 @@ fn draw_motion_mask_section(
         });
 }
 
+fn apply_light_rays_origin_preset(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    ox: f32,
+    oy: f32,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let frame = snap.frame as u32;
+    let sx_state = channel_key_state(&layer.committed_motion, AnimChannelId::FxLightRaysSourceX, frame);
+    let sy_state = channel_key_state(&layer.committed_motion, AnimChannelId::FxLightRaysSourceY, frame);
+    if sx_state == ChannelKeyState::Static && sy_state == ChannelKeyState::Static {
+        out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": ox, "sourceY": oy } })));
+        return;
+    }
+    if layer.locked {
+        return;
+    }
+    if sx_state == ChannelKeyState::Static {
+        out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": ox } })));
+    }
+    if sy_state == ChannelKeyState::Static {
+        out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceY": oy } })));
+    }
+    let mut non_static = Vec::with_capacity(2);
+    if sx_state != ChannelKeyState::Static {
+        non_static.push((AnimChannelId::FxLightRaysSourceX, ox));
+    }
+    if sy_state != ChannelKeyState::Static {
+        non_static.push((AnimChannelId::FxLightRaysSourceY, oy));
+    }
+    let any_keyed = sx_state == ChannelKeyState::Keyed || sy_state == ChannelKeyState::Keyed;
+    if snap.auto_key || any_keyed {
+        out.set_motion_live_preview = Some(None);
+        let mut channels = serde_json::Map::new();
+        for &(ch, val) in &non_static {
+            channels.insert(ch.id().to_owned(), json!(val));
+        }
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({ "layer": lid, "frame": frame, "channels": channels }),
+        ));
+    } else {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            lid,
+            snap.frame,
+            &layer.effective_motion,
+            &non_static,
+            false,
+        )));
+    }
+}
+
 fn draw_light_rays_origin_row(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1273,7 +1327,7 @@ fn draw_light_rays_origin_row(
         for (lbl, ox, oy) in [("Top", 0.5_f32, 0.0_f32), ("TL", 0.0, 0.0), ("TR", 1.0, 0.0), ("Center", 0.5, 0.5)] {
             let active = (lr.source_x - ox).abs() < 0.01 && (lr.source_y - oy).abs() < 0.01;
             if compact_pill_button(ui, t, lbl, active).clicked() {
-                out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "sourceX": ox, "sourceY": oy } })));
+                apply_light_rays_origin_preset(snap, layer, ox, oy, out);
             }
         }
     });
@@ -1833,8 +1887,8 @@ fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: 
         app.ui.timeline.layer_motion_live_preview = prev;
         repaint = true;
     }
-    if collect.open_graph {
-        crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
+    if let Some((lid, ch)) = collect.open_graph {
+        crate::panels::timeline_ui::focus_layer_graph(app, ctx, lid, Some(ch));
     }
     if repaint {
         ctx.request_repaint();
@@ -2658,5 +2712,66 @@ mod tests {
             .expect("must be Some(preview)");
         assert!(!preview.dragging, "resting preview must have dragging == false");
         assert!((preview.motion.eval_fx_at(&layer5_off.fx, 5).wave.amplitude_px - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn light_rays_origin_preset_respects_keyed_vs_static_source_channels() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("animation.fx.set", json!({ "lightRays": { "enabled": true } })).expect("enable light rays");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+
+        // Both SourceX/Y static -> emits animation.fx.set.
+        let snap_static = build_snapshot(&app).expect("static snap");
+        let layer_static = snap_static.active_layer.as_ref().expect("layer");
+        let mut out_static = AnimFxCollect::default();
+        apply_light_rays_origin_preset(&snap_static, layer_static, 0.5, 0.5, &mut out_static);
+        assert_eq!(out_static.commands.len(), 1);
+        assert_eq!(out_static.commands[0].0, "animation.fx.set");
+        assert_eq!(out_static.commands[0].1["lightRays"]["sourceX"], 0.5);
+        assert_eq!(out_static.commands[0].1["lightRays"]["sourceY"], 0.5);
+
+        // Key both SourceX/Y at F0 and F10, seek to F5 (InBetween).
+        app.run(
+            "animation.motion.setKey",
+            json!({ "layer": lid.0, "frame": 0, "channels": { "fxLightRaysSourceX": 0.0, "fxLightRaysSourceY": 0.0 } }),
+        )
+        .expect("key F0");
+        app.run(
+            "animation.motion.setKey",
+            json!({ "layer": lid.0, "frame": 10, "channels": { "fxLightRaysSourceX": 1.0, "fxLightRaysSourceY": 1.0 } }),
+        )
+        .expect("key F10");
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+
+        // Auto-Key ON -> 1 atomic animation.motion.setKey with both channels.
+        app.ui.timeline.layer_motion_ui.auto_key = true;
+        let snap_ak_on = build_snapshot(&app).expect("snap ak on");
+        let layer_ak_on = snap_ak_on.active_layer.as_ref().expect("layer");
+        let mut out_ak_on = AnimFxCollect::default();
+        apply_light_rays_origin_preset(&snap_ak_on, layer_ak_on, 0.5, 0.0, &mut out_ak_on);
+        assert_eq!(out_ak_on.commands.len(), 1);
+        assert_eq!(out_ak_on.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_ak_on.commands[0].1["frame"], 5);
+        assert_eq!(out_ak_on.commands[0].1["channels"]["fxLightRaysSourceX"], 0.5);
+        assert_eq!(out_ak_on.commands[0].1["channels"]["fxLightRaysSourceY"], 0.0);
+        assert_eq!(out_ak_on.set_motion_live_preview, Some(None));
+
+        // Auto-Key OFF on in-between F5 -> resting LayerMotionLivePreview { dragging: false }, 0 commands.
+        app.ui.timeline.layer_motion_ui.auto_key = false;
+        let snap_ak_off = build_snapshot(&app).expect("snap ak off");
+        let layer_ak_off = snap_ak_off.active_layer.as_ref().expect("layer");
+        let mut out_ak_off = AnimFxCollect::default();
+        apply_light_rays_origin_preset(&snap_ak_off, layer_ak_off, 0.5, 0.5, &mut out_ak_off);
+        assert!(out_ak_off.commands.is_empty());
+        let prev = out_ak_off
+            .set_motion_live_preview
+            .expect("must set preview")
+            .expect("must be Some(preview)");
+        assert!(!prev.dragging);
+        let eval_fx = prev.motion.eval_fx_at(&layer_ak_off.fx, 5);
+        assert!((eval_fx.light_rays.source_x - 0.5).abs() < 1e-4);
+        assert!((eval_fx.light_rays.source_y - 0.5).abs() < 1e-4);
     }
 }

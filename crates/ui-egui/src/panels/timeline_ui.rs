@@ -1269,6 +1269,7 @@ impl TimelineUi {
             self.motion_key_selection = None;
             self.motion_key_anchor = None;
             self.motion_key_drag = None;
+            crate::panels::timeline_layer_graph::sanitize_layer_graph_state(None, false, &mut self.camera_graph);
             return;
         };
         self.selection.sanitize(doc);
@@ -2173,8 +2174,27 @@ pub(crate) fn collect_camera_locks(app: &PhotocraftApp, doc: &Document) -> Vec<(
     out
 }
 
+pub(crate) fn focus_layer_graph(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    layer_id: LayerId,
+    ch: Option<photocraft_doc::motion::AnimChannelId>,
+) {
+    app.ui.timeline.camera_graph.target_mode = crate::panels::timeline_layer_graph::GraphTargetMode::Layer;
+    app.ui.timeline.camera_graph.layer_graph.focus(layer_id, ch);
+    app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::All);
+    queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
+}
+
 pub(crate) fn trigger_camera_graph_frame_fit(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let has_sel = app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty());
+    let has_sel = match app.ui.timeline.camera_graph.target_mode {
+        crate::panels::timeline_layer_graph::GraphTargetMode::Layer => {
+            !app.ui.timeline.camera_graph.layer_graph.selected_keys.is_empty()
+        }
+        crate::panels::timeline_layer_graph::GraphTargetMode::Camera => {
+            app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty())
+        }
+    };
     app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::Auto);
     app.ui.timeline.camera_graph.y_frame_selected = has_sel;
     app.ui.timeline.camera_graph.y_zoom = 1.0;
@@ -2339,6 +2359,16 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
             set_stretch_factor: res.set_stretch_factor,
         },
     );
+    if let Some(ak) = res.set_layer_auto_key {
+        app.ui.timeline.layer_motion_ui.auto_key = ak;
+        if ak {
+            app.ui.timeline.layer_motion_live_preview = None;
+        }
+    }
+    if let Some(prev) = res.set_layer_motion_preview {
+        app.ui.timeline.layer_motion_live_preview = prev;
+        ctx.request_repaint();
+    }
     if res.stop && app.ui.timeline.playing {
         app.ui.timeline.playing = false;
         app.audio_player.stop();
@@ -2414,6 +2444,8 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let cam_state_auto_key = app.ui.timeline.camera_auto_key;
     let cam_state_free_preview = app.ui.timeline.camera_free_preview;
     let cam_state_depth_free_preview = app.ui.timeline.camera_depth_free_preview;
+    let layer_auto_key = app.ui.timeline.layer_motion_ui.auto_key;
+    let layer_motion_live_preview = app.ui.timeline.layer_motion_live_preview.clone();
     let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
 
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
@@ -2448,6 +2480,8 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             sync_zoom_scroll: &mut sync_zoom_scroll,
             zoom_scroll_changed: &mut zoom_scroll_changed,
             sync_reenabled: &mut sync_reenabled,
+            layer_auto_key,
+            layer_motion_live_preview: layer_motion_live_preview.as_ref(),
         };
         crate::panels::timeline_camera_graph::paint_camera_graph_editor(ui, &t, &mut params, &mut selection, &mut cam_ui, &mut res);
     });
@@ -3094,6 +3128,9 @@ pub(crate) struct StripActions {
     pub(crate) camera_fit_range: Option<(usize, usize)>,
     pub(crate) camera_save_clip_preset: Option<(u32, u32, String)>,
     pub(crate) open_playblast_selected: Option<(usize, usize)>,
+    pub(crate) set_layer_auto_key: Option<bool>,
+    pub(crate) set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
+    pub(crate) open_layer_graph: Option<LayerId>,
 }
 
 impl StripActions {
@@ -3122,6 +3159,12 @@ impl StripActions {
         }
         if c.save_clip_as_preset.is_some() {
             self.camera_save_clip_preset = c.save_clip_as_preset;
+        }
+        if c.set_layer_auto_key.is_some() {
+            self.set_layer_auto_key = c.set_layer_auto_key;
+        }
+        if c.set_layer_motion_preview.is_some() {
+            self.set_layer_motion_preview = c.set_layer_motion_preview;
         }
         if let Some(cf) = c.scrubbed_frame {
             self.scrubbed_frame = Some(cf);
@@ -4703,6 +4746,9 @@ struct TimelineFrameCollect {
     set_camera_stretch_factor: Option<f32>,
     camera_fit_range: Option<(usize, usize)>,
     camera_save_clip_preset: Option<(u32, u32, String)>,
+    set_layer_auto_key: Option<bool>,
+    set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
+    open_layer_graph: Option<LayerId>,
     open_playblast_dialog: bool,
     open_playblast_selected: Option<(usize, usize)>,
     clear_playback_cache: bool,
@@ -4817,6 +4863,12 @@ impl TimelineFrameCollect {
         }
         if c.copy_pose.is_some() {
             self.copy_camera_pose = c.copy_pose;
+        }
+        if c.set_layer_auto_key.is_some() {
+            self.set_layer_auto_key = c.set_layer_auto_key;
+        }
+        if c.set_layer_motion_preview.is_some() {
+            self.set_layer_motion_preview = c.set_layer_motion_preview;
         }
         if c.set_stretch_factor.is_some() {
             self.set_camera_stretch_factor = c.set_stretch_factor;
@@ -5957,6 +6009,11 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
     collected.discard_camera_depth_free_preview |= strip_out.discard_camera_depth_free_preview;
     collected.camera_fit_range = collected.camera_fit_range.or(strip_out.camera_fit_range);
     collected.camera_save_clip_preset = collected.camera_save_clip_preset.take().or(strip_out.camera_save_clip_preset.take());
+    collected.set_layer_auto_key = collected.set_layer_auto_key.or(strip_out.set_layer_auto_key);
+    if strip_out.set_layer_motion_preview.is_some() {
+        collected.set_layer_motion_preview = strip_out.set_layer_motion_preview;
+    }
+    collected.open_layer_graph = collected.open_layer_graph.or(strip_out.open_layer_graph);
     collected.open_playblast_selected = collected.open_playblast_selected.or(strip_out.open_playblast_selected);
     collected.open_seq_import = collected.open_seq_import.take().or(strip_out.open_seq_import);
     collected.open_popover = collected.open_popover.or(strip_out.open_popover);
@@ -6681,6 +6738,16 @@ fn apply_anim_fx_quick(app: &mut PhotocraftApp, afx: crate::panels::anim_fx_stud
 
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
     apply_timeline_toggles(app, ctx, tl, &c);
+    if let Some(ak) = c.set_layer_auto_key {
+        app.ui.timeline.layer_motion_ui.auto_key = ak;
+        if ak {
+            app.ui.timeline.layer_motion_live_preview = None;
+        }
+    }
+    if let Some(prev) = c.set_layer_motion_preview {
+        app.ui.timeline.layer_motion_live_preview = prev;
+        ctx.request_repaint();
+    }
     apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play, c.scrubbed_frame.is_some());
     if let Some(spd) = c.set_playback_speed {
         app.ui.timeline.playback_speed = spd.clamp(0.25, 2.0);
@@ -6728,6 +6795,9 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     }
     for (cmd_id, show) in c.panel_commands {
         queue_panel_cmd(ctx, cmd_id, show);
+    }
+    if let Some(lid) = c.open_layer_graph {
+        focus_layer_graph(app, ctx, lid, None);
     }
     if let Some(marker_id_opt) = c.open_marker_editor
         && let Some(st) = app.session.active()
@@ -6982,6 +7052,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_graph.bezier_drag = None;
     tl_ui.camera_graph.box_select = None;
     tl_ui.camera_graph.playhead_drag = false;
+    tl_ui.camera_graph.layer_graph.cancel_drag();
     tl_ui.float_resize = None;
     tl_ui.stack_layer_drag = None;
     tl_ui.stack_rename = None;
@@ -7028,6 +7099,9 @@ fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
         tl_ui.anim_fx_live_preview = None;
     } else if let Some(drag) = tl_ui.layer_motion_gizmo_drag.take() {
         tl_ui.layer_motion_live_preview = drag.pre_drag_preview;
+    } else if tl_ui.camera_graph.layer_graph.has_active_drag() {
+        tl_ui.camera_graph.layer_graph.cancel_drag();
+        tl_ui.layer_motion_live_preview = None;
     } else if tl_ui.layer_motion_live_preview.is_some() {
         tl_ui.layer_motion_live_preview = None;
     } else if tl_ui.layer_motion_ui.edit_on_canvas {
@@ -7058,6 +7132,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.camera_graph.bezier_drag.is_some()
         || tl_ui.camera_graph.box_select.is_some()
         || tl_ui.camera_graph.playhead_drag
+        || tl_ui.camera_graph.layer_graph.has_active_drag()
         || tl_ui.float_resize.is_some()
         || tl_ui.stack_layer_drag.is_some()
         || tl_ui.stack_rename.is_some()
@@ -7728,10 +7803,14 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
     {
         app.ui.timeline.anim_fx_live_preview = None;
     }
+    let stack_graph_visible = app.ui.timeline.open
+        && app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph;
     if app.ui.timeline.layer_motion_live_preview.is_some()
         && !crate::panel_docking::is_visible(app, "window.panel.layerMotion")
         && !crate::panel_docking::is_visible(app, "window.panel.animFx")
         && !crate::panel_docking::is_visible(app, "window.panel.multiplane")
+        && !crate::panel_docking::is_visible(app, "window.panel.cameraStudio")
+        && !stack_graph_visible
         && !app.ui.timeline.layer_motion_ui.edit_on_canvas
         && app.ui.timeline.layer_motion_gizmo_drag.is_none()
     {

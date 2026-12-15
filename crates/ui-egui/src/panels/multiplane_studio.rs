@@ -187,7 +187,7 @@ struct MultiplaneCollect {
     set_mp_live_preview: Option<Option<camera_overlay::MultiplaneLivePreview>>,
     set_motion_live_preview: Option<Option<LayerMotionLivePreview>>,
     open_camera_monitor: bool,
-    open_graph: bool,
+    open_graph: Option<(LayerId, AnimChannelId)>,
     enable_pick_focus: bool,
     commands: Vec<(&'static str, Value)>,
 }
@@ -654,7 +654,7 @@ fn keyable_layer_z_drag_control(
         out.set_motion_live_preview = Some(prev);
     }
     if menu_out.open_graph {
-        out.open_graph = true;
+        out.open_graph = Some((LayerId(target.id), AnimChannelId::DepthZ));
     }
     out.commands.extend(menu_out.commands);
     if menu_out.reset_static {
@@ -1246,7 +1246,7 @@ fn compute_overhead_range(snap: &MultiplaneSnapshot, state: &MultiplaneUiState) 
     for layer in &snap.visible_layers {
         let z = match state.overhead_drag_layer {
             Some((lid, _, cur_z)) if lid == layer.id => cur_z,
-            _ => layer.z_depth,
+            _ => layer.display_z_depth,
         };
         samples.push(z);
     }
@@ -1374,7 +1374,7 @@ fn paint_overhead_layers_and_cam(
     for layer in &snap.visible_layers {
         let z = match state.overhead_drag_layer {
             Some((lid, _, cur_z)) if lid == layer.id => cur_z,
-            _ => layer.z_depth,
+            _ => layer.display_z_depth,
         };
         let y = overhead_z_to_y(z, range, plot);
         if y < plot.top() - 8.0 || y > plot.bottom() + 8.0 {
@@ -1423,7 +1423,7 @@ fn hit_test_overhead_layer<'a>(
     for layer in &snap.visible_layers {
         let z = match state.overhead_drag_layer {
             Some((lid, _, cur_z)) if lid == layer.id => cur_z,
-            _ => layer.z_depth,
+            _ => layer.display_z_depth,
         };
         let y = overhead_z_to_y(z, range, plot);
         let bar = layer_bar_rect(plot, y);
@@ -1437,6 +1437,59 @@ fn hit_test_overhead_layer<'a>(
         }
     }
     best.map(|(l, _)| l)
+}
+
+fn release_overhead_layer_drag(
+    snap: &MultiplaneSnapshot,
+    lid: u64,
+    start_z: f32,
+    cur_z: f32,
+    out: &mut MultiplaneCollect,
+) {
+    let layer_opt = snap.visible_layers.iter().find(|l| l.id == lid);
+    let key_state = layer_opt.map_or(ChannelKeyState::Static, |l| {
+        channel_key_state(&l.committed_motion, AnimChannelId::DepthZ, snap.frame as u32)
+    });
+    if key_state == ChannelKeyState::Static {
+        out.set_mp_live_preview = Some(None);
+        if (cur_z - start_z).abs() > 1e-3 {
+            let maintain = layer_opt.is_some_and(|l| l.maintain_size);
+            out.commands.push(("layer.setDepth", json!({ "layer": lid, "zDepth": cur_z, "maintainSize": maintain })));
+        }
+        return;
+    }
+    let Some(layer) = layer_opt else {
+        out.set_motion_live_preview = Some(None);
+        return;
+    };
+    if layer.locked {
+        out.set_motion_live_preview = Some(None);
+        return;
+    }
+    let moved = (cur_z - start_z).abs() > 1e-3;
+    if moved && (snap.layer_auto_key || key_state == ChannelKeyState::Keyed) {
+        out.set_motion_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({
+                "layer": lid,
+                "frame": snap.frame as u32,
+                "channel": AnimChannelId::DepthZ.id(),
+                "value": cur_z,
+            }),
+        ));
+    } else if snap.layer_auto_key || key_state == ChannelKeyState::Keyed {
+        out.set_motion_live_preview = Some(None);
+    } else {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            lid,
+            snap.frame,
+            &layer.effective_motion,
+            &[(AnimChannelId::DepthZ, cur_z)],
+            false,
+        )));
+    }
 }
 
 fn handle_overhead_drag_release(
@@ -1463,11 +1516,7 @@ fn handle_overhead_drag_release(
     }
     if let Some((lid, start_z, cur_z)) = state.overhead_drag_layer {
         out.set_overhead_drag_layer = Some(None);
-        out.set_mp_live_preview = Some(None);
-        if (cur_z - start_z).abs() > 1e-3 {
-            let maintain = snap.visible_layers.iter().find(|l| l.id == lid).is_some_and(|l| l.maintain_size);
-            out.commands.push(("layer.setDepth", json!({ "layer": lid, "zDepth": cur_z, "maintainSize": maintain })));
-        }
+        release_overhead_layer_drag(snap, lid, start_z, cur_z, out);
     }
 }
 
@@ -1503,6 +1552,31 @@ fn handle_overhead_hover(
     }
 }
 
+fn preview_overhead_layer_drag(
+    snap: &MultiplaneSnapshot,
+    layer: &OverheadLayerEntry,
+    z_val: f32,
+    out: &mut MultiplaneCollect,
+) {
+    let key_state = channel_key_state(&layer.committed_motion, AnimChannelId::DepthZ, snap.frame as u32);
+    if key_state != ChannelKeyState::Static {
+        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+            snap.doc_id,
+            layer.id,
+            snap.frame,
+            &layer.effective_motion,
+            &[(AnimChannelId::DepthZ, z_val)],
+            true,
+        )));
+    } else {
+        out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+            camera_id: snap.cam_id,
+            multiplane: snap.multiplane.clone(),
+            layer_z_override: Some((layer.id, z_val)),
+        }));
+    }
+}
+
 fn handle_overhead_interactions(
     ui: &egui::Ui,
     resp: &egui::Response,
@@ -1527,6 +1601,7 @@ fn handle_overhead_interactions(
         out.set_overhead_drag_layer = Some(None);
         out.set_depth_preview = Some(None);
         out.set_mp_live_preview = Some(None);
+        out.set_motion_live_preview = Some(None);
         return;
     }
 
@@ -1538,14 +1613,15 @@ fn handle_overhead_interactions(
             out.set_overhead_drag_cam = Some(Some((snap.depth_pose.cam_z, snap.depth_pose.cam_z)));
             out.set_depth_preview = Some(Some((snap.cam_id, snap.frame, snap.depth_pose)));
         } else if let Some(layer) = hit_test_overhead_layer(pos, plot, range, snap, state) {
+            let key_state = channel_key_state(&layer.committed_motion, AnimChannelId::DepthZ, snap.frame as u32);
+            if key_state != ChannelKeyState::Static && layer.locked {
+                return;
+            }
             ui.ctx().data_mut(|d| d.insert_temp(range_lock_id, range));
-            out.set_overhead_drag_layer = Some(Some((layer.id, layer.z_depth, layer.z_depth)));
+            let start_z = layer.display_z_depth;
+            out.set_overhead_drag_layer = Some(Some((layer.id, start_z, start_z)));
             out.set_highlighted_layer = Some(Some(layer.id));
-            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
-                camera_id: snap.cam_id,
-                multiplane: snap.multiplane.clone(),
-                layer_z_override: Some((layer.id, layer.z_depth)),
-            }));
+            preview_overhead_layer_drag(snap, layer, start_z, out);
         }
     }
 
@@ -1563,11 +1639,15 @@ fn handle_overhead_interactions(
             let new_z = overhead_y_to_z(pos.y, range, plot).round();
             out.set_overhead_drag_layer = Some(Some((lid, start_z, new_z)));
             out.set_highlighted_layer = Some(Some(lid));
-            out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
-                camera_id: snap.cam_id,
-                multiplane: snap.multiplane.clone(),
-                layer_z_override: Some((lid, new_z)),
-            }));
+            if let Some(layer) = snap.visible_layers.iter().find(|l| l.id == lid) {
+                preview_overhead_layer_drag(snap, layer, new_z, out);
+            } else {
+                out.set_mp_live_preview = Some(Some(camera_overlay::MultiplaneLivePreview {
+                    camera_id: snap.cam_id,
+                    multiplane: snap.multiplane.clone(),
+                    layer_z_override: Some((lid, new_z)),
+                }));
+            }
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
     }
@@ -1683,8 +1763,8 @@ fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collec
     if collect.open_camera_monitor {
         crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraMonitor", true);
     }
-    if collect.open_graph {
-        crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
+    if let Some((lid, ch)) = collect.open_graph {
+        crate::panels::timeline_ui::focus_layer_graph(app, ctx, lid, Some(ch));
     }
     for (cmd, params) in collect.commands {
         if let Err(err) = app.run(cmd, params) {
@@ -2010,5 +2090,52 @@ mod tests {
         assert_eq!(out_keyed.commands[0].0, "animation.motion.setKey");
         assert_eq!(out_keyed.commands[0].1["channel"], "depthZ");
         assert_eq!(out_keyed.commands[0].1["value"], -300.0);
+    }
+
+    #[test]
+    fn overhead_map_uses_display_z_depth_and_routes_keyed_layer_drag_to_motion_key() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 128, "height": 128 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+        // Static z_depth is 0, keyed DepthZ evaluates to 1800 at F5 (well above default range).
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 0, "channel": "depthZ", "value": 1600.0 }))
+            .expect("key F0");
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 10, "channel": "depthZ", "value": 2000.0 }))
+            .expect("key F10");
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+
+        let snap_on = build_snapshot(&app).expect("snap F5 ak on");
+        let idle_state = MultiplaneUiState::default();
+        let range = compute_overhead_range(&snap_on, &idle_state);
+        assert!(range.max_z > 1800.0, "compute_overhead_range must include evaluated display_z_depth (1800), got max_z={}", range.max_z);
+
+        // Dragging keyed DepthZ layer with Auto-Key ON routes release to animation.motion.setKey (depthZ).
+        let drag_state = MultiplaneUiState {
+            overhead_drag_layer: Some((lid.0, 1800.0, 2100.0)),
+            ..Default::default()
+        };
+        let mut out_on = MultiplaneCollect::default();
+        handle_overhead_drag_release(&snap_on, &drag_state, &mut out_on);
+        assert_eq!(out_on.commands.len(), 1);
+        assert_eq!(out_on.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_on.commands[0].1["layer"], lid.0);
+        assert_eq!(out_on.commands[0].1["frame"], 5);
+        assert_eq!(out_on.commands[0].1["channel"], "depthZ");
+        assert_eq!(out_on.commands[0].1["value"], 2100.0);
+        assert_eq!(out_on.set_motion_live_preview, Some(None));
+
+        // Dragging keyed DepthZ layer on unkeyed F5 with Auto-Key OFF -> resting LayerMotionLivePreview { dragging: false }.
+        app.ui.timeline.layer_motion_ui.auto_key = false;
+        let snap_off = build_snapshot(&app).expect("snap F5 ak off");
+        let mut out_off = MultiplaneCollect::default();
+        handle_overhead_drag_release(&snap_off, &drag_state, &mut out_off);
+        assert!(out_off.commands.is_empty(), "Auto-Key OFF on unkeyed frame must not emit layer.setDepth or setKey");
+        let prev = out_off
+            .set_motion_live_preview
+            .expect("must set resting preview")
+            .expect("must be Some(preview)");
+        assert!(!prev.dragging);
+        assert_eq!(prev.motion.eval_transform_at(5, 0.0).depth_z, Some(2100.0));
     }
 }

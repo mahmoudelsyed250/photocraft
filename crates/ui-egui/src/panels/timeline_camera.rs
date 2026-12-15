@@ -79,6 +79,8 @@ pub(crate) struct CameraMenuResult {
     pub copy_pose: Option<CameraPose>,
     pub set_stretch_factor: Option<f32>,
     pub save_clip_as_preset: Option<(u32, u32, String)>,
+    pub set_layer_auto_key: Option<bool>,
+    pub set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
 }
 
 pub(crate) struct CameraDropdownState<'a> {

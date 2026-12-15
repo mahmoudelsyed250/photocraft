@@ -14,19 +14,20 @@ use photocraft_engine::CameraChannelLocks;
 use serde_json::{Value, json};
 
 use crate::panels::timeline_camera::{CameraMenuResult, CameraUiState, interp_key_str, paint_camera_dirty_banner};
+use crate::panels::timeline_layer_graph::{self, GraphTargetMode, LayerGraphState};
 use crate::panels::timeline_ruler;
 use crate::panels::timeline_ui::TimelineSelection;
 use crate::theme::Tokens;
 
-const CURVE_SUBSTEPS: usize = 20;
-const GRAPH_PAD_Y: f32 = 12.0;
-const HANDLE_HIT_PX: f32 = 8.0;
-const KEY_HIT_PX: f32 = 8.0;
-const PLAYHEAD_HIT_PX: f32 = 6.0;
+pub(super) const CURVE_SUBSTEPS: usize = 20;
+pub(super) const GRAPH_PAD_Y: f32 = 12.0;
+pub(super) const HANDLE_HIT_PX: f32 = 8.0;
+pub(super) const KEY_HIT_PX: f32 = 8.0;
+pub(super) const PLAYHEAD_HIT_PX: f32 = 6.0;
 const RULER_H: f32 = 22.0;
 const OUTLINER_W: f32 = 156.0;
-const PLAYHEAD_YELLOW: Color32 = Color32::from_rgb(245, 200, 66);
-const BREAKDOWN_GREEN: Color32 = Color32::from_rgb(92, 224, 146);
+pub(super) const PLAYHEAD_YELLOW: Color32 = Color32::from_rgb(245, 200, 66);
+pub(super) const BREAKDOWN_GREEN: Color32 = Color32::from_rgb(92, 224, 146);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GraphChannel {
@@ -263,6 +264,8 @@ pub(crate) struct CameraGraphState {
     pub pending_fit: Option<GraphFitRequest>,
     pub last_plot_rect: Option<Rect>,
     pub curve_pts_scratch: Vec<Pos2>,
+    pub target_mode: GraphTargetMode,
+    pub layer_graph: LayerGraphState,
 }
 
 impl Default for CameraGraphState {
@@ -285,6 +288,8 @@ impl Default for CameraGraphState {
             pending_fit: None,
             last_plot_rect: None,
             curve_pts_scratch: Vec::with_capacity(CURVE_SUBSTEPS + 2),
+            target_mode: GraphTargetMode::Camera,
+            layer_graph: LayerGraphState::default(),
         }
     }
 }
@@ -309,6 +314,8 @@ pub(crate) struct CameraGraphParams<'a> {
     pub sync_zoom_scroll: &'a mut bool,
     pub zoom_scroll_changed: &'a mut bool,
     pub sync_reenabled: &'a mut bool,
+    pub layer_auto_key: bool,
+    pub layer_motion_live_preview: Option<&'a crate::panels::layer_motion_panel::LayerMotionLivePreview>,
 }
 
 fn camera_rename_pass_id() -> egui::Id {
@@ -331,14 +338,14 @@ fn locks_for_cam(locks_by_cam: &[(u64, CameraChannelLocks)], cam_id: u64) -> Cam
 }
 
 #[derive(Clone, Copy)]
-struct ChannelScale {
-    min_v: f32,
-    max_v: f32,
-    rect: Rect,
+pub(super) struct ChannelScale {
+    pub(super) min_v: f32,
+    pub(super) max_v: f32,
+    pub(super) rect: Rect,
 }
 
 impl ChannelScale {
-    fn y_of(self, val: f32) -> f32 {
+    pub(super) fn y_of(self, val: f32) -> f32 {
         let span = (self.max_v - self.min_v).max(1e-4);
         let norm = ((val - self.min_v) / span).clamp(-2.0, 3.0);
         let top = self.rect.top() + GRAPH_PAD_Y;
@@ -346,24 +353,24 @@ impl ChannelScale {
         bot - norm * (bot - top).max(1.0)
     }
 
-    fn val_of(self, y: f32) -> f32 {
+    pub(super) fn val_of(self, y: f32) -> f32 {
         let top = self.rect.top() + GRAPH_PAD_Y;
         let bot = self.rect.bottom() - GRAPH_PAD_Y;
         let norm = (bot - y) / (bot - top).max(1.0);
         self.min_v + norm * (self.max_v - self.min_v)
     }
 
-    fn span(self) -> f32 {
+    pub(super) fn span(self) -> f32 {
         (self.max_v - self.min_v).max(1e-4)
     }
 }
 
 #[derive(Clone, Copy)]
-struct ChannelPoint {
-    frame: u32,
-    val: f32,
-    interp: CameraInterp,
-    breakdown: bool,
+pub(super) struct ChannelPoint {
+    pub(super) frame: u32,
+    pub(super) val: f32,
+    pub(super) interp: CameraInterp,
+    pub(super) breakdown: bool,
 }
 
 fn channel_points_from_keys(keys: &[CameraKey], ch: GraphChannel) -> Vec<ChannelPoint> {
@@ -436,7 +443,7 @@ fn channel_scale_points(
     ChannelScale { min_v: mid - half_scaled, max_v: mid + half_scaled, rect }
 }
 
-fn canonical_bezier_cps(interp: CameraInterp) -> Option<([f32; 2], [f32; 2])> {
+pub(super) fn canonical_bezier_cps(interp: CameraInterp) -> Option<([f32; 2], [f32; 2])> {
     match interp.sanitized() {
         CameraInterp::Hold => None,
         CameraInterp::Linear => Some(([0.33, 0.33], [0.67, 0.67])),
@@ -454,7 +461,7 @@ fn interp_space_val(ch: GraphChannel, val: f32) -> f64 {
     }
 }
 
-fn compute_auto_tangent_points(pts: &[ChannelPoint], seg_idx: usize, ch: GraphChannel) -> CameraInterp {
+pub(super) fn compute_auto_tangent_points(pts: &[ChannelPoint], seg_idx: usize, ch: GraphChannel) -> CameraInterp {
     let (Some(a), Some(b)) = (pts.get(seg_idx), pts.get(seg_idx + 1)) else {
         return CameraInterp::Linear;
     };
@@ -515,6 +522,7 @@ fn compute_auto_tangent_depth(keys: &[CameraDepthKey], seg_idx: usize, ch: Graph
 
 /// Applies Maya Outliner channel selection rules: Click isolates, Ctrl+Click toggles, Shift+Click ranges.
 pub(crate) fn apply_outliner_channel_click(graph: &mut CameraGraphState, ch: GraphChannel, ctrl: bool, shift: bool) {
+    graph.target_mode = GraphTargetMode::Camera;
     let idx = ch as usize;
     if shift {
         let anchor = graph.outliner_anchor_channel.unwrap_or(graph.active_channel) as usize;
@@ -546,6 +554,7 @@ pub(crate) fn apply_outliner_channel_click(graph: &mut CameraGraphState, ch: Gra
 
 /// Clicking a parent camera in the Maya Outliner restores all channels visible together.
 pub(crate) fn apply_outliner_camera_click(graph: &mut CameraGraphState) {
+    graph.target_mode = GraphTargetMode::Camera;
     graph.visible = [true; 6];
 }
 
@@ -971,6 +980,34 @@ fn paint_toolbar_primary_row(
     }
 }
 
+fn paint_shared_zoom_and_settings(ui: &mut egui::Ui, t: &Tokens, params: &mut CameraGraphParams<'_>) {
+    let was_linked = *params.sync_zoom_scroll;
+    let link_resp = timeline_ruler::paint_zoom_link_button(ui, params.sync_zoom_scroll);
+    if link_resp.clicked() && !was_linked && *params.sync_zoom_scroll {
+        *params.sync_reenabled = true;
+    }
+    ui.label(RichText::new("Zoom").small().color(t.text_dim));
+    let z_resp = timeline_ruler::paint_log_zoom_slider(ui, params.pitch, timeline_ruler::MIN_TIMELINE_PITCH, params.max_pitch, Some(82.0));
+    if z_resp.changed() {
+        *params.zoom_scroll_changed = true;
+    }
+    let _ = z_resp.on_hover_text(format!("Graph Zoom: {}", timeline_ruler::format_pitch(*params.pitch)));
+    if params.show_settings_btn {
+        let btn = crate::icons::button(
+            ui,
+            "sliders-horizontal",
+            20.0,
+            params.settings_open,
+            tl!("Camera Settings Panel (Left-click: Open/Focus | Right-click: Close)"),
+        );
+        if btn.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(true)));
+        } else if btn.secondary_clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(false)));
+        }
+    }
+}
+
 fn paint_toolbar_secondary_row(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1002,30 +1039,36 @@ fn paint_toolbar_secondary_row(
         paint_camera_dirty_banner(ui, t, c, cur, params.auto_key, params.free_preview, res);
         ui.separator();
     }
-    let was_linked = *params.sync_zoom_scroll;
-    let link_resp = timeline_ruler::paint_zoom_link_button(ui, params.sync_zoom_scroll);
-    if link_resp.clicked() && !was_linked && *params.sync_zoom_scroll {
-        *params.sync_reenabled = true;
+    paint_shared_zoom_and_settings(ui, t, params);
+}
+
+fn paint_dispatch_toolbar_primary(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    params: &mut CameraGraphParams<'_>,
+    selection: &mut TimelineSelection,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    if graph.target_mode == GraphTargetMode::Layer {
+        timeline_layer_graph::paint_layer_toolbar_primary_row(ui, t, params, graph, res);
+    } else {
+        paint_toolbar_primary_row(ui, t, params, selection, graph, res);
     }
-    ui.label(RichText::new("Zoom").small().color(t.text_dim));
-    let z_resp = timeline_ruler::paint_log_zoom_slider(ui, params.pitch, timeline_ruler::MIN_TIMELINE_PITCH, params.max_pitch, Some(82.0));
-    if z_resp.changed() {
-        *params.zoom_scroll_changed = true;
-    }
-    let _ = z_resp.on_hover_text(format!("Graph Zoom: {}", timeline_ruler::format_pitch(*params.pitch)));
-    if params.show_settings_btn {
-        let btn = crate::icons::button(
-            ui,
-            "sliders-horizontal",
-            20.0,
-            params.settings_open,
-            tl!("Camera Settings Panel (Left-click: Open/Focus | Right-click: Close)"),
-        );
-        if btn.clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(true)));
-        } else if btn.secondary_clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp::<Option<bool>>(params.settings_id, Some(false)));
-        }
+}
+
+fn paint_dispatch_toolbar_secondary(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    params: &mut CameraGraphParams<'_>,
+    graph: &CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    if graph.target_mode == GraphTargetMode::Layer {
+        timeline_layer_graph::paint_layer_toolbar_secondary_row(ui, params, graph, res);
+        paint_shared_zoom_and_settings(ui, t, params);
+    } else {
+        paint_toolbar_secondary_row(ui, t, params, res);
     }
 }
 
@@ -1040,20 +1083,20 @@ fn paint_top_toolbar(
     if params.full_rect.width() >= 980.0 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-            paint_toolbar_primary_row(ui, t, params, selection, graph, res);
+            paint_dispatch_toolbar_primary(ui, t, params, selection, graph, res);
             ui.separator();
-            paint_toolbar_secondary_row(ui, t, params, res);
+            paint_dispatch_toolbar_secondary(ui, t, params, graph, res);
         });
     } else {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-                paint_toolbar_primary_row(ui, t, params, selection, graph, res);
+                paint_dispatch_toolbar_primary(ui, t, params, selection, graph, res);
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-                paint_toolbar_secondary_row(ui, t, params, res);
+                paint_dispatch_toolbar_secondary(ui, t, params, graph, res);
             });
         });
     }
@@ -1070,7 +1113,8 @@ fn paint_outliner_camera_row(
 ) {
     let row_h = 20.0;
     let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(40.0), row_h), Sense::hover());
-    if is_active {
+    let highlighted = is_active && cam_ui.graph.target_mode == GraphTargetMode::Camera;
+    if highlighted {
         ui.painter().rect_filled(row_rect, CornerRadius::from(2.0), t.accent_soft.gamma_multiply(0.5));
     }
     let cy = row_rect.center().y;
@@ -1119,17 +1163,17 @@ fn paint_outliner_camera_row(
 
     let name_resp = ui.interact(name_rect, egui::Id::unique(("cg-out-cam", tr.id.0)), Sense::click());
     let dot_x = name_rect.left() + 4.0;
-    if is_active {
+    if highlighted {
         ui.painter().circle_filled(pos2(dot_x, cy), 2.5, t.accent);
     }
-    let tx = if is_active { dot_x + 6.0 } else { name_rect.left() + 2.0 };
+    let tx = if highlighted { dot_x + 6.0 } else { name_rect.left() + 2.0 };
     let text_rect = Rect::from_min_max(pos2(tx, name_rect.top()), name_rect.max);
     ui.painter().with_clip_rect(text_rect).text(
         pos2(tx, cy),
         Align2::LEFT_CENTER,
         &tr.name,
         FontId::proportional(10.5),
-        if is_active { t.text } else { t.text_dim },
+        if highlighted { t.text } else { t.text_dim },
     );
     if name_resp.double_clicked() {
         *cam_ui.rename_buf = Some((tr.id.0, tr.name.clone()));
@@ -1163,8 +1207,9 @@ fn paint_outliner_channel_row(
     let row_h = 18.0;
     let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(40.0), row_h), Sense::hover());
     let idx = ch as usize;
-    let vis = is_active_cam && graph.visible[idx];
-    let is_cur = is_active_cam && graph.active_channel == ch;
+    let in_cam_mode = graph.target_mode == GraphTargetMode::Camera;
+    let vis = in_cam_mode && is_active_cam && graph.visible[idx];
+    let is_cur = in_cam_mode && is_active_cam && graph.active_channel == ch;
     if is_cur {
         ui.painter().rect_filled(row_rect, CornerRadius::from(2.0), t.accent_soft.gamma_multiply(0.35));
     }
@@ -1220,27 +1265,38 @@ fn paint_maya_outliner(
         .unwrap_or_default();
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(outliner_rect.shrink2(vec2(3.0, 2.0))), |ui| {
-        if tracks.is_empty() {
-            ui.weak("No cameras");
-            return;
-        }
         egui::ScrollArea::vertical().id_salt(egui::Id::unique("cg-maya-outliner")).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            let active_id = params.cam.map(|c| c.id);
-            for tr in tracks {
-                let is_act = active_id == Some(tr.id);
-                let collapsed = cam_ui.graph.collapsed_cameras.contains(&tr.id.0);
-                paint_outliner_camera_row(ui, t, tr, is_act, collapsed, cam_ui, res);
-                if !collapsed {
-                    let locks = locks_for_cam(params.locks_by_cam, tr.id.0);
-                    let ocam = OutlinerCam { tr, is_active: is_act, locks };
-                    for ch in GraphChannel::ALL {
-                        if ch.is_depth() && !tr.multiplane.enabled {
-                            continue;
+            let has_cams = !tracks.is_empty();
+            if has_cams {
+                ui.label(RichText::new("CAMERA").size(9.5).strong().monospace().color(t.text_dim));
+                let active_id = params.cam.map(|c| c.id);
+                for tr in tracks {
+                    let is_act = active_id == Some(tr.id);
+                    let collapsed = cam_ui.graph.collapsed_cameras.contains(&tr.id.0);
+                    paint_outliner_camera_row(ui, t, tr, is_act, collapsed, cam_ui, res);
+                    if !collapsed {
+                        let locks = locks_for_cam(params.locks_by_cam, tr.id.0);
+                        let ocam = OutlinerCam { tr, is_active: is_act, locks };
+                        for ch in GraphChannel::ALL {
+                            if ch.is_depth() && !tr.multiplane.enabled {
+                                continue;
+                            }
+                            paint_outliner_channel_row(
+                                ui,
+                                t,
+                                OutlinerCam { tr: ocam.tr, is_active: ocam.is_active, locks: ocam.locks },
+                                ch,
+                                cam_ui.graph,
+                                res,
+                            );
                         }
-                        paint_outliner_channel_row(ui, t, OutlinerCam { tr: ocam.tr, is_active: ocam.is_active, locks: ocam.locks }, ch, cam_ui.graph, res);
                     }
                 }
+            }
+            let has_layers = timeline_layer_graph::paint_layers_outliner_section(ui, t, params.doc, cam_ui.graph, res);
+            if !has_cams && !has_layers {
+                ui.weak("No cameras");
             }
         });
     });
@@ -1259,10 +1315,10 @@ fn paint_yellow_playhead_head(painter: &egui::Painter, ruler_rect: Rect, cur_x: 
     ));
 }
 
-struct GraphRulerScroll<'a> {
-    scroll_x: &'a mut f32,
-    max_sx: f32,
-    zoom_scroll_changed: &'a mut bool,
+pub(super) struct GraphRulerScroll<'a> {
+    pub(super) scroll_x: &'a mut f32,
+    pub(super) max_sx: f32,
+    pub(super) zoom_scroll_changed: &'a mut bool,
 }
 
 fn paint_graph_ruler(
@@ -1339,7 +1395,12 @@ fn apply_pending_fit(
 ) {
     let Some(req) = graph.pending_fit.take() else { return };
     let len = params.tl.duration.max(1);
-    let has_sel = selection.camera_frames().is_some_and(|s| !s.is_empty());
+    let is_layer = graph.target_mode == GraphTargetMode::Layer;
+    let has_sel = if is_layer {
+        !graph.layer_graph.selected_keys.is_empty()
+    } else {
+        selection.camera_frames().is_some_and(|s| !s.is_empty())
+    };
     let use_sel = match req {
         GraphFitRequest::All => false,
         GraphFitRequest::Selected => has_sel,
@@ -1348,7 +1409,9 @@ fn apply_pending_fit(
     graph.y_frame_selected = use_sel;
     graph.y_zoom = 1.0;
     graph.y_pan = 0.0;
-    let bounds = if use_sel {
+    let bounds = if is_layer {
+        timeline_layer_graph::compute_layer_fit_bounds(params.doc, params.tl, graph, use_sel)
+    } else if use_sel {
         selection.frame_bounds()
     } else if let Some(c) = params.cam
         && graph.active_channel.is_depth()
@@ -1526,7 +1589,7 @@ fn paint_graph_grid_and_axes(
     }
 }
 
-fn paint_key_marker(painter: &egui::Painter, t: &Tokens, center: Pos2, sel: bool, active: bool, breakdown: bool, col: Color32) {
+pub(super) fn paint_key_marker(painter: &egui::Painter, t: &Tokens, center: Pos2, sel: bool, active: bool, breakdown: bool, col: Color32) {
     let fill = if sel { t.accent_text } else if breakdown { BREAKDOWN_GREEN } else { col };
     let r = if sel { 5.2 } else if active { 4.2 } else { 3.2 };
     if breakdown {
@@ -1619,15 +1682,15 @@ fn paint_channel_curves(
 }
 
 #[derive(Clone, Copy)]
-struct BezierHandleVisual {
-    seg_idx: usize,
-    key_frame: u32,
-    cp1: [f32; 2],
-    cp2: [f32; 2],
-    p0: Pos2,
-    p1: Pos2,
-    h1: Pos2,
-    h2: Pos2,
+pub(super) struct BezierHandleVisual {
+    pub(super) seg_idx: usize,
+    pub(super) key_frame: u32,
+    pub(super) cp1: [f32; 2],
+    pub(super) cp2: [f32; 2],
+    pub(super) p0: Pos2,
+    pub(super) p1: Pos2,
+    pub(super) h1: Pos2,
+    pub(super) h2: Pos2,
 }
 
 struct HandleCollectCtx<'a> {
@@ -1677,8 +1740,7 @@ fn collect_active_bezier_handles(
     out
 }
 
-fn paint_bezier_handles(painter: &egui::Painter, t: &Tokens, ch: GraphChannel, handles: &[BezierHandleVisual]) {
-    let col = ch.color();
+pub(super) fn paint_bezier_handles(painter: &egui::Painter, t: &Tokens, col: Color32, handles: &[BezierHandleVisual]) {
     for hv in handles {
         painter.line_segment([hv.p0, hv.h1], Stroke::new(1.1, col.gamma_multiply(0.8)));
         painter.line_segment([hv.p1, hv.h2], Stroke::new(1.1, col.gamma_multiply(0.8)));
@@ -2200,6 +2262,7 @@ fn apply_graph_playhead_follow(
     let any_drag = graph.playhead_drag
         || graph.key_drag.is_some()
         || graph.bezier_drag.is_some()
+        || graph.layer_graph.has_active_drag()
         || ui.input(|i| i.pointer.primary_down());
     if prev_cur.is_some_and(|p_cur| p_cur != cur) && !any_drag {
         let max_sx = ((len as f32 * *params.pitch) - plot_rect.width().max(1.0)).max(0.0);
@@ -2344,6 +2407,7 @@ pub(crate) fn paint_camera_graph_editor(
     if full.width() < 40.0 || full.height() < 40.0 {
         return;
     }
+    timeline_layer_graph::sanitize_layer_graph_state(params.doc, params.cam.is_some(), cam_ui.graph);
     ensure_valid_active_channel(params.cam, cam_ui.graph);
     ui.set_clip_rect(full.intersect(ui.clip_rect()));
     let toolbar_h = if full.width() >= 980.0 { 26.0 } else { 50.0 };
@@ -2376,7 +2440,7 @@ pub(crate) fn paint_camera_graph_editor(
         ui.painter().rect_filled(hdr, CornerRadius::ZERO, t.chrome);
         ui.painter().line_segment([hdr.left_bottom(), hdr.right_bottom()], Stroke::new(1.0, t.card_border));
         ui.painter().line_segment([hdr.right_top(), hdr.right_bottom()], Stroke::new(1.0, t.card_border));
-        ui.painter().text(pos2(hdr.left() + 6.0, hdr.center().y), Align2::LEFT_CENTER, "CAMERA OUTLINER", FontId::monospace(9.5), t.text_dim);
+        ui.painter().text(pos2(hdr.left() + 6.0, hdr.center().y), Align2::LEFT_CENTER, "GRAPH OUTLINER", FontId::monospace(9.5), t.text_dim);
     }
     let tree_rect = Rect::from_min_max(pos2(outliner_rect.left(), outliner_rect.top() + outliner_hdr_h), outliner_rect.max);
     paint_maya_outliner(ui, t, tree_rect, params, cam_ui, res);
@@ -2413,6 +2477,20 @@ pub(crate) fn paint_camera_graph_editor(
         return;
     }
     let content_x0 = plot_rect.left() - render_scroll_x;
+    if cam_ui.graph.target_mode == GraphTargetMode::Layer {
+        timeline_layer_graph::paint_and_interact_layer_graph_plot(
+            ui,
+            t,
+            plot_rect,
+            params,
+            content_x0,
+            p,
+            render_max_sx,
+            cam_ui.graph,
+            res,
+        );
+        return;
+    }
     let first_vis = (((plot_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
     let last_vis = (((plot_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(len - 1);
 
@@ -2479,7 +2557,7 @@ pub(crate) fn paint_camera_graph_editor(
     } else {
         Vec::new()
     };
-    paint_bezier_handles(&painter, t, active_ch, &handles);
+    paint_bezier_handles(&painter, t, active_ch.color(), &handles);
 
     let locks = locks_for_cam(params.locks_by_cam, c.id.0);
     let ictx = GraphInteractCtx {

@@ -151,7 +151,7 @@ struct LayerMotionCollect {
     set_rest_pose: Option<bool>,
     set_edit_on_canvas: Option<bool>,
     set_live_preview: Option<Option<LayerMotionLivePreview>>,
-    open_graph: bool,
+    open_graph: Option<(LayerId, Option<AnimChannelId>)>,
     commands: Vec<(&'static str, Value)>,
 }
 
@@ -601,7 +601,7 @@ fn render_key_stepper_bar(
         let graph_btn = crate::icons::button_with_icon_size(ui, "spline", 20.0, 12.0, false, tl!("Graph"))
             .on_hover_text(tl!("Open Graph Editor (Camera & Graph)"));
         if graph_btn.clicked() {
-            out.open_graph = true;
+            out.open_graph = Some((layer.id, None));
         }
     });
 }
@@ -842,7 +842,7 @@ fn render_channel_context_menu(
         out.set_live_preview = Some(prev);
     }
     if menu_out.open_graph {
-        out.open_graph = true;
+        out.open_graph = Some((layer.id, Some(spec.ch)));
     }
     out.commands.extend(menu_out.commands);
     if menu_out.reset_static {
@@ -1458,8 +1458,8 @@ fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionC
     if let Some(preview) = out.set_live_preview {
         app.ui.timeline.layer_motion_live_preview = preview;
     }
-    if out.open_graph {
-        crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
+    if let Some((lid, ch)) = out.open_graph {
+        crate::panels::timeline_ui::focus_layer_graph(app, ctx, lid, ch);
     }
     for (cmd, params) in out.commands {
         if let Err(err) = app.run(cmd, params) {

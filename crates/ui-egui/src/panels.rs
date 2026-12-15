@@ -69,6 +69,7 @@ pub(super) mod timeline_audio;
 pub(super) mod timeline_camera;
 pub(super) mod timeline_camera_graph;
 pub(super) mod timeline_camera_presets;
+pub(super) mod timeline_layer_graph;
 pub(super) mod timeline_motion_row;
 pub(super) mod timeline_playblast;
 pub(super) mod timeline_popup;

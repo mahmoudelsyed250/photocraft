@@ -646,7 +646,7 @@ fn open_motion_panel_menu_items(ui: &mut egui::Ui, lid: LayerId, is_active_layer
         if !is_active_layer {
             out.actions.push(("layer.select", json!({ "layer": lid.0 })));
         }
-        out.open_panel_cmds.push(("window.panel.cameraStudio", true));
+        out.open_layer_graph = Some(lid);
         ui.close();
     }
 }
