@@ -496,8 +496,25 @@ pub fn render_camera_frame_with_quality(
         return out;
     }
     let poses = collect_shutter_poses(track, frame, fps);
+    let render_2d_particles = |dst: &mut Buffer| {
+        if track.enabled && track.particles.is_active() {
+            let shutter_2d: Vec<(CameraPose, photocraft_doc::CameraDepthPose)> =
+                poses.iter().copied().map(|p| (p, photocraft_doc::CameraDepthPose::default())).collect();
+            let projected = crate::particles::evaluate_particles_for_camera(
+                doc.size,
+                Size::new(out_w, out_h),
+                track,
+                &shutter_2d,
+                frame,
+                fps,
+                false,
+            );
+            crate::particles::rasterize_particles(dst, &projected);
+        }
+    };
     if !doc.has_camera_ignored_layers() {
         let mut out = render_scene_through_poses(doc, &poses, frame, out_w, out_h, quality);
+        render_2d_particles(&mut out);
         if track.enabled && track.post_fx.is_active() {
             crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
         }
@@ -505,6 +522,7 @@ pub fn render_camera_frame_with_quality(
     }
     let (scene_doc, hud_doc) = split_scene_and_hud(doc);
     let mut out = render_scene_through_poses(&scene_doc, &poses, frame, out_w, out_h, quality);
+    render_2d_particles(&mut out);
     if track.enabled && track.post_fx.is_active() {
         crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
     }

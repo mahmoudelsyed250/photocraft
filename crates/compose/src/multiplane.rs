@@ -1415,13 +1415,32 @@ pub fn render_multiplane_frame_with_quality(
     let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
     let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
     let planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
-    if planes.is_empty() {
+    let particles_active = track.enabled && track.particles.is_active();
+    if planes.is_empty() && !particles_active {
         return out;
     }
     let shutter = collect_shutter_samples(track, frame, fps);
+    let projected_particles = if particles_active {
+        crate::particles::evaluate_particles_for_camera(doc.size, out_size, track, &shutter, frame, anim_fps, true)
+    } else {
+        Vec::new()
+    };
+    let mut p_cursor = 0usize;
     let ctx = RenderPlaneCtx { doc, track, shutter: &shutter, out_size, quality, frame, frame_tag: next_render_tag() };
 
     for plane in &planes {
+        if p_cursor < projected_particles.len() {
+            let mut end = p_cursor;
+            while projected_particles.get(end).is_some_and(|pt| pt.z > plane.z_depth) {
+                end += 1;
+            }
+            if end > p_cursor
+                && let Some(slice) = projected_particles.get(p_cursor..end)
+            {
+                crate::particles::rasterize_particles(&mut out, slice);
+                p_cursor = end;
+            }
+        }
         if plane.is_adjustment {
             apply_adjustment_plane(&ctx, plane, &mut out);
         } else if let Some(plane_buf) = render_single_plane(&ctx, plane) {
@@ -1431,6 +1450,11 @@ pub fn render_multiplane_frame_with_quality(
                 composite_blend_over(&mut out, &plane_buf, plane.blend);
             }
         }
+    }
+    if p_cursor < projected_particles.len()
+        && let Some(slice) = projected_particles.get(p_cursor..)
+    {
+        crate::particles::rasterize_particles(&mut out, slice);
     }
     out
 }

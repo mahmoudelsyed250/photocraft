@@ -6,11 +6,12 @@ use std::sync::Arc;
 use photocraft_doc::LabelColor;
 use photocraft_doc::camera::{
     CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraDepthKey, CameraDepthPose, CameraDof, CameraFilmGrain, CameraHaze, CameraId,
-    CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraPose, CameraPostFx, CameraRig, CameraTrack, CameraVignette,
-    HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS, MAX_DEPTH_Z, MAX_DOF_APERTURE,
-    MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP, MAX_POST_FX_BLOOM_INTENSITY,
-    MAX_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_CA_STRENGTH_PX, MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT, MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM,
-    MIN_FOCAL_LENGTH_MM, MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP, MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE,
+    CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraParticles, CameraPose, CameraPostFx, CameraRig, CameraTrack,
+    CameraVignette, HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS, MAX_DEPTH_Z,
+    MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP, MAX_PARTICLE_COUNT,
+    MAX_PARTICLE_SIZE_PX, MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_TURBULENCE_PX, MAX_POST_FX_BLOOM_INTENSITY, MAX_POST_FX_BLOOM_RADIUS_PX,
+    MAX_POST_FX_CA_STRENGTH_PX, MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT, MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM, MIN_FOCAL_LENGTH_MM,
+    MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP, MIN_PARTICLE_SIZE_PX, MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE, ParticleKind,
 };
 use serde_json::{Value, json};
 
@@ -498,6 +499,7 @@ fn camera_info(s: &Session, p: &Value) -> Result<Value> {
         "motionBlur": track.motion_blur,
         "multiplane": track.multiplane,
         "postFx": track.post_fx,
+        "particles": track.particles,
         "depthPose": track.multiplane.eval_depth_at(frame),
         "hasDepthKey": track.multiplane.depth_keys.iter().any(|k| k.frame == frame),
         "depthKeyCount": track.multiplane.depth_keys.len(),
@@ -599,6 +601,7 @@ fn duplicate_camera(s: &mut Session, p: &Value) -> Result<Value> {
             motion_blur: src.motion_blur,
             multiplane: src.multiplane,
             post_fx: src.post_fx,
+            particles: src.particles,
         };
         copy.normalize();
         let key_count = copy.keys.len();
@@ -3683,6 +3686,273 @@ fn set_post_fx(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct ParticlesPatch {
+    reset: bool,
+    preset: Option<CameraParticles>,
+    enabled: Option<bool>,
+    kind: Option<ParticleKind>,
+    count: Option<u16>,
+    size_px: Option<f32>,
+    opacity: Option<f32>,
+    speed_px_s: Option<f32>,
+    wind_px_s: Option<f32>,
+    turbulence_px: Option<f32>,
+    z_min: Option<f32>,
+    z_max: Option<f32>,
+    color_rgb: Option<[f32; 3]>,
+    secondary_color_rgb: Option<[f32; 3]>,
+    additive: Option<bool>,
+    seed: Option<u64>,
+}
+
+fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
+    match name {
+        "rain" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Rain,
+            count: 280,
+            size_px: 3.0,
+            opacity: 0.55,
+            speed_px_s: 1_100.0,
+            wind_px_s: -180.0,
+            turbulence_px: 6.0,
+            z_min: -250.0,
+            z_max: 450.0,
+            color_rgb: [0.80, 0.90, 1.0],
+            secondary_color_rgb: [0.62, 0.78, 0.96],
+            additive: false,
+            seed: 11,
+        }),
+        "snow" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Snow,
+            count: 220,
+            size_px: 6.0,
+            opacity: 0.88,
+            speed_px_s: 95.0,
+            wind_px_s: 28.0,
+            turbulence_px: 30.0,
+            z_min: -300.0,
+            z_max: 500.0,
+            color_rgb: [0.98, 0.99, 1.0],
+            secondary_color_rgb: [0.84, 0.92, 1.0],
+            additive: false,
+            seed: 22,
+        }),
+        "sakura" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Sakura,
+            count: 140,
+            size_px: 9.5,
+            opacity: 0.92,
+            speed_px_s: 85.0,
+            wind_px_s: 95.0,
+            turbulence_px: 48.0,
+            z_min: -250.0,
+            z_max: 450.0,
+            color_rgb: [1.0, 0.76, 0.86],
+            secondary_color_rgb: [1.0, 0.93, 0.96],
+            additive: false,
+            seed: 33,
+        }),
+        "dust" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Dust,
+            count: 160,
+            size_px: 4.5,
+            opacity: 0.55,
+            speed_px_s: -12.0,
+            wind_px_s: 14.0,
+            turbulence_px: 36.0,
+            z_min: -200.0,
+            z_max: 400.0,
+            color_rgb: [1.0, 0.95, 0.78],
+            secondary_color_rgb: [0.95, 0.88, 0.65],
+            additive: true,
+            seed: 44,
+        }),
+        "embers" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Embers,
+            count: 180,
+            size_px: 5.5,
+            opacity: 0.95,
+            speed_px_s: -220.0,
+            wind_px_s: 55.0,
+            turbulence_px: 58.0,
+            z_min: -250.0,
+            z_max: 400.0,
+            color_rgb: [1.0, 0.85, 0.30],
+            secondary_color_rgb: [1.0, 0.36, 0.08],
+            additive: true,
+            seed: 55,
+        }),
+        "heavyStorm" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Rain,
+            count: 650,
+            size_px: 3.5,
+            opacity: 0.70,
+            speed_px_s: 1_650.0,
+            wind_px_s: -480.0,
+            turbulence_px: 14.0,
+            z_min: -350.0,
+            z_max: 550.0,
+            color_rgb: [0.76, 0.86, 0.98],
+            secondary_color_rgb: [0.55, 0.68, 0.86],
+            additive: false,
+            seed: 66,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_particle_kind(cmd: &str, v: &Value) -> Result<ParticleKind> {
+    let raw = v.as_str().ok_or_else(|| bad(cmd, format!("`kind` must be a string, got {v}")))?;
+    match raw {
+        "rain" => Ok(ParticleKind::Rain),
+        "snow" => Ok(ParticleKind::Snow),
+        "dust" => Ok(ParticleKind::Dust),
+        "sakura" => Ok(ParticleKind::Sakura),
+        "embers" => Ok(ParticleKind::Embers),
+        _ => Err(bad(cmd, format!("unknown particle kind `{raw}`"))),
+    }
+}
+
+fn parse_particles_patch(cmd: &str, p: &Value) -> Result<ParticlesPatch> {
+    req_object(cmd, p)?;
+    let reset = opt_bool(cmd, p, "reset")?.unwrap_or(false);
+    let preset = match p.get("preset").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let name = v.as_str().ok_or_else(|| bad(cmd, format!("`preset` must be a string, got {v}")))?;
+            Some(apply_particles_preset(name).ok_or_else(|| bad(cmd, format!("unknown particles preset `{name}`")))?)
+        }
+        None => None,
+    };
+    let enabled = opt_bool(cmd, p, "enabled")?;
+    let kind = match p.get("kind").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_particle_kind(cmd, v)?),
+        None => None,
+    };
+    let count = match p.get("count").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n <= MAX_PARTICLE_COUNT)
+                .ok_or_else(|| bad(cmd, format!("`count` must be an integer in 0..={MAX_PARTICLE_COUNT}, got {v}")))?,
+        ),
+        None => None,
+    };
+    let size_px = opt_f32(cmd, p, "sizePx", MIN_PARTICLE_SIZE_PX, MAX_PARTICLE_SIZE_PX)?;
+    let opacity = opt_f32(cmd, p, "opacity", 0.0, 1.0)?;
+    let speed_px_s = opt_f32(cmd, p, "speedPxS", -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S)?;
+    let wind_px_s = opt_f32(cmd, p, "windPxS", -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S)?;
+    let turbulence_px = opt_f32(cmd, p, "turbulencePx", 0.0, MAX_PARTICLE_TURBULENCE_PX)?;
+    let z_min = opt_f32(cmd, p, "zMin", -MAX_DEPTH_Z, MAX_DEPTH_Z)?;
+    let z_max = opt_f32(cmd, p, "zMax", -MAX_DEPTH_Z, MAX_DEPTH_Z)?;
+    if let (Some(lo), Some(hi)) = (z_min, z_max)
+        && lo > hi
+    {
+        return Err(bad(cmd, "`zMin` must be <= `zMax`"));
+    }
+    let color_rgb = opt_rgb(cmd, p, "colorRgb")?;
+    let secondary_color_rgb = opt_rgb(cmd, p, "secondaryColorRgb")?;
+    let additive = opt_bool(cmd, p, "additive")?;
+    let seed = match p.get("seed").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(cmd, format!("`seed` must be a non-negative integer, got {v}")))?),
+        None => None,
+    };
+    Ok(ParticlesPatch {
+        reset,
+        preset,
+        enabled,
+        kind,
+        count,
+        size_px,
+        opacity,
+        speed_px_s,
+        wind_px_s,
+        turbulence_px,
+        z_min,
+        z_max,
+        color_rgb,
+        secondary_color_rgb,
+        additive,
+        seed,
+    })
+}
+
+fn apply_particles_patch(pt: &mut CameraParticles, patch: &ParticlesPatch) {
+    if let Some(v) = patch.enabled {
+        pt.enabled = v;
+    }
+    if let Some(v) = patch.kind {
+        pt.kind = v;
+    }
+    if let Some(v) = patch.count {
+        pt.count = v;
+    }
+    if let Some(v) = patch.size_px {
+        pt.size_px = v;
+    }
+    if let Some(v) = patch.opacity {
+        pt.opacity = v;
+    }
+    if let Some(v) = patch.speed_px_s {
+        pt.speed_px_s = v;
+    }
+    if let Some(v) = patch.wind_px_s {
+        pt.wind_px_s = v;
+    }
+    if let Some(v) = patch.turbulence_px {
+        pt.turbulence_px = v;
+    }
+    if let Some(v) = patch.z_min {
+        pt.z_min = v;
+    }
+    if let Some(v) = patch.z_max {
+        pt.z_max = v;
+        if patch.z_min.is_none() && pt.z_min > pt.z_max {
+            pt.z_min = pt.z_max;
+        }
+    }
+    if let Some(v) = patch.color_rgb {
+        pt.color_rgb = v;
+    }
+    if let Some(v) = patch.secondary_color_rgb {
+        pt.secondary_color_rgb = v;
+    }
+    if let Some(v) = patch.additive {
+        pt.additive = v;
+    }
+    if let Some(v) = patch.seed {
+        pt.seed = v;
+    }
+}
+
+fn set_particles(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.setParticles";
+    let patch = parse_particles_patch(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+
+    s.edit("Configure 2.5D Particles", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if patch.reset {
+            track.particles = CameraParticles::default();
+        } else if let Some(preset_pt) = patch.preset {
+            track.particles = preset_pt;
+        }
+        apply_particles_patch(&mut track.particles, &patch);
+        track.particles.sanitize();
+        let id = track.id.0;
+        let pt = track.particles;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "particles": pt }))
+    })
+}
+
 struct SetDepthKeyParams {
     cam_id: Option<CameraId>,
     frame: usize,
@@ -4080,7 +4350,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "2D Camera Info",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, frame?:current} → {present, enabled, frame, pose, finalPose, hasKey, keyCount, keys, multiplane, postFx, depthPose, hasDepthKey, depthKeyCount, cameras, cuts}"#,
+            params: r#"{cameraId?:u64, frame?:current} → {present, enabled, frame, pose, finalPose, hasKey, keyCount, keys, multiplane, postFx, particles, depthPose, hasDepthKey, depthKeyCount, cameras, cuts}"#,
             enabled: has_timeline,
             journal: false,
             run: |s, p| camera_info(s, p),
@@ -4404,6 +4674,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_timeline,
             journal: true,
             run: set_post_fx,
+        },
+        CommandSpec {
+            id: "animation.camera.setParticles",
+            label: "Configure 2.5D Particles",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, reset?:bool, preset?:"rain"|"snow"|"sakura"|"dust"|"embers"|"heavyStorm", enabled?:bool, kind?:"rain"|"snow"|"dust"|"sakura"|"embers", count?:0..2000, sizePx?:0.5..64, opacity?:0..1, speedPxS?:-4000..4000, windPxS?:-4000..4000, turbulencePx?:0..300, zMin?:-50000..50000, zMax?:-50000..50000, colorRgb?:[f32;3], secondaryColorRgb?:[f32;3], additive?:bool, seed?:u64} → {cameraId, particles}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: set_particles,
         },
         CommandSpec {
             id: "animation.camera.setDepthKey",
@@ -5878,6 +6158,137 @@ mod tests {
             s.active().unwrap().doc.active_camera().unwrap().post_fx,
             before_hostile,
             "rejected hostile inputs must not mutate post_fx"
+        );
+    }
+
+    #[test]
+    fn camera_set_particles_presets_patches_duplicate_undo_and_hostile_rejection() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.enable", json!({"enabled": true})).unwrap();
+
+        // Curated preset + field overrides in 1 atomic Undo step.
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.camera.setParticles",
+                json!({
+                    "preset": "embers",
+                    "count": 320,
+                    "opacity": 0.9,
+                    "windPxS": 75.0,
+                    "seed": 777
+                }),
+            )
+            .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        assert_eq!(res["particles"]["enabled"], true);
+        assert_eq!(res["particles"]["kind"], "embers");
+        assert_eq!(res["particles"]["count"], 320);
+        assert!((res["particles"]["opacity"].as_f64().unwrap() - 0.9).abs() < 1e-4);
+        assert!((res["particles"]["windPxS"].as_f64().unwrap() - 75.0).abs() < 1e-4);
+        assert_eq!(res["particles"]["additive"], true);
+        assert_eq!(res["particles"]["seed"], 777);
+
+        // animation.camera.info reports particles identically.
+        let info = s.execute("animation.camera.info", json!({})).unwrap();
+        assert_eq!(info["particles"], res["particles"]);
+
+        // Undo reverts atomic preset + overrides cleanly, then test all 6 curated presets.
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.active_camera().unwrap().particles, CameraParticles::default());
+
+        for (preset, expected_kind, expected_count, expected_additive) in [
+            ("rain", "rain", 280, false),
+            ("snow", "snow", 220, false),
+            ("sakura", "sakura", 140, false),
+            ("dust", "dust", 160, true),
+            ("embers", "embers", 180, true),
+            ("heavyStorm", "rain", 650, false),
+        ] {
+            let r = s.execute("animation.camera.setParticles", json!({"preset": preset})).unwrap();
+            assert_eq!(r["particles"]["enabled"], true, "preset {preset} enabled");
+            assert_eq!(r["particles"]["kind"], expected_kind, "preset {preset} kind");
+            assert_eq!(r["particles"]["count"], expected_count, "preset {preset} count");
+            assert_eq!(r["particles"]["additive"], expected_additive, "preset {preset} additive");
+        }
+
+        // Full patch + duplicate preserves particles identically.
+        s.execute(
+            "animation.camera.setParticles",
+            json!({
+                "enabled": true,
+                "kind": "sakura",
+                "count": 210,
+                "sizePx": 11.5,
+                "opacity": 0.82,
+                "speedPxS": 90.0,
+                "windPxS": 120.0,
+                "turbulencePx": 42.0,
+                "zMin": -180.0,
+                "zMax": 360.0,
+                "colorRgb": [1.0, 0.72, 0.84],
+                "secondaryColorRgb": [1.0, 0.90, 0.95],
+                "additive": false,
+                "seed": 404
+            }),
+        )
+        .unwrap();
+        let src_pt = s.active().unwrap().doc.active_camera().unwrap().particles;
+        let dup = s.execute("animation.camera.duplicate", json!({"name": "Dup Particles", "select": true})).unwrap();
+        let dup_id = dup["cameraId"].as_u64().unwrap();
+        let dup_info = s.execute("animation.camera.info", json!({"cameraId": dup_id})).unwrap();
+        let dup_pt: CameraParticles = serde_json::from_value(dup_info["particles"].clone()).unwrap();
+        assert_eq!(dup_pt, src_pt, "duplicated camera must preserve particles identically");
+
+        // reset: true restores default in 1 Undo step, and undo restores src_pt.
+        let past_reset = s.active().unwrap().history.past_len();
+        let reset_r = s.execute("animation.camera.setParticles", json!({"reset": true})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_reset + 1);
+        let reset_pt: CameraParticles = serde_json::from_value(reset_r["particles"].clone()).unwrap();
+        assert_eq!(reset_pt, CameraParticles::default());
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.active_camera().unwrap().particles, src_pt);
+
+        // Hostile-input rejection without mutating state.
+        let before_hostile = s.active().unwrap().doc.active_camera().unwrap().particles;
+        for bad_params in [
+            json!({"preset": "unknownPreset"}),
+            json!({"preset": 123}),
+            json!({"kind": "tornado"}),
+            json!({"kind": 42}),
+            json!({"count": 2001}),
+            json!({"count": -5}),
+            json!({"count": 10.5}),
+            json!({"sizePx": 0.0}),
+            json!({"sizePx": -1.0}),
+            json!({"sizePx": 100.0}),
+            json!({"sizePx": "NaN"}),
+            json!({"opacity": 1.5}),
+            json!({"speedPxS": 5000.0}),
+            json!({"windPxS": -5000.0}),
+            json!({"turbulencePx": -2.0}),
+            json!({"turbulencePx": 500.0}),
+            json!({"zMin": 400.0, "zMax": 100.0}),
+            json!({"zMin": 90000.0}),
+            json!({"colorRgb": [1.0, 0.5]}),
+            json!({"colorRgb": [1.0, -0.1, 0.5]}),
+            json!({"secondaryColorRgb": [1.2, 0.5, 0.5]}),
+            json!({"seed": -1}),
+            json!({"seed": "abc"}),
+            json!({"additive": "yes"}),
+            json!({"enabled": 1}),
+        ] {
+            assert!(
+                s.execute("animation.camera.setParticles", bad_params.clone()).is_err(),
+                "expected hostile params to fail: {bad_params}"
+            );
+        }
+        assert_eq!(
+            s.active().unwrap().doc.active_camera().unwrap().particles,
+            before_hostile,
+            "rejected hostile inputs must not mutate particles"
         );
     }
 }

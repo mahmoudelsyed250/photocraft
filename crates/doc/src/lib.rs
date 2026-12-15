@@ -45,9 +45,9 @@ pub use audio::{
 pub use blend_if::{BlendIf, BlendRange};
 pub use camera::{
     CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraCut, CameraCutTrack, CameraDepthKey, CameraDepthPose, CameraDof,
-    CameraFilmGrain, CameraHaze, CameraId, CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraPose, CameraPostFx,
-    CameraRig, CameraSafeGuides, CameraTrack, CameraVignette, HandheldPreset, HandheldShake, ImpactShake, LayerDepthProjection, clamp_depth_z,
-    pivot_zoom_rotate_offset,
+    CameraFilmGrain, CameraHaze, CameraId, CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraParticles, CameraPose,
+    CameraPostFx, CameraRig, CameraSafeGuides, CameraTrack, CameraVignette, HandheldPreset, HandheldShake, ImpactShake, LayerDepthProjection,
+    ParticleKind, clamp_depth_z, pivot_zoom_rotate_offset,
 };
 pub use comps::{Artboard, ArtboardBackground, CompAppearance, CompLayerState, LayerComp};
 pub use effects::{

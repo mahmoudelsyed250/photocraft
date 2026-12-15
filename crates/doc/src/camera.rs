@@ -84,6 +84,16 @@ pub const MIN_POST_FX_GRAIN_SIZE: f32 = 1.0;
 pub const MAX_POST_FX_GRAIN_SIZE: f32 = 4.0;
 /// Maximum Cinema Letterbox bar height percentage per edge.
 pub const MAX_POST_FX_LETTERBOX_PCT: f32 = 35.0;
+/// Maximum number of simultaneous 2.5D analytical particles per camera track.
+pub const MAX_PARTICLE_COUNT: u16 = 2_000;
+/// Minimum particle base diameter in pixels.
+pub const MIN_PARTICLE_SIZE_PX: f32 = 0.5;
+/// Maximum particle base diameter in pixels.
+pub const MAX_PARTICLE_SIZE_PX: f32 = 64.0;
+/// Maximum absolute particle drift or wind speed in pixels per second.
+pub const MAX_PARTICLE_SPEED_PX_S: f32 = 4_000.0;
+/// Maximum particle sway turbulence amplitude in pixels.
+pub const MAX_PARTICLE_TURBULENCE_PX: f32 = 300.0;
 
 /// Clamps a Z depth coordinate into `[-MAX_DEPTH_Z, MAX_DEPTH_Z]`, mapping non-finite values to `0.0`.
 pub fn clamp_depth_z(z: f32) -> f32 {
@@ -1411,6 +1421,114 @@ impl CameraPostFx {
     }
 }
 
+/// Visual style of deterministic analytical 2.5D camera particles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ParticleKind {
+    Rain,
+    #[default]
+    Snow,
+    Dust,
+    Sakura,
+    Embers,
+}
+
+/// Deterministic analytical 2.5D particle & atmosphere settings stored per camera track.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraParticles {
+    pub enabled: bool,
+    pub kind: ParticleKind,
+    pub count: u16,
+    pub size_px: f32,
+    pub opacity: f32,
+    pub speed_px_s: f32,
+    pub wind_px_s: f32,
+    pub turbulence_px: f32,
+    pub z_min: f32,
+    pub z_max: f32,
+    pub color_rgb: [f32; 3],
+    pub secondary_color_rgb: [f32; 3],
+    pub additive: bool,
+    pub seed: u64,
+}
+
+impl Default for CameraParticles {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kind: ParticleKind::Snow,
+            count: 180,
+            size_px: 5.0,
+            opacity: 0.85,
+            speed_px_s: 110.0,
+            wind_px_s: 25.0,
+            turbulence_px: 24.0,
+            z_min: -300.0,
+            z_max: 500.0,
+            color_rgb: [0.95, 0.97, 1.0],
+            secondary_color_rgb: [0.82, 0.90, 1.0],
+            additive: false,
+            seed: 1,
+        }
+    }
+}
+
+impl CameraParticles {
+    /// True when particles are enabled with non-zero count and visible opacity.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.count > 0 && self.opacity > 1e-4
+    }
+
+    /// Exact default check so default tracks omit `particles` when serialized to JSON.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Clamps every field into safe bounded ranges and guarantees `z_max >= z_min`.
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.count = self.count.min(MAX_PARTICLE_COUNT);
+        self.size_px = finite_clamp(self.size_px, def.size_px, MIN_PARTICLE_SIZE_PX, MAX_PARTICLE_SIZE_PX);
+        self.opacity = finite_clamp(self.opacity, def.opacity, 0.0, 1.0);
+        self.speed_px_s = finite_clamp(self.speed_px_s, def.speed_px_s, -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S);
+        self.wind_px_s = finite_clamp(self.wind_px_s, def.wind_px_s, -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S);
+        self.turbulence_px = finite_clamp(self.turbulence_px, def.turbulence_px, 0.0, MAX_PARTICLE_TURBULENCE_PX);
+        self.z_min = clamp_depth_z(self.z_min);
+        self.z_max = clamp_depth_z(self.z_max).max(self.z_min);
+        for (ch, d) in self.color_rgb.iter_mut().zip(def.color_rgb) {
+            *ch = finite_clamp(*ch, d, 0.0, 1.0);
+        }
+        for (ch, d) in self.secondary_color_rgb.iter_mut().zip(def.secondary_color_rgb) {
+            *ch = finite_clamp(*ch, d, 0.0, 1.0);
+        }
+    }
+
+    /// Feeds canonicalized particle settings into a frame content stamp hasher.
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        if self.enabled {
+            (self.kind as u8).hash(h);
+            self.count.min(MAX_PARTICLE_COUNT).hash(h);
+            canon_bits(self.size_px).hash(h);
+            canon_bits(self.opacity).hash(h);
+            canon_bits(self.speed_px_s).hash(h);
+            canon_bits(self.wind_px_s).hash(h);
+            canon_bits(self.turbulence_px).hash(h);
+            canon_bits(self.z_min).hash(h);
+            canon_bits(self.z_max).hash(h);
+            for ch in self.color_rgb {
+                canon_bits(ch).hash(h);
+            }
+            for ch in self.secondary_color_rgb {
+                canon_bits(ch).hash(h);
+            }
+            self.additive.hash(h);
+            self.seed.hash(h);
+        }
+    }
+}
+
 /// Optional document-level 2D animation camera track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1430,6 +1548,8 @@ pub struct CameraTrack {
     pub multiplane: CameraMultiplane,
     #[serde(default, skip_serializing_if = "CameraPostFx::is_default")]
     pub post_fx: CameraPostFx,
+    #[serde(default, skip_serializing_if = "CameraParticles::is_default")]
+    pub particles: CameraParticles,
 }
 
 impl Default for CameraTrack {
@@ -1448,6 +1568,7 @@ impl Default for CameraTrack {
             motion_blur: CameraMotionBlur::default(),
             multiplane: CameraMultiplane::default(),
             post_fx: CameraPostFx::default(),
+            particles: CameraParticles::default(),
         }
     }
 }
@@ -1481,6 +1602,7 @@ impl CameraTrack {
         self.motion_blur.sanitize();
         self.multiplane.normalize();
         self.post_fx.sanitize();
+        self.particles.sanitize();
         self.impact_shakes.truncate(MAX_IMPACT_SHAKES);
         for imp in &mut self.impact_shakes {
             imp.sanitize();
@@ -2393,6 +2515,58 @@ mod tests {
         let encoded = serde_json::to_string(&track).expect("serialize postFx track");
         assert!(encoded.contains("postFx"), "non-default postFx must serialize");
         let decoded: CameraTrack = serde_json::from_str(&encoded).expect("deserialize postFx track");
+        assert_eq!(decoded, track);
+    }
+
+    #[test]
+    fn camera_particles_defaults_sanitize_and_serde_skip_when_default() {
+        let default_track = CameraTrack::default();
+        assert!(default_track.particles.is_default());
+        assert!(!default_track.particles.is_active());
+        let default_json = serde_json::to_string(&default_track).expect("serialize default track");
+        assert!(!default_json.contains("particles"), "default particles must be skipped: {default_json}");
+
+        let mut hostile = CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Embers,
+            count: 9_999,
+            size_px: f32::NAN,
+            opacity: 2.5,
+            speed_px_s: -99_999.0,
+            wind_px_s: f32::INFINITY,
+            turbulence_px: -40.0,
+            z_min: 600.0,
+            z_max: 200.0,
+            color_rgb: [f32::NAN, -0.5, 3.0],
+            secondary_color_rgb: [f32::NEG_INFINITY, 0.4, 1.5],
+            additive: true,
+            seed: 42,
+        };
+        hostile.sanitize();
+        let def = CameraParticles::default();
+        assert!(hostile.is_active());
+        assert_eq!(hostile.count, MAX_PARTICLE_COUNT);
+        assert_eq!(hostile.size_px, def.size_px);
+        assert_eq!(hostile.opacity, 1.0);
+        assert_eq!(hostile.speed_px_s, -MAX_PARTICLE_SPEED_PX_S);
+        assert_eq!(hostile.wind_px_s, def.wind_px_s);
+        assert_eq!(hostile.turbulence_px, 0.0);
+        assert_eq!(hostile.z_min, 600.0);
+        assert_eq!(hostile.z_max, 600.0);
+        assert_eq!(hostile.color_rgb, [def.color_rgb[0], 0.0, 1.0]);
+        assert_eq!(hostile.secondary_color_rgb, [def.secondary_color_rgb[0], 0.4, 1.0]);
+
+        let mut low_size = CameraParticles { size_px: 0.01, z_min: f32::NAN, z_max: -90_000.0, ..CameraParticles::default() };
+        low_size.sanitize();
+        assert_eq!(low_size.size_px, MIN_PARTICLE_SIZE_PX);
+        assert_eq!(low_size.z_min, 0.0);
+        assert_eq!(low_size.z_max, 0.0);
+
+        let mut track = CameraTrack { particles: hostile, ..CameraTrack::default() };
+        track.normalize();
+        let encoded = serde_json::to_string(&track).expect("serialize particles track");
+        assert!(encoded.contains("particles"), "non-default particles must serialize");
+        let decoded: CameraTrack = serde_json::from_str(&encoded).expect("deserialize particles track");
         assert_eq!(decoded, track);
     }
 }

@@ -34,6 +34,7 @@ pub mod motion;
 pub mod multichannel;
 pub mod native;
 pub mod native_lab;
+pub mod particles;
 pub mod pattern;
 pub mod proxy;
 pub mod psblend;

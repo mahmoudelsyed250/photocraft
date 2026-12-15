@@ -1399,4 +1399,57 @@ mod tests {
         let legacy_track: CameraTrack = serde_json::from_value(legacy_val).expect("deserialize legacy CameraTrack");
         assert_eq!(legacy_track.post_fx, CameraPostFx::default());
     }
+
+    #[test]
+    fn test_pcraft_roundtrip_camera_particles_and_legacy_default() {
+        use photocraft_doc::{CameraAspectPreset, CameraParticles, CameraRig, CameraTrack, ParticleKind};
+
+        let mut doc = Document::new("particles-doc", photocraft_geom::Size::new(128, 72), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        let mut rig = CameraRig::default();
+        let cam_pt_id = rig.add_camera(Some("Storm"), CameraAspectPreset::Widescreen16x9).expect("cam pt").id;
+        let cam_def_id = rig.add_camera(Some("DefaultCam"), CameraAspectPreset::MatchCanvas).expect("cam def").id;
+        let custom_pt = CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Embers,
+            count: 360,
+            size_px: 7.25,
+            opacity: 0.92,
+            speed_px_s: -240.0,
+            wind_px_s: 64.5,
+            turbulence_px: 52.0,
+            z_min: -260.0,
+            z_max: 420.0,
+            color_rgb: [1.0, 0.86, 0.32],
+            secondary_color_rgb: [1.0, 0.34, 0.06],
+            additive: true,
+            seed: 9001,
+        };
+        if let Some(track) = rig.camera_mut(cam_pt_id) {
+            track.particles = custom_pt;
+        }
+        rig.active_camera_id = Some(cam_pt_id);
+        doc.cameras = Some(rig);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+        doc.sync_legacy_timeline_camera();
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save particles pcraft");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let loaded = crate::load_from_bytes(&bytes).expect("load particles pcraft");
+
+        assert_eq!(loaded.cameras, doc.cameras);
+        let loaded_rig = loaded.cameras.as_ref().expect("loaded rig");
+        assert_eq!(loaded_rig.camera(cam_pt_id).expect("pt cam").particles, custom_pt);
+        assert_eq!(loaded_rig.camera(cam_def_id).expect("default cam").particles, CameraParticles::default());
+
+        // Default CameraTrack omits "particles" from manifest JSON.
+        let manifest_rig = manifest.document.cameras.as_ref().expect("manifest rig");
+        let def_track_json = serde_json::to_string(manifest_rig.camera(cam_def_id).expect("manifest def cam")).expect("def cam json");
+        assert!(!def_track_json.contains("particles"), "default CameraTrack must omit particles: {def_track_json}");
+
+        // Legacy CameraTrack JSON missing "particles" deserializes cleanly to CameraParticles::default().
+        let mut legacy_val = serde_json::to_value(manifest_rig.camera(cam_pt_id).expect("manifest pt cam")).expect("pt cam val");
+        legacy_val.as_object_mut().expect("camera json object").remove("particles");
+        let legacy_track: CameraTrack = serde_json::from_value(legacy_val).expect("deserialize legacy CameraTrack");
+        assert_eq!(legacy_track.particles, CameraParticles::default());
+    }
 }
