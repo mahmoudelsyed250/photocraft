@@ -18,6 +18,10 @@ use crate::panels::timeline_camera::{
     CAMERA_ROW_H, CUTS_ROW_H, CameraMenuResult, CameraUiState, paint_camera_cuts_stack_header, paint_camera_cuts_track_row,
     paint_camera_stack_header, paint_camera_track_row,
 };
+use crate::panels::timeline_motion_row::{
+    MOTION_ROW_H, MotionRowUiState, MotionTrackRowParams, paint_and_interact_motion_row, paint_motion_key_micro_dots,
+    paint_motion_stack_left_header,
+};
 use crate::panels::timeline_ruler;
 use crate::theme::Tokens;
 use crate::timeline_ui::{
@@ -57,9 +61,97 @@ pub(crate) struct StackRowInfo {
     pub is_video: bool,
     pub is_group: bool,
     pub has_anim_fx: bool,
+    pub has_motion_keys: bool,
+    pub motion_enabled: bool,
     pub depth: usize,
     pub collapsed: bool,
     pub descendant_video_ids: Vec<LayerId>,
+}
+
+/// Distinguishes a standard 26px layer row from its optional expanded 20px Motion Keys sub-row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StackVisualRowKind {
+    Layer(usize),
+    MotionSubRow(usize),
+}
+
+/// One variable-height visual row entry in Multi-Track Stack View.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StackVisualRow {
+    pub kind: StackVisualRowKind,
+    pub y_top: f32,
+    pub height: f32,
+}
+
+/// Builds the ordered variable-height visual rows (26px layers + 20px expanded motion sub-rows)
+/// and returns `(visual_rows, total_height)`.
+pub(crate) fn build_stack_visual_rows(
+    rows: &[StackRowInfo],
+    expanded_motion_layers: &BTreeSet<u64>,
+) -> (Vec<StackVisualRow>, f32) {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut y = 0.0f32;
+    for (idx, row) in rows.iter().enumerate() {
+        out.push(StackVisualRow {
+            kind: StackVisualRowKind::Layer(idx),
+            y_top: y,
+            height: ROW_H,
+        });
+        y += ROW_H;
+        if row.has_motion_keys && expanded_motion_layers.contains(&row.id.0) {
+            out.push(StackVisualRow {
+                kind: StackVisualRowKind::MotionSubRow(idx),
+                y_top: y,
+                height: MOTION_ROW_H,
+            });
+            y += MOTION_ROW_H;
+        }
+    }
+    (out, y)
+}
+
+/// Returns the inclusive `(first, last)` indices of visual rows intersecting `[vis_top, vis_bottom)`
+/// in `O(log N)` via `partition_point`.
+pub(crate) fn visible_visual_row_range(
+    vrows: &[StackVisualRow],
+    vis_top: f32,
+    vis_bottom: f32,
+) -> Option<(usize, usize)> {
+    if vrows.is_empty() || !vis_top.is_finite() || !vis_bottom.is_finite() || vis_bottom <= vis_top {
+        return None;
+    }
+    let first = vrows.partition_point(|vr| vr.y_top + vr.height <= vis_top);
+    if first >= vrows.len() {
+        return None;
+    }
+    let after_last = vrows.partition_point(|vr| vr.y_top < vis_bottom);
+    if after_last <= first {
+        return None;
+    }
+    Some((first, after_last - 1))
+}
+
+/// Returns the visual row index containing `rel_y` (relative to the top of the layers stack).
+pub(crate) fn visual_row_at_y(vrows: &[StackVisualRow], rel_y: f32) -> Option<usize> {
+    if vrows.is_empty() || !rel_y.is_finite() || rel_y < 0.0 {
+        return None;
+    }
+    let idx = vrows.partition_point(|vr| vr.y_top + vr.height <= rel_y);
+    vrows.get(idx).and_then(|vr| (rel_y >= vr.y_top && rel_y < vr.y_top + vr.height).then_some(idx))
+}
+
+fn layer_idx_at_clamped_y(vrows: &[StackVisualRow], rel_y: f32) -> Option<usize> {
+    if vrows.is_empty() {
+        return None;
+    }
+    let vr_idx = if !rel_y.is_finite() || rel_y < 0.0 {
+        0
+    } else {
+        visual_row_at_y(vrows, rel_y).unwrap_or(vrows.len() - 1)
+    };
+    vrows.get(vr_idx).map(|vr| match vr.kind {
+        StackVisualRowKind::Layer(idx) | StackVisualRowKind::MotionSubRow(idx) => idx,
+    })
 }
 
 /// Lists layers (top-to-bottom matching Layers panel) that hold a non-empty cel at `frame`.
@@ -153,6 +245,8 @@ fn collect_tree_rows(
                 continue;
             }
             let collapsed = collapsed_groups.contains(&layer.id.0);
+            let has_motion_keys = layer.anim_motion.as_deref().is_some_and(photocraft_doc::motion::LayerMotion::has_any_keys);
+            let motion_enabled = layer.anim_motion.as_deref().is_some_and(|m| m.enabled);
             out.push(StackRowInfo {
                 id: layer.id,
                 name: layer.name.clone(),
@@ -160,6 +254,8 @@ fn collect_tree_rows(
                 is_video: false,
                 is_group: true,
                 has_anim_fx: layer.anim_fx.is_some(),
+                has_motion_keys,
+                motion_enabled,
                 depth,
                 collapsed,
                 descendant_video_ids: desc_videos,
@@ -170,6 +266,8 @@ fn collect_tree_rows(
             continue;
         }
 
+        let has_motion_keys = layer.anim_motion.as_deref().is_some_and(photocraft_doc::motion::LayerMotion::has_any_keys);
+        let motion_enabled = layer.anim_motion.as_deref().is_some_and(|m| m.enabled);
         let Some(video) = &layer.video else {
             if include_static || active_layer == Some(layer.id) {
                 out.push(StackRowInfo {
@@ -179,6 +277,8 @@ fn collect_tree_rows(
                     is_video: false,
                     is_group: false,
                     has_anim_fx: layer.anim_fx.is_some(),
+                    has_motion_keys,
+                    motion_enabled,
                     depth,
                     collapsed: false,
                     descendant_video_ids: Vec::new(),
@@ -198,6 +298,8 @@ fn collect_tree_rows(
                 is_video: true,
                 is_group: false,
                 has_anim_fx: layer.anim_fx.is_some(),
+                has_motion_keys,
+                motion_enabled,
                 depth,
                 collapsed: false,
                 descendant_video_ids: Vec::new(),
@@ -489,7 +591,7 @@ fn paint_stack_row_zoomed_out(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_stack_row_cells(
+fn paint_stack_row_cells_body(
     painter: &egui::Painter,
     t: &Tokens,
     doc: &Document,
@@ -619,6 +721,35 @@ fn paint_stack_row_cells(
         }
     }
     paint_selection_runs(painter, t, row_rect.left(), row_rect.top() + 1.5, row_rect.bottom() - 1.5, p, draw_start, draw_end, &visual_sel);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_stack_row_cells(
+    painter: &egui::Painter,
+    t: &Tokens,
+    doc: &Document,
+    row: &StackRowInfo,
+    row_rect: Rect,
+    p: f32,
+    fps: f32,
+    video: Option<&VideoData>,
+    first_vis: usize,
+    last_vis: usize,
+    draw_start: usize,
+    draw_end: usize,
+    cur: usize,
+    is_active_row: bool,
+    selection: &TimelineSelection,
+    active_stretch: Option<(usize, i32)>,
+) {
+    paint_stack_row_cells_body(
+        painter, t, doc, row, row_rect, p, fps, video, first_vis, last_vis, draw_start, draw_end, cur, is_active_row, selection, active_stretch,
+    );
+    if row.has_motion_keys
+        && let Some(motion) = doc.layer(row.id).and_then(|l| l.anim_motion.as_deref())
+    {
+        paint_motion_key_micro_dots(painter, t, motion, row_rect.left(), row_rect.bottom(), p, first_vis, last_vis);
+    }
 }
 
 struct StackRulerScroll<'a> {
@@ -1067,6 +1198,7 @@ fn render_left_header_row(
     names_collapsed: bool,
     selection: &TimelineSelection,
     stack_col: &mut StackColumnState,
+    motion_ui: &MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     let row_multi_sel = stack_col.selected_layers.contains(&row.id);
@@ -1089,7 +1221,29 @@ fn render_left_header_row(
     render_left_header_eye(ui, t, app, eye_rect, row, cur, selection, out);
     let indent = (row.depth.min(4) as f32) * 10.0;
     let text_left = render_left_header_badges(ui, app, t, row_rect, row, eye_rect.right() + 3.0 + indent, out);
-    let body_rect = Rect::from_min_max(pos2(text_left.min(row_rect.right() - 12.0), row_rect.top()), row_rect.max);
+    let mut body_max_x = row_rect.right();
+    if row.has_motion_keys {
+        let expanded = motion_ui.expanded_layers.contains(&row.id.0);
+        let tog_rect = Rect::from_min_max(pos2(row_rect.right() - 16.0, row_rect.top() + 3.0), pos2(row_rect.right() - 1.0, row_rect.bottom() - 3.0));
+        let tog_resp = ui.interact(tog_rect, ui.make_persistent_id(("tl-row-motion-tog", row.id.0)), Sense::click());
+        let tint = if expanded {
+            t.warning
+        } else if row.motion_enabled {
+            t.accent_text
+        } else {
+            t.text_dim
+        };
+        crate::icons::paint(ui, tog_rect, "diamond", 10.5, tint);
+        let tip = if expanded { tl!("Collapse motion keys row") } else { tl!("Expand motion keys row") };
+        let tog_resp = tog_resp.on_hover_text(tip);
+        let access = format!("Toggle motion row {}", row.name);
+        tog_resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, access.clone()));
+        if tog_resp.clicked() {
+            out.toggle_motion_expand = Some(row.id.0);
+        }
+        body_max_x -= 16.0;
+    }
+    let body_rect = Rect::from_min_max(pos2(text_left.min(body_max_x - 12.0), row_rect.top()), pos2(body_max_x, row_rect.bottom()));
     render_left_header_body(ui, app, t, rows, body_rect, row, is_active, selection, stack_col, out);
 }
 
@@ -1101,24 +1255,54 @@ fn render_sticky_left_headers(
     left_rect: Rect,
     scroll_y: f32,
     rows: &[StackRowInfo],
-    first_row: usize,
-    last_row: usize,
+    vrows: &[StackVisualRow],
+    vis_vrows: Option<(usize, usize)>,
     active_layer: Option<LayerId>,
     cur: usize,
     names_collapsed: bool,
     selection: &TimelineSelection,
     stack_col: &mut StackColumnState,
+    motion_ui: &MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     ui.painter().rect_filled(left_rect, egui::CornerRadius::ZERO, t.chrome);
     let content_y0 = left_rect.top() - scroll_y;
-    for row_idx in first_row..=last_row {
-        let Some(row) = rows.get(row_idx) else { continue };
-        let row_rect = Rect::from_min_size(pos2(left_rect.left(), content_y0 + row_idx as f32 * ROW_H), vec2(left_rect.width(), ROW_H));
-        if !row_rect.intersects(left_rect) {
-            continue;
+    if let Some((first_vr, last_vr)) = vis_vrows {
+        for vr_idx in first_vr..=last_vr {
+            let Some(vr) = vrows.get(vr_idx) else { continue };
+            let row_rect = Rect::from_min_size(pos2(left_rect.left(), content_y0 + vr.y_top), vec2(left_rect.width(), vr.height));
+            if !row_rect.intersects(left_rect) {
+                continue;
+            }
+            match vr.kind {
+                StackVisualRowKind::Layer(row_idx) => {
+                    let Some(row) = rows.get(row_idx) else { continue };
+                    render_left_header_row(
+                        ui,
+                        app,
+                        t,
+                        rows,
+                        row_rect,
+                        row,
+                        active_layer == Some(row.id),
+                        cur,
+                        names_collapsed,
+                        selection,
+                        stack_col,
+                        motion_ui,
+                        out,
+                    );
+                }
+                StackVisualRowKind::MotionSubRow(row_idx) => {
+                    let Some(row) = rows.get(row_idx) else { continue };
+                    let locked = app.session.active().is_some_and(|st| {
+                        let locks = st.doc.effective_locks(row.id);
+                        locks.all || locks.pixels
+                    });
+                    paint_motion_stack_left_header(ui, t, row_rect, row.id, &row.name, row.motion_enabled, locked, names_collapsed, out);
+                }
+            }
         }
-        render_left_header_row(ui, app, t, rows, row_rect, row, active_layer == Some(row.id), cur, names_collapsed, selection, stack_col, out);
     }
 
     if let Some(drag) = stack_col.layer_drag {
@@ -1128,15 +1312,31 @@ fn render_sticky_left_headers(
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(pos) = pos_opt
                 && left_rect.contains(pos)
-                && !rows.is_empty()
+                && !vrows.is_empty()
             {
-                let idx = (((pos.y - content_y0) / ROW_H).floor() as isize).clamp(0, (rows.len() - 1) as isize) as usize;
-                if let Some(target_row) = rows.get(idx) {
-                    let r_rect = Rect::from_min_size(pos2(left_rect.left(), content_y0 + idx as f32 * ROW_H), vec2(left_rect.width(), ROW_H));
-                    let above = pos.y < r_rect.center().y;
-                    stack_col.layer_drag = Some(StackLayerDrag { drag_id: drag.drag_id, target: Some((target_row.id, above)) });
-                    let line_y = if above { r_rect.top() } else { r_rect.bottom() };
-                    ui.painter().line_segment([pos2(left_rect.left(), line_y), pos2(left_rect.right(), line_y)], Stroke::new(2.0, t.accent));
+                let rel_y = pos.y - content_y0;
+                let vr_idx = if rel_y < 0.0 {
+                    0
+                } else {
+                    visual_row_at_y(vrows, rel_y).unwrap_or(vrows.len() - 1)
+                };
+                if let Some(vr) = vrows.get(vr_idx) {
+                    let (layer_idx, above, line_y) = match vr.kind {
+                        StackVisualRowKind::Layer(li) => {
+                            let top = content_y0 + vr.y_top;
+                            let bot = top + vr.height;
+                            let ab = pos.y < (top + bot) * 0.5;
+                            (li, ab, if ab { top } else { bot })
+                        }
+                        StackVisualRowKind::MotionSubRow(li) => {
+                            let bot = content_y0 + vr.y_top + vr.height;
+                            (li, false, bot)
+                        }
+                    };
+                    if let Some(target_row) = rows.get(layer_idx) {
+                        stack_col.layer_drag = Some(StackLayerDrag { drag_id: drag.drag_id, target: Some((target_row.id, above)) });
+                        ui.painter().line_segment([pos2(left_rect.left(), line_y), pos2(left_rect.right(), line_y)], Stroke::new(2.0, t.accent));
+                    }
                 }
             }
         } else if let Some(StackLayerDrag { drag_id, target: Some((target_id, above)) }) = stack_col.layer_drag.take()
@@ -1244,6 +1444,7 @@ fn handle_stack_cell_drag(
     ui: &egui::Ui,
     resp: &egui::Response,
     rows: &[StackRowInfo],
+    vrows: &[StackVisualRow],
     row: &StackRowInfo,
     row_rect: Rect,
     cell_rect: Rect,
@@ -1313,8 +1514,11 @@ fn handle_stack_cell_drag(
         if let Some(StripDrag::RangeSelect { anchor_layer, anchor_frame, additive }) = *strip_drag {
             let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())).unwrap_or(cell_rect.center());
             let hovered_f = (((pos.x - grid_origin_x) / p).floor() as isize).clamp(0, (len - 1) as isize) as usize;
-            let hovered_r = (((pos.y - canvas_top) / ROW_H).floor() as isize).clamp(0, (rows.len().saturating_sub(1)) as isize) as usize;
-            let target_layer = rows.get(hovered_r).filter(|r| r.is_video && !r.is_group).map_or(row.id, |r| r.id);
+            let hovered_r = layer_idx_at_clamped_y(vrows, pos.y - canvas_top);
+            let target_layer = hovered_r
+                .and_then(|idx| rows.get(idx))
+                .filter(|r| r.is_video && !r.is_group)
+                .map_or(row.id, |r| r.id);
             let layers = stack_video_layers_between(rows, anchor_layer, target_layer);
             let (lo, hi) = (anchor_frame.min(hovered_f), anchor_frame.max(hovered_f));
             if additive {
@@ -1332,13 +1536,14 @@ fn handle_stack_cell_drag(
             let min_f = selection.frame_bounds().map_or(*grab_frame, |(lo, _)| lo);
             let raw = hovered_f as i32 - *grab_frame as i32;
             *delta = raw.max(-(min_f as i32));
-            let hovered_r = (((pos.y - canvas_top) / ROW_H).floor() as isize).clamp(0, (rows.len().saturating_sub(1)) as isize) as usize;
+            let hovered_r = layer_idx_at_clamped_y(vrows, pos.y - canvas_top);
             let single_layer = match selection {
                 TimelineSelection::Drawing(m) => m.len() <= 1,
                 _ => true,
             };
             *target_layer = if single_layer {
-                rows.get(hovered_r)
+                hovered_r
+                    .and_then(|idx| rows.get(idx))
                     .filter(|r| r.is_video && !r.is_group && r.id != *grab_layer)
                     .map(|r| r.id)
             } else {
@@ -1413,9 +1618,11 @@ fn handle_stack_cell_click(
     selection: &mut TimelineSelection,
     selection_anchor: &mut Option<SelectionAnchor>,
     context_frame: &mut Option<usize>,
+    motion_ui: &mut MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     if resp.clicked() {
+        *motion_ui.selected_keys = None;
         let mods = ui.input(|i| i.modifiers);
         if mods.shift && (mods.command || mods.ctrl) {
             let anchor = selection_anchor.unwrap_or(SelectionAnchor { layer: row.id, frame: cur });
@@ -1535,6 +1742,7 @@ fn interact_stack_static_row(
 fn interact_stack_row_zoomed_out(
     ui: &mut egui::Ui,
     rows: &[StackRowInfo],
+    vrows: &[StackVisualRow],
     row: &StackRowInfo,
     row_rect: Rect,
     vis_rect: Rect,
@@ -1554,6 +1762,7 @@ fn interact_stack_row_zoomed_out(
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
     scrub: &mut ScrubDragState,
+    motion_ui: &mut MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     if vis_rect.width() <= 0.0 {
@@ -1573,6 +1782,7 @@ fn interact_stack_row_zoomed_out(
         ui,
         &resp,
         rows,
+        vrows,
         row,
         row_rect,
         cell_rect,
@@ -1593,7 +1803,7 @@ fn interact_stack_row_zoomed_out(
         link_tracks,
         out,
     );
-    handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, out);
+    handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, motion_ui, out);
     if v.is_some() {
         let row_sel = selection.active_layer_frames(Some(row.id));
         let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
@@ -1621,6 +1831,7 @@ fn interact_stack_row_zoomed_out(
 fn interact_stack_row(
     ui: &mut egui::Ui,
     rows: &[StackRowInfo],
+    vrows: &[StackVisualRow],
     row: &StackRowInfo,
     row_rect: Rect,
     grid_origin_x: f32,
@@ -1641,6 +1852,7 @@ fn interact_stack_row(
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
     scrub: &mut ScrubDragState,
+    motion_ui: &mut MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     if row.is_group {
@@ -1658,8 +1870,8 @@ fn interact_stack_row(
     }
     if p < 4.0 {
         interact_stack_row_zoomed_out(
-            ui, rows, row, row_rect, vis_row_rect, grid_origin_x, canvas_top, p, len, cur, is_active_row, v,
-            work_cropped, has_clip, link_tracks, selection, selection_anchor, drag_base, strip_drag, context_frame, scrub, out,
+            ui, rows, vrows, row, row_rect, vis_row_rect, grid_origin_x, canvas_top, p, len, cur, is_active_row, v,
+            work_cropped, has_clip, link_tracks, selection, selection_anchor, drag_base, strip_drag, context_frame, scrub, motion_ui, out,
         );
         return;
     }
@@ -1688,6 +1900,7 @@ fn interact_stack_row(
             ui,
             &resp,
             rows,
+            vrows,
             row,
             row_rect,
             cell_rect,
@@ -1708,7 +1921,7 @@ fn interact_stack_row(
             link_tracks,
             out,
         );
-        handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, out);
+        handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, motion_ui, out);
 
         if v.is_some() {
             let ctx_at = context_frame.unwrap_or(at);
@@ -1853,6 +2066,7 @@ fn render_stack_corner(ui: &mut egui::Ui, t: &Tokens, corner_rect: Rect, names_c
     ui.painter().line_segment([corner_rect.left_bottom(), corner_rect.right_bottom()], Stroke::new(1.0, t.card_border));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_stack_empty_bg_click(
     ui: &egui::Ui,
     canvas_rect: Rect,
@@ -1861,6 +2075,7 @@ fn handle_stack_empty_bg_click(
     selection: &mut TimelineSelection,
     selection_anchor: &mut Option<SelectionAnchor>,
     drag_base: &mut Option<TimelineSelection>,
+    motion_ui: &mut MotionRowUiState<'_>,
 ) {
     if canvas_rect.width() > used_w + 1.0 {
         let bg_right = Rect::from_min_max(
@@ -1871,6 +2086,7 @@ fn handle_stack_empty_bg_click(
             selection.clear();
             *selection_anchor = None;
             *drag_base = None;
+            *motion_ui.selected_keys = None;
         }
     }
     if canvas_rect.height() > used_h + 1.0 {
@@ -1879,6 +2095,7 @@ fn handle_stack_empty_bg_click(
             selection.clear();
             *selection_anchor = None;
             *drag_base = None;
+            *motion_ui.selected_keys = None;
         }
     }
 }
@@ -1888,6 +2105,8 @@ fn resolve_pinned_active_layer(doc: &Document, active_layer: Option<LayerId>) ->
         .and_then(|id| doc.layer(id))
         .filter(|l| l.video.is_some())
         .or_else(|| doc.walk().into_iter().rev().find(|(_, _, l)| l.video.is_some()).map(|(_, _, l)| l))?;
+    let has_motion_keys = pick.anim_motion.as_deref().is_some_and(photocraft_doc::motion::LayerMotion::has_any_keys);
+    let motion_enabled = pick.anim_motion.as_deref().is_some_and(|m| m.enabled);
     Some(StackRowInfo {
         id: pick.id,
         name: pick.name.clone(),
@@ -1895,6 +2114,8 @@ fn resolve_pinned_active_layer(doc: &Document, active_layer: Option<LayerId>) ->
         is_video: true,
         is_group: false,
         has_anim_fx: pick.anim_fx.is_some(),
+        has_motion_keys,
+        motion_enabled,
         depth: 0,
         collapsed: false,
         descendant_video_ids: Vec::new(),
@@ -2189,21 +2410,65 @@ fn render_audio_tracks_section(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_stack_move_selection_ghosts(
+    painter: &egui::Painter,
+    t: &Tokens,
+    rows: &[StackRowInfo],
+    vrows: &[StackVisualRow],
+    vis_vrows: Option<(usize, usize)>,
+    canvas_rect: Rect,
+    p: f32,
+    selection: &TimelineSelection,
+    strip_drag: Option<StripDrag>,
+) {
+    let Some(StripDrag::MoveSelection { grab_layer, delta, target_layer, .. }) = strip_drag else {
+        return;
+    };
+    let Some((first_vr, last_vr)) = vis_vrows else {
+        return;
+    };
+    if let Some(dst_id) = target_layer.filter(|&id| id != grab_layer) {
+        if let Some(src_frames) = selection.layer_frames(grab_layer) {
+            for vr_idx in first_vr..=last_vr {
+                let Some(vr) = vrows.get(vr_idx) else { continue };
+                let StackVisualRowKind::Layer(r_idx) = vr.kind else { continue };
+                if rows.get(r_idx).is_some_and(|r| r.id == dst_id) {
+                    let y0 = canvas_rect.top() + vr.y_top;
+                    paint_move_ghosts(painter, t, canvas_rect.left(), [y0 + 1.5, y0 + vr.height - 1.5], p, src_frames, delta);
+                    break;
+                }
+            }
+        }
+    } else {
+        for vr_idx in first_vr..=last_vr {
+            let Some(vr) = vrows.get(vr_idx) else { continue };
+            let StackVisualRowKind::Layer(r_idx) = vr.kind else { continue };
+            let Some(row) = rows.get(r_idx) else { continue };
+            let Some(row_frames) = selection.layer_frames(row.id) else { continue };
+            let y0 = canvas_rect.top() + vr.y_top;
+            paint_move_ghosts(painter, t, canvas_rect.left(), [y0 + 1.5, y0 + vr.height - 1.5], p, row_frames, delta);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_stack_grid_rows(
     ui: &mut egui::Ui,
     t: &Tokens,
     doc: &Document,
     tl: &Timeline,
     rows: &[StackRowInfo],
+    vrows: &[StackVisualRow],
+    vis_vrows: Option<(usize, usize)>,
+    total_layers_h: f32,
     canvas_rect: Rect,
+    vis_x_range: (f32, f32),
     content_w: f32,
     p: f32,
     len: usize,
     cur: usize,
     first_vis: usize,
     last_vis: usize,
-    first_row: usize,
-    last_row: usize,
     active_layer: Option<LayerId>,
     has_clip: bool,
     link_tracks: bool,
@@ -2214,68 +2479,87 @@ fn render_stack_grid_rows(
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
     scrub: &mut ScrubDragState,
+    motion_ui: &mut MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
-    let row_count = rows.len().max(1);
-    for r_idx in first_row..=last_row {
-        let Some(row) = rows.get(r_idx) else { continue };
-        let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + r_idx as f32 * ROW_H), vec2(content_w, ROW_H));
-        let v = doc.layer(row.id).and_then(|l| l.video.as_ref());
-        let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
-        let is_active_row = active_layer == Some(row.id);
-        paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, tl.fps, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selection, active_stretch);
-        interact_stack_row(
-            ui,
-            rows,
-            row,
-            row_rect,
-            canvas_rect.left(),
-            canvas_rect.top(),
-            p,
-            len,
-            cur,
-            first_vis,
-            last_vis,
-            active_layer,
-            v,
-            tl.work_start > 0 || tl.work_end < tl.duration,
-            has_clip,
-            link_tracks,
-            selection,
-            selection_anchor,
-            drag_base,
-            strip_drag,
-            context_frame,
-            scrub,
-            out,
-        );
-    }
-
-    handle_stack_empty_bg_click(ui, canvas_rect, len as f32 * p, rows.len() as f32 * ROW_H, selection, selection_anchor, drag_base);
-
-    if (first_vis..=last_vis).contains(&cur) {
-        let ph_x = canvas_rect.left() + (cur as f32 + 0.5) * p;
-        let rows_bottom = (canvas_rect.top() + row_count as f32 * ROW_H).min(canvas_rect.bottom());
-        ui.painter().line_segment([pos2(ph_x, canvas_rect.top()), pos2(ph_x, rows_bottom)], Stroke::new(1.5, playhead_color(t)));
-    }
-    if let Some(StripDrag::MoveSelection { grab_layer, delta, target_layer, .. }) = *strip_drag {
-        if let Some(dst_id) = target_layer.filter(|&id| id != grab_layer) {
-            if let Some(src_frames) = selection.layer_frames(grab_layer)
-                && let Some(dst_idx) = rows.iter().position(|r| r.id == dst_id)
-                && (first_row..=last_row).contains(&dst_idx)
-            {
-                let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + dst_idx as f32 * ROW_H), vec2(content_w, ROW_H));
-                paint_move_ghosts(ui.painter(), t, canvas_rect.left(), [row_rect.top() + 1.5, row_rect.bottom() - 1.5], p, src_frames, delta);
-            }
-        } else {
-            for r_idx in first_row..=last_row {
-                let Some(row) = rows.get(r_idx) else { continue };
-                let Some(row_frames) = selection.layer_frames(row.id) else { continue };
-                let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + r_idx as f32 * ROW_H), vec2(content_w, ROW_H));
-                paint_move_ghosts(ui.painter(), t, canvas_rect.left(), [row_rect.top() + 1.5, row_rect.bottom() - 1.5], p, row_frames, delta);
+    if let Some((first_vr, last_vr)) = vis_vrows {
+        for vr_idx in first_vr..=last_vr {
+            let Some(vr) = vrows.get(vr_idx) else { continue };
+            let row_rect = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top() + vr.y_top), vec2(content_w, vr.height));
+            match vr.kind {
+                StackVisualRowKind::Layer(r_idx) => {
+                    let Some(row) = rows.get(r_idx) else { continue };
+                    let v = doc.layer(row.id).and_then(|l| l.video.as_ref());
+                    let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
+                    let is_active_row = active_layer == Some(row.id);
+                    paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, tl.fps, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selection, active_stretch);
+                    interact_stack_row(
+                        ui,
+                        rows,
+                        vrows,
+                        row,
+                        row_rect,
+                        canvas_rect.left(),
+                        canvas_rect.top(),
+                        p,
+                        len,
+                        cur,
+                        first_vis,
+                        last_vis,
+                        active_layer,
+                        v,
+                        tl.work_start > 0 || tl.work_end < tl.duration,
+                        has_clip,
+                        link_tracks,
+                        selection,
+                        selection_anchor,
+                        drag_base,
+                        strip_drag,
+                        context_frame,
+                        scrub,
+                        motion_ui,
+                        out,
+                    );
+                }
+                StackVisualRowKind::MotionSubRow(r_idx) => {
+                    let Some(row) = rows.get(r_idx) else { continue };
+                    let Some(layer) = doc.layer(row.id) else { continue };
+                    let Some(motion) = layer.anim_motion.as_deref() else { continue };
+                    let vx0 = vis_x_range.0.max(canvas_rect.left());
+                    let vx1 = vis_x_range.1.min(canvas_rect.right());
+                    if vx1 <= vx0 {
+                        continue;
+                    }
+                    let vis_row_rect = Rect::from_min_max(pos2(vx0, row_rect.top()), pos2(vx1, row_rect.bottom()));
+                    let locks = doc.effective_locks(row.id);
+                    let mparams = MotionTrackRowParams {
+                        layer,
+                        motion,
+                        locked: locks.all || locks.pixels,
+                        is_active_layer: active_layer == Some(row.id),
+                        row_rect: vis_row_rect,
+                        origin_x: canvas_rect.left(),
+                        p,
+                        len,
+                        cur,
+                        first_vis,
+                        last_vis,
+                        id_scope: "stack",
+                    };
+                    paint_and_interact_motion_row(ui, t, &mparams, selection, motion_ui, out);
+                }
             }
         }
     }
+
+    handle_stack_empty_bg_click(ui, canvas_rect, len as f32 * p, total_layers_h, selection, selection_anchor, drag_base, motion_ui);
+
+    if (first_vis..=last_vis).contains(&cur) {
+        let ph_x = canvas_rect.left() + (cur as f32 + 0.5) * p;
+        let rows_bottom = (canvas_rect.top() + total_layers_h.max(ROW_H)).min(canvas_rect.bottom());
+        ui.painter().line_segment([pos2(ph_x, canvas_rect.top()), pos2(ph_x, rows_bottom)], Stroke::new(1.5, playhead_color(t)));
+    }
+    paint_stack_move_selection_ghosts(ui.painter(), t, rows, vrows, vis_vrows, canvas_rect, p, selection, *strip_drag);
 }
 
 struct StackCamGraphCtx<'a> {
@@ -2563,6 +2847,7 @@ pub(crate) fn multi_track_stack_view(
     stack_col: &mut StackColumnState,
     audio_ui: &mut AudioUiState<'_>,
     cam_ui: &mut CameraUiState<'_>,
+    motion_ui: &mut MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     let Some(st) = app.session.active() else { return };
@@ -2616,11 +2901,11 @@ pub(crate) fn multi_track_stack_view(
     };
     let scroll_len = audio_scroll_frames(len, doc.audio.as_ref(), tl.fps);
 
-    let row_count = rows.len().max(1);
+    let (vrows, total_layers_h) = build_stack_visual_rows(&rows, motion_ui.expanded_layers);
     let avail = ui.available_size();
     let is_cam_graph = filter_tab == TimelineFilterTab::CameraGraph;
     let tracks_above_layers_h = if is_cam_graph { 0.0 } else { cam_h + cuts_h + audio_h };
-    let layers_h = if show_layer_rows { row_count as f32 * ROW_H } else { 0.0 };
+    let layers_h = if show_layer_rows { total_layers_h.max(ROW_H) } else { 0.0 };
     let total_tracks_h = if is_cam_graph {
         168.0
     } else {
@@ -2671,7 +2956,7 @@ pub(crate) fn multi_track_stack_view(
         out,
     );
     let p = *pitch;
-    let mut visible_rows = (0usize, row_count - 1);
+    let mut visible_vrows: Option<(usize, usize)> = (!vrows.is_empty()).then_some((0, vrows.len().saturating_sub(1)));
     let mut visible_frames = (0usize, (len - 1).min(64));
     let mut scroll_now = *stack_scroll;
     let active_stretch = match *strip_drag {
@@ -2756,30 +3041,33 @@ pub(crate) fn multi_track_stack_view(
                 }
 
                 let layers_canvas_rect = Rect::from_min_max(pos2(canvas_rect.left(), canvas_rect.top() + tracks_above_layers_h), canvas_rect.max);
-                let (first_row, last_row) = if clipped.height() > 0.0 {
-                    (
-                        (((clipped.top() - layers_canvas_rect.top()) / ROW_H).floor().max(0.0) as usize).min(row_count - 1),
-                        (((clipped.bottom() - layers_canvas_rect.top()) / ROW_H).ceil().max(0.0) as usize).min(row_count - 1),
+                let vis_vrows = if clipped.height() > 0.0 {
+                    visible_visual_row_range(
+                        &vrows,
+                        clipped.top() - layers_canvas_rect.top(),
+                        clipped.bottom() - layers_canvas_rect.top(),
                     )
                 } else {
-                    (0, (row_count - 1).min(16))
+                    (!vrows.is_empty()).then_some((0, vrows.len().saturating_sub(1).min(16)))
                 };
-                visible_rows = (first_row, last_row);
+                visible_vrows = vis_vrows;
                 render_stack_grid_rows(
                     ui,
                     t,
                     doc,
                     tl,
                     &rows,
+                    &vrows,
+                    vis_vrows,
+                    total_layers_h,
                     layers_canvas_rect,
+                    (vis.left(), vis.right()),
                     content_w,
                     p,
                     len,
                     cur,
                     first_vis,
                     last_vis,
-                    first_row,
-                    last_row,
                     st.active_layer,
                     has_clip,
                     app.ui.timeline.link_tracks,
@@ -2790,6 +3078,7 @@ pub(crate) fn multi_track_stack_view(
                     strip_drag,
                     context_frame,
                     &mut scrub,
+                    motion_ui,
                     out,
                 );
             });
@@ -2861,13 +3150,14 @@ pub(crate) fn multi_track_stack_view(
                 left_rect,
                 scroll_now.y - tracks_above_layers_h,
                 &rows,
-                visible_rows.0,
-                visible_rows.1,
+                &vrows,
+                visible_vrows,
                 st.active_layer,
                 cur,
                 names_collapsed,
                 selection,
                 stack_col,
+                motion_ui,
                 out,
             );
         });

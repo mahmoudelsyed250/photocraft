@@ -907,6 +907,21 @@ pub struct TimelineUi {
     /// Deferred request to open Layer Motion panel outside DockArea rendering.
     #[serde(default, skip)]
     pub(crate) pending_open_layer_motion: bool,
+    /// Layer IDs whose 20px Motion Keys sub-row is expanded in Multi-Track Stack View.
+    #[serde(default)]
+    pub expanded_motion_layers: BTreeSet<u64>,
+    /// Collapse the Single-Row Motion Keys strip to its compact toggle bar.
+    #[serde(default)]
+    pub single_row_motion_collapsed: bool,
+    /// Selected Layer Motion keyframe indices for one layer `(layer_id, frames)`.
+    #[serde(default, skip)]
+    pub motion_key_selection: Option<(LayerId, BTreeSet<u32>)>,
+    /// Anchor keyframe `(layer_id, frame)` for Shift+Click motion key range selection.
+    #[serde(default, skip)]
+    pub motion_key_anchor: Option<(LayerId, u32)>,
+    /// Active horizontal drag-to-retime state on a Layer Motion sub-row.
+    #[serde(default, skip)]
+    pub(crate) motion_key_drag: Option<crate::panels::timeline_motion_row::MotionKeyDragState>,
     /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
     #[serde(default, skip)]
     pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
@@ -1134,6 +1149,11 @@ impl Default for TimelineUi {
             layer_motion_gizmo_drag: None,
             layer_motion_banner_rect: None,
             pending_open_layer_motion: false,
+            expanded_motion_layers: BTreeSet::new(),
+            single_row_motion_collapsed: false,
+            motion_key_selection: None,
+            motion_key_anchor: None,
+            motion_key_drag: None,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
             camera_preview_cache: crate::canvas::camera_overlay::CameraPreviewCachePool::default(),
@@ -1200,6 +1220,37 @@ impl TimelineUi {
         self.camera_studio_scroll_x = sx;
     }
 
+    fn sanitize_motion_row_state(&mut self, doc: &Document) {
+        self.expanded_motion_layers.retain(|&id| doc.layer(LayerId(id)).is_some());
+        if self.motion_key_drag.as_ref().is_some_and(|d| {
+            doc.layer(d.layer_id)
+                .and_then(|l| l.anim_motion.as_deref())
+                .is_none_or(|m| !m.has_any_keys())
+        }) {
+            self.motion_key_drag = None;
+        }
+        if let Some((lid, ref mut frames)) = self.motion_key_selection {
+            let existing: BTreeSet<u32> = doc
+                .layer(lid)
+                .and_then(|l| l.anim_motion.as_deref())
+                .map(|m| m.all_key_frames().into_iter().collect())
+                .unwrap_or_default();
+            frames.retain(|f| existing.contains(f));
+            if frames.is_empty() {
+                self.motion_key_selection = None;
+            }
+        }
+        if let Some((lid, af)) = self.motion_key_anchor {
+            let valid = doc
+                .layer(lid)
+                .and_then(|l| l.anim_motion.as_deref())
+                .is_some_and(|m| m.all_key_frames().binary_search(&af).is_ok());
+            if !valid {
+                self.motion_key_anchor = None;
+            }
+        }
+    }
+
     /// Sanitizes `selection` against the current document (Undo, layer delete/reorder, duration shrink)
     /// and keeps the legacy active-layer `selected_frames` / `selection_anchor` mirror in sync.
     pub fn sanitize_and_sync_selection(&mut self, doc: Option<&Document>, active_layer: Option<LayerId>) {
@@ -1214,6 +1265,10 @@ impl TimelineUi {
             self.layer_motion_banner_rect = None;
             self.layer_motion_ui.rest_pose = false;
             self.layer_motion_ui.edit_on_canvas = false;
+            self.expanded_motion_layers.clear();
+            self.motion_key_selection = None;
+            self.motion_key_anchor = None;
+            self.motion_key_drag = None;
             return;
         };
         self.selection.sanitize(doc);
@@ -1270,6 +1325,7 @@ impl TimelineUi {
                 self.anim_fx_gizmo_drag = None;
             }
         }
+        self.sanitize_motion_row_state(doc);
     }
 
     /// Returns sanitized active-layer selected frames for canvas Move tool / transforms.
@@ -3015,6 +3071,9 @@ pub(crate) struct StripActions {
     pub(crate) toggle_onion_mute: Option<u64>,
     pub(crate) toggle_group_onion_mute: Option<Vec<u64>>,
     pub(crate) toggle_group_collapse: Option<u64>,
+    pub(crate) toggle_motion_expand: Option<u64>,
+    pub(crate) toggle_single_row_motion_collapsed: bool,
+    pub(crate) open_panel_cmds: Vec<(&'static str, bool)>,
     pub(crate) toggle_names_collapsed: bool,
     pub(crate) toggle_link_tracks: bool,
     pub(crate) open_audio_import: bool,
@@ -3471,6 +3530,7 @@ pub(crate) fn finish_or_click_cell(
     allow_alt_popover: bool,
     link_tracks: bool,
     scrub: &ScrubDragState,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     if resp.drag_stopped() {
@@ -3509,6 +3569,7 @@ pub(crate) fn finish_or_click_cell(
         }
     }
     if resp.clicked() {
+        *motion_ui.selected_keys = None;
         let mods = ui.input(|i| i.modifiers);
         if allow_alt_popover && mods.alt {
             out.stop = true;
@@ -3777,6 +3838,7 @@ fn interact_strip_zoomed_out(
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
     scrub: &mut ScrubDragState,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     if vis_strip.width() <= 0.0 {
@@ -3817,6 +3879,7 @@ fn interact_strip_zoomed_out(
         false,
         app.ui.timeline.link_tracks,
         scrub,
+        motion_ui,
         out,
     );
     if v.is_some() {
@@ -3869,6 +3932,7 @@ fn interact_strip_cells(
     strip_drag: &mut Option<StripDrag>,
     context_frame: &mut Option<usize>,
     scrub: &mut ScrubDragState,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
@@ -3945,6 +4009,7 @@ fn interact_strip_cells(
             true,
             link_tracks,
             scrub,
+            motion_ui,
             out,
         );
 
@@ -3994,6 +4059,7 @@ fn unified_frame_strip(
     last_scrolled_frame: &mut Option<usize>,
     audio_ui: &mut AudioUiState<'_>,
     cam_ui: &mut crate::panels::timeline_camera::CameraUiState<'_>,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     let len = v.map_or(tl.duration, VideoData::len).max(1);
@@ -4143,6 +4209,22 @@ fn unified_frame_strip(
             );
         }
         let doc_opt = app.session.active().map(|s| &*s.doc);
+        let active_layer_ref = doc_opt.and_then(|d| d.layer(layer_id));
+        if let Some(motion) = active_layer_ref
+            .and_then(|l| l.anim_motion.as_deref())
+            .filter(|m| m.has_any_keys())
+        {
+            crate::panels::timeline_motion_row::paint_motion_key_micro_dots(
+                ui.painter(),
+                t,
+                motion,
+                strip_rect.left(),
+                strip_rect.bottom(),
+                p,
+                first_vis,
+                last_vis,
+            );
+        }
         if v.is_none()
             && let Some(st) = app.session.active()
             && let Some(aid) = st.active_layer
@@ -4173,12 +4255,12 @@ fn unified_frame_strip(
             let vis_len_rect = Rect::from_min_max(clipped.min, pos2((strip_rect.left() + len as f32 * p).min(clipped.right()), clipped.bottom()));
             interact_strip_zoomed_out(
                 app, ui, strip_rect, vis_len_rect, p, len, cur, layer_id, v, work_cropped, has_clip, &row_sel,
-                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub, out,
+                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub, motion_ui, out,
             );
         } else {
             interact_strip_cells(
                 app, ui, t, doc_opt, strip_rect, p, len, cur, first_vis, last_vis, layer_id, v, work_cropped, has_clip, &row_sel,
-                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub, out,
+                selection, selection_anchor, drag_base, strip_drag, context_frame, &mut scrub, motion_ui, out,
             );
         }
         let used_w = len as f32 * p;
@@ -4188,6 +4270,7 @@ fn unified_frame_strip(
                 selection.clear();
                 *selection_anchor = None;
                 *drag_base = None;
+                *motion_ui.selected_keys = None;
             }
         }
         if p >= 4.0
@@ -4240,6 +4323,27 @@ fn unified_frame_strip(
             out.actions.push(("timeline.setFrame", json!({ "frame": target })));
         }
 
+        if let Some(doc) = doc_opt
+            && let Some(layer) = active_layer_ref
+            && let Some(motion) = layer.anim_motion.as_deref().filter(|m| m.has_any_keys())
+        {
+            let locks = doc.effective_locks(layer.id);
+            let mstrip = crate::panels::timeline_motion_row::SingleRowMotionStripParams {
+                layer,
+                motion,
+                locked: locks.all || locks.pixels,
+                total_w,
+                vis,
+                origin_x: strip_rect.left(),
+                p,
+                len,
+                cur,
+                first_vis,
+                last_vis,
+            };
+            crate::panels::timeline_motion_row::paint_single_row_motion_strip(ui, t, &mstrip, selection, motion_ui, out);
+        }
+
         let slip_ctx = SingleRowSlipCtx {
             t,
             tl,
@@ -4253,7 +4357,7 @@ fn unified_frame_strip(
             total_w,
         };
         paint_single_row_audio_slip(ui, &slip_ctx, audio_ui, selection, out);
-        clear_selection_on_empty_bottom(ui, vis, selection, selection_anchor, drag_base);
+        clear_selection_on_empty_bottom(ui, vis, selection, selection_anchor, drag_base, motion_ui);
     });
     let actual_max_sx = (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
     let new_x = scroll_out.state.clamped_offset().x;
@@ -4283,6 +4387,7 @@ fn clear_selection_on_empty_bottom(
     selection: &mut TimelineSelection,
     selection_anchor: &mut Option<SelectionAnchor>,
     drag_base: &mut Option<TimelineSelection>,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
 ) {
     let top_y = ui.cursor().top();
     if vis.bottom() > top_y + 1.0 {
@@ -4291,6 +4396,7 @@ fn clear_selection_on_empty_bottom(
             selection.clear();
             *selection_anchor = None;
             *drag_base = None;
+            *motion_ui.selected_keys = None;
         }
     }
 }
@@ -4377,6 +4483,7 @@ fn animation_panel(
     stack_col: &mut StackColumnState,
     audio_ui: &mut AudioUiState<'_>,
     cam_ui: &mut crate::panels::timeline_camera::CameraUiState<'_>,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
     let Some(st) = app.session.active() else { return };
@@ -4446,6 +4553,7 @@ fn animation_panel(
                 last_scrolled_frame,
                 audio_ui,
                 cam_ui,
+                motion_ui,
                 out,
             );
         } else {
@@ -4466,6 +4574,7 @@ fn animation_panel(
                 stack_col,
                 audio_ui,
                 cam_ui,
+                motion_ui,
                 out,
             );
         }
@@ -4494,6 +4603,7 @@ fn animation_panel(
             last_scrolled_frame,
             audio_ui,
             cam_ui,
+            motion_ui,
             out,
         );
     } else {
@@ -4514,6 +4624,7 @@ fn animation_panel(
             stack_col,
             audio_ui,
             cam_ui,
+            motion_ui,
             out,
         );
     }
@@ -4555,6 +4666,8 @@ struct TimelineFrameCollect {
     toggle_onion_mute: Option<u64>,
     toggle_group_onion_mute: Option<Vec<u64>>,
     toggle_group_collapse: Option<u64>,
+    toggle_motion_expand: Option<u64>,
+    toggle_single_row_motion_collapsed: bool,
     toggle_names_collapsed: bool,
     toggle_link_tracks: bool,
     open_seq_import: Option<SequenceImportTarget>,
@@ -5850,6 +5963,9 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
     collected.toggle_onion_mute = collected.toggle_onion_mute.or(strip_out.toggle_onion_mute);
     collected.toggle_group_onion_mute = collected.toggle_group_onion_mute.take().or(strip_out.toggle_group_onion_mute.take());
     collected.toggle_group_collapse = collected.toggle_group_collapse.or(strip_out.toggle_group_collapse);
+    collected.toggle_motion_expand = collected.toggle_motion_expand.or(strip_out.toggle_motion_expand);
+    collected.toggle_single_row_motion_collapsed |= strip_out.toggle_single_row_motion_collapsed;
+    collected.panel_commands.extend(strip_out.open_panel_cmds);
     collected.toggle_names_collapsed |= strip_out.toggle_names_collapsed;
     collected.toggle_link_tracks |= strip_out.toggle_link_tracks;
     collected.open_audio_import |= strip_out.open_audio_import;
@@ -5884,6 +6000,7 @@ fn render_timeline_contents(
     stack_col: &mut StackColumnState,
     audio_ui: &mut AudioUiState<'_>,
     cam_ui: &mut crate::panels::timeline_camera::CameraUiState<'_>,
+    motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     collected: &mut TimelineFrameCollect,
 ) {
     let active_layer = app.session.active().and_then(|st| st.active_layer);
@@ -5965,6 +6082,7 @@ fn render_timeline_contents(
         stack_col,
         audio_ui,
         cam_ui,
+        motion_ui,
         &mut strip_out,
     );
     merge_strip_actions(collected, strip_out);
@@ -6169,6 +6287,14 @@ fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c
     {
         app.ui.timeline.collapsed_groups.insert(gid);
     }
+    if let Some(mid) = c.toggle_motion_expand
+        && !app.ui.timeline.expanded_motion_layers.remove(&mid)
+    {
+        app.ui.timeline.expanded_motion_layers.insert(mid);
+    }
+    if c.toggle_single_row_motion_collapsed {
+        app.ui.timeline.single_row_motion_collapsed = !app.ui.timeline.single_row_motion_collapsed;
+    }
 }
 
 fn apply_audio_ui_toggles(app: &mut PhotocraftApp, c: &TimelineFrameCollect) {
@@ -6274,6 +6400,9 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.layer_motion_live_preview = None;
         app.ui.timeline.layer_motion_ui.rest_pose = false;
         clear_layer_motion_canvas_edit(&mut app.ui.timeline);
+        app.ui.timeline.motion_key_drag = None;
+        app.ui.timeline.motion_key_selection = None;
+        app.ui.timeline.motion_key_anchor = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6395,6 +6524,9 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.layer_motion_live_preview = None;
     tl_ui.layer_motion_ui.rest_pose = false;
     clear_layer_motion_canvas_edit(tl_ui);
+    tl_ui.motion_key_drag = None;
+    tl_ui.motion_key_selection = None;
+    tl_ui.motion_key_anchor = None;
 }
 
 fn sync_camera_modes_with_doc(app: &mut PhotocraftApp, doc_opt: Option<&Document>) {
@@ -6755,7 +6887,7 @@ fn apply_resize_delta(start: Rect, edges: u8, dx: f32, dy: f32) -> ([f32; 2], [f
 }
 
 fn update_float_resize(ctx: &egui::Context, app: &mut PhotocraftApp, locked: bool) {
-    if locked || app.ui.timeline.strip_drag.is_some() || app.ui.timeline.audio_clip_drag.is_some() {
+    if locked || app.ui.timeline.strip_drag.is_some() || app.ui.timeline.audio_clip_drag.is_some() || app.ui.timeline.motion_key_drag.is_some() {
         app.ui.timeline.float_resize = None;
         return;
     }
@@ -6806,7 +6938,9 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || app.ui.timeline.layer_motion_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
-        || app.ui.timeline.layer_motion_ui.rest_pose;
+        || app.ui.timeline.layer_motion_ui.rest_pose
+        || app.ui.timeline.motion_key_drag.is_some()
+        || app.ui.timeline.motion_key_selection.is_some();
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
         || app.drag.is_some()
@@ -6835,6 +6969,9 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.layer_motion_live_preview = None;
     tl_ui.layer_motion_ui.rest_pose = false;
     clear_layer_motion_canvas_edit(tl_ui);
+    tl_ui.motion_key_drag = None;
+    tl_ui.motion_key_selection = None;
+    tl_ui.motion_key_anchor = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6879,7 +7016,9 @@ fn close_top_timeline_popover(tl_ui: &mut TimelineUi) {
 }
 
 fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
-    if tl_ui.anim_fx_pin_stroke.is_some() || tl_ui.anim_fx_gizmo_drag.is_some() {
+    if tl_ui.motion_key_drag.is_some() {
+        tl_ui.motion_key_drag = None;
+    } else if tl_ui.anim_fx_pin_stroke.is_some() || tl_ui.anim_fx_gizmo_drag.is_some() {
         tl_ui.anim_fx_pin_stroke = None;
         tl_ui.anim_fx_gizmo_drag = None;
         tl_ui.anim_fx_live_preview = None;
@@ -6934,6 +7073,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.layer_motion_gizmo_drag.is_some()
         || tl_ui.layer_motion_ui.edit_on_canvas
         || tl_ui.layer_motion_ui.rest_pose
+        || tl_ui.motion_key_drag.is_some()
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
         || tl_ui.popover_frame.is_some()
@@ -6943,7 +7083,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || (tl_ui.onion.popup_open && !tl_ui.onion.pinned)
         || tl_ui.scene.open;
     let has_preset_preview = tl_ui.camera_preset_preview.is_some() || tl_ui.camera_presets_ui.preview_pinned;
-    let can_clear_sel = tl_ui.selection.is_multi()
+    let can_clear_sel = tl_ui.motion_key_selection.is_some()
+        || tl_ui.selection.is_multi()
         || (!tl_ui.selection.is_empty()
             && app.ui.view.screen_mode == "standard"
             && app.session.active().is_none_or(|st| st.doc.selection.is_none()));
@@ -6965,6 +7106,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         app.ui.timeline.drag_base_selection = None;
         app.ui.timeline.selected_frames.clear();
         app.ui.timeline.selection_anchor = None;
+        app.ui.timeline.motion_key_selection = None;
+        app.ui.timeline.motion_key_anchor = None;
     }
     true
 }
@@ -7079,6 +7222,18 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
         stretch_factor: &mut cam_stretch_factor,
         has_clipboard: has_cam_cb,
     };
+    let expanded_motion_layers = app.ui.timeline.expanded_motion_layers.clone();
+    let single_row_motion_collapsed = app.ui.timeline.single_row_motion_collapsed;
+    let mut motion_key_selection = app.ui.timeline.motion_key_selection.clone();
+    let mut motion_key_anchor = app.ui.timeline.motion_key_anchor;
+    let mut motion_key_drag = app.ui.timeline.motion_key_drag.clone();
+    let mut motion_ui = crate::panels::timeline_motion_row::MotionRowUiState {
+        expanded_layers: &expanded_motion_layers,
+        single_row_collapsed: single_row_motion_collapsed,
+        selected_keys: &mut motion_key_selection,
+        key_anchor: &mut motion_key_anchor,
+        key_drag: &mut motion_key_drag,
+    };
     let mut collected = TimelineFrameCollect::default();
 
     let draw_body = |ui: &mut egui::Ui| {
@@ -7105,6 +7260,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
             &mut stack_col,
             &mut audio_ui,
             &mut cam_ui,
+            &mut motion_ui,
             &mut collected,
         );
     };
@@ -7157,6 +7313,9 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.camera_graph = cam_graph;
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     app.ui.timeline.camera_stretch_factor = cam_stretch_factor.clamp(0.1, 10.0);
+    app.ui.timeline.motion_key_selection = motion_key_selection;
+    app.ui.timeline.motion_key_anchor = motion_key_anchor;
+    app.ui.timeline.motion_key_drag = motion_key_drag;
 
     let ctx = ui.ctx().clone();
     apply_collected(app, &ctx, &tl, collected);
@@ -7284,6 +7443,18 @@ fn render_floating_timeline_window(
         stretch_factor: &mut cam_stretch_factor,
         has_clipboard: has_cam_cb,
     };
+    let expanded_motion_layers = app.ui.timeline.expanded_motion_layers.clone();
+    let single_row_motion_collapsed = app.ui.timeline.single_row_motion_collapsed;
+    let mut motion_key_selection = app.ui.timeline.motion_key_selection.clone();
+    let mut motion_key_anchor = app.ui.timeline.motion_key_anchor;
+    let mut motion_key_drag = app.ui.timeline.motion_key_drag.clone();
+    let mut motion_ui = crate::panels::timeline_motion_row::MotionRowUiState {
+        expanded_layers: &expanded_motion_layers,
+        single_row_collapsed: single_row_motion_collapsed,
+        selected_keys: &mut motion_key_selection,
+        key_anchor: &mut motion_key_anchor,
+        key_drag: &mut motion_key_drag,
+    };
     let mut collected = TimelineFrameCollect::default();
 
     let frame = egui::Frame::NONE
@@ -7327,6 +7498,7 @@ fn render_floating_timeline_window(
                 &mut stack_col,
                 &mut audio_ui,
                 &mut cam_ui,
+                &mut motion_ui,
                 &mut collected,
             );
         });
@@ -7371,6 +7543,9 @@ fn render_floating_timeline_window(
     app.ui.timeline.camera_graph = cam_graph;
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     app.ui.timeline.camera_stretch_factor = cam_stretch_factor.clamp(0.1, 10.0);
+    app.ui.timeline.motion_key_selection = motion_key_selection;
+    app.ui.timeline.motion_key_anchor = motion_key_anchor;
+    app.ui.timeline.motion_key_drag = motion_key_drag;
 
     apply_collected(app, ctx, tl, collected);
 }
