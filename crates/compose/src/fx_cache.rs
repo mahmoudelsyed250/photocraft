@@ -307,7 +307,21 @@ fn hash_layer_tree_motion(layer: &Layer, frame: usize, depth: u32, h: &mut impl 
     use std::hash::Hash;
     if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.is_active()) {
         true.hash(h);
-        m.hash_at(frame, layer.z_depth, h);
+        if depth == 0 {
+            m.enabled.hash(h);
+            let fx_count = m.tracks.iter().filter(|(ch, t)| ch.is_fx() && !t.is_empty()).count();
+            fx_count.hash(h);
+            for (&ch, track) in &m.tracks {
+                if !ch.is_fx() || track.is_empty() {
+                    continue;
+                }
+                ch.hash(h);
+                let (def, min, max) = ch.bounds();
+                canon_f32_bits(track.eval_at(frame, def, min, max)).hash(h);
+            }
+        } else {
+            m.hash_at(frame, layer.z_depth, h);
+        }
     } else {
         false.hash(h);
     }

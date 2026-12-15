@@ -19,7 +19,7 @@ use photocraft_color::BlendMode;
 use photocraft_doc::{
     CameraDepthPose, CameraPose, CameraTrack, Document, Layer, LayerContent, LayerDepthProjection, MAX_GROUP_DEPTH, clamp_depth_z,
 };
-use photocraft_geom::{Point, Rect, Size};
+use photocraft_geom::{Affine, Point, Rect, Size};
 use photocraft_raster::Tile;
 
 use crate::Buffer;
@@ -27,6 +27,7 @@ use crate::camera::{
     CROP_RENDER_MAX_PIXELS, CameraResampleQuality, PremulGrid, clamp_px, composite_straight_over, hide_ignored_layers, px_to_premul,
     sample_bicubic_premul_grid, sample_bilinear_premul_grid, unpremultiply,
 };
+use crate::motion::{affine_is_identity, has_descendant_motion, layer_effective_z, layer_local_affine, layer_local_pose, transform_rect_bounds};
 
 /// Default memory cap (512 MiB) for the global 2.5D multiplane pre-FX plane cache.
 pub const DEFAULT_MULTIPLANE_CACHE_BYTES: usize = 512 * 1024 * 1024;
@@ -45,6 +46,10 @@ struct DepthPlane {
     is_adjustment: bool,
     layers: Vec<Layer>,
     content_bounds: Rect,
+    rest_content_bounds: Rect,
+    world_affine: Affine,
+    motion_opacity: f32,
+    allow_merge: bool,
     fingerprint: u64,
     is_static: bool,
 }
@@ -205,7 +210,7 @@ fn layer_is_time_varying(layer: &Layer, depth: usize) -> bool {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return true;
     }
-    if layer.video.is_some() || layer.has_active_anim_fx() {
+    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() {
         return true;
     }
     layer
@@ -222,11 +227,14 @@ fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usiz
     if depth > MAX_GROUP_DEPTH {
         return;
     }
-    if let Some(fx) = layer.anim_fx.as_deref()
+    if let Some(fx) = crate::anim_fx::effective_anim_fx(layer, frame)
         && fx.is_active()
     {
         let (phase, env) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
         (true, canon_f32_bits(phase), canon_f32_bits(env)).hash(h);
+        if layer.anim_motion.as_deref().is_some_and(|m| m.enabled && m.has_fx_keys()) {
+            fx.hash_scalars_into(h);
+        }
     }
     if let Some(children) = layer.children() {
         for c in children {
@@ -237,7 +245,26 @@ fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usiz
     }
 }
 
-fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode, frame: usize, fps: f32, scene_duration: usize) -> u64 {
+fn hash_anim_motion_at(layer: &Layer, frame: usize, depth: usize, h: &mut DefaultHasher) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.is_active()) {
+        true.hash(h);
+        m.hash_at(frame, layer.z_depth, h);
+    } else {
+        false.hash(h);
+    }
+    if let Some(children) = layer.children() {
+        for c in children {
+            if c.visible {
+                hash_anim_motion_at(c, frame, depth + 1, h);
+            }
+        }
+    }
+}
+
+fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, fps: f32, scene_duration: usize) -> u64 {
     let mut h = DefaultHasher::new();
     doc.id.0.hash(&mut h);
     (doc.size.width, doc.size.height).hash(&mut h);
@@ -245,10 +272,12 @@ fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode,
     (doc.global_light.angle.to_bits(), doc.global_light.altitude.to_bits()).hash(&mut h);
     doc.icc_profile.as_ref().map(|p| Arc::as_ptr(p) as usize).hash(&mut h);
     doc.patterns.len().hash(&mut h);
-    format!("{blend:?}").hash(&mut h);
+    format!("{:?}", plane.blend).hash(&mut h);
+    let rb = plane.rest_content_bounds;
+    (rb.x0, rb.y0, rb.x1, rb.y1).hash(&mut h);
     let doc_bounds = doc.bounds();
-    for layer in layers {
-        let lb = layer_bounds_with_anim_fx(layer, doc_bounds, 0);
+    for layer in &plane.layers {
+        let lb = layer_bounds_with_anim_fx_at(layer, doc_bounds, frame, false, 0);
         (
             layer.id.0,
             layer.visible,
@@ -266,6 +295,7 @@ fn compute_plane_fingerprint(doc: &Document, layers: &[Layer], blend: BlendMode,
         format!("{:?}", layer.blend).hash(&mut h);
         crate::fx_cache::layer_identity(layer, &mut h, &mut |_| {});
         hash_anim_fx_time(layer, frame, fps, scene_duration, 0, &mut h);
+        hash_anim_motion_at(layer, frame, 0, &mut h);
     }
     h.finish()
 }
@@ -283,10 +313,23 @@ fn collect_plane_tile_pins(_doc: &Document, layers: &[Layer]) -> (Vec<Weak<Tile>
     (pins, readable)
 }
 
-fn layer_bounds_with_anim_fx(layer: &Layer, doc_bounds: Rect, depth: usize) -> Rect {
-    let mut lb = crate::layer_bounds(layer, doc_bounds);
+fn layer_bounds_with_anim_fx_at(layer: &Layer, doc_bounds: Rect, frame: usize, allow_unbounded: bool, depth: usize) -> Rect {
+    let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
+    let query_bounds = if allow_unbounded
+        && !crate::advanced::shapeless(layer)
+        && !matches!(layer.content, LayerContent::Fill(_))
+        && crate::extents::transparent_outside(layer)
+    {
+        unbounded
+    } else {
+        doc_bounds
+    };
+    let mut lb = crate::layer_bounds(layer, query_bounds);
+    if lb == unbounded {
+        lb = crate::layer_bounds(layer, doc_bounds);
+    }
     if layer.has_active_anim_fx() {
-        let fx_b = crate::anim_fx::anim_fx_bounds(layer, doc_bounds);
+        let fx_b = crate::anim_fx::anim_fx_bounds_at(layer, doc_bounds, frame);
         if !fx_b.is_empty() {
             lb = if lb.is_empty() { fx_b } else { lb.union(&fx_b) };
         }
@@ -295,7 +338,7 @@ fn layer_bounds_with_anim_fx(layer: &Layer, doc_bounds: Rect, depth: usize) -> R
         && let Some(children) = layer.children()
     {
         for c in children.iter().filter(|c| c.visible) {
-            let cb = layer_bounds_with_anim_fx(c, doc_bounds, depth + 1);
+            let cb = layer_bounds_with_anim_fx_at(c, doc_bounds, frame, allow_unbounded, depth + 1);
             if !cb.is_empty() {
                 lb = if lb.is_empty() { cb } else { lb.union(&cb) };
             }
@@ -304,10 +347,10 @@ fn layer_bounds_with_anim_fx(layer: &Layer, doc_bounds: Rect, depth: usize) -> R
     lb
 }
 
-fn plane_content_bounds(layers: &[Layer], doc_bounds: Rect) -> Rect {
+fn plane_content_bounds(layers: &[Layer], doc_bounds: Rect, frame: usize) -> Rect {
     let mut acc = Rect::EMPTY;
     for layer in layers {
-        let lb = layer_bounds_with_anim_fx(layer, doc_bounds, 0);
+        let lb = layer_bounds_with_anim_fx_at(layer, doc_bounds, frame, false, 0);
         if !lb.is_empty() {
             acc = if acc.is_empty() { lb } else { acc.union(&lb) };
         }
@@ -315,7 +358,7 @@ fn plane_content_bounds(layers: &[Layer], doc_bounds: Rect) -> Rect {
     acc.intersect(&doc_bounds)
 }
 
-fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer], depth: usize) -> bool {
+fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer], depth: usize, frame: usize) -> bool {
     if depth > MAX_GROUP_DEPTH {
         return false;
     }
@@ -323,11 +366,11 @@ fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer],
         if !child.visible || child.ignore_camera {
             continue;
         }
-        if canonical_z(child.z_depth).to_bits() != group_z_bits || child.maintain_size != group_ms {
+        if canonical_z(layer_effective_z(child, frame)).to_bits() != group_z_bits || child.maintain_size != group_ms {
             return true;
         }
         if let LayerContent::Group(sub) = &child.content
-            && group_has_varied_depth(group_z_bits, group_ms, &sub.children, depth + 1)
+            && group_has_varied_depth(group_z_bits, group_ms, &sub.children, depth + 1, frame)
         {
             return true;
         }
@@ -335,7 +378,7 @@ fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer],
     false
 }
 
-fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize) -> Option<&[Layer]> {
+fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize, frame: usize) -> Option<&[Layer]> {
     if depth >= MAX_GROUP_DEPTH || has_clipped || base.blend != BlendMode::PassThrough {
         return None;
     }
@@ -353,55 +396,167 @@ fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize) ->
     if !transparent_shell {
         return None;
     }
-    let gz_bits = canonical_z(base.z_depth).to_bits();
-    group_has_varied_depth(gz_bits, base.maintain_size, &g.children, depth + 1).then_some(g.children.as_slice())
+    let gz_bits = canonical_z(layer_effective_z(base, frame)).to_bits();
+    group_has_varied_depth(gz_bits, base.maintain_size, &g.children, depth + 1, frame).then_some(g.children.as_slice())
 }
 
-fn push_depth_unit(unit_layers: Vec<Layer>, z_depth: f32, maintain_size: bool, doc_bounds: Rect, planes: &mut Vec<DepthPlane>) {
-    let Some(base) = unit_layers.first() else {
-        return;
-    };
-    let is_adjustment = matches!(base.content, LayerContent::Adjustment(_));
-    let content_bounds = if is_adjustment {
-        doc_bounds
-    } else {
-        let cb = plane_content_bounds(&unit_layers, doc_bounds);
-        if cb.is_empty() {
-            return;
+fn strip_transform_motion(layer: &mut Layer) {
+    if let Some(m) = layer.anim_motion.as_deref_mut() {
+        if m.enabled && m.has_fx_keys() {
+            m.pivot = None;
+            m.tracks.retain(|ch, t| ch.is_fx() && !t.is_empty());
+        } else {
+            layer.anim_motion = None;
         }
-        cb
-    };
-    let blend = if base.blend == BlendMode::PassThrough { BlendMode::Normal } else { base.blend };
-    let z_bits = z_depth.to_bits();
-    let unit_static = unit_layers.iter().all(|l| !layer_is_time_varying(l, 0));
-
-    let merge_with_prev = !is_adjustment
-        && blend == BlendMode::Normal
-        && planes.last().is_some_and(|p| {
-            !p.is_adjustment
-                && p.blend == BlendMode::Normal
-                && p.z_depth.to_bits() == z_bits
-                && p.maintain_size == maintain_size
-        });
-    if merge_with_prev && let Some(prev) = planes.last_mut() {
-        prev.layers.extend(unit_layers);
-        prev.content_bounds = prev.content_bounds.union(&content_bounds).intersect(&doc_bounds);
-        prev.is_static &= unit_static;
-    } else {
-        planes.push(DepthPlane {
-            z_depth,
-            maintain_size,
-            blend,
-            is_adjustment,
-            layers: unit_layers,
-            content_bounds,
-            fingerprint: 0,
-            is_static: unit_static,
-        });
     }
 }
 
-fn collect_depth_planes(layers: &[Layer], depth: usize, ancestor_opacity: f32, doc_bounds: Rect, planes: &mut Vec<DepthPlane>) {
+fn try_build_fast_path_plane(
+    base: &Layer,
+    z_depth: f32,
+    unit_world_affine: Affine,
+    motion_opacity: f32,
+    has_motion: bool,
+    frame: usize,
+    doc_bounds: Rect,
+) -> Option<DepthPlane> {
+    let blend = if base.blend == BlendMode::PassThrough { BlendMode::Normal } else { base.blend };
+    let unclipped_rest = !affine_is_identity(&unit_world_affine) || base.has_active_anim_motion();
+    let raw_rest = layer_bounds_with_anim_fx_at(base, doc_bounds, frame, unclipped_rest, 0);
+    let rest_content_bounds = if unclipped_rest { raw_rest } else { raw_rest.intersect(&doc_bounds) };
+    if base.has_active_anim_fx() && !doc_bounds.contains_rect(&rest_content_bounds) {
+        return None;
+    }
+    let content_bounds = if affine_is_identity(&unit_world_affine) {
+        rest_content_bounds.intersect(&doc_bounds)
+    } else {
+        transform_rect_bounds(rest_content_bounds, &unit_world_affine).intersect(&doc_bounds)
+    };
+    let mut layer = base.clone();
+    strip_transform_motion(&mut layer);
+    let is_static = !layer_is_time_varying(&layer, 0);
+    let allow_merge = blend == BlendMode::Normal && !has_motion && motion_opacity >= 1.0 - 1e-4;
+    Some(DepthPlane {
+        z_depth,
+        maintain_size: base.maintain_size,
+        blend,
+        is_adjustment: false,
+        layers: vec![layer],
+        content_bounds,
+        rest_content_bounds,
+        world_affine: unit_world_affine,
+        motion_opacity,
+        allow_merge,
+        fingerprint: 0,
+        is_static,
+    })
+}
+
+fn build_depth_plane(
+    slice: &[Layer],
+    ancestor_opacity: f32,
+    ancestor_affine: Affine,
+    frame: usize,
+    doc_bounds: Rect,
+) -> Option<DepthPlane> {
+    let base = slice.first()?;
+    let z_depth = canonical_z(layer_effective_z(base, frame));
+    let blend = if base.blend == BlendMode::PassThrough { BlendMode::Normal } else { base.blend };
+    let base_pose = layer_local_pose(base, frame);
+    let unit_world_affine = layer_local_affine(base, doc_bounds, frame).then(&ancestor_affine);
+
+    if matches!(base.content, LayerContent::Adjustment(_)) {
+        let layers = slice.to_vec();
+        let is_static = layers.iter().all(|l| !layer_is_time_varying(l, 0));
+        return Some(DepthPlane {
+            z_depth,
+            maintain_size: base.maintain_size,
+            blend,
+            is_adjustment: true,
+            layers,
+            content_bounds: doc_bounds,
+            rest_content_bounds: doc_bounds,
+            world_affine: Affine::IDENTITY,
+            motion_opacity: (ancestor_opacity * base_pose.opacity).clamp(0.0, 1.0),
+            allow_merge: false,
+            fingerprint: 0,
+            is_static,
+        });
+    }
+
+    let has_motion = slice.iter().any(|l| l.has_active_anim_motion() || has_descendant_motion(l, 0))
+        || !affine_is_identity(&unit_world_affine);
+    let fast_eligible = slice.len() == 1 && !crate::effects::has_effects(base) && !has_descendant_motion(base, 0);
+    if fast_eligible {
+        let motion_opacity = (ancestor_opacity * base_pose.opacity).clamp(0.0, 1.0);
+        if let Some(plane) = try_build_fast_path_plane(base, z_depth, unit_world_affine, motion_opacity, has_motion, frame, doc_bounds) {
+            return (!plane.rest_content_bounds.is_empty() && !plane.content_bounds.is_empty()).then_some(plane);
+        }
+    }
+
+    let mut unit_layers: Vec<Layer> = slice.to_vec();
+    if ancestor_opacity < 1.0
+        && let Some(first) = unit_layers.first_mut()
+    {
+        first.opacity = (first.opacity * ancestor_opacity).clamp(0.0, 1.0);
+    }
+    let (rest_content_bounds, content_bounds) = if has_motion {
+        let cb = if affine_is_identity(&ancestor_affine) {
+            doc_bounds
+        } else {
+            transform_rect_bounds(doc_bounds, &ancestor_affine).intersect(&doc_bounds)
+        };
+        (doc_bounds, cb)
+    } else {
+        let cb = plane_content_bounds(&unit_layers, doc_bounds, frame);
+        (cb, cb)
+    };
+    if rest_content_bounds.is_empty() || content_bounds.is_empty() {
+        return None;
+    }
+    let is_static = unit_layers.iter().all(|l| !layer_is_time_varying(l, 0));
+    let allow_merge = blend == BlendMode::Normal && !has_motion && ancestor_opacity >= 1.0 - 1e-4;
+    Some(DepthPlane {
+        z_depth,
+        maintain_size: base.maintain_size,
+        blend,
+        is_adjustment: false,
+        layers: unit_layers,
+        content_bounds,
+        rest_content_bounds,
+        world_affine: ancestor_affine,
+        motion_opacity: 1.0,
+        allow_merge,
+        fingerprint: 0,
+        is_static,
+    })
+}
+
+fn push_depth_plane(plane: DepthPlane, doc_bounds: Rect, planes: &mut Vec<DepthPlane>) {
+    let z_bits = plane.z_depth.to_bits();
+    let merge_with_prev = plane.allow_merge
+        && planes.last().is_some_and(|p| {
+            p.allow_merge && p.z_depth.to_bits() == z_bits && p.maintain_size == plane.maintain_size
+        });
+    if merge_with_prev && let Some(prev) = planes.last_mut() {
+        prev.layers.extend(plane.layers);
+        prev.content_bounds = prev.content_bounds.union(&plane.content_bounds).intersect(&doc_bounds);
+        prev.rest_content_bounds = prev.rest_content_bounds.union(&plane.rest_content_bounds).intersect(&doc_bounds);
+        prev.is_static &= plane.is_static;
+    } else {
+        planes.push(plane);
+    }
+}
+
+fn collect_depth_planes(
+    layers: &[Layer],
+    depth: usize,
+    ancestor_opacity: f32,
+    ancestor_affine: Affine,
+    frame: usize,
+    doc_bounds: Rect,
+    planes: &mut Vec<DepthPlane>,
+) {
     if depth > MAX_GROUP_DEPTH {
         return;
     }
@@ -419,33 +574,29 @@ fn collect_depth_planes(layers: &[Layer], depth: usize, ancestor_opacity: f32, d
             i = end;
             continue;
         }
-        if let Some(children) = can_split_passthrough_group(base, end > i + 1, depth) {
-            let next_opacity = (ancestor_opacity * base.opacity * base.fill_opacity).clamp(0.0, 1.0);
-            collect_depth_planes(children, depth + 1, next_opacity, doc_bounds, planes);
+        if let Some(children) = can_split_passthrough_group(base, end > i + 1, depth, frame) {
+            let base_pose = layer_local_pose(base, frame);
+            let child_affine = layer_local_affine(base, doc_bounds, frame).then(&ancestor_affine);
+            let next_opacity = (ancestor_opacity * base.opacity * base_pose.opacity * base.fill_opacity).clamp(0.0, 1.0);
+            collect_depth_planes(children, depth + 1, next_opacity, child_affine, frame, doc_bounds, planes);
             i = end;
             continue;
         }
-        let Some(slice) = layers.get(i..end) else {
-            i = end;
-            continue;
-        };
-        let mut unit_layers: Vec<Layer> = slice.to_vec();
-        if ancestor_opacity < 1.0
-            && let Some(first) = unit_layers.first_mut()
+        if let Some(slice) = layers.get(i..end)
+            && let Some(plane) = build_depth_plane(slice, ancestor_opacity, ancestor_affine, frame, doc_bounds)
         {
-            first.opacity = (first.opacity * ancestor_opacity).clamp(0.0, 1.0);
+            push_depth_plane(plane, doc_bounds, planes);
         }
-        push_depth_unit(unit_layers, canonical_z(base.z_depth), base.maintain_size, doc_bounds, planes);
         i = end;
     }
 }
 
 fn group_depth_planes(doc: &Document, frame: usize, fps: f32, scene_duration: usize) -> Vec<DepthPlane> {
     let mut planes: Vec<DepthPlane> = Vec::new();
-    collect_depth_planes(&doc.layers, 0, 1.0, doc.bounds(), &mut planes);
+    collect_depth_planes(&doc.layers, 0, 1.0, Affine::IDENTITY, frame, doc.bounds(), &mut planes);
     planes.sort_by(|a, b| b.z_depth.total_cmp(&a.z_depth));
     for plane in &mut planes {
-        plane.fingerprint = compute_plane_fingerprint(doc, &plane.layers, plane.blend, frame, fps, scene_duration);
+        plane.fingerprint = compute_plane_fingerprint(doc, plane, frame, fps, scene_duration);
     }
     planes
 }
@@ -515,12 +666,16 @@ fn evaluate_plane_samples(
     active
 }
 
-fn select_mip_level(doc_size: Size, out_size: Size, samples: &[PlaneSample], crop_rect: Rect) -> u8 {
+fn select_mip_level(doc_size: Size, out_size: Size, samples: &[PlaneSample], crop_rect: Rect, world_affine: Affine) -> u8 {
     let base_scale = (f64::from(out_size.width.max(1)) / f64::from(doc_size.width.max(1)))
         .max(f64::from(out_size.height.max(1)) / f64::from(doc_size.height.max(1)));
+    let layer_scale = world_affine.m[0]
+        .hypot(world_affine.m[1])
+        .max(world_affine.m[2].hypot(world_affine.m[3]))
+        .max(1e-4);
     let max_scale = samples
         .iter()
-        .map(|s| base_scale * f64::from(s.effective_pose.zoom))
+        .map(|s| base_scale * f64::from(s.effective_pose.zoom) * layer_scale)
         .fold(0.0f64, f64::max);
     let desired = if max_scale <= 0.30 {
         2
@@ -729,7 +884,7 @@ fn fetch_or_render_plane(
     frame: usize,
     frame_tag: u64,
 ) -> (Arc<Buffer>, SourceMapping) {
-    let bounds = plane.content_bounds;
+    let bounds = plane.rest_content_bounds;
     let content_pixels = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
     let strip_ignored = doc.has_camera_ignored_layers();
     if content_pixels > CROP_RENDER_MAX_PIXELS {
@@ -794,10 +949,12 @@ fn fetch_or_render_plane(
     (arc, map)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resample_plane_premul(
     src: &Buffer,
     map: SourceMapping,
     doc_size: Size,
+    world_affine: Affine,
     samples: &[PlaneSample],
     total_shutter_samples: usize,
     out_size: Size,
@@ -808,9 +965,14 @@ fn resample_plane_premul(
     if ow == 0 || oh == 0 || src.rect.is_empty() || samples.is_empty() {
         return Buffer::transparent(Rect::from_size(out_size));
     }
+    let inv_world = if affine_is_identity(&world_affine) {
+        Affine::IDENTITY
+    } else {
+        world_affine.inverse().unwrap_or(Affine::IDENTITY)
+    };
     let affines: Vec<_> = samples
         .iter()
-        .map(|s| s.effective_pose.doc_from_viewport_affine(doc_size, out_size))
+        .map(|s| s.effective_pose.doc_from_viewport_affine(doc_size, out_size).then(&inv_world))
         .collect();
     let inv_samples = 1.0 / (total_shutter_samples.max(1) as f32);
     let grid = PremulGrid {
@@ -1169,14 +1331,15 @@ fn apply_adjustment_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane, out: &mu
         return;
     }
     let (_, _, near_alpha) = average_plane_fx(&active);
-    if near_alpha <= NEAR_ALPHA_EPSILON {
+    let eff_alpha = (near_alpha * plane.motion_opacity).clamp(0.0, 1.0);
+    if eff_alpha <= NEAR_ALPHA_EPSILON {
         return;
     }
     let mode = plane.blend;
     let (k, fill) = if layer.fill_opacity < 1.0 && crate::psblend::fill_is_special(mode) {
-        ((layer.opacity * near_alpha).clamp(0.0, 1.0), layer.fill_opacity)
+        ((layer.opacity * eff_alpha).clamp(0.0, 1.0), layer.fill_opacity)
     } else {
-        ((layer.opacity * layer.fill_opacity * near_alpha).clamp(0.0, 1.0), 1.0)
+        ((layer.opacity * layer.fill_opacity * eff_alpha).clamp(0.0, 1.0), 1.0)
     };
     if k <= 0.0 {
         return;
@@ -1188,7 +1351,7 @@ fn apply_adjustment_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane, out: &mu
 }
 
 fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<Buffer> {
-    if plane.content_bounds.is_empty() {
+    if plane.content_bounds.is_empty() || plane.rest_content_bounds.is_empty() || plane.motion_opacity <= NEAR_ALPHA_EPSILON {
         return None;
     }
     let pad = match ctx.quality {
@@ -1208,15 +1371,24 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
         return None;
     }
 
-    let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, plane.content_bounds);
+    let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, plane.rest_content_bounds, plane.world_affine);
     let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, ctx.out_size, mip_level, ctx.frame, ctx.frame_tag);
-    let premul = resample_plane_premul(&src_buf, map, ctx.doc.size, &active, ctx.shutter.len(), ctx.out_size, ctx.quality);
+    let premul = resample_plane_premul(
+        &src_buf,
+        map,
+        ctx.doc.size,
+        plane.world_affine,
+        &active,
+        ctx.shutter.len(),
+        ctx.out_size,
+        ctx.quality,
+    );
     let (blur_px, haze_factor, near_alpha) = average_plane_fx(&active);
     let preview_scale = (ctx.out_size.width.max(1) as f32 / ctx.doc.size.width.max(1) as f32)
         .min(ctx.out_size.height.max(1) as f32 / ctx.doc.size.height.max(1) as f32);
     let scaled_blur_px = blur_px * preview_scale;
     let mut finished = apply_dof_blur_premul(premul, scaled_blur_px, ctx.out_size);
-    finalize_plane_straight(&mut finished, haze_factor, ctx.track.multiplane.haze.color_rgb, near_alpha);
+    finalize_plane_straight(&mut finished, haze_factor, ctx.track.multiplane.haze.color_rgb, near_alpha * plane.motion_opacity);
     Some(finished)
 }
 
@@ -1775,5 +1947,108 @@ mod tests {
             (front_px[0] - 0.2).abs() < 0.03 && (front_px[1] - 0.8).abs() < 0.03 && (front_px[2] - 0.1).abs() < 0.03,
             "layer in front of Invert adjustment must remain uninverted, got {front_px:?}"
         );
+    }
+
+    #[test]
+    fn test_multiplane_layer_motion_dynamic_z_and_cache_hits() {
+        use photocraft_doc::{AnimChannelId, AnimFxTiming, AnimFxWave, CameraInterp, LayerAnimFx, LayerMotion, ScalarKey, Timeline};
+
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+
+        let snapshot = || {
+            let c = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            (c.hits, c.misses)
+        };
+
+        // (a) Keying DepthZ shifts parallax speed between frames (far at frame 0 vs near at frame 10).
+        let mut z_doc = Document::new("mp-dyn-z", Size::new(400, 120), ColorMode::Rgb, SampleType::U8);
+        z_doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut z_layer = make_rect_layer("DynZ", Rect::from_xywh(190, 50, 20, 20), [1.0, 0.0, 0.0, 1.0], 0.0, true);
+        let mut z_motion = LayerMotion::default();
+        z_motion.set_key(AnimChannelId::DepthZ, ScalarKey { frame: 0, value: 400.0, interp: CameraInterp::Hold, breakdown: false });
+        z_motion.set_key(AnimChannelId::DepthZ, ScalarKey { frame: 10, value: -200.0, interp: CameraInterp::Hold, breakdown: false });
+        z_layer.anim_motion = Some(Box::new(z_motion));
+        z_doc.layers.push(z_layer);
+
+        let mut cam_pan = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        cam_pan.set_key(CameraKey { frame: 0, x: 40.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+
+        let out_far = render_multiplane_frame_with_quality(&z_doc, &cam_pan, 0, 24.0, 400, 120, CameraResampleQuality::Bilinear);
+        let out_near = render_multiplane_frame_with_quality(&z_doc, &cam_pan, 10, 24.0, 400, 120, CameraResampleQuality::Bilinear);
+        let far_shift = 199.5 - centroid_x_for_channel(&out_far, 0);
+        let near_shift = 199.5 - centroid_x_for_channel(&out_near, 0);
+        assert!(
+            near_shift > far_shift * 2.0,
+            "keyed DepthZ must shift parallax speed between far ({far_shift}) and near ({near_shift})"
+        );
+
+        // (b) Keying PosX/Rotation/Opacity transforms & fades in one resample with zero extra MultiplaneCache misses.
+        purge_multiplane_cache();
+        let mut xf_doc = Document::new("mp-xf-cache", Size::new(128, 128), ColorMode::Rgb, SampleType::U8);
+        xf_doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut xf_layer = make_rect_layer("Mover", Rect::from_xywh(24, 48, 20, 12), [0.2, 0.9, 0.3, 1.0], 0.0, true);
+        let mut xf_motion = LayerMotion { enabled: true, pivot: Some([34.0, 54.0]), ..Default::default() };
+        xf_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false });
+        xf_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 4, value: 40.0, interp: CameraInterp::Hold, breakdown: false });
+        xf_motion.set_key(AnimChannelId::Rotation, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false });
+        xf_motion.set_key(AnimChannelId::Rotation, ScalarKey { frame: 4, value: 90.0, interp: CameraInterp::Hold, breakdown: false });
+        xf_motion.set_key(AnimChannelId::Opacity, ScalarKey { frame: 0, value: 1.0, interp: CameraInterp::Hold, breakdown: false });
+        xf_motion.set_key(AnimChannelId::Opacity, ScalarKey { frame: 4, value: 0.5, interp: CameraInterp::Hold, breakdown: false });
+        xf_layer.anim_motion = Some(Box::new(xf_motion));
+        xf_doc.layers.push(xf_layer);
+
+        let cam_idle = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+        let f0 = render_multiplane_frame_with_quality(&xf_doc, &cam_idle, 0, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+        let (h0, m0) = snapshot();
+        let f4 = render_multiplane_frame_with_quality(&xf_doc, &cam_idle, 4, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+        let (h1, m1) = snapshot();
+        assert_eq!(m1, m0, "transform/opacity keyframes must reuse cached rest-pose plane with zero extra misses");
+        assert!(h1 > h0, "frame 4 must hit MultiplaneCache");
+
+        assert!(f0.get(34, 54)[3] > 0.95, "frame 0 should be opaque at rest center");
+        assert!(f4.get(34, 54)[3] < 0.05, "frame 4 should move away from rest center");
+        let moved_px = f4.get(74, 54);
+        assert!(
+            moved_px[1] > 0.85 && (moved_px[3] - 0.5).abs() < 0.05,
+            "frame 4 should render rotated & faded to alpha ~0.5 at (74, 54), got {moved_px:?}"
+        );
+
+        // (c) Keyed FxWaveAmplitude invalidates MultiplaneCache properly across frames.
+        purge_multiplane_cache();
+        let mut fx_doc = Document::new("mp-fx-key", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        fx_doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut fx_layer = make_rect_layer("Wavy", Rect::from_xywh(28, 10, 8, 44), [1.0, 0.4, 0.1, 1.0], 0.0, true);
+        fx_layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 0.0, phase_offset: 0.25, seamless_loop: false, ..Default::default() },
+            wave: AnimFxWave { enabled: true, amplitude_px: 0.0, wavelength_px: 32.0, frequency_hz: 1.0, angle_deg: 90.0, ..Default::default() },
+            ..Default::default()
+        }));
+        let mut fx_motion = LayerMotion::default();
+        fx_motion.set_key(AnimChannelId::FxWaveAmplitude, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false });
+        fx_motion.set_key(AnimChannelId::FxWaveAmplitude, ScalarKey { frame: 4, value: 12.0, interp: CameraInterp::Hold, breakdown: false });
+        fx_layer.anim_motion = Some(Box::new(fx_motion));
+        fx_doc.layers.push(fx_layer);
+
+        let fx0 = render_multiplane_frame_with_quality(&fx_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (_, mf0) = snapshot();
+        let fx4 = render_multiplane_frame_with_quality(&fx_doc, &cam_idle, 4, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (_, mf4) = snapshot();
+        assert!(mf4 > mf0, "keyed FxWaveAmplitude change must invalidate MultiplaneCache");
+        let fx_diff = fx0
+            .px
+            .iter()
+            .zip(&fx4.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(fx_diff > 0.25, "keyed FxWaveAmplitude must alter multiplane output, diff={fx_diff}");
+        purge_multiplane_cache();
     }
 }

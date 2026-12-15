@@ -267,7 +267,7 @@ const MAX_DETAIL_VIEWS: usize = 4;
 /// Expected CPU canvas texture dimensions, applying the linked-sequence preview divisor while
 /// playing plain video frames so pausing snaps immediately back to full resolution.
 fn expected_cpu_texture_size(doc: &Document, w: u32, h: u32, preview_key: u64, display_key: u64, playing: bool) -> (u32, u32) {
-    if (doc.has_video_layers() || doc.has_active_anim_fx()) && is_plain_doc_key(preview_key ^ display_key) {
+    if (doc.has_video_layers() || doc.has_active_anim_fx() || doc.has_active_anim_motion()) && is_plain_doc_key(preview_key ^ display_key) {
         super::playback_cache::linked_playback_target_size(doc, w, h, playing)
     } else {
         (w, h)
@@ -324,7 +324,8 @@ fn upload_cpu_full_frame(
     req: CpuFullFrameReq<'_>,
 ) -> bool {
     let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
-    let can_use_cache = (req.doc.has_video_layers() || req.doc.has_active_anim_fx()) && is_plain_doc_key(req.preview_key ^ req.display_key);
+    let can_use_cache = (req.doc.has_video_layers() || req.doc.has_active_anim_fx() || req.doc.has_active_anim_motion())
+        && is_plain_doc_key(req.preview_key ^ req.display_key);
     let (linked_mix, linked_ready) = if can_use_cache {
         linked_playback_cache_state(req.doc, cur_frame)
     } else {
@@ -664,7 +665,7 @@ struct GpuPlaybackCacheReq<'a> {
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
     if !app.ui.timeline.playing
-        || (!req.doc.has_video_layers() && !req.doc.has_active_anim_fx())
+        || (!req.doc.has_video_layers() && !req.doc.has_active_anim_fx() && !req.doc.has_active_anim_motion())
         || req.gpu.format_for(req.doc.depth, req.size) != eframe::wgpu::TextureFormat::Rgba8Unorm
         || (u64::from(req.size[0]) * u64::from(req.size[1])) > 8_000_000
     {

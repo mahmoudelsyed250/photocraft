@@ -490,11 +490,13 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
         return None;
     }
     /// What the groups around a sibling list add to a change inside it: the summed reach of
-    /// their effects, and whether any lays effects out over its frame.
+    /// their effects, whether any lays effects out over its frame, and whether any ancestor group
+    /// carries time-varying motion or Anim FX.
     #[derive(Clone, Copy)]
     struct Around {
         reach: i32,
         spans_frame: bool,
+        ancestor_motion: bool,
     }
     fn add(out: &mut Rect, r: Rect) {
         if !r.is_empty() {
@@ -512,7 +514,17 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
     ) -> bool {
         let depth = b.depth;
         // The effects of the groups around reach past a change inside them (a parent's drop shadow).
-        let grow = |r: Rect, canvas: Rect| if r.is_empty() { r } else { r.inflate(around.reach).intersect(&canvas) };
+        // When an ancestor group has active motion or Anim FX, any change inside can land anywhere
+        // on the canvas after transformation/displacement.
+        let grow = |r: Rect, canvas: Rect| {
+            if around.ancestor_motion {
+                canvas
+            } else if r.is_empty() {
+                r
+            } else {
+                r.inflate(around.reach).intersect(&canvas)
+            }
+        };
         // So bound a change within that reach of the canvas, not on it: a layer just off the
         // canvas still moves a parent's shadow onto it (group effects are built past the canvas).
         let near = |canvas: Rect| canvas.inflate(around.reach);
@@ -638,7 +650,7 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                 // never more than the whole extents. Effects laid out over a frame repaint it
                 // everywhere when it moves (#4053), and active Anim FX can displace or reflect
                 // pixels across their full reach, so then the whole extents.
-                let use_whole = layer_uses_whole_damage(x, y, a, b, around.spans_frame);
+                let use_whole = layer_uses_whole_damage(x, y, a, b, around.spans_frame || around.ancestor_motion);
                 let d = match tiles {
                     Some(t) if !use_whole => t.inflate(around.reach).intersect(&whole).intersect(&b.bounds()),
                     _ => whole,
@@ -664,6 +676,7 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                     let inner = Around {
                         reach: around.reach.saturating_add(effects_reach(x).max(effects_reach(y))),
                         spans_frame: around.spans_frame || photocraft_compose::effects::spans_frame(x) || photocraft_compose::effects::spans_frame(y),
+                        ancestor_motion: around.ancestor_motion || layer_has_time_anim(x) || layer_has_time_anim(y),
                     };
                     let (qx, qy): (Vec<_>, Vec<_>) = (px.iter().copied().chain([(xs, xk)]).collect(), py.iter().copied().chain([(ys, yk)]).collect());
                     if !walk(xc, yc, (&qx, &qy), inner, a, b, out) {
@@ -676,7 +689,7 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
         }
     }
     let mut out = Rect::EMPTY;
-    if walk(&a.layers, &b.layers, (&[], &[]), Around { reach: 0, spans_frame: false }, a, b, &mut out) { Some(out) } else { None }
+    if walk(&a.layers, &b.layers, (&[], &[]), Around { reach: 0, spans_frame: false, ancestor_motion: false }, a, b, &mut out) { Some(out) } else { None }
 }
 
 /// The layers both sibling lists hold that changed places (`None` when the lists are too long to
@@ -744,7 +757,7 @@ pub(crate) fn hint_misses(before: &Document, after: &Document, hint: Rect) -> us
 /// layer over a hidden base, and everything inside a hidden group): a change there shows nowhere,
 /// and growing by a hidden layer's effects widened every dab elsewhere.
 pub(crate) fn grow_hint(doc: &Document, hint: Rect) -> Rect {
-    fn walk(layers: &[Layer], reach: i32, hint: Rect, out: &mut Rect) {
+    fn walk(layers: &[Layer], reach: i32, hint: Rect, canvas: Rect, out: &mut Rect) {
         let mut base_visible = true;
         for l in layers {
             if !l.clipped {
@@ -753,16 +766,23 @@ pub(crate) fn grow_hint(doc: &Document, hint: Rect) -> Rect {
             if !l.visible || !base_visible {
                 continue;
             }
+            if layer_has_time_anim(l) {
+                *out = out.union(&canvas);
+                return;
+            }
             let feather = l.mask.as_ref().map_or(0.0, |m| m.feather);
             *out = out.union(&grow_in_layer(l, hint, feather).inflate(reach));
             if let Some(children) = l.children() {
-                walk(children, reach.saturating_add(effects_reach(l)), hint, out);
+                walk(children, reach.saturating_add(effects_reach(l)), hint, canvas, out);
             }
         }
     }
     let mut out = hint;
     if !hint.is_empty() {
-        walk(&doc.layers, 0, hint, &mut out);
+        if doc.has_active_anim_motion() {
+            return out.union(&doc.bounds());
+        }
+        walk(&doc.layers, 0, hint, doc.bounds(), &mut out);
     }
     out
 }
@@ -1023,5 +1043,40 @@ mod anim_fx_damage_tests {
             .set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 90.0, interp: CameraInterp::Linear, breakdown: false });
         let edited_damage = step_damage(&motion_a, &motion_edited);
         assert!(edited_damage.is_none() || edited_damage.is_some_and(|r| !r.is_empty()), "modifying a motion keyframe must report damage");
+    }
+
+    #[test]
+    fn step_damage_expands_child_paint_inside_motion_group() {
+        use photocraft_doc::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let mut doc_a = Document::new("group-motion-damage", Size::new(512, 512), ColorMode::Rgb, SampleType::U8);
+        doc_a.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut child = Layer::raster("Child", PixelFormat::RGBA8);
+        if let Some(s) = child.surface_mut() {
+            s.fill_rect(Rect::new(16, 16, 48, 48), &[1.0, 0.2, 0.2, 1.0]);
+        }
+        let mut group = Layer::group("MotionGroup", vec![child]);
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 120.0, interp: CameraInterp::Hold, breakdown: false });
+        group.anim_motion = Some(Box::new(motion));
+        doc_a.layers.push(group);
+
+        let mut doc_b = doc_a.clone();
+        if let Some(ch) = doc_b.layers[0].children_mut().and_then(|c| c.first_mut())
+            && let Some(s) = ch.surface_mut()
+        {
+            s.write_pixel(20, 20, &[0.0, 1.0, 0.0, 1.0]);
+        }
+
+        assert_eq!(
+            step_damage(&doc_a, &doc_b),
+            Some(doc_b.bounds()),
+            "painting a single pixel on a static child inside a motion group must expand step_damage to full canvas"
+        );
+        assert_eq!(
+            super::grow_hint(&doc_b, Rect::new(18, 18, 22, 22)),
+            doc_b.bounds(),
+            "grow_hint must expand brush hints to full canvas when active LayerMotion is present"
+        );
     }
 }

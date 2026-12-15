@@ -61,6 +61,9 @@ pub fn plan(doc: &Document) -> Result<Plan<'_>, Unsupported> {
     if doc.has_active_anim_fx() {
         return Err(Unsupported("Procedural Anim FX (composited on the CPU)".into()));
     }
+    if doc.has_active_anim_motion() {
+        return Err(Unsupported("Layer Motion (composited on the CPU)".into()));
+    }
     let mut p = Planner::new(DocCtx::of(doc));
     let root = p.clear();
     // Start at the topmost layer that hides everything beneath it (an opaque fill layer): the
@@ -106,6 +109,29 @@ mod anim_fx_tests {
         // Active Anim FX on a visible layer falls back to CPU.
         if let Some(fx) = doc.layers[0].anim_fx.as_deref_mut() {
             fx.enabled = true;
+        }
+        assert!(matches!(plan(&doc), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn plan_rejects_active_anim_motion_for_cpu_fallback() {
+        use photocraft_doc::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let mut doc = Document::new("anim-motion-gpu", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.layers.push(Layer::raster("Layer 1", PixelFormat::RGBA8));
+
+        // Plain document without LayerMotion plans on GPU.
+        assert!(plan(&doc).is_ok());
+
+        // Disabled LayerMotion stays on GPU.
+        let mut motion = LayerMotion { enabled: false, ..Default::default() };
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 12.0, interp: CameraInterp::Linear, breakdown: false });
+        doc.layers[0].anim_motion = Some(Box::new(motion));
+        assert!(plan(&doc).is_ok());
+
+        // Active LayerMotion on a visible layer falls back to CPU.
+        if let Some(m) = doc.layers[0].anim_motion.as_deref_mut() {
+            m.enabled = true;
         }
         assert!(matches!(plan(&doc), Err(Unsupported(_))));
     }

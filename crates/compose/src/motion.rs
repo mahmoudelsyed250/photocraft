@@ -329,6 +329,10 @@ pub(crate) fn render_transformed_content(layer: &Layer, rect: Rect, world_affine
     let scale_y = f64::from(gh) / f64::from(src_rect.height().max(1));
     let src_x0 = f64::from(src_rect.x0);
     let src_y0 = f64::from(src_rect.y0);
+    let src_x1 = src_x0 + f64::from(src_rect.width());
+    let src_y1 = src_y0 + f64::from(src_rect.height());
+    let max_sx = gw.saturating_sub(1) as f64;
+    let max_sy = gh.saturating_sub(1) as f64;
 
     let mut out = Buffer::transparent(rect);
     let ow = rect.width() as usize;
@@ -338,7 +342,13 @@ pub(crate) fn render_transformed_content(layer: &Layer, rect: Rect, world_affine
             let x = f64::from(rect.x0 + rx as i32) + 0.5;
             let sp = inv.apply(Point::new(x, y));
             let (sx, sy) = if downscaled {
-                ((sp.x - src_x0) * scale_x - 0.5, (sp.y - src_y0) * scale_y - 0.5)
+                let mut sx = (sp.x - src_x0) * scale_x - 0.5;
+                let mut sy = (sp.y - src_y0) * scale_y - 0.5;
+                if (src_x0..=src_x1).contains(&sp.x) && (src_y0..=src_y1).contains(&sp.y) {
+                    sx = sx.clamp(0.0, max_sx);
+                    sy = sy.clamp(0.0, max_sy);
+                }
+                (sx, sy)
             } else {
                 (sp.x - 0.5, sp.y - 0.5)
             };
@@ -605,5 +615,81 @@ mod tests {
         doc.layers[0].anim_motion.as_mut().expect("motion").enabled = false;
         assert!(cmyk::supports(&doc));
         assert!(cmyk::split::supports(&doc));
+    }
+
+    #[test]
+    fn opacity_fade_reuses_drop_shadow_fx_cache_and_offcanvas_wave_slides_in() {
+        purge_effect_cache();
+
+        // (a) Animating Opacity from 0.2 to 0.9 on a Drop Shadow layer reuses the exact same Arc<FxMaps>.
+        let mut ds_doc = make_doc(64, 64, 24);
+        let mut box_surf = Surface::new(PixelFormat::RGBA8);
+        box_surf.fill_rect(Rect::new(16, 16, 36, 36), &[1.0, 0.9, 0.2, 1.0]);
+        let mut ds_layer = Layer::new("FadeBox", LayerContent::Raster(box_surf));
+        ds_layer.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::rgb(0.0, 0.0, 0.0),
+            angle: 135.0,
+            use_global_light: false,
+            distance: 6.0,
+            spread: 0.0,
+            size: 2.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        let mut fade_motion = LayerMotion::default();
+        fade_motion.set_key(AnimChannelId::Opacity, ScalarKey { frame: 0, value: 0.2, interp: CameraInterp::Linear, breakdown: false });
+        fade_motion.set_key(AnimChannelId::Opacity, ScalarKey { frame: 10, value: 0.9, interp: CameraInterp::Linear, breakdown: false });
+        ds_layer.anim_motion = Some(Box::new(fade_motion));
+        ds_doc.layers.push(ds_layer);
+
+        let patterns = pattern::PreparedPatterns::new(&ds_doc.patterns, pattern::PREPARED_PATTERN_BYTES);
+        let cx0 = Ctx::for_doc_at_frame(&ds_doc, &patterns, 0);
+        let cx5 = Ctx::for_doc_at_frame(&ds_doc, &patterns, 5);
+        let cx10 = Ctx::for_doc_at_frame(&ds_doc, &patterns, 10);
+        let w0 = layer_local_affine(&ds_doc.layers[0], ds_doc.bounds(), 0);
+        let w5 = layer_local_affine(&ds_doc.layers[0], ds_doc.bounds(), 5);
+        let w10 = layer_local_affine(&ds_doc.layers[0], ds_doc.bounds(), 10);
+        let m0 = effect_maps_with_motion(&ds_doc.layers[0], ds_doc.bounds(), w0, &cx0);
+        let m5 = effect_maps_with_motion(&ds_doc.layers[0], ds_doc.bounds(), w5, &cx5);
+        let m10 = effect_maps_with_motion(&ds_doc.layers[0], ds_doc.bounds(), w10, &cx10);
+        assert!(Arc::ptr_eq(&m0, &m5), "opacity fade must reuse cached Drop Shadow FxMaps at mid frame");
+        assert!(Arc::ptr_eq(&m0, &m10), "opacity fade must reuse cached Drop Shadow FxMaps across full fade");
+
+        let r0 = render_at_frame(&ds_doc, ds_doc.bounds(), 0);
+        let r10 = render_at_frame(&ds_doc, ds_doc.bounds(), 10);
+        assert!(r0.get(26, 26)[3] < 0.3 && r10.get(26, 26)[3] > 0.8, "opacity fade must still modulate rendered alpha");
+
+        // (b) Off-canvas raster art with Wave Anim FX slid onto canvas via LayerMotion retains displaced Wave pixels.
+        let mut wave_doc = make_doc(64, 64, 24);
+        let mut off_surf = Surface::new(PixelFormat::RGBA8);
+        off_surf.fill_rect(Rect::new(-40, 12, -32, 52), &[0.2, 0.7, 1.0, 1.0]);
+        let mut off_layer = Layer::new("OffCanvasWave", LayerContent::Raster(off_surf));
+        off_layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 0.0, phase_offset: 0.25, seamless_loop: false, ..Default::default() },
+            wave: AnimFxWave { enabled: true, amplitude_px: 10.0, wavelength_px: 32.0, frequency_hz: 1.0, angle_deg: 90.0, ..Default::default() },
+            ..Default::default()
+        }));
+        let mut slide_motion = LayerMotion::default();
+        slide_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 68.0, interp: CameraInterp::Hold, breakdown: false });
+        off_layer.anim_motion = Some(Box::new(slide_motion));
+        wave_doc.layers.push(off_layer);
+
+        let with_wave = render_at_frame(&wave_doc, wave_doc.bounds(), 0);
+        let (_, _, wave_weight) = alpha_centroid(&with_wave);
+        assert!(wave_weight > 200.0, "off-canvas wavy layer slid onto canvas must render full pixels, weight={wave_weight}");
+
+        wave_doc.layers[0].anim_fx.as_deref_mut().expect("anim_fx").enabled = false;
+        let without_wave = render_at_frame(&wave_doc, wave_doc.bounds(), 0);
+        let max_diff = with_wave
+            .px
+            .iter()
+            .zip(&without_wave.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 0.3, "off-canvas art slid onto canvas must retain visible Wave displacement, max_diff={max_diff}");
     }
 }

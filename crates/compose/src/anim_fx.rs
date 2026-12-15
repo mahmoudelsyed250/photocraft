@@ -127,7 +127,21 @@ pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Re
     if fx.water.enabled || fx.light_rays.enabled {
         return canvas;
     }
-    let base = crate::extents::layer_bounds(layer, canvas);
+    let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
+    let allow_unbounded = layer.has_active_anim_motion()
+        && !crate::advanced::shapeless(layer)
+        && !matches!(layer.content, photocraft_doc::LayerContent::Fill(_))
+        && crate::extents::transparent_outside(layer);
+    let (base, is_unbounded) = if allow_unbounded {
+        let b = crate::extents::layer_bounds(layer, unbounded);
+        if b == unbounded {
+            (crate::extents::layer_bounds(layer, canvas), false)
+        } else {
+            (b, true)
+        }
+    } else {
+        (crate::extents::layer_bounds(layer, canvas), false)
+    };
     if base.is_empty() {
         return Rect::EMPTY;
     }
@@ -135,7 +149,8 @@ pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Re
     let sway_bias = if fx.wave.enabled { finite_clamp(fx.wave.sway_bias, 0.0, -1.0, 1.0) } else { 0.0 };
     let turb_strength = if fx.turbulence.enabled { finite_clamp(fx.turbulence.strength_px, 8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
     let max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength).ceil() as i32 + 2;
-    base.inflate(max_disp).intersect(&canvas)
+    let inflated = base.inflate(max_disp);
+    if is_unbounded { inflated } else { inflated.intersect(&canvas) }
 }
 
 /// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` (at frame 0).
@@ -662,7 +677,17 @@ fn apply_motion_pass(
     duration: usize,
 ) -> Buffer {
     let anchor_rect = {
-        let r = crate::extents::layer_bounds(layer, grid.canvas).intersect(&grid.canvas);
+        let r = if layer.has_active_anim_motion() {
+            let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
+            let b = crate::extents::layer_bounds(layer, unbounded);
+            if b == unbounded {
+                crate::extents::layer_bounds(layer, grid.canvas).intersect(&grid.canvas)
+            } else {
+                b
+            }
+        } else {
+            crate::extents::layer_bounds(layer, grid.canvas).intersect(&grid.canvas)
+        };
         if r.is_empty() { grid.canvas } else { r }
     };
     let wave = WaveEval::from_cfg(&fx.wave, &fx.timing, env, frame, fps, duration);

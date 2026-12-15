@@ -403,7 +403,7 @@ fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut Uni
         acc.upper_flattenable = false;
         return;
     }
-    if layer.video.is_some() || layer.has_active_anim_fx() {
+    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() {
         acc.is_static = false;
     }
     if layer.advanced.knockout != Knockout::None {
@@ -998,6 +998,7 @@ fn layer_is_fast_rgba8_eligible(layer: &photocraft_doc::Layer) -> bool {
         || layer.blend_if != BlendIf::default()
         || layer.advanced != AdvancedBlending::default()
         || layer.has_active_anim_fx()
+        || layer.has_active_anim_motion()
     {
         return false;
     }
@@ -4378,5 +4379,60 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff > 0.2, "playblast frame 0 vs frame 6 must animate static Anim FX layer, diff={max_diff}");
         assert_eq!(f0.px, f24.px, "playblast frame 0 vs loop_frames must match bit-for-bit");
+    }
+
+    #[test]
+    fn playblast_preserves_and_animates_static_layer_anim_motion() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{AnimChannelId, CameraInterp, Layer, LayerMotion, ScalarKey, Timeline};
+
+        let size = Size::new(64, 64);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("anim-motion-playblast", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+
+        let mut bg = Layer::raster("Background", fmt);
+        bg.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 64), &[0.1, 0.1, 0.2, 1.0]);
+
+        let mut fg = Layer::raster("MovingForeground", fmt);
+        fg.surface_mut().unwrap().fill_rect(Rect::from_xywh(8, 24, 12, 12), &[1.0, 0.3, 0.1, 1.0]);
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 6, value: 28.0, interp: CameraInterp::Hold, breakdown: false });
+        fg.anim_motion = Some(Box::new(motion));
+
+        doc.layers = vec![bg, fg];
+        assert!(!doc.has_video_layers());
+        assert!(doc.has_active_anim_motion());
+
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: false,
+            resample: CameraResampleQuality::Bilinear,
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::Balanced,
+        };
+        assert!(!is_fast_rgba8_eligible(&doc, opts), "active LayerMotion must bypass flat fast RGBA8 path");
+
+        let mut flattened = doc.clone();
+        flatten_static_spans_for_export(&mut flattened);
+        assert_eq!(flattened.layers.len(), 2, "static LayerMotion layer must not be flattened into background");
+        assert!(flattened.layers[1].anim_motion.is_some(), "LayerMotion config must survive static-span flattening");
+
+        // Hold segment frames 0 and 3 share the same dedupe content stamp; frame 6 differs.
+        assert_eq!(flattened.content_stamp(0), flattened.content_stamp(3), "held LayerMotion frames must share dedupe stamp");
+        assert_ne!(flattened.content_stamp(0), flattened.content_stamp(6), "moved LayerMotion frame must get distinct dedupe stamp");
+
+        let f0 = render_playblast_frame(&flattened, 0, size.width, size.height, false, CameraResampleQuality::Bilinear);
+        let f3 = render_playblast_frame(&flattened, 3, size.width, size.height, false, CameraResampleQuality::Bilinear);
+        let f6 = render_playblast_frame(&flattened, 6, size.width, size.height, false, CameraResampleQuality::Bilinear);
+
+        assert_eq!(f0.px, f3.px, "held LayerMotion frames must render identically");
+        assert!(f0.get(14, 30)[0] > 0.9, "frame 0 foreground should sit at rest position");
+        assert!(f6.get(14, 30)[0] < 0.2, "frame 6 foreground should move away from rest position");
+        assert!(f6.get(42, 30)[0] > 0.9, "frame 6 foreground should land at translated position");
     }
 }
