@@ -258,6 +258,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         maintain_size: l.maintain_size,
         xmp: l.xmp.as_deref().map(str::to_string),
         anim_fx: l.anim_fx.as_deref().map(|fx| anim_fx_m(fx, sink)),
+        anim_motion: l.anim_motion.as_deref().filter(|m| !m.is_empty()).cloned(),
     }
 }
 
@@ -717,6 +718,10 @@ impl Loader<'_> {
             }
             None => None,
         };
+        let anim_motion = m.anim_motion.clone().and_then(|mut motion| {
+            motion.sanitize();
+            (!motion.is_empty()).then(|| Box::new(motion))
+        });
         Ok(Layer {
             id: self.id(m.id),
             name: m.name.clone(),
@@ -749,6 +754,7 @@ impl Loader<'_> {
             z_depth: photocraft_doc::camera::clamp_depth_z(m.z_depth),
             maintain_size: m.maintain_size,
             anim_fx,
+            anim_motion,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -1250,5 +1256,50 @@ mod tests {
         assert_eq!(legacy_override.visible, Some(false));
         let fresh = serde_json::to_string(&FrameOverride { opacity: Some(0.5), ..Default::default() }).expect("override json");
         assert!(!fresh.contains("fxEnabled"), "an unset fx_enabled is not written");
+    }
+
+    #[test]
+    fn pcraft_round_trips_layer_motion_and_loads_legacy_layer_without_anim_motion() {
+        use photocraft_doc::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let mut doc = Document::new("anim-motion", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+        let fmt = doc.pixel_format();
+
+        let mut motion = LayerMotion { enabled: true, pivot: Some([32.0, 24.5]), ..Default::default() };
+        motion.set_key(
+            AnimChannelId::PosX,
+            ScalarKey { frame: 0, value: -15.0, interp: CameraInterp::Bezier { cp1: [0.2, 1.4], cp2: [0.8, 0.9] }, breakdown: false },
+        );
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 12, value: 45.0, interp: CameraInterp::EaseInOut, breakdown: true });
+        motion.set_key(AnimChannelId::Rotation, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::Rotation, ScalarKey { frame: 12, value: 180.0, interp: CameraInterp::Hold, breakdown: false });
+        motion.set_key(AnimChannelId::FxWaveAmplitude, ScalarKey { frame: 0, value: 6.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::FxWaveAmplitude, ScalarKey { frame: 12, value: 22.0, interp: CameraInterp::Linear, breakdown: false });
+
+        let mut animated_layer = photocraft_doc::Layer::raster("Animated", fmt);
+        animated_layer.anim_motion = Some(Box::new(motion));
+        let mut empty_motion_layer = photocraft_doc::Layer::raster("EmptyMotion", fmt);
+        empty_motion_layer.anim_motion = Some(Box::new(LayerMotion::default()));
+        doc.layers.push(animated_layer);
+        doc.layers.push(empty_motion_layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save anim motion");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+
+        assert!(manifest.document.layers[0].anim_motion.is_some());
+        assert!(manifest.document.layers[1].anim_motion.is_none(), "empty LayerMotion must be omitted from manifest");
+        let empty_json = serde_json::to_string(&manifest.document.layers[1]).expect("empty layer json");
+        assert!(!empty_json.contains("anim_motion"), "omitted empty anim_motion must not appear in JSON");
+
+        let loaded = crate::load_from_bytes(&bytes).expect("load anim motion");
+        assert_eq!(loaded.layers[0].anim_motion, doc.layers[0].anim_motion, "LayerMotion round-trips identically");
+        assert!(loaded.layers[1].anim_motion.is_none(), "empty LayerMotion reloads as None");
+
+        // Legacy LayerM JSON missing `anim_motion` deserializes cleanly as None.
+        let mut legacy_val = serde_json::to_value(&manifest.document.layers[0]).expect("layer json");
+        legacy_val.as_object_mut().expect("layer json object").remove("anim_motion");
+        let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
+        assert!(legacy_layer.anim_motion.is_none());
     }
 }

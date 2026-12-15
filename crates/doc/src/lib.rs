@@ -21,6 +21,7 @@ pub mod frame;
 pub mod frame_at;
 pub mod import_conversion;
 pub mod mode;
+pub mod motion;
 pub mod pattern;
 pub mod slices;
 pub mod text;
@@ -55,6 +56,7 @@ pub use effects::{
 pub use frame::Frame;
 pub use frame_at::{FrameAt, FrameProps};
 pub use mode::{ColorTable, Duotone, DuotoneInk, StackMode};
+pub use motion::{AnimChannelId, LayerMotion, LayerTransformPose, ScalarKey, ScalarTrack};
 pub use pattern::Pattern;
 pub use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
 pub use photocraft_geom::{Affine, Rect, Size};
@@ -713,6 +715,9 @@ pub struct Layer {
     /// Non-destructive procedural animation FX (wave, turbulence, motion pin mask, light rays,
     /// water, timing). Boxed and `None` by default, so ordinary layers pay one pointer.
     pub anim_fx: Option<Box<LayerAnimFx>>,
+    /// Non-destructive keyframed transform and Anim FX scalar curves. Boxed and `None` by default,
+    /// so ordinary layers pay one pointer.
+    pub anim_motion: Option<Box<LayerMotion>>,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -755,6 +760,7 @@ impl Layer {
             z_depth: 0.0,
             maintain_size: true,
             anim_fx: None,
+            anim_motion: None,
             xmp: None,
         }
     }
@@ -762,6 +768,11 @@ impl Layer {
     /// Whether the layer carries switched-on procedural animation FX.
     pub fn has_active_anim_fx(&self) -> bool {
         self.anim_fx.as_deref().is_some_and(LayerAnimFx::is_active)
+    }
+
+    /// Whether the layer carries enabled keyframed motion curves with at least one keyframe.
+    pub fn has_active_anim_motion(&self) -> bool {
+        self.anim_motion.as_deref().is_some_and(LayerMotion::is_active)
     }
     pub fn raster(name: impl Into<String>, format: PixelFormat) -> Self {
         Self::new(name, LayerContent::Raster(Surface::new(format)))
@@ -1141,6 +1152,20 @@ impl Document {
         let mut stack: Vec<&Layer> = self.layers.iter().collect();
         while let Some(layer) = stack.pop() {
             if layer.has_active_anim_fx() {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// True when at least one layer (at any nesting depth) has active keyframed motion curves.
+    pub fn has_active_anim_motion(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.has_active_anim_motion() {
                 return true;
             }
             if let Some(children) = layer.children() {

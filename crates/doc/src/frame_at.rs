@@ -175,6 +175,12 @@ impl Document {
         } else {
             false.hash(h);
         }
+        if let Some(m) = l.anim_motion.as_deref().filter(|m| m.is_active()) {
+            true.hash(h);
+            m.hash_at(frame, l.z_depth, h);
+        } else {
+            false.hash(h);
+        }
         canon_f32_bits(l.fill_opacity).hash(h);
         l.clipped.hash(h);
         l.ignore_camera.hash(h);
@@ -1242,5 +1248,48 @@ mod tests {
         doc.layers[0].maintain_size = false;
         assert_ne!(after_z_content, doc.content_stamp(0), "changing maintain_size must invalidate content_stamp");
         assert_ne!(after_z_frame, doc.frame_stamp(0), "changing maintain_size must invalidate frame_stamp");
+    }
+
+    #[test]
+    fn content_stamp_tracks_layer_motion_and_preserves_held_frames() {
+        use crate::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let mut still = Layer::raster("Hero", PixelFormat::RGBA8);
+        still.surface_mut().expect("raster").write_pixel(0, 0, &[1.0, 0.2, 0.2, 1.0]);
+        let mut doc = doc_with(still);
+        doc.timeline = Some(crate::Timeline::new(12, 24.0));
+
+        assert!(!doc.has_active_anim_motion());
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1), "no motion: static frames share a stamp");
+
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 2, value: 20.0, interp: CameraInterp::Hold, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 5, value: 50.0, interp: CameraInterp::Linear, breakdown: false });
+        doc.layers[0].anim_motion = Some(Box::new(motion));
+
+        assert!(doc.has_active_anim_motion());
+        assert_ne!(doc.content_stamp(0), doc.content_stamp(1), "moving PosX changes content_stamp");
+        assert_ne!(doc.content_stamp(1), doc.content_stamp(2));
+        // Frames 2..=4 sit on a Hold segment, so they keep identical stamps.
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3), "held segment keeps equal stamps");
+        assert_eq!(doc.content_stamp(3), doc.content_stamp(4), "held segment keeps equal stamps");
+        assert_ne!(doc.content_stamp(4), doc.content_stamp(5), "jump at frame 5 changes stamp");
+
+        // Editing a keyframe changes the stamp on affected frames.
+        let before_f1 = doc.content_stamp(1);
+        doc.layers[0].anim_motion.as_mut().expect("motion").set_key(
+            AnimChannelId::PosX,
+            ScalarKey { frame: 2, value: 40.0, interp: CameraInterp::Hold, breakdown: false },
+        );
+        assert_ne!(before_f1, doc.content_stamp(1));
+
+        // Disabling motion restores time-invariant stamps.
+        let before_disable = doc.content_stamp(1);
+        doc.layers[0].anim_motion.as_mut().expect("motion").enabled = false;
+        assert!(!doc.has_active_anim_motion());
+        assert_ne!(before_disable, doc.content_stamp(1));
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
+        assert_eq!(doc.content_stamp(1), doc.content_stamp(5));
     }
 }

@@ -173,6 +173,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         z_depth,
         maintain_size,
         anim_fx,
+        anim_motion,
         xmp: _,
     } = a;
     *id == b.id
@@ -200,6 +201,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
             (Some(x), Some(y)) => x.scalars_equal(y),
             _ => false,
         }
+        && anim_motion.as_deref() == b.anim_motion.as_deref()
         && match (content, &b.content) {
             (LayerContent::Raster(_), LayerContent::Raster(_)) => true,
             // Children are walked separately; only the group's own clipping frame counts.
@@ -470,10 +472,15 @@ fn timeline_anim_key(doc: &Document) -> Option<(usize, u32, usize)> {
     doc.timeline.as_ref().map(|t| (t.current, t.fps.to_bits(), t.duration))
 }
 
+/// Whether `l` carries time-varying procedural Anim FX or keyframed motion curves.
+fn layer_has_time_anim(l: &Layer) -> bool {
+    l.has_active_anim_fx() || l.has_active_anim_motion()
+}
+
 fn layer_uses_whole_damage(x: &Layer, y: &Layer, a: &Document, b: &Document, spans_frame: bool) -> bool {
     spans_frame
-        || x.has_active_anim_fx()
-        || y.has_active_anim_fx()
+        || layer_has_time_anim(x)
+        || layer_has_time_anim(y)
         || (photocraft_compose::effects::spans_frame(y)
             && photocraft_compose::effects_frame(x, a.bounds()) != photocraft_compose::effects_frame(y, b.bounds()))
 }
@@ -591,7 +598,7 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                     return false;
                 }
             }
-            if (x.has_active_anim_fx() || y.has_active_anim_fx()) && timeline_anim_key(a) != timeline_anim_key(b) {
+            if (layer_has_time_anim(x) || layer_has_time_anim(y)) && timeline_anim_key(a) != timeline_anim_key(b) {
                 return false;
             }
             // Clipping and channel exclusion on a group change how it composites its children;
@@ -831,7 +838,7 @@ fn inert_at(layers: &[Layer], k: usize) -> bool {
         && !photocraft_compose::effects::has_effects(l)
         && l.fill_cache.is_none()
         && l.video.is_none()
-        && !l.has_active_anim_fx()
+        && !layer_has_time_anim(l)
         && l.advanced == photocraft_doc::AdvancedBlending::default()
         && (l.clipped || layers.get(k + 1).is_none_or(|above| !above.clipped))
 }
@@ -988,5 +995,33 @@ mod anim_fx_damage_tests {
             s.write_pixel(4, 4, &[0.0, 1.0, 0.0, 1.0]);
         }
         assert_eq!(step_damage(&water_a, &water_b), Some(water_b.bounds()));
+    }
+
+    #[test]
+    fn step_damage_handles_static_layer_with_active_anim_motion() {
+        use photocraft_doc::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let mut motion_a = make_static_doc(512, 512);
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 40.0, interp: CameraInterp::Linear, breakdown: false });
+        motion_a.layers[0].anim_motion = Some(Box::new(motion));
+
+        // Stepping timeline.current on a static layer with active anim_motion returns None (unbounded redraw).
+        let mut motion_stepped = motion_a.clone();
+        if let Some(tl) = motion_stepped.timeline.as_mut() {
+            tl.current = 1;
+        }
+        assert_eq!(step_damage(&motion_a, &motion_stepped), None);
+
+        // Modifying a motion keyframe on the same frame reports non-empty damage.
+        let mut motion_edited = motion_a.clone();
+        motion_edited.layers[0]
+            .anim_motion
+            .as_mut()
+            .expect("motion")
+            .set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 90.0, interp: CameraInterp::Linear, breakdown: false });
+        let edited_damage = step_damage(&motion_a, &motion_edited);
+        assert!(edited_damage.is_none() || edited_damage.is_some_and(|r| !r.is_empty()), "modifying a motion keyframe must report damage");
     }
 }
