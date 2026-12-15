@@ -1335,6 +1335,9 @@ fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: 
         ui_state.pin_brush_active = v;
         if v {
             app.ui.timeline.anim_fx_gizmo_drag = None;
+            app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
+            app.ui.timeline.layer_motion_gizmo_drag = None;
+            app.ui.timeline.layer_motion_banner_rect = None;
         } else {
             app.ui.timeline.anim_fx_pin_stroke = None;
         }

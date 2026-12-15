@@ -831,13 +831,14 @@ fn apply_live_layer_motion_override<'a>(
     (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
 }
 
-fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
+pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
     app.ui.timeline.camera_drag.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_cam.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_layer.is_some()
         || app.ui.timeline.multiplane_live_preview.is_some()
         || app.ui.timeline.anim_fx_live_preview.is_some()
-        || app.ui.timeline.layer_motion_live_preview.is_some()
+        || app.ui.timeline.layer_motion_gizmo_drag.is_some()
+        || app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging)
         || app.ui.timeline.camera_preset_preview.is_some()
 }
 
@@ -876,7 +877,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         .timeline
         .layer_motion_live_preview
         .as_ref()
-        .filter(|p| p.doc_id == doc.id.0);
+        .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame);
     let (frame_doc, motion_hash) = apply_live_layer_motion_override(frame_doc, motion_preview, st.revision);
     let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash;
     let resolved = frame_doc.doc();
@@ -1464,6 +1465,9 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.camera_pip_drag = None;
         app.ui.timeline.camera_pip_rect = None;
         app.ui.timeline.camera_view_nav = CameraViewWorkspaceNav::default();
+        app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
+        app.ui.timeline.layer_motion_gizmo_drag = None;
+        app.ui.timeline.layer_motion_banner_rect = None;
     }
 }
 

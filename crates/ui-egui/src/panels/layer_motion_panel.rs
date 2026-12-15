@@ -44,6 +44,8 @@ pub struct LayerMotionUiState {
     pub scale_linked: bool,
     #[serde(default, skip)]
     pub rest_pose: bool,
+    #[serde(default, skip)]
+    pub edit_on_canvas: bool,
 }
 
 impl Default for LayerMotionUiState {
@@ -52,6 +54,7 @@ impl Default for LayerMotionUiState {
             auto_key: true,
             scale_linked: true,
             rest_pose: false,
+            edit_on_canvas: false,
         }
     }
 }
@@ -63,6 +66,7 @@ pub(crate) struct LayerMotionLivePreview {
     pub layer_id: u64,
     pub frame: usize,
     pub motion: LayerMotion,
+    pub dragging: bool,
 }
 
 impl LayerMotionLivePreview {
@@ -136,6 +140,7 @@ struct LayerMotionSnapshot {
     doc_id: u64,
     frame: usize,
     has_timeline: bool,
+    camera_view_active: bool,
     active_layer: Option<ActiveLayerMotionSnap>,
 }
 
@@ -144,6 +149,7 @@ struct LayerMotionCollect {
     set_auto_key: Option<bool>,
     set_scale_linked: Option<bool>,
     set_rest_pose: Option<bool>,
+    set_edit_on_canvas: Option<bool>,
     set_live_preview: Option<Option<LayerMotionLivePreview>>,
     open_graph: bool,
     commands: Vec<(&'static str, Value)>,
@@ -205,11 +211,12 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<LayerMotionSnapshot> {
         doc_id: doc.id.0,
         frame,
         has_timeline,
+        camera_view_active: app.ui.timeline.camera_view_active,
         active_layer,
     })
 }
 
-fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         if ch.is_ascii() && !ch.is_ascii_control() {
@@ -542,6 +549,21 @@ fn render_key_stepper_bar(
             out.set_auto_key = Some(!state.auto_key);
         }
 
+        let edit_enabled = !layer.locked && !(layer.has_motion && !layer.committed.enabled) && !snap.camera_view_active;
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Edit on Canvas"),
+            state.edit_on_canvas,
+            false,
+            edit_enabled,
+            tl!("Manipulate layer transform and pivot directly on the canvas (Esc to exit)"),
+        )
+        .clicked()
+        {
+            out.set_edit_on_canvas = Some(!state.edit_on_canvas);
+        }
+
         let rest_enabled = layer.can_rest_pose() || state.rest_pose;
         if compact_pill_button(
             ui,
@@ -584,6 +606,7 @@ fn preview_with_channel(
     snap: &LayerMotionSnapshot,
     layer: &ActiveLayerMotionSnap,
     entries: &[(AnimChannelId, f32)],
+    dragging: bool,
 ) -> LayerMotionLivePreview {
     let mut motion = layer.effective.clone();
     let frame = snap.frame as u32;
@@ -608,6 +631,7 @@ fn preview_with_channel(
         layer_id: layer.id.0,
         frame: snap.frame,
         motion,
+        dragging,
     }
 }
 
@@ -709,7 +733,7 @@ fn render_channel_context_menu(
                     json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": reset_raw }),
                 ));
             } else {
-                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, reset_raw)])));
+                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, reset_raw)], false)));
             }
             ui.close();
         }
@@ -796,9 +820,10 @@ fn handle_transform_drag_result(
                 snap,
                 layer,
                 &[(cfg.ch, raw_val), (other_ch, other_val)],
+                true,
             )));
         } else {
-            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(cfg.ch, raw_val)])));
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(cfg.ch, raw_val)], true)));
         }
     } else if res.cancelled {
         out.set_live_preview = Some(None);
@@ -822,6 +847,7 @@ fn handle_transform_drag_result(
                     snap,
                     layer,
                     &[(cfg.ch, raw_val), (other_ch, other_val)],
+                    false,
                 )));
             }
         } else if state.auto_key || key_state == ChannelKeyState::Keyed {
@@ -831,7 +857,7 @@ fn handle_transform_drag_result(
                 json!({ "layer": layer.id.0, "frame": frame, "channel": cfg.ch.id(), "value": raw_val }),
             ));
         } else {
-            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(cfg.ch, raw_val)])));
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(cfg.ch, raw_val)], false)));
         }
     }
 }
@@ -1034,6 +1060,7 @@ fn apply_pivot_drag_result(
             layer_id: layer.id.0,
             frame: snap.frame,
             motion,
+            dragging: true,
         }));
     } else if res.cancelled {
         out.set_live_preview = Some(None);
@@ -1184,7 +1211,7 @@ fn render_keyed_fx_row(
             },
         );
         if res.dragging {
-            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, res.value)])));
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, res.value)], true)));
         } else if res.cancelled {
             out.set_live_preview = Some(None);
         } else if let Some(v) = res.committed {
@@ -1195,7 +1222,7 @@ fn render_keyed_fx_row(
                     json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": v }),
                 ));
             } else {
-                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, v)])));
+                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, v)], false)));
             }
         }
         render_channel_context_menu(
@@ -1265,6 +1292,35 @@ fn render_keyed_fx_section(
         });
 }
 
+pub(crate) fn set_edit_on_canvas(app: &mut PhotocraftApp, enabled: bool) {
+    if enabled {
+        let tl = &mut app.ui.timeline;
+        tl.layer_motion_ui.edit_on_canvas = true;
+        tl.layer_motion_ui.rest_pose = false;
+        tl.camera_edit_on_canvas = false;
+        tl.camera_drag = None;
+        tl.camera_drag_to_frame = false;
+        tl.camera_frame_box_drag = None;
+        tl.anim_fx_ui.pin_brush_active = false;
+        tl.anim_fx_pin_stroke = None;
+        tl.anim_fx_gizmo_drag = None;
+        tl.onion.shift_trace_editing = false;
+    } else {
+        app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
+        app.ui.timeline.layer_motion_gizmo_drag = None;
+        app.ui.timeline.layer_motion_banner_rect = None;
+    }
+}
+
+pub(crate) fn set_rest_pose(app: &mut PhotocraftApp, enabled: bool) {
+    app.ui.timeline.layer_motion_ui.rest_pose = enabled;
+    if enabled {
+        app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
+        app.ui.timeline.layer_motion_gizmo_drag = None;
+        app.ui.timeline.layer_motion_banner_rect = None;
+    }
+}
+
 fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionCollect) {
     if let Some(v) = out.set_auto_key {
         app.ui.timeline.layer_motion_ui.auto_key = v;
@@ -1275,8 +1331,11 @@ fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionC
     if let Some(v) = out.set_scale_linked {
         app.ui.timeline.layer_motion_ui.scale_linked = v;
     }
+    if let Some(v) = out.set_edit_on_canvas {
+        set_edit_on_canvas(app, v);
+    }
     if let Some(v) = out.set_rest_pose {
-        app.ui.timeline.layer_motion_ui.rest_pose = v;
+        set_rest_pose(app, v);
     }
     if let Some(preview) = out.set_live_preview {
         app.ui.timeline.layer_motion_live_preview = preview;
@@ -1340,6 +1399,7 @@ mod tests {
         assert!(def.auto_key);
         assert!(def.scale_linked);
         assert!(!def.rest_pose);
+        assert!(!def.edit_on_canvas);
 
         let from_empty: LayerMotionUiState = serde_json::from_str("{}").expect("empty JSON defaults");
         assert_eq!(from_empty, def);
@@ -1348,12 +1408,14 @@ mod tests {
             auto_key: false,
             scale_linked: false,
             rest_pose: true,
+            edit_on_canvas: true,
         };
         let encoded = serde_json::to_string(&modified).expect("serialize LayerMotionUiState");
         let decoded: LayerMotionUiState = serde_json::from_str(&encoded).expect("deserialize LayerMotionUiState");
         assert!(!decoded.auto_key);
         assert!(!decoded.scale_linked);
         assert!(!decoded.rest_pose, "transient rest_pose must not persist across serde round-trip");
+        assert!(!decoded.edit_on_canvas, "transient edit_on_canvas must not persist across serde round-trip");
     }
 
     #[test]
@@ -1400,6 +1462,7 @@ mod tests {
             layer_id,
             frame: 0,
             motion,
+            dragging: false,
         });
 
         let (preview_doc, preview_key) = crate::canvas::display_doc(&mut app, 0);

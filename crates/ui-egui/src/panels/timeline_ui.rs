@@ -898,6 +898,12 @@ pub struct TimelineUi {
     /// Live transient Layer Motion slider drag / unkeyed pose preview (without Undo spam).
     #[serde(default, skip)]
     pub(crate) layer_motion_live_preview: Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>,
+    /// Active on-canvas Layer Motion transform / pivot gizmo drag.
+    #[serde(default, skip)]
+    pub(crate) layer_motion_gizmo_drag: Option<crate::canvas::layer_motion_overlay::LayerMotionGizmoDrag>,
+    /// Screen rect of the top-center `LAYER MOTION` banner + dirty strip (blocks canvas drags on its buttons).
+    #[serde(default, skip)]
+    pub layer_motion_banner_rect: Option<egui::Rect>,
     /// Deferred request to open Layer Motion panel outside DockArea rendering.
     #[serde(default, skip)]
     pub(crate) pending_open_layer_motion: bool,
@@ -1125,6 +1131,8 @@ impl Default for TimelineUi {
             anim_fx_gizmo_drag: None,
             pending_open_anim_fx: false,
             layer_motion_live_preview: None,
+            layer_motion_gizmo_drag: None,
+            layer_motion_banner_rect: None,
             pending_open_layer_motion: false,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
@@ -1202,7 +1210,10 @@ impl TimelineUi {
             self.selected_frames.clear();
             self.selection_anchor = None;
             self.layer_motion_live_preview = None;
+            self.layer_motion_gizmo_drag = None;
+            self.layer_motion_banner_rect = None;
             self.layer_motion_ui.rest_pose = false;
+            self.layer_motion_ui.edit_on_canvas = false;
             return;
         };
         self.selection.sanitize(doc);
@@ -1232,8 +1243,19 @@ impl TimelineUi {
         }) {
             self.layer_motion_live_preview = None;
         }
+        if self.layer_motion_gizmo_drag.as_ref().is_some_and(|d| {
+            d.doc_id != doc.id.0
+                || active_layer.is_none_or(|id| id.0 != d.layer_id)
+                || doc.layer(LayerId(d.layer_id)).is_none()
+                || cur_frame != d.frame
+        }) {
+            self.layer_motion_gizmo_drag = None;
+        }
         if active_layer.and_then(|id| doc.layer(id)).is_none() {
             self.layer_motion_ui.rest_pose = false;
+            self.layer_motion_ui.edit_on_canvas = false;
+            self.layer_motion_gizmo_drag = None;
+            self.layer_motion_banner_rect = None;
         }
         if self.anim_fx_pin_stroke.as_ref().is_some_and(|s| s.doc_id != doc.id.0) {
             self.anim_fx_pin_stroke = None;
@@ -2104,6 +2126,7 @@ pub(crate) fn trigger_camera_graph_frame_fit(app: &mut PhotocraftApp, ctx: &egui
     ctx.request_repaint();
 }
 
+#[derive(Default)]
 struct CameraModeFlags {
     toggle_camera_view: bool,
     set_overlay_visible: Option<bool>,
@@ -2122,6 +2145,17 @@ struct CameraModeFlags {
     set_stretch_factor: Option<f32>,
 }
 
+fn clear_layer_motion_canvas_edit(tl_ui: &mut TimelineUi) {
+    tl_ui.layer_motion_ui.edit_on_canvas = false;
+    tl_ui.layer_motion_gizmo_drag = None;
+    tl_ui.layer_motion_banner_rect = None;
+}
+
+#[cfg(test)]
+pub(crate) fn test_toggle_camera_edit_on_canvas(app: &mut PhotocraftApp) {
+    apply_camera_mode_flags(app, CameraModeFlags { toggle_edit_on_canvas: true, ..Default::default() });
+}
+
 fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
     if flags.toggle_camera_view {
         app.ui.timeline.camera_view_active = !app.ui.timeline.camera_view_active;
@@ -2134,6 +2168,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
             app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
+            clear_layer_motion_canvas_edit(&mut app.ui.timeline);
         }
     }
     if let Some(vis) = flags.set_overlay_visible {
@@ -2144,6 +2179,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
         if app.ui.timeline.camera_edit_on_canvas {
             app.ui.timeline.camera_view_active = false;
             app.ui.timeline.camera_overlay_visible = true;
+            clear_layer_motion_canvas_edit(&mut app.ui.timeline);
         } else {
             app.ui.timeline.camera_drag = None;
             app.ui.timeline.camera_free_preview = None;
@@ -2160,6 +2196,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_edit_on_canvas = true;
             app.ui.timeline.camera_overlay_visible = true;
             app.ui.timeline.camera_drag = None;
+            clear_layer_motion_canvas_edit(&mut app.ui.timeline);
         } else {
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
@@ -2629,6 +2666,7 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     let t = Tokens::get(ctx);
     let mut onion = app.ui.timeline.onion.clone();
+    let was_shift_trace_editing = onion.shift_trace_editing;
     let mut eq_last_col = app.ui.timeline.eq_last_col;
     let default_anchor = app
         .ui
@@ -2684,7 +2722,11 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if !onion.popup_open || !onion.enabled || !onion.shift_trace_enabled {
         onion.shift_trace_editing = false;
     }
+    let entered_shift_trace_editing = !was_shift_trace_editing && onion.shift_trace_editing;
     app.ui.timeline.onion = onion;
+    if entered_shift_trace_editing {
+        clear_layer_motion_canvas_edit(&mut app.ui.timeline);
+    }
     app.ui.timeline.eq_last_col = eq_last_col;
 }
 
@@ -6231,6 +6273,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.anim_fx_ui.pin_brush_active = false;
         app.ui.timeline.layer_motion_live_preview = None;
         app.ui.timeline.layer_motion_ui.rest_pose = false;
+        clear_layer_motion_canvas_edit(&mut app.ui.timeline);
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6321,6 +6364,7 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     app.ui.timeline.last_time = now;
     app.ui.timeline.linked_wait_since = None;
     if app.ui.timeline.playing {
+        app.ui.timeline.layer_motion_gizmo_drag = None;
         start_playback_audio_at_current(app, now);
     } else {
         app.audio_player.stop();
@@ -6350,6 +6394,7 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.anim_fx_ui.pin_brush_active = false;
     tl_ui.layer_motion_live_preview = None;
     tl_ui.layer_motion_ui.rest_pose = false;
+    clear_layer_motion_canvas_edit(tl_ui);
 }
 
 fn sync_camera_modes_with_doc(app: &mut PhotocraftApp, doc_opt: Option<&Document>) {
@@ -6759,6 +6804,8 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || app.ui.timeline.anim_fx_pin_stroke.is_some()
         || app.ui.timeline.anim_fx_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
+        || app.ui.timeline.layer_motion_gizmo_drag.is_some()
+        || app.ui.timeline.layer_motion_ui.edit_on_canvas
         || app.ui.timeline.layer_motion_ui.rest_pose;
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
@@ -6787,6 +6834,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.anim_fx_ui.pin_brush_active = false;
     tl_ui.layer_motion_live_preview = None;
     tl_ui.layer_motion_ui.rest_pose = false;
+    clear_layer_motion_canvas_edit(tl_ui);
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6830,6 +6878,31 @@ fn close_top_timeline_popover(tl_ui: &mut TimelineUi) {
     }
 }
 
+fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
+    if tl_ui.anim_fx_pin_stroke.is_some() || tl_ui.anim_fx_gizmo_drag.is_some() {
+        tl_ui.anim_fx_pin_stroke = None;
+        tl_ui.anim_fx_gizmo_drag = None;
+        tl_ui.anim_fx_live_preview = None;
+    } else if tl_ui.anim_fx_ui.pin_brush_active {
+        tl_ui.anim_fx_ui.pin_brush_active = false;
+        tl_ui.anim_fx_live_preview = None;
+    } else if let Some(drag) = tl_ui.layer_motion_gizmo_drag.take() {
+        tl_ui.layer_motion_live_preview = drag.pre_drag_preview;
+    } else if tl_ui.layer_motion_live_preview.is_some() {
+        tl_ui.layer_motion_live_preview = None;
+    } else if tl_ui.layer_motion_ui.edit_on_canvas {
+        tl_ui.layer_motion_ui.edit_on_canvas = false;
+        tl_ui.layer_motion_banner_rect = None;
+    } else if tl_ui.layer_motion_ui.rest_pose {
+        tl_ui.layer_motion_ui.rest_pose = false;
+    } else if tl_ui.camera_drag_to_frame {
+        tl_ui.camera_drag_to_frame = false;
+        tl_ui.camera_frame_box_drag = None;
+    } else {
+        cancel_active_timeline_drag(tl_ui);
+    }
+}
+
 /// Enforces strict Esc priority: active drag/edit -> open popover/modal -> clear multi-selection.
 pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     if timeline_escape_blocked(app, ctx) {
@@ -6858,6 +6931,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.anim_fx_gizmo_drag.is_some()
         || tl_ui.anim_fx_ui.pin_brush_active
         || tl_ui.layer_motion_live_preview.is_some()
+        || tl_ui.layer_motion_gizmo_drag.is_some()
+        || tl_ui.layer_motion_ui.edit_on_canvas
         || tl_ui.layer_motion_ui.rest_pose
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
@@ -6881,23 +6956,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
     if has_preset_preview {
         crate::panels::timeline_camera_presets::clear_preset_preview_state(&mut app.ui.timeline);
     } else if has_drag {
-        if app.ui.timeline.anim_fx_pin_stroke.is_some() || app.ui.timeline.anim_fx_gizmo_drag.is_some() {
-            app.ui.timeline.anim_fx_pin_stroke = None;
-            app.ui.timeline.anim_fx_gizmo_drag = None;
-            app.ui.timeline.anim_fx_live_preview = None;
-        } else if app.ui.timeline.anim_fx_ui.pin_brush_active {
-            app.ui.timeline.anim_fx_ui.pin_brush_active = false;
-            app.ui.timeline.anim_fx_live_preview = None;
-        } else if app.ui.timeline.layer_motion_live_preview.is_some() {
-            app.ui.timeline.layer_motion_live_preview = None;
-        } else if app.ui.timeline.layer_motion_ui.rest_pose {
-            app.ui.timeline.layer_motion_ui.rest_pose = false;
-        } else if app.ui.timeline.camera_drag_to_frame {
-            app.ui.timeline.camera_drag_to_frame = false;
-            app.ui.timeline.camera_frame_box_drag = None;
-        } else {
-            cancel_active_timeline_drag(&mut app.ui.timeline);
-        }
+        cancel_top_drag_on_escape(&mut app.ui.timeline);
     } else if has_popover {
         close_top_timeline_popover(&mut app.ui.timeline);
     } else {
@@ -7495,6 +7554,8 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
     }
     if app.ui.timeline.layer_motion_live_preview.is_some()
         && !crate::panel_docking::is_visible(app, "window.panel.layerMotion")
+        && !app.ui.timeline.layer_motion_ui.edit_on_canvas
+        && app.ui.timeline.layer_motion_gizmo_drag.is_none()
     {
         app.ui.timeline.layer_motion_live_preview = None;
     }
@@ -7564,6 +7625,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || app.ui.timeline.anim_fx_pin_stroke.is_some()
         || app.ui.timeline.anim_fx_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_ui.rest_pose
+        || app.ui.timeline.layer_motion_ui.edit_on_canvas
+        || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
     {
         pending_audio_drop_window(app, ctx);

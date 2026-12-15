@@ -319,6 +319,7 @@ fn apply_timeline_live_previews(
     revision: u64,
     active_layer: Option<photocraft_doc::LayerId>,
 ) -> Option<(std::sync::Arc<Document>, u64)> {
+    let cur_frame = snapshot.timeline.as_ref().map_or(0, |t| t.current);
     let fx_preview = app
         .ui
         .timeline
@@ -331,7 +332,7 @@ fn apply_timeline_live_previews(
         .timeline
         .layer_motion_live_preview
         .as_ref()
-        .filter(|p| p.doc_id == snapshot.id.0 && snapshot.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .filter(|p| p.doc_id == snapshot.id.0 && p.frame == cur_frame && snapshot.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
         .cloned();
     let rest_target = active_layer.filter(|&aid| {
         app.ui.timeline.layer_motion_ui.rest_pose

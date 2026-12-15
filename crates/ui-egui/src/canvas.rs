@@ -31,6 +31,7 @@ mod filter_preview;
 mod gesture;
 pub mod gpu_canvas;
 pub mod guide_select;
+pub(crate) mod layer_motion_overlay;
 pub mod layer_pick_ui;
 pub mod move_ui;
 mod navigator;
@@ -1122,7 +1123,16 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
             && !input.menu_dismiss_press
             && !under_dialog
             && crate::canvas::anim_fx_overlay::handle_anim_fx_canvas_input(app, ctx, response, xf, mods);
-        if !camera_drag_owns && !shift_trace_owns && !anim_tools_owns && !anim_fx_owns {
+        let layer_motion_owns = !camera_drag_owns
+            && !shift_trace_owns
+            && !anim_tools_owns
+            && !anim_fx_owns
+            && !input.hand_pan
+            && !input.space_hand
+            && !input.menu_dismiss_press
+            && !under_dialog
+            && crate::canvas::layer_motion_overlay::handle_layer_motion_canvas_input(app, ctx, response, xf, mods);
+        if !camera_drag_owns && !shift_trace_owns && !anim_tools_owns && !anim_fx_owns && !layer_motion_owns {
             handle_canvas_tool_stroke(app, ui, input, mods, capture_press, tool_press, &mut buttons);
             handle_canvas_tool_clicks(app, ui, view, input, mods, tool_press, &buttons);
         }
@@ -1850,6 +1860,7 @@ fn paint_primary_overlays(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut
     crate::canvas::camera_overlay::paint_camera_pip_monitor(app, ui, painter, doc, idx, xf.rect, &crate::theme::Tokens::get(ctx));
     crate::canvas::anim_inspect_overlay::paint_motion_guides(app, painter, xf, doc, &crate::theme::Tokens::get(ctx));
     crate::canvas::anim_fx_overlay::paint_anim_fx_gizmos_and_banner(app, painter, xf, xf.rect, &crate::theme::Tokens::get(ctx));
+    crate::canvas::layer_motion_overlay::paint_layer_motion_overlay(app, ui, painter, xf, doc, xf.rect, &crate::theme::Tokens::get(ctx));
     crate::panels::timeline_anim_3b::paint_canvas_pose_bank_drop_preview(ctx, painter, *xf);
 
     draw_canvas_tool_cursor(app, ui, input, resizing);
@@ -1898,6 +1909,7 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
         ui.ctx().set_cursor_icon(icon);
     } else if !input.lent
         && let Some(icon) = crate::canvas::anim_fx_overlay::anim_fx_owns_cursor(app, input.painter, xf, response, ui.input(|i| i.modifiers))
+            .or_else(|| crate::canvas::layer_motion_overlay::layer_motion_owns_cursor(app, xf, response))
     {
         ui.ctx().set_cursor_icon(icon);
     } else if !input.lent && eyedropper_owns_image(app) {
