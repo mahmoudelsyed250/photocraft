@@ -341,5 +341,6 @@ pub(crate) fn dock_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, group: crate
         (Group::AnimTools, 1) => crate::timeline_ui::anim_motion_guides_panel_body(app, ui),
         (Group::AnimTools, 2) => crate::timeline_ui::anim_pose_bank_panel_body(app, ui),
         (Group::AnimTools, _) => crate::timeline_ui::anim_blueprint_panel_body(app, ui),
+        (Group::LayerMotion, _) => crate::timeline_ui::layer_motion_panel_body(app, ui),
     }
 }

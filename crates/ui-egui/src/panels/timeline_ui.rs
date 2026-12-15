@@ -895,6 +895,12 @@ pub struct TimelineUi {
     /// Deferred request to open Anim FX Studio panel outside DockArea rendering.
     #[serde(default, skip)]
     pub(crate) pending_open_anim_fx: bool,
+    /// Live transient Layer Motion slider drag / unkeyed pose preview (without Undo spam).
+    #[serde(default, skip)]
+    pub(crate) layer_motion_live_preview: Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>,
+    /// Deferred request to open Layer Motion panel outside DockArea rendering.
+    #[serde(default, skip)]
+    pub(crate) pending_open_layer_motion: bool,
     /// Independent workspace pan/zoom inside `Look Through Camera` (never mutates camera keys).
     #[serde(default, skip)]
     pub(crate) camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav,
@@ -961,6 +967,9 @@ pub struct TimelineUi {
     /// Dockable/floating Anim FX Studio panel UI state.
     #[serde(default)]
     pub anim_fx_ui: crate::panels::anim_fx_studio::AnimFxUiState,
+    /// Dockable/floating Layer Motion panel UI state.
+    #[serde(default)]
+    pub layer_motion_ui: crate::panels::layer_motion_panel::LayerMotionUiState,
     /// Floating GPU Picture-in-Picture Camera Monitor over a corner of the canvas.
     #[serde(default)]
     pub camera_pip_monitor: bool,
@@ -1115,6 +1124,8 @@ impl Default for TimelineUi {
             anim_fx_pin_stroke: None,
             anim_fx_gizmo_drag: None,
             pending_open_anim_fx: false,
+            layer_motion_live_preview: None,
+            pending_open_layer_motion: false,
             camera_view_nav: crate::canvas::camera_overlay::CameraViewWorkspaceNav::default(),
             camera_fit_requested: false,
             camera_preview_cache: crate::canvas::camera_overlay::CameraPreviewCachePool::default(),
@@ -1139,6 +1150,7 @@ impl Default for TimelineUi {
             camera_monitor_ui: crate::panels::camera_monitor::CameraMonitorUiState::default(),
             multiplane_ui: crate::panels::multiplane_studio::MultiplaneUiState::default(),
             anim_fx_ui: crate::panels::anim_fx_studio::AnimFxUiState::default(),
+            layer_motion_ui: crate::panels::layer_motion_panel::LayerMotionUiState::default(),
             camera_pip_monitor: false,
             camera_pip_width: default_pip_width(),
             camera_pip_offset: [0.0, 0.0],
@@ -1189,6 +1201,8 @@ impl TimelineUi {
             self.drag_base_selection = None;
             self.selected_frames.clear();
             self.selection_anchor = None;
+            self.layer_motion_live_preview = None;
+            self.layer_motion_ui.rest_pose = false;
             return;
         };
         self.selection.sanitize(doc);
@@ -1211,6 +1225,15 @@ impl TimelineUi {
         }
         if self.anim_fx_live_preview.as_ref().is_some_and(|p| p.doc_id != doc.id.0) {
             self.anim_fx_live_preview = None;
+        }
+        let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        if self.layer_motion_live_preview.as_ref().is_some_and(|p| {
+            p.doc_id != doc.id.0 || doc.layer(LayerId(p.layer_id)).is_none() || cur_frame != p.frame
+        }) {
+            self.layer_motion_live_preview = None;
+        }
+        if active_layer.and_then(|id| doc.layer(id)).is_none() {
+            self.layer_motion_ui.rest_pose = false;
         }
         if self.anim_fx_pin_stroke.as_ref().is_some_and(|s| s.doc_id != doc.id.0) {
             self.anim_fx_pin_stroke = None;
@@ -2490,6 +2513,10 @@ pub fn multiplane_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usiz
 
 pub fn anim_fx_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab: usize) {
     crate::panels::anim_fx_studio::anim_fx_tab_body(app, ui, tab);
+}
+
+pub fn layer_motion_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    crate::panels::layer_motion_panel::layer_motion_panel_body(app, ui);
 }
 
 pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -5419,6 +5446,23 @@ fn render_header_row3_layers_tracks(ui: &mut egui::Ui, s: &mut HeaderRowState<'_
         let mut afx_out = crate::panels::anim_fx_studio::AnimFxQuickMenuResult::default();
         crate::panels::anim_fx_studio::anim_fx_toolbar_dropdown(s.app, ui, s.t, s.selection, &mut afx_out);
         s.collected.merge_anim_fx_quick(afx_out);
+
+        let motion_lit = crate::panel_docking::checked(s.app, "window.panel.layerMotion").unwrap_or(false)
+            || s.app
+                .session
+                .active()
+                .and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id)))
+                .is_some_and(photocraft_doc::Layer::has_active_anim_motion);
+        render_compact_panel_icon_button(
+            ui,
+            s.t,
+            "move",
+            tl!("Layer Motion"),
+            tl!("Layer Motion (Left-click: Open/Focus | Right-click: Close)"),
+            motion_lit,
+            "window.panel.layerMotion",
+            s.collected,
+        );
     });
 }
 
@@ -6185,6 +6229,8 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.anim_fx_pin_stroke = None;
         app.ui.timeline.anim_fx_gizmo_drag = None;
         app.ui.timeline.anim_fx_ui.pin_brush_active = false;
+        app.ui.timeline.layer_motion_live_preview = None;
+        app.ui.timeline.layer_motion_ui.rest_pose = false;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -6302,6 +6348,8 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.anim_fx_pin_stroke = None;
     tl_ui.anim_fx_gizmo_drag = None;
     tl_ui.anim_fx_ui.pin_brush_active = false;
+    tl_ui.layer_motion_live_preview = None;
+    tl_ui.layer_motion_ui.rest_pose = false;
 }
 
 fn sync_camera_modes_with_doc(app: &mut PhotocraftApp, doc_opt: Option<&Document>) {
@@ -6355,6 +6403,19 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
         "animation.fx.set" | "animation.fx.clear" | "animation.fx.applyPreset" | "animation.fx.mask.edit" | "animation.fx.mask.paint"
     ) {
         app.ui.timeline.anim_fx_live_preview = None;
+        return;
+    }
+    if matches!(
+        cmd,
+        "animation.motion.setKey"
+            | "animation.motion.deleteKey"
+            | "animation.motion.moveKeys"
+            | "animation.motion.setInterp"
+            | "animation.motion.setPivot"
+            | "animation.motion.setEnabled"
+            | "animation.motion.clearTrack"
+    ) {
+        app.ui.timeline.layer_motion_live_preview = None;
         return;
     }
     if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
@@ -6693,9 +6754,12 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || crate::panel_docking::is_visible(app, "window.panel.cameraPresets")
         || crate::panel_docking::is_visible(app, "window.panel.multiplane")
         || crate::panel_docking::is_visible(app, "window.panel.animFx")
+        || crate::panel_docking::is_visible(app, "window.panel.layerMotion")
         || app.ui.timeline.anim_fx_ui.pin_brush_active
         || app.ui.timeline.anim_fx_pin_stroke.is_some()
-        || app.ui.timeline.anim_fx_gizmo_drag.is_some();
+        || app.ui.timeline.anim_fx_gizmo_drag.is_some()
+        || app.ui.timeline.layer_motion_live_preview.is_some()
+        || app.ui.timeline.layer_motion_ui.rest_pose;
     !any_panel_vis
         || crate::shortcut_dispatch::Focus::of(ctx) == crate::shortcut_dispatch::Focus::Text
         || app.drag.is_some()
@@ -6721,6 +6785,8 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.anim_fx_pin_stroke = None;
     tl_ui.anim_fx_gizmo_drag = None;
     tl_ui.anim_fx_ui.pin_brush_active = false;
+    tl_ui.layer_motion_live_preview = None;
+    tl_ui.layer_motion_ui.rest_pose = false;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6791,6 +6857,8 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.anim_fx_pin_stroke.is_some()
         || tl_ui.anim_fx_gizmo_drag.is_some()
         || tl_ui.anim_fx_ui.pin_brush_active
+        || tl_ui.layer_motion_live_preview.is_some()
+        || tl_ui.layer_motion_ui.rest_pose
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
         || tl_ui.popover_frame.is_some()
@@ -6820,6 +6888,10 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         } else if app.ui.timeline.anim_fx_ui.pin_brush_active {
             app.ui.timeline.anim_fx_ui.pin_brush_active = false;
             app.ui.timeline.anim_fx_live_preview = None;
+        } else if app.ui.timeline.layer_motion_live_preview.is_some() {
+            app.ui.timeline.layer_motion_live_preview = None;
+        } else if app.ui.timeline.layer_motion_ui.rest_pose {
+            app.ui.timeline.layer_motion_ui.rest_pose = false;
         } else if app.ui.timeline.camera_drag_to_frame {
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
@@ -7411,11 +7483,23 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
         app.ui.timeline.pending_open_anim_fx = false;
         let _ = crate::panel_docking::command(app, "window.panel.animFx", &json!({ "show": true }));
     }
+    if app.ui.timeline.pending_open_layer_motion {
+        app.ui.timeline.pending_open_layer_motion = false;
+        let _ = crate::panel_docking::command(app, "window.panel.layerMotion", &json!({ "show": true }));
+    }
     if app.ui.timeline.anim_fx_live_preview.is_some()
         && app.ui.timeline.anim_fx_gizmo_drag.is_none()
         && !crate::panel_docking::is_visible(app, "window.panel.animFx")
     {
         app.ui.timeline.anim_fx_live_preview = None;
+    }
+    if app.ui.timeline.layer_motion_live_preview.is_some()
+        && !crate::panel_docking::is_visible(app, "window.panel.layerMotion")
+    {
+        app.ui.timeline.layer_motion_live_preview = None;
+    }
+    if app.ui.timeline.playing && app.ui.timeline.layer_motion_ui.rest_pose {
+        app.ui.timeline.layer_motion_ui.rest_pose = false;
     }
     if app.ui.timeline.anim_fx_ui.pin_brush_active
         && crate::canvas::anim_fx_overlay::anim_fx_pin_brush_ready(app).is_none()
@@ -7449,7 +7533,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || crate::panel_docking::checked(app, "window.panel.cameraPresets").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.multiplane").unwrap_or(false)
         || crate::panel_docking::checked(app, "window.panel.animFx").unwrap_or(false)
-        || crate::panel_docking::checked(app, "window.panel.animTools").unwrap_or(false);
+        || crate::panel_docking::checked(app, "window.panel.animTools").unwrap_or(false)
+        || crate::panel_docking::checked(app, "window.panel.layerMotion").unwrap_or(false);
 
     if any_studio_open {
         sync_timeline_selection_from_app(app);
@@ -7478,6 +7563,8 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || app.ui.timeline.anim_fx_ui.pin_brush_active
         || app.ui.timeline.anim_fx_pin_stroke.is_some()
         || app.ui.timeline.anim_fx_gizmo_drag.is_some()
+        || app.ui.timeline.layer_motion_ui.rest_pose
+        || app.ui.timeline.layer_motion_live_preview.is_some()
     {
         pending_audio_drop_window(app, ctx);
         let mut marker_out = crate::panels::timeline_audio::AudioMenuResult::default();

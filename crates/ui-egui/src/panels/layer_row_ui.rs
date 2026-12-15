@@ -42,6 +42,7 @@ pub enum Indicator {
     IgnoreCamera,
     RefLayer,
     AnimFx,
+    LayerMotion,
     AnimBadge,
     Blend,
 }
@@ -104,6 +105,11 @@ pub fn shows_anim_fx_badge(l: &Layer) -> bool {
     l.anim_fx.as_deref().is_some_and(photocraft_doc::LayerAnimFx::has_any_effect)
 }
 
+/// Whether `l` shows the Layer Motion clickable diamond badge (only when at least one motion key exists).
+pub fn shows_layer_motion_badge(l: &Layer) -> bool {
+    l.anim_motion.as_deref().is_some_and(photocraft_doc::LayerMotion::has_any_keys)
+}
+
 /// Width the always-shown indicators of `l` take at the row's right (blend label excluded).
 pub fn reserved_width(l: &Layer) -> f32 {
     reserved_width_in(l, false)
@@ -143,6 +149,9 @@ pub fn reserved_width_with_ref(l: &Layer, has_timeline: bool, is_ref_layer: bool
         w += ICON_W + GAP;
     }
     if shows_anim_fx_badge(l) {
+        w += ICON_W + GAP;
+    }
+    if shows_layer_motion_badge(l) {
         w += ICON_W + GAP;
     }
     if shows_anim_badge(l, has_timeline) {
@@ -216,6 +225,27 @@ fn paint_anim_fx_indicator(
     let name = l.name.clone();
     let resp = resp.on_hover_text(tl!("Anim FX — click to open Anim FX Studio"));
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Anim FX {name}")));
+    clicked
+}
+
+fn paint_layer_motion_indicator(
+    ui: &egui::Ui,
+    t: &Tokens,
+    r: Rect,
+    l: &Layer,
+    actions: &mut Vec<(String, Value)>,
+) -> bool {
+    let color = if l.has_active_anim_motion() { t.accent } else { t.text_faint };
+    icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "diamond", 12.0, color);
+    let resp = ui.interact(r, ui.scope_id().with(("row-layer-motion", l.id.0)), Sense::click());
+    let clicked = resp.clicked();
+    if clicked {
+        actions.push(("layer.select".into(), json!({"layer": l.id.0, "mode": "replace"})));
+        actions.push(("ui.openLayerMotion".into(), Value::Null));
+    }
+    let name = l.name.clone();
+    let resp = resp.on_hover_text(tl!("Layer Motion - click to open Layer Motion panel"));
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Layer Motion {name}")));
     clicked
 }
 
@@ -310,6 +340,9 @@ pub fn indicators_with_ref(
     if shows_anim_fx_badge(l) {
         items.push((Indicator::AnimFx, ICON_W));
     }
+    if shows_layer_motion_badge(l) {
+        items.push((Indicator::LayerMotion, ICON_W));
+    }
     if shows_anim_badge(l, has_timeline) {
         items.push((Indicator::AnimBadge, ANIM_BADGE_W));
     }
@@ -341,6 +374,11 @@ pub fn indicators_with_ref(
             }
             Indicator::AnimFx => {
                 if paint_anim_fx_indicator(ui, &t, r, l, actions) {
+                    clicked = true;
+                }
+            }
+            Indicator::LayerMotion => {
+                if paint_layer_motion_indicator(ui, &t, r, l, actions) {
                     clicked = true;
                 }
             }
@@ -670,6 +708,42 @@ mod anim_fx_tests {
         assert!(
             (reserved_width_with_ref(&layer, false, false) - (base_width + ICON_W + GAP)).abs() < 1e-4,
             "reserved_width_with_ref must account for AnimFx icon width + gap when shown"
+        );
+    }
+
+    #[test]
+    fn layer_motion_indicator_only_shown_when_layer_has_keys() {
+        let mut session = photocraft_engine::Session::new();
+        session.execute("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let st = session.active().expect("active doc");
+        let lid = st.active_layer.expect("active layer");
+        let mut layer = st.doc.layer(lid).expect("layer").clone();
+
+        let base_width = reserved_width_with_ref(&layer, false, false);
+        assert!(!shows_layer_motion_badge(&layer), "default layer without anim_motion must not show badge");
+
+        layer.anim_motion = Some(Box::new(photocraft_doc::LayerMotion::default()));
+        assert!(!shows_layer_motion_badge(&layer), "default LayerMotion with no keys must not show badge");
+        assert!(
+            (reserved_width_with_ref(&layer, false, false) - base_width).abs() < 1e-4,
+            "reserved_width_with_ref must stay unchanged when layer has no motion keys"
+        );
+
+        let mut keyed = photocraft_doc::LayerMotion::default();
+        keyed.set_key(
+            photocraft_doc::AnimChannelId::PosX,
+            photocraft_doc::ScalarKey {
+                frame: 0,
+                value: 25.0,
+                interp: photocraft_doc::camera::CameraInterp::Linear,
+                breakdown: false,
+            },
+        );
+        layer.anim_motion = Some(Box::new(keyed));
+        assert!(shows_layer_motion_badge(&layer), "layer with motion keys must show badge");
+        assert!(
+            (reserved_width_with_ref(&layer, false, false) - (base_width + ICON_W + GAP)).abs() < 1e-4,
+            "reserved_width_with_ref must account for LayerMotion icon width + gap when shown"
         );
     }
 }

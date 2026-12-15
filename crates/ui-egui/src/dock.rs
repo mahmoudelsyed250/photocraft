@@ -48,6 +48,7 @@ pub enum Group {
     AnimFx,
     AudioStudio,
     AnimTools,
+    LayerMotion,
 }
 
 impl Group {
@@ -73,6 +74,7 @@ impl Group {
             Group::AnimFx => "animFx",
             Group::AudioStudio => "audioStudio",
             Group::AnimTools => "animTools",
+            Group::LayerMotion => "layerMotion",
         }
     }
 
@@ -97,6 +99,7 @@ impl Group {
             Group::AnimFx => 380.0,
             Group::AudioStudio => 220.0,
             Group::AnimTools => 320.0,
+            Group::LayerMotion => 380.0,
         }
     }
 
@@ -121,6 +124,7 @@ impl Group {
             Group::AnimFx => 220.0,
             Group::AudioStudio => 160.0,
             Group::AnimTools => 180.0,
+            Group::LayerMotion => 200.0,
         }
     }
 
@@ -149,6 +153,7 @@ impl Group {
             Group::AnimFx => 160.0,
             Group::AudioStudio => 140.0,
             Group::AnimTools => 140.0,
+            Group::LayerMotion => 160.0,
             _ => 80.0,
         }
     }
@@ -174,6 +179,7 @@ impl Group {
             Group::AnimFx => &["Motion", "Light Rays", "Water"],
             Group::AudioStudio => &["Audio Studio"],
             Group::AnimTools => &["Color Suite", "Motion Guides", "Pose Bank", "Motion Blueprint"],
+            Group::LayerMotion => &["Layer Motion"],
         }
     }
 
@@ -198,6 +204,7 @@ impl Group {
                 | (Group::AnimFx, _)
                 | (Group::AudioStudio, _)
                 | (Group::AnimTools, 2)
+                | (Group::LayerMotion, _)
         )
     }
 
@@ -220,6 +227,7 @@ impl Group {
             Group::AnimFx => &mut tabs.anim_fx,
             Group::AudioStudio => &mut tabs.audio_studio,
             Group::AnimTools => &mut tabs.anim_tools,
+            Group::LayerMotion => &mut tabs.layer_motion,
         }
     }
 
@@ -234,6 +242,7 @@ impl Group {
         if key == "animFx" { return Some(Group::AnimFx); }
         if key == "audioStudio" { return Some(Group::AudioStudio); }
         if key == "animTools" { return Some(Group::AnimTools); }
+        if key == "layerMotion" { return Some(Group::LayerMotion); }
         if key == "timeline" {
             return Some(Group::Timeline);
         }
@@ -259,6 +268,7 @@ impl Group {
             Group::AnimFx => panels.anim_fx,
             Group::AudioStudio => panels.audio_studio,
             Group::AnimTools => panels.anim_tools,
+            Group::LayerMotion => panels.layer_motion,
         }
     }
 
@@ -281,6 +291,7 @@ impl Group {
             Group::AnimFx => &mut panels.anim_fx,
             Group::AudioStudio => &mut panels.audio_studio,
             Group::AnimTools => &mut panels.anim_tools,
+            Group::LayerMotion => &mut panels.layer_motion,
         }
     }
 }

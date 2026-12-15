@@ -120,6 +120,9 @@ pub(crate) const GPU_OUTPUT: u32 = u32::MAX;
 /// Preview key returned by [`display_doc`] when per-frame `FrameOverride`s are resolved on the plain document.
 pub(crate) const FRAME_RESOLVED_KEY: u64 = 1u64 << 42;
 
+/// Preview key bit used by Layer Motion live preview and temporary Rest Pose display.
+pub(super) const REST_POSE_KEY_BIT: u64 = 1u64 << 45;
+
 /// Whether `raw_key` represents the plain committed document (with or without resolved `FrameOverride`s).
 pub(crate) const fn is_plain_doc_key(raw_key: u64) -> bool {
     raw_key == 0 || raw_key == FRAME_RESOLVED_KEY
@@ -195,10 +198,25 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
         return shown;
     }
     crate::transform_tool::follow_edits(app);
-    let st = &app.session.documents()[idx];
-    if let Some(l) = live_stroke(app, idx) {
-        return (l.doc().clone(), l.display_key());
+    let active_layer = app.session.documents()[idx].active_layer;
+    if let Some((stroke_doc, base_key)) = live_stroke(app, idx).map(|l| (l.doc().clone(), l.display_key())) {
+        if app.ui.timeline.layer_motion_ui.rest_pose
+            && app.session.active_index() == Some(idx)
+            && let Some(active_id) = active_layer
+            && layer_or_ancestor_has_active_motion(&stroke_doc, active_id)
+        {
+            let key = base_key ^ REST_POSE_KEY_BIT;
+            if let Some(shown) = memo_display(app, &stroke_doc, key, || {
+                let mut doc = (*stroke_doc).clone();
+                disable_motion_along_path(&mut doc, active_id);
+                Some(doc)
+            }) {
+                return (shown, key);
+            }
+        }
+        return (stroke_doc, base_key);
     }
+    let st = &app.session.documents()[idx];
     if let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview)
         && app.session.active_index() == Some(idx)
         && pv.doc.id == st.doc.id
@@ -254,7 +272,7 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     if let Some(shown) = memo_display(app, &snapshot, 1 << 41, || photocraft_engine::mode_cmds::display_document(&snapshot)) {
         return (shown, 1 << 41);
     }
-    if let Some(shown) = apply_anim_fx_live_preview(app, &snapshot, revision) {
+    if let Some(shown) = apply_timeline_live_previews(app, idx, &snapshot, revision, active_layer) {
         return shown;
     }
     // Per-frame visibility/opacity/blend overrides (2D animation FrameOverrides) resolved once per snapshot.
@@ -266,15 +284,81 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     (snapshot, 0)
 }
 
-fn apply_anim_fx_live_preview(
+fn layer_or_ancestor_has_active_motion(doc: &Document, layer_id: photocraft_doc::LayerId) -> bool {
+    let Some(path) = doc.path_of(layer_id) else {
+        return false;
+    };
+    for len in 1..=path.len() {
+        if let Some(prefix) = path.get(..len)
+            && doc.layer_at(prefix).is_some_and(photocraft_doc::Layer::has_active_anim_motion)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn disable_motion_along_path(doc: &mut Document, layer_id: photocraft_doc::LayerId) {
+    let Some(path) = doc.path_of(layer_id) else {
+        return;
+    };
+    for len in 1..=path.len() {
+        if let Some(prefix) = path.get(..len)
+            && let Some(layer) = doc.layer_at_mut(prefix)
+            && let Some(motion) = layer.anim_motion.as_deref_mut()
+        {
+            motion.enabled = false;
+        }
+    }
+}
+
+fn apply_timeline_live_previews(
     app: &mut PhotocraftApp,
+    idx: usize,
     snapshot: &std::sync::Arc<Document>,
     revision: u64,
+    active_layer: Option<photocraft_doc::LayerId>,
 ) -> Option<(std::sync::Arc<Document>, u64)> {
-    let preview = app.ui.timeline.anim_fx_live_preview.as_ref().filter(|p| p.doc_id == snapshot.id.0)?.clone();
-    let layer_id = photocraft_doc::LayerId(preview.layer_id);
-    snapshot.layer(layer_id)?;
-    let key = (preview.preview_hash(revision) & !(1u64 << 63)) | (1u64 << 43);
+    let fx_preview = app
+        .ui
+        .timeline
+        .anim_fx_live_preview
+        .as_ref()
+        .filter(|p| p.doc_id == snapshot.id.0 && snapshot.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .cloned();
+    let motion_preview = app
+        .ui
+        .timeline
+        .layer_motion_live_preview
+        .as_ref()
+        .filter(|p| p.doc_id == snapshot.id.0 && snapshot.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .cloned();
+    let rest_target = active_layer.filter(|&aid| {
+        app.ui.timeline.layer_motion_ui.rest_pose
+            && app.session.active_index() == Some(idx)
+            && motion_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
+            && layer_or_ancestor_has_active_motion(snapshot, aid)
+    });
+    if fx_preview.is_none() && motion_preview.is_none() && rest_target.is_none() {
+        return None;
+    }
+
+    let mut hash = 0u64;
+    let mut tag = 0u64;
+    if let Some(p) = &fx_preview {
+        hash ^= p.preview_hash(revision);
+        tag |= 1u64 << 43;
+    }
+    if let Some(p) = &motion_preview {
+        hash ^= p.preview_hash(revision).rotate_left(17);
+        tag |= REST_POSE_KEY_BIT;
+    }
+    if let Some(aid) = rest_target {
+        hash ^= aid.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ revision.rotate_left(7);
+        tag |= REST_POSE_KEY_BIT;
+    }
+    let key = (hash & !(1u64 << 63)) | tag;
+
     let doc = memo_display(app, snapshot, key, || {
         let mut doc = if has_video_overrides(&snapshot.layers, 0) {
             snapshot.frame_resolved().into_owned()
@@ -282,7 +366,9 @@ fn apply_anim_fx_live_preview(
             (**snapshot).clone()
         };
         let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-        if let Some(lm) = doc.layer_mut(layer_id) {
+        if let Some(preview) = fx_preview
+            && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+        {
             let mut fx = preview.fx;
             if let Some(v) = &lm.video
                 && !v.is_empty()
@@ -291,6 +377,14 @@ fn apply_anim_fx_live_preview(
                 fx.enabled = ov_en;
             }
             lm.anim_fx = Some(Box::new(fx));
+        }
+        if let Some(aid) = rest_target {
+            disable_motion_along_path(&mut doc, aid);
+        }
+        if let Some(preview) = motion_preview
+            && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+        {
+            lm.anim_motion = Some(Box::new(preview.motion));
         }
         Some(doc)
     })?;

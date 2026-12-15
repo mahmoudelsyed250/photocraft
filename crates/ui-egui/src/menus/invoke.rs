@@ -948,6 +948,7 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     p.multiplane = false;
     p.anim_fx = false;
     p.audio_studio = false;
+    p.layer_motion = false;
     app.ui.timeline.open = is_motion;
     if is_motion {
         let _ = crate::panel_docking::command(app, "window.panel.timeline", &json!({ "show": true }));

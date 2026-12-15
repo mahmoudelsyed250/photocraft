@@ -166,7 +166,11 @@ fn commit_pin_stroke(app: &mut PhotocraftApp, stroke: AnimFxPinStroke) {
     };
     let (mut radius, hardness, strength) = app.ui.timeline.anim_fx_ui.sanitized_pin_brush();
     let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
-    let world = photocraft_compose::layer_world_affine(&st.doc, LayerId(stroke.layer_id), frame);
+    let world = if app.ui.timeline.layer_motion_ui.rest_pose {
+        photocraft_geom::Affine::IDENTITY
+    } else {
+        photocraft_compose::layer_world_affine(&st.doc, LayerId(stroke.layer_id), frame)
+    };
     let points: Vec<[f32; 2]> = if !affine_is_identity(&world)
         && let Some(inv) = world.inverse()
     {
@@ -710,9 +714,14 @@ fn paint_mask_overlay_quad(
     doc: &Document,
     layer_id: LayerId,
     rect: photocraft_geom::Rect,
+    rest_pose: bool,
 ) {
     let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-    let world = photocraft_compose::layer_world_affine(doc, layer_id, frame);
+    let world = if rest_pose {
+        photocraft_geom::Affine::IDENTITY
+    } else {
+        photocraft_compose::layer_world_affine(doc, layer_id, frame)
+    };
     if !affine_is_identity(&world) {
         let (x0, y0, x1, y1) = (f64::from(rect.x0), f64::from(rect.y0), f64::from(rect.x1), f64::from(rect.y1));
         let mut mesh = egui::Mesh::with_texture(id);
@@ -801,8 +810,16 @@ pub(crate) fn paint_anim_fx_mask_overlay(
     };
 
     if let Some(id) = tex_id {
-        paint_mask_overlay_quad(painter, xf, id, doc, layer.id, rect);
+        paint_mask_overlay_quad(painter, xf, id, doc, layer.id, rect, app.ui.timeline.layer_motion_ui.rest_pose);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_active_layer_paint_xform(
+    app: &PhotocraftApp,
+    target: &serde_json::Value,
+) -> Option<(photocraft_geom::Affine, photocraft_geom::Affine, f64)> {
+    super::strokes::active_layer_paint_xform(app, target)
 }
 
 fn paint_live_pin_stroke(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) {

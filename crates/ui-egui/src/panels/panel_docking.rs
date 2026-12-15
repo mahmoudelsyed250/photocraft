@@ -60,6 +60,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("animMotionGuides", "Motion Guides", Group::AnimTools),
     ("animPoseBank", "Pose Bank", Group::AnimTools),
     ("animBlueprint", "Motion Blueprint", Group::AnimTools),
+    ("layerMotion", "Layer Motion", Group::LayerMotion),
 ];
 
 const CAMERA_SETTINGS_TABS: [&str; 3] = ["cameraTransform", "cameraFraming", "cameraShake"];
@@ -643,6 +644,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => Some([360.0, 480.0]),
         "animFxMotion" | "animFxLightRays" | "animFxWater" => Some([360.0, 480.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
+        "layerMotion" => Some([300.0, 440.0]),
         _ => None,
     }
 }
@@ -675,6 +677,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "cameraMonitor" => (area.right() - w - 16.0, area.top() + 44.0),
         "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => (area.right() - w - 16.0, area.top() + 44.0),
         "animFxMotion" | "animFxLightRays" | "animFxWater" => (area.right() - w - 16.0, area.top() + 44.0),
+        "layerMotion" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" => (area.right() - w - 16.0, area.top() + 28.0),
         _ => (area.left() + 16.0, area.top() + 28.0),
     };
@@ -956,6 +959,7 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "animMotionGuides"
                 | "animPoseBank"
                 | "animBlueprint"
+                | "layerMotion"
         )
     {
         return None;
@@ -1982,6 +1986,7 @@ pub(crate) fn prepare_legacy_update(
                 Group::AnimFx => tabs.anim_fx,
                 Group::AudioStudio => tabs.audio_studio,
                 Group::AnimTools => tabs.anim_tools,
+                Group::LayerMotion => tabs.layer_motion,
             };
             let id = group.tabs(pro).get(index).and_then(|label| normalize(label)).ok_or("dockTabs index is outside the panel group")?;
             if visibility == Some(false) {
@@ -2140,7 +2145,7 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             return;
         }
         let pro = app.ui.theme.is_pro();
-        const AUX_GROUPS: [Group; 10] = [
+        const AUX_GROUPS: [Group; 11] = [
             Group::Timeline,
             Group::CameraStudio,
             Group::CameraSettings,
@@ -2151,6 +2156,7 @@ pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
             Group::AnimFx,
             Group::AudioStudio,
             Group::AnimTools,
+            Group::LayerMotion,
         ];
         for group in Group::ALL.into_iter().chain(AUX_GROUPS) {
             *group.shown_mut(&mut app.ui.panels) = PANELS.iter().filter(|p| p.2 == group).any(|p| layout.contains(&p.0.to_owned()));

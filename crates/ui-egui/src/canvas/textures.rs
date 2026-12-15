@@ -479,14 +479,21 @@ fn layer_in_active_anim_fx_chain(doc: &photocraft_doc::Document, active_layer: O
         .any(|sib| sib.visible && sib.has_active_anim_fx())
 }
 
-fn project_stroke_damage(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>, r: DRect) -> DRect {
+fn project_stroke_damage_with(
+    doc: &photocraft_doc::Document,
+    active_layer: Option<photocraft_doc::LayerId>,
+    r: DRect,
+    rest_pose: bool,
+) -> DRect {
     if r.is_empty() {
         return r;
     }
     if layer_in_active_anim_fx_chain(doc, active_layer) {
         return doc.bounds();
     }
-    if let Some(lid) = active_layer {
+    if !rest_pose
+        && let Some(lid) = active_layer
+    {
         let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
         let world = photocraft_compose::layer_world_affine(doc, lid, frame);
         let is_identity = world
@@ -499,6 +506,11 @@ fn project_stroke_damage(doc: &photocraft_doc::Document, active_layer: Option<ph
         }
     }
     r
+}
+
+#[cfg(test)]
+fn project_stroke_damage(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>, r: DRect) -> DRect {
+    project_stroke_damage_with(doc, active_layer, r, false)
 }
 
 fn stroke_damage_layer(st: &photocraft_engine::DocState) -> Option<photocraft_doc::LayerId> {
@@ -520,6 +532,7 @@ pub(crate) fn damage_since(
     display_key: u64,
     (damage_from, last_damage): (u64, Option<DRect>),
 ) -> Option<DRect> {
+    let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
     // A brush stroke committed with the pixels its live preview already showed: only the steps
     // this cache hadn't shown yet (usually nothing), not the stroke's whole bounding box.
     if seen.0 + 1 == now.0
@@ -527,7 +540,7 @@ pub(crate) fn damage_since(
         && let Some(c) = app.committed_stroke.as_ref().filter(|c| c.doc == st.doc.id && c.revision == now.0)
         && let Some(r) = c.since(seen.1 ^ display_key)
     {
-        let r = project_stroke_damage(&st.doc, stroke_damage_layer(st), r);
+        let r = project_stroke_damage_with(&st.doc, stroke_damage_layer(st), r, rest_pose);
         let r = if c.relayout.is_empty() {
             r
         } else if r.is_empty() {
@@ -621,10 +634,17 @@ pub(crate) fn damage_since(
     {
         return Some(if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) });
     }
-    let l = live_stroke(app, idx).filter(|l| seen.0 == now.0 && l.display_key() == now.1)?;
-    let r = l.since(seen.1 ^ display_key)?;
+    let l = live_stroke(app, idx).filter(|l| {
+        seen.0 == now.0 && (l.display_key() == now.1 || (rest_pose && (l.display_key() ^ super::display::REST_POSE_KEY_BIT) == now.1))
+    })?;
+    let mask = now.1 ^ l.display_key();
+    let raw_seen = seen.1 ^ display_key;
+    if mask != 0 && (raw_seen & mask) != mask {
+        return None;
+    }
+    let r = l.since(raw_seen ^ mask)?;
     let target_layer = app.session.documents().get(idx).and_then(stroke_damage_layer);
-    let r = project_stroke_damage(l.doc(), target_layer, r);
+    let r = project_stroke_damage_with(l.doc(), target_layer, r, rest_pose);
     Some(if r.is_empty() { r } else { r.inflate(effect_reach(&l.doc().layers)) })
 }
 

@@ -1,0 +1,1505 @@
+//! Independent dockable/floating Layer Motion panel (`window.panel.layerMotion`):
+//! Inspects and edits per-layer transform keyframes (`Pos X`, `Pos Y`, `Depth Z`, `Scale X/Y`,
+//! `Rotate`, `Opacity`), Pivot / Joint, keyed Anim FX scalar channels, live drag previews, and
+//! temporary non-destructive Rest Pose painting.
+
+use std::hash::{Hash, Hasher};
+
+use egui::{CornerRadius, RichText, Sense, Stroke, vec2};
+use photocraft_doc::camera::{CameraInterp, MAX_DEPTH_Z};
+use photocraft_doc::motion::{
+    AnimChannelId, LayerMotion, MAX_MOTION_OFFSET_PX, MAX_MOTION_ROTATION_DEG, MAX_MOTION_SCALE, MIN_MOTION_SCALE, ScalarKey,
+};
+use photocraft_doc::{Layer, LayerId};
+use photocraft_geom::Rect as DRect;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::PhotocraftApp;
+use crate::theme::Tokens;
+
+const INTERP_CHOICES: [(CameraInterp, &str, &str); 5] = [
+    (CameraInterp::Hold, "Hold", "hold"),
+    (CameraInterp::Linear, "Linear", "linear"),
+    (CameraInterp::EaseIn, "Ease In", "easeIn"),
+    (CameraInterp::EaseOut, "Ease Out", "easeOut"),
+    (CameraInterp::EaseInOut, "Ease In-Out", "easeInOut"),
+];
+
+fn default_true() -> bool {
+    true
+}
+
+fn canon_bits(v: f32) -> u32 {
+    if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+/// Persistent + transient UI state for the Layer Motion panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayerMotionUiState {
+    #[serde(default = "default_true")]
+    pub auto_key: bool,
+    #[serde(default = "default_true")]
+    pub scale_linked: bool,
+    #[serde(default, skip)]
+    pub rest_pose: bool,
+}
+
+impl Default for LayerMotionUiState {
+    fn default() -> Self {
+        Self {
+            auto_key: true,
+            scale_linked: true,
+            rest_pose: false,
+        }
+    }
+}
+
+/// Live transient Layer Motion drag/unkeyed preview on a layer without creating Undo spam.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LayerMotionLivePreview {
+    pub doc_id: u64,
+    pub layer_id: u64,
+    pub frame: usize,
+    pub motion: LayerMotion,
+}
+
+impl LayerMotionLivePreview {
+    pub(crate) fn preview_hash(&self, revision: u64) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        revision.hash(&mut h);
+        self.doc_id.hash(&mut h);
+        self.layer_id.hash(&mut h);
+        self.frame.hash(&mut h);
+        self.motion.enabled.hash(&mut h);
+        match self.motion.pivot {
+            Some([px, py]) => {
+                true.hash(&mut h);
+                canon_bits(px).hash(&mut h);
+                canon_bits(py).hash(&mut h);
+            }
+            None => false.hash(&mut h),
+        }
+        self.motion.hash_at(self.frame, 0.0, &mut h);
+        h.finish()
+    }
+}
+
+/// Computes the paired scale axis when aspect-ratio linking is enabled, preserving the drag-start
+/// ratio and clamping cleanly to `MIN_MOTION_SCALE..=MAX_MOTION_SCALE`.
+pub(crate) fn compute_linked_scale(base_edited: f32, new_edited: f32, base_other: f32) -> f32 {
+    let clamped_new = if new_edited.is_finite() {
+        new_edited.clamp(MIN_MOTION_SCALE, MAX_MOTION_SCALE)
+    } else {
+        1.0
+    };
+    let safe_other = if base_other.is_finite() {
+        base_other.clamp(MIN_MOTION_SCALE, MAX_MOTION_SCALE)
+    } else {
+        1.0
+    };
+    if !base_edited.is_finite() || base_edited.abs() <= 1e-4 {
+        return clamped_new;
+    }
+    let scaled = safe_other * (clamped_new / base_edited);
+    if scaled.is_finite() {
+        scaled.clamp(MIN_MOTION_SCALE, MAX_MOTION_SCALE)
+    } else {
+        safe_other
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLayerMotionSnap {
+    id: LayerId,
+    name: String,
+    locked: bool,
+    z_depth: f32,
+    rest_bounds: DRect,
+    canvas_bounds: DRect,
+    default_pivot: [f64; 2],
+    has_motion: bool,
+    committed: LayerMotion,
+    effective: LayerMotion,
+    has_active_self: bool,
+    has_ancestor_motion: bool,
+}
+
+impl ActiveLayerMotionSnap {
+    fn can_rest_pose(&self) -> bool {
+        self.has_active_self || self.has_ancestor_motion
+    }
+}
+
+struct LayerMotionSnapshot {
+    doc_id: u64,
+    frame: usize,
+    has_timeline: bool,
+    active_layer: Option<ActiveLayerMotionSnap>,
+}
+
+#[derive(Default)]
+struct LayerMotionCollect {
+    set_auto_key: Option<bool>,
+    set_scale_linked: Option<bool>,
+    set_rest_pose: Option<bool>,
+    set_live_preview: Option<Option<LayerMotionLivePreview>>,
+    open_graph: bool,
+    commands: Vec<(&'static str, Value)>,
+}
+
+fn ancestor_has_active_motion(doc: &photocraft_doc::Document, layer_id: LayerId) -> bool {
+    let Some(path) = doc.path_of(layer_id) else {
+        return false;
+    };
+    for len in 1..path.len() {
+        if let Some(prefix) = path.get(..len)
+            && doc.layer_at(prefix).is_some_and(Layer::has_active_anim_motion)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_snapshot(app: &PhotocraftApp) -> Option<LayerMotionSnapshot> {
+    let st = app.session.active()?;
+    let doc = &st.doc;
+    let has_timeline = doc.timeline.is_some();
+    let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let canvas_bounds = doc.bounds();
+    let active_layer = st.active_layer.and_then(|id| {
+        let layer = doc.layer(id)?;
+        let locks = doc.effective_locks(id);
+        let locked = locks.all || locks.pixels;
+        let has_motion = layer.anim_motion.is_some();
+        let committed = layer.anim_motion.as_deref().cloned().unwrap_or_default();
+        let preview = app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc.id.0 && p.layer_id == id.0 && p.frame == frame);
+        let effective = preview.map_or_else(|| committed.clone(), |p| p.motion.clone());
+        let rest_bounds = photocraft_compose::layer_bounds(layer, canvas_bounds);
+        let default_pivot = photocraft_compose::default_layer_pivot(layer, canvas_bounds);
+        let has_active_self = layer.has_active_anim_motion();
+        let has_ancestor_motion = ancestor_has_active_motion(doc, id);
+        Some(ActiveLayerMotionSnap {
+            id,
+            name: layer.name.clone(),
+            locked,
+            z_depth: layer.z_depth,
+            rest_bounds,
+            canvas_bounds,
+            default_pivot,
+            has_motion,
+            committed,
+            effective,
+            has_active_self,
+            has_ancestor_motion,
+        })
+    });
+    Some(LayerMotionSnapshot {
+        doc_id: doc.id.0,
+        frame,
+        has_timeline,
+        active_layer,
+    })
+}
+
+fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return "Layer".to_owned();
+    }
+    if trimmed.len() <= max_chars || max_chars <= 2 {
+        return trimmed.to_owned();
+    }
+    let mut cut = trimmed.chars().take(max_chars - 2).collect::<String>();
+    cut.push_str("..");
+    cut
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelKeyState {
+    Static,
+    InBetween,
+    Keyed,
+}
+
+fn channel_key_state(motion: &LayerMotion, ch: AnimChannelId, frame: u32) -> ChannelKeyState {
+    match motion.track(ch) {
+        Some(track) if track.key_at(frame).is_some() => ChannelKeyState::Keyed,
+        Some(track) if !track.is_empty() => ChannelKeyState::InBetween,
+        _ => ChannelKeyState::Static,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DragF32Draft {
+    baseline: f32,
+    other_baseline: f32,
+    value: f32,
+}
+
+struct DragF32Result {
+    value: f32,
+    baseline: f32,
+    other_baseline: f32,
+    dragging: bool,
+    cancelled: bool,
+    committed: Option<f32>,
+    response: egui::Response,
+}
+
+struct DragFieldSpec<'a> {
+    id: egui::Id,
+    stored: f32,
+    other_stored: f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &'a str,
+    width: f32,
+    state: ChannelKeyState,
+    enabled: bool,
+}
+
+fn drag_f32_control(ui: &mut egui::Ui, t: &Tokens, spec: DragFieldSpec<'_>) -> DragF32Result {
+    let existing = ui.ctx().data(|d| d.get_temp::<DragF32Draft>(spec.id));
+    let baseline = existing.map_or(spec.stored, |draft| draft.baseline);
+    let other_baseline = existing.map_or(spec.other_stored, |draft| draft.other_baseline);
+    let mut val = existing.map_or(spec.stored, |draft| draft.value);
+
+    let (fill, stroke) = match spec.state {
+        ChannelKeyState::Keyed => (t.field, Stroke::new(1.0, t.warning)),
+        ChannelKeyState::InBetween => (t.accent_soft, Stroke::new(1.0, t.accent_border)),
+        ChannelKeyState::Static => (t.field, Stroke::new(1.0, t.field_border)),
+    };
+    let resp = ui
+        .add_enabled_ui(spec.enabled, |ui| {
+            ui.scope(|ui| {
+                let w = &mut ui.visuals_mut().widgets;
+                w.inactive.bg_fill = fill;
+                w.inactive.weak_bg_fill = fill;
+                w.inactive.bg_stroke = stroke;
+                w.hovered.bg_fill = fill;
+                w.hovered.weak_bg_fill = fill;
+                w.hovered.bg_stroke = stroke;
+                w.active.bg_stroke = stroke;
+                ui.add_sized(
+                    vec2(spec.width, 20.0),
+                    egui::DragValue::new(&mut val)
+                        .speed(spec.speed)
+                        .range(spec.range)
+                        .fixed_decimals(spec.decimals)
+                        .suffix(spec.suffix),
+                )
+            })
+            .inner
+        })
+        .inner;
+
+    let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    if resp.dragged() {
+        if esc {
+            ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(spec.id));
+            return DragF32Result {
+                value: baseline,
+                baseline,
+                other_baseline,
+                dragging: false,
+                cancelled: true,
+                committed: None,
+                response: resp,
+            };
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(spec.id, DragF32Draft { baseline, other_baseline, value: val }));
+        return DragF32Result {
+            value: val,
+            baseline,
+            other_baseline,
+            dragging: true,
+            cancelled: false,
+            committed: None,
+            response: resp,
+        };
+    }
+    if resp.drag_stopped() || resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(spec.id));
+        let committed = (!esc && (val - baseline).abs() > 1e-4).then_some(val);
+        return DragF32Result {
+            value: if esc { baseline } else { val },
+            baseline,
+            other_baseline,
+            dragging: false,
+            cancelled: esc,
+            committed,
+            response: resp,
+        };
+    }
+    if esc && resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(spec.id));
+        return DragF32Result {
+            value: baseline,
+            baseline,
+            other_baseline,
+            dragging: false,
+            cancelled: true,
+            committed: None,
+            response: resp,
+        };
+    }
+    if resp.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(spec.id, DragF32Draft { baseline, other_baseline, value: val }));
+        return DragF32Result {
+            value: val,
+            baseline,
+            other_baseline,
+            dragging: false,
+            cancelled: false,
+            committed: None,
+            response: resp,
+        };
+    }
+    if !resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<DragF32Draft>(spec.id));
+    }
+    DragF32Result {
+        value: val,
+        baseline,
+        other_baseline,
+        dragging: false,
+        cancelled: false,
+        committed: None,
+        response: resp,
+    }
+}
+
+fn compact_pill_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    text: &str,
+    active: bool,
+    warn: bool,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
+    let (fill, stroke, fg) = if !enabled {
+        (t.field, Stroke::new(1.0, t.field_border), t.text_faint)
+    } else if active && warn {
+        (t.accent_soft, Stroke::new(1.0, t.warning), t.warning)
+    } else if active {
+        (t.accent_soft, Stroke::new(1.0, t.accent_border), t.accent_text)
+    } else {
+        (t.field, Stroke::new(1.0, t.field_border), t.text)
+    };
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add(
+            egui::Button::new(RichText::new(text).size(10.5).color(fg))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::from(t.radius_sm))
+                .min_size(vec2(0.0, 20.0)),
+        )
+    })
+    .inner
+    .on_hover_text(tip)
+}
+
+fn render_header_bar(ui: &mut egui::Ui, t: &Tokens, layer: &ActiveLayerMotionSnap, out: &mut LayerMotionCollect) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        let name = sanitize_ascii_truncated(&layer.name, 18);
+        ui.label(RichText::new(name).size(11.5).strong().color(t.text));
+        if layer.locked {
+            let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            crate::icons::paint(ui, rect, "lock", 12.0, t.warning);
+            let _ = resp.on_hover_text(tl!("Layer pixels are locked"));
+        }
+        let mut enabled = layer.has_motion && layer.committed.enabled;
+        let can_toggle = layer.has_motion && !layer.locked;
+        if ui
+            .add_enabled_ui(can_toggle, |ui| crate::widgets::checkbox(ui, &mut enabled, tl!("Enabled")))
+            .inner
+            .changed()
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setEnabled",
+                json!({ "layer": layer.id.0, "enabled": enabled }),
+            ));
+        }
+        let can_clear = layer.has_motion && !layer.locked;
+        let clear_resp = ui
+            .add_enabled_ui(can_clear, |ui| {
+                crate::icons::button_with_icon_size(ui, "trash", 20.0, 12.0, false, tl!("Clear Layer Motion"))
+            })
+            .inner
+            .on_hover_text(tl!("Clear all Layer Motion keys and pivot"));
+        if clear_resp.clicked() {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.clearTrack",
+                json!({ "layer": layer.id.0, "scope": "all" }),
+            ));
+        }
+    });
+}
+
+fn key_all_payload(layer: &ActiveLayerMotionSnap, frame: usize) -> Value {
+    let pose = layer.effective.eval_transform_at(frame, layer.z_depth);
+    let depth_z = pose.depth_z.unwrap_or(layer.z_depth);
+    json!({
+        "layer": layer.id.0,
+        "frame": frame as u32,
+        "channels": {
+            "posX": pose.pos_x,
+            "posY": pose.pos_y,
+            "depthZ": depth_z,
+            "scaleX": pose.scale_x,
+            "scaleY": pose.scale_y,
+            "rotation": pose.rotation,
+            "opacity": pose.opacity,
+        }
+    })
+}
+
+fn render_key_stepper_bar(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    let cur = snap.frame as u32;
+    let keys = layer.committed.all_key_frames();
+    let prev_key = keys.iter().copied().rfind(|&f| f < cur);
+    let next_key = keys.iter().copied().find(|&f| f > cur);
+    let has_cur_key = keys.binary_search(&cur).is_ok();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        let prev_btn = ui
+            .add_enabled_ui(snap.has_timeline && prev_key.is_some(), |ui| {
+                crate::icons::button_with_icon_size(ui, "chevron-left", 20.0, 12.0, false, tl!("Previous Motion Key"))
+            })
+            .inner
+            .on_hover_text(tl!("Previous motion keyframe"));
+        if prev_btn.clicked()
+            && let Some(pf) = prev_key
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push(("timeline.setFrame", json!({ "frame": pf })));
+        }
+
+        let badge_fill = if has_cur_key { t.accent_soft } else { t.field };
+        let badge_stroke = Stroke::new(1.0, if has_cur_key { t.accent_border } else { t.field_border });
+        egui::Frame::NONE
+            .fill(badge_fill)
+            .stroke(badge_stroke)
+            .corner_radius(CornerRadius::from(t.radius_sm))
+            .inner_margin(egui::Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(format!("F{}", snap.frame + 1)).size(10.5).monospace().color(t.text));
+            });
+
+        let next_btn = ui
+            .add_enabled_ui(snap.has_timeline && next_key.is_some(), |ui| {
+                crate::icons::button_with_icon_size(ui, "chevron-right", 20.0, 12.0, false, tl!("Next Motion Key"))
+            })
+            .inner
+            .on_hover_text(tl!("Next motion keyframe"));
+        if next_btn.clicked()
+            && let Some(nf) = next_key
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push(("timeline.setFrame", json!({ "frame": nf })));
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Auto-Key"),
+            state.auto_key,
+            false,
+            true,
+            tl!("Automatically create/update keyframes when editing values"),
+        )
+        .clicked()
+        {
+            out.set_auto_key = Some(!state.auto_key);
+        }
+
+        let rest_enabled = layer.can_rest_pose() || state.rest_pose;
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Rest Pose"),
+            state.rest_pose,
+            true,
+            rest_enabled,
+            tl!("Temporarily view and paint the active layer in flat Rest Pose (Esc to exit)"),
+        )
+        .clicked()
+        {
+            out.set_rest_pose = Some(!state.rest_pose);
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Key All"),
+            false,
+            false,
+            !layer.locked,
+            tl!("Key all 7 transform channels at the current frame"),
+        )
+        .clicked()
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push(("animation.motion.setKey", key_all_payload(layer, snap.frame)));
+        }
+
+        let graph_btn = crate::icons::button_with_icon_size(ui, "spline", 20.0, 12.0, false, tl!("Graph"))
+            .on_hover_text(tl!("Open Graph Editor (Camera & Graph)"));
+        if graph_btn.clicked() {
+            out.open_graph = true;
+        }
+    });
+}
+
+fn preview_with_channel(
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    entries: &[(AnimChannelId, f32)],
+) -> LayerMotionLivePreview {
+    let mut motion = layer.effective.clone();
+    let frame = snap.frame as u32;
+    for &(ch, value) in entries {
+        let interp = motion
+            .track(ch)
+            .and_then(|tr| tr.key_at(frame))
+            .map_or(CameraInterp::Linear, |k| k.interp);
+        motion.set_key(
+            ch,
+            ScalarKey {
+                frame,
+                value,
+                interp,
+                breakdown: false,
+            },
+        );
+    }
+    motion.sanitize();
+    LayerMotionLivePreview {
+        doc_id: snap.doc_id,
+        layer_id: layer.id.0,
+        frame: snap.frame,
+        motion,
+    }
+}
+
+struct ChannelMenuSpec {
+    ch: AnimChannelId,
+    current_raw: f32,
+    reset_raw: f32,
+    auto_key: bool,
+}
+
+fn render_channel_context_menu(
+    resp: &egui::Response,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    spec: ChannelMenuSpec,
+    out: &mut LayerMotionCollect,
+) {
+    let ch = spec.ch;
+    let current_raw = spec.current_raw;
+    let reset_raw = spec.reset_raw;
+    let auto_key = spec.auto_key;
+    let frame = snap.frame as u32;
+    let track = layer.committed.track(ch);
+    let existing_key = track.and_then(|tr| tr.key_at(frame)).copied();
+    let has_keys = track.is_some_and(|tr| !tr.is_empty());
+    let prev_f = track.and_then(|tr| tr.prev_key_frame(frame));
+    let next_f = track.and_then(|tr| tr.next_key_frame(frame));
+    let can_edit = !layer.locked;
+
+    resp.context_menu(|ui| {
+        if ui.add_enabled(can_edit, egui::Button::new(tl!("Set Key"))).clicked() {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": current_raw }),
+            ));
+            ui.close();
+        }
+        if existing_key.is_some()
+            && ui.add_enabled(can_edit, egui::Button::new(tl!("Delete Key"))).clicked()
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.deleteKey",
+                json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id() }),
+            ));
+            ui.close();
+        }
+        if let Some(key) = existing_key {
+            ui.add_enabled_ui(can_edit, |ui| {
+                ui.menu_button(tl!("Interpolation"), |ui| {
+                    for &(mode, label, mode_id) in &INTERP_CHOICES {
+                        if ui.selectable_label(key.interp == mode, tl!(label)).clicked() {
+                            out.set_live_preview = Some(None);
+                            out.commands.push((
+                                "animation.motion.setInterp",
+                                json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "interp": mode_id }),
+                            ));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+        if snap.has_timeline && (prev_f.is_some() || next_f.is_some()) {
+            ui.separator();
+            if let Some(pf) = prev_f
+                && ui.button(tl!("Prev Key")).clicked()
+            {
+                out.set_live_preview = Some(None);
+                out.commands.push(("timeline.setFrame", json!({ "frame": pf })));
+                ui.close();
+            }
+            if let Some(nf) = next_f
+                && ui.button(tl!("Next Key")).clicked()
+            {
+                out.set_live_preview = Some(None);
+                out.commands.push(("timeline.setFrame", json!({ "frame": nf })));
+                ui.close();
+            }
+        }
+        if has_keys {
+            ui.separator();
+            if ui.add_enabled(can_edit, egui::Button::new(tl!("Clear Channel"))).clicked() {
+                out.set_live_preview = Some(None);
+                out.commands.push((
+                    "animation.motion.clearTrack",
+                    json!({ "layer": layer.id.0, "channel": ch.id() }),
+                ));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(can_edit, egui::Button::new(tl!("Reset Value"))).clicked() {
+            if auto_key || existing_key.is_some() {
+                out.set_live_preview = Some(None);
+                out.commands.push((
+                    "animation.motion.setKey",
+                    json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": reset_raw }),
+                ));
+            } else {
+                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, reset_raw)])));
+            }
+            ui.close();
+        }
+    });
+}
+
+fn render_diamond_key_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    ch: AnimChannelId,
+    current_raw: f32,
+    out: &mut LayerMotionCollect,
+) {
+    let state = channel_key_state(&layer.committed, ch, snap.frame as u32);
+    let color = match state {
+        ChannelKeyState::Keyed => t.warning,
+        ChannelKeyState::InBetween => t.accent,
+        ChannelKeyState::Static => t.text_faint,
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    if resp.hovered() && !layer.locked {
+        ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), t.hover);
+    }
+    crate::icons::paint(ui, rect, "diamond", 11.0, if layer.locked { t.text_faint } else { color });
+    let tip = if state == ChannelKeyState::Keyed {
+        tl!("Delete keyframe at current frame")
+    } else {
+        tl!("Set keyframe at current frame")
+    };
+    let resp = resp.on_hover_text(tip);
+    let label = format!("Toggle key {}", ch.label());
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, !layer.locked, label.clone()));
+    if !layer.locked && resp.clicked() {
+        out.set_live_preview = Some(None);
+        if state == ChannelKeyState::Keyed {
+            out.commands.push((
+                "animation.motion.deleteKey",
+                json!({ "layer": layer.id.0, "frame": snap.frame as u32, "channel": ch.id() }),
+            ));
+        } else {
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": layer.id.0, "frame": snap.frame as u32, "channel": ch.id(), "value": current_raw }),
+            ));
+        }
+    }
+}
+
+struct TransformRowCfg<'a> {
+    ch: AnimChannelId,
+    label: &'a str,
+    stored_raw: f32,
+    reset_raw: f32,
+    display_scale: f32,
+    speed: f32,
+    display_range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &'a str,
+    paired_scale: Option<(AnimChannelId, f32)>,
+    show_link_toggle: bool,
+}
+
+fn handle_transform_drag_result(
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    cfg: &TransformRowCfg<'_>,
+    res: &DragF32Result,
+    state: &LayerMotionUiState,
+    key_state: ChannelKeyState,
+    out: &mut LayerMotionCollect,
+) {
+    let to_raw = |disp: f32| -> f32 {
+        let (_, lo, hi) = cfg.ch.bounds();
+        (disp / cfg.display_scale).clamp(lo, hi)
+    };
+    let linked_pair = cfg.paired_scale.filter(|_| state.scale_linked);
+    if res.dragging {
+        let raw_val = to_raw(res.value);
+        if let Some((other_ch, _)) = linked_pair {
+            let other_val = compute_linked_scale(to_raw(res.baseline), raw_val, res.other_baseline);
+            out.set_live_preview = Some(Some(preview_with_channel(
+                snap,
+                layer,
+                &[(cfg.ch, raw_val), (other_ch, other_val)],
+            )));
+        } else {
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(cfg.ch, raw_val)])));
+        }
+    } else if res.cancelled {
+        out.set_live_preview = Some(None);
+    } else if let Some(disp_v) = res.committed {
+        let raw_val = to_raw(disp_v);
+        let frame = snap.frame as u32;
+        if let Some((other_ch, _)) = linked_pair {
+            let other_val = compute_linked_scale(to_raw(res.baseline), raw_val, res.other_baseline);
+            let other_keyed = channel_key_state(&layer.committed, other_ch, frame) == ChannelKeyState::Keyed;
+            if state.auto_key || key_state == ChannelKeyState::Keyed || other_keyed {
+                out.set_live_preview = Some(None);
+                let mut map = serde_json::Map::new();
+                map.insert(cfg.ch.id().to_owned(), json!(raw_val));
+                map.insert(other_ch.id().to_owned(), json!(other_val));
+                out.commands.push((
+                    "animation.motion.setKey",
+                    json!({ "layer": layer.id.0, "frame": frame, "channels": map }),
+                ));
+            } else {
+                out.set_live_preview = Some(Some(preview_with_channel(
+                    snap,
+                    layer,
+                    &[(cfg.ch, raw_val), (other_ch, other_val)],
+                )));
+            }
+        } else if state.auto_key || key_state == ChannelKeyState::Keyed {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setKey",
+                json!({ "layer": layer.id.0, "frame": frame, "channel": cfg.ch.id(), "value": raw_val }),
+            ));
+        } else {
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(cfg.ch, raw_val)])));
+        }
+    }
+}
+
+fn render_transform_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    cfg: TransformRowCfg<'_>,
+    out: &mut LayerMotionCollect,
+) {
+    let frame = snap.frame as u32;
+    let key_state = channel_key_state(&layer.committed, cfg.ch, frame);
+    let field_w = (ui.available_width() - 104.0).clamp(58.0, 96.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!(cfg.label)).size(11.0).color(t.text_dim)),
+        );
+        let id = egui::Id::unique(("layer-motion-ch", snap.doc_id, layer.id.0, cfg.ch));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: cfg.stored_raw * cfg.display_scale,
+                other_stored: cfg.paired_scale.map_or(0.0, |(_, v)| v),
+                speed: cfg.speed,
+                range: cfg.display_range.clone(),
+                decimals: cfg.decimals,
+                suffix: cfg.suffix,
+                width: field_w,
+                state: key_state,
+                enabled: !layer.locked,
+            },
+        );
+        handle_transform_drag_result(snap, layer, &cfg, &res, state, key_state, out);
+        render_channel_context_menu(
+            &res.response,
+            snap,
+            layer,
+            ChannelMenuSpec {
+                ch: cfg.ch,
+                current_raw: cfg.stored_raw,
+                reset_raw: cfg.reset_raw,
+                auto_key: state.auto_key,
+            },
+            out,
+        );
+        if cfg.show_link_toggle {
+            let icon = if state.scale_linked { "link" } else { "unlink" };
+            let link_btn = crate::icons::button_with_icon_size(
+                ui,
+                icon,
+                18.0,
+                11.0,
+                state.scale_linked,
+                tl!("Link Scale X and Y"),
+            )
+            .on_hover_text(tl!("Link Scale X and Y aspect ratio"));
+            if link_btn.clicked() {
+                out.set_scale_linked = Some(!state.scale_linked);
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            render_diamond_key_button(ui, t, snap, layer, cfg.ch, cfg.stored_raw, out);
+        });
+    });
+}
+
+fn render_transform_rows(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    let pose = layer.effective.eval_transform_at(snap.frame, layer.z_depth);
+    let depth_z = pose.depth_z.unwrap_or(layer.z_depth);
+    let rows = [
+        TransformRowCfg {
+            ch: AnimChannelId::PosX,
+            label: "Pos X",
+            stored_raw: pose.pos_x,
+            reset_raw: 0.0,
+            display_scale: 1.0,
+            speed: 1.0,
+            display_range: -MAX_MOTION_OFFSET_PX..=MAX_MOTION_OFFSET_PX,
+            decimals: 1,
+            suffix: " px",
+            paired_scale: None,
+            show_link_toggle: false,
+        },
+        TransformRowCfg {
+            ch: AnimChannelId::PosY,
+            label: "Pos Y",
+            stored_raw: pose.pos_y,
+            reset_raw: 0.0,
+            display_scale: 1.0,
+            speed: 1.0,
+            display_range: -MAX_MOTION_OFFSET_PX..=MAX_MOTION_OFFSET_PX,
+            decimals: 1,
+            suffix: " px",
+            paired_scale: None,
+            show_link_toggle: false,
+        },
+        TransformRowCfg {
+            ch: AnimChannelId::DepthZ,
+            label: "Depth Z",
+            stored_raw: depth_z,
+            reset_raw: layer.z_depth,
+            display_scale: 1.0,
+            speed: 1.0,
+            display_range: -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+            decimals: 1,
+            suffix: "",
+            paired_scale: None,
+            show_link_toggle: false,
+        },
+        TransformRowCfg {
+            ch: AnimChannelId::ScaleX,
+            label: "Scale X",
+            stored_raw: pose.scale_x,
+            reset_raw: 1.0,
+            display_scale: 100.0,
+            speed: 0.5,
+            display_range: (MIN_MOTION_SCALE * 100.0)..=(MAX_MOTION_SCALE * 100.0),
+            decimals: 1,
+            suffix: "%",
+            paired_scale: Some((AnimChannelId::ScaleY, pose.scale_y)),
+            show_link_toggle: true,
+        },
+        TransformRowCfg {
+            ch: AnimChannelId::ScaleY,
+            label: "Scale Y",
+            stored_raw: pose.scale_y,
+            reset_raw: 1.0,
+            display_scale: 100.0,
+            speed: 0.5,
+            display_range: (MIN_MOTION_SCALE * 100.0)..=(MAX_MOTION_SCALE * 100.0),
+            decimals: 1,
+            suffix: "%",
+            paired_scale: Some((AnimChannelId::ScaleX, pose.scale_x)),
+            show_link_toggle: false,
+        },
+        TransformRowCfg {
+            ch: AnimChannelId::Rotation,
+            label: "Rotate",
+            stored_raw: pose.rotation,
+            reset_raw: 0.0,
+            display_scale: 1.0,
+            speed: 0.5,
+            display_range: -MAX_MOTION_ROTATION_DEG..=MAX_MOTION_ROTATION_DEG,
+            decimals: 1,
+            suffix: " deg",
+            paired_scale: None,
+            show_link_toggle: false,
+        },
+        TransformRowCfg {
+            ch: AnimChannelId::Opacity,
+            label: "Opacity",
+            stored_raw: pose.opacity,
+            reset_raw: 1.0,
+            display_scale: 100.0,
+            speed: 0.5,
+            display_range: 0.0..=100.0,
+            decimals: 1,
+            suffix: "%",
+            paired_scale: None,
+            show_link_toggle: false,
+        },
+    ];
+    for cfg in rows {
+        render_transform_row(ui, t, snap, layer, state, cfg, out);
+    }
+}
+
+fn apply_pivot_drag_result(
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    res: &DragF32Result,
+    is_x: bool,
+    current_pivot: [f32; 2],
+    out: &mut LayerMotionCollect,
+) {
+    let next_pt = |v: f32| -> [f32; 2] {
+        let c = v.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+        if is_x { [c, current_pivot[1]] } else { [current_pivot[0], c] }
+    };
+    if res.dragging {
+        let mut motion = layer.effective.clone();
+        motion.pivot = Some(next_pt(res.value));
+        motion.sanitize();
+        out.set_live_preview = Some(Some(LayerMotionLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: layer.id.0,
+            frame: snap.frame,
+            motion,
+        }));
+    } else if res.cancelled {
+        out.set_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        let pt = next_pt(v);
+        out.set_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setPivot",
+            json!({ "layer": layer.id.0, "pivot": [pt[0], pt[1]] }),
+        ));
+    }
+}
+
+fn render_pivot_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    out: &mut LayerMotionCollect,
+) {
+    egui::CollapsingHeader::new(RichText::new(tl!("Pivot / Joint")).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique("layer-motion-pivot-section"))
+        .default_open(false)
+        .show(ui, |ui| {
+            let auto_pivot = [layer.default_pivot[0] as f32, layer.default_pivot[1] as f32];
+            let cur_pivot = layer.effective.pivot.unwrap_or(auto_pivot);
+            let is_auto = layer.effective.pivot.is_none();
+            if is_auto {
+                ui.label(RichText::new(tl!("(Auto)")).size(10.0).color(t.text_dim));
+            }
+            let field_w = (ui.available_width() - 72.0).clamp(64.0, 110.0);
+            for (is_x, lbl, val, salt) in [
+                (true, "Pivot X", cur_pivot[0], "pivot-x"),
+                (false, "Pivot Y", cur_pivot[1], "pivot-y"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_sized(
+                        vec2(54.0, 20.0),
+                        egui::Label::new(RichText::new(tl!(lbl)).size(11.0).color(t.text_dim)),
+                    );
+                    let id = egui::Id::unique(("layer-motion", salt, snap.doc_id, layer.id.0));
+                    let res = drag_f32_control(
+                        ui,
+                        t,
+                        DragFieldSpec {
+                            id,
+                            stored: val,
+                            other_stored: 0.0,
+                            speed: 1.0,
+                            range: -MAX_MOTION_OFFSET_PX..=MAX_MOTION_OFFSET_PX,
+                            decimals: 1,
+                            suffix: " px",
+                            width: field_w,
+                            state: ChannelKeyState::Static,
+                            enabled: !layer.locked,
+                        },
+                    );
+                    apply_pivot_drag_result(snap, layer, &res, is_x, cur_pivot, out);
+                });
+            }
+            let r = if layer.rest_bounds.is_empty() { layer.canvas_bounds } else { layer.rest_bounds };
+            let cx = (f64::from(r.x0) + f64::from(r.x1)) * 0.5;
+            let cy = (f64::from(r.y0) + f64::from(r.y1)) * 0.5;
+            let presets: [(&str, [f32; 2]); 5] = [
+                ("Center", [cx as f32, cy as f32]),
+                ("Top", [cx as f32, r.y0 as f32]),
+                ("Bottom", [cx as f32, r.y1 as f32]),
+                ("Left", [r.x0 as f32, cy as f32]),
+                ("Right", [r.x1 as f32, cy as f32]),
+            ];
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                for (name, pt) in presets {
+                    if compact_pill_button(ui, t, tl!(name), false, false, !layer.locked, tl!("Snap pivot to anchor")).clicked() {
+                        out.set_live_preview = Some(None);
+                        out.commands.push((
+                            "animation.motion.setPivot",
+                            json!({ "layer": layer.id.0, "pivot": [pt[0], pt[1]] }),
+                        ));
+                    }
+                }
+                let can_reset = !layer.locked && (layer.committed.pivot.is_some() || layer.effective.pivot.is_some());
+                if compact_pill_button(
+                    ui,
+                    t,
+                    tl!("Reset Auto"),
+                    false,
+                    false,
+                    can_reset,
+                    tl!("Reset pivot to automatic bounds center"),
+                )
+                .clicked()
+                {
+                    out.set_live_preview = Some(None);
+                    out.commands.push((
+                        "animation.motion.setPivot",
+                        json!({ "layer": layer.id.0, "pivot": Value::Null }),
+                    ));
+                }
+            });
+        });
+}
+
+fn render_keyed_fx_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    ch: AnimChannelId,
+    out: &mut LayerMotionCollect,
+) {
+    let (def, min, max) = ch.bounds();
+    let val = layer
+        .effective
+        .track(ch)
+        .map_or(def, |tr| tr.eval_at(snap.frame, def, min, max));
+    let frame = snap.frame as u32;
+    let key_state = channel_key_state(&layer.committed, ch, frame);
+    let speed = ((max - min) * 0.005).clamp(0.01, 2.0);
+    let field_w = (ui.available_width() - 108.0).clamp(52.0, 88.0);
+    let lbl = sanitize_ascii_truncated(ch.label(), 12);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(72.0, 20.0),
+            egui::Label::new(RichText::new(lbl).size(10.5).color(t.text_dim)),
+        )
+        .on_hover_text(tl!(ch.label()));
+        let id = egui::Id::unique(("layer-motion-fx-ch", snap.doc_id, layer.id.0, ch));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: val,
+                other_stored: 0.0,
+                speed,
+                range: min..=max,
+                decimals: 2,
+                suffix: "",
+                width: field_w,
+                state: key_state,
+                enabled: !layer.locked,
+            },
+        );
+        if res.dragging {
+            out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, res.value)])));
+        } else if res.cancelled {
+            out.set_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            if state.auto_key || key_state == ChannelKeyState::Keyed {
+                out.set_live_preview = Some(None);
+                out.commands.push((
+                    "animation.motion.setKey",
+                    json!({ "layer": layer.id.0, "frame": frame, "channel": ch.id(), "value": v }),
+                ));
+            } else {
+                out.set_live_preview = Some(Some(preview_with_channel(snap, layer, &[(ch, v)])));
+            }
+        }
+        render_channel_context_menu(
+            &res.response,
+            snap,
+            layer,
+            ChannelMenuSpec {
+                ch,
+                current_raw: val,
+                reset_raw: def,
+                auto_key: state.auto_key,
+            },
+            out,
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            render_diamond_key_button(ui, t, snap, layer, ch, val, out);
+        });
+    });
+}
+
+fn render_keyed_fx_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    if !layer.effective.has_fx_keys() {
+        return;
+    }
+    let channels: Vec<AnimChannelId> = layer
+        .effective
+        .tracks
+        .iter()
+        .filter(|(ch, tr)| ch.is_fx() && !tr.is_empty())
+        .map(|(&ch, _)| ch)
+        .collect();
+    if channels.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(RichText::new(tl!("Keyed FX")).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique("layer-motion-keyed-fx-section"))
+        .default_open(true)
+        .show(ui, |ui| {
+            for ch in channels {
+                render_keyed_fx_row(ui, t, snap, layer, state, ch, out);
+            }
+            ui.add_space(2.0);
+            if compact_pill_button(
+                ui,
+                t,
+                tl!("Clear FX Keys"),
+                false,
+                false,
+                !layer.locked,
+                tl!("Clear all keyed Anim FX channels on this layer"),
+            )
+            .clicked()
+            {
+                out.set_live_preview = Some(None);
+                out.commands.push((
+                    "animation.motion.clearTrack",
+                    json!({ "layer": layer.id.0, "scope": "fx" }),
+                ));
+            }
+        });
+}
+
+fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionCollect) {
+    if let Some(v) = out.set_auto_key {
+        app.ui.timeline.layer_motion_ui.auto_key = v;
+        if v {
+            app.ui.timeline.layer_motion_live_preview = None;
+        }
+    }
+    if let Some(v) = out.set_scale_linked {
+        app.ui.timeline.layer_motion_ui.scale_linked = v;
+    }
+    if let Some(v) = out.set_rest_pose {
+        app.ui.timeline.layer_motion_ui.rest_pose = v;
+    }
+    if let Some(preview) = out.set_live_preview {
+        app.ui.timeline.layer_motion_live_preview = preview;
+    }
+    if out.open_graph {
+        crate::panels::timeline_ui::queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
+    }
+    for (cmd, params) in out.commands {
+        if let Err(err) = app.run(cmd, params) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+    }
+}
+
+/// Renders the dockable/floatable `Layer Motion` panel body (`window.panel.layerMotion`).
+pub(crate) fn layer_motion_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let snap = build_snapshot(app);
+    let ui_state = app.ui.timeline.layer_motion_ui.clone();
+    let mut out = LayerMotionCollect::default();
+
+    egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(egui::Id::unique("layer-motion-scroll"))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let Some(snap) = snap.as_ref() else {
+                    ui.label(RichText::new(tl!("No open document.")).size(11.0).color(t.text_dim));
+                    return;
+                };
+                let Some(layer) = snap.active_layer.as_ref() else {
+                    ui.label(RichText::new(tl!("Select a layer to edit Layer Motion.")).size(11.0).color(t.text_dim));
+                    return;
+                };
+                render_header_bar(ui, &t, layer, &mut out);
+                ui.separator();
+                render_key_stepper_bar(ui, &t, snap, layer, &ui_state, &mut out);
+                ui.separator();
+                render_transform_rows(ui, &t, snap, layer, &ui_state, &mut out);
+                ui.separator();
+                render_pivot_section(ui, &t, snap, layer, &mut out);
+                if layer.effective.has_fx_keys() {
+                    ui.separator();
+                    render_keyed_fx_section(ui, &t, snap, layer, &ui_state, &mut out);
+                }
+            });
+    });
+
+    apply_collect(app, ui.ctx(), out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_motion_ui_state_defaults_and_serde_round_trip() {
+        let def = LayerMotionUiState::default();
+        assert!(def.auto_key);
+        assert!(def.scale_linked);
+        assert!(!def.rest_pose);
+
+        let from_empty: LayerMotionUiState = serde_json::from_str("{}").expect("empty JSON defaults");
+        assert_eq!(from_empty, def);
+
+        let modified = LayerMotionUiState {
+            auto_key: false,
+            scale_linked: false,
+            rest_pose: true,
+        };
+        let encoded = serde_json::to_string(&modified).expect("serialize LayerMotionUiState");
+        let decoded: LayerMotionUiState = serde_json::from_str(&encoded).expect("deserialize LayerMotionUiState");
+        assert!(!decoded.auto_key);
+        assert!(!decoded.scale_linked);
+        assert!(!decoded.rest_pose, "transient rest_pose must not persist across serde round-trip");
+    }
+
+    #[test]
+    fn layer_motion_docking_opens_toggles_and_closes() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        assert!(!app.ui.panels.layer_motion);
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.layerMotion", &json!({})).expect("open Layer Motion");
+        assert!(app.ui.panels.layer_motion);
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.layerMotion"), Some(true));
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.layerMotion", &json!({})).expect("toggle close Layer Motion");
+        assert!(!app.ui.panels.layer_motion);
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.layerMotion"), Some(false));
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.layerMotion", &json!({ "show": true })).expect("re-open Layer Motion");
+        assert!(app.ui.panels.layer_motion);
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.layerMotion"), Some(true));
+
+        let _ = crate::panel_docking::command(&mut app, "window.panel.layerMotion", &json!({ "show": false })).expect("close Layer Motion");
+        assert!(!app.ui.panels.layer_motion);
+        assert_eq!(crate::panel_docking::checked(&app, "window.panel.layerMotion"), Some(false));
+    }
+
+    #[test]
+    fn layer_motion_live_preview_and_rest_pose_apply_in_display_doc_and_clear_on_escape() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let _ = crate::panel_docking::command(&mut app, "window.panel.layerMotion", &json!({ "show": true })).expect("open Layer Motion");
+
+        let (doc_id, layer_id, committed_arc, undo_before) = {
+            let st = app.session.active().expect("active doc");
+            let lid = st.active_layer.expect("active layer");
+            (st.doc.id.0, lid.0, st.doc.clone(), st.history.entries().len())
+        };
+
+        let mut motion = LayerMotion::default();
+        motion.set_key(
+            AnimChannelId::PosX,
+            ScalarKey { frame: 0, value: 42.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        app.ui.timeline.layer_motion_live_preview = Some(LayerMotionLivePreview {
+            doc_id,
+            layer_id,
+            frame: 0,
+            motion,
+        });
+
+        let (preview_doc, preview_key) = crate::canvas::display_doc(&mut app, 0);
+        assert_ne!(preview_key, 0, "live motion preview must produce a non-zero preview key");
+        let preview_pose = preview_doc
+            .layer(LayerId(layer_id))
+            .expect("layer in preview")
+            .anim_motion
+            .as_deref()
+            .expect("anim_motion in preview")
+            .eval_transform_at(0, 0.0);
+        assert!((preview_pose.pos_x - 42.0).abs() < 1e-4);
+
+        let st_after = app.session.active().expect("active doc");
+        assert!(st_after.doc.layer(LayerId(layer_id)).expect("layer").anim_motion.is_none());
+        assert_eq!(st_after.history.entries().len(), undo_before);
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut escaped = false;
+        let _ = ctx.run_ui(egui::RawInput { events: vec![esc_event.clone()], ..Default::default() }, |_| {
+            escaped = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        });
+        assert!(escaped, "Escape must cancel active layer_motion_live_preview");
+        assert!(app.ui.timeline.layer_motion_live_preview.is_none());
+
+        let (restored_doc, restored_key) = crate::canvas::display_doc(&mut app, 0);
+        assert_eq!(restored_key, 0);
+        assert!(std::sync::Arc::ptr_eq(&restored_doc, &committed_arc));
+
+        // Now commit a real motion key and verify Rest Pose flattens display_doc and paint xform, then clears on Esc.
+        app.run("animation.motion.setKey", json!({ "layer": layer_id, "frame": 0, "channel": "posX", "value": 30.0 }))
+            .expect("commit posX key");
+        let target = json!("pixels");
+        assert!(
+            crate::canvas::anim_fx_overlay::test_active_layer_paint_xform(&app, &target).is_some(),
+            "committed motion should produce a non-identity paint xform"
+        );
+
+        app.ui.timeline.layer_motion_ui.rest_pose = true;
+        let (rest_doc, rest_key) = crate::canvas::display_doc(&mut app, 0);
+        assert_ne!(rest_key, 0, "Rest Pose must produce a non-zero preview key");
+        assert!(
+            !rest_doc
+                .layer(LayerId(layer_id))
+                .expect("layer in rest_doc")
+                .anim_motion
+                .as_deref()
+                .expect("motion in rest_doc")
+                .enabled,
+            "Rest Pose must disable anim_motion.enabled in display_doc"
+        );
+        assert!(
+            crate::canvas::anim_fx_overlay::test_active_layer_paint_xform(&app, &target).is_none(),
+            "Rest Pose must make active_layer_paint_xform return None"
+        );
+
+        let mut rest_escaped = false;
+        let _ = ctx.run_ui(egui::RawInput { events: vec![esc_event], ..Default::default() }, |_| {
+            rest_escaped = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        });
+        assert!(rest_escaped, "Escape must turn off Rest Pose");
+        assert!(!app.ui.timeline.layer_motion_ui.rest_pose);
+    }
+
+    #[test]
+    fn layer_motion_key_all_and_linked_scale_commit_atomically() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 12, "fps": 24.0 })).expect("timeline");
+        app.run("timeline.setFrame", json!({ "frame": 3 })).expect("seek frame 3");
+
+        let undo_before = app.session.active().expect("doc").history.entries().len();
+        let snap = build_snapshot(&app).expect("snap");
+        let layer = snap.active_layer.expect("active layer");
+        app.run("animation.motion.setKey", key_all_payload(&layer, snap.frame)).expect("key all");
+
+        let st = app.session.active().expect("doc");
+        assert_eq!(st.history.entries().len(), undo_before + 1, "Key All must create exactly 1 Undo step");
+        let motion = st.doc.layer(layer.id).expect("layer").anim_motion.as_deref().expect("motion");
+        for ch in AnimChannelId::TRANSFORM_CHANNELS {
+            assert!(
+                motion.track(ch).and_then(|tr| tr.key_at(3)).is_some(),
+                "Key All must author channel {} on frame 3",
+                ch.id()
+            );
+        }
+
+        // Verify linked scale preserves aspect ratio and clamps safely within bounds.
+        assert!((compute_linked_scale(1.0, 2.0, 0.5) - 1.0).abs() < 1e-5);
+        assert!((compute_linked_scale(2.0, 1.0, 4.0) - 2.0).abs() < 1e-5);
+        assert_eq!(compute_linked_scale(1.0, MAX_MOTION_SCALE, 2.0), MAX_MOTION_SCALE);
+        assert_eq!(compute_linked_scale(1.0, MIN_MOTION_SCALE, 0.5), MIN_MOTION_SCALE);
+        assert_eq!(compute_linked_scale(0.0, 1.5, 2.0), 1.5);
+    }
+}

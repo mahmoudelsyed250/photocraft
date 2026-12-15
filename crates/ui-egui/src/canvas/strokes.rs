@@ -356,6 +356,9 @@ pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke
 /// rig group). Returns `None` for document-space targets (`"quickMask"` or alpha channels
 /// `{"channel": i}`), identity transforms, or singular matrices.
 pub(super) fn active_layer_paint_xform(app: &PhotocraftApp, target: &serde_json::Value) -> Option<(photocraft_geom::Affine, photocraft_geom::Affine, f64)> {
+    if app.ui.timeline.layer_motion_ui.rest_pose {
+        return None;
+    }
     if target.as_str() == Some("quickMask") || target.as_object().is_some_and(|o| o.contains_key("channel")) {
         return None;
     }

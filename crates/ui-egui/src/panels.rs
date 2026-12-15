@@ -40,6 +40,7 @@ pub(crate) mod info;
 mod layer_drag;
 pub mod layer_filter_ui;
 pub mod layer_menu_ui;
+pub(super) mod layer_motion_panel;
 pub mod layer_props_ui;
 pub(super) mod layer_reveal;
 mod layer_row;

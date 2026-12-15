@@ -99,6 +99,8 @@ pub struct Panels {
     pub audio_studio: bool,
     #[serde(default)]
     pub anim_tools: bool,
+    #[serde(default)]
+    pub layer_motion: bool,
     /// Window › Character / Paragraph: the Character | Paragraph dock group (#150).
     #[serde(default)]
     pub character: bool,
@@ -176,6 +178,7 @@ impl Default for Panels {
             anim_fx: false,
             audio_studio: false,
             anim_tools: false,
+            layer_motion: false,
             character: false,
             toolbar_double: false,
             toolbar_side: ToolbarSide::Start,

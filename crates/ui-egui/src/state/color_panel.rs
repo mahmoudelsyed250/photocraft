@@ -25,6 +25,7 @@ pub struct DockTabs {
     pub anim_fx: usize,
     pub audio_studio: usize,
     pub anim_tools: usize,
+    pub layer_motion: usize,
 }
 
 /// Color panel state.
