@@ -9,11 +9,13 @@ use std::f32::consts::TAU;
 use std::sync::{Arc, PoisonError};
 
 use photocraft_doc::anim_fx::{
-    MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_SPEED, MAX_MASK_FEATHER_PX,
-    MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
-    MAX_LIGHT_RAYS_SAMPLES,
+    MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY,
+    MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX,
+    MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
 };
-use photocraft_doc::{AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Layer, LayerAnimFx, MotionAnchorMode};
+use photocraft_doc::{
+    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Layer, LayerAnimFx, MotionAnchorMode,
+};
 use photocraft_geom::Rect;
 
 use crate::Buffer;
@@ -148,7 +150,10 @@ pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Re
     let wave_amp = if fx.wave.enabled { finite_clamp(fx.wave.amplitude_px, 10.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
     let sway_bias = if fx.wave.enabled { finite_clamp(fx.wave.sway_bias, 0.0, -1.0, 1.0) } else { 0.0 };
     let turb_strength = if fx.turbulence.enabled { finite_clamp(fx.turbulence.strength_px, 8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
-    let max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength).ceil() as i32 + 2;
+    let mut max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength).ceil() as i32 + 2;
+    if fx.cel_shading.enabled {
+        max_disp = max_disp.max(2);
+    }
     let inflated = base.inflate(max_disp);
     if is_unbounded { inflated } else { inflated.intersect(&canvas) }
 }
@@ -741,6 +746,173 @@ fn apply_motion_pass(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Pass 1.5 — Auto Cel-Shading & Anime Rim-Light
+
+#[inline]
+fn smoothstep_unit(t: f32) -> f32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sample_bilinear_clamped_f32(map: &[f32], w: usize, h: usize, sx: f32, sy: f32) -> f32 {
+    if !sx.is_finite() || !sy.is_finite() || w == 0 || h == 0 {
+        return 0.0;
+    }
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let cx = sx.clamp(0.0, max_x);
+    let cy = sy.clamp(0.0, max_y);
+    let ix = cx.floor() as usize;
+    let iy = cy.floor() as usize;
+    let fx = cx - ix as f32;
+    let fy = cy - iy as f32;
+    let ix1 = (ix + 1).min(w - 1);
+    let iy1 = (iy + 1).min(h - 1);
+    let v00 = map.get(iy * w + ix).copied().unwrap_or(0.0);
+    let v10 = map.get(iy * w + ix1).copied().unwrap_or(0.0);
+    let v01 = map.get(iy1 * w + ix).copied().unwrap_or(0.0);
+    let v11 = map.get(iy1 * w + ix1).copied().unwrap_or(0.0);
+    let top = v00 + (v10 - v00) * fx;
+    let bot = v01 + (v11 - v01) * fx;
+    top + (bot - top) * fy
+}
+
+#[derive(Clone, Copy)]
+struct CelShadingEval {
+    l_dir: (f32, f32),
+    s_dir: (f32, f32),
+    shadow_width_px: f32,
+    shadow_softness: f32,
+    shadow_color_rgb: [f32; 3],
+    shadow_opacity_env: f32,
+    shadow_multiply: bool,
+    rim_enabled: bool,
+    rim_width_px: f32,
+    rim_softness: f32,
+    rim_intensity_env: f32,
+    rim_color_rgb: [f32; 3],
+    rim_additive: bool,
+    preserve_lineart: f32,
+}
+
+impl CelShadingEval {
+    fn from_cfg(c: &AnimFxCelShading, env: f32) -> Self {
+        let angle = finite_clamp(c.light_angle_deg, 225.0, -36_000.0, 36_000.0).to_radians();
+        let l_dir = (angle.cos(), angle.sin());
+        Self {
+            l_dir,
+            s_dir: (-l_dir.0, -l_dir.1),
+            shadow_width_px: finite_clamp(c.shadow_width_px, 16.0, 0.0, MAX_CEL_SHADOW_WIDTH_PX),
+            shadow_softness: finite_clamp(c.shadow_softness, 0.08, 0.0, 1.0),
+            shadow_color_rgb: sanitize_rgb(c.shadow_color_rgb, [0.32, 0.28, 0.52]),
+            shadow_opacity_env: finite_clamp(c.shadow_opacity, 0.45, 0.0, 1.0) * env,
+            shadow_multiply: c.shadow_multiply,
+            rim_enabled: c.rim_enabled,
+            rim_width_px: finite_clamp(c.rim_width_px, 5.0, 0.0, MAX_CEL_RIM_WIDTH_PX),
+            rim_softness: finite_clamp(c.rim_softness, 0.10, 0.0, 1.0),
+            rim_intensity_env: finite_clamp(c.rim_intensity, 0.75, 0.0, MAX_CEL_RIM_INTENSITY) * env,
+            rim_color_rgb: sanitize_rgb(c.rim_color_rgb, [1.0, 0.96, 0.82]),
+            rim_additive: c.rim_additive,
+            preserve_lineart: finite_clamp(c.preserve_lineart, 0.85, 0.0, 1.0),
+        }
+    }
+}
+
+fn eval_cel_shading_pixel(
+    sh_map: Option<&[f32]>,
+    rim_map: Option<&[f32]>,
+    grid: GridSpace,
+    c: CelShadingEval,
+    gx: usize,
+    gy: usize,
+    base: [f32; 4],
+) -> [f32; 4] {
+    let a = clamp_px(base[3]);
+    if a <= 1e-6 {
+        return base;
+    }
+    let base_rgb = [clamp_px(base[0]), clamp_px(base[1]), clamp_px(base[2])];
+    let mut rgb = base_rgb;
+    let luma = 0.2126 * base_rgb[0] + 0.7152 * base_rgb[1] + 0.0722 * base_rgb[2];
+    let ink_keep = smoothstep_unit((luma - 0.06) / 0.16);
+    let ink_mod = 1.0 - c.preserve_lineart * (1.0 - ink_keep);
+
+    if let Some(sh) = sh_map {
+        let sx = gx as f32 + c.s_dir.0 * c.shadow_width_px * grid.scale_x;
+        let sy = gy as f32 + c.s_dir.1 * c.shadow_width_px * grid.scale_y;
+        let sh_alpha = sample_bilinear_clamped_f32(sh, grid.w, grid.h, sx, sy);
+        let sh_occ = (1.0 - sh_alpha).clamp(0.0, 1.0);
+        let sh_edge = (0.04 + c.shadow_softness * 0.44).clamp(0.04, 0.48);
+        let sh_mask = smoothstep_unit((sh_occ - (0.5 - sh_edge)) / (2.0 * sh_edge)) * c.shadow_opacity_env * ink_mod;
+        for i in 0..3 {
+            let target = if c.shadow_multiply { base_rgb[i] * c.shadow_color_rgb[i] } else { c.shadow_color_rgb[i] };
+            rgb[i] += (target - rgb[i]) * sh_mask;
+        }
+    }
+
+    if let Some(rim) = rim_map {
+        let rx = gx as f32 + c.l_dir.0 * c.rim_width_px * grid.scale_x;
+        let ry = gy as f32 + c.l_dir.1 * c.rim_width_px * grid.scale_y;
+        let rim_alpha = sample_bilinear_clamped_f32(rim, grid.w, grid.h, rx, ry);
+        let rim_occ = (1.0 - rim_alpha).clamp(0.0, 1.0);
+        let rim_edge = (0.04 + c.rim_softness * 0.44).clamp(0.04, 0.48);
+        let rim_mask = smoothstep_unit((rim_occ - (0.5 - rim_edge)) / (2.0 * rim_edge)) * c.rim_intensity_env * ink_mod;
+        if c.rim_additive {
+            for (dst, &rc) in rgb.iter_mut().zip(&c.rim_color_rgb) {
+                *dst = (*dst + rc * rim_mask).clamp(0.0, 1.0);
+            }
+        } else {
+            let t = rim_mask.clamp(0.0, 1.0);
+            for (dst, &rc) in rgb.iter_mut().zip(&c.rim_color_rgb) {
+                *dst += (rc - *dst) * t;
+            }
+        }
+    }
+
+    [rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0), a]
+}
+
+fn apply_cel_shading_pass(fx: &LayerAnimFx, src: &Buffer, grid: GridSpace, env: f32) -> Buffer {
+    let c = CelShadingEval::from_cfg(&fx.cel_shading, env);
+    let do_shadow = c.shadow_opacity_env > 1e-6 && c.shadow_width_px > 1e-4;
+    let do_rim = c.rim_enabled && c.rim_intensity_env > 1e-6 && c.rim_width_px > 1e-4;
+    if !do_shadow && !do_rim {
+        return src.clone();
+    }
+    let alpha: Vec<f32> = src.px.iter().map(|p| clamp_px(p[3])).collect();
+    let avg_scale = 0.5 * (grid.scale_x + grid.scale_y);
+    let sh_map = do_shadow.then(|| blur_mask_weights(&alpha, grid.w, grid.h, (0.8 + c.shadow_softness * c.shadow_width_px * 0.35) * avg_scale));
+    let rim_map = do_rim.then(|| blur_mask_weights(&alpha, grid.w, grid.h, (0.8 + c.rim_softness * c.rim_width_px * 0.35) * avg_scale));
+    let sh_slice = sh_map.as_deref();
+    let rim_slice = rim_map.as_deref();
+    let mut dst = Buffer::transparent(src.rect);
+
+    let eval_row = |gy: usize, out_row: &mut [[f32; 4]]| {
+        let row_off = gy * grid.w;
+        let Some(src_row) = src.px.get(row_off..row_off + grid.w) else {
+            return;
+        };
+        for (gx, (out_px, &base)) in out_row.iter_mut().zip(src_row).enumerate() {
+            *out_px = eval_cel_shading_pixel(sh_slice, rim_slice, grid, c, gx, gy, base);
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        dst.px.par_chunks_mut(grid.w).enumerate().for_each(|(gy, row)| eval_row(gy, row));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (gy, row) in dst.px.chunks_mut(grid.w).enumerate() {
+            eval_row(gy, row);
+        }
+    }
+    dst
+}
+
+// ---------------------------------------------------------------------------------------------
 // Pass 2 — Water Reflection
 
 #[derive(Clone, Copy)]
@@ -1065,6 +1237,9 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
             buf = apply_motion_pass(layer, &fx, &buf, grid, &mask_eval, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
         }
     }
+    if fx.cel_shading.enabled {
+        buf = apply_cel_shading_pass(&fx, &buf, grid, env);
+    }
     if fx.water.enabled {
         buf = apply_water_pass(&fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
     }
@@ -1175,8 +1350,8 @@ pub(crate) fn slice_or_eval(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffe
 mod tests {
     use photocraft_color::{ColorMode, PixelFormat, SampleType};
     use photocraft_doc::{
-        AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, CameraKey, CameraTrack, Document, Layer, LayerAnimFx,
-        LayerContent, MotionAnchorMode, Timeline,
+        AnimChannelId, AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, CameraKey, CameraTrack,
+        Document, Layer, LayerAnimFx, LayerContent, LayerMotion, MotionAnchorMode, ScalarKey, Timeline,
     };
     use photocraft_geom::{Rect, Size};
     use photocraft_raster::Surface;
@@ -1227,6 +1402,7 @@ mod tests {
             turbulence: AnimFxTurbulence::default(),
             light_rays: AnimFxLightRays::default(),
             water: AnimFxWater::default(),
+            cel_shading: AnimFxCelShading::default(),
             motion_mask: Some(mask),
         };
         layer.anim_fx = Some(Box::new(fx));
@@ -1750,5 +1926,112 @@ mod tests {
         doc.layers[0] = layer;
         let rendered_full = render_at_frame(&doc, doc.bounds(), 6);
         assert_eq!(rendered_full.px, rendered_no_mask.px, "full_motion fast path must match no mask bit-for-bit");
+    }
+
+    #[test]
+    fn cel_shading_casts_directional_shadow_and_rim_preserves_lineart_and_is_tile_independent() {
+        let mut doc = make_doc_with_timeline(80, 80, 24);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        let base_rgb = [0.70_f32, 0.55_f32, 0.45_f32];
+        let (cx, cy, r2) = (40_i32, 40_i32, 22_i32 * 22_i32);
+        for y in 0..80_i32 {
+            for x in 0..80_i32 {
+                let dx = x - cx;
+                let dy = y - cy;
+                if dx * dx + dy * dy <= r2 {
+                    surf.write_pixel(x, y, &[base_rgb[0], base_rgb[1], base_rgb[2], 1.0]);
+                }
+            }
+        }
+        // Paint a dark ink stroke pixel near the top-left lit edge (dist = 19.8 <= 22).
+        surf.write_pixel(26, 26, &[0.02, 0.02, 0.02, 1.0]);
+
+        let mut layer = Layer::new("Character", LayerContent::Raster(surf));
+        doc.layers.push(layer.clone());
+        let plain = render_at_frame(&doc, doc.bounds(), 0);
+
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            cel_shading: AnimFxCelShading {
+                enabled: true,
+                light_angle_deg: 225.0,
+                shadow_width_px: 8.0,
+                shadow_softness: 0.06,
+                shadow_color_rgb: [0.30, 0.25, 0.55],
+                shadow_opacity: 0.55,
+                shadow_multiply: true,
+                rim_enabled: true,
+                rim_width_px: 5.0,
+                rim_softness: 0.08,
+                rim_intensity: 0.85,
+                rim_color_rgb: [1.0, 0.95, 0.75],
+                rim_additive: true,
+                preserve_lineart: 0.90,
+            },
+            ..Default::default()
+        }));
+        doc.layers[0] = layer;
+
+        let f0 = render_at_frame(&doc, doc.bounds(), 0);
+
+        // (a) Top-left 225 deg light: bottom-right (52, 52) darkened by shadow, center (40, 40) unchanged,
+        // and top-left lit edge (28, 24) brightened by warm Rim Light.
+        let center = f0.get(40, 40);
+        for c in 0..3 {
+            assert!((center[c] - base_rgb[c]).abs() < 0.02, "center channel {c} should stay base color, got {center:?}");
+        }
+        let shadow_px = f0.get(52, 52);
+        assert!(
+            shadow_px[0] < base_rgb[0] - 0.15 && shadow_px[1] < base_rgb[1] - 0.15,
+            "bottom-right pixel should be darkened by cel shadow, got {shadow_px:?}"
+        );
+        let rim_px = f0.get(28, 24);
+        assert!(
+            rim_px[0] > base_rgb[0] + 0.15 && rim_px[1] > base_rgb[1] + 0.15,
+            "top-left edge should receive warm rim light, got {rim_px:?}"
+        );
+
+        // (b) Alpha is preserved identically with zero exterior bleed.
+        for y in 0..80 {
+            for x in 0..80 {
+                let p = plain.get(x, y);
+                let o = f0.get(x, y);
+                assert!((o[3] - p[3]).abs() < 1e-6, "alpha must be preserved identically at ({x},{y}): {o:?} vs {p:?}");
+                if p[3] == 0.0 {
+                    assert_eq!(o, [0.0; 4], "exterior transparent pixel ({x},{y}) must have zero bleed");
+                }
+            }
+        }
+
+        // (c) Dark ink outline pixel at (26, 26) stays dark when preserve_lineart = 0.90.
+        let ink_px = f0.get(26, 26);
+        let ink_luma = 0.2126 * ink_px[0] + 0.7152 * ink_px[1] + 0.0722 * ink_px[2];
+        assert!(ink_luma < 0.15, "dark ink pixel must remain dark under preserve_lineart=0.90, got {ink_px:?} (luma={ink_luma})");
+
+        // (d) Rotating FxCelLightAngle via LayerMotion from 225 deg (frame 0) to 45 deg (frame 10) flips shadow/rim sides.
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::FxCelLightAngle, ScalarKey { frame: 0, value: 225.0, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelLightAngle, ScalarKey { frame: 10, value: 45.0, ..Default::default() });
+        doc.layers[0].anim_motion = Some(Box::new(motion));
+
+        let m0 = render_at_frame(&doc, doc.bounds(), 0);
+        let m10 = render_at_frame(&doc, doc.bounds(), 10);
+        assert!(
+            m10.get(52, 52)[0] > m0.get(52, 52)[0] + 0.3,
+            "rotating light to 45 deg should brighten bottom-right (52,52): f0={:?}, f10={:?}",
+            m0.get(52, 52),
+            m10.get(52, 52)
+        );
+        assert!(
+            m10.get(28, 24)[0] < m0.get(28, 24)[0] - 0.3,
+            "rotating light to 45 deg should shadow top-left (28,24): f0={:?}, f10={:?}",
+            m0.get(28, 24),
+            m10.get(28, 24)
+        );
+
+        // (e) Tile independence: tile=16 vs tile=256 are bit-exact identical.
+        let t16 = render_tiled_at_frame(&doc, doc.bounds(), 16, 0);
+        let t256 = render_tiled_at_frame(&doc, doc.bounds(), 256, 0);
+        assert_eq!(t16.px, t256.px, "cel shading tiled render must be bit-for-bit tile-independent");
     }
 }

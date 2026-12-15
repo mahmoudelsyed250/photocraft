@@ -160,6 +160,12 @@ pub(crate) fn layer_channel_color(ch: AnimChannelId) -> Color32 {
         AnimChannelId::FxWaterSpeed => Color32::from_rgb(64, 140, 220),
         AnimChannelId::FxWaterShimmer => Color32::from_rgb(124, 224, 250),
         AnimChannelId::FxWaterReflectionOpacity => Color32::from_rgb(104, 176, 240),
+        AnimChannelId::FxCelLightAngle => Color32::from_rgb(255, 214, 112),
+        AnimChannelId::FxCelShadowWidth => Color32::from_rgb(138, 122, 224),
+        AnimChannelId::FxCelShadowSoftness => Color32::from_rgb(164, 148, 232),
+        AnimChannelId::FxCelShadowOpacity => Color32::from_rgb(118, 102, 208),
+        AnimChannelId::FxCelRimWidth => Color32::from_rgb(255, 236, 158),
+        AnimChannelId::FxCelRimIntensity => Color32::from_rgb(255, 200, 110),
     }
 }
 
@@ -171,10 +177,12 @@ pub(crate) fn layer_channel_unit(ch: AnimChannelId) -> &'static str {
         | AnimChannelId::FxWaveWavelength
         | AnimChannelId::FxTurbStrength
         | AnimChannelId::FxTurbScale
-        | AnimChannelId::FxWaterAmplitude => "px",
+        | AnimChannelId::FxWaterAmplitude
+        | AnimChannelId::FxCelShadowWidth
+        | AnimChannelId::FxCelRimWidth => "px",
         AnimChannelId::DepthZ => "z",
         AnimChannelId::ScaleX | AnimChannelId::ScaleY | AnimChannelId::FxTimingSpeed => "x",
-        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle => "deg",
+        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => "deg",
         AnimChannelId::FxWaveFrequency | AnimChannelId::FxTurbSpeed | AnimChannelId::FxWaterSpeed => "Hz",
         AnimChannelId::Opacity
         | AnimChannelId::FxWaveSwayBias
@@ -188,7 +196,10 @@ pub(crate) fn layer_channel_unit(ch: AnimChannelId) -> &'static str {
         | AnimChannelId::FxWaterHorizonY
         | AnimChannelId::FxWaterFrequency
         | AnimChannelId::FxWaterShimmer
-        | AnimChannelId::FxWaterReflectionOpacity => "",
+        | AnimChannelId::FxWaterReflectionOpacity
+        | AnimChannelId::FxCelShadowSoftness
+        | AnimChannelId::FxCelShadowOpacity
+        | AnimChannelId::FxCelRimIntensity => "",
     }
 }
 
@@ -204,7 +215,10 @@ pub(crate) fn layer_channel_decimals(ch: AnimChannelId) -> usize {
         | AnimChannelId::FxTurbStrength
         | AnimChannelId::FxTurbScale
         | AnimChannelId::FxWaterAmplitude
-        | AnimChannelId::FxWaterFrequency => 1,
+        | AnimChannelId::FxWaterFrequency
+        | AnimChannelId::FxCelLightAngle
+        | AnimChannelId::FxCelShadowWidth
+        | AnimChannelId::FxCelRimWidth => 1,
         AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::Opacity
@@ -222,23 +236,34 @@ pub(crate) fn layer_channel_decimals(ch: AnimChannelId) -> usize {
         | AnimChannelId::FxWaterHorizonY
         | AnimChannelId::FxWaterSpeed
         | AnimChannelId::FxWaterShimmer
-        | AnimChannelId::FxWaterReflectionOpacity => 2,
+        | AnimChannelId::FxWaterReflectionOpacity
+        | AnimChannelId::FxCelShadowSoftness
+        | AnimChannelId::FxCelShadowOpacity
+        | AnimChannelId::FxCelRimIntensity => 2,
     }
 }
 
 pub(crate) fn layer_channel_drag_speed(ch: AnimChannelId) -> f64 {
     match ch {
-        AnimChannelId::PosX | AnimChannelId::PosY | AnimChannelId::FxWaveAmplitude | AnimChannelId::FxTurbStrength | AnimChannelId::FxWaterAmplitude | AnimChannelId::FxWaterFrequency => 0.5,
+        AnimChannelId::PosX
+        | AnimChannelId::PosY
+        | AnimChannelId::FxWaveAmplitude
+        | AnimChannelId::FxTurbStrength
+        | AnimChannelId::FxWaterAmplitude
+        | AnimChannelId::FxWaterFrequency
+        | AnimChannelId::FxCelShadowWidth
+        | AnimChannelId::FxCelRimWidth => 0.5,
         AnimChannelId::DepthZ => 1.0,
         AnimChannelId::FxWaveWavelength | AnimChannelId::FxTurbScale => 2.0,
-        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle => 0.25,
+        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => 0.25,
         AnimChannelId::FxTimingSpeed
         | AnimChannelId::FxWaveFrequency
         | AnimChannelId::FxWaveSwayBias
         | AnimChannelId::FxTurbSpeed
         | AnimChannelId::FxTurbSwirl
         | AnimChannelId::FxLightRaysIntensity
-        | AnimChannelId::FxLightRaysLength => 0.02,
+        | AnimChannelId::FxLightRaysLength
+        | AnimChannelId::FxCelRimIntensity => 0.02,
         AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::Opacity
@@ -249,7 +274,9 @@ pub(crate) fn layer_channel_drag_speed(ch: AnimChannelId) -> f64 {
         | AnimChannelId::FxWaterHorizonY
         | AnimChannelId::FxWaterSpeed
         | AnimChannelId::FxWaterShimmer
-        | AnimChannelId::FxWaterReflectionOpacity => 0.01,
+        | AnimChannelId::FxWaterReflectionOpacity
+        | AnimChannelId::FxCelShadowSoftness
+        | AnimChannelId::FxCelShadowOpacity => 0.01,
     }
 }
 
@@ -264,9 +291,15 @@ pub(crate) fn layer_channel_default_half_span(ch: AnimChannelId) -> f32 {
         | AnimChannelId::FxTurbSpeed
         | AnimChannelId::FxWaterSpeed
         | AnimChannelId::FxLightRaysIntensity
-        | AnimChannelId::FxLightRaysLength => 0.5,
-        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle => 15.0,
-        AnimChannelId::FxWaveAmplitude | AnimChannelId::FxTurbStrength | AnimChannelId::FxWaterAmplitude | AnimChannelId::FxWaterFrequency => 10.0,
+        | AnimChannelId::FxLightRaysLength
+        | AnimChannelId::FxCelRimIntensity => 0.5,
+        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => 15.0,
+        AnimChannelId::FxWaveAmplitude
+        | AnimChannelId::FxTurbStrength
+        | AnimChannelId::FxWaterAmplitude
+        | AnimChannelId::FxWaterFrequency
+        | AnimChannelId::FxCelShadowWidth
+        | AnimChannelId::FxCelRimWidth => 10.0,
         AnimChannelId::FxWaveWavelength | AnimChannelId::FxTurbScale => 40.0,
         AnimChannelId::Opacity
         | AnimChannelId::FxWaveSwayBias
@@ -277,7 +310,9 @@ pub(crate) fn layer_channel_default_half_span(ch: AnimChannelId) -> f32 {
         | AnimChannelId::FxLightRaysShimmer
         | AnimChannelId::FxWaterHorizonY
         | AnimChannelId::FxWaterShimmer
-        | AnimChannelId::FxWaterReflectionOpacity => 0.25,
+        | AnimChannelId::FxWaterReflectionOpacity
+        | AnimChannelId::FxCelShadowSoftness
+        | AnimChannelId::FxCelShadowOpacity => 0.25,
     }
 }
 
@@ -876,40 +911,37 @@ fn toggle_layer_breakdown(ctx: &ActiveLayerContext<'_>, cur: u32, graph: &Camera
     ));
 }
 
-fn paint_layer_frame_value_fields(
+#[derive(Clone, Copy)]
+struct LayerValDraft {
+    baseline: f32,
+    value: f32,
+}
+
+fn preview_keys_with_value(keys: &[ScalarKey], frame: u32, val: f32) -> Vec<ScalarKey> {
+    let mut preview_keys = keys.to_vec();
+    if let Some(k) = preview_keys.iter_mut().find(|k| k.frame == frame) {
+        k.value = val;
+    } else {
+        preview_keys.push(ScalarKey { frame, value: val, interp: CameraInterp::Linear, breakdown: false });
+    }
+    preview_keys
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_layer_frame_field(
     ui: &mut egui::Ui,
     t: &Tokens,
     ctx: &ActiveLayerContext<'_>,
-    params: &CameraGraphParams<'_>,
+    tl: &Timeline,
+    orig_frame: u32,
+    has_key: bool,
+    esc_pressed: bool,
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
-    let tl = params.tl;
-    let cur = tl.current.min(tl.duration.max(1) - 1) as u32;
     let ch = ctx.channel;
-    let keys = ctx.motion.track(ch).map_or(&[][..], |tr| tr.keys.as_slice());
-    let sel_key = primary_selected_scalar_key(keys, cur, &graph.layer_graph.selected_keys);
-    let has_key = sel_key.is_some();
-    let orig_frame = sel_key.map_or(cur, |k| k.frame);
-    let effective_motion = params
-        .layer_motion_live_preview
-        .filter(|p| p.doc_id == ctx.doc_id && p.layer_id == ctx.layer_id.0 && p.frame == orig_frame as usize)
-        .map_or(ctx.motion, |p| &p.motion);
-    let base_val = if let Some(p) = params
-        .layer_motion_live_preview
-        .filter(|p| p.doc_id == ctx.doc_id && p.layer_id == ctx.layer_id.0 && p.frame == orig_frame as usize)
-    {
-        eval_channel_at_frame(&p.motion, ctx.z_depth, ch, orig_frame as usize)
-    } else if let Some(k) = sel_key {
-        k.value
-    } else {
-        eval_channel_at_frame(ctx.motion, ctx.z_depth, ch, orig_frame as usize)
-    };
-
     let f_draft_id = egui::Id::unique(("lg-frame-draft", ctx.layer_id.0, ch));
-    let v_draft_id = egui::Id::unique(("lg-val-draft", ctx.layer_id.0, ch));
     let mut f_1based = ui.ctx().data(|d| d.get_temp::<u32>(f_draft_id)).unwrap_or(orig_frame + 1);
-    let mut val_edit = ui.ctx().data(|d| d.get_temp::<f32>(v_draft_id)).unwrap_or(base_val);
 
     ui.label(RichText::new("F").small().color(t.text_dim));
     let f_resp = ui
@@ -923,7 +955,6 @@ fn paint_layer_frame_value_fields(
     if f_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(f_draft_id, f_1based));
     }
-    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let f_commit = (f_resp.drag_stopped() || (f_resp.lost_focus() && !esc_pressed)) && f_1based.saturating_sub(1) != orig_frame;
     if f_commit && has_key && !ctx.locked {
         let nf = f_1based.saturating_sub(1).min((tl.duration.max(1) - 1) as u32);
@@ -945,6 +976,27 @@ fn paint_layer_frame_value_fields(
     } else if !f_resp.has_focus() && !f_resp.dragged() {
         ui.ctx().data_mut(|d| d.remove::<u32>(f_draft_id));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_layer_value_field(
+    ui: &mut egui::Ui,
+    ctx: &ActiveLayerContext<'_>,
+    params: &CameraGraphParams<'_>,
+    keys: &[ScalarKey],
+    effective_motion: &LayerMotion,
+    cur: u32,
+    orig_frame: u32,
+    has_key: bool,
+    base_val: f32,
+    esc_pressed: bool,
+    res: &mut CameraMenuResult,
+) {
+    let ch = ctx.channel;
+    let v_draft_id = egui::Id::unique(("lg-val-draft", ctx.layer_id.0, ch));
+    let draft = ui.ctx().data(|d| d.get_temp::<LayerValDraft>(v_draft_id));
+    let baseline = draft.map_or(base_val, |dr| dr.baseline);
+    let mut val_edit = draft.map_or(base_val, |dr| dr.value);
 
     let (_, v_min, v_max) = ch.bounds();
     ui.label(RichText::new(ch.label()).small().color(layer_channel_color(ch)));
@@ -961,15 +1013,10 @@ fn paint_layer_frame_value_fields(
         })
         .inner;
     if v_resp.changed() {
-        ui.ctx().data_mut(|d| d.insert_temp(v_draft_id, val_edit));
+        ui.ctx().data_mut(|d| d.insert_temp(v_draft_id, LayerValDraft { baseline, value: val_edit }));
         if v_resp.dragged() {
             let clean = clamp_channel_val(ch, val_edit);
-            let mut preview_keys = keys.to_vec();
-            if let Some(k) = preview_keys.iter_mut().find(|k| k.frame == orig_frame) {
-                k.value = clean;
-            } else {
-                preview_keys.push(ScalarKey { frame: orig_frame, value: clean, interp: CameraInterp::Linear, breakdown: false });
-            }
+            let preview_keys = preview_keys_with_value(keys, orig_frame, clean);
             res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
                 ctx.doc_id,
                 ctx.layer_id,
@@ -981,7 +1028,7 @@ fn paint_layer_frame_value_fields(
             )));
         }
     }
-    let v_commit = (v_resp.drag_stopped() || (v_resp.lost_focus() && !esc_pressed)) && (val_edit - base_val).abs() > 1e-4;
+    let v_commit = (v_resp.drag_stopped() || (v_resp.lost_focus() && !esc_pressed)) && (val_edit - baseline).abs() > 1e-4;
     if v_commit && !ctx.locked {
         let clean = clamp_channel_val(ch, val_edit);
         res.stop = true;
@@ -1002,8 +1049,7 @@ fn paint_layer_frame_value_fields(
                 json!({ "layer": ctx.layer_id.0, "frame": orig_frame, "channel": ch.id(), "value": clean }),
             ));
         } else {
-            let mut preview_keys = keys.to_vec();
-            preview_keys.push(ScalarKey { frame: orig_frame, value: clean, interp: CameraInterp::Linear, breakdown: false });
+            let preview_keys = preview_keys_with_value(keys, orig_frame, clean);
             res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
                 ctx.doc_id,
                 ctx.layer_id,
@@ -1014,13 +1060,52 @@ fn paint_layer_frame_value_fields(
                 false,
             )));
         }
-        ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
+        ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
+    } else if v_resp.drag_stopped() {
+        if params.layer_motion_live_preview.is_some_and(|p| p.dragging) {
+            res.set_layer_motion_preview = Some(None);
+        }
+        ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
     } else if esc_pressed && (v_resp.dragged() || v_resp.has_focus() || v_resp.lost_focus()) {
         res.set_layer_motion_preview = Some(None);
-        ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
+        ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
     } else if !v_resp.has_focus() && !v_resp.dragged() {
-        ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
+        ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
     }
+}
+
+fn paint_layer_frame_value_fields(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    ctx: &ActiveLayerContext<'_>,
+    params: &CameraGraphParams<'_>,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    let tl = params.tl;
+    let cur = tl.current.min(tl.duration.max(1) - 1) as u32;
+    let ch = ctx.channel;
+    let keys = ctx.motion.track(ch).map_or(&[][..], |tr| tr.keys.as_slice());
+    let sel_key = primary_selected_scalar_key(keys, cur, &graph.layer_graph.selected_keys);
+    let has_key = sel_key.is_some();
+    let orig_frame = sel_key.map_or(cur, |k| k.frame);
+    let active_preview = params
+        .layer_motion_live_preview
+        .filter(|p| p.doc_id == ctx.doc_id && p.layer_id == ctx.layer_id.0 && p.frame == cur as usize);
+    let effective_motion = active_preview.map_or(ctx.motion, |p| &p.motion);
+    let base_val = if orig_frame == cur
+        && let Some(p) = active_preview
+    {
+        eval_channel_at_frame(&p.motion, ctx.z_depth, ch, orig_frame as usize)
+    } else if let Some(k) = sel_key {
+        k.value
+    } else {
+        eval_channel_at_frame(ctx.motion, ctx.z_depth, ch, orig_frame as usize)
+    };
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    paint_layer_frame_field(ui, t, ctx, tl, orig_frame, has_key, esc_pressed, graph, res);
+    paint_layer_value_field(ui, ctx, params, keys, effective_motion, cur, orig_frame, has_key, base_val, esc_pressed, res);
 }
 
 fn paint_layer_tangent_buttons(
@@ -1160,12 +1245,13 @@ fn build_preview_scalar_keys(
     let Some(kd) = drag.filter(|d| d.layer_id == layer_id && d.channel == ch && (d.frame_delta != 0 || d.value_delta.abs() > 1e-5)) else {
         return out;
     };
-    let max_f = (len.max(1) - 1) as i64;
+    let max_f = (len.max(1) - 1) as u32;
+    let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, kd.frame_delta, max_f);
     for k in &mut out {
         if !kd.frames.contains(&k.frame) {
             continue;
         }
-        k.frame = (i64::from(k.frame) + i64::from(kd.frame_delta)).clamp(0, max_f) as u32;
+        k.frame = (i64::from(k.frame) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32;
         k.value = clamp_channel_val(ch, k.value + kd.value_delta);
     }
     out.sort_by_key(|k| k.frame);
@@ -1255,8 +1341,9 @@ fn is_layer_key_selected(
     lg: &LayerGraphState,
 ) -> bool {
     if let Some(kd) = lg.key_drag.as_ref().filter(|d| d.layer_id == layer_id && d.channel == ch && d.frame_delta != 0) {
-        let max_f = (len.max(1) - 1) as i64;
-        if kd.frames.iter().any(|&orig| (i64::from(orig) + i64::from(kd.frame_delta)).clamp(0, max_f) as u32 == kf) {
+        let max_f = (len.max(1) - 1) as u32;
+        let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, kd.frame_delta, max_f);
+        if kd.frames.iter().any(|&orig| (i64::from(orig) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32 == kf) {
             return true;
         }
     }
@@ -1638,7 +1725,13 @@ fn update_layer_key_drag(
     } else {
         kd.axis_lock = KeyDragAxisLock::Free;
     }
-    kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical { 0 } else { (delta.x / ictx.p).round() as i32 };
+    let max_f = (ictx.len.max(1) - 1) as u32;
+    kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical {
+        0
+    } else {
+        let raw_delta = (delta.x / ictx.p).round() as i32;
+        crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, raw_delta, max_f)
+    };
     let scale = ChannelScale { min_v: kd.locked_scale.0, max_v: kd.locked_scale.1, rect: ictx.plot_rect };
     let plot_h = (scale.rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
     kd.value_delta = if kd.axis_lock == KeyDragAxisLock::Horizontal {
@@ -1649,8 +1742,7 @@ fn update_layer_key_drag(
     if kd.frame_delta != 0 || kd.value_delta.abs() > 1e-4 {
         kd.moved = true;
     }
-    let max_f = (ictx.len.max(1) - 1) as i64;
-    let target_frame = (i64::from(kd.grab_frame) + i64::from(kd.frame_delta)).clamp(0, max_f) as usize;
+    let target_frame = (i64::from(kd.grab_frame) + i64::from(kd.frame_delta)).clamp(0, i64::from(max_f)) as usize;
     let show_v = clamp_channel_val(kd.channel, kd.start_val + kd.value_delta);
     let dec = layer_channel_decimals(kd.channel);
     let unit = layer_channel_unit(kd.channel);
@@ -1690,12 +1782,16 @@ fn commit_layer_key_drag(
         return;
     }
     let Some(track) = ctx.motion.track(kd.channel) else { return };
-    let max_f = (len.max(1) - 1) as i64;
+    let max_f = (len.max(1) - 1) as u32;
+    let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, kd.frame_delta, max_f);
+    if clamped_delta == 0 && kd.value_delta.abs() <= 1e-5 {
+        return;
+    }
     let mut edits = Vec::with_capacity(kd.frames.len());
     let mut new_sel = BTreeSet::new();
     for orig_f in kd.frames {
         let Some(src) = track.key_at(orig_f) else { continue };
-        let nf = (i64::from(orig_f) + i64::from(kd.frame_delta)).clamp(0, max_f) as u32;
+        let nf = (i64::from(orig_f) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32;
         let mut obj = serde_json::Map::new();
         obj.insert("origFrame".into(), json!(orig_f));
         obj.insert("newFrame".into(), json!(nf));
@@ -1762,6 +1858,7 @@ fn handle_layer_drag_stop(
     if let Some(kd) = graph.layer_graph.key_drag.take() {
         commit_layer_key_drag(kd, ictx.ctx, ictx.len, &mut graph.layer_graph, res);
     } else if let Some(bd) = graph.layer_graph.bezier_drag.take() {
+        res.set_layer_motion_preview = Some(None);
         if ictx.ctx.locked {
             return;
         }
@@ -1780,7 +1877,6 @@ fn handle_layer_drag_stop(
             }));
         }
         res.stop = true;
-        res.set_layer_motion_preview = Some(None);
         res.actions.push((
             "animation.motion.editKeys",
             json!({ "layer": bd.layer_id.0, "channel": bd.channel.id(), "edits": edits }),
@@ -1871,6 +1967,45 @@ fn handle_layer_delete_key(
     }
 }
 
+fn build_preview_bezier_keys(
+    base_keys: &[ScalarKey],
+    bd: LayerBezierHandleDrag,
+    unified_tangents: bool,
+) -> Vec<ScalarKey> {
+    let mut preview_keys = base_keys.to_vec();
+    if let Some(k) = preview_keys.iter_mut().find(|k| k.frame == bd.key_frame) {
+        k.interp = CameraInterp::Bezier { cp1: bd.cp1, cp2: bd.cp2 }.sanitized();
+    }
+    if unified_tangents
+        && let Some(pf) = bd.paired_key_frame
+        && let Some(k) = preview_keys.iter_mut().find(|k| k.frame == pf)
+    {
+        k.interp = CameraInterp::Bezier { cp1: bd.paired_cp1, cp2: bd.paired_cp2 }.sanitized();
+    }
+    preview_keys
+}
+
+fn emit_layer_bezier_drag_preview(
+    ictx: &LayerPlotInteractCtx<'_>,
+    graph: &CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    if let Some(bd) = graph.layer_graph.bezier_drag
+        && let Some(track) = ictx.ctx.motion.track(bd.channel)
+    {
+        let preview_keys = build_preview_bezier_keys(&track.keys, bd, graph.unified_tangents);
+        res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
+            ictx.ctx.doc_id,
+            bd.layer_id,
+            ictx.cur,
+            ictx.ctx.motion,
+            bd.channel,
+            &preview_keys,
+            true,
+        )));
+    }
+}
+
 fn handle_layer_plot_interaction(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1909,6 +2044,7 @@ fn handle_layer_plot_interaction(
         if graph.layer_graph.bezier_drag.is_some() {
             if let Some(&active_scale) = ictx.scales.get(&ictx.ctx.channel) {
                 update_layer_bezier_drag(pos, ictx.handles, ictx.active_pts, active_scale, ictx.content_x0, ictx.p, graph);
+                emit_layer_bezier_drag_preview(ictx, graph, res);
             }
         } else if graph.layer_graph.key_drag.is_some() {
             update_layer_key_drag(ui, pos, ictx, graph, res);
@@ -2314,5 +2450,145 @@ mod tests {
             .keys
             .clone();
         assert_eq!(keys_after, keys_before, "cancelled drag must not mutate keys");
+    }
+
+    #[test]
+    fn multi_key_drag_clamps_rigid_group_and_bezier_drag_emits_live_preview() {
+        let lid = LayerId(7);
+        let ch = AnimChannelId::PosX;
+        let keys_0_10 = vec![
+            ScalarKey { frame: 0, value: 10.0, interp: CameraInterp::Linear, breakdown: false },
+            ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::Linear, breakdown: false },
+        ];
+        let drag_at_zero = LayerGraphKeyDrag {
+            layer_id: lid,
+            channel: ch,
+            grab_frame: 10,
+            frames: vec![0, 10],
+            start_pos: pos2(100.0, 100.0),
+            start_val: 100.0,
+            locked_scale: (0.0, 120.0),
+            frame_delta: -5,
+            value_delta: 0.0,
+            axis_lock: KeyDragAxisLock::Horizontal,
+            moved: true,
+        };
+        // Dragging [0, 10] left by -5 clamps rigidly to delta 0 -> spacing [0, 10] preserved and no key deleted.
+        let preview_0_10 = build_preview_scalar_keys(&keys_0_10, lid, ch, Some(&drag_at_zero), 24);
+        assert_eq!(preview_0_10.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![0, 10]);
+
+        let mut motion_0_10 = LayerMotion::default();
+        for &k in &keys_0_10 {
+            motion_0_10.set_key(ch, k);
+        }
+        let ctx_0_10 = ActiveLayerContext { doc_id: 1, layer_id: lid, locked: false, z_depth: 0.0, motion: &motion_0_10, channel: ch };
+        let mut lg_0_10 = LayerGraphState::default();
+        let mut res_0_10 = CameraMenuResult::default();
+        commit_layer_key_drag(drag_at_zero, &ctx_0_10, 24, &mut lg_0_10, &mut res_0_10);
+        assert!(res_0_10.actions.is_empty(), "clamped 0-delta drag must not emit destructive editKeys");
+
+        // Dragging [5, 10] left by -10 clamps rigidly to delta -5 -> shifts to [0, 5] preserving 5-frame gap.
+        let keys_5_10 = vec![
+            ScalarKey { frame: 5, value: 10.0, interp: CameraInterp::Linear, breakdown: false },
+            ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::Linear, breakdown: false },
+        ];
+        let drag_5_10 = LayerGraphKeyDrag {
+            layer_id: lid,
+            channel: ch,
+            grab_frame: 10,
+            frames: vec![5, 10],
+            start_pos: pos2(100.0, 100.0),
+            start_val: 100.0,
+            locked_scale: (0.0, 120.0),
+            frame_delta: -10,
+            value_delta: 0.0,
+            axis_lock: KeyDragAxisLock::Horizontal,
+            moved: true,
+        };
+        let preview_5_10 = build_preview_scalar_keys(&keys_5_10, lid, ch, Some(&drag_5_10), 24);
+        assert_eq!(preview_5_10.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![0, 5]);
+
+        let mut motion_5_10 = LayerMotion::default();
+        for &k in &keys_5_10 {
+            motion_5_10.set_key(ch, k);
+        }
+        let ctx_5_10 = ActiveLayerContext { doc_id: 1, layer_id: lid, locked: false, z_depth: 0.0, motion: &motion_5_10, channel: ch };
+        let mut lg_5_10 = LayerGraphState::default();
+        let mut res_5_10 = CameraMenuResult::default();
+        commit_layer_key_drag(drag_5_10, &ctx_5_10, 24, &mut lg_5_10, &mut res_5_10);
+        assert_eq!(res_5_10.actions.len(), 1);
+        assert_eq!(res_5_10.actions[0].0, "animation.motion.editKeys");
+        assert_eq!(res_5_10.actions[0].1["edits"][0]["origFrame"], 5);
+        assert_eq!(res_5_10.actions[0].1["edits"][0]["newFrame"], 0);
+        assert_eq!(res_5_10.actions[0].1["edits"][1]["origFrame"], 10);
+        assert_eq!(res_5_10.actions[0].1["edits"][1]["newFrame"], 5);
+
+        // Bezier handle drag emits a live LayerMotionLivePreview with dragging: true and updated tangents.
+        let mut bez_motion = LayerMotion::default();
+        bez_motion.set_key(ch, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::EaseInOut, breakdown: false });
+        bez_motion.set_key(ch, ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::EaseInOut, breakdown: false });
+        bez_motion.set_key(ch, ScalarKey { frame: 20, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        let bez_ctx = ActiveLayerContext { doc_id: 9, layer_id: lid, locked: false, z_depth: 0.0, motion: &bez_motion, channel: ch };
+        let mut graph = CameraGraphState { unified_tangents: true, ..Default::default() };
+        graph.layer_graph.bezier_drag = Some(LayerBezierHandleDrag {
+            layer_id: lid,
+            key_frame: 10,
+            channel: ch,
+            handle_idx: 1,
+            cp1: [0.33, 0.85],
+            cp2: [0.67, 1.0],
+            paired_key_frame: Some(0),
+            paired_cp1: [0.33, 0.0],
+            paired_cp2: [0.67, 0.15],
+        });
+        let scales = BTreeMap::new();
+        let ictx = LayerPlotInteractCtx {
+            plot_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0)),
+            ctx: &bez_ctx,
+            content_x0: 0.0,
+            p: 10.0,
+            len: 24,
+            cur: 15,
+            scales: &scales,
+            handles: &[],
+            active_pts: &[],
+        };
+        let mut bez_res = CameraMenuResult::default();
+        emit_layer_bezier_drag_preview(&ictx, &graph, &mut bez_res);
+        let lp = bez_res
+            .set_layer_motion_preview
+            .expect("bezier drag must emit live preview")
+            .expect("live preview must be Some");
+        assert!(lp.dragging);
+        assert_eq!(lp.doc_id, 9);
+        assert_eq!(lp.layer_id, lid.0);
+        assert_eq!(lp.frame, 15);
+        assert_eq!(
+            lp.motion.track(ch).expect("track").key_at(10).expect("F10").interp,
+            CameraInterp::Bezier { cp1: [0.33, 0.85], cp2: [0.67, 1.0] }
+        );
+        assert_eq!(
+            lp.motion.track(ch).expect("track").key_at(0).expect("F0").interp,
+            CameraInterp::Bezier { cp1: [0.33, 0.0], cp2: [0.67, 0.15] }
+        );
+
+        // Verify all 6 FxCel* channels return valid colors, units, decimals, speeds, and default half spans.
+        for cel_ch in [
+            AnimChannelId::FxCelLightAngle,
+            AnimChannelId::FxCelShadowWidth,
+            AnimChannelId::FxCelShadowSoftness,
+            AnimChannelId::FxCelShadowOpacity,
+            AnimChannelId::FxCelRimWidth,
+            AnimChannelId::FxCelRimIntensity,
+        ] {
+            assert_ne!(layer_channel_color(cel_ch), Color32::TRANSPARENT);
+            assert!(layer_channel_drag_speed(cel_ch) > 0.0);
+            assert!(layer_channel_default_half_span(cel_ch) > 0.0);
+            assert!(layer_channel_decimals(cel_ch) <= 2);
+            let _unit = layer_channel_unit(cel_ch);
+        }
+        assert_eq!(layer_channel_unit(AnimChannelId::FxCelLightAngle), "deg");
+        assert_eq!(layer_channel_unit(AnimChannelId::FxCelShadowWidth), "px");
+        assert_eq!(layer_channel_unit(AnimChannelId::FxCelRimWidth), "px");
     }
 }

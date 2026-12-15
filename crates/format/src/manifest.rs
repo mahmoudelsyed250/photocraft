@@ -350,6 +350,8 @@ pub struct LayerAnimFxM {
     pub light_rays: photocraft_doc::AnimFxLightRays,
     #[serde(default)]
     pub water: photocraft_doc::AnimFxWater,
+    #[serde(default)]
+    pub cel_shading: photocraft_doc::AnimFxCelShading,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_mask: Option<AnimFxMaskM>,
 }

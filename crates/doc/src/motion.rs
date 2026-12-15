@@ -11,7 +11,8 @@ use photocraft_geom::Affine;
 use serde::{Deserialize, Serialize};
 
 use crate::anim_fx::{
-    LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_SPEED, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_WAVELENGTH_PX,
+    LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
+    MAX_CEL_SHADOW_WIDTH_PX, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_WAVELENGTH_PX,
 };
 use crate::camera::{CameraInterp, MAX_DEPTH_Z, clamp_depth_z};
 
@@ -281,6 +282,12 @@ pub enum AnimChannelId {
     FxWaterSpeed,
     FxWaterShimmer,
     FxWaterReflectionOpacity,
+    FxCelLightAngle,
+    FxCelShadowWidth,
+    FxCelShadowSoftness,
+    FxCelShadowOpacity,
+    FxCelRimWidth,
+    FxCelRimIntensity,
 }
 
 impl AnimChannelId {
@@ -318,6 +325,12 @@ impl AnimChannelId {
         Self::FxWaterSpeed,
         Self::FxWaterShimmer,
         Self::FxWaterReflectionOpacity,
+        Self::FxCelLightAngle,
+        Self::FxCelShadowWidth,
+        Self::FxCelShadowSoftness,
+        Self::FxCelShadowOpacity,
+        Self::FxCelRimWidth,
+        Self::FxCelRimIntensity,
     ];
 
     /// Stable camelCase identifier matching serde serialization.
@@ -352,6 +365,12 @@ impl AnimChannelId {
             Self::FxWaterSpeed => "fxWaterSpeed",
             Self::FxWaterShimmer => "fxWaterShimmer",
             Self::FxWaterReflectionOpacity => "fxWaterReflectionOpacity",
+            Self::FxCelLightAngle => "fxCelLightAngle",
+            Self::FxCelShadowWidth => "fxCelShadowWidth",
+            Self::FxCelShadowSoftness => "fxCelShadowSoftness",
+            Self::FxCelShadowOpacity => "fxCelShadowOpacity",
+            Self::FxCelRimWidth => "fxCelRimWidth",
+            Self::FxCelRimIntensity => "fxCelRimIntensity",
         }
     }
 
@@ -392,6 +411,12 @@ impl AnimChannelId {
             Self::FxWaterSpeed => "Water Speed",
             Self::FxWaterShimmer => "Water Shimmer",
             Self::FxWaterReflectionOpacity => "Water Reflection Opacity",
+            Self::FxCelLightAngle => "Cel Light Angle",
+            Self::FxCelShadowWidth => "Cel Shadow Width",
+            Self::FxCelShadowSoftness => "Cel Shadow Softness",
+            Self::FxCelShadowOpacity => "Cel Shadow Opacity",
+            Self::FxCelRimWidth => "Cel Rim Width",
+            Self::FxCelRimIntensity => "Cel Rim Intensity",
         }
     }
 
@@ -437,6 +462,12 @@ impl AnimChannelId {
             Self::FxWaterSpeed => (0.8, 0.0, MAX_ANIM_FX_FREQ_HZ),
             Self::FxWaterShimmer => (0.25, 0.0, 1.0),
             Self::FxWaterReflectionOpacity => (0.85, 0.0, 1.0),
+            Self::FxCelLightAngle => (225.0, -MAX_MOTION_ROTATION_DEG, MAX_MOTION_ROTATION_DEG),
+            Self::FxCelShadowWidth => (16.0, 0.0, MAX_CEL_SHADOW_WIDTH_PX),
+            Self::FxCelShadowSoftness => (0.08, 0.0, 1.0),
+            Self::FxCelShadowOpacity => (0.45, 0.0, 1.0),
+            Self::FxCelRimWidth => (5.0, 0.0, MAX_CEL_RIM_WIDTH_PX),
+            Self::FxCelRimIntensity => (0.75, 0.0, MAX_CEL_RIM_INTENSITY),
         }
     }
 }
@@ -734,6 +765,12 @@ fn apply_fx_channel(out: &mut LayerAnimFx, ch: AnimChannelId, val: f32) {
         AnimChannelId::FxWaterSpeed => out.water.speed_hz = val,
         AnimChannelId::FxWaterShimmer => out.water.shimmer_strength = val,
         AnimChannelId::FxWaterReflectionOpacity => out.water.reflection_opacity = val,
+        AnimChannelId::FxCelLightAngle => out.cel_shading.light_angle_deg = val,
+        AnimChannelId::FxCelShadowWidth => out.cel_shading.shadow_width_px = val,
+        AnimChannelId::FxCelShadowSoftness => out.cel_shading.shadow_softness = val,
+        AnimChannelId::FxCelShadowOpacity => out.cel_shading.shadow_opacity = val,
+        AnimChannelId::FxCelRimWidth => out.cel_shading.rim_width_px = val,
+        AnimChannelId::FxCelRimIntensity => out.cel_shading.rim_intensity = val,
         AnimChannelId::PosX
         | AnimChannelId::PosY
         | AnimChannelId::DepthZ
@@ -839,6 +876,24 @@ mod tests {
             },
         );
         motion.tracks.insert(AnimChannelId::Opacity, ScalarTrack { keys: Vec::new() });
+        motion.tracks.insert(
+            AnimChannelId::FxCelShadowWidth,
+            ScalarTrack {
+                keys: vec![
+                    ScalarKey { frame: 0, value: f32::NAN, interp: CameraInterp::Linear, breakdown: false },
+                    ScalarKey { frame: 4, value: 999.0, interp: CameraInterp::Linear, breakdown: false },
+                ],
+            },
+        );
+        motion.tracks.insert(
+            AnimChannelId::FxCelRimIntensity,
+            ScalarTrack {
+                keys: vec![
+                    ScalarKey { frame: 0, value: -3.0, interp: CameraInterp::Linear, breakdown: false },
+                    ScalarKey { frame: 4, value: 50.0, interp: CameraInterp::Linear, breakdown: false },
+                ],
+            },
+        );
 
         motion.sanitize();
 
@@ -859,6 +914,14 @@ mod tests {
         let scale_x = motion.track(AnimChannelId::ScaleX).expect("scaleX kept");
         assert_eq!(scale_x.keys[0].value, MIN_MOTION_SCALE);
         assert_eq!(scale_x.keys[1].value, MAX_MOTION_SCALE);
+
+        // FxCel* tracks sanitize NaN -> default and clamp out-of-range values cleanly.
+        let cel_sw = motion.track(AnimChannelId::FxCelShadowWidth).expect("fxCelShadowWidth kept");
+        assert_eq!(cel_sw.keys[0].value, 16.0);
+        assert_eq!(cel_sw.keys[1].value, MAX_CEL_SHADOW_WIDTH_PX);
+        let cel_ri = motion.track(AnimChannelId::FxCelRimIntensity).expect("fxCelRimIntensity kept");
+        assert_eq!(cel_ri.keys[0].value, 0.0);
+        assert_eq!(cel_ri.keys[1].value, MAX_CEL_RIM_INTENSITY);
 
         // Finite pivot out of range gets clamped, and sanitize is idempotent.
         motion.pivot = Some([999_999.0, -999_999.0]);
@@ -911,12 +974,20 @@ mod tests {
         motion.set_key(AnimChannelId::FxWaveAmplitude, ScalarKey { frame: 0, value: 42.0, ..Default::default() });
         motion.set_key(AnimChannelId::FxWaveAngle, ScalarKey { frame: 0, value: 450.0, ..Default::default() });
         motion.set_key(AnimChannelId::FxWaterHorizonY, ScalarKey { frame: 0, value: 0.4, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelLightAngle, ScalarKey { frame: 0, value: -45.0, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelShadowWidth, ScalarKey { frame: 0, value: 24.0, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelShadowSoftness, ScalarKey { frame: 0, value: 0.2, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelShadowOpacity, ScalarKey { frame: 0, value: 0.6, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelRimWidth, ScalarKey { frame: 0, value: 8.0, ..Default::default() });
+        motion.set_key(AnimChannelId::FxCelRimIntensity, ScalarKey { frame: 0, value: 1.4, ..Default::default() });
 
         let mut base_fx = LayerAnimFx::default();
         base_fx.wave.enabled = true;
         base_fx.wave.wavelength_px = 210.0;
         base_fx.water.enabled = true;
         base_fx.water.reflection_opacity = 0.7;
+        base_fx.cel_shading.enabled = true;
+        base_fx.cel_shading.preserve_lineart = 0.92;
 
         let eval_fx = motion.eval_fx_at(&base_fx, 0);
         assert_eq!(eval_fx.wave.amplitude_px, 42.0);
@@ -924,5 +995,12 @@ mod tests {
         assert_eq!(eval_fx.wave.wavelength_px, 210.0, "unkeyed wavelength preserved");
         assert_eq!(eval_fx.water.horizon_y, 0.4);
         assert_eq!(eval_fx.water.reflection_opacity, 0.7, "unkeyed reflection opacity preserved");
+        assert!((eval_fx.cel_shading.light_angle_deg - 315.0).abs() < 1e-4, "-45 deg wraps to 315 deg after sanitize");
+        assert_eq!(eval_fx.cel_shading.shadow_width_px, 24.0);
+        assert_eq!(eval_fx.cel_shading.shadow_softness, 0.2);
+        assert_eq!(eval_fx.cel_shading.shadow_opacity, 0.6);
+        assert_eq!(eval_fx.cel_shading.rim_width_px, 8.0);
+        assert_eq!(eval_fx.cel_shading.rim_intensity, 1.4);
+        assert_eq!(eval_fx.cel_shading.preserve_lineart, 0.92, "unkeyed cel shading field preserved");
     }
 }

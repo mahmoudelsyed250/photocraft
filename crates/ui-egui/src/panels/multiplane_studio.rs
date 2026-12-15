@@ -1481,14 +1481,23 @@ fn release_overhead_layer_drag(
     } else if snap.layer_auto_key || key_state == ChannelKeyState::Keyed {
         out.set_motion_live_preview = Some(None);
     } else {
-        out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
-            snap.doc_id,
-            lid,
-            snap.frame,
-            &layer.effective_motion,
-            &[(AnimChannelId::DepthZ, cur_z)],
-            false,
-        )));
+        let committed_z = layer
+            .committed_motion
+            .eval_transform_at(snap.frame, layer.z_depth)
+            .depth_z
+            .unwrap_or(layer.z_depth);
+        if !moved && (cur_z - committed_z).abs() <= 1e-3 {
+            out.set_motion_live_preview = Some(None);
+        } else {
+            out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
+                snap.doc_id,
+                lid,
+                snap.frame,
+                &layer.effective_motion,
+                &[(AnimChannelId::DepthZ, cur_z)],
+                false,
+            )));
+        }
     }
 }
 
@@ -2137,5 +2146,34 @@ mod tests {
             .expect("must be Some(preview)");
         assert!(!prev.dragging);
         assert_eq!(prev.motion.eval_transform_at(5, 0.0).depth_z, Some(2100.0));
+
+        // Zero-delta release at committed depth (1800.0) with Auto-Key OFF clears preview instead of leaving a phantom resting preview.
+        let zero_committed_drag = MultiplaneUiState {
+            overhead_drag_layer: Some((lid.0, 1800.0, 1800.0)),
+            ..Default::default()
+        };
+        let mut out_zero = MultiplaneCollect::default();
+        handle_overhead_drag_release(&snap_off, &zero_committed_drag, &mut out_zero);
+        assert!(out_zero.commands.is_empty());
+        assert_eq!(
+            out_zero.set_motion_live_preview,
+            Some(None),
+            "zero-delta release at committed depth with Auto-Key OFF must clear live preview"
+        );
+
+        // Zero-delta release while holding a prior resting preview (2100.0 != committed 1800.0) keeps the resting preview.
+        let zero_previewed_drag = MultiplaneUiState {
+            overhead_drag_layer: Some((lid.0, 2100.0, 2100.0)),
+            ..Default::default()
+        };
+        let mut out_keep = MultiplaneCollect::default();
+        handle_overhead_drag_release(&snap_off, &zero_previewed_drag, &mut out_keep);
+        assert!(out_keep.commands.is_empty());
+        let kept = out_keep
+            .set_motion_live_preview
+            .expect("must keep resting preview")
+            .expect("must be Some(preview)");
+        assert!(!kept.dragging);
+        assert_eq!(kept.motion.eval_transform_at(5, 0.0).depth_z, Some(2100.0));
     }
 }

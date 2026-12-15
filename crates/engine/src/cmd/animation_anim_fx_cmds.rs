@@ -3,10 +3,10 @@
 //! effective Anim FX state.
 
 use photocraft_doc::anim_fx::{
-    AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES,
-    MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_LIGHT_RAYS_SAMPLES,
-    MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
-    MotionAnchorMode,
+    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX,
+    MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED,
+    MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES,
+    MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
 };
 use photocraft_doc::{Document, FrameOverride, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, PixelFormat, Rect, Surface};
 use serde_json::{Map, Value, json};
@@ -527,6 +527,107 @@ impl WaterPatch {
 }
 
 #[derive(Default)]
+struct CelShadingPatch {
+    enabled: Option<bool>,
+    light_angle_deg: Option<f32>,
+    shadow_width_px: Option<f32>,
+    shadow_softness: Option<f32>,
+    shadow_color_rgb: Option<[f32; 3]>,
+    shadow_opacity: Option<f32>,
+    shadow_multiply: Option<bool>,
+    rim_enabled: Option<bool>,
+    rim_width_px: Option<f32>,
+    rim_softness: Option<f32>,
+    rim_intensity: Option<f32>,
+    rim_color_rgb: Option<[f32; 3]>,
+    rim_additive: Option<bool>,
+    preserve_lineart: Option<f32>,
+}
+
+impl CelShadingPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            light_angle_deg: opt_f32(cmd, o, "lightAngleDeg", -360.0, 360.0)?,
+            shadow_width_px: opt_f32(cmd, o, "shadowWidthPx", 0.0, MAX_CEL_SHADOW_WIDTH_PX)?,
+            shadow_softness: opt_f32(cmd, o, "shadowSoftness", 0.0, 1.0)?,
+            shadow_color_rgb: opt_rgb(cmd, o, "shadowColorRgb")?,
+            shadow_opacity: opt_f32(cmd, o, "shadowOpacity", 0.0, 1.0)?,
+            shadow_multiply: opt_bool(cmd, o, "shadowMultiply")?,
+            rim_enabled: opt_bool(cmd, o, "rimEnabled")?,
+            rim_width_px: opt_f32(cmd, o, "rimWidthPx", 0.0, MAX_CEL_RIM_WIDTH_PX)?,
+            rim_softness: opt_f32(cmd, o, "rimSoftness", 0.0, 1.0)?,
+            rim_intensity: opt_f32(cmd, o, "rimIntensity", 0.0, MAX_CEL_RIM_INTENSITY)?,
+            rim_color_rgb: opt_rgb(cmd, o, "rimColorRgb")?,
+            rim_additive: opt_bool(cmd, o, "rimAdditive")?,
+            preserve_lineart: opt_f32(cmd, o, "preserveLineart", 0.0, 1.0)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.light_angle_deg.is_none()
+            && self.shadow_width_px.is_none()
+            && self.shadow_softness.is_none()
+            && self.shadow_color_rgb.is_none()
+            && self.shadow_opacity.is_none()
+            && self.shadow_multiply.is_none()
+            && self.rim_enabled.is_none()
+            && self.rim_width_px.is_none()
+            && self.rim_softness.is_none()
+            && self.rim_intensity.is_none()
+            && self.rim_color_rgb.is_none()
+            && self.rim_additive.is_none()
+            && self.preserve_lineart.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxCelShading) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.light_angle_deg {
+            dst.light_angle_deg = v;
+        }
+        if let Some(v) = self.shadow_width_px {
+            dst.shadow_width_px = v;
+        }
+        if let Some(v) = self.shadow_softness {
+            dst.shadow_softness = v;
+        }
+        if let Some(v) = self.shadow_color_rgb {
+            dst.shadow_color_rgb = v;
+        }
+        if let Some(v) = self.shadow_opacity {
+            dst.shadow_opacity = v;
+        }
+        if let Some(v) = self.shadow_multiply {
+            dst.shadow_multiply = v;
+        }
+        if let Some(v) = self.rim_enabled {
+            dst.rim_enabled = v;
+        }
+        if let Some(v) = self.rim_width_px {
+            dst.rim_width_px = v;
+        }
+        if let Some(v) = self.rim_softness {
+            dst.rim_softness = v;
+        }
+        if let Some(v) = self.rim_intensity {
+            dst.rim_intensity = v;
+        }
+        if let Some(v) = self.rim_color_rgb {
+            dst.rim_color_rgb = v;
+        }
+        if let Some(v) = self.rim_additive {
+            dst.rim_additive = v;
+        }
+        if let Some(v) = self.preserve_lineart {
+            dst.preserve_lineart = v;
+        }
+    }
+}
+
+#[derive(Default)]
 struct MaskMetaPatch {
     enabled: Option<bool>,
     invert: Option<bool>,
@@ -562,6 +663,7 @@ struct FxSetPatch {
     turbulence: Option<TurbulencePatch>,
     light_rays: Option<LightRaysPatch>,
     water: Option<WaterPatch>,
+    cel_shading: Option<CelShadingPatch>,
     motion_mask: Option<MaskMetaPatch>,
 }
 
@@ -573,6 +675,7 @@ impl FxSetPatch {
         let turbulence = opt_obj(cmd, obj, "turbulence")?.map(|o| TurbulencePatch::parse(cmd, o)).transpose()?;
         let light_rays = opt_obj(cmd, obj, "lightRays")?.map(|o| LightRaysPatch::parse(cmd, o)).transpose()?;
         let water = opt_obj(cmd, obj, "water")?.map(|o| WaterPatch::parse(cmd, o)).transpose()?;
+        let cel_shading = opt_obj(cmd, obj, "celShading")?.map(|o| CelShadingPatch::parse(cmd, o)).transpose()?;
         let motion_mask = opt_obj(cmd, obj, "motionMask")?.map(|o| MaskMetaPatch::parse(cmd, o)).transpose()?;
         let has_any = enabled.is_some()
             || timing.as_ref().is_some_and(|p| !p.is_empty())
@@ -580,11 +683,12 @@ impl FxSetPatch {
             || turbulence.as_ref().is_some_and(|p| !p.is_empty())
             || light_rays.as_ref().is_some_and(|p| !p.is_empty())
             || water.as_ref().is_some_and(|p| !p.is_empty())
+            || cel_shading.as_ref().is_some_and(|p| !p.is_empty())
             || motion_mask.is_some();
         if !has_any {
             return Err(bad(cmd, "expected at least one Anim FX update key"));
         }
-        Ok(Self { enabled, timing, wave, turbulence, light_rays, water, motion_mask })
+        Ok(Self { enabled, timing, wave, turbulence, light_rays, water, cel_shading, motion_mask })
     }
 
     fn apply(&self, fx: &mut LayerAnimFx) {
@@ -605,6 +709,9 @@ impl FxSetPatch {
         }
         if let Some(p) = &self.water {
             p.apply(&mut fx.water);
+        }
+        if let Some(p) = &self.cel_shading {
+            p.apply(&mut fx.cel_shading);
         }
         if let Some(p) = &self.motion_mask {
             let mask = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
@@ -659,6 +766,7 @@ enum ClearEffect {
     Turbulence,
     LightRays,
     Water,
+    CelShading,
     MotionMask,
 }
 
@@ -670,8 +778,9 @@ fn parse_clear_effect(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Opt
             "turbulence" => Ok(Some(ClearEffect::Turbulence)),
             "lightRays" => Ok(Some(ClearEffect::LightRays)),
             "water" => Ok(Some(ClearEffect::Water)),
+            "celShading" => Ok(Some(ClearEffect::CelShading)),
             "motionMask" => Ok(Some(ClearEffect::MotionMask)),
-            _ => Err(bad(cmd, format!("unknown `effect` {s:?} (wave|turbulence|lightRays|water|motionMask)"))),
+            _ => Err(bad(cmd, format!("unknown `effect` {s:?} (wave|turbulence|lightRays|water|celShading|motionMask)"))),
         },
         Some(v) => Err(bad(cmd, format!("`effect` must be a string or null, got {v}"))),
     }
@@ -685,6 +794,7 @@ fn clear_is_noop(fx: Option<&LayerAnimFx>, effect: Option<ClearEffect>) -> bool 
         (Some(fx), Some(ClearEffect::Turbulence)) => fx.turbulence == AnimFxTurbulence::default(),
         (Some(fx), Some(ClearEffect::LightRays)) => fx.light_rays == AnimFxLightRays::default(),
         (Some(fx), Some(ClearEffect::Water)) => fx.water == AnimFxWater::default(),
+        (Some(fx), Some(ClearEffect::CelShading)) => fx.cel_shading == AnimFxCelShading::default(),
         (Some(fx), Some(ClearEffect::MotionMask)) => fx.motion_mask.is_none(),
     }
 }
@@ -714,6 +824,7 @@ fn fx_clear(s: &mut Session, p: &Value) -> Result<Value> {
                         ClearEffect::Turbulence => fx.turbulence = AnimFxTurbulence::default(),
                         ClearEffect::LightRays => fx.light_rays = AnimFxLightRays::default(),
                         ClearEffect::Water => fx.water = AnimFxWater::default(),
+                        ClearEffect::CelShading => fx.cel_shading = AnimFxCelShading::default(),
                         ClearEffect::MotionMask => fx.motion_mask = None,
                     }
                     fx.sanitize();
@@ -734,6 +845,8 @@ enum AnimFxPreset {
     Sunbeams,
     LakeReflection,
     FlagFlutter,
+    AnimeCelDay,
+    DramaticRim,
 }
 
 impl AnimFxPreset {
@@ -745,9 +858,11 @@ impl AnimFxPreset {
             "sunbeams" => Ok(Self::Sunbeams),
             "lakeReflection" => Ok(Self::LakeReflection),
             "flagFlutter" => Ok(Self::FlagFlutter),
+            "animeCelDay" => Ok(Self::AnimeCelDay),
+            "dramaticRim" => Ok(Self::DramaticRim),
             _ => Err(bad(
                 cmd,
-                format!("unknown `preset` {name:?} (gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter)"),
+                format!("unknown `preset` {name:?} (gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter|animeCelDay|dramaticRim)"),
             )),
         }
     }
@@ -760,6 +875,8 @@ impl AnimFxPreset {
             Self::Sunbeams => "sunbeams",
             Self::LakeReflection => "lakeReflection",
             Self::FlagFlutter => "flagFlutter",
+            Self::AnimeCelDay => "animeCelDay",
+            Self::DramaticRim => "dramaticRim",
         }
     }
 
@@ -851,6 +968,42 @@ impl AnimFxPreset {
                     sway_bias: 0.2,
                     anchor_mode: MotionAnchorMode::Left,
                     anchor_softness: 0.55,
+                };
+            }
+            Self::AnimeCelDay => {
+                fx.cel_shading = AnimFxCelShading {
+                    enabled: true,
+                    light_angle_deg: 225.0,
+                    shadow_width_px: 16.0,
+                    shadow_softness: 0.06,
+                    shadow_color_rgb: [0.34, 0.30, 0.56],
+                    shadow_opacity: 0.45,
+                    shadow_multiply: true,
+                    rim_enabled: true,
+                    rim_width_px: 4.5,
+                    rim_softness: 0.08,
+                    rim_intensity: 0.65,
+                    rim_color_rgb: [1.0, 0.97, 0.85],
+                    rim_additive: true,
+                    preserve_lineart: 0.88,
+                };
+            }
+            Self::DramaticRim => {
+                fx.cel_shading = AnimFxCelShading {
+                    enabled: true,
+                    light_angle_deg: 255.0,
+                    shadow_width_px: 28.0,
+                    shadow_softness: 0.12,
+                    shadow_color_rgb: [0.16, 0.18, 0.38],
+                    shadow_opacity: 0.68,
+                    shadow_multiply: true,
+                    rim_enabled: true,
+                    rim_width_px: 8.0,
+                    rim_softness: 0.14,
+                    rim_intensity: 1.25,
+                    rim_color_rgb: [1.0, 0.86, 0.52],
+                    rim_additive: true,
+                    preserve_lineart: 0.90,
                 };
             }
         }
@@ -1555,6 +1708,7 @@ fn fx_get(s: &mut Session, p: &Value) -> Result<Value> {
             "turbulence": fx.turbulence,
             "lightRays": fx.light_rays,
             "water": fx.water,
+            "celShading": fx.cel_shading,
         },
         "hasMotionMask": fx.motion_mask.is_some(),
         "motionMaskMeta": mask_meta,
@@ -1572,7 +1726,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..200?,"wavelengthPx":8..2000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-1..1?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..200?,"scalePx":8..2000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..120?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..64?}?}"##,
+            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..200?,"wavelengthPx":8..2000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-1..1?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..200?,"scalePx":8..2000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..120?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..120?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..60?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..64?}?}"##,
             enabled: has_layer_target,
             run: fx_set,
             journal: true,
@@ -1582,7 +1736,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Clear Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"effect":"wave|turbulence|lightRays|water|motionMask"|null?}"##,
+            params: r##"{"layer":id?,"effect":"wave|turbulence|lightRays|water|celShading|motionMask"|null?}"##,
             enabled: has_layer_target,
             run: fx_clear,
             journal: true,
@@ -1592,7 +1746,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Apply Anim FX Preset",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"preset":"gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter","resetMask":bool=false}"##,
+            params: r##"{"layer":id?,"preset":"gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter|animeCelDay|dramaticRim","resetMask":bool=false}"##,
             enabled: has_layer_target,
             run: fx_apply_preset,
             journal: true,
@@ -2105,5 +2259,102 @@ mod tests {
         assert!(painted["dabs"].as_u64().unwrap_or(0) > 0, "transformed layer must accept negative rest-pose dabs, got {painted}");
         let val = mask_sample(&s, id, -20, 32);
         assert!(val < 0.1, "rest-pose (-20, 32) must be pinned < 0.1, got {val}");
+    }
+
+    #[test]
+    fn anim_fx_cel_shading_set_presets_clear_and_hostile_rejection() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 24, "fps": 24.0 })).unwrap();
+        let id = active_layer_id(&s);
+
+        // 1) celShading patch in animation.fx.set and reply in animation.fx.get.
+        let set_res = s
+            .execute(
+                "animation.fx.set",
+                json!({
+                    "layer": id.0,
+                    "celShading": {
+                        "enabled": true,
+                        "lightAngleDeg": -45.0,
+                        "shadowWidthPx": 22.0,
+                        "shadowSoftness": 0.15,
+                        "shadowColorRgb": [0.2, 0.25, 0.5],
+                        "shadowOpacity": 0.6,
+                        "shadowMultiply": false,
+                        "rimEnabled": true,
+                        "rimWidthPx": 7.0,
+                        "rimSoftness": 0.2,
+                        "rimIntensity": 1.3,
+                        "rimColorRgb": [1.0, 0.9, 0.6],
+                        "rimAdditive": false,
+                        "preserveLineart": 0.92
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(set_res["active"], true);
+
+        let got = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        let cs = &got["animFx"]["celShading"];
+        assert_eq!(cs["enabled"], true);
+        assert_eq!(cs["lightAngleDeg"], 315.0);
+        assert_eq!(cs["shadowWidthPx"], 22.0);
+        assert_eq!(cs["shadowMultiply"], false);
+        assert_eq!(cs["rimWidthPx"], 7.0);
+        assert_eq!(cs["rimIntensity"], 1.3);
+        assert_eq!(cs["rimAdditive"], false);
+        assert!((cs["preserveLineart"].as_f64().unwrap() - 0.92).abs() < 1e-5);
+
+        // 2) animeCelDay & dramaticRim presets.
+        let p_day = s.execute("animation.fx.applyPreset", json!({ "layer": id.0, "preset": "animeCelDay" })).unwrap();
+        assert_eq!(p_day["preset"], "animeCelDay");
+        assert_eq!(p_day["active"], true);
+        let g_day = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(g_day["animFx"]["celShading"]["enabled"], true);
+        assert_eq!(g_day["animFx"]["celShading"]["lightAngleDeg"], 225.0);
+        assert_eq!(g_day["animFx"]["celShading"]["shadowWidthPx"], 16.0);
+
+        let p_rim = s.execute("animation.fx.applyPreset", json!({ "layer": id.0, "preset": "dramaticRim" })).unwrap();
+        assert_eq!(p_rim["preset"], "dramaticRim");
+        assert_eq!(p_rim["active"], true);
+        let g_rim = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(g_rim["animFx"]["celShading"]["enabled"], true);
+        assert_eq!(g_rim["animFx"]["celShading"]["lightAngleDeg"], 255.0);
+        assert_eq!(g_rim["animFx"]["celShading"]["rimIntensity"], 1.25);
+
+        // 3) Clear effect: "celShading" resets celShading only and supports 1-step Undo.
+        let clr = s.execute("animation.fx.clear", json!({ "layer": id.0, "effect": "celShading" })).unwrap();
+        assert_eq!(clr["cleared"], true);
+        assert_eq!(clr["hasAnimFx"], true);
+        let g_clr = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(g_clr["animFx"]["celShading"]["enabled"], false);
+        let clr_noop = s.execute("animation.fx.clear", json!({ "layer": id.0, "effect": "celShading" })).unwrap();
+        assert_eq!(clr_noop["cleared"], false);
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let g_undone = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(g_undone["animFx"]["celShading"]["enabled"], true);
+        assert_eq!(g_undone["animFx"]["celShading"]["lightAngleDeg"], 255.0);
+
+        // 4) Hostile / out-of-range / NaN celShading params are rejected without mutating revision.
+        let rev0 = s.active().unwrap().revision;
+        for params in [
+            json!({ "celShading": {} }),
+            json!({ "celShading": { "lightAngleDeg": 500.0 } }),
+            json!({ "celShading": { "lightAngleDeg": -500.0 } }),
+            json!({ "celShading": { "shadowWidthPx": -1.0 } }),
+            json!({ "celShading": { "shadowWidthPx": 200.0 } }),
+            json!({ "celShading": { "shadowSoftness": 1.5 } }),
+            json!({ "celShading": { "shadowOpacity": f32::NAN } }),
+            json!({ "celShading": { "shadowColorRgb": [1.5, 0.0, 0.0] } }),
+            json!({ "celShading": { "rimWidthPx": 80.0 } }),
+            json!({ "celShading": { "rimIntensity": 3.0 } }),
+            json!({ "celShading": { "rimIntensity": f32::INFINITY } }),
+            json!({ "celShading": { "rimColorRgb": [0.5, 0.5] } }),
+            json!({ "celShading": { "preserveLineart": -0.1 } }),
+        ] {
+            assert!(s.execute("animation.fx.set", params.clone()).is_err(), "celShading must reject {params}");
+        }
+        assert_eq!(s.active().unwrap().revision, rev0, "rejected celShading calls must not mutate document");
     }
 }

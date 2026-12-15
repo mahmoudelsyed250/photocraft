@@ -41,6 +41,12 @@ pub const MAX_MASK_FEATHER_PX: f32 = 64.0;
 /// Turbulence octave range.
 pub const MIN_TURBULENCE_OCTAVES: u8 = 1;
 pub const MAX_TURBULENCE_OCTAVES: u8 = 4;
+/// Largest cel-shading shadow band width, in document pixels.
+pub const MAX_CEL_SHADOW_WIDTH_PX: f32 = 120.0;
+/// Largest anime rim-light band width, in document pixels.
+pub const MAX_CEL_RIM_WIDTH_PX: f32 = 60.0;
+/// Highest anime rim-light intensity multiplier.
+pub const MAX_CEL_RIM_INTENSITY: f32 = 2.0;
 
 /// `v` when finite, else `fallback`; then clamped to `lo..=hi`.
 fn finite_clamp(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
@@ -419,6 +425,90 @@ impl AnimFxWater {
     }
 }
 
+/// Non-destructive directional Auto Cel-Shading and Anime Rim-Light derived from layer alpha occlusion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnimFxCelShading {
+    pub enabled: bool,
+    /// Light source angle in degrees, wrapped to `0.0..360.0` (`225.0` = top-left light source).
+    pub light_angle_deg: f32,
+    pub shadow_width_px: f32,
+    pub shadow_softness: f32,
+    pub shadow_color_rgb: [f32; 3],
+    pub shadow_opacity: f32,
+    pub shadow_multiply: bool,
+    pub rim_enabled: bool,
+    pub rim_width_px: f32,
+    pub rim_softness: f32,
+    pub rim_intensity: f32,
+    pub rim_color_rgb: [f32; 3],
+    pub rim_additive: bool,
+    pub preserve_lineart: f32,
+}
+
+impl Default for AnimFxCelShading {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            light_angle_deg: 225.0,
+            shadow_width_px: 16.0,
+            shadow_softness: 0.08,
+            shadow_color_rgb: [0.32, 0.28, 0.52],
+            shadow_opacity: 0.45,
+            shadow_multiply: true,
+            rim_enabled: true,
+            rim_width_px: 5.0,
+            rim_softness: 0.10,
+            rim_intensity: 0.75,
+            rim_color_rgb: [1.0, 0.96, 0.82],
+            rim_additive: true,
+            preserve_lineart: 0.85,
+        }
+    }
+}
+
+impl AnimFxCelShading {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.light_angle_deg = if self.light_angle_deg.is_finite() {
+            let wrapped = self.light_angle_deg.rem_euclid(360.0);
+            if (0.0..360.0).contains(&wrapped) { wrapped } else { 0.0 }
+        } else {
+            d.light_angle_deg
+        };
+        self.shadow_width_px = finite_clamp(self.shadow_width_px, d.shadow_width_px, 0.0, MAX_CEL_SHADOW_WIDTH_PX);
+        self.shadow_softness = finite_clamp(self.shadow_softness, d.shadow_softness, 0.0, 1.0);
+        sanitize_rgb(&mut self.shadow_color_rgb, d.shadow_color_rgb);
+        self.shadow_opacity = finite_clamp(self.shadow_opacity, d.shadow_opacity, 0.0, 1.0);
+        self.rim_width_px = finite_clamp(self.rim_width_px, d.rim_width_px, 0.0, MAX_CEL_RIM_WIDTH_PX);
+        self.rim_softness = finite_clamp(self.rim_softness, d.rim_softness, 0.0, 1.0);
+        self.rim_intensity = finite_clamp(self.rim_intensity, d.rim_intensity, 0.0, MAX_CEL_RIM_INTENSITY);
+        sanitize_rgb(&mut self.rim_color_rgb, d.rim_color_rgb);
+        self.preserve_lineart = finite_clamp(self.preserve_lineart, d.preserve_lineart, 0.0, 1.0);
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        canon_bits(self.light_angle_deg).hash(h);
+        canon_bits(self.shadow_width_px).hash(h);
+        canon_bits(self.shadow_softness).hash(h);
+        for c in self.shadow_color_rgb {
+            canon_bits(c).hash(h);
+        }
+        canon_bits(self.shadow_opacity).hash(h);
+        self.shadow_multiply.hash(h);
+        self.rim_enabled.hash(h);
+        canon_bits(self.rim_width_px).hash(h);
+        canon_bits(self.rim_softness).hash(h);
+        canon_bits(self.rim_intensity).hash(h);
+        for c in self.rim_color_rgb {
+            canon_bits(c).hash(h);
+        }
+        self.rim_additive.hash(h);
+        canon_bits(self.preserve_lineart).hash(h);
+    }
+}
+
 /// Painted motion pin mask: white (`1.0`) moves fully, black (`0.0`) stays pinned. Not serde:
 /// `.pcraft` routes the surface through the tile store (`photocraft-format`'s `AnimFxMaskM`).
 #[derive(Clone, Debug, PartialEq)]
@@ -474,6 +564,7 @@ pub struct LayerAnimFx {
     pub turbulence: AnimFxTurbulence,
     pub light_rays: AnimFxLightRays,
     pub water: AnimFxWater,
+    pub cel_shading: AnimFxCelShading,
     /// Optional painted pin mask limiting where Wave / Turbulence move pixels.
     pub motion_mask: Option<AnimFxMask>,
 }
@@ -487,6 +578,7 @@ impl Default for LayerAnimFx {
             turbulence: AnimFxTurbulence::default(),
             light_rays: AnimFxLightRays::default(),
             water: AnimFxWater::default(),
+            cel_shading: AnimFxCelShading::default(),
             motion_mask: None,
         }
     }
@@ -495,7 +587,7 @@ impl Default for LayerAnimFx {
 impl LayerAnimFx {
     /// Whether any effect is switched on (ignoring the master switch).
     pub fn has_any_effect(&self) -> bool {
-        self.wave.enabled || self.turbulence.enabled || self.light_rays.enabled || self.water.enabled
+        self.wave.enabled || self.turbulence.enabled || self.light_rays.enabled || self.water.enabled || self.cel_shading.enabled
     }
 
     /// Whether the layer renders differently from its plain pixels.
@@ -510,6 +602,7 @@ impl LayerAnimFx {
         self.turbulence.sanitize();
         self.light_rays.sanitize();
         self.water.sanitize();
+        self.cel_shading.sanitize();
         if let Some(m) = &mut self.motion_mask {
             m.sanitize();
         }
@@ -524,6 +617,7 @@ impl LayerAnimFx {
         self.turbulence.hash_into(h);
         self.light_rays.hash_into(h);
         self.water.hash_into(h);
+        self.cel_shading.hash_into(h);
         if let Some(m) = &self.motion_mask {
             true.hash(h);
             m.enabled.hash(h);
@@ -542,6 +636,7 @@ impl LayerAnimFx {
             && self.turbulence == other.turbulence
             && self.light_rays == other.light_rays
             && self.water == other.water
+            && self.cel_shading == other.cel_shading
             && match (&self.motion_mask, &other.motion_mask) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.scalars_equal(b),
@@ -560,6 +655,7 @@ mod tests {
         let tu = &fx.turbulence;
         let l = &fx.light_rays;
         let wa = &fx.water;
+        let cs = &fx.cel_shading;
         [
             t.speed,
             t.phase_offset,
@@ -589,10 +685,20 @@ mod tests {
             wa.tint_opacity,
             wa.reflection_opacity,
             wa.fade_depth,
+            cs.light_angle_deg,
+            cs.shadow_width_px,
+            cs.shadow_softness,
+            cs.shadow_opacity,
+            cs.rim_width_px,
+            cs.rim_softness,
+            cs.rim_intensity,
+            cs.preserve_lineart,
         ]
         .iter()
         .chain(l.color_rgb.iter())
         .chain(wa.tint_rgb.iter())
+        .chain(cs.shadow_color_rgb.iter())
+        .chain(cs.rim_color_rgb.iter())
         .all(|v| v.is_finite())
     }
 
@@ -645,10 +751,26 @@ mod tests {
             reflection_opacity: f32::NAN,
             fade_depth: -1.0,
         };
+        let cel_shading = AnimFxCelShading {
+            enabled: true,
+            light_angle_deg: -45.0,
+            shadow_width_px: 1e6,
+            shadow_softness: f32::NAN,
+            shadow_color_rgb: [f32::NAN, 4.0, -2.0],
+            shadow_opacity: 5.0,
+            shadow_multiply: false,
+            rim_enabled: true,
+            rim_width_px: -10.0,
+            rim_softness: f32::INFINITY,
+            rim_intensity: 99.0,
+            rim_color_rgb: [f32::NEG_INFINITY, 0.5, 2.0],
+            rim_additive: false,
+            preserve_lineart: f32::NAN,
+        };
         let mut mask = AnimFxMask::pinned_all();
         mask.feather_px = f32::INFINITY;
         mask.surface = Surface::new(PixelFormat::RGBA8);
-        let mut fx = LayerAnimFx { enabled: true, timing, wave, turbulence, light_rays, water, motion_mask: Some(mask) };
+        let mut fx = LayerAnimFx { enabled: true, timing, wave, turbulence, light_rays, water, cel_shading, motion_mask: Some(mask) };
 
         fx.sanitize();
         assert!(all_finite(&fx));
@@ -723,6 +845,28 @@ mod tests {
                 fade_depth: 0.0,
             }
         );
+        assert_eq!(
+            fx.cel_shading,
+            AnimFxCelShading {
+                enabled: true,
+                light_angle_deg: 315.0,
+                shadow_width_px: MAX_CEL_SHADOW_WIDTH_PX,
+                shadow_softness: 0.08,
+                shadow_color_rgb: [0.32, 1.0, 0.0],
+                shadow_opacity: 1.0,
+                shadow_multiply: false,
+                rim_enabled: true,
+                rim_width_px: 0.0,
+                rim_softness: 0.10,
+                rim_intensity: MAX_CEL_RIM_INTENSITY,
+                rim_color_rgb: [1.0, 0.5, 1.0],
+                rim_additive: false,
+                preserve_lineart: 0.85,
+            }
+        );
+        let mut nan_angle = AnimFxCelShading { light_angle_deg: f32::NAN, ..Default::default() };
+        nan_angle.sanitize();
+        assert_eq!(nan_angle.light_angle_deg, 225.0);
 
         let m = fx.motion_mask.as_ref().expect("mask kept");
         assert_eq!(m.feather_px, 0.0);
