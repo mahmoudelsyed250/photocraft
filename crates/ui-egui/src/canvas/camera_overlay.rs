@@ -906,6 +906,25 @@ fn apply_live_layer_motion_override<'a>(
     (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
 }
 
+fn apply_live_puppet_override<'a>(
+    frame_doc: photocraft_doc::FrameAt<'a>,
+    puppet_preview: Option<&crate::panels::layer_motion_panel::PuppetLivePreview>,
+    revision: u64,
+) -> (photocraft_doc::FrameAt<'a>, u64) {
+    let Some(preview) = puppet_preview else {
+        return (frame_doc, 0);
+    };
+    let layer_id = photocraft_doc::LayerId(preview.layer_id);
+    if frame_doc.doc().layer(layer_id).is_none() {
+        return (frame_doc, 0);
+    }
+    let mut owned = frame_doc.into_owned();
+    if let Some(layer) = owned.layer_mut(layer_id) {
+        layer.anim_puppet = Some(Box::new(preview.puppet.clone()));
+    }
+    (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
+}
+
 pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
     app.ui.timeline.camera_drag.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_cam.is_some()
@@ -916,6 +935,8 @@ pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
         || app.ui.timeline.anim_fx_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging)
+        || app.ui.timeline.puppet_pin_drag.is_some()
+        || app.ui.timeline.puppet_live_preview.as_ref().is_some_and(|p| p.dragging)
         || app.ui.timeline.camera_preset_preview.is_some()
 }
 
@@ -958,7 +979,14 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         .as_ref()
         .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame);
     let (frame_doc, motion_hash) = apply_live_layer_motion_override(frame_doc, motion_preview, st.revision);
-    let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash ^ live_hash;
+    let puppet_preview = app
+        .ui
+        .timeline
+        .puppet_live_preview
+        .as_ref()
+        .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame);
+    let (frame_doc, puppet_hash) = apply_live_puppet_override(frame_doc, puppet_preview, st.revision);
+    let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash ^ puppet_hash ^ live_hash;
     let resolved = frame_doc.doc();
 
     let (temp_cam, pose, depth_pose) = build_preview_override_camera(app, cam, req.frame, tl.fps);
@@ -1580,6 +1608,9 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
         app.ui.timeline.layer_motion_gizmo_drag = None;
         app.ui.timeline.layer_motion_banner_rect = None;
+        app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas = false;
+        app.ui.timeline.puppet_pin_drag = None;
+        app.ui.timeline.puppet_banner_rect = None;
     }
 }
 

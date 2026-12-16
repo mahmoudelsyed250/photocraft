@@ -1316,14 +1316,93 @@ fn puppet_bake_single_frame(s: &mut Session, id: LayerId, requested_frame: Optio
     })
 }
 
+fn read_mask_channel_0(mask_surf: &Surface, r: Rect) -> Vec<f32> {
+    let raw = mask_surf.read_region(r);
+    let ch = mask_surf.channels();
+    if ch <= 1 {
+        raw
+    } else {
+        raw.chunks_exact(ch).map(|p| p[0]).collect()
+    }
+}
+
+fn read_feathered_mask_values(mask_surf: &Surface, r: Rect, feather: f32) -> Vec<f32> {
+    let w = r.width() as usize;
+    let h = r.height() as usize;
+    if !(feather.is_finite() && feather > 0.0) {
+        return read_mask_channel_0(mask_surf, r);
+    }
+    let pad = photocraft_algo::selection::feather_reach(feather).min(1024);
+    let pad_i32 = i32::try_from(pad).unwrap_or(0);
+    let pr = Rect::new(
+        r.x0.saturating_sub(pad_i32),
+        r.y0.saturating_sub(pad_i32),
+        r.x1.saturating_add(pad_i32),
+        r.y1.saturating_add(pad_i32),
+    );
+    let pw = pr.width() as usize;
+    let ph = pr.height() as usize;
+    let max_padded = 64 * 1024 * 1024;
+    if pad == 0 || pw.checked_mul(ph).is_none_or(|n| n > max_padded) {
+        let base = read_mask_channel_0(mask_surf, r);
+        return photocraft_algo::selection::feather(&base, w, h, feather);
+    }
+    let padded = read_mask_channel_0(mask_surf, pr);
+    let blurred = photocraft_algo::selection::feather(&padded, pw, ph, feather);
+    let mut cropped = vec![0.0f32; w.saturating_mul(h)];
+    let pad_x = r.x0.saturating_sub(pr.x0).max(0) as usize;
+    let pad_y = r.y0.saturating_sub(pr.y0).max(0) as usize;
+    for y in 0..h {
+        let src_start = (y + pad_y).saturating_mul(pw).saturating_add(pad_x);
+        let dst_start = y.saturating_mul(w);
+        if let (Some(src), Some(dst)) = (blurred.get(src_start..src_start + w), cropped.get_mut(dst_start..dst_start + w)) {
+            dst.copy_from_slice(src);
+        }
+    }
+    cropped
+}
+
+fn apply_warped_mask_to_surface(surf: &mut Surface, mask_surf: &Surface, density: f32, feather: f32) {
+    if !surf.format().alpha {
+        let fmt = surf.format();
+        *surf = surf.convert(photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true));
+    }
+    let r = surf.content_bounds();
+    if r.is_empty() {
+        return;
+    }
+    let n = surf.channels();
+    if n < 2 {
+        return;
+    }
+    let mask_vals = read_feathered_mask_values(mask_surf, r, feather);
+    let mut px = surf.read_region(r);
+    let d = if density.is_finite() { density.clamp(0.0, 1.0) } else { 1.0 };
+    for (chunk, &mv) in px.chunks_exact_mut(n).zip(&mask_vals) {
+        let m = if mv.is_finite() { mv.clamp(0.0, 1.0) } else { 0.0 };
+        let cov = ((1.0 - d) + d * m).clamp(0.0, 1.0);
+        if let Some(alpha) = chunk.last_mut() {
+            *alpha *= cov;
+        }
+    }
+    surf.write_region(r, &px);
+    surf.prune();
+}
+
 fn puppet_bake_all_frames(s: &mut Session, id: LayerId, cmd: &str) -> Result<Value> {
-    let (out_len, fmt, frame_to_unique, baked_surfaces) = {
+    let (out_len, fmt, frame_to_unique, baked_surfaces, had_linked_mask) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let snap = crate::video_cmds::snapshot_for_write(&st.doc);
         if snap.timeline.is_none() {
             return Err(bad(cmd, "`allFrames: true` requires a timeline"));
         }
         let (layer, puppet) = ensure_bakeable_raster_puppet(cmd, &snap, id)?;
+        let linked_mask: Option<(Surface, f32, f32)> = layer
+            .mask
+            .as_ref()
+            .filter(|m| m.enabled && m.linked)
+            .map(|m| (m.surface.clone(), m.density, m.feather));
+        let had_linked_mask = linked_mask.is_some();
         let out_len = layer
             .video
             .as_ref()
@@ -1410,19 +1489,23 @@ fn puppet_bake_all_frames(s: &mut Session, id: LayerId, cmd: &str) -> Result<Val
                 let Some(rest) = rest_map.get(&src_key) else {
                     return Surface::new(fmt);
                 };
-                if puppet.is_identity_at(rep_f) || rest.rest_bounds.is_empty() {
-                    return rest.surface.clone();
-                }
-                let Some(solver) = rest.solver.as_deref() else {
-                    return rest.surface.clone();
+                let mask_ref = linked_mask.as_ref().map(|(s, _, _)| s);
+                let (mut surf, out_mask) = if puppet.is_identity_at(rep_f) || rest.rest_bounds.is_empty() {
+                    (rest.surface.clone(), mask_ref.cloned())
+                } else if let Some(solver) = rest.solver.as_deref() {
+                    let evaluated = puppet.eval_at(rep_f);
+                    solve_and_render_with_solver(&rest.surface, rest.rest_bounds, mask_ref, solver, puppet, &pin_src, &evaluated)
+                } else {
+                    (rest.surface.clone(), mask_ref.cloned())
                 };
-                let evaluated = puppet.eval_at(rep_f);
-                let (surf, _) = solve_and_render_with_solver(&rest.surface, rest.rest_bounds, None, solver, puppet, &pin_src, &evaluated);
+                if let (Some(wm), Some((_, mask_density, mask_feather))) = (out_mask.as_ref(), linked_mask.as_ref()) {
+                    apply_warped_mask_to_surface(&mut surf, wm, *mask_density, *mask_feather);
+                }
                 surf
             })
             .collect();
 
-        (out_len, fmt, frame_to_unique, baked_surfaces)
+        (out_len, fmt, frame_to_unique, baked_surfaces, had_linked_mask)
     };
 
     s.edit("Bake Puppet Warp (All Frames)", move |doc, _| {
@@ -1453,6 +1536,9 @@ fn puppet_bake_all_frames(s: &mut Session, id: LayerId, cmd: &str) -> Result<Val
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         layer.video = Some(VideoData::from_cels(cels, exposure, fps));
         layer.anim_puppet = None;
+        if had_linked_mask {
+            layer.mask = None;
+        }
         if let Some(t) = &mut doc.timeline {
             crate::video_cmds::grow_duration(t, out_len);
             t.clamp();
@@ -1916,8 +2002,10 @@ mod tests {
         assert_eq!(b_all["uniqueCels"], 2, "held puppet spans 0..=2 and 3..=5 must deduplicate into 2 unique cels");
         assert_eq!(s.active().unwrap().history.past_len(), past_before_all + 1, "allFrames bake must be 1 Undo step");
         {
-            let layer = s.active().unwrap().doc.layer(layer_id).unwrap();
+            let doc = &s.active().unwrap().doc;
+            let layer = doc.layer(layer_id).unwrap();
             assert!(layer.anim_puppet.is_none(), "allFrames bake clears anim_puppet");
+            assert!(layer.mask.is_none(), "allFrames bake clears baked linked mask so deformed cels are not clipped");
             assert!((layer.opacity - 0.65).abs() < 1e-4, "allFrames bake preserves layer opacity");
             let v = layer.video.as_ref().expect("allFrames bake writes VideoData");
             assert_eq!(v.len(), 6);
@@ -1928,10 +2016,15 @@ mod tests {
             assert_ne!(v.cel_at(0), v.cel_at(3));
             assert!(v.frame(0).unwrap().rgba(70, 32)[3] > 0.5, "frame 0 stays at rest y=32");
             assert!(v.frame(3).unwrap().rgba(70, 48)[3] > 0.5, "frame 3 deforms tip to y=48");
+            let comp_f3 = photocraft_compose::render_at_frame(doc, Rect::from_xywh(0, 0, 96, 64), 3);
+            let px = comp_f3.get(70, 48);
+            assert!(px[0] > 0.5 && px[3] > 0.3, "composited frame 3 must render visible red pixels at (70, 48), got {px:?}");
         }
         assert!(s.undo());
         assert_eq!(s.active().unwrap().history.past_len(), past_before_all);
-        assert!(s.active().unwrap().doc.layer(layer_id).unwrap().anim_puppet.is_some());
+        let restored = s.active().unwrap().doc.layer(layer_id).unwrap();
+        assert!(restored.anim_puppet.is_some());
+        assert!(restored.mask.is_some(), "undo must restore linked mask intact");
     }
 
     #[test]

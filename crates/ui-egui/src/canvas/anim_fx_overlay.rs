@@ -104,6 +104,7 @@ pub(crate) fn anim_fx_pin_brush_ready(app: &PhotocraftApp) -> Option<(u64, Layer
     if !app.ui.timeline.anim_fx_ui.pin_brush_active
         || app.ui.timeline.camera_view_active
         || app.ui.timeline.camera_edit_on_canvas
+        || app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas
     {
         return None;
     }
@@ -124,6 +125,7 @@ pub(crate) fn anim_fx_gizmos_visible(app: &PhotocraftApp) -> Option<(u64, LayerI
         || app.ui.timeline.camera_view_active
         || app.ui.timeline.camera_edit_on_canvas
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
+        || app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas
         || !crate::panel_docking::is_visible(app, "window.panel.animFx")
     {
         return None;

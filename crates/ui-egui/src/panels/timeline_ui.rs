@@ -910,6 +910,15 @@ pub struct TimelineUi {
     /// Screen rect of the top-center `LAYER MOTION` banner + dirty strip (blocks canvas drags on its buttons).
     #[serde(default, skip)]
     pub layer_motion_banner_rect: Option<egui::Rect>,
+    /// Live transient Animated Puppet Warp drag / unkeyed pose preview (without Undo spam).
+    #[serde(default, skip)]
+    pub(crate) puppet_live_preview: Option<crate::panels::layer_motion_panel::PuppetLivePreview>,
+    /// Active on-canvas Puppet Warp pin move / rotate drag.
+    #[serde(default, skip)]
+    pub(crate) puppet_pin_drag: Option<crate::canvas::puppet_overlay::PuppetPinDrag>,
+    /// Screen rect of the top-center `PUPPET WARP` banner + dirty strip (blocks canvas drags on its buttons).
+    #[serde(default, skip)]
+    pub puppet_banner_rect: Option<egui::Rect>,
     /// Deferred request to open Layer Motion panel outside DockArea rendering.
     #[serde(default, skip)]
     pub(crate) pending_open_layer_motion: bool,
@@ -1156,6 +1165,9 @@ impl Default for TimelineUi {
             layer_motion_live_preview: None,
             layer_motion_gizmo_drag: None,
             layer_motion_banner_rect: None,
+            puppet_live_preview: None,
+            puppet_pin_drag: None,
+            puppet_banner_rect: None,
             pending_open_layer_motion: false,
             expanded_motion_layers: BTreeSet::new(),
             single_row_motion_collapsed: false,
@@ -1273,8 +1285,13 @@ impl TimelineUi {
             self.layer_motion_live_preview = None;
             self.layer_motion_gizmo_drag = None;
             self.layer_motion_banner_rect = None;
+            self.puppet_live_preview = None;
+            self.puppet_pin_drag = None;
+            self.puppet_banner_rect = None;
             self.layer_motion_ui.rest_pose = false;
             self.layer_motion_ui.edit_on_canvas = false;
+            self.layer_motion_ui.puppet_edit_on_canvas = false;
+            self.layer_motion_ui.selected_puppet_pin = None;
             self.expanded_motion_layers.clear();
             self.motion_key_selection = None;
             self.motion_key_anchor = None;
@@ -1339,6 +1356,7 @@ impl TimelineUi {
             self.layer_motion_gizmo_drag = None;
             self.layer_motion_banner_rect = None;
         }
+        self.sanitize_puppet_state(doc, active_layer, cur_frame);
         if self.anim_fx_pin_stroke.as_ref().is_some_and(|s| s.doc_id != doc.id.0) {
             self.anim_fx_pin_stroke = None;
             self.anim_fx_ui.pin_brush_active = false;
@@ -1354,6 +1372,40 @@ impl TimelineUi {
             }
         }
         self.sanitize_motion_row_state(doc);
+    }
+
+    fn sanitize_puppet_state(&mut self, doc: &Document, active_layer: Option<LayerId>, cur_frame: usize) {
+        if self.puppet_live_preview.as_ref().is_some_and(|p| {
+            p.doc_id != doc.id.0 || doc.layer(LayerId(p.layer_id)).is_none() || cur_frame != p.frame
+        }) {
+            self.puppet_live_preview = None;
+        }
+        if self.puppet_pin_drag.as_ref().is_some_and(|d| {
+            d.doc_id != doc.id.0
+                || active_layer.is_none_or(|id| id.0 != d.layer_id)
+                || doc.layer(LayerId(d.layer_id)).is_none()
+                || cur_frame != d.frame
+        }) {
+            self.puppet_pin_drag = None;
+        }
+        let puppet_layer_ok = active_layer.is_some_and(|id| {
+            let locks = doc.effective_locks(id);
+            !locks.all && !locks.pixels && doc.layer(id).is_some_and(|l| l.surface().is_some())
+        });
+        if !puppet_layer_ok {
+            self.layer_motion_ui.puppet_edit_on_canvas = false;
+            self.puppet_pin_drag = None;
+            self.puppet_banner_rect = None;
+        }
+        if let Some(sel_pin) = self.layer_motion_ui.selected_puppet_pin {
+            let valid_pin = active_layer
+                .and_then(|id| doc.layer(id))
+                .and_then(|l| l.anim_puppet.as_deref())
+                .is_some_and(|rig| rig.pin(photocraft_doc::puppet::PuppetPinId(sel_pin)).is_some());
+            if !valid_pin {
+                self.layer_motion_ui.selected_puppet_pin = None;
+            }
+        }
     }
 
     /// Returns sanitized active-layer selected frames for canvas Move tool / transforms.
@@ -2248,10 +2300,17 @@ struct CameraModeFlags {
     set_stretch_factor: Option<f32>,
 }
 
+fn clear_puppet_canvas_edit(tl_ui: &mut TimelineUi) {
+    tl_ui.layer_motion_ui.puppet_edit_on_canvas = false;
+    tl_ui.puppet_pin_drag = None;
+    tl_ui.puppet_banner_rect = None;
+}
+
 fn clear_layer_motion_canvas_edit(tl_ui: &mut TimelineUi) {
     tl_ui.layer_motion_ui.edit_on_canvas = false;
     tl_ui.layer_motion_gizmo_drag = None;
     tl_ui.layer_motion_banner_rect = None;
+    clear_puppet_canvas_edit(tl_ui);
 }
 
 #[cfg(test)]
@@ -6505,6 +6564,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.anim_fx_gizmo_drag = None;
         app.ui.timeline.anim_fx_ui.pin_brush_active = false;
         app.ui.timeline.layer_motion_live_preview = None;
+        app.ui.timeline.puppet_live_preview = None;
         app.ui.timeline.layer_motion_ui.rest_pose = false;
         clear_layer_motion_canvas_edit(&mut app.ui.timeline);
         app.ui.timeline.motion_key_drag = None;
@@ -6601,6 +6661,7 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     app.ui.timeline.linked_wait_since = None;
     if app.ui.timeline.playing {
         app.ui.timeline.layer_motion_gizmo_drag = None;
+        app.ui.timeline.puppet_pin_drag = None;
         start_playback_audio_at_current(app, now);
     } else {
         app.audio_player.stop();
@@ -6631,6 +6692,7 @@ pub(crate) fn clear_camera_interaction_modes(tl_ui: &mut TimelineUi) {
     tl_ui.anim_fx_gizmo_drag = None;
     tl_ui.anim_fx_ui.pin_brush_active = false;
     tl_ui.layer_motion_live_preview = None;
+    tl_ui.puppet_live_preview = None;
     tl_ui.layer_motion_ui.rest_pose = false;
     clear_layer_motion_canvas_edit(tl_ui);
     tl_ui.motion_key_drag = None;
@@ -6711,6 +6773,10 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
             | "animation.motion.clearTrack"
     ) {
         app.ui.timeline.layer_motion_live_preview = None;
+        return;
+    }
+    if cmd.starts_with("animation.puppet.") {
+        app.ui.timeline.puppet_live_preview = None;
         return;
     }
     if matches!(cmd, "animation.camera.moveKeys" | "animation.camera.pasteKeys" | "animation.camera.duplicateKeys") {
@@ -7080,6 +7146,9 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
         || app.ui.timeline.layer_motion_ui.rest_pose
+        || app.ui.timeline.puppet_live_preview.is_some()
+        || app.ui.timeline.puppet_pin_drag.is_some()
+        || app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas
         || app.ui.timeline.motion_key_drag.is_some()
         || app.ui.timeline.motion_key_selection.is_some();
     !any_panel_vis
@@ -7110,6 +7179,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.anim_fx_gizmo_drag = None;
     tl_ui.anim_fx_ui.pin_brush_active = false;
     tl_ui.layer_motion_live_preview = None;
+    tl_ui.puppet_live_preview = None;
     tl_ui.layer_motion_ui.rest_pose = false;
     clear_layer_motion_canvas_edit(tl_ui);
     tl_ui.motion_key_drag = None;
@@ -7172,17 +7242,24 @@ fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
     } else if tl_ui.anim_fx_ui.pin_brush_active {
         tl_ui.anim_fx_ui.pin_brush_active = false;
         tl_ui.anim_fx_live_preview = None;
+    } else if let Some(drag) = tl_ui.puppet_pin_drag.take() {
+        tl_ui.puppet_live_preview = drag.pre_drag_preview;
     } else if let Some(drag) = tl_ui.layer_motion_gizmo_drag.take() {
         tl_ui.layer_motion_live_preview = drag.pre_drag_preview;
     } else if tl_ui.camera_graph.layer_graph.has_active_drag() {
         tl_ui.camera_graph.layer_graph.cancel_drag();
         tl_ui.layer_motion_live_preview = None;
+    } else if tl_ui.puppet_live_preview.is_some() {
+        tl_ui.puppet_live_preview = None;
     } else if tl_ui.layer_motion_live_preview.is_some() {
         tl_ui.layer_motion_live_preview = None;
     } else if tl_ui.post_fx_live_preview.is_some() {
         tl_ui.post_fx_live_preview = None;
     } else if tl_ui.particles_live_preview.is_some() {
         tl_ui.particles_live_preview = None;
+    } else if tl_ui.layer_motion_ui.puppet_edit_on_canvas {
+        tl_ui.layer_motion_ui.puppet_edit_on_canvas = false;
+        tl_ui.puppet_banner_rect = None;
     } else if tl_ui.layer_motion_ui.edit_on_canvas {
         tl_ui.layer_motion_ui.edit_on_canvas = false;
         tl_ui.layer_motion_banner_rect = None;
@@ -7230,6 +7307,9 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.layer_motion_gizmo_drag.is_some()
         || tl_ui.layer_motion_ui.edit_on_canvas
         || tl_ui.layer_motion_ui.rest_pose
+        || tl_ui.puppet_live_preview.is_some()
+        || tl_ui.puppet_pin_drag.is_some()
+        || tl_ui.layer_motion_ui.puppet_edit_on_canvas
         || tl_ui.motion_key_drag.is_some()
         || tl_ui.camera_edit_on_canvas;
     let has_popover = tl_ui.pending_audio_drop.is_some()
@@ -7908,6 +7988,13 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
     {
         app.ui.timeline.layer_motion_live_preview = None;
     }
+    if app.ui.timeline.puppet_live_preview.is_some()
+        && !crate::panel_docking::is_visible(app, "window.panel.layerMotion")
+        && !app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas
+        && app.ui.timeline.puppet_pin_drag.is_none()
+    {
+        app.ui.timeline.puppet_live_preview = None;
+    }
     if app.ui.timeline.playing && app.ui.timeline.layer_motion_ui.rest_pose {
         app.ui.timeline.layer_motion_ui.rest_pose = false;
     }
@@ -7977,6 +8064,9 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
+        || app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas
+        || app.ui.timeline.puppet_pin_drag.is_some()
+        || app.ui.timeline.puppet_live_preview.is_some()
         || app.ui.timeline.post_fx_live_preview.is_some()
         || app.ui.timeline.particles_live_preview.is_some()
     {

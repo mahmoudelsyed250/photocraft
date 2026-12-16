@@ -8,9 +8,13 @@ use std::hash::{Hash, Hasher};
 use egui::{CornerRadius, RichText, Sense, Stroke, vec2};
 use photocraft_doc::camera::{CameraInterp, MAX_DEPTH_Z};
 use photocraft_doc::motion::{
-    AnimChannelId, LayerMotion, MAX_MOTION_OFFSET_PX, MAX_MOTION_ROTATION_DEG, MAX_MOTION_SCALE, MIN_MOTION_SCALE, ScalarKey,
+    AnimChannelId, LayerMotion, MAX_MOTION_OFFSET_PX, MAX_MOTION_ROTATION_DEG, MAX_MOTION_SCALE, MIN_MOTION_SCALE, ScalarKey, ScalarTrack,
 };
-use photocraft_doc::{Layer, LayerId};
+use photocraft_doc::puppet::{
+    AnimPuppetDensity, AnimPuppetMode, LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH, MAX_PUPPET_EXPANSION_PX, MAX_PUPPET_ROTATION_DEG,
+    PuppetPinId, PuppetPinTrack,
+};
+use photocraft_doc::{Layer, LayerContent, LayerId};
 use photocraft_geom::Rect as DRect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +50,10 @@ pub struct LayerMotionUiState {
     pub rest_pose: bool,
     #[serde(default, skip)]
     pub edit_on_canvas: bool,
+    #[serde(default, skip)]
+    pub puppet_edit_on_canvas: bool,
+    #[serde(default, skip)]
+    pub selected_puppet_pin: Option<u32>,
 }
 
 impl Default for LayerMotionUiState {
@@ -55,7 +63,73 @@ impl Default for LayerMotionUiState {
             scale_linked: true,
             rest_pose: false,
             edit_on_canvas: false,
+            puppet_edit_on_canvas: false,
+            selected_puppet_pin: None,
         }
+    }
+}
+
+/// Live transient Animated Puppet Warp drag/unkeyed preview on a layer without creating Undo spam.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PuppetLivePreview {
+    pub doc_id: u64,
+    pub layer_id: u64,
+    pub frame: usize,
+    pub puppet: LayerPuppet,
+    pub dragging: bool,
+}
+
+impl PuppetLivePreview {
+    pub(crate) fn preview_hash(&self, revision: u64) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        revision.hash(&mut h);
+        self.doc_id.hash(&mut h);
+        self.layer_id.hash(&mut h);
+        self.frame.hash(&mut h);
+        self.puppet.hash_at(self.frame, &mut h);
+        h.finish()
+    }
+}
+
+/// Pure helper returning a sanitized [`PuppetLivePreview`] with updated `dx`, `dy`, and/or `rotate`
+/// key(s) on `pin_id` at `frame` while preserving any existing interpolation/breakdown flags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preview_puppet_with_pin_keys(
+    doc_id: u64,
+    layer_id: u64,
+    frame: usize,
+    base: &LayerPuppet,
+    pin_id: PuppetPinId,
+    dx: Option<f32>,
+    dy: Option<f32>,
+    rotate: Option<f32>,
+    dragging: bool,
+) -> PuppetLivePreview {
+    let mut puppet = base.clone();
+    let f = frame as u32;
+    if let Some(pin) = puppet.pin_mut(pin_id) {
+        let apply = |track: &mut ScalarTrack, val: f32, lo: f32, hi: f32| {
+            let existing = track.key_at(f).copied();
+            let (interp, breakdown) = existing.map_or((CameraInterp::Linear, false), |k| (k.interp, k.breakdown));
+            track.set_key(ScalarKey { frame: f, value: val, interp, breakdown }, 0.0, lo, hi);
+        };
+        if let Some(v) = dx {
+            apply(&mut pin.dx, v, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        if let Some(v) = dy {
+            apply(&mut pin.dy, v, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        if let Some(v) = rotate {
+            apply(&mut pin.rotate, v, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+        }
+    }
+    puppet.sanitize();
+    PuppetLivePreview {
+        doc_id,
+        layer_id,
+        frame,
+        puppet,
+        dragging,
     }
 }
 
@@ -119,6 +193,8 @@ struct ActiveLayerMotionSnap {
     id: LayerId,
     name: String,
     locked: bool,
+    is_surface_backed: bool,
+    is_raster: bool,
     z_depth: f32,
     rest_bounds: DRect,
     canvas_bounds: DRect,
@@ -129,6 +205,10 @@ struct ActiveLayerMotionSnap {
     has_active_self: bool,
     has_ancestor_motion: bool,
     has_active_warp_fx: bool,
+    has_puppet: bool,
+    has_active_puppet: bool,
+    committed_puppet: Option<LayerPuppet>,
+    effective_puppet: Option<LayerPuppet>,
     empty_video_frame: bool,
     holdable_prev_tail: Option<usize>,
     video_frame_at: usize,
@@ -136,7 +216,7 @@ struct ActiveLayerMotionSnap {
 
 impl ActiveLayerMotionSnap {
     fn can_rest_pose(&self) -> bool {
-        self.has_active_self || self.has_ancestor_motion || self.has_active_warp_fx
+        self.has_active_self || self.has_ancestor_motion || self.has_active_warp_fx || self.has_active_puppet
     }
 }
 
@@ -155,6 +235,9 @@ struct LayerMotionCollect {
     set_rest_pose: Option<bool>,
     set_edit_on_canvas: Option<bool>,
     set_live_preview: Option<Option<LayerMotionLivePreview>>,
+    set_puppet_edit_on_canvas: Option<bool>,
+    set_selected_puppet_pin: Option<Option<u32>>,
+    set_puppet_live_preview: Option<Option<PuppetLivePreview>>,
     open_graph: Option<(LayerId, Option<AnimChannelId>)>,
     key_all_requested: bool,
     committed_transform_values: Vec<(AnimChannelId, f32)>,
@@ -209,6 +292,8 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<LayerMotionSnapshot> {
         let layer = doc.layer(id)?;
         let locks = doc.effective_locks(id);
         let locked = locks.all || locks.pixels;
+        let is_surface_backed = layer.surface().is_some();
+        let is_raster = matches!(layer.content, LayerContent::Raster(_));
         let has_motion = layer.anim_motion.is_some();
         let committed = layer.anim_motion.as_deref().cloned().unwrap_or_default();
         let preview = app
@@ -218,6 +303,16 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<LayerMotionSnapshot> {
             .as_ref()
             .filter(|p| p.doc_id == doc.id.0 && p.layer_id == id.0 && p.frame == frame);
         let effective = preview.map_or_else(|| committed.clone(), |p| p.motion.clone());
+        let committed_puppet = layer.anim_puppet.as_deref().filter(|p| !p.is_empty()).cloned();
+        let has_puppet = committed_puppet.is_some();
+        let has_active_puppet = layer.has_active_anim_puppet();
+        let puppet_preview = app
+            .ui
+            .timeline
+            .puppet_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc.id.0 && p.layer_id == id.0 && p.frame == frame);
+        let effective_puppet = puppet_preview.map(|p| p.puppet.clone()).or_else(|| committed_puppet.clone());
         let rest_bounds = photocraft_compose::layer_bounds(layer, canvas_bounds);
         let default_pivot = photocraft_compose::default_layer_pivot(layer, canvas_bounds);
         let has_active_self = layer.has_active_anim_motion();
@@ -228,6 +323,8 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<LayerMotionSnapshot> {
             id,
             name: layer.name.clone(),
             locked,
+            is_surface_backed,
+            is_raster,
             z_depth: layer.z_depth,
             rest_bounds,
             canvas_bounds,
@@ -238,6 +335,10 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<LayerMotionSnapshot> {
             has_active_self,
             has_ancestor_motion,
             has_active_warp_fx,
+            has_puppet,
+            has_active_puppet,
+            committed_puppet,
+            effective_puppet,
             empty_video_frame,
             holdable_prev_tail,
             video_frame_at,
@@ -1594,10 +1695,857 @@ fn render_keyed_fx_section(
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PuppetPinCh {
+    Dx,
+    Dy,
+    Rotate,
+}
+
+impl PuppetPinCh {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Dx => "dx",
+            Self::Dy => "dy",
+            Self::Rotate => "rotate",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dx => "dX",
+            Self::Dy => "dY",
+            Self::Rotate => "Rotate",
+        }
+    }
+
+    fn track(self, pin: &PuppetPinTrack) -> &ScalarTrack {
+        match self {
+            Self::Dx => &pin.dx,
+            Self::Dy => &pin.dy,
+            Self::Rotate => &pin.rotate,
+        }
+    }
+
+    fn bounds(self) -> (f32, f32) {
+        match self {
+            Self::Dx | Self::Dy => (-MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
+            Self::Rotate => (-MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG),
+        }
+    }
+}
+
+fn puppet_track_key_state(track: &ScalarTrack, frame: u32) -> ChannelKeyState {
+    if track.key_at(frame).is_some() {
+        ChannelKeyState::Keyed
+    } else if !track.is_empty() {
+        ChannelKeyState::InBetween
+    } else {
+        ChannelKeyState::Static
+    }
+}
+
+fn preview_puppet_pin_ch(
+    snap: &LayerMotionSnapshot,
+    layer_id: LayerId,
+    base: &LayerPuppet,
+    pin_id: PuppetPinId,
+    ch: PuppetPinCh,
+    val: f32,
+    dragging: bool,
+) -> PuppetLivePreview {
+    let (dx, dy, rotate) = match ch {
+        PuppetPinCh::Dx => (Some(val), None, None),
+        PuppetPinCh::Dy => (None, Some(val), None),
+        PuppetPinCh::Rotate => (None, None, Some(val)),
+    };
+    preview_puppet_with_pin_keys(snap.doc_id, layer_id.0, snap.frame, base, pin_id, dx, dy, rotate, dragging)
+}
+
+fn puppet_key_pins_payload(layer_id: LayerId, frame: usize, puppet: &LayerPuppet) -> Value {
+    let f = frame as f64;
+    let pins: Vec<Value> = puppet
+        .pins
+        .iter()
+        .map(|pin| {
+            let dx = pin.dx.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            let dy = pin.dy.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            let mut obj = serde_json::Map::new();
+            obj.insert("pinId".to_owned(), json!(pin.id.0));
+            obj.insert("dx".to_owned(), json!(dx));
+            obj.insert("dy".to_owned(), json!(dy));
+            if pin.fixed_rotate {
+                let rot = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+                obj.insert("rotate".to_owned(), json!(rot));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({
+        "layer": layer_id.0,
+        "frame": frame as u32,
+        "pins": pins,
+    })
+}
+
+fn render_puppet_action_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    let cur = snap.frame as u32;
+    let keys = layer.committed_puppet.as_ref().map_or_else(Vec::new, LayerPuppet::all_key_frames);
+    let prev_key = keys.iter().copied().rfind(|&f| f < cur);
+    let next_key = keys.iter().copied().find(|&f| f > cur);
+    let rig_enabled = layer.committed_puppet.as_ref().is_none_or(|p| p.enabled);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        let edit_enabled = !layer.locked && !snap.camera_view_active && (rig_enabled || state.puppet_edit_on_canvas);
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Edit Pins"),
+            state.puppet_edit_on_canvas,
+            false,
+            edit_enabled,
+            tl!("Place, move, and rotate puppet pins directly on the canvas (Esc to exit)"),
+        )
+        .clicked()
+        {
+            out.set_puppet_edit_on_canvas = Some(!state.puppet_edit_on_canvas);
+        }
+
+        if let Some(committed) = layer.committed_puppet.as_ref() {
+            let mut enabled = committed.enabled;
+            if ui
+                .add_enabled_ui(!layer.locked, |ui| crate::widgets::checkbox(ui, &mut enabled, tl!("Enabled")))
+                .inner
+                .changed()
+            {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.setSettings",
+                    json!({ "layer": layer.id.0, "enabled": enabled }),
+                ));
+            }
+        }
+
+        let prev_btn = ui
+            .add_enabled_ui(snap.has_timeline && prev_key.is_some(), |ui| {
+                crate::icons::button_with_icon_size(ui, "chevron-left", 20.0, 12.0, false, tl!("Previous Puppet Key"))
+            })
+            .inner
+            .on_hover_text(tl!("Previous puppet keyframe"));
+        if prev_btn.clicked()
+            && let Some(pf) = prev_key
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push(("timeline.setFrame", json!({ "frame": pf })));
+        }
+
+        let next_btn = ui
+            .add_enabled_ui(snap.has_timeline && next_key.is_some(), |ui| {
+                crate::icons::button_with_icon_size(ui, "chevron-right", 20.0, 12.0, false, tl!("Next Puppet Key"))
+            })
+            .inner
+            .on_hover_text(tl!("Next puppet keyframe"));
+        if next_btn.clicked()
+            && let Some(nf) = next_key
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push(("timeline.setFrame", json!({ "frame": nf })));
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Key Pins"),
+            false,
+            false,
+            layer.has_puppet && !layer.locked,
+            tl!("Key every puppet pin at the current frame"),
+        )
+        .clicked()
+            && let Some(eff) = layer.effective_puppet.as_ref()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push(("animation.puppet.setKey", puppet_key_pins_payload(layer.id, snap.frame, eff)));
+        }
+
+        let clear_btn = ui
+            .add_enabled_ui(layer.has_puppet && !layer.locked, |ui| {
+                crate::icons::button_with_icon_size(ui, "trash", 20.0, 12.0, false, tl!("Clear Puppet"))
+            })
+            .inner
+            .on_hover_text(tl!("Clear Puppet Warp rig and all pins"));
+        if clear_btn.clicked() {
+            out.set_puppet_live_preview = Some(None);
+            out.set_selected_puppet_pin = Some(None);
+            out.commands.push((
+                "animation.puppet.clear",
+                json!({ "layer": layer.id.0, "scope": "all" }),
+            ));
+        }
+    });
+}
+
+fn render_puppet_rig_settings(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    eff: &LayerPuppet,
+    out: &mut LayerMotionCollect,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        ui.label(RichText::new(tl!("Mode")).size(10.5).color(t.text_dim));
+        for (mode, label) in [
+            (AnimPuppetMode::Rigid, "Rigid"),
+            (AnimPuppetMode::Normal, "Normal"),
+            (AnimPuppetMode::Distort, "Distort"),
+        ] {
+            if compact_pill_button(ui, t, tl!(label), eff.mode == mode, false, !layer.locked, tl!("Puppet warp stiffness mode")).clicked()
+                && eff.mode != mode
+            {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.setSettings",
+                    json!({ "layer": layer.id.0, "mode": mode.id() }),
+                ));
+            }
+        }
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        ui.label(RichText::new(tl!("Mesh")).size(10.5).color(t.text_dim));
+        for (density, label) in [
+            (AnimPuppetDensity::Fewer, "Fewer"),
+            (AnimPuppetDensity::Normal, "Normal"),
+            (AnimPuppetDensity::More, "More"),
+        ] {
+            if compact_pill_button(ui, t, tl!(label), eff.density == density, false, !layer.locked, tl!("Puppet triangle mesh density")).clicked()
+                && eff.density != density
+            {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.setSettings",
+                    json!({ "layer": layer.id.0, "density": density.id() }),
+                ));
+            }
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!("Expand")).size(11.0).color(t.text_dim)),
+        );
+        let field_w = (ui.available_width() - 72.0).clamp(58.0, 96.0);
+        let id = egui::Id::unique(("layer-motion-puppet-expand", snap.doc_id, layer.id.0, snap.frame));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: eff.expansion,
+                other_stored: 0.0,
+                speed: 0.5,
+                range: -MAX_PUPPET_EXPANSION_PX..=MAX_PUPPET_EXPANSION_PX,
+                decimals: 1,
+                suffix: " px",
+                width: field_w,
+                state: ChannelKeyState::Static,
+                enabled: !layer.locked,
+            },
+        );
+        if res.dragging {
+            let mut next = eff.clone();
+            next.expansion = res.value.clamp(-MAX_PUPPET_EXPANSION_PX, MAX_PUPPET_EXPANSION_PX);
+            next.sanitize();
+            out.set_puppet_live_preview = Some(Some(PuppetLivePreview {
+                doc_id: snap.doc_id,
+                layer_id: layer.id.0,
+                frame: snap.frame,
+                puppet: next,
+                dragging: true,
+            }));
+        } else if res.cancelled {
+            out.set_puppet_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            let clamped = v.clamp(-MAX_PUPPET_EXPANSION_PX, MAX_PUPPET_EXPANSION_PX);
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setSettings",
+                json!({ "layer": layer.id.0, "expansion": clamped }),
+            ));
+        }
+    });
+}
+
+fn render_puppet_pin_selector(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    layer: &ActiveLayerMotionSnap,
+    eff: &LayerPuppet,
+    selected_id: PuppetPinId,
+    out: &mut LayerMotionCollect,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
+        crate::icons::paint(ui, icon_r, "pin", 11.0, t.text_dim);
+        for pin in &eff.pins {
+            let label = sanitize_ascii_truncated(&pin.name, 10);
+            let active = pin.id == selected_id;
+            if compact_pill_button(ui, t, &label, active, false, true, tl!("Select puppet pin")).clicked() && !active {
+                out.set_selected_puppet_pin = Some(Some(pin.id.0));
+            }
+        }
+        let rm_btn = ui
+            .add_enabled_ui(!layer.locked, |ui| {
+                crate::icons::button_with_icon_size(ui, "trash", 20.0, 12.0, false, tl!("Remove Puppet Pin"))
+            })
+            .inner
+            .on_hover_text(tl!("Remove selected puppet pin"));
+        if rm_btn.clicked() {
+            out.set_puppet_live_preview = Some(None);
+            out.set_selected_puppet_pin = Some(None);
+            out.commands.push((
+                "animation.puppet.removePin",
+                json!({ "layer": layer.id.0, "pinId": selected_id.0 }),
+            ));
+        }
+    });
+}
+
+struct PuppetChMenuSpec<'a> {
+    ch: PuppetPinCh,
+    pin_id: PuppetPinId,
+    eff_puppet: &'a LayerPuppet,
+    committed_track: Option<&'a ScalarTrack>,
+    effective_val: f32,
+    auto_key: bool,
+}
+
+fn render_puppet_channel_context_menu(
+    resp: &egui::Response,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    spec: &PuppetChMenuSpec<'_>,
+    out: &mut LayerMotionCollect,
+) {
+    let frame = snap.frame as u32;
+    let existing = spec.committed_track.and_then(|tr| tr.key_at(frame)).copied();
+    let can_edit = !layer.locked;
+
+    resp.context_menu(|ui| {
+        if ui.add_enabled(can_edit, egui::Button::new(tl!("Set Key"))).clicked() {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setKey",
+                json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, spec.ch.id(): spec.effective_val }),
+            ));
+            ui.close();
+        }
+        if let Some(key) = existing {
+            if ui.add_enabled(can_edit, egui::Button::new(tl!("Delete Key"))).clicked() {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.deleteKey",
+                    json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, "channel": spec.ch.id() }),
+                ));
+                ui.close();
+            }
+            ui.add_enabled_ui(can_edit, |ui| {
+                ui.menu_button(tl!("Interpolation"), |ui| {
+                    for &(mode, label, mode_id) in &INTERP_CHOICES {
+                        if ui.selectable_label(key.interp == mode, tl!(label)).clicked() {
+                            out.set_puppet_live_preview = Some(None);
+                            out.commands.push((
+                                "animation.puppet.setInterp",
+                                json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, "channel": spec.ch.id(), "interp": mode_id }),
+                            ));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            let bd_label = if key.breakdown { tl!("Unmark Breakdown") } else { tl!("Toggle Breakdown") };
+            if ui.add_enabled(can_edit, egui::Button::new(bd_label)).clicked() {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.setInterp",
+                    json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, "channel": spec.ch.id(), "breakdown": !key.breakdown }),
+                ));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(can_edit, egui::Button::new(tl!("Reset to 0"))).clicked() {
+            if spec.auto_key || existing.is_some() {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.setKey",
+                    json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, spec.ch.id(): 0.0 }),
+                ));
+            } else {
+                out.set_puppet_live_preview = Some(Some(preview_puppet_pin_ch(
+                    snap,
+                    layer.id,
+                    spec.eff_puppet,
+                    spec.pin_id,
+                    spec.ch,
+                    0.0,
+                    false,
+                )));
+            }
+            ui.close();
+        }
+    });
+}
+
+struct PuppetDiamondSpec {
+    pin_id: PuppetPinId,
+    ch: PuppetPinCh,
+    key_state: ChannelKeyState,
+    effective_val: f32,
+    just_committed: bool,
+    auto_key: bool,
+}
+
+fn render_puppet_diamond_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    spec: PuppetDiamondSpec,
+    out: &mut LayerMotionCollect,
+) {
+    let color = match spec.key_state {
+        ChannelKeyState::Keyed => t.warning,
+        ChannelKeyState::InBetween => t.accent,
+        ChannelKeyState::Static => t.text_faint,
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    if resp.hovered() && !layer.locked {
+        ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), t.hover);
+    }
+    crate::icons::paint(ui, rect, "diamond", 11.0, if layer.locked { t.text_faint } else { color });
+    let tip = if spec.key_state == ChannelKeyState::Keyed {
+        tl!("Delete puppet keyframe at current frame")
+    } else {
+        tl!("Set puppet keyframe at current frame")
+    };
+    let resp = resp.on_hover_text(tip);
+    let label = format!("Toggle puppet key {}", spec.ch.label());
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, !layer.locked, label.clone()));
+    if layer.locked || !resp.clicked() {
+        return;
+    }
+    let frame = snap.frame as u32;
+    if spec.just_committed {
+        if !spec.auto_key && spec.key_state != ChannelKeyState::Keyed {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setKey",
+                json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, spec.ch.id(): spec.effective_val }),
+            ));
+        }
+        return;
+    }
+    out.set_puppet_live_preview = Some(None);
+    if spec.key_state == ChannelKeyState::Keyed {
+        out.commands.push((
+            "animation.puppet.deleteKey",
+            json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, "channel": spec.ch.id() }),
+        ));
+    } else {
+        out.commands.push((
+            "animation.puppet.setKey",
+            json!({ "layer": layer.id.0, "frame": frame, "pinId": spec.pin_id.0, spec.ch.id(): spec.effective_val }),
+        ));
+    }
+}
+
+struct PuppetChRowCfg<'a> {
+    ch: PuppetPinCh,
+    speed: f32,
+    suffix: &'a str,
+    pin_id: PuppetPinId,
+    eff_puppet: &'a LayerPuppet,
+    committed_track: Option<&'a ScalarTrack>,
+    stored: f32,
+}
+
+fn render_puppet_channel_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    cfg: PuppetChRowCfg<'_>,
+    out: &mut LayerMotionCollect,
+) {
+    let frame = snap.frame as u32;
+    let key_state = cfg.committed_track.map_or(ChannelKeyState::Static, |tr| puppet_track_key_state(tr, frame));
+    let (lo, hi) = cfg.ch.bounds();
+    let field_w = (ui.available_width() - 98.0).clamp(58.0, 96.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!(cfg.ch.label())).size(11.0).color(t.text_dim)),
+        );
+        let id = egui::Id::unique(("layer-motion-puppet-ch", snap.doc_id, layer.id.0, snap.frame, cfg.pin_id.0, cfg.ch.id()));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: cfg.stored,
+                other_stored: 0.0,
+                speed: cfg.speed,
+                range: lo..=hi,
+                decimals: 1,
+                suffix: cfg.suffix,
+                width: field_w,
+                state: key_state,
+                enabled: !layer.locked,
+            },
+        );
+        if res.dragging {
+            let v = res.value.clamp(lo, hi);
+            out.set_puppet_live_preview = Some(Some(preview_puppet_pin_ch(snap, layer.id, cfg.eff_puppet, cfg.pin_id, cfg.ch, v, true)));
+        } else if res.cancelled {
+            out.set_puppet_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            let clamped = v.clamp(lo, hi);
+            if state.auto_key || key_state == ChannelKeyState::Keyed {
+                out.set_puppet_live_preview = Some(None);
+                out.commands.push((
+                    "animation.puppet.setKey",
+                    json!({ "layer": layer.id.0, "frame": frame, "pinId": cfg.pin_id.0, cfg.ch.id(): clamped }),
+                ));
+            } else {
+                out.set_puppet_live_preview = Some(Some(preview_puppet_pin_ch(snap, layer.id, cfg.eff_puppet, cfg.pin_id, cfg.ch, clamped, false)));
+            }
+        }
+        let effective_val = res.committed.map_or(cfg.stored, |v| v.clamp(lo, hi));
+        render_puppet_channel_context_menu(
+            &res.response,
+            snap,
+            layer,
+            &PuppetChMenuSpec {
+                ch: cfg.ch,
+                pin_id: cfg.pin_id,
+                eff_puppet: cfg.eff_puppet,
+                committed_track: cfg.committed_track,
+                effective_val,
+                auto_key: state.auto_key,
+            },
+            out,
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            render_puppet_diamond_button(
+                ui,
+                t,
+                snap,
+                layer,
+                PuppetDiamondSpec {
+                    pin_id: cfg.pin_id,
+                    ch: cfg.ch,
+                    key_state,
+                    effective_val,
+                    just_committed: res.committed.is_some(),
+                    auto_key: state.auto_key,
+                },
+                out,
+            );
+        });
+    });
+}
+
+fn render_puppet_pin_inspector(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    selected_id: PuppetPinId,
+    out: &mut LayerMotionCollect,
+) {
+    let Some(eff) = layer.effective_puppet.as_ref() else {
+        return;
+    };
+    let Some(pin) = eff.pin(selected_id) else {
+        return;
+    };
+    let committed_pin = layer.committed_puppet.as_ref().and_then(|p| p.pin(pin.id));
+    let f = snap.frame as f64;
+    let dx = pin.dx.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+    let dy = pin.dy.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+    let rot = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+
+    render_puppet_channel_row(
+        ui,
+        t,
+        snap,
+        layer,
+        state,
+        PuppetChRowCfg {
+            ch: PuppetPinCh::Dx,
+            speed: 1.0,
+            suffix: " px",
+            pin_id: pin.id,
+            eff_puppet: eff,
+            committed_track: committed_pin.map(|p| PuppetPinCh::Dx.track(p)),
+            stored: dx,
+        },
+        out,
+    );
+    render_puppet_channel_row(
+        ui,
+        t,
+        snap,
+        layer,
+        state,
+        PuppetChRowCfg {
+            ch: PuppetPinCh::Dy,
+            speed: 1.0,
+            suffix: " px",
+            pin_id: pin.id,
+            eff_puppet: eff,
+            committed_track: committed_pin.map(|p| PuppetPinCh::Dy.track(p)),
+            stored: dy,
+        },
+        out,
+    );
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
+        crate::icons::paint(ui, icon_r, "rotate-cw", 11.0, t.text_dim);
+        let mut fixed_rot = pin.fixed_rotate;
+        if ui
+            .add_enabled_ui(!layer.locked, |ui| crate::widgets::checkbox(ui, &mut fixed_rot, tl!("Fixed Rotate")))
+            .inner
+            .changed()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "fixedRotate": fixed_rot }),
+            ));
+        }
+    });
+
+    if pin.fixed_rotate {
+        render_puppet_channel_row(
+            ui,
+            t,
+            snap,
+            layer,
+            state,
+            PuppetChRowCfg {
+                ch: PuppetPinCh::Rotate,
+                speed: 0.5,
+                suffix: " deg",
+                pin_id: pin.id,
+                eff_puppet: eff,
+                committed_track: committed_pin.map(|p| PuppetPinCh::Rotate.track(p)),
+                stored: rot,
+            },
+            out,
+        );
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!("Depth")).size(11.0).color(t.text_dim)),
+        );
+        let dec_btn = ui
+            .add_enabled_ui(!layer.locked && pin.depth > -MAX_PUPPET_DEPTH, |ui| {
+                crate::icons::button_with_icon_size(ui, "minus", 20.0, 11.0, false, tl!("Decrease Puppet Pin Depth"))
+            })
+            .inner
+            .on_hover_text(tl!("Send pin mesh behind (-1 depth)"));
+        if dec_btn.clicked() {
+            let next_depth = pin.depth.saturating_sub(1).clamp(-MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH);
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "depth": next_depth }),
+            ));
+        }
+        ui.label(RichText::new(format!("{}", pin.depth)).size(11.0).monospace().color(t.text));
+        let inc_btn = ui
+            .add_enabled_ui(!layer.locked && pin.depth < MAX_PUPPET_DEPTH, |ui| {
+                crate::icons::button_with_icon_size(ui, "plus", 20.0, 11.0, false, tl!("Increase Puppet Pin Depth"))
+            })
+            .inner
+            .on_hover_text(tl!("Bring pin mesh forward (+1 depth)"));
+        if inc_btn.clicked() {
+            let next_depth = pin.depth.saturating_add(1).clamp(-MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH);
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "depth": next_depth }),
+            ));
+        }
+        let has_keys = layer.committed_puppet.as_ref().is_some_and(LayerPuppet::has_any_keys);
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Reset Keys"),
+            false,
+            false,
+            !layer.locked && has_keys,
+            tl!("Clear all puppet animation keys while keeping rest pins"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.clear",
+                json!({ "layer": layer.id.0, "scope": "keys" }),
+            ));
+        }
+    });
+}
+
+fn render_puppet_bake_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    out: &mut LayerMotionCollect,
+) {
+    if !layer.is_raster {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        let can_bake = !layer.locked && layer.has_active_puppet;
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Bake Frame"),
+            false,
+            false,
+            can_bake,
+            tl!("Bake current frame's Puppet Warp into layer pixels"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.bake",
+                json!({ "layer": layer.id.0, "allFrames": false }),
+            ));
+        }
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Bake All"),
+            false,
+            false,
+            can_bake && snap.has_timeline,
+            tl!("Bake Puppet Warp across all timeline frames (deduplicating holds)"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.bake",
+                json!({ "layer": layer.id.0, "allFrames": true }),
+            ));
+        }
+    });
+}
+
+fn render_puppet_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    let pin_count = layer.effective_puppet.as_ref().map_or(0, |p| p.pins.len());
+    let title = if pin_count > 0 {
+        format!("{} ({pin_count})", tl!("Puppet Warp"))
+    } else {
+        tl!("Puppet Warp").to_owned()
+    };
+    egui::CollapsingHeader::new(RichText::new(title).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique("layer-motion-puppet-section"))
+        .default_open(layer.has_puppet || state.puppet_edit_on_canvas)
+        .show(ui, |ui| {
+            if !layer.is_surface_backed {
+                ui.label(RichText::new(tl!("Puppet Warp requires a raster/image layer.")).size(10.5).color(t.text_dim));
+                return;
+            }
+            render_puppet_action_row(ui, t, snap, layer, state, out);
+            let Some(eff) = layer.effective_puppet.as_ref().filter(|p| !p.pins.is_empty()) else {
+                return;
+            };
+            ui.add_space(2.0);
+            render_puppet_rig_settings(ui, t, snap, layer, eff, out);
+            ui.add_space(2.0);
+            let selected_pin = state
+                .selected_puppet_pin
+                .and_then(|raw| eff.pin(PuppetPinId(raw)))
+                .or_else(|| eff.pins.first());
+            if let Some(pin) = selected_pin {
+                let pin_id = pin.id;
+                render_puppet_pin_selector(ui, t, layer, eff, pin_id, out);
+                render_puppet_pin_inspector(ui, t, snap, layer, state, pin_id, out);
+            }
+            ui.add_space(2.0);
+            render_puppet_bake_row(ui, t, snap, layer, out);
+        });
+}
+
+pub(crate) fn set_puppet_edit_on_canvas(app: &mut PhotocraftApp, enabled: bool) {
+    if enabled {
+        let tl = &mut app.ui.timeline;
+        tl.layer_motion_ui.puppet_edit_on_canvas = true;
+        tl.layer_motion_ui.edit_on_canvas = false;
+        tl.layer_motion_gizmo_drag = None;
+        tl.layer_motion_banner_rect = None;
+        tl.layer_motion_ui.rest_pose = false;
+        tl.camera_edit_on_canvas = false;
+        tl.camera_drag = None;
+        tl.camera_drag_to_frame = false;
+        tl.camera_frame_box_drag = None;
+        tl.anim_fx_ui.pin_brush_active = false;
+        tl.anim_fx_pin_stroke = None;
+        tl.anim_fx_gizmo_drag = None;
+        tl.onion.shift_trace_editing = false;
+    } else {
+        app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas = false;
+        app.ui.timeline.puppet_pin_drag = None;
+        app.ui.timeline.puppet_banner_rect = None;
+    }
+}
+
 pub(crate) fn set_edit_on_canvas(app: &mut PhotocraftApp, enabled: bool) {
     if enabled {
         let tl = &mut app.ui.timeline;
         tl.layer_motion_ui.edit_on_canvas = true;
+        tl.layer_motion_ui.puppet_edit_on_canvas = false;
+        tl.puppet_pin_drag = None;
+        tl.puppet_banner_rect = None;
         tl.layer_motion_ui.rest_pose = false;
         tl.camera_edit_on_canvas = false;
         tl.camera_drag = None;
@@ -1620,6 +2568,9 @@ pub(crate) fn set_rest_pose(app: &mut PhotocraftApp, enabled: bool) {
         app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
         app.ui.timeline.layer_motion_gizmo_drag = None;
         app.ui.timeline.layer_motion_banner_rect = None;
+        app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas = false;
+        app.ui.timeline.puppet_pin_drag = None;
+        app.ui.timeline.puppet_banner_rect = None;
     }
 }
 
@@ -1629,12 +2580,16 @@ fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionC
         || out.set_edit_on_canvas.is_some()
         || out.set_rest_pose.is_some()
         || out.set_live_preview.is_some()
+        || out.set_puppet_edit_on_canvas.is_some()
+        || out.set_selected_puppet_pin.is_some()
+        || out.set_puppet_live_preview.is_some()
         || out.open_graph.is_some()
         || !out.commands.is_empty();
     if let Some(v) = out.set_auto_key {
         app.ui.timeline.layer_motion_ui.auto_key = v;
         if v {
             app.ui.timeline.layer_motion_live_preview = None;
+            app.ui.timeline.puppet_live_preview = None;
         }
     }
     if let Some(v) = out.set_scale_linked {
@@ -1646,8 +2601,21 @@ fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionC
     if let Some(v) = out.set_rest_pose {
         set_rest_pose(app, v);
     }
+    if let Some(v) = out.set_puppet_edit_on_canvas {
+        set_puppet_edit_on_canvas(app, v);
+    }
+    if let Some(pin) = out.set_selected_puppet_pin {
+        app.ui.timeline.layer_motion_ui.selected_puppet_pin = pin;
+    }
     if let Some(preview) = out.set_live_preview {
         app.ui.timeline.layer_motion_live_preview = preview;
+    }
+    let has_puppet_cmd = out.commands.iter().any(|(cmd, _)| cmd.starts_with("animation.puppet."));
+    if has_puppet_cmd && out.set_puppet_live_preview.is_none() {
+        app.ui.timeline.puppet_live_preview = None;
+    }
+    if let Some(preview) = out.set_puppet_live_preview {
+        app.ui.timeline.puppet_live_preview = preview;
     }
     if let Some((lid, ch)) = out.open_graph {
         crate::panels::timeline_ui::focus_layer_graph(app, ctx, lid, ch);
@@ -1695,6 +2663,8 @@ pub(crate) fn layer_motion_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui
                 finalize_key_all_request(snap, layer, &mut out);
                 ui.separator();
                 render_pivot_section(ui, &t, snap, layer, &mut out);
+                ui.separator();
+                render_puppet_section(ui, &t, snap, layer, &ui_state, &mut out);
                 if layer.effective.has_fx_keys() {
                     ui.separator();
                     render_keyed_fx_section(ui, &t, snap, layer, &ui_state, &mut out);
@@ -1716,6 +2686,8 @@ mod tests {
         assert!(def.scale_linked);
         assert!(!def.rest_pose);
         assert!(!def.edit_on_canvas);
+        assert!(!def.puppet_edit_on_canvas);
+        assert_eq!(def.selected_puppet_pin, None);
 
         let from_empty: LayerMotionUiState = serde_json::from_str("{}").expect("empty JSON defaults");
         assert_eq!(from_empty, def);
@@ -1725,6 +2697,8 @@ mod tests {
             scale_linked: false,
             rest_pose: true,
             edit_on_canvas: true,
+            puppet_edit_on_canvas: true,
+            selected_puppet_pin: Some(3),
         };
         let encoded = serde_json::to_string(&modified).expect("serialize LayerMotionUiState");
         let decoded: LayerMotionUiState = serde_json::from_str(&encoded).expect("deserialize LayerMotionUiState");
@@ -1732,6 +2706,8 @@ mod tests {
         assert!(!decoded.scale_linked);
         assert!(!decoded.rest_pose, "transient rest_pose must not persist across serde round-trip");
         assert!(!decoded.edit_on_canvas, "transient edit_on_canvas must not persist across serde round-trip");
+        assert!(!decoded.puppet_edit_on_canvas, "transient puppet_edit_on_canvas must not persist across serde round-trip");
+        assert_eq!(decoded.selected_puppet_pin, None, "transient selected_puppet_pin must not persist across serde round-trip");
     }
 
     #[test]
@@ -2047,5 +3023,68 @@ mod tests {
         assert_eq!(v_held.cel_at(0), v_held.cel_at(19), "F20 must now hold F1's drawing");
         let snap_after_hold = build_snapshot(&app).expect("snap_after_hold");
         assert!(!snap_after_hold.active_layer.expect("layer").empty_video_frame, "F20 must no longer report empty after Hold");
+    }
+
+    #[test]
+    fn puppet_warp_section_renders_at_220px_and_commits_settings_keys_and_bake() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 96, "height": 64, "background": "transparent" })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 6, "fps": 12.0 })).expect("timeline");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+
+        // Paint a bar and attach an animated puppet rig (no anim_motion / no anim_fx).
+        app.run("select.rect", json!({ "x": 16, "y": 24, "width": 60, "height": 16 })).expect("select");
+        app.run("edit.fill", json!({ "color": "#ff0000" })).expect("fill");
+        app.run("select.deselect", json!({})).expect("deselect");
+        app.run("animation.puppet.addPin", json!({ "layer": lid.0, "x": 22.0, "y": 32.0, "name": "Root" })).expect("pin 1");
+        app.run("animation.puppet.addPin", json!({ "layer": lid.0, "x": 70.0, "y": 32.0, "name": "Tip", "fixedRotate": true }))
+            .expect("pin 2");
+
+        let snap = build_snapshot(&app).expect("snap");
+        let layer_snap = snap.active_layer.as_ref().expect("layer snap");
+        assert!(!layer_snap.has_active_self && !layer_snap.has_ancestor_motion && !layer_snap.has_active_warp_fx);
+        assert!(layer_snap.has_active_puppet, "active puppet rig must be detected");
+        assert!(layer_snap.can_rest_pose(), "can_rest_pose() must be true when only anim_puppet is active");
+
+        // Render layer_motion_panel_body at 220x640 via egui_kittest::Harness.
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 640.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    layer_motion_panel_body(app, ui);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+
+        assert!(h.query_by_label_contains("Puppet Warp").is_some(), "Puppet Warp header must render at 220px");
+        assert!(h.query_by_label("Edit Pins").is_some(), "Edit Pins pill must render at 220px");
+        assert!(h.query_by_label("Key Pins").is_some(), "Key Pins pill must render at 220px");
+        assert!(h.query_by_label("Rigid").is_some(), "Rigid mode chip must render at 220px");
+        assert!(h.query_by_label("Bake Frame").is_some(), "Bake Frame button must render at 220px");
+        assert!(h.query_by_label("Bake All").is_some(), "Bake All button must render at 220px");
+
+        // Verify settings, batch Key Pins, and Bake Frame / Bake All commit cleanly.
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        let mut out = LayerMotionCollect::default();
+        out.commands.push(("animation.puppet.setSettings", json!({ "layer": lid.0, "mode": "rigid" })));
+        let eff = build_snapshot(app).expect("snap").active_layer.expect("layer").effective_puppet.expect("eff");
+        out.commands.push(("animation.puppet.setKey", puppet_key_pins_payload(lid, 0, &eff)));
+        apply_collect(app, &ctx, out);
+
+        let rig = app.session.active().expect("doc").doc.layer(lid).expect("layer").anim_puppet.as_deref().expect("rig");
+        assert_eq!(rig.mode, AnimPuppetMode::Rigid);
+        assert!(rig.pin(PuppetPinId(1)).expect("p1").dx.key_at(0).is_some());
+        assert!(rig.pin(PuppetPinId(2)).expect("p2").rotate.key_at(0).is_some());
+
+        app.run("animation.puppet.bake", json!({ "layer": lid.0, "allFrames": false })).expect("bake frame");
+        assert!(app.session.active().expect("doc").doc.layer(lid).expect("layer").anim_puppet.is_none());
+        app.run("edit.undo", json!({})).expect("undo bake frame");
+        app.run("animation.puppet.bake", json!({ "layer": lid.0, "allFrames": true })).expect("bake all");
+        assert!(app.session.active().expect("doc").doc.layer(lid).expect("layer").video.is_some());
     }
 }

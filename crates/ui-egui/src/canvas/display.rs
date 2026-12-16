@@ -305,7 +305,9 @@ fn layer_or_ancestor_has_active_motion(doc: &Document, layer_id: photocraft_doc:
 }
 
 fn layer_or_ancestor_has_active_motion_or_warp(doc: &Document, layer_id: photocraft_doc::LayerId) -> bool {
-    layer_or_ancestor_has_active_motion(doc, layer_id) || doc.layer(layer_id).is_some_and(layer_has_active_warp_fx)
+    layer_or_ancestor_has_active_motion(doc, layer_id)
+        || doc.layer(layer_id).is_some_and(layer_has_active_warp_fx)
+        || doc.layer(layer_id).is_some_and(photocraft_doc::Layer::has_active_anim_puppet)
 }
 
 fn disable_motion_and_warp_for_rest_pose(doc: &mut Document, layer_id: photocraft_doc::LayerId) {
@@ -319,13 +321,16 @@ fn disable_motion_and_warp_for_rest_pose(doc: &mut Document, layer_id: photocraf
             }
         }
     }
-    if let Some(layer) = doc.layer_mut(layer_id)
-        && let Some(fx) = layer.anim_fx.as_deref_mut()
-    {
-        fx.wave.enabled = false;
-        fx.turbulence.enabled = false;
-        fx.line_boil.enabled = false;
-        fx.drift.enabled = false;
+    if let Some(layer) = doc.layer_mut(layer_id) {
+        if let Some(fx) = layer.anim_fx.as_deref_mut() {
+            fx.wave.enabled = false;
+            fx.turbulence.enabled = false;
+            fx.line_boil.enabled = false;
+            fx.drift.enabled = false;
+        }
+        if let Some(p) = layer.anim_puppet.as_deref_mut() {
+            p.enabled = false;
+        }
     }
 }
 
@@ -351,14 +356,22 @@ fn apply_timeline_live_previews(
         .as_ref()
         .filter(|p| p.doc_id == snapshot.id.0 && p.frame == cur_frame && snapshot.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
         .cloned();
+    let puppet_preview = app
+        .ui
+        .timeline
+        .puppet_live_preview
+        .as_ref()
+        .filter(|p| p.doc_id == snapshot.id.0 && p.frame == cur_frame && snapshot.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .cloned();
     let rest_target = active_layer.filter(|&aid| {
         app.ui.timeline.layer_motion_ui.rest_pose
             && app.session.active_index() == Some(idx)
             && motion_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
             && fx_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
+            && puppet_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
             && layer_or_ancestor_has_active_motion_or_warp(snapshot, aid)
     });
-    if fx_preview.is_none() && motion_preview.is_none() && rest_target.is_none() {
+    if fx_preview.is_none() && motion_preview.is_none() && puppet_preview.is_none() && rest_target.is_none() {
         return None;
     }
 
@@ -370,6 +383,10 @@ fn apply_timeline_live_previews(
     }
     if let Some(p) = &motion_preview {
         hash ^= p.preview_hash(revision).rotate_left(17);
+        tag |= REST_POSE_KEY_BIT;
+    }
+    if let Some(p) = &puppet_preview {
+        hash ^= p.preview_hash(revision).rotate_left(29);
         tag |= REST_POSE_KEY_BIT;
     }
     if let Some(aid) = rest_target {
@@ -404,6 +421,11 @@ fn apply_timeline_live_previews(
             && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
         {
             lm.anim_motion = Some(Box::new(preview.motion));
+        }
+        if let Some(preview) = puppet_preview
+            && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+        {
+            lm.anim_puppet = Some(Box::new(preview.puppet));
         }
         Some(doc)
     })?;

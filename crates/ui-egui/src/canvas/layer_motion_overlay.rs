@@ -101,6 +101,7 @@ pub(crate) fn layer_parent_world_affine(doc: &Document, layer_id: LayerId, frame
 fn layer_motion_mode_target(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
     let tl = &app.ui.timeline;
     if !tl.layer_motion_ui.edit_on_canvas
+        || tl.layer_motion_ui.puppet_edit_on_canvas
         || tl.layer_motion_ui.rest_pose
         || tl.camera_view_active
         || tl.camera_edit_on_canvas
