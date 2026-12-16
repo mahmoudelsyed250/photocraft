@@ -53,6 +53,7 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("multiplaneStage", "Stage & Lens", Group::Multiplane),
     ("multiplaneFocus", "Focus & Haze", Group::Multiplane),
     ("multiplaneOverhead", "Overhead Map", Group::Multiplane),
+    ("multiplaneParticles", "Particles", Group::Multiplane),
     ("animFxMotion", "Motion", Group::AnimFx),
     ("animFxLightRays", "Light Rays", Group::AnimFx),
     ("animFxWater", "Water", Group::AnimFx),
@@ -66,7 +67,7 @@ const PANELS: &[(&str, &str, Group)] = &[
 ];
 
 const CAMERA_SETTINGS_TABS: [&str; 4] = ["cameraTransform", "cameraFraming", "cameraShake", "cameraPostFx"];
-const MULTIPLANE_TABS: [&str; 3] = ["multiplaneStage", "multiplaneFocus", "multiplaneOverhead"];
+const MULTIPLANE_TABS: [&str; 4] = ["multiplaneStage", "multiplaneFocus", "multiplaneOverhead", "multiplaneParticles"];
 const ANIM_FX_TABS: [&str; 4] = ["animFxMotion", "animFxLightRays", "animFxWater", "animFxCelShading"];
 const ANIM_TOOLS_TABS: [&str; 4] = ["animColorSuite", "animMotionGuides", "animPoseBank", "animBlueprint"];
 
@@ -643,7 +644,7 @@ fn default_aux_float_size(panel: &str) -> Option<[f32; 2]> {
         "cameraQuick" => Some([760.0, 440.0]),
         "cameraPresets" => Some([320.0, 480.0]),
         "cameraMonitor" => Some([440.0, 310.0]),
-        "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => Some([360.0, 480.0]),
+        "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" | "multiplaneParticles" => Some([360.0, 480.0]),
         "animFxMotion" | "animFxLightRays" | "animFxWater" | "animFxCelShading" => Some([360.0, 480.0]),
         "animColorSuite" | "animMotionGuides" | "animPoseBank" | "animBlueprint" => Some([360.0, 460.0]),
         "layerMotion" => Some([300.0, 440.0]),
@@ -677,7 +678,7 @@ fn default_aux_float_rect(app: &PhotocraftApp, layout: &Layout<String>, panel: &
         "cameraQuick" => (area.left() + 24.0, area.top() + 44.0),
         "cameraPresets" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraMonitor" => (area.right() - w - 16.0, area.top() + 44.0),
-        "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" => (area.right() - w - 16.0, area.top() + 44.0),
+        "multiplaneStage" | "multiplaneFocus" | "multiplaneOverhead" | "multiplaneParticles" => (area.right() - w - 16.0, area.top() + 44.0),
         "animFxMotion" | "animFxLightRays" | "animFxWater" | "animFxCelShading" => (area.right() - w - 16.0, area.top() + 44.0),
         "layerMotion" => (area.right() - w - 16.0, area.top() + 44.0),
         "cameraTransform" | "cameraFraming" | "cameraShake" | "cameraPostFx" => (area.right() - w - 16.0, area.top() + 28.0),
@@ -954,6 +955,7 @@ fn panel_toggle_command(app: &mut PhotocraftApp, raw_panel: &str, params: &Value
                 | "multiplaneStage"
                 | "multiplaneFocus"
                 | "multiplaneOverhead"
+                | "multiplaneParticles"
                 | "animFxMotion"
                 | "animFxLightRays"
                 | "animFxWater"

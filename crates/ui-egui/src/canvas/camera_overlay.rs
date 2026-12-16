@@ -58,6 +58,13 @@ pub(crate) struct CameraPostFxLivePreview {
     pub post_fx: photocraft_doc::CameraPostFx,
 }
 
+/// Live transient Camera 2.5D Particles slider drag preview without Undo spam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraParticlesLivePreview {
+    pub camera_id: u64,
+    pub particles: photocraft_doc::CameraParticles,
+}
+
 /// Bucketed cache key `(camera_id, bucket_w, bucket_h)` for multi-viewport preview texture reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PreviewCacheKey {
@@ -773,6 +780,7 @@ fn build_preview_override_camera(
     let preset_preview = app.ui.timeline.camera_preset_preview.as_ref();
     let mp_live = app.ui.timeline.multiplane_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
     let pf_live = app.ui.timeline.post_fx_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
+    let pt_live = app.ui.timeline.particles_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
     let free_preview_base = app
         .ui
         .timeline
@@ -789,7 +797,12 @@ fn build_preview_override_camera(
         cam.eval_final_at(frame, fps)
     };
 
-    let needs_temp = preset_preview.is_some() || mp_live.is_some() || pf_live.is_some() || free_preview_base.is_some() || depth_override.is_some();
+    let needs_temp = preset_preview.is_some()
+        || mp_live.is_some()
+        || pf_live.is_some()
+        || pt_live.is_some()
+        || free_preview_base.is_some()
+        || depth_override.is_some();
     if !needs_temp {
         return (None, pose, cam.multiplane.eval_depth_at(frame));
     }
@@ -800,6 +813,9 @@ fn build_preview_override_camera(
     }
     if let Some(pf) = pf_live {
         temp.post_fx = pf.post_fx;
+    }
+    if let Some(pt) = pt_live {
+        temp.particles = pt.particles;
     }
     if let Some(preview) = preset_preview {
         temp.enabled = true;
@@ -896,6 +912,7 @@ pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
         || app.ui.timeline.multiplane_ui.overhead_drag_layer.is_some()
         || app.ui.timeline.multiplane_live_preview.is_some()
         || app.ui.timeline.post_fx_live_preview.is_some()
+        || app.ui.timeline.particles_live_preview.is_some()
         || app.ui.timeline.anim_fx_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging)
@@ -1013,6 +1030,7 @@ fn paint_live_camera_frame_preview(
         .as_ref()
         .is_some_and(|p| p.enable_multiplane || p.depth_pose.is_some());
     let pf_live = app.ui.timeline.post_fx_live_preview;
+    let pt_live = app.ui.timeline.particles_live_preview;
     let aperture = st_cam.aperture;
     let frame = st_cam.frame;
     let Some((cam_id, out_spec)) = app.session.documents().get(idx).and_then(|st| {
@@ -1025,7 +1043,8 @@ fn paint_live_camera_frame_preview(
             .or_else(|| active_camera_for_preview(&st.doc, frame))
             .or_else(|| has_preset_preview.then_some(&default_cam))?;
         let pf_live_active = pf_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.post_fx.is_active());
-        let needs_composed = preset_needs_composed || pf_live_active || camera_needs_composed_preview(&st.doc, cam);
+        let pt_live_active = pt_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.particles.is_active());
+        let needs_composed = preset_needs_composed || pf_live_active || pt_live_active || camera_needs_composed_preview(&st.doc, cam);
         if has_preset_preview && !needs_composed {
             return None;
         }
@@ -1338,7 +1357,13 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
         .post_fx_live_preview
         .as_ref()
         .is_some_and(|p| p.camera_id == inp.cam.id.0 && inp.cam.enabled && p.post_fx.is_active());
-    if preset_needs_composed || pf_live_active || camera_needs_composed_preview(inp.doc, inp.cam) {
+    let pt_live_active = app
+        .ui
+        .timeline
+        .particles_live_preview
+        .as_ref()
+        .is_some_and(|p| p.camera_id == inp.cam.id.0 && inp.cam.enabled && p.particles.is_active());
+    if preset_needs_composed || pf_live_active || pt_live_active || camera_needs_composed_preview(inp.doc, inp.cam) {
         let out_spec = inp.cam.output_size(inp.doc.size);
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (req_w, req_h) = preview_target_dims(out_spec, inp.monitor_rect, ppp, app.ui.timeline.playing);
@@ -1546,6 +1571,7 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.multiplane_live_preview = None;
         app.ui.timeline.post_fx_live_preview = None;
+        app.ui.timeline.particles_live_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.camera_pip_drag = None;
@@ -1785,5 +1811,61 @@ mod tests {
             .expect("active camera")
             .post_fx;
         assert_eq!(committed_pf, photocraft_doc::CameraPostFx::default());
+    }
+
+    #[test]
+    fn particles_live_preview_overrides_camera_triggers_interactive_drag_and_clears_on_escape() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 64, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", serde_json::json!({ "duration": 6, "fps": 24.0 })).unwrap();
+        app.run("animation.camera.enable", serde_json::json!({ "enabled": true })).unwrap();
+
+        let cam = {
+            let doc = &app.session.active().expect("active doc").doc;
+            active_camera_for_edit(doc).expect("active camera").clone()
+        };
+        assert_eq!(cam.particles, photocraft_doc::CameraParticles::default());
+        assert!(!is_preview_interactive_drag(&app));
+
+        let preview_pt = photocraft_doc::CameraParticles {
+            enabled: true,
+            kind: photocraft_doc::ParticleKind::Sakura,
+            count: 320,
+            size_px: 10.0,
+            opacity: 0.9,
+            ..photocraft_doc::CameraParticles::default()
+        };
+        app.ui.timeline.particles_live_preview = Some(CameraParticlesLivePreview {
+            camera_id: cam.id.0,
+            particles: preview_pt,
+        });
+
+        let (temp_cam, _, _) = build_preview_override_camera(&app, &cam, 0, 24.0);
+        let temp_cam = temp_cam.expect("particles_live_preview must build override CameraTrack");
+        assert_eq!(temp_cam.particles, preview_pt);
+        assert!(is_preview_interactive_drag(&app));
+
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        let handled = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        let _ = ctx.end_pass();
+
+        assert!(handled, "Escape must cancel active particles_live_preview");
+        assert!(app.ui.timeline.particles_live_preview.is_none());
+        assert!(!is_preview_interactive_drag(&app));
+
+        let committed_pt = active_camera_for_edit(&app.session.active().expect("active doc").doc)
+            .expect("active camera")
+            .particles;
+        assert_eq!(committed_pt, photocraft_doc::CameraParticles::default());
     }
 }

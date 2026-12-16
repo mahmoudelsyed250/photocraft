@@ -886,6 +886,9 @@ pub struct TimelineUi {
     /// Live transient Camera Post-FX slider drag preview (without Undo spam).
     #[serde(default, skip)]
     pub(crate) post_fx_live_preview: Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>,
+    /// Live transient Camera 2.5D Particles slider drag preview (without Undo spam).
+    #[serde(default, skip)]
+    pub(crate) particles_live_preview: Option<crate::canvas::camera_overlay::CameraParticlesLivePreview>,
     /// Live transient Anim FX Studio slider drag preview (without Undo spam).
     #[serde(default, skip)]
     pub(crate) anim_fx_live_preview: Option<crate::panels::anim_fx_studio::AnimFxLivePreview>,
@@ -1145,6 +1148,7 @@ impl Default for TimelineUi {
             camera_depth_free_preview: None,
             multiplane_live_preview: None,
             post_fx_live_preview: None,
+            particles_live_preview: None,
             anim_fx_live_preview: None,
             anim_fx_pin_stroke: None,
             anim_fx_gizmo_drag: None,
@@ -1265,6 +1269,7 @@ impl TimelineUi {
             self.selected_frames.clear();
             self.selection_anchor = None;
             self.post_fx_live_preview = None;
+            self.particles_live_preview = None;
             self.layer_motion_live_preview = None;
             self.layer_motion_gizmo_drag = None;
             self.layer_motion_banner_rect = None;
@@ -1305,6 +1310,14 @@ impl TimelineUi {
             !in_rig && !in_legacy
         }) {
             self.post_fx_live_preview = None;
+        }
+        if self.particles_live_preview.as_ref().is_some_and(|p| {
+            let cid = photocraft_doc::CameraId(p.camera_id);
+            let in_rig = doc.cameras.as_ref().is_some_and(|r| r.camera(cid).is_some());
+            let in_legacy = doc.timeline.as_ref().and_then(|t| t.camera.as_ref()).is_some_and(|c| c.id == cid);
+            !in_rig && !in_legacy
+        }) {
+            self.particles_live_preview = None;
         }
         let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
         if self.layer_motion_live_preview.as_ref().is_some_and(|p| {
@@ -2256,6 +2269,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_depth_free_preview = None;
             app.ui.timeline.multiplane_live_preview = None;
             app.ui.timeline.post_fx_live_preview = None;
+            app.ui.timeline.particles_live_preview = None;
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
             app.ui.timeline.camera_view_nav = crate::canvas::camera_overlay::CameraViewWorkspaceNav::default();
@@ -2277,6 +2291,7 @@ fn apply_camera_mode_flags(app: &mut PhotocraftApp, flags: CameraModeFlags) {
             app.ui.timeline.camera_depth_free_preview = None;
             app.ui.timeline.multiplane_live_preview = None;
             app.ui.timeline.post_fx_live_preview = None;
+            app.ui.timeline.particles_live_preview = None;
             app.ui.timeline.camera_drag_to_frame = false;
             app.ui.timeline.camera_frame_box_drag = None;
         }
@@ -6484,6 +6499,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.camera_depth_free_preview = None;
         app.ui.timeline.multiplane_live_preview = None;
         app.ui.timeline.post_fx_live_preview = None;
+        app.ui.timeline.particles_live_preview = None;
         app.ui.timeline.anim_fx_live_preview = None;
         app.ui.timeline.anim_fx_pin_stroke = None;
         app.ui.timeline.anim_fx_gizmo_drag = None;
@@ -6599,6 +6615,7 @@ fn clear_camera_only_modes(tl_ui: &mut TimelineUi) {
     tl_ui.camera_depth_free_preview = None;
     tl_ui.multiplane_live_preview = None;
     tl_ui.post_fx_live_preview = None;
+    tl_ui.particles_live_preview = None;
     tl_ui.multiplane_ui.overhead_drag_layer = None;
     tl_ui.multiplane_ui.overhead_drag_cam = None;
     tl_ui.camera_drag_to_frame = false;
@@ -6669,6 +6686,10 @@ pub(crate) fn select_audio_clips_from_reply(app: &mut PhotocraftApp, cmd: &str, 
     }
     if cmd == "animation.camera.setPostFx" {
         app.ui.timeline.post_fx_live_preview = None;
+        return;
+    }
+    if cmd == "animation.camera.setParticles" {
+        app.ui.timeline.particles_live_preview = None;
         return;
     }
     if matches!(
@@ -7054,6 +7075,7 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || app.ui.timeline.anim_fx_pin_stroke.is_some()
         || app.ui.timeline.anim_fx_gizmo_drag.is_some()
         || app.ui.timeline.post_fx_live_preview.is_some()
+        || app.ui.timeline.particles_live_preview.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
@@ -7082,6 +7104,7 @@ fn cancel_active_timeline_drag(tl_ui: &mut TimelineUi) {
     tl_ui.camera_depth_free_preview = None;
     tl_ui.multiplane_live_preview = None;
     tl_ui.post_fx_live_preview = None;
+    tl_ui.particles_live_preview = None;
     tl_ui.anim_fx_live_preview = None;
     tl_ui.anim_fx_pin_stroke = None;
     tl_ui.anim_fx_gizmo_drag = None;
@@ -7158,6 +7181,8 @@ fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
         tl_ui.layer_motion_live_preview = None;
     } else if tl_ui.post_fx_live_preview.is_some() {
         tl_ui.post_fx_live_preview = None;
+    } else if tl_ui.particles_live_preview.is_some() {
+        tl_ui.particles_live_preview = None;
     } else if tl_ui.layer_motion_ui.edit_on_canvas {
         tl_ui.layer_motion_ui.edit_on_canvas = false;
         tl_ui.layer_motion_banner_rect = None;
@@ -7200,6 +7225,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.anim_fx_gizmo_drag.is_some()
         || tl_ui.anim_fx_ui.pin_brush_active
         || tl_ui.post_fx_live_preview.is_some()
+        || tl_ui.particles_live_preview.is_some()
         || tl_ui.layer_motion_live_preview.is_some()
         || tl_ui.layer_motion_gizmo_drag.is_some()
         || tl_ui.layer_motion_ui.edit_on_canvas
@@ -7864,6 +7890,11 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
     {
         app.ui.timeline.post_fx_live_preview = None;
     }
+    if app.ui.timeline.particles_live_preview.is_some()
+        && !crate::panel_docking::is_visible(app, "window.panel.multiplane")
+    {
+        app.ui.timeline.particles_live_preview = None;
+    }
     let stack_graph_visible = app.ui.timeline.open
         && app.ui.timeline.filter_tab == TimelineFilterTab::CameraGraph;
     if app.ui.timeline.layer_motion_live_preview.is_some()
@@ -7947,6 +7978,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
         || app.ui.timeline.post_fx_live_preview.is_some()
+        || app.ui.timeline.particles_live_preview.is_some()
     {
         pending_audio_drop_window(app, ctx);
         let mut marker_out = crate::panels::timeline_audio::AudioMenuResult::default();

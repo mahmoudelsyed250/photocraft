@@ -175,7 +175,7 @@ impl Group {
             Group::CameraQuick => &["2D Camera"],
             Group::CameraPresets => &["Camera Presets"],
             Group::CameraMonitor => &["Camera Monitor"],
-            Group::Multiplane => &["Stage & Lens", "Focus & Haze", "Overhead Map"],
+            Group::Multiplane => &["Stage & Lens", "Focus & Haze", "Overhead Map", "Particles"],
             Group::AnimFx => &["Motion", "Light Rays", "Water", "Cel Shading"],
             Group::AudioStudio => &["Audio Studio"],
             Group::AnimTools => &["Color Suite", "Motion Guides", "Pose Bank", "Motion Blueprint"],
