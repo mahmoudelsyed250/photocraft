@@ -121,6 +121,7 @@ impl Document {
         self.duotone.is_some().hash(&mut h);
         let fps = self.timeline.as_ref().map_or(24.0, |t| t.fps);
         let scene_duration = self.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+        let timeline_step = self.timeline.as_ref().map_or(1, |t| t.step.max(1));
         if let Some(cam) = self.active_camera_at(frame).filter(|c| c.enabled) {
             1u8.hash(&mut h);
             cam.id.hash(&mut h);
@@ -148,7 +149,7 @@ impl Document {
         }
         let mut stack: Vec<(&Layer, usize)> = self.layers.iter().map(|l| (l, 0usize)).collect();
         while let Some((l, depth)) = stack.pop() {
-            self.hash_layer_into_stamp(l, frame, fps, scene_duration, &mut h);
+            self.hash_layer_into_stamp(l, frame, fps, scene_duration, timeline_step, &mut h);
             if depth < MAX_GROUP_DEPTH
                 && let LayerContent::Group(g) = &l.content
             {
@@ -160,7 +161,7 @@ impl Document {
         h.finish()
     }
 
-    fn hash_layer_into_stamp(&self, l: &Layer, frame: usize, fps: f32, scene_duration: usize, h: &mut impl Hasher) {
+    fn hash_layer_into_stamp(&self, l: &Layer, frame: usize, fps: f32, scene_duration: usize, timeline_step: u32, h: &mut impl Hasher) {
         l.id.hash(h);
         let props = self.props_at(l, frame);
         props.visible.hash(h);
@@ -175,14 +176,18 @@ impl Document {
             }
             // Only running effects make the stamp depend on time, so held frames keep sharing it.
             if props.fx_enabled && fx.has_any_effect() {
-                let (phase, env) = if let Some(m) = l.anim_motion.as_deref().filter(|m| m.is_active() && m.has_fx_keys()) {
-                    let eff_fx = m.eval_fx_at(fx, frame);
-                    eff_fx.timing.eval_time_and_envelope(frame, fps, scene_duration)
-                } else {
-                    fx.timing.eval_time_and_envelope(frame, fps, scene_duration)
-                };
+                let eff_fx: std::borrow::Cow<'_, crate::LayerAnimFx> =
+                    if let Some(m) = l.anim_motion.as_deref().filter(|m| m.is_active() && m.has_fx_keys()) {
+                        std::borrow::Cow::Owned(m.eval_fx_at(fx, frame))
+                    } else {
+                        std::borrow::Cow::Borrowed(fx)
+                    };
+                let (phase, env) = eff_fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
                 canon_f32_bits(phase).hash(h);
                 canon_f32_bits(env).hash(h);
+                if eff_fx.line_boil.enabled {
+                    eff_fx.line_boil.eval_step_seed(frame, timeline_step).hash(h);
+                }
             }
         } else {
             false.hash(h);
@@ -1399,5 +1404,27 @@ mod tests {
 
         doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").particles.count = 240;
         assert_ne!(particles_f0, doc.content_stamp(0), "editing camera particles must invalidate content_stamp");
+    }
+
+    #[test]
+    fn content_stamp_tracks_line_boil_steps_even_with_zero_timing_speed() {
+        use crate::{AnimFxLineBoil, AnimFxTiming, LayerAnimFx};
+
+        let mut layer = Layer::raster("InkLine", PixelFormat::RGBA8);
+        layer.surface_mut().expect("raster").write_pixel(0, 0, &[0.1, 0.1, 0.1, 1.0]);
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 0.0, ..Default::default() },
+            line_boil: AnimFxLineBoil { enabled: true, amplitude_px: 3.0, scale_px: 20.0, hold_frames: 2, loop_steps: 3, seed: 1 },
+            ..Default::default()
+        }));
+        let mut doc = doc_with(layer);
+        doc.timeline = Some(crate::Timeline::new(24, 24.0));
+
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1), "held frames inside a boil step share content_stamp");
+        assert_ne!(doc.content_stamp(0), doc.content_stamp(2), "crossing a boil step invalidates content_stamp even when timing.speed == 0");
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3));
+        assert_ne!(doc.content_stamp(2), doc.content_stamp(4));
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(6), "3-step boil cycle wraps to identical content_stamp at frame 6");
     }
 }

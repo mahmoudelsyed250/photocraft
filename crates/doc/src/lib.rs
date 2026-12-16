@@ -36,7 +36,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use adjust::Adjustment;
 pub use advanced::{AdvancedBlending, Knockout};
 pub use analysis::{CountGroup, Measurement, MeasurementScale, Note, Ruler};
-pub use anim_fx::{AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx, MotionAnchorMode};
+pub use anim_fx::{
+    AnimFxCelShading, AnimFxDrift, AnimFxLightRays, AnimFxLineBoil, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx,
+    MotionAnchorMode,
+};
 pub use audio::{
     AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioMarker, AudioMarkerId, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, FadeCurve,
     MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES, MAX_AUDIO_PCM_BYTES, MAX_AUDIO_SAMPLES, MAX_SAMPLE_RATE, PEAK_PYRAMID_BIN_SIZES, PEAKS_PER_SECOND, PeakBin,

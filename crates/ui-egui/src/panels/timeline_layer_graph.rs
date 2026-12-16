@@ -166,6 +166,10 @@ pub(crate) fn layer_channel_color(ch: AnimChannelId) -> Color32 {
         AnimChannelId::FxCelShadowOpacity => Color32::from_rgb(118, 102, 208),
         AnimChannelId::FxCelRimWidth => Color32::from_rgb(255, 236, 158),
         AnimChannelId::FxCelRimIntensity => Color32::from_rgb(255, 200, 110),
+        AnimChannelId::FxLineBoilAmplitude => Color32::from_rgb(244, 148, 92),
+        AnimChannelId::FxLineBoilScale => Color32::from_rgb(228, 124, 112),
+        AnimChannelId::FxDriftSpeedX => Color32::from_rgb(88, 206, 232),
+        AnimChannelId::FxDriftSpeedY => Color32::from_rgb(112, 184, 240),
     }
 }
 
@@ -179,7 +183,10 @@ pub(crate) fn layer_channel_unit(ch: AnimChannelId) -> &'static str {
         | AnimChannelId::FxTurbScale
         | AnimChannelId::FxWaterAmplitude
         | AnimChannelId::FxCelShadowWidth
-        | AnimChannelId::FxCelRimWidth => "px",
+        | AnimChannelId::FxCelRimWidth
+        | AnimChannelId::FxLineBoilAmplitude
+        | AnimChannelId::FxLineBoilScale => "px",
+        AnimChannelId::FxDriftSpeedX | AnimChannelId::FxDriftSpeedY => "px/s",
         AnimChannelId::DepthZ => "z",
         AnimChannelId::ScaleX | AnimChannelId::ScaleY | AnimChannelId::FxTimingSpeed => "x",
         AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => "deg",
@@ -218,7 +225,11 @@ pub(crate) fn layer_channel_decimals(ch: AnimChannelId) -> usize {
         | AnimChannelId::FxWaterFrequency
         | AnimChannelId::FxCelLightAngle
         | AnimChannelId::FxCelShadowWidth
-        | AnimChannelId::FxCelRimWidth => 1,
+        | AnimChannelId::FxCelRimWidth
+        | AnimChannelId::FxLineBoilAmplitude
+        | AnimChannelId::FxLineBoilScale
+        | AnimChannelId::FxDriftSpeedX
+        | AnimChannelId::FxDriftSpeedY => 1,
         AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::Opacity
@@ -253,8 +264,12 @@ pub(crate) fn layer_channel_drag_speed(ch: AnimChannelId) -> f64 {
         | AnimChannelId::FxWaterFrequency
         | AnimChannelId::FxCelShadowWidth
         | AnimChannelId::FxCelRimWidth => 0.5,
-        AnimChannelId::DepthZ => 1.0,
-        AnimChannelId::FxWaveWavelength | AnimChannelId::FxTurbScale => 2.0,
+        AnimChannelId::FxLineBoilAmplitude => 0.2,
+        AnimChannelId::DepthZ | AnimChannelId::FxLineBoilScale => 1.0,
+        AnimChannelId::FxWaveWavelength
+        | AnimChannelId::FxTurbScale
+        | AnimChannelId::FxDriftSpeedX
+        | AnimChannelId::FxDriftSpeedY => 2.0,
         AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => 0.25,
         AnimChannelId::FxTimingSpeed
         | AnimChannelId::FxWaveFrequency
@@ -282,8 +297,10 @@ pub(crate) fn layer_channel_drag_speed(ch: AnimChannelId) -> f64 {
 
 pub(crate) fn layer_channel_default_half_span(ch: AnimChannelId) -> f32 {
     match ch {
-        AnimChannelId::PosX | AnimChannelId::PosY => 60.0,
+        AnimChannelId::PosX | AnimChannelId::PosY | AnimChannelId::FxDriftSpeedX | AnimChannelId::FxDriftSpeedY => 60.0,
         AnimChannelId::DepthZ => 300.0,
+        AnimChannelId::FxLineBoilAmplitude => 4.0,
+        AnimChannelId::FxLineBoilScale => 16.0,
         AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::FxTimingSpeed
@@ -2590,5 +2607,24 @@ mod tests {
         assert_eq!(layer_channel_unit(AnimChannelId::FxCelLightAngle), "deg");
         assert_eq!(layer_channel_unit(AnimChannelId::FxCelShadowWidth), "px");
         assert_eq!(layer_channel_unit(AnimChannelId::FxCelRimWidth), "px");
+    }
+
+    #[test]
+    fn line_boil_and_drift_channels_have_valid_graph_metadata() {
+        for ch in [
+            AnimChannelId::FxLineBoilAmplitude,
+            AnimChannelId::FxLineBoilScale,
+            AnimChannelId::FxDriftSpeedX,
+            AnimChannelId::FxDriftSpeedY,
+        ] {
+            assert_ne!(layer_channel_color(ch), Color32::TRANSPARENT);
+            assert_eq!(layer_channel_decimals(ch), 1);
+            assert!(layer_channel_drag_speed(ch) > 0.0);
+            assert!(layer_channel_default_half_span(ch) > 0.0);
+        }
+        assert_eq!(layer_channel_unit(AnimChannelId::FxLineBoilAmplitude), "px");
+        assert_eq!(layer_channel_unit(AnimChannelId::FxLineBoilScale), "px");
+        assert_eq!(layer_channel_unit(AnimChannelId::FxDriftSpeedX), "px/s");
+        assert_eq!(layer_channel_unit(AnimChannelId::FxDriftSpeedY), "px/s");
     }
 }

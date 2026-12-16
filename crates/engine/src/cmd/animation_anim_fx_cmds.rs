@@ -3,10 +3,12 @@
 //! effective Anim FX state.
 
 use photocraft_doc::anim_fx::{
-    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX,
-    MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED,
-    MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES,
-    MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
+    AnimFxCelShading, AnimFxDrift, AnimFxLightRays, AnimFxLineBoil, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx,
+    MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET,
+    MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S,
+    MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES, MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX,
+    MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX,
+    MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
 };
 use photocraft_doc::{Document, FrameOverride, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, PixelFormat, Rect, Surface};
 use serde_json::{Map, Value, json};
@@ -628,6 +630,106 @@ impl CelShadingPatch {
 }
 
 #[derive(Default)]
+struct LineBoilPatch {
+    enabled: Option<bool>,
+    amplitude_px: Option<f32>,
+    scale_px: Option<f32>,
+    hold_frames: Option<u8>,
+    loop_steps: Option<u8>,
+    seed: Option<u32>,
+}
+
+impl LineBoilPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            amplitude_px: opt_f32(cmd, o, "amplitudePx", 0.0, MAX_LINE_BOIL_AMPLITUDE_PX)?,
+            scale_px: opt_f32(cmd, o, "scalePx", MIN_LINE_BOIL_SCALE_PX, MAX_LINE_BOIL_SCALE_PX)?,
+            hold_frames: opt_u8(cmd, o, "holdFrames", 0, MAX_LINE_BOIL_HOLD_FRAMES)?,
+            loop_steps: opt_u8(cmd, o, "loopSteps", 0, MAX_LINE_BOIL_LOOP_STEPS)?,
+            seed: opt_u32(cmd, o, "seed", 0, u32::MAX)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.amplitude_px.is_none()
+            && self.scale_px.is_none()
+            && self.hold_frames.is_none()
+            && self.loop_steps.is_none()
+            && self.seed.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxLineBoil) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.amplitude_px {
+            dst.amplitude_px = v;
+        }
+        if let Some(v) = self.scale_px {
+            dst.scale_px = v;
+        }
+        if let Some(v) = self.hold_frames {
+            dst.hold_frames = v;
+        }
+        if let Some(v) = self.loop_steps {
+            dst.loop_steps = v;
+        }
+        if let Some(v) = self.seed {
+            dst.seed = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DriftPatch {
+    enabled: Option<bool>,
+    speed_x_px_s: Option<f32>,
+    speed_y_px_s: Option<f32>,
+    wrap_x: Option<bool>,
+    wrap_y: Option<bool>,
+}
+
+impl DriftPatch {
+    fn parse(cmd: &str, o: &Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            enabled: opt_bool(cmd, o, "enabled")?,
+            speed_x_px_s: opt_f32(cmd, o, "speedXPxS", -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S)?,
+            speed_y_px_s: opt_f32(cmd, o, "speedYPxS", -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S)?,
+            wrap_x: opt_bool(cmd, o, "wrapX")?,
+            wrap_y: opt_bool(cmd, o, "wrapY")?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.speed_x_px_s.is_none()
+            && self.speed_y_px_s.is_none()
+            && self.wrap_x.is_none()
+            && self.wrap_y.is_none()
+    }
+
+    fn apply(&self, dst: &mut AnimFxDrift) {
+        if let Some(v) = self.enabled {
+            dst.enabled = v;
+        }
+        if let Some(v) = self.speed_x_px_s {
+            dst.speed_x_px_s = v;
+        }
+        if let Some(v) = self.speed_y_px_s {
+            dst.speed_y_px_s = v;
+        }
+        if let Some(v) = self.wrap_x {
+            dst.wrap_x = v;
+        }
+        if let Some(v) = self.wrap_y {
+            dst.wrap_y = v;
+        }
+    }
+}
+
+#[derive(Default)]
 struct MaskMetaPatch {
     enabled: Option<bool>,
     invert: Option<bool>,
@@ -664,6 +766,8 @@ struct FxSetPatch {
     light_rays: Option<LightRaysPatch>,
     water: Option<WaterPatch>,
     cel_shading: Option<CelShadingPatch>,
+    line_boil: Option<LineBoilPatch>,
+    drift: Option<DriftPatch>,
     motion_mask: Option<MaskMetaPatch>,
 }
 
@@ -676,6 +780,8 @@ impl FxSetPatch {
         let light_rays = opt_obj(cmd, obj, "lightRays")?.map(|o| LightRaysPatch::parse(cmd, o)).transpose()?;
         let water = opt_obj(cmd, obj, "water")?.map(|o| WaterPatch::parse(cmd, o)).transpose()?;
         let cel_shading = opt_obj(cmd, obj, "celShading")?.map(|o| CelShadingPatch::parse(cmd, o)).transpose()?;
+        let line_boil = opt_obj(cmd, obj, "lineBoil")?.map(|o| LineBoilPatch::parse(cmd, o)).transpose()?;
+        let drift = opt_obj(cmd, obj, "drift")?.map(|o| DriftPatch::parse(cmd, o)).transpose()?;
         let motion_mask = opt_obj(cmd, obj, "motionMask")?.map(|o| MaskMetaPatch::parse(cmd, o)).transpose()?;
         let has_any = enabled.is_some()
             || timing.as_ref().is_some_and(|p| !p.is_empty())
@@ -684,11 +790,13 @@ impl FxSetPatch {
             || light_rays.as_ref().is_some_and(|p| !p.is_empty())
             || water.as_ref().is_some_and(|p| !p.is_empty())
             || cel_shading.as_ref().is_some_and(|p| !p.is_empty())
+            || line_boil.as_ref().is_some_and(|p| !p.is_empty())
+            || drift.as_ref().is_some_and(|p| !p.is_empty())
             || motion_mask.is_some();
         if !has_any {
             return Err(bad(cmd, "expected at least one Anim FX update key"));
         }
-        Ok(Self { enabled, timing, wave, turbulence, light_rays, water, cel_shading, motion_mask })
+        Ok(Self { enabled, timing, wave, turbulence, light_rays, water, cel_shading, line_boil, drift, motion_mask })
     }
 
     fn apply(&self, fx: &mut LayerAnimFx) {
@@ -712,6 +820,12 @@ impl FxSetPatch {
         }
         if let Some(p) = &self.cel_shading {
             p.apply(&mut fx.cel_shading);
+        }
+        if let Some(p) = &self.line_boil {
+            p.apply(&mut fx.line_boil);
+        }
+        if let Some(p) = &self.drift {
+            p.apply(&mut fx.drift);
         }
         if let Some(p) = &self.motion_mask {
             let mask = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
@@ -767,6 +881,8 @@ enum ClearEffect {
     LightRays,
     Water,
     CelShading,
+    LineBoil,
+    Drift,
     MotionMask,
 }
 
@@ -779,8 +895,10 @@ fn parse_clear_effect(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Opt
             "lightRays" => Ok(Some(ClearEffect::LightRays)),
             "water" => Ok(Some(ClearEffect::Water)),
             "celShading" => Ok(Some(ClearEffect::CelShading)),
+            "lineBoil" => Ok(Some(ClearEffect::LineBoil)),
+            "drift" => Ok(Some(ClearEffect::Drift)),
             "motionMask" => Ok(Some(ClearEffect::MotionMask)),
-            _ => Err(bad(cmd, format!("unknown `effect` {s:?} (wave|turbulence|lightRays|water|celShading|motionMask)"))),
+            _ => Err(bad(cmd, format!("unknown `effect` {s:?} (wave|turbulence|lightRays|water|celShading|lineBoil|drift|motionMask)"))),
         },
         Some(v) => Err(bad(cmd, format!("`effect` must be a string or null, got {v}"))),
     }
@@ -795,6 +913,8 @@ fn clear_is_noop(fx: Option<&LayerAnimFx>, effect: Option<ClearEffect>) -> bool 
         (Some(fx), Some(ClearEffect::LightRays)) => fx.light_rays == AnimFxLightRays::default(),
         (Some(fx), Some(ClearEffect::Water)) => fx.water == AnimFxWater::default(),
         (Some(fx), Some(ClearEffect::CelShading)) => fx.cel_shading == AnimFxCelShading::default(),
+        (Some(fx), Some(ClearEffect::LineBoil)) => fx.line_boil == AnimFxLineBoil::default(),
+        (Some(fx), Some(ClearEffect::Drift)) => fx.drift == AnimFxDrift::default(),
         (Some(fx), Some(ClearEffect::MotionMask)) => fx.motion_mask.is_none(),
     }
 }
@@ -825,6 +945,8 @@ fn fx_clear(s: &mut Session, p: &Value) -> Result<Value> {
                         ClearEffect::LightRays => fx.light_rays = AnimFxLightRays::default(),
                         ClearEffect::Water => fx.water = AnimFxWater::default(),
                         ClearEffect::CelShading => fx.cel_shading = AnimFxCelShading::default(),
+                        ClearEffect::LineBoil => fx.line_boil = AnimFxLineBoil::default(),
+                        ClearEffect::Drift => fx.drift = AnimFxDrift::default(),
                         ClearEffect::MotionMask => fx.motion_mask = None,
                     }
                     fx.sanitize();
@@ -847,6 +969,9 @@ enum AnimFxPreset {
     FlagFlutter,
     AnimeCelDay,
     DramaticRim,
+    LineBoil,
+    HeavyBoil,
+    ScrollingClouds,
 }
 
 impl AnimFxPreset {
@@ -860,9 +985,14 @@ impl AnimFxPreset {
             "flagFlutter" => Ok(Self::FlagFlutter),
             "animeCelDay" => Ok(Self::AnimeCelDay),
             "dramaticRim" => Ok(Self::DramaticRim),
+            "lineBoil" => Ok(Self::LineBoil),
+            "heavyBoil" => Ok(Self::HeavyBoil),
+            "scrollingClouds" => Ok(Self::ScrollingClouds),
             _ => Err(bad(
                 cmd,
-                format!("unknown `preset` {name:?} (gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter|animeCelDay|dramaticRim)"),
+                format!(
+                    "unknown `preset` {name:?} (gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter|animeCelDay|dramaticRim|lineBoil|heavyBoil|scrollingClouds)"
+                ),
             )),
         }
     }
@@ -877,6 +1007,9 @@ impl AnimFxPreset {
             Self::FlagFlutter => "flagFlutter",
             Self::AnimeCelDay => "animeCelDay",
             Self::DramaticRim => "dramaticRim",
+            Self::LineBoil => "lineBoil",
+            Self::HeavyBoil => "heavyBoil",
+            Self::ScrollingClouds => "scrollingClouds",
         }
     }
 
@@ -1005,6 +1138,16 @@ impl AnimFxPreset {
                     rim_additive: true,
                     preserve_lineart: 0.90,
                 };
+            }
+            Self::LineBoil => {
+                fx.line_boil = AnimFxLineBoil { enabled: true, amplitude_px: 2.0, scale_px: 24.0, hold_frames: 2, loop_steps: 3, seed: 1 };
+            }
+            Self::HeavyBoil => {
+                fx.line_boil = AnimFxLineBoil { enabled: true, amplitude_px: 4.5, scale_px: 18.0, hold_frames: 2, loop_steps: 4, seed: 7 };
+            }
+            Self::ScrollingClouds => {
+                fx.timing.seamless_loop = true;
+                fx.drift = AnimFxDrift { enabled: true, speed_x_px_s: 45.0, speed_y_px_s: 0.0, wrap_x: true, wrap_y: false };
             }
         }
         fx.sanitize();
@@ -1709,6 +1852,8 @@ fn fx_get(s: &mut Session, p: &Value) -> Result<Value> {
             "lightRays": fx.light_rays,
             "water": fx.water,
             "celShading": fx.cel_shading,
+            "lineBoil": fx.line_boil,
+            "drift": fx.drift,
         },
         "hasMotionMask": fx.motion_mask.is_some(),
         "motionMaskMeta": mask_meta,
@@ -1726,7 +1871,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..200?,"wavelengthPx":8..2000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-1..1?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..200?,"scalePx":8..2000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..120?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..120?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..60?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..64?}?}"##,
+            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..200?,"wavelengthPx":8..2000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-1..1?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..200?,"scalePx":8..2000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..120?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..120?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..60?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..24?,"scalePx":4..200?,"holdFrames":0..24?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-4000..4000?,"speedYPxS":-4000..4000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..64?}?}"##,
             enabled: has_layer_target,
             run: fx_set,
             journal: true,
@@ -1736,7 +1881,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Clear Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"effect":"wave|turbulence|lightRays|water|celShading|motionMask"|null?}"##,
+            params: r##"{"layer":id?,"effect":"wave|turbulence|lightRays|water|celShading|lineBoil|drift|motionMask"|null?}"##,
             enabled: has_layer_target,
             run: fx_clear,
             journal: true,
@@ -1746,7 +1891,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Apply Anim FX Preset",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"preset":"gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter|animeCelDay|dramaticRim","resetMask":bool=false}"##,
+            params: r##"{"layer":id?,"preset":"gentleBreeze|strongWind|underwaterSwirl|sunbeams|lakeReflection|flagFlutter|animeCelDay|dramaticRim|lineBoil|heavyBoil|scrollingClouds","resetMask":bool=false}"##,
             enabled: has_layer_target,
             run: fx_apply_preset,
             journal: true,
@@ -2356,5 +2501,127 @@ mod tests {
             assert!(s.execute("animation.fx.set", params.clone()).is_err(), "celShading must reject {params}");
         }
         assert_eq!(s.active().unwrap().revision, rev0, "rejected celShading calls must not mutate document");
+    }
+
+    fn assert_line_boil_and_drift_set_get(s: &mut Session, id: LayerId) {
+        let set_res = s
+            .execute(
+                "animation.fx.set",
+                json!({
+                    "layer": id.0,
+                    "lineBoil": { "enabled": true, "amplitudePx": 3.5, "scalePx": 20.0, "holdFrames": 3, "loopSteps": 4, "seed": 11 },
+                    "drift": { "enabled": true, "speedXPxS": 120.0, "speedYPxS": -30.0, "wrapX": true, "wrapY": true }
+                }),
+            )
+            .unwrap();
+        assert_eq!(set_res["active"], true);
+
+        let got = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        let lb = &got["animFx"]["lineBoil"];
+        assert_eq!(
+            (lb["enabled"].as_bool(), lb["amplitudePx"].as_f64(), lb["scalePx"].as_f64(), lb["holdFrames"].as_u64(), lb["loopSteps"].as_u64(), lb["seed"].as_u64()),
+            (Some(true), Some(3.5), Some(20.0), Some(3), Some(4), Some(11))
+        );
+        let dr = &got["animFx"]["drift"];
+        assert_eq!(
+            (dr["enabled"].as_bool(), dr["speedXPxS"].as_f64(), dr["speedYPxS"].as_f64(), dr["wrapX"].as_bool(), dr["wrapY"].as_bool()),
+            (Some(true), Some(120.0), Some(-30.0), Some(true), Some(true))
+        );
+    }
+
+    fn assert_line_boil_and_drift_presets_and_clear(s: &mut Session, id: LayerId) {
+        let p_boil = s.execute("animation.fx.applyPreset", json!({ "layer": id.0, "preset": "lineBoil" })).unwrap();
+        assert_eq!((p_boil["preset"].as_str(), p_boil["active"].as_bool()), (Some("lineBoil"), Some(true)));
+        let g_boil = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(
+            (
+                g_boil["animFx"]["lineBoil"]["enabled"].as_bool(),
+                g_boil["animFx"]["lineBoil"]["amplitudePx"].as_f64(),
+                g_boil["animFx"]["lineBoil"]["holdFrames"].as_u64(),
+                g_boil["animFx"]["lineBoil"]["loopSteps"].as_u64(),
+                g_boil["animFx"]["drift"]["enabled"].as_bool(),
+            ),
+            (Some(true), Some(2.0), Some(2), Some(3), Some(false))
+        );
+
+        let p_heavy = s.execute("animation.fx.applyPreset", json!({ "layer": id.0, "preset": "heavyBoil" })).unwrap();
+        assert_eq!(p_heavy["preset"], "heavyBoil");
+        let g_heavy = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(
+            (
+                g_heavy["animFx"]["lineBoil"]["amplitudePx"].as_f64(),
+                g_heavy["animFx"]["lineBoil"]["scalePx"].as_f64(),
+                g_heavy["animFx"]["lineBoil"]["loopSteps"].as_u64(),
+                g_heavy["animFx"]["lineBoil"]["seed"].as_u64(),
+            ),
+            (Some(4.5), Some(18.0), Some(4), Some(7))
+        );
+
+        let p_clouds = s.execute("animation.fx.applyPreset", json!({ "layer": id.0, "preset": "scrollingClouds" })).unwrap();
+        assert_eq!(p_clouds["preset"], "scrollingClouds");
+        let g_clouds = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(
+            (
+                g_clouds["animFx"]["drift"]["enabled"].as_bool(),
+                g_clouds["animFx"]["drift"]["speedXPxS"].as_f64(),
+                g_clouds["animFx"]["drift"]["wrapX"].as_bool(),
+                g_clouds["animFx"]["drift"]["wrapY"].as_bool(),
+                g_clouds["animFx"]["timing"]["seamlessLoop"].as_bool(),
+            ),
+            (Some(true), Some(45.0), Some(true), Some(false), Some(true))
+        );
+
+        s.execute("animation.fx.set", json!({ "layer": id.0, "lineBoil": { "enabled": true, "amplitudePx": 5.0 } })).unwrap();
+        assert_eq!(s.execute("animation.fx.clear", json!({ "layer": id.0, "effect": "lineBoil" })).unwrap()["cleared"], true);
+        let after_clr_boil = s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap();
+        assert_eq!(
+            (after_clr_boil["animFx"]["lineBoil"]["enabled"].as_bool(), after_clr_boil["animFx"]["drift"]["enabled"].as_bool()),
+            (Some(false), Some(true))
+        );
+        assert_eq!(s.execute("animation.fx.clear", json!({ "layer": id.0, "effect": "lineBoil" })).unwrap()["cleared"], false);
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap()["animFx"]["lineBoil"]["enabled"], true);
+
+        assert_eq!(s.execute("animation.fx.clear", json!({ "layer": id.0, "effect": "drift" })).unwrap()["cleared"], true);
+        assert_eq!(s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap()["animFx"]["drift"]["enabled"], false);
+        assert_eq!(s.execute("animation.fx.clear", json!({ "layer": id.0, "effect": "drift" })).unwrap()["cleared"], false);
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.fx.get", json!({ "layer": id.0 })).unwrap()["animFx"]["drift"]["enabled"], true);
+    }
+
+    fn assert_line_boil_and_drift_hostile_rejection(s: &mut Session) {
+        let rev0 = s.active().unwrap().revision;
+        for params in [
+            json!({ "lineBoil": {} }),
+            json!({ "lineBoil": { "amplitudePx": -0.5 } }),
+            json!({ "lineBoil": { "amplitudePx": 25.0 } }),
+            json!({ "lineBoil": { "amplitudePx": f32::NAN } }),
+            json!({ "lineBoil": { "scalePx": 3.0 } }),
+            json!({ "lineBoil": { "scalePx": 250.0 } }),
+            json!({ "lineBoil": { "holdFrames": 25 } }),
+            json!({ "lineBoil": { "holdFrames": -1 } }),
+            json!({ "lineBoil": { "loopSteps": 65 } }),
+            json!({ "lineBoil": { "seed": -1 } }),
+            json!({ "drift": {} }),
+            json!({ "drift": { "speedXPxS": 4_001.0 } }),
+            json!({ "drift": { "speedXPxS": -4_001.0 } }),
+            json!({ "drift": { "speedYPxS": f32::INFINITY } }),
+            json!({ "drift": { "speedYPxS": f32::NAN } }),
+            json!({ "drift": { "wrapX": "yes" } }),
+            json!({ "drift": { "wrapY": 1 } }),
+        ] {
+            assert!(s.execute("animation.fx.set", params.clone()).is_err(), "must reject {params}");
+        }
+        assert_eq!(s.active().unwrap().revision, rev0, "rejected lineBoil/drift calls must not mutate document");
+    }
+
+    #[test]
+    fn anim_fx_line_boil_and_drift_set_presets_clear_undo_and_hostile_rejection() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 24, "fps": 24.0 })).unwrap();
+        let id = active_layer_id(&s);
+        assert_line_boil_and_drift_set_get(&mut s, id);
+        assert_line_boil_and_drift_presets_and_clear(&mut s, id);
+        assert_line_boil_and_drift_hostile_rejection(&mut s);
     }
 }

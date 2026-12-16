@@ -223,7 +223,7 @@ fn canon_f32_bits(v: f32) -> u32 {
     if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
 }
 
-fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usize, depth: usize, h: &mut DefaultHasher) {
+fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usize, tl_step: u32, depth: usize, h: &mut DefaultHasher) {
     if depth > MAX_GROUP_DEPTH {
         return;
     }
@@ -232,6 +232,9 @@ fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usiz
     {
         let (phase, env) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
         (true, canon_f32_bits(phase), canon_f32_bits(env)).hash(h);
+        if fx.line_boil.enabled {
+            (true, fx.line_boil.eval_step_seed(frame, tl_step)).hash(h);
+        }
         if layer.anim_motion.as_deref().is_some_and(|m| m.enabled && m.has_fx_keys()) {
             fx.hash_scalars_into(h);
         }
@@ -239,7 +242,7 @@ fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usiz
     if let Some(children) = layer.children() {
         for c in children {
             if c.visible {
-                hash_anim_fx_time(c, frame, fps, scene_duration, depth + 1, h);
+                hash_anim_fx_time(c, frame, fps, scene_duration, tl_step, depth + 1, h);
             }
         }
     }
@@ -276,6 +279,7 @@ fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, f
     let rb = plane.rest_content_bounds;
     (rb.x0, rb.y0, rb.x1, rb.y1).hash(&mut h);
     let doc_bounds = doc.bounds();
+    let tl_step = doc.timeline.as_ref().map_or(1, |t| t.step.max(1));
     for layer in &plane.layers {
         let lb = layer_bounds_with_anim_fx_at(layer, doc_bounds, frame, false, 0);
         (
@@ -294,7 +298,7 @@ fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, f
             .hash(&mut h);
         format!("{:?}", layer.blend).hash(&mut h);
         crate::fx_cache::layer_identity(layer, &mut h, &mut |_| {});
-        hash_anim_fx_time(layer, frame, fps, scene_duration, 0, &mut h);
+        hash_anim_fx_time(layer, frame, fps, scene_duration, tl_step, 0, &mut h);
         hash_anim_motion_at(layer, frame, 0, &mut h);
     }
     h.finish()

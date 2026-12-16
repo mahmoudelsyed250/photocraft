@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::anim_fx::{
     LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
-    MAX_CEL_SHADOW_WIDTH_PX, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_WAVELENGTH_PX,
+    MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_SCALE_PX, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX,
+    MIN_LINE_BOIL_SCALE_PX, MIN_WAVELENGTH_PX,
 };
 use crate::camera::{CameraInterp, MAX_DEPTH_Z, clamp_depth_z};
 
@@ -288,6 +289,10 @@ pub enum AnimChannelId {
     FxCelShadowOpacity,
     FxCelRimWidth,
     FxCelRimIntensity,
+    FxLineBoilAmplitude,
+    FxLineBoilScale,
+    FxDriftSpeedX,
+    FxDriftSpeedY,
 }
 
 impl AnimChannelId {
@@ -331,6 +336,10 @@ impl AnimChannelId {
         Self::FxCelShadowOpacity,
         Self::FxCelRimWidth,
         Self::FxCelRimIntensity,
+        Self::FxLineBoilAmplitude,
+        Self::FxLineBoilScale,
+        Self::FxDriftSpeedX,
+        Self::FxDriftSpeedY,
     ];
 
     /// Stable camelCase identifier matching serde serialization.
@@ -371,6 +380,10 @@ impl AnimChannelId {
             Self::FxCelShadowOpacity => "fxCelShadowOpacity",
             Self::FxCelRimWidth => "fxCelRimWidth",
             Self::FxCelRimIntensity => "fxCelRimIntensity",
+            Self::FxLineBoilAmplitude => "fxLineBoilAmplitude",
+            Self::FxLineBoilScale => "fxLineBoilScale",
+            Self::FxDriftSpeedX => "fxDriftSpeedX",
+            Self::FxDriftSpeedY => "fxDriftSpeedY",
         }
     }
 
@@ -417,6 +430,10 @@ impl AnimChannelId {
             Self::FxCelShadowOpacity => "Cel Shadow Opacity",
             Self::FxCelRimWidth => "Cel Rim Width",
             Self::FxCelRimIntensity => "Cel Rim Intensity",
+            Self::FxLineBoilAmplitude => "Line Boil Amplitude",
+            Self::FxLineBoilScale => "Line Boil Scale",
+            Self::FxDriftSpeedX => "Drift Speed X",
+            Self::FxDriftSpeedY => "Drift Speed Y",
         }
     }
 
@@ -468,6 +485,10 @@ impl AnimChannelId {
             Self::FxCelShadowOpacity => (0.45, 0.0, 1.0),
             Self::FxCelRimWidth => (5.0, 0.0, MAX_CEL_RIM_WIDTH_PX),
             Self::FxCelRimIntensity => (0.75, 0.0, MAX_CEL_RIM_INTENSITY),
+            Self::FxLineBoilAmplitude => (2.0, 0.0, MAX_LINE_BOIL_AMPLITUDE_PX),
+            Self::FxLineBoilScale => (24.0, MIN_LINE_BOIL_SCALE_PX, MAX_LINE_BOIL_SCALE_PX),
+            Self::FxDriftSpeedX => (60.0, -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S),
+            Self::FxDriftSpeedY => (0.0, -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S),
         }
     }
 }
@@ -771,6 +792,10 @@ fn apply_fx_channel(out: &mut LayerAnimFx, ch: AnimChannelId, val: f32) {
         AnimChannelId::FxCelShadowOpacity => out.cel_shading.shadow_opacity = val,
         AnimChannelId::FxCelRimWidth => out.cel_shading.rim_width_px = val,
         AnimChannelId::FxCelRimIntensity => out.cel_shading.rim_intensity = val,
+        AnimChannelId::FxLineBoilAmplitude => out.line_boil.amplitude_px = val,
+        AnimChannelId::FxLineBoilScale => out.line_boil.scale_px = val,
+        AnimChannelId::FxDriftSpeedX => out.drift.speed_x_px_s = val,
+        AnimChannelId::FxDriftSpeedY => out.drift.speed_y_px_s = val,
         AnimChannelId::PosX
         | AnimChannelId::PosY
         | AnimChannelId::DepthZ

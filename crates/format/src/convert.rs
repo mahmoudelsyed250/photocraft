@@ -265,7 +265,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
 /// Anim FX to the manifest; the motion mask's pixels go to the tile store, never into JSON.
 fn anim_fx_m(fx: &photocraft_doc::LayerAnimFx, sink: &mut dyn Sink) -> LayerAnimFxM {
     // Destructured so a new `LayerAnimFx` field fails to compile here until it is saved.
-    let photocraft_doc::LayerAnimFx { enabled, timing, wave, turbulence, light_rays, water, cel_shading, motion_mask } = fx;
+    let photocraft_doc::LayerAnimFx { enabled, timing, wave, turbulence, light_rays, water, cel_shading, line_boil, drift, motion_mask } = fx;
     LayerAnimFxM {
         enabled: *enabled,
         timing: *timing,
@@ -274,6 +274,8 @@ fn anim_fx_m(fx: &photocraft_doc::LayerAnimFx, sink: &mut dyn Sink) -> LayerAnim
         light_rays: *light_rays,
         water: *water,
         cel_shading: *cel_shading,
+        line_boil: *line_boil,
+        drift: *drift,
         motion_mask: motion_mask.as_ref().map(|m| AnimFxMaskM {
             surface: surface_m(&m.surface, sink),
             enabled: m.enabled,
@@ -713,6 +715,8 @@ impl Loader<'_> {
                     light_rays: fm.light_rays,
                     water: fm.water,
                     cel_shading: fm.cel_shading,
+                    line_boil: fm.line_boil,
+                    drift: fm.drift,
                     motion_mask,
                 };
                 fx.sanitize();
@@ -1182,8 +1186,8 @@ mod tests {
     #[test]
     fn pcraft_round_trips_layer_anim_fx_motion_mask_and_fx_enabled_override() {
         use photocraft_doc::{
-            AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Cel, CelId, FrameOverride,
-            LayerAnimFx, MotionAnchorMode, VideoData,
+            AnimFxCelShading, AnimFxDrift, AnimFxLightRays, AnimFxLineBoil, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Cel,
+            CelId, FrameOverride, LayerAnimFx, MotionAnchorMode, VideoData,
         };
 
         let mut doc = Document::new("anim-fx", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, SampleType::U8);
@@ -1235,6 +1239,8 @@ mod tests {
                 rim_additive: false,
                 preserve_lineart: 0.9,
             },
+            line_boil: AnimFxLineBoil { enabled: true, amplitude_px: 3.5, scale_px: 20.0, hold_frames: 3, loop_steps: 4, seed: 13 },
+            drift: AnimFxDrift { enabled: true, speed_x_px_s: 95.0, speed_y_px_s: -25.0, wrap_x: true, wrap_y: true },
             motion_mask: Some(mask),
         };
         let mut layer = photocraft_doc::Layer::raster("Grass", fmt);
@@ -1263,11 +1269,16 @@ mod tests {
         assert!(!loaded.props_at(l, 2).fx_enabled);
         assert!(loaded.props_at(l, 1).fx_enabled);
 
-        // Legacy LayerAnimFxM JSON without `cel_shading` deserializes cleanly with defaults.
+        // Legacy LayerAnimFxM JSON without `cel_shading`, `line_boil`, or `drift` deserializes cleanly with defaults.
         let mut legacy_fx_val = serde_json::to_value(fm).expect("anim fx json value");
-        legacy_fx_val.as_object_mut().expect("anim fx json object").remove("cel_shading");
+        let legacy_fx_obj = legacy_fx_val.as_object_mut().expect("anim fx json object");
+        legacy_fx_obj.remove("cel_shading");
+        legacy_fx_obj.remove("line_boil");
+        legacy_fx_obj.remove("drift");
         let legacy_fx: LayerAnimFxM = serde_json::from_value(legacy_fx_val).expect("deserialize legacy LayerAnimFxM");
         assert_eq!(legacy_fx.cel_shading, AnimFxCelShading::default());
+        assert_eq!(legacy_fx.line_boil, AnimFxLineBoil::default());
+        assert_eq!(legacy_fx.drift, AnimFxDrift::default());
 
         // Legacy LayerM JSON without `anim_fx` loads as none.
         let mut legacy_val = serde_json::to_value(lm).expect("layer json");

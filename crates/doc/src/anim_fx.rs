@@ -47,6 +47,18 @@ pub const MAX_CEL_SHADOW_WIDTH_PX: f32 = 120.0;
 pub const MAX_CEL_RIM_WIDTH_PX: f32 = 60.0;
 /// Highest anime rim-light intensity multiplier.
 pub const MAX_CEL_RIM_INTENSITY: f32 = 2.0;
+/// Largest stepped line-boil displacement amplitude, in document pixels.
+pub const MAX_LINE_BOIL_AMPLITUDE_PX: f32 = 24.0;
+/// Shortest stepped line-boil noise feature scale, in document pixels.
+pub const MIN_LINE_BOIL_SCALE_PX: f32 = 4.0;
+/// Longest stepped line-boil noise feature scale, in document pixels.
+pub const MAX_LINE_BOIL_SCALE_PX: f32 = 200.0;
+/// Maximum frames held per line-boil step (`0` = Match Timeline Step).
+pub const MAX_LINE_BOIL_HOLD_FRAMES: u8 = 24;
+/// Maximum distinct drawings in a cyclic line-boil loop (`0` = Free non-repeating).
+pub const MAX_LINE_BOIL_LOOP_STEPS: u8 = 64;
+/// Largest absolute drift / scroll speed along either axis, in document pixels per second.
+pub const MAX_DRIFT_SPEED_PX_S: f32 = 4_000.0;
 
 /// `v` when finite, else `fallback`; then clamped to `lo..=hi`.
 fn finite_clamp(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
@@ -509,6 +521,99 @@ impl AnimFxCelShading {
     }
 }
 
+/// Discrete stepped Line Boil displacement (hand-drawn ink wobble on 2s/3s/4s or Match-Step).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnimFxLineBoil {
+    pub enabled: bool,
+    pub amplitude_px: f32,
+    pub scale_px: f32,
+    /// Frames held per boil step (`0` = Match Timeline Step; `1..=24` = hold N frames).
+    pub hold_frames: u8,
+    /// Distinct drawings in the boil cycle (`0` = Free non-repeating; `1..=64` = cycle of K drawings).
+    pub loop_steps: u8,
+    pub seed: u32,
+}
+
+impl Default for AnimFxLineBoil {
+    fn default() -> Self {
+        Self { enabled: false, amplitude_px: 2.0, scale_px: 24.0, hold_frames: 2, loop_steps: 3, seed: 1 }
+    }
+}
+
+impl AnimFxLineBoil {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.amplitude_px = finite_clamp(self.amplitude_px, d.amplitude_px, 0.0, MAX_LINE_BOIL_AMPLITUDE_PX);
+        self.scale_px = finite_clamp(self.scale_px, d.scale_px, MIN_LINE_BOIL_SCALE_PX, MAX_LINE_BOIL_SCALE_PX);
+        self.hold_frames = self.hold_frames.min(MAX_LINE_BOIL_HOLD_FRAMES);
+        self.loop_steps = self.loop_steps.min(MAX_LINE_BOIL_LOOP_STEPS);
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        canon_bits(self.amplitude_px).hash(h);
+        canon_bits(self.scale_px).hash(h);
+        self.hold_frames.hash(h);
+        self.loop_steps.hash(h);
+        self.seed.hash(h);
+    }
+
+    /// Deterministic per-step noise seed, completely independent of [`AnimFxTiming::speed`] and Wave.
+    pub fn eval_step_seed(&self, frame: usize, timeline_step: u32) -> u32 {
+        let hold = if self.hold_frames == 0 {
+            timeline_step.clamp(1, u32::from(MAX_LINE_BOIL_HOLD_FRAMES)) as usize
+        } else {
+            usize::from(self.hold_frames.clamp(1, MAX_LINE_BOIL_HOLD_FRAMES))
+        };
+        let raw_step = frame / hold;
+        let step_idx = if self.loop_steps > 0 {
+            raw_step % usize::from(self.loop_steps.clamp(1, MAX_LINE_BOIL_LOOP_STEPS))
+        } else {
+            raw_step
+        };
+        let mut x = self.seed.wrapping_add((step_idx as u32).wrapping_mul(0x9e37_79b9));
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x85eb_ca6b);
+        x ^= x >> 13;
+        x = x.wrapping_mul(0xc2b2_ae35);
+        x ^ (x >> 16)
+    }
+}
+
+/// Seamless UV-wrapping drift / scroll (looping clouds, skies, roads, speedlines).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnimFxDrift {
+    pub enabled: bool,
+    pub speed_x_px_s: f32,
+    pub speed_y_px_s: f32,
+    pub wrap_x: bool,
+    pub wrap_y: bool,
+}
+
+impl Default for AnimFxDrift {
+    fn default() -> Self {
+        Self { enabled: false, speed_x_px_s: 60.0, speed_y_px_s: 0.0, wrap_x: true, wrap_y: false }
+    }
+}
+
+impl AnimFxDrift {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.speed_x_px_s = finite_clamp(self.speed_x_px_s, d.speed_x_px_s, -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S);
+        self.speed_y_px_s = finite_clamp(self.speed_y_px_s, d.speed_y_px_s, -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S);
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        canon_bits(self.speed_x_px_s).hash(h);
+        canon_bits(self.speed_y_px_s).hash(h);
+        self.wrap_x.hash(h);
+        self.wrap_y.hash(h);
+    }
+}
+
 /// Painted motion pin mask: white (`1.0`) moves fully, black (`0.0`) stays pinned. Not serde:
 /// `.pcraft` routes the surface through the tile store (`photocraft-format`'s `AnimFxMaskM`).
 #[derive(Clone, Debug, PartialEq)]
@@ -565,7 +670,9 @@ pub struct LayerAnimFx {
     pub light_rays: AnimFxLightRays,
     pub water: AnimFxWater,
     pub cel_shading: AnimFxCelShading,
-    /// Optional painted pin mask limiting where Wave / Turbulence move pixels.
+    pub line_boil: AnimFxLineBoil,
+    pub drift: AnimFxDrift,
+    /// Optional painted pin mask limiting where Wave / Turbulence / Line Boil move pixels.
     pub motion_mask: Option<AnimFxMask>,
 }
 
@@ -579,6 +686,8 @@ impl Default for LayerAnimFx {
             light_rays: AnimFxLightRays::default(),
             water: AnimFxWater::default(),
             cel_shading: AnimFxCelShading::default(),
+            line_boil: AnimFxLineBoil::default(),
+            drift: AnimFxDrift::default(),
             motion_mask: None,
         }
     }
@@ -587,7 +696,13 @@ impl Default for LayerAnimFx {
 impl LayerAnimFx {
     /// Whether any effect is switched on (ignoring the master switch).
     pub fn has_any_effect(&self) -> bool {
-        self.wave.enabled || self.turbulence.enabled || self.light_rays.enabled || self.water.enabled || self.cel_shading.enabled
+        self.wave.enabled
+            || self.turbulence.enabled
+            || self.light_rays.enabled
+            || self.water.enabled
+            || self.cel_shading.enabled
+            || self.line_boil.enabled
+            || self.drift.enabled
     }
 
     /// Whether the layer renders differently from its plain pixels.
@@ -603,6 +718,8 @@ impl LayerAnimFx {
         self.light_rays.sanitize();
         self.water.sanitize();
         self.cel_shading.sanitize();
+        self.line_boil.sanitize();
+        self.drift.sanitize();
         if let Some(m) = &mut self.motion_mask {
             m.sanitize();
         }
@@ -618,6 +735,8 @@ impl LayerAnimFx {
         self.light_rays.hash_into(h);
         self.water.hash_into(h);
         self.cel_shading.hash_into(h);
+        self.line_boil.hash_into(h);
+        self.drift.hash_into(h);
         if let Some(m) = &self.motion_mask {
             true.hash(h);
             m.enabled.hash(h);
@@ -637,6 +756,8 @@ impl LayerAnimFx {
             && self.light_rays == other.light_rays
             && self.water == other.water
             && self.cel_shading == other.cel_shading
+            && self.line_boil == other.line_boil
+            && self.drift == other.drift
             && match (&self.motion_mask, &other.motion_mask) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.scalars_equal(b),
@@ -656,6 +777,8 @@ mod tests {
         let l = &fx.light_rays;
         let wa = &fx.water;
         let cs = &fx.cel_shading;
+        let lb = &fx.line_boil;
+        let dr = &fx.drift;
         [
             t.speed,
             t.phase_offset,
@@ -693,6 +816,10 @@ mod tests {
             cs.rim_softness,
             cs.rim_intensity,
             cs.preserve_lineart,
+            lb.amplitude_px,
+            lb.scale_px,
+            dr.speed_x_px_s,
+            dr.speed_y_px_s,
         ]
         .iter()
         .chain(l.color_rgb.iter())
@@ -767,10 +894,25 @@ mod tests {
             rim_additive: false,
             preserve_lineart: f32::NAN,
         };
+        let line_boil = AnimFxLineBoil {
+            enabled: true,
+            amplitude_px: 1e6,
+            scale_px: f32::NAN,
+            hold_frames: 255,
+            loop_steps: 255,
+            seed: 9,
+        };
+        let drift = AnimFxDrift {
+            enabled: true,
+            speed_x_px_s: f32::INFINITY,
+            speed_y_px_s: -1e9,
+            wrap_x: true,
+            wrap_y: true,
+        };
         let mut mask = AnimFxMask::pinned_all();
         mask.feather_px = f32::INFINITY;
         mask.surface = Surface::new(PixelFormat::RGBA8);
-        let mut fx = LayerAnimFx { enabled: true, timing, wave, turbulence, light_rays, water, cel_shading, motion_mask: Some(mask) };
+        let mut fx = LayerAnimFx { enabled: true, timing, wave, turbulence, light_rays, water, cel_shading, line_boil, drift, motion_mask: Some(mask) };
 
         fx.sanitize();
         assert!(all_finite(&fx));
@@ -868,6 +1010,28 @@ mod tests {
         nan_angle.sanitize();
         assert_eq!(nan_angle.light_angle_deg, 225.0);
 
+        assert_eq!(
+            fx.line_boil,
+            AnimFxLineBoil {
+                enabled: true,
+                amplitude_px: MAX_LINE_BOIL_AMPLITUDE_PX,
+                scale_px: 24.0,
+                hold_frames: MAX_LINE_BOIL_HOLD_FRAMES,
+                loop_steps: MAX_LINE_BOIL_LOOP_STEPS,
+                seed: 9,
+            }
+        );
+        assert_eq!(
+            fx.drift,
+            AnimFxDrift {
+                enabled: true,
+                speed_x_px_s: 60.0,
+                speed_y_px_s: -MAX_DRIFT_SPEED_PX_S,
+                wrap_x: true,
+                wrap_y: true,
+            }
+        );
+
         let m = fx.motion_mask.as_ref().expect("mask kept");
         assert_eq!(m.feather_px, 0.0);
         let f = m.surface.format();
@@ -929,5 +1093,58 @@ mod tests {
             prev = e;
         }
         assert_eq!(prev, 0.0);
+    }
+
+    #[test]
+    fn line_boil_step_seed_holds_loops_and_matches_timeline_step() {
+        let lb = AnimFxLineBoil { enabled: true, amplitude_px: 3.0, scale_px: 20.0, hold_frames: 2, loop_steps: 3, seed: 1 };
+        let s0 = lb.eval_step_seed(0, 1);
+        let s1 = lb.eval_step_seed(1, 1);
+        let s2 = lb.eval_step_seed(2, 1);
+        let s3 = lb.eval_step_seed(3, 1);
+        let s4 = lb.eval_step_seed(4, 1);
+        let s5 = lb.eval_step_seed(5, 1);
+        let s6 = lb.eval_step_seed(6, 1);
+        assert_eq!(s0, s1);
+        assert_ne!(s1, s2);
+        assert_eq!(s2, s3);
+        assert_ne!(s3, s4);
+        assert_eq!(s4, s5);
+        assert_ne!(s0, s4);
+        assert_eq!(s6, s0, "3-step cycle wraps back to step 0 at frame 6");
+
+        // hold_frames == 0 follows timeline_step (step = 3 -> f0 == f1 == f2 != f3).
+        let match_step = AnimFxLineBoil { hold_frames: 0, loop_steps: 0, ..lb };
+        assert_eq!(match_step.eval_step_seed(0, 3), match_step.eval_step_seed(1, 3));
+        assert_eq!(match_step.eval_step_seed(1, 3), match_step.eval_step_seed(2, 3));
+        assert_ne!(match_step.eval_step_seed(2, 3), match_step.eval_step_seed(3, 3));
+        // Zero timeline_step clamps cleanly to 1 without panicking.
+        assert_ne!(match_step.eval_step_seed(0, 0), match_step.eval_step_seed(1, 0));
+
+        // Hostile AnimFxLineBoil / AnimFxDrift sanitize cleanly.
+        let mut bad_boil = AnimFxLineBoil {
+            enabled: true,
+            amplitude_px: -5.0,
+            scale_px: 0.5,
+            hold_frames: 99,
+            loop_steps: 200,
+            seed: 42,
+        };
+        bad_boil.sanitize();
+        assert_eq!(bad_boil.amplitude_px, 0.0);
+        assert_eq!(bad_boil.scale_px, MIN_LINE_BOIL_SCALE_PX);
+        assert_eq!(bad_boil.hold_frames, MAX_LINE_BOIL_HOLD_FRAMES);
+        assert_eq!(bad_boil.loop_steps, MAX_LINE_BOIL_LOOP_STEPS);
+
+        let mut bad_drift = AnimFxDrift {
+            enabled: true,
+            speed_x_px_s: 99_999.0,
+            speed_y_px_s: f32::NAN,
+            wrap_x: false,
+            wrap_y: true,
+        };
+        bad_drift.sanitize();
+        assert_eq!(bad_drift.speed_x_px_s, MAX_DRIFT_SPEED_PX_S);
+        assert_eq!(bad_drift.speed_y_px_s, 0.0);
     }
 }

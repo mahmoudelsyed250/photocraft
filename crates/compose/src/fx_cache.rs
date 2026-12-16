@@ -342,6 +342,10 @@ fn hash_layer_tree_anim_fx_time(layer: &Layer, cx: &Ctx, depth: u32, h: &mut imp
     {
         let (phase, env) = fx.timing.eval_time_and_envelope(cx.anim_frame, cx.anim_fps, cx.anim_duration);
         (true, canon_f32_bits(phase), canon_f32_bits(env)).hash(h);
+        if fx.line_boil.enabled {
+            let tl_step = cx.doc.and_then(|d| d.timeline.as_ref()).map_or(1, |t| t.step.max(1));
+            (true, fx.line_boil.eval_step_seed(cx.anim_frame, tl_step)).hash(h);
+        }
     } else {
         false.hash(h);
     }
