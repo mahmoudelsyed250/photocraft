@@ -62,6 +62,7 @@ pub mod align_cmds;
 pub mod analysis_cmds;
 pub mod animation_anim_fx_cmds;
 pub mod animation_motion_cmds;
+pub mod animation_puppet_cmds;
 pub mod animation_audio_cmds;
 pub mod animation_bake_cmds;
 pub mod animation_bank_cmds;
@@ -889,8 +890,10 @@ fn build() -> Vec<CommandSpec> {
                     && !st.doc.is_background(lower.id)
                     && (lower.has_active_anim_motion()
                         || lower.has_active_anim_fx()
+                        || lower.has_active_anim_puppet()
                         || upper.has_active_anim_motion()
-                        || upper.has_active_anim_fx());
+                        || upper.has_active_anim_fx()
+                        || upper.has_active_anim_puppet());
                 (has_video || has_motion_fx).then_some(vec![lower.id, upper.id])
             };
             if let Some(pair) = anim_pair {
@@ -1495,6 +1498,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::timeline_cmds::specs());
     v.extend(crate::animation_anim_fx_cmds::specs());
     v.extend(crate::animation_motion_cmds::specs());
+    v.extend(crate::animation_puppet_cmds::specs());
     v.extend(crate::animation_audio_cmds::specs());
     v.extend(crate::animation_cmds::specs());
     v.extend(crate::animation_bake_cmds::specs());

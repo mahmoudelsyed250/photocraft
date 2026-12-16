@@ -73,6 +73,7 @@ pub use cmd::align_cmds;
 pub use cmd::analysis_cmds;
 pub use cmd::animation_anim_fx_cmds;
 pub use cmd::animation_motion_cmds;
+pub use cmd::animation_puppet_cmds;
 pub use cmd::animation_audio_cmds;
 pub use cmd::animation_bank_cmds;
 pub use cmd::animation_blueprint_cmds;

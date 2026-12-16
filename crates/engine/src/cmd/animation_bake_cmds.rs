@@ -534,11 +534,12 @@ fn layer_merge_anim_fp(doc: &Document, layer: &Layer, rel_ancestors: &[LayerId],
     let props = doc.props_at(layer, frame);
     let layer_has_motion = layer.has_active_anim_motion();
     let layer_has_fx = layer.anim_fx.as_deref().is_some_and(|fx| fx.has_any_effect() && (fx.enabled || props.fx_enabled));
+    let layer_has_puppet = layer.has_active_anim_puppet();
     let anc_has_anim = rel_ancestors
         .iter()
         .filter_map(|&id| doc.layer(id))
         .any(|a| a.has_active_anim_motion() || a.has_active_anim_fx());
-    if !layer_has_motion && !layer_has_fx && !anc_has_anim {
+    if !layer_has_motion && !layer_has_fx && !layer_has_puppet && !anc_has_anim {
         return 0;
     }
     let mut h = DefaultHasher::new();
@@ -546,6 +547,12 @@ fn layer_merge_anim_fp(doc: &Document, layer: &Layer, rel_ancestors: &[LayerId],
     if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.is_active()) {
         true.hash(&mut h);
         m.hash_at(frame, layer.z_depth, &mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    if let Some(p) = layer.anim_puppet.as_deref().filter(|p| p.is_active()) {
+        true.hash(&mut h);
+        p.hash_at(frame, &mut h);
     } else {
         false.hash(&mut h);
     }
@@ -638,6 +645,20 @@ fn anim_fx_disp_margin(layer: &Layer, frame: usize) -> i32 {
     (wave_amp * (1.0 + sway_bias.abs()) + turb).ceil() as i32 + 2
 }
 
+fn anim_puppet_disp_margin(layer: &Layer, base: Rect, frame: usize) -> i32 {
+    let Some(p) = layer.anim_puppet.as_deref().filter(|p| p.is_active() && !p.is_identity_at(frame)) else {
+        return 0;
+    };
+    let (max_disp, may_rotate) = p.max_pin_displacement_at(frame);
+    let diag = if may_rotate { f64::from(base.width()).hypot(f64::from(base.height())) } else { 0.0 };
+    let exp = if p.expansion.is_finite() {
+        f64::from(p.expansion.max(0.0))
+    } else {
+        f64::from(photocraft_doc::puppet::DEFAULT_PUPPET_EXPANSION_PX)
+    };
+    (max_disp + exp + diag).ceil().clamp(0.0, 32_768.0) as i32 + 4
+}
+
 fn accumulate_uncropped_layer_bounds(tmp: &Document, layers: &[Layer], canvas: Rect, frame: usize, depth: usize, acc: &mut Rect) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return;
@@ -650,7 +671,8 @@ fn accumulate_uncropped_layer_bounds(tmp: &Document, layers: &[Layer], canvas: R
         let fx_margin = anim_fx_disp_margin(l, frame);
         let own = photocraft_compose::layer_bounds(l, canvas);
         if !own.is_empty() {
-            let expanded = own.inflate(eff_margin.saturating_add(fx_margin));
+            let puppet_margin = anim_puppet_disp_margin(l, own, frame);
+            let expanded = own.inflate(eff_margin.saturating_add(fx_margin).saturating_add(puppet_margin));
             *acc = acc.union(&expanded);
             let world = photocraft_compose::layer_world_affine(tmp, l.id, frame);
             let mapped = photocraft_compose::transform_rect_bounds(expanded, &world);
@@ -909,7 +931,7 @@ fn subtree_has_visible_animation(children: &[Layer], depth: usize) -> bool {
         if !child.visible {
             continue;
         }
-        if child.video.is_some() || child.has_active_anim_motion() || child.has_active_anim_fx() {
+        if child.video.is_some() || child.has_active_anim_motion() || child.has_active_anim_fx() || child.has_active_anim_puppet() {
             return true;
         }
         if let LayerContent::Group(g) = &child.content
@@ -936,6 +958,7 @@ pub(crate) fn group_needs_animated_merge(doc: &Document, id: LayerId) -> bool {
     group.video.is_some()
         || group.has_active_anim_motion()
         || group.has_active_anim_fx()
+        || group.has_active_anim_puppet()
         || subtree_has_visible_animation(&g.children, 0)
 }
 
@@ -1001,6 +1024,12 @@ fn hash_group_node_at(ctx: GroupSigCtx<'_>, layer: &Layer, is_root: bool, depth:
     if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.is_active()) {
         true.hash(&mut h);
         m.hash_at(ctx.frame, layer.z_depth, &mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    if let Some(p) = layer.anim_puppet.as_deref().filter(|p| p.is_active()) {
+        true.hash(&mut h);
+        p.hash_at(ctx.frame, &mut h);
     } else {
         false.hash(&mut h);
     }
@@ -1160,6 +1189,7 @@ pub(crate) fn merge_group_animated(s: &mut Session, id: LayerId) -> Result<Value
         merged.label = group.label;
         merged.anim_motion = None;
         merged.anim_fx = None;
+        merged.anim_puppet = None;
         merged.video = Some(VideoData::from_cels(cels, exposure, fps));
         *doc.layer_mut(id).ok_or(EngineError::NoLayer(id))? = merged;
 
@@ -1767,5 +1797,86 @@ mod tests {
         let restored = s.active().unwrap().doc.layer(rig_id).unwrap();
         assert!(restored.is_group(), "1-step Undo must restore the Rig group");
         assert!(restored.anim_motion.is_some(), "1-step Undo must restore Rig group anim_motion");
+    }
+
+    #[test]
+    fn merge_down_merge_layers_and_merge_group_bake_active_puppet_with_dedup_and_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 96, "height": 64, "depth": 8, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+
+        let l1 = s.active().unwrap().doc.layers[0].id;
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        s.execute("select.rect", json!({"x": 4, "y": 4, "width": 8, "height": 8})).unwrap();
+        s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        s.execute("layer.new.staticLayer", json!({"name": "PuppetBar"})).unwrap();
+        let l2 = s.active().unwrap().active_layer.unwrap();
+        s.execute("select.rect", json!({"x": 16, "y": 24, "width": 60, "height": 16})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+
+        s.execute("animation.puppet.addPin", json!({"layer": l2.0, "x": 22.0, "y": 32.0})).unwrap();
+        s.execute("animation.puppet.addPin", json!({"layer": l2.0, "x": 70.0, "y": 32.0})).unwrap();
+        s.execute("animation.puppet.setKey", json!({"layer": l2.0, "pinId": 2, "frame": 0, "dy": 0.0, "interp": "hold"})).unwrap();
+        s.execute("animation.puppet.setKey", json!({"layer": l2.0, "pinId": 2, "frame": 3, "dy": 16.0, "interp": "hold"})).unwrap();
+
+        let verify_baked_video = |s: &Session, merged_id: LayerId, label: &str| {
+            let doc = &s.active().unwrap().doc;
+            let baked = doc.layer(merged_id).unwrap();
+            assert!(!baked.is_group(), "{label}: output must be a raster layer");
+            assert!(baked.anim_puppet.is_none(), "{label}: output must clear anim_puppet");
+            let vm = baked.video.as_ref().expect("active puppet merge must produce VideoData");
+            assert_eq!(vm.len(), 6, "{label}: frame count");
+            assert_eq!(vm.cel_at(0), vm.cel_at(1), "{label}: held span 0..=2 shares cel");
+            assert_eq!(vm.cel_at(0), vm.cel_at(2), "{label}: held span 0..=2 shares cel");
+            assert_eq!(vm.cel_at(3), vm.cel_at(4), "{label}: held span 3..=5 shares cel");
+            assert_eq!(vm.cel_at(3), vm.cel_at(5), "{label}: held span 3..=5 shares cel");
+            assert_ne!(vm.cel_at(0), vm.cel_at(3), "{label}: distinct puppet poses produce distinct cels");
+            assert!(close(vm.frame(0).unwrap().rgba(8, 8), [0.0, 0.0, 1.0, 1.0]), "{label}: lower blue square preserved at F0");
+            assert!(vm.frame(0).unwrap().rgba(70, 32)[0] > 0.5 && vm.frame(0).unwrap().rgba(70, 32)[3] > 0.5, "{label}: rest tip at F0");
+            assert!(vm.frame(3).unwrap().rgba(70, 48)[0] > 0.5 && vm.frame(3).unwrap().rgba(70, 48)[3] > 0.5, "{label}: deformed tip baked at F3");
+            assert!(vm.frame(3).unwrap().rgba(70, 32)[3] < 0.2, "{label}: rest tip vacated at F3");
+        };
+
+        // 1. layer.mergeDown auto-routes when upper layer has active anim_puppet.
+        s.execute("layer.select", json!({"layer": l2.0})).unwrap();
+        let past_md = s.active().unwrap().history.past_len();
+        s.execute("layer.mergeDown", json!({})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_md + 1, "mergeDown must be 1 Undo step");
+        let md_id = s.active().unwrap().active_layer.unwrap();
+        verify_baked_video(&s, md_id, "mergeDown");
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_md);
+        assert!(s.active().unwrap().doc.layer(l1).is_some());
+        assert!(s.active().unwrap().doc.layer(l2).unwrap().anim_puppet.is_some());
+
+        // 2. layer.mergeLayers auto-routes when any selected layer has active anim_puppet.
+        s.execute("layer.select", json!({"layers": [l1.0, l2.0]})).unwrap();
+        let past_ml = s.active().unwrap().history.past_len();
+        let ml_res = s.execute("layer.mergeLayers", json!({})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_ml + 1, "mergeLayers must be 1 Undo step");
+        assert_eq!(ml_res["uniqueCels"], 2, "mergeLayers must deduplicate held puppet spans into 2 unique cels");
+        let ml_id = LayerId(ml_res["layer"].as_u64().unwrap());
+        verify_baked_video(&s, ml_id, "mergeLayers");
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_ml);
+        assert!(s.active().unwrap().doc.layer(l1).is_some());
+        assert!(s.active().unwrap().doc.layer(l2).unwrap().anim_puppet.is_some());
+
+        // 3. layer.mergeGroup auto-routes when a visible descendant has active anim_puppet.
+        s.execute("layer.select", json!({"layers": [l1.0, l2.0]})).unwrap();
+        let grp_id = LayerId(s.execute("layer.groupLayers", json!({"name": "PuppetGroup"})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("layer.select", json!({"layer": grp_id.0})).unwrap();
+        let past_mg = s.active().unwrap().history.past_len();
+        let mg_res = s.execute("layer.mergeGroup", json!({"layer": grp_id.0})).unwrap();
+        assert_eq!(mg_res["layer"], grp_id.0);
+        assert_eq!(s.active().unwrap().history.past_len(), past_mg + 1, "mergeGroup must be 1 Undo step");
+        verify_baked_video(&s, grp_id, "mergeGroup");
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().history.past_len(), past_mg);
+        assert!(s.active().unwrap().doc.layer(grp_id).unwrap().is_group());
+        assert!(s.active().unwrap().doc.layer(l2).unwrap().anim_puppet.is_some());
     }
 }

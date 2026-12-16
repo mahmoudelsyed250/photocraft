@@ -175,6 +175,15 @@ pub(crate) fn translate_layer_wrapped(doc: &Document, l: &mut Layer, dx: i32, dy
     if let Some(r) = &mut l.effects.reference {
         *r = (r.0 + f64::from(dx), r.1 + f64::from(dy));
     }
+    if wrap.is_none()
+        && let Some(puppet) = l.anim_puppet.as_deref_mut()
+    {
+        for pin in &mut puppet.pins {
+            pin.src[0] += dx as f32;
+            pin.src[1] += dy as f32;
+        }
+        puppet.sanitize();
+    }
     let mask_wrap = wrap.filter(|_| crate::layer_multi_cmds::wraps_linked_masks(&l.content));
     if let Some(m) = &mut l.mask
         && m.linked

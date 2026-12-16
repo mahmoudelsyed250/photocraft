@@ -177,7 +177,10 @@ pub(super) fn merge_layers(s: &mut Session) -> Result<Value> {
                 .map(|p| (1..p.len()).filter_map(|n| st.doc.layer_at(&p[..n]).map(|a| a.id)).collect())
                 .unwrap_or_default();
             ids.iter().any(|&id| {
-                let own = st.doc.layer(id).is_some_and(|l| l.has_active_anim_motion() || l.has_active_anim_fx());
+                let own = st
+                    .doc
+                    .layer(id)
+                    .is_some_and(|l| l.has_active_anim_motion() || l.has_active_anim_fx() || l.has_active_anim_puppet());
                 let unshared_anc = st.doc.path_of(id).is_some_and(|p| {
                     (1..p.len()).any(|n| {
                         st.doc
