@@ -682,9 +682,27 @@ fn advance_auto_next(app: &mut PhotocraftApp, current_frame: usize) {
 }
 
 fn commit_smart_bucket_stroke(app: &mut PhotocraftApp, pts: &[[f64; 2]], erasing: bool, frame: usize) {
+    let active_id = app.session.active().and_then(|st| st.active_layer);
+    let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
+    let ac = &app.ui.timeline.anim_color;
+    let apply_multi = ac.bucket_apply_selected && selected_frames.len() > 1;
+    let inv_xform = if !apply_multi
+        && (ac.line_source == FillLineSource::CurrentLayer
+            || (ac.line_source == FillLineSource::RefLayer && ac.line_layer_id == active_id.map(|id| id.0)))
+    {
+        super::strokes::active_layer_paint_xform(app, &json!("pixels")).map(|(_, inv, _)| inv)
+    } else {
+        None
+    };
     let mut seeds: Vec<[i32; 2]> = Vec::with_capacity(pts.len());
     for p in pts {
-        let s = [p[0].round() as i32, p[1].round() as i32];
+        let mapped = if let Some(inv) = inv_xform {
+            let q = inv.apply(photocraft_geom::Point::new(p[0], p[1]));
+            [q.x, q.y]
+        } else {
+            *p
+        };
+        let s = [mapped[0].round() as i32, mapped[1].round() as i32];
         if seeds.last().copied() != Some(s) {
             seeds.push(s);
         }
@@ -692,10 +710,6 @@ fn commit_smart_bucket_stroke(app: &mut PhotocraftApp, pts: &[[f64; 2]], erasing
     if seeds.is_empty() {
         return;
     }
-    let active_id = app.session.active().and_then(|st| st.active_layer);
-    let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
-    let ac = &app.ui.timeline.anim_color;
-    let apply_multi = ac.bucket_apply_selected && selected_frames.len() > 1;
     let mut params = json!({
         "gapRadius": ac.gap_radius,
         "areaScale": ac.area_scale,
@@ -803,6 +817,19 @@ fn commit_enclose_polygon(app: &mut PhotocraftApp, pts: Vec<[f64; 2]>, was_erasi
     let active_id = app.session.active().and_then(|st| st.active_layer);
     let selected_frames: Vec<usize> = app.ui.timeline.selection.active_layer_frames(active_id).into_iter().collect();
     let ac = &app.ui.timeline.anim_color;
+    let pts = if selected_frames.len() <= 1
+        && (enclose_mode != EncloseSubMode::EncloseLineart || ac.line_source == FillLineSource::CurrentLayer)
+        && let Some((_, inv, _)) = super::strokes::active_layer_paint_xform(app, &json!("pixels"))
+    {
+        pts.into_iter()
+            .map(|p| {
+                let q = inv.apply(photocraft_geom::Point::new(p[0], p[1]));
+                [q.x, q.y]
+            })
+            .collect()
+    } else {
+        pts
+    };
     let mut params = json!({
         "points": pts,
         "mode": mode_str,

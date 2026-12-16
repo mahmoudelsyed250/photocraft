@@ -226,7 +226,18 @@ pub fn finish_stroke(app: &mut PhotocraftApp, tool: Tool, points: &[[f64; 3]], m
 /// [`finish_stroke`], with a History Brush stroke's options as they were at the press.
 pub(crate) fn finish_stroke_with(app: &mut PhotocraftApp, tool: Tool, points: &[[f64; 3]], mods: egui::Modifiers, line: bool, history: Option<Value>) -> bool {
     let o = app.ui.tool_options.clone();
-    let pts = json!(points);
+    let target = crate::canvas::paint_target(app);
+    let layer_xform = crate::canvas::strokes::tool_uses_layer_paint_xform(app, tool)
+        .then(|| crate::canvas::strokes::active_layer_paint_xform(app, &target))
+        .flatten();
+    let mapped_points;
+    let effective_points: &[[f64; 3]] = if let Some((_, inv, _)) = layer_xform {
+        mapped_points = crate::canvas::strokes::map_points_for_layer_xform(points, &inv);
+        &mapped_points
+    } else {
+        points
+    };
+    let pts = json!(effective_points);
     let (cmd, mut p): (&str, Value) = match tool {
         Tool::SpotHealing => ("paint.spotHealing", json!({"type": o.spot_type, "sampleAllLayers": o.sample_all.spot_healing})),
         Tool::Remove => {
@@ -234,11 +245,11 @@ pub(crate) fn finish_stroke_with(app: &mut PhotocraftApp, tool: Tool, points: &[
                 remove_pending_add(app, points);
                 return true;
             }
-            ("paint.remove", remove_params(&o, crate::canvas::paint_target(app).as_str() == Some("pixels")))
+            ("paint.remove", remove_params(&o, target.as_str() == Some("pixels")))
         }
         Tool::MixerBrush => ("paint.mixerBrush", json!({})),
         Tool::ColorReplacement => ("paint.colorReplacement", color_replacement_params(app)),
-        Tool::PatternStamp => ("paint.patternStamp", pattern_stamp_params(app, points)),
+        Tool::PatternStamp => ("paint.patternStamp", pattern_stamp_params(app, effective_points)),
         Tool::Healing | Tool::CloneStamp => {
             if healing_refused(app, tool) {
                 return true;
@@ -286,7 +297,13 @@ pub(crate) fn finish_stroke_with(app: &mut PhotocraftApp, tool: Tool, points: &[
     };
     p["points"] = pts;
     // The layer mask, an alpha channel or the Quick Mask when targeted, as the Brush paints.
-    p["target"] = crate::canvas::paint_target(app);
+    p["target"] = target;
+    if let Some((_, _, avg_scale)) = layer_xform
+        && p.get("block").and_then(Value::as_bool) != Some(true)
+    {
+        let min_size = if tool == Tool::ColorReplacement { 0.5 } else { 1.0 };
+        crate::canvas::strokes::apply_layer_scale_to_brush_size(app, &mut p, avg_scale, min_size);
+    }
     crate::canvas::unsmoothed_line(&mut p, line);
     let result = app.run(cmd, p);
     app.retouch_from_live = matches!(&result, Ok(r) if r.get("fromLive").and_then(Value::as_bool) == Some(true));

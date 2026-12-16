@@ -438,7 +438,21 @@ fn render_detail(
     Some(DetailTexture { texture, plan, out, revision: now.0, preview_key: now.1, rendered: true })
 }
 
-fn layer_in_active_anim_fx_chain(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>) -> bool {
+fn layer_has_effective_anim_fx_for_damage(
+    l: &photocraft_doc::Layer,
+    active_layer: Option<photocraft_doc::LayerId>,
+    rest_pose: bool,
+) -> bool {
+    if rest_pose && Some(l.id) == active_layer {
+        l.anim_fx
+            .as_deref()
+            .is_some_and(|fx| fx.enabled && (fx.light_rays.enabled || fx.water.enabled || fx.cel_shading.enabled))
+    } else {
+        l.has_active_anim_fx()
+    }
+}
+
+fn layer_in_active_anim_fx_chain(doc: &photocraft_doc::Document, active_layer: Option<photocraft_doc::LayerId>, rest_pose: bool) -> bool {
     if !doc.has_active_anim_fx() {
         return false;
     }
@@ -448,7 +462,10 @@ fn layer_in_active_anim_fx_chain(doc: &photocraft_doc::Document, active_layer: O
     let Some(path) = doc.path_of(lid) else {
         return true;
     };
-    if (1..=path.len()).any(|depth| doc.layer_at(&path[..depth]).is_some_and(photocraft_doc::Layer::has_active_anim_fx)) {
+    if (1..=path.len()).any(|depth| {
+        doc.layer_at(&path[..depth])
+            .is_some_and(|l| layer_has_effective_anim_fx_for_damage(l, active_layer, rest_pose))
+    }) {
         return true;
     }
     let Some((&idx, parent_path)) = path.split_last() else {
@@ -469,14 +486,14 @@ fn layer_in_active_anim_fx_chain(doc: &photocraft_doc::Document, active_layer: O
     if !siblings[idx].clipped && !has_clipped_above {
         return false;
     }
-    if siblings[base].has_active_anim_fx() {
+    if layer_has_effective_anim_fx_for_damage(&siblings[base], active_layer, rest_pose) {
         return true;
     }
     siblings
         .iter()
         .skip(base + 1)
         .take_while(|sib| sib.clipped)
-        .any(|sib| sib.visible && sib.has_active_anim_fx())
+        .any(|sib| sib.visible && layer_has_effective_anim_fx_for_damage(sib, active_layer, rest_pose))
 }
 
 fn project_stroke_damage_with(
@@ -488,7 +505,7 @@ fn project_stroke_damage_with(
     if r.is_empty() {
         return r;
     }
-    if layer_in_active_anim_fx_chain(doc, active_layer) {
+    if layer_in_active_anim_fx_chain(doc, active_layer, rest_pose) {
         return doc.bounds();
     }
     if !rest_pose
@@ -1173,5 +1190,56 @@ mod playback_proxy_tests {
 
         let dmg_fx = super::project_stroke_damage(doc, Some(fx_layer_id), local_dab);
         assert_eq!(dmg_fx, doc.bounds(), "layer with active Anim FX must redraw full doc bounds");
+    }
+
+    #[test]
+    fn rest_pose_disables_wave_warp_in_display_doc_and_keeps_local_stroke_damage() {
+        use photocraft_doc::{AnimFxCelShading, AnimFxWave, LayerAnimFx};
+        use std::sync::Arc;
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 256, "height": 256 })).expect("new doc");
+
+        let wave_layer_id = {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = Arc::make_mut(&mut st.doc);
+            let l0 = &mut doc.layers[0];
+            assert!(l0.anim_motion.is_none());
+            l0.anim_fx = Some(Box::new(LayerAnimFx {
+                enabled: true,
+                wave: AnimFxWave { enabled: true, ..Default::default() },
+                cel_shading: AnimFxCelShading { enabled: false, ..Default::default() },
+                ..Default::default()
+            }));
+            l0.id
+        };
+
+        // Rest Pose OFF: display_doc keeps wave.enabled = true and stroke damage is full doc bounds.
+        app.ui.timeline.layer_motion_ui.rest_pose = false;
+        let (normal_doc, _) = super::display_doc(&mut app, 0);
+        assert!(
+            normal_doc.layer(wave_layer_id).expect("layer").anim_fx.as_deref().expect("fx").wave.enabled,
+            "Rest Pose OFF must preserve wave.enabled"
+        );
+        let local_dab = super::DRect::new(90, 90, 110, 110);
+        let committed = &app.session.active().expect("doc").doc;
+        assert_eq!(
+            super::project_stroke_damage_with(committed, Some(wave_layer_id), local_dab, false),
+            committed.bounds(),
+            "Rest Pose OFF on Wave layer must recomposite full doc bounds"
+        );
+
+        // Rest Pose ON: display_doc disables wave.enabled (even without LayerMotion) and damage stays local.
+        app.ui.timeline.layer_motion_ui.rest_pose = true;
+        let (rest_doc, rest_key) = super::display_doc(&mut app, 0);
+        assert_ne!(rest_key, 0, "Rest Pose on Wave-only layer must produce a non-zero preview key");
+        assert!(
+            !rest_doc.layer(wave_layer_id).expect("layer").anim_fx.as_deref().expect("fx").wave.enabled,
+            "Rest Pose ON must disable wave.enabled in display_doc"
+        );
+        let committed = &app.session.active().expect("doc").doc;
+        let dmg_rest = super::project_stroke_damage_with(committed, Some(wave_layer_id), local_dab, true);
+        assert_eq!(dmg_rest, local_dab, "Rest Pose ON on Wave-only layer must keep local dab damage");
+        assert_ne!(dmg_rest, committed.bounds(), "Rest Pose ON must not force full-canvas recomposite");
     }
 }

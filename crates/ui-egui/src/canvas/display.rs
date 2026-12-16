@@ -203,12 +203,12 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
         if app.ui.timeline.layer_motion_ui.rest_pose
             && app.session.active_index() == Some(idx)
             && let Some(active_id) = active_layer
-            && layer_or_ancestor_has_active_motion(&stroke_doc, active_id)
+            && layer_or_ancestor_has_active_motion_or_warp(&stroke_doc, active_id)
         {
             let key = base_key ^ REST_POSE_KEY_BIT;
             if let Some(shown) = memo_display(app, &stroke_doc, key, || {
                 let mut doc = (*stroke_doc).clone();
-                disable_motion_along_path(&mut doc, active_id);
+                disable_motion_and_warp_for_rest_pose(&mut doc, active_id);
                 Some(doc)
             }) {
                 return (shown, key);
@@ -284,6 +284,10 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     (snapshot, 0)
 }
 
+pub(crate) fn layer_has_active_warp_fx(layer: &photocraft_doc::Layer) -> bool {
+    layer.anim_fx.as_deref().is_some_and(|fx| fx.enabled && (fx.wave.enabled || fx.turbulence.enabled))
+}
+
 fn layer_or_ancestor_has_active_motion(doc: &Document, layer_id: photocraft_doc::LayerId) -> bool {
     let Some(path) = doc.path_of(layer_id) else {
         return false;
@@ -298,17 +302,26 @@ fn layer_or_ancestor_has_active_motion(doc: &Document, layer_id: photocraft_doc:
     false
 }
 
-fn disable_motion_along_path(doc: &mut Document, layer_id: photocraft_doc::LayerId) {
-    let Some(path) = doc.path_of(layer_id) else {
-        return;
-    };
-    for len in 1..=path.len() {
-        if let Some(prefix) = path.get(..len)
-            && let Some(layer) = doc.layer_at_mut(prefix)
-            && let Some(motion) = layer.anim_motion.as_deref_mut()
-        {
-            motion.enabled = false;
+fn layer_or_ancestor_has_active_motion_or_warp(doc: &Document, layer_id: photocraft_doc::LayerId) -> bool {
+    layer_or_ancestor_has_active_motion(doc, layer_id) || doc.layer(layer_id).is_some_and(layer_has_active_warp_fx)
+}
+
+fn disable_motion_and_warp_for_rest_pose(doc: &mut Document, layer_id: photocraft_doc::LayerId) {
+    if let Some(path) = doc.path_of(layer_id) {
+        for len in 1..=path.len() {
+            if let Some(prefix) = path.get(..len)
+                && let Some(layer) = doc.layer_at_mut(prefix)
+                && let Some(motion) = layer.anim_motion.as_deref_mut()
+            {
+                motion.enabled = false;
+            }
         }
+    }
+    if let Some(layer) = doc.layer_mut(layer_id)
+        && let Some(fx) = layer.anim_fx.as_deref_mut()
+    {
+        fx.wave.enabled = false;
+        fx.turbulence.enabled = false;
     }
 }
 
@@ -338,7 +351,8 @@ fn apply_timeline_live_previews(
         app.ui.timeline.layer_motion_ui.rest_pose
             && app.session.active_index() == Some(idx)
             && motion_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
-            && layer_or_ancestor_has_active_motion(snapshot, aid)
+            && fx_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
+            && layer_or_ancestor_has_active_motion_or_warp(snapshot, aid)
     });
     if fx_preview.is_none() && motion_preview.is_none() && rest_target.is_none() {
         return None;
@@ -380,7 +394,7 @@ fn apply_timeline_live_previews(
             lm.anim_fx = Some(Box::new(fx));
         }
         if let Some(aid) = rest_target {
-            disable_motion_along_path(&mut doc, aid);
+            disable_motion_and_warp_for_rest_pose(&mut doc, aid);
         }
         if let Some(preview) = motion_preview
             && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))

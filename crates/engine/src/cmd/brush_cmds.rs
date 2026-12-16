@@ -113,6 +113,52 @@ pub(crate) fn layer_non_identity_xform(
     world.inverse().map(|inv| (world, inv))
 }
 
+/// Pins `LayerMotion::pivot` from `None` (Auto) to the pre-paint bounds center along the ancestor
+/// chain of `layer_id` whenever `Rotation`, `ScaleX`, or `ScaleY` is keyed. Without pinning, adding
+/// pixels outside the existing bounds shifts `default_layer_pivot` mid-stroke and on commit,
+/// teleporting the rotated/scaled drawing off the cursor.
+pub(crate) fn pin_auto_motion_pivot_before_paint(doc: &mut photocraft_doc::Document, layer_id: photocraft_doc::LayerId) {
+    let locks = doc.effective_locks(layer_id);
+    if locks.all || locks.pixels {
+        return;
+    }
+    if !doc.layer(layer_id).is_some_and(|l| matches!(l.content, LayerContent::Raster(_))) {
+        return;
+    }
+    let Some(path) = doc.path_of(layer_id) else {
+        return;
+    };
+    let canvas = doc.bounds();
+    for len in 1..=path.len() {
+        let Some(prefix) = path.get(..len) else {
+            break;
+        };
+        let Some(layer) = doc.layer_at_mut(prefix) else {
+            continue;
+        };
+        let needs_pin = layer.anim_motion.as_deref().is_some_and(|m| {
+            use photocraft_doc::motion::AnimChannelId;
+            m.enabled
+                && m.pivot.is_none()
+                && [AnimChannelId::Rotation, AnimChannelId::ScaleX, AnimChannelId::ScaleY]
+                    .into_iter()
+                    .any(|ch| m.track(ch).is_some_and(|t| !t.is_empty()))
+        });
+        if !needs_pin {
+            continue;
+        }
+        let p = photocraft_compose::default_layer_pivot(layer, canvas);
+        if p[0].is_finite() && p[1].is_finite() {
+            let max_off = photocraft_doc::motion::MAX_MOTION_OFFSET_PX;
+            let px = (p[0] as f32).clamp(-max_off, max_off);
+            let py = (p[1] as f32).clamp(-max_off, max_off);
+            if let Some(m) = layer.anim_motion.as_deref_mut() {
+                m.pivot = Some([px, py]);
+            }
+        }
+    }
+}
+
 /// Where a stroke can change pixels: the canvas plus any pixels the layer already holds past its
 /// edge (a moved layer keeps them, #5067), expanded by the inverse-mapped canvas bounds when the
 /// target layer carries a non-identity [`photocraft_doc::LayerMotion`] world transform so strokes
@@ -1082,8 +1128,12 @@ fn color_replacement(s: &mut Session, p: &Value) -> Result<Value> {
     // The reference application names every click, stroke and Shift+click segment "Color
     // Replacement Tool" (#11933); the command's label is the same, so recorded actions match.
     let dmg = s.edit(COLOR_REPLACEMENT_STEP, |doc, _| {
-        let sel = doc.selection.clone();
+        let canvas = doc.bounds();
+        let tile_bounds = doc.layer(id).and_then(photocraft_doc::Layer::surface).map_or(Rect::EMPTY, Surface::tile_bounds);
+        let clip = paintable_area_for_layer(doc, Some(id), canvas, tile_bounds);
+        let sel = selection_in_layer_space(doc, Some(id), doc.selection.as_ref(), clip);
         let lock = doc.effective_locks(id).transparency;
+        pin_auto_motion_pivot_before_paint(doc, id);
         let surf = paint_surface(doc, id, &json!({}))?;
         apply_color_replacement(surf, &stroke, &rs, sel.as_ref(), lock).map_err(|e| bad("paint.colorReplacement", e.to_string()))
     })?;
@@ -1721,5 +1771,117 @@ mod motion_paint_tests {
         let outside = comp.get(16, 24);
         assert!(inside[0] > 0.9 && inside[3] > 0.9, "committed stroke must paint inside canvas selection [40..56], got {inside:?}");
         assert!(outside[3] < 0.05, "committed stroke must leave outside canvas [8..24] untouched, got {outside:?}");
+    }
+
+    #[test]
+    fn painting_on_auto_pivot_rotated_scaled_unlinked_held_frame_pins_pivot_and_lands_exact() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 128, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        let lid = photocraft_doc::LayerId(
+            s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap()["layer"].as_u64().unwrap(),
+        );
+        s.execute("animation.setAutoUnlink", json!({"enabled": true})).unwrap();
+
+        // Paint a blue square on F1 (frame 0) at [24..44, 24..44], then hold for 20 frames.
+        s.execute("select.rect", json!({"x": 24, "y": 24, "width": 20, "height": 20})).unwrap();
+        s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("animation.cel.stretch", json!({"frame": 0, "delta": 19})).unwrap();
+
+        // Key posX/posY/scaleX/scaleY/rotation from F1 (0) to F20 (19) with pivot: None (Auto).
+        s.execute(
+            "animation.motion.setKey",
+            json!({
+                "layer": lid.0,
+                "frame": 0,
+                "channels": { "posX": 0.0, "posY": 0.0, "scaleX": 1.0, "scaleY": 1.0, "rotation": 0.0 }
+            }),
+        )
+        .unwrap();
+        s.execute(
+            "animation.motion.setKey",
+            json!({
+                "layer": lid.0,
+                "frame": 19,
+                "channels": { "posX": 30.0, "posY": 20.0, "scaleX": 1.6, "scaleY": 1.4, "rotation": 45.0 }
+            }),
+        )
+        .unwrap();
+        assert!(
+            s.active().unwrap().doc.layer(lid).unwrap().anim_motion.as_deref().unwrap().pivot.is_none(),
+            "pivot must start as None (Auto)"
+        );
+
+        // Jump to F6 (frame 5) and capture pre-paint world transform and square center position.
+        s.execute("timeline.setFrame", json!({"frame": 5})).unwrap();
+        let (world_before, old_sq_canvas, exp_before, undo_before) = {
+            let st = s.active().unwrap();
+            let world = photocraft_compose::layer_world_affine(&st.doc, lid, 5);
+            let sq_c = world.apply(photocraft_geom::Point::new(34.0, 34.0));
+            let exp = st.doc.layer(lid).unwrap().video.as_ref().unwrap().exposure.clone();
+            (world, sq_c, exp, st.history.entries().len())
+        };
+        let inv_before = world_before.inverse().expect("invertible motion transform");
+
+        // Choose a canvas cursor far outside the old square, and inverse-map to rest-pose coords.
+        let cursor_canvas = photocraft_geom::Point::new(96.0, 92.0);
+        let cursor_rest = inv_before.apply(cursor_canvas);
+        let stroke_params = json!({
+            "points": [[cursor_rest.x, cursor_rest.y]],
+            "size": 10.0,
+            "hardness": 1.0,
+            "color": "#ff0000",
+            "brush": {"smoothing": {"enabled": false}}
+        });
+
+        // (a) LiveStroke::begin pins pivot on live.doc so red stroke lands at exact cursor without shifting old blue square.
+        let live = super::LiveStroke::begin(&s, &stroke_params).unwrap();
+        let live_pivot = live.doc.layer(lid).unwrap().anim_motion.as_deref().unwrap().pivot;
+        assert!(live_pivot.is_some(), "LiveStroke::begin must pin auto pivot before painting");
+        let comp_live = photocraft_compose::render_at_frame(&live.doc, live.doc.bounds(), 5);
+        let live_cursor_px = comp_live.get(cursor_canvas.x.floor() as i32, cursor_canvas.y.floor() as i32);
+        let live_sq_px = comp_live.get(old_sq_canvas.x.floor() as i32, old_sq_canvas.y.floor() as i32);
+        assert!(live_cursor_px[0] > 0.9 && live_cursor_px[3] > 0.9, "live red stroke must land at canvas cursor, got {live_cursor_px:?}");
+        assert!(live_sq_px[2] > 0.9 && live_sq_px[3] > 0.9, "live stroke must not shift existing blue square, got {live_sq_px:?}");
+
+        // (b) paint.stroke unlinks F6 cleanly and pins pivot in 1 atomic Undo step with F1 and F6 aligned.
+        s.execute("paint.stroke", stroke_params).unwrap();
+        let st_after = s.active().unwrap();
+        assert_eq!(st_after.history.entries().len(), undo_before + 1, "paint + auto-unlink + pivot pin must be 1 atomic Undo step");
+        let pinned_pivot = st_after.doc.layer(lid).unwrap().anim_motion.as_deref().unwrap().pivot;
+        assert_eq!(pinned_pivot, live_pivot, "committed pinned pivot must match LiveStroke");
+        let v_after = st_after.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v_after.cel_at(0), Some(exp_before[0]), "F1 must keep original cel");
+        assert_ne!(v_after.cel_at(5), Some(exp_before[0]), "F6 must be unlinked into a new cel");
+
+        let comp_f5 = photocraft_compose::render_at_frame(&st_after.doc, st_after.doc.bounds(), 5);
+        let f5_cursor_px = comp_f5.get(cursor_canvas.x.floor() as i32, cursor_canvas.y.floor() as i32);
+        let f5_sq_px = comp_f5.get(old_sq_canvas.x.floor() as i32, old_sq_canvas.y.floor() as i32);
+        assert!(f5_cursor_px[0] > 0.9 && f5_cursor_px[3] > 0.9, "committed red stroke must land at canvas cursor, got {f5_cursor_px:?}");
+        assert!(f5_sq_px[2] > 0.9 && f5_sq_px[3] > 0.9, "committed stroke must keep old blue square aligned on F6, got {f5_sq_px:?}");
+
+        let comp_f0 = photocraft_compose::render_at_frame(&st_after.doc, st_after.doc.bounds(), 0);
+        let f0_sq_px = comp_f0.get(34, 34);
+        assert!(f0_sq_px[2] > 0.9 && f0_sq_px[3] > 0.9, "F1 blue square must remain aligned at (34, 34), got {f0_sq_px:?}");
+        assert!(comp_f0.get(cursor_canvas.x.floor() as i32, cursor_canvas.y.floor() as i32)[3] < 0.05, "F1 must remain unpolluted by unlinked F6 stroke");
+
+        // (c) 1 edit.undo restores pixels, exposure, and pivot == None.
+        s.execute("edit.undo", json!({})).unwrap();
+        let st_undone = s.active().unwrap();
+        assert!(
+            st_undone.doc.layer(lid).unwrap().anim_motion.as_deref().unwrap().pivot.is_none(),
+            "single undo must restore pivot == None"
+        );
+        assert_eq!(
+            st_undone.doc.layer(lid).unwrap().video.as_ref().unwrap().exposure,
+            exp_before,
+            "single undo must restore exposure"
+        );
+        let comp_undone = photocraft_compose::render_at_frame(&st_undone.doc, st_undone.doc.bounds(), 5);
+        assert!(
+            comp_undone.get(cursor_canvas.x.floor() as i32, cursor_canvas.y.floor() as i32)[3] < 0.05,
+            "single undo must remove painted red stroke"
+        );
     }
 }

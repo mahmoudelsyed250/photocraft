@@ -136,6 +136,13 @@ impl Document {
                 cam.eval_final_at_f64((frame as f64) - half, fps).hash_into(&mut h);
                 cam.eval_final_at_f64((frame as f64) + half, fps).hash_into(&mut h);
             }
+            cam.post_fx.hash_into(&mut h);
+            cam.particles.hash_into(&mut h);
+            if cam.particles.is_active()
+                || (cam.post_fx.is_active() && cam.post_fx.film_grain.enabled && cam.post_fx.film_grain.animated)
+            {
+                frame.hash(&mut h);
+            }
         } else {
             0u8.hash(&mut h);
         }
@@ -1337,5 +1344,60 @@ mod tests {
         assert!(doc.has_depth_layers());
         doc.layers[0].anim_motion.as_mut().expect("motion").enabled = false;
         assert!(!doc.has_depth_layers(), "disabled anim_motion must not count as a depth layer");
+    }
+
+    #[test]
+    fn content_stamp_tracks_camera_post_fx_particles_and_animated_grain() {
+        let mut doc = animated();
+        doc.layers[0].video.as_mut().expect("video").exposure = vec![CelId(1); 6];
+        let mut tl = crate::Timeline::new(6, 24.0);
+        let mut cam = crate::CameraTrack::default();
+        cam.set_key(crate::CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: crate::CameraInterp::Hold, ..Default::default() });
+        tl.camera = Some(cam);
+        doc.timeline = Some(tl);
+
+        let base_f0 = doc.content_stamp(0);
+        assert_eq!(base_f0, doc.content_stamp(1), "held frames with static camera share content_stamp");
+
+        // Enable static (non-animated) film grain: invalidates stamp, keeps held frames equal.
+        {
+            let c = doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam");
+            c.post_fx.enabled = true;
+            c.post_fx.film_grain.enabled = true;
+            c.post_fx.film_grain.animated = false;
+        }
+        let static_grain_f0 = doc.content_stamp(0);
+        assert_ne!(base_f0, static_grain_f0, "enabling camera post_fx must invalidate content_stamp");
+        assert_eq!(static_grain_f0, doc.content_stamp(1), "static non-animated film grain keeps equal stamps across held frames");
+
+        // Editing post_fx parameter invalidates content_stamp.
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").post_fx.film_grain.amount = 0.4;
+        let edited_grain_f0 = doc.content_stamp(0);
+        assert_ne!(static_grain_f0, edited_grain_f0, "editing camera post_fx must invalidate content_stamp");
+        assert_eq!(edited_grain_f0, doc.content_stamp(1));
+
+        // Animated film grain differentiates held frames f0 != f1.
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").post_fx.film_grain.animated = true;
+        assert_ne!(doc.content_stamp(0), doc.content_stamp(1), "animated film grain must vary content_stamp across held frames");
+
+        // Turning off post_fx restores equal held stamps.
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").post_fx.enabled = false;
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
+
+        // Active camera particles invalidate stamp and differentiate held frames f0 != f1.
+        let before_particles = doc.content_stamp(0);
+        {
+            let c = doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam");
+            c.particles.enabled = true;
+            c.particles.count = 120;
+            c.particles.opacity = 0.8;
+        }
+        let particles_f0 = doc.content_stamp(0);
+        let particles_f1 = doc.content_stamp(1);
+        assert_ne!(before_particles, particles_f0, "enabling camera particles must invalidate content_stamp");
+        assert_ne!(particles_f0, particles_f1, "active camera particles must vary content_stamp across held frames");
+
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").particles.count = 240;
+        assert_ne!(particles_f0, doc.content_stamp(0), "editing camera particles must invalidate content_stamp");
     }
 }

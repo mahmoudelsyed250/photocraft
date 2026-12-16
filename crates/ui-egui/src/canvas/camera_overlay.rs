@@ -151,7 +151,7 @@ impl CameraPreviewCachePool {
         let w = buf.rect.width().max(1);
         let h = buf.rect.height().max(1);
         let rgba_bytes = buffer_to_rgba_bytes(buf);
-        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba_bytes);
+        let img = rgba_bytes_to_color_image(&rgba_bytes, w as usize, h as usize);
         let invalid_gray_fp = scene_fp.wrapping_add(1);
         let used = self.next_tick();
 
@@ -664,25 +664,67 @@ fn resolve_preview_document(doc: &Document, frame: usize, cur_frame: usize, div:
 }
 
 fn buffer_to_rgba_bytes(buf: &photocraft_compose::Buffer) -> Vec<u8> {
-    let w = buf.rect.width() as usize;
-    let h = buf.rect.height() as usize;
-    let mut bytes = Vec::with_capacity(w * h * 4);
-    for px in &buf.px {
-        bytes.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-        bytes.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-        bytes.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
-        bytes.push((px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let mut bytes = vec![0u8; buf.px.len() * 4];
+    let convert = |out: &mut [u8], src: &[[f32; 4]]| {
+        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *o = [q(p[0]), q(p[1]), q(p[2]), q(p[3])];
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        bytes
+            .par_chunks_mut(16 * 1024 * 4)
+            .zip(buf.px.par_chunks(16 * 1024))
+            .for_each(|(o, s)| convert(o, s));
     }
+    #[cfg(target_arch = "wasm32")]
+    convert(&mut bytes, &buf.px);
     bytes
 }
 
-fn rgba_bytes_to_grayscale_image(rgba: &[u8], w: usize, h: usize) -> egui::ColorImage {
-    let mut gray = Vec::with_capacity(rgba.len());
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round().clamp(0.0, 255.0) as u8;
-        gray.extend_from_slice(&[luma, luma, luma, a]);
+fn rgba_bytes_to_color_image(rgba: &[u8], w: usize, h: usize) -> egui::ColorImage {
+    let src = rgba.as_chunks::<4>().0;
+    let mut pixels = vec![Color32::TRANSPARENT; src.len()];
+    let convert = |out: &mut [Color32], src: &[[u8; 4]]| {
+        for (o, &[r, g, b, a]) in out.iter_mut().zip(src) {
+            *o = Color32::from_rgba_unmultiplied(r, g, b, a);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        pixels
+            .par_chunks_mut(16 * 1024)
+            .zip(src.par_chunks(16 * 1024))
+            .for_each(|(o, s)| convert(o, s));
     }
-    egui::ColorImage::from_rgba_unmultiplied([w, h], &gray)
+    #[cfg(target_arch = "wasm32")]
+    convert(&mut pixels, src);
+    egui::ColorImage::new([w, h], pixels)
+}
+
+fn rgba_bytes_to_grayscale_image(rgba: &[u8], w: usize, h: usize) -> egui::ColorImage {
+    let src = rgba.as_chunks::<4>().0;
+    let mut pixels = vec![Color32::TRANSPARENT; src.len()];
+    let convert = |out: &mut [Color32], src: &[[u8; 4]]| {
+        for (o, &[r, g, b, a]) in out.iter_mut().zip(src) {
+            let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round().clamp(0.0, 255.0) as u8;
+            *o = Color32::from_rgba_unmultiplied(luma, luma, luma, a);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        pixels
+            .par_chunks_mut(16 * 1024)
+            .zip(src.par_chunks(16 * 1024))
+            .for_each(|(o, s)| convert(o, s));
+    }
+    #[cfg(target_arch = "wasm32")]
+    convert(&mut pixels, src);
+    egui::ColorImage::new([w, h], pixels)
 }
 
 fn preview_target_dims(out_spec: photocraft_geom::Size, rect: Rect, ppp: f32, playing: bool) -> (u32, u32) {
@@ -862,8 +904,10 @@ pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
 
 /// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.
 pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &CameraPreviewRequest<'_>) -> Option<egui::TextureId> {
+    let live = super::strokes::live_stroke(app, req.idx);
+    let live_hash = live.map_or(0, |l| l.display_key().wrapping_mul(0x517c_c1b7_2722_0a95));
     let st = app.session.documents().get(req.idx)?;
-    let doc = &st.doc;
+    let doc = live.map_or(&st.doc, |l| l.doc());
     let tl = doc.timeline.as_ref()?;
     let default_cam = CameraTrack::default();
     let cam = doc
@@ -897,7 +941,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         .as_ref()
         .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame);
     let (frame_doc, motion_hash) = apply_live_layer_motion_override(frame_doc, motion_preview, st.revision);
-    let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash;
+    let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash ^ live_hash;
     let resolved = frame_doc.doc();
 
     let (temp_cam, pose, depth_pose) = build_preview_override_camera(app, cam, req.frame, tl.fps);
@@ -1002,7 +1046,7 @@ fn paint_live_camera_frame_preview(
             req_w,
             req_h,
             value_check: false,
-            throttle_stroke: false,
+            throttle_stroke: true,
         },
     ) else {
         return;

@@ -309,11 +309,16 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let dither = b(p, "dither", true); // Photoshop dithers gradients by default (reduces banding).
     let layer = if p.get("layer").is_some() { Some(crate::commands::layer_param(s, p)?) } else { s.active().and_then(|st| st.active_layer) };
     let frame_targets = crate::video_cmds::parse_frame_targets("paint.gradient", p)?;
-    let is_pixels_target = matches!(crate::channel_cmds::target_of(p), crate::channel_cmds::Target::Pixels);
+    let target = crate::channel_cmds::target_of(p);
+    let is_pixels_target = matches!(target, crate::channel_cmds::Target::Pixels);
+    let is_layer_target = matches!(
+        target,
+        crate::channel_cmds::Target::Pixels | crate::channel_cmds::Target::Mask | crate::channel_cmds::Target::FilterMask
+    );
     s.edit("Gradient", |doc, _| {
-        let sel = doc.selection.clone();
-        let area = sel.as_ref().map(|m| m.content_bounds()).filter(|r| !r.is_empty()).unwrap_or_else(|| doc.bounds()).intersect(&doc.bounds());
         if let Some(targets) = frame_targets.as_deref().filter(|t| !t.is_empty() && is_pixels_target) {
+            let sel = doc.selection.clone();
+            let area = sel.as_ref().map(|m| m.content_bounds()).filter(|r| !r.is_empty()).unwrap_or_else(|| doc.bounds()).intersect(&doc.bounds());
             for (lid, _) in targets {
                 let l = doc.layer(*lid).ok_or(EngineError::NoLayer(*lid))?;
                 let locks = doc.effective_locks(*lid);
@@ -345,6 +350,16 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
                 crate::video_cmds::sync(doc);
             }
         } else {
+            let (sel, area) = if is_layer_target && crate::brush_cmds::layer_non_identity_xform(doc, layer).is_some() {
+                let paintable = bucket_paint_area(doc, layer, p);
+                let sel = crate::brush_cmds::selection_in_layer_space(doc, layer, doc.selection.as_ref(), paintable);
+                let area = sel.as_ref().map(|m| m.content_bounds()).filter(|r| !r.is_empty()).unwrap_or(paintable).intersect(&paintable);
+                (sel, area)
+            } else {
+                let sel = doc.selection.clone();
+                let area = sel.as_ref().map(|m| m.content_bounds()).filter(|r| !r.is_empty()).unwrap_or_else(|| doc.bounds()).intersect(&doc.bounds());
+                (sel, area)
+            };
             let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
             paint_gradient(surf, area, from, to, shape, &stops, reverse, opacity, blend, dither, sel.as_ref(), lock);
         }

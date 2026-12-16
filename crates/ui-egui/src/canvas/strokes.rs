@@ -351,26 +351,136 @@ pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke
     app.live_stroke.as_ref().filter(|l| app.drag.is_some() && l.doc == st.doc.id && l.revision == st.revision)
 }
 
-/// World-to-rest-pose painting transform `(world, inv, avg_scale)` for the active layer when it
-/// carries a non-identity [`photocraft_doc::LayerMotion`] transform (directly or via an ancestor
-/// rig group). Returns `None` for document-space targets (`"quickMask"` or alpha channels
-/// `{"channel": i}`), identity transforms, or singular matrices.
-pub(super) fn active_layer_paint_xform(app: &PhotocraftApp, target: &serde_json::Value) -> Option<(photocraft_geom::Affine, photocraft_geom::Affine, f64)> {
-    if app.ui.timeline.layer_motion_ui.rest_pose {
+fn group_is_splittable_passthrough(doc: &photocraft_doc::Document, prefix: &[usize], layer: &photocraft_doc::Layer) -> bool {
+    if layer.blend != photocraft_color::BlendMode::PassThrough {
+        return false;
+    }
+    let photocraft_doc::LayerContent::Group(g) = &layer.content else {
+        return false;
+    };
+    let has_clipped = if let Some((&idx, parent)) = prefix.split_last() {
+        let siblings = if parent.is_empty() {
+            doc.layers.as_slice()
+        } else {
+            doc.layer_at(parent).and_then(photocraft_doc::Layer::children).unwrap_or(&[])
+        };
+        siblings.get(idx + 1).is_some_and(|next| next.clipped)
+    } else {
+        false
+    };
+    !has_clipped
+        && layer.mask.is_none()
+        && layer.vector_mask.is_none()
+        && !photocraft_compose::effects::has_effects(layer)
+        && !layer.has_active_anim_fx()
+        && g.artboard.is_none()
+        && layer.frame.is_none()
+        && layer.blend_if.is_default()
+        && layer.excluded_channels == 0
+}
+
+fn resolve_layer_multiplane_props(
+    doc: &photocraft_doc::Document,
+    layer_id: photocraft_doc::LayerId,
+    frame: usize,
+) -> Option<(f32, bool, bool)> {
+    let path = doc.path_of(layer_id)?;
+    let mut ignore_camera = false;
+    let mut enclosing_plane: Option<(f32, bool)> = None;
+    for len in 1..=path.len() {
+        let prefix = path.get(..len)?;
+        let layer = doc.layer_at(prefix)?;
+        ignore_camera |= layer.ignore_camera;
+        if len < path.len() && enclosing_plane.is_none() && !group_is_splittable_passthrough(doc, prefix, layer) {
+            enclosing_plane = Some((photocraft_compose::layer_effective_z(layer, frame), layer.maintain_size));
+        }
+    }
+    if let Some((z_eff, maintain_size)) = enclosing_plane {
+        return Some((z_eff, maintain_size, ignore_camera));
+    }
+    let (&idx, parent) = path.split_last()?;
+    let siblings = if parent.is_empty() {
+        doc.layers.as_slice()
+    } else {
+        doc.layer_at(parent).and_then(photocraft_doc::Layer::children)?
+    };
+    let mut base = idx;
+    while base > 0 && siblings.get(base).is_some_and(|l| l.clipped) {
+        base -= 1;
+    }
+    let plane_layer = siblings.get(base)?;
+    Some((photocraft_compose::layer_effective_z(plane_layer, frame), plane_layer.maintain_size, ignore_camera))
+}
+
+fn camera_view_plane_affine(
+    app: &PhotocraftApp,
+    doc: &photocraft_doc::Document,
+    layer_id: photocraft_doc::LayerId,
+    frame: usize,
+) -> Option<photocraft_geom::Affine> {
+    if !app.ui.timeline.camera_view_active {
         return None;
     }
+    let tl = doc.timeline.as_ref()?;
+    let cam = super::camera_overlay::active_camera_for_preview(doc, frame).filter(|c| c.enabled)?;
+    let (z_eff, maintain_size, ignore_camera) = resolve_layer_multiplane_props(doc, layer_id, frame)?;
+    if !ignore_camera && !cam.multiplane.enabled {
+        return None;
+    }
+    let base_pose = super::camera_overlay::effective_preview_pose(app, cam, frame, tl.fps);
+    let out_size = cam.output_size(doc.size);
+    let eff_pose = if ignore_camera {
+        photocraft_doc::CameraPose::default()
+    } else {
+        let depth_pose = super::camera_overlay::effective_depth_pose(app, cam, frame);
+        let proj = cam.multiplane.project_layer(doc.size.width.max(1) as f32, z_eff, maintain_size, depth_pose);
+        if !proj.visible || proj.near_alpha <= 1e-5 {
+            base_pose
+        } else {
+            let eff_zoom = (base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
+            let pan_ratio = proj.parallax_factor / proj.scale.max(1e-4);
+            photocraft_doc::CameraPose {
+                x: base_pose.x * pan_ratio,
+                y: base_pose.y * pan_ratio,
+                zoom: eff_zoom,
+                rotation: base_pose.rotation,
+            }
+        }
+    };
+    let base_aff = base_pose.doc_from_viewport_affine(doc.size, out_size);
+    let plane_aff = eff_pose.doc_from_viewport_affine(doc.size, out_size);
+    let plane_inv = plane_aff.inverse()?;
+    Some(plane_inv.then(&base_aff))
+}
+
+/// World-to-rest-pose painting transform `(world, inv, avg_scale)` for the active layer when it
+/// carries a non-identity [`photocraft_doc::LayerMotion`] transform (directly or via an ancestor
+/// rig group) and/or a Look Through Camera Multiplane 2.5D or pinned HUD (`ignore_camera`)
+/// projection. Returns `None` for document-space targets (`"quickMask"` or alpha channels
+/// `{"channel": i}`), identity transforms, or singular matrices.
+pub(crate) fn active_layer_paint_xform(app: &PhotocraftApp, target: &serde_json::Value) -> Option<(photocraft_geom::Affine, photocraft_geom::Affine, f64)> {
     if target.as_str() == Some("quickMask") || target.as_object().is_some_and(|o| o.contains_key("channel")) {
         return None;
     }
     let st = app.session.active()?;
     let layer_id = st.active_layer?;
     let frame = st.doc.timeline.as_ref().map_or(0, |t| t.current);
-    let world = photocraft_compose::layer_world_affine(&st.doc, layer_id, frame);
+    let mut world = if app.ui.timeline.layer_motion_ui.rest_pose {
+        photocraft_geom::Affine::IDENTITY
+    } else {
+        photocraft_compose::layer_world_affine(&st.doc, layer_id, frame)
+    };
+    if let Some(cam_plane) = camera_view_plane_affine(app, &st.doc, layer_id, frame) {
+        world = world.then(&cam_plane);
+    }
+    if !world.m.iter().all(|a| a.is_finite()) {
+        return None;
+    }
     let is_identity = world
         .m
         .iter()
         .zip(photocraft_geom::Affine::IDENTITY.m)
-        .all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-5);
+        .all(|(&a, b)| (a - b).abs() <= 1e-5);
     if is_identity {
         return None;
     }
@@ -379,6 +489,48 @@ pub(super) fn active_layer_paint_xform(app: &PhotocraftApp, target: &serde_json:
     let sy = world.m[2].hypot(world.m[3]);
     let avg_scale = ((sx + sy) * 0.5).clamp(0.05, 20.0);
     Some((world, inv, avg_scale))
+}
+
+/// Maps `[x, y, pressure]` stroke points through the inverse layer painting transform `inv`.
+pub(crate) fn map_points_for_layer_xform(points: &[[f64; 3]], inv: &photocraft_geom::Affine) -> Vec<[f64; 3]> {
+    points
+        .iter()
+        .map(|&[x, y, pressure]| {
+            let p = inv.apply(photocraft_geom::Point::new(x, y));
+            [p.x, p.y, pressure]
+        })
+        .collect()
+}
+
+/// Whether `tool` paints directly in the active layer's rest-pose coordinate space and should
+/// invert [`active_layer_paint_xform`].
+pub(crate) fn tool_uses_layer_paint_xform(app: &PhotocraftApp, tool: Tool) -> bool {
+    match tool {
+        Tool::Brush
+        | Tool::Pencil
+        | Tool::Eraser
+        | Tool::MixerBrush
+        | Tool::ColorReplacement
+        | Tool::Dodge
+        | Tool::Burn
+        | Tool::Sponge
+        | Tool::PatternStamp
+        | Tool::HistoryBrush => true,
+        Tool::Blur => !app.ui.tool_options.sample_all.blur,
+        Tool::Sharpen => !app.ui.tool_options.sample_all.sharpen,
+        Tool::Smudge => !app.ui.tool_options.sample_all.smudge,
+        _ => false,
+    }
+}
+
+/// Adjusts `p["size"]` by `1.0 / avg_scale` so the on-canvas brush footprint stays constant under
+/// scaled Layer Motion or Multiplane projections.
+pub(crate) fn apply_layer_scale_to_brush_size(app: &PhotocraftApp, p: &mut serde_json::Value, avg_scale: f64, min_size: f64) {
+    if (avg_scale - 1.0).abs() > 1e-3 && avg_scale.is_finite() && avg_scale > 0.0 {
+        let base_size = p.get("size").and_then(serde_json::Value::as_f64).unwrap_or_else(|| f64::from(app.session.tools.brush.size));
+        let scaled = (base_size / avg_scale).clamp(min_size, f64::from(photocraft_engine::paint::MAX_BRUSH_SIZE));
+        p["size"] = json!(scaled);
+    }
 }
 
 fn map_point_rows(points: &[Vec<f64>], inv: &photocraft_geom::Affine) -> Vec<Vec<f64>> {
@@ -421,10 +573,9 @@ pub(super) fn stroke_params(app: &PhotocraftApp, d: &Drag, points: &[Vec<f64>]) 
     };
     let mut p = json!({ "points": pts, "erase": d.erase, "zoom": app.point_zoom(), "target": target });
     if let Some((_, _, avg_scale)) = xform
-        && (avg_scale - 1.0).abs() > 1e-3
         && !crate::eraser_ui::block_mode(app, tool)
     {
-        p["size"] = json!((f64::from(app.session.tools.brush.size) / avg_scale).clamp(0.5, f64::from(photocraft_engine::paint::MAX_BRUSH_SIZE)));
+        apply_layer_scale_to_brush_size(app, &mut p, avg_scale, 0.5);
     }
     unsmoothed_line(&mut p, d.line);
     if d.clear {
@@ -491,73 +642,101 @@ pub(crate) fn stroke_command(app: &PhotocraftApp, tool: Tool) -> &'static str {
     if tool == Tool::Pencil || crate::eraser_ui::pencil_mode(app, tool) || crate::eraser_ui::block_mode(app, tool) { "paint.pencil" } else { "paint.stroke" }
 }
 
+fn begin_engine_stroke(
+    app: &PhotocraftApp,
+    d: &Drag,
+    target: &serde_json::Value,
+    layer_xform: Option<(photocraft_geom::Affine, photocraft_geom::Affine, f64)>,
+) -> Option<EngineStroke> {
+    if d.tool == Tool::MixerBrush {
+        let points = app.stylus.stroke_points(&d.points);
+        let p = stroke_params(app, d, points.get(..1)?);
+        return Some(EngineStroke::Mixer(Box::new(photocraft_engine::brush_cmds::mixer_live::LiveMixer::begin(&app.session, &p).ok()?)));
+    }
+    if d.tool == Tool::ColorReplacement {
+        let mut p = crate::retouch_ui::color_replacement_params(app);
+        if let Some((_, inv, avg_scale)) = layer_xform {
+            p["points"] = json!(map_points_for_layer_xform(&d.points, &inv));
+            apply_layer_scale_to_brush_size(app, &mut p, avg_scale, 0.5);
+        } else {
+            p["points"] = json!(d.points);
+        }
+        unsmoothed_line(&mut p, d.line);
+        return Some(EngineStroke::Dab(Box::new(photocraft_engine::brush_cmds::live_color_replacement(&app.session, &p).ok()?)));
+    }
+    if let Some((cmd, mut p)) = crate::retouch_ui::dab_params(app, d.tool) {
+        if let Some((_, inv, avg_scale)) = layer_xform {
+            p["points"] = json!(map_points_for_layer_xform(&d.points, &inv));
+            apply_layer_scale_to_brush_size(app, &mut p, avg_scale, 1.0);
+        } else {
+            p["points"] = json!(d.points);
+        }
+        p["target"] = target.clone();
+        unsmoothed_line(&mut p, d.line);
+        return Some(EngineStroke::Dab(Box::new(photocraft_engine::retouch_cmds::LiveDab::begin(&app.session, cmd, &p).ok()?)));
+    }
+    if d.tool == Tool::PatternStamp {
+        let mapped;
+        let eff_pts: &[[f64; 3]] = if let Some((_, inv, _)) = layer_xform {
+            mapped = map_points_for_layer_xform(&d.points, &inv);
+            &mapped
+        } else {
+            &d.points
+        };
+        let mut p = crate::retouch_ui::pattern_stamp_params(app, eff_pts);
+        p["points"] = json!(eff_pts);
+        p["target"] = target.clone();
+        if let Some((_, _, avg_scale)) = layer_xform {
+            apply_layer_scale_to_brush_size(app, &mut p, avg_scale, 1.0);
+        }
+        unsmoothed_line(&mut p, d.line);
+        return if app.ui.tool_options.pattern_stamp_impressionist {
+            Some(EngineStroke::Dab(Box::new(photocraft_engine::retouch_cmds::live_pattern_impressionist(&app.session, &p).ok()?)))
+        } else {
+            Some(EngineStroke::Retouch(Box::new(photocraft_engine::retouch_cmds::LiveRetouch::begin(&app.session, "paint.patternStamp", &p).ok()?)))
+        };
+    }
+    if d.tool == Tool::BackgroundEraser {
+        let mut p = crate::eraser_ui::background_eraser_params(app, &d.points);
+        unsmoothed_line(&mut p, d.line);
+        return Some(EngineStroke::Dab(Box::new(photocraft_engine::eraser_cmds::live_background_eraser(&app.session, &p).ok()?)));
+    }
+    if let Some(cmd) = live_retouch_command(d.tool) {
+        let mut p = if d.tool == Tool::HistoryBrush {
+            d.history_params.clone().unwrap_or_else(|| crate::retouch_ui::history_brush_params(app))
+        } else {
+            crate::retouch_ui::clone_params(app)?
+        };
+        if let Some((_, inv, avg_scale)) = layer_xform {
+            p["points"] = json!(map_points_for_layer_xform(&d.points, &inv));
+            if p.get("block").and_then(serde_json::Value::as_bool) != Some(true) {
+                apply_layer_scale_to_brush_size(app, &mut p, avg_scale, 1.0);
+            }
+        } else {
+            p["points"] = json!(d.points);
+        }
+        p["target"] = target.clone();
+        unsmoothed_line(&mut p, d.line);
+        return Some(EngineStroke::Retouch(Box::new(photocraft_engine::retouch_cmds::LiveRetouch::begin(&app.session, cmd, &p).ok()?)));
+    }
+    let p = stroke_params(app, d, &app.stylus.stroke_points(&d.points));
+    Some(EngineStroke::Brush(Box::new(photocraft_engine::brush_cmds::LiveStroke::begin_with(&app.session, stroke_command(app, d.tool), &p).ok()?)))
+}
+
 /// Starts the live preview of the current drag, from the params its tool commits. `None` without
 /// an active document or drag, or when the tool's preview can't begin.
 pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
     static STROKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let st = app.session.active()?;
     let d = app.drag.as_ref()?;
-    let stroke = if d.tool == Tool::MixerBrush {
-        let points = app.stylus.stroke_points(&d.points);
-        let p = stroke_params(app, d, points.get(..1)?);
-        EngineStroke::Mixer(Box::new(photocraft_engine::brush_cmds::mixer_live::LiveMixer::begin(&app.session, &p).ok()?))
-    } else if d.tool == Tool::ColorReplacement {
-        // The params `retouch_ui::finish_stroke` commits.
-        let mut p = crate::retouch_ui::color_replacement_params(app);
-        p["points"] = json!(d.points);
-        unsmoothed_line(&mut p, d.line);
-        EngineStroke::Dab(Box::new(photocraft_engine::brush_cmds::live_color_replacement(&app.session, &p).ok()?))
-    } else if let Some((cmd, mut p)) = crate::retouch_ui::dab_params(app, d.tool) {
-        // The params `retouch_ui::finish_stroke` commits; Sample All Layers isn't previewed.
-        p["points"] = json!(d.points);
-        p["target"] = paint_target(app);
-        unsmoothed_line(&mut p, d.line);
-        EngineStroke::Dab(Box::new(photocraft_engine::retouch_cmds::LiveDab::begin(&app.session, cmd, &p).ok()?))
-    } else if d.tool == Tool::PatternStamp {
-        // The params `retouch_ui::finish_stroke` commits.
-        let mut p = crate::retouch_ui::pattern_stamp_params(app, &d.points);
-        p["points"] = json!(d.points);
-        p["target"] = paint_target(app);
-        unsmoothed_line(&mut p, d.line);
-        if app.ui.tool_options.pattern_stamp_impressionist {
-            EngineStroke::Dab(Box::new(photocraft_engine::retouch_cmds::live_pattern_impressionist(&app.session, &p).ok()?))
-        } else {
-            EngineStroke::Retouch(Box::new(photocraft_engine::retouch_cmds::LiveRetouch::begin(&app.session, "paint.patternStamp", &p).ok()?))
-        }
-    } else if d.tool == Tool::BackgroundEraser {
-        // The params `eraser_ui::finish_stroke` commits (layer pixels only).
-        let mut p = crate::eraser_ui::background_eraser_params(app, &d.points);
-        unsmoothed_line(&mut p, d.line);
-        EngineStroke::Dab(Box::new(photocraft_engine::eraser_cmds::live_background_eraser(&app.session, &p).ok()?))
-    } else if let Some(cmd) = live_retouch_command(d.tool) {
-        // The params `retouch_ui::finish_stroke` commits.
-        let mut p = if d.tool == Tool::HistoryBrush {
-            d.history_params.clone().unwrap_or_else(|| crate::retouch_ui::history_brush_params(app))
-        } else {
-            crate::retouch_ui::clone_params(app)?
-        };
-        p["points"] = json!(d.points);
-        p["target"] = paint_target(app);
-        unsmoothed_line(&mut p, d.line);
-        EngineStroke::Retouch(Box::new(photocraft_engine::retouch_cmds::LiveRetouch::begin(&app.session, cmd, &p).ok()?))
-    } else {
-        let p = stroke_params(app, d, &app.stylus.stroke_points(&d.points));
-        EngineStroke::Brush(Box::new(photocraft_engine::brush_cmds::LiveStroke::begin_with(&app.session, stroke_command(app, d.tool), &p).ok()?))
-    };
-    let uses_stroke_params = d.tool == Tool::MixerBrush
-        || (d.tool != Tool::ColorReplacement
-            && crate::retouch_ui::dab_params(app, d.tool).is_none()
-            && d.tool != Tool::PatternStamp
-            && d.tool != Tool::BackgroundEraser
-            && live_retouch_command(d.tool).is_none());
-    let (paint_world, paint_inv) = if uses_stroke_params {
-        let target = paint_target(app);
-        match active_layer_paint_xform(app, &target) {
-            Some((world, inv, _)) => (Some(world), Some(inv)),
-            None => (None, None),
-        }
-    } else {
-        (None, None)
+    let target = paint_target(app);
+    let layer_xform = tool_uses_layer_paint_xform(app, d.tool)
+        .then(|| active_layer_paint_xform(app, &target))
+        .flatten();
+    let stroke = begin_engine_stroke(app, d, &target, layer_xform)?;
+    let (paint_world, paint_inv) = match layer_xform {
+        Some((world, inv, _)) => (Some(world), Some(inv)),
+        None => (None, None),
     };
     let n = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xff_ffff;
     let damage = vec![stroke.bounds()];
@@ -691,12 +870,18 @@ pub(super) fn offer_live_retouch(app: &mut PhotocraftApp, d: &Drag) {
     if !dab && !matches!(d.tool, Tool::CloneStamp | Tool::HistoryBrush) {
         return;
     }
-    let Some(LiveStroke { paint, fed, .. }) = app.live_stroke.take() else { return };
+    let Some(LiveStroke { paint, fed, paint_inv, .. }) = app.live_stroke.take() else { return };
     let (steps, Some(stroke)) = paint.finish() else { return };
     if steps.iter().any(Result::is_err) {
         return;
     }
-    let rest: Vec<_> = d.points.get(fed..).unwrap_or_default().iter().map(|q| photocraft_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32)).collect();
+    let rest: Vec<_> = d
+        .points
+        .get(fed..)
+        .unwrap_or_default()
+        .iter()
+        .map(|q| map_stroke_point(photocraft_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32), paint_inv))
+        .collect();
     // A refused offer (the brush changed mid-stroke, say) leaves the commit to render the stroke.
     match stroke {
         EngineStroke::Retouch(live) if !dab => offer_retouch(app, live, &rest),
@@ -948,4 +1133,109 @@ pub(crate) fn multiple_color_target(app: &PhotocraftApp) -> bool {
     matches!(st.channel_view.target, photocraft_engine::channel_cmds::ChannelTarget::Color(_))
         && photocraft_engine::mask_view_cmds::current(st).is_none()
         && photocraft_engine::color_channels::selected(&app.session).is_some_and(|colors| colors.len() > 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use photocraft_doc::{CameraKey, CameraMultiplane, CameraPose, CameraTrack};
+    use photocraft_geom::Point;
+
+    use super::*;
+
+    #[test]
+    fn paint_xform_covers_retouch_tools_and_look_through_camera_multiplane_and_hud() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 400, "height": 200, "background": "transparent" })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 6, "fps": 24.0 })).expect("timeline");
+
+        // (a) tool_uses_layer_paint_xform covers retouch tools vs Sample All and CloneStamp.
+        for tool in [
+            Tool::Dodge,
+            Tool::Burn,
+            Tool::Sponge,
+            Tool::ColorReplacement,
+            Tool::PatternStamp,
+            Tool::HistoryBrush,
+            Tool::Blur,
+            Tool::Sharpen,
+            Tool::Smudge,
+        ] {
+            assert!(tool_uses_layer_paint_xform(&app, tool), "{tool:?} should invert active_layer_paint_xform");
+        }
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::CloneStamp));
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::Healing));
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::SpotHealing));
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::BackgroundEraser));
+        app.ui.tool_options.sample_all.smudge = true;
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::Smudge), "Smudge with Sample All must not invert active layer xform");
+        app.ui.tool_options.sample_all.blur = true;
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::Blur));
+        app.ui.tool_options.sample_all.sharpen = true;
+        assert!(!tool_uses_layer_paint_xform(&app, Tool::Sharpen));
+
+        // (b) Look Through Camera with Multiplane 2.5D enabled (cam.x = 40.0, layer at Z = -200.0).
+        {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = Arc::make_mut(&mut st.doc);
+            doc.layers[0].z_depth = -200.0;
+            doc.layers[0].maintain_size = false;
+            let mut cam = CameraTrack {
+                enabled: true,
+                multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+                ..CameraTrack::default()
+            };
+            cam.set_key(CameraKey { frame: 0, x: 40.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+            doc.timeline.as_mut().expect("timeline").camera = Some(cam);
+        }
+        app.ui.timeline.camera_view_active = true;
+
+        let target = json!("pixels");
+        let (_, inv_mp, _) = active_layer_paint_xform(&app, &target).expect("multiplane Look Through Camera must return non-identity paint xform");
+
+        // Verify exact match against multiplane.rs::evaluate_plane_samples projection formula.
+        let (doc_size, out_size, base_pose, proj) = {
+            let st = app.session.active().expect("doc");
+            let cam = st.doc.timeline.as_ref().expect("tl").camera.as_ref().expect("cam");
+            let bp = cam.eval_final_at(0, 24.0);
+            let dp = cam.multiplane.eval_depth_at(0);
+            let pr = cam.multiplane.project_layer(st.doc.size.width as f32, -200.0, false, dp);
+            (st.doc.size, cam.output_size(st.doc.size), bp, pr)
+        };
+        let eff_zoom = (base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
+        let pan_ratio = proj.parallax_factor / proj.scale.max(1e-4);
+        let expected_eff_pose = CameraPose {
+            x: base_pose.x * pan_ratio,
+            y: base_pose.y * pan_ratio,
+            zoom: eff_zoom,
+            rotation: base_pose.rotation,
+        };
+        let base_aff = base_pose.doc_from_viewport_affine(doc_size, out_size);
+        let expected_plane_aff = expected_eff_pose.doc_from_viewport_affine(doc_size, out_size);
+        let vp_pt = Point::new(160.0, 90.0);
+        let base_doc_pt = base_aff.apply(vp_pt);
+        let expected_layer_pt = expected_plane_aff.apply(vp_pt);
+        let actual_layer_pt = inv_mp.apply(base_doc_pt);
+        assert!(
+            (actual_layer_pt.x - expected_layer_pt.x).abs() < 1e-4 && (actual_layer_pt.y - expected_layer_pt.y).abs() < 1e-4,
+            "multiplane inverse must match multiplane.rs exactly: got {actual_layer_pt:?}, expected {expected_layer_pt:?}"
+        );
+
+        // (c) ignore_camera = true HUD layer in Look Through Camera maps back to stationary HUD coords.
+        {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = Arc::make_mut(&mut st.doc);
+            doc.layers[0].ignore_camera = true;
+            doc.layers[0].z_depth = 0.0;
+        }
+        let (_, inv_hud, _) = active_layer_paint_xform(&app, &target).expect("HUD layer in panned Look Through Camera must return non-identity paint xform");
+        let hud_aff = CameraPose::default().doc_from_viewport_affine(doc_size, out_size);
+        let expected_hud_pt = hud_aff.apply(vp_pt);
+        let actual_hud_pt = inv_hud.apply(base_doc_pt);
+        assert!(
+            (actual_hud_pt.x - expected_hud_pt.x).abs() < 1e-4 && (actual_hud_pt.y - expected_hud_pt.y).abs() < 1e-4,
+            "HUD inverse must map camera aperture back to stationary HUD coords: got {actual_hud_pt:?}, expected {expected_hud_pt:?}"
+        );
+    }
 }

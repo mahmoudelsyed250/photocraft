@@ -75,6 +75,9 @@ pub(crate) fn target_surface<'a>(doc: &'a mut Document, layer: Option<LayerId>, 
         t => {
             let id = layer.ok_or_else(|| EngineError::Other("no active layer".into()))?;
             let lock = doc.effective_locks(id).transparency && t == Target::Pixels;
+            if t == Target::Pixels {
+                crate::brush_cmds::pin_auto_motion_pivot_before_paint(doc, id);
+            }
             Ok((crate::commands::paint_surface(doc, id, p)?, lock))
         }
     }

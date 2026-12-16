@@ -181,9 +181,23 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
         Tool::Gradient if (end[0] - d.start[0]).abs() + (end[1] - d.start[1]).abs() >= 2.0 => {
             let o = app.ui.tool_options.clone();
             let target = paint_target(app);
+            let multi_targets = if target == json!("pixels") {
+                crate::timeline_ui::multi_frame_targets_json(app)
+            } else {
+                None
+            };
+            let (from, to) = if multi_targets.is_none()
+                && let Some((_, inv, _)) = super::strokes::active_layer_paint_xform(app, &target)
+            {
+                let a = inv.apply(photocraft_geom::Point::new(d.start[0], d.start[1]));
+                let b = inv.apply(photocraft_geom::Point::new(end[0], end[1]));
+                ([a.x, a.y], [b.x, b.y])
+            } else {
+                ([d.start[0], d.start[1]], [end[0], end[1]])
+            };
             let mut params = json!({
-                "from": [d.start[0], d.start[1]],
-                "to": [end[0], end[1]],
+                "from": from,
+                "to": to,
                 "style": o.gradient_style,
                 "reverse": o.gradient_reverse,
                 "dither": o.gradient_dither,
@@ -191,9 +205,7 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
                 "mode": o.gradient_blend_mode.label(),
                 "target": target,
             });
-            if target == json!("pixels")
-                && let Some(ft) = crate::timeline_ui::multi_frame_targets_json(app)
-            {
+            if let Some(ft) = multi_targets {
                 params["frameTargets"] = ft;
             }
             let _ = app.run("paint.gradient", params);

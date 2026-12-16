@@ -901,16 +901,24 @@ pub(crate) fn paint_layer_motion_overlay(
         paint_gizmo_visuals(painter, &geom, t);
     }
 
+    let empty_video_frame = layer.video.as_ref().filter(|v| !v.is_empty()).is_some_and(|v| {
+        let at = frame.min(v.len().saturating_sub(1));
+        let cur_cid = v.cel_at(at).unwrap_or(photocraft_doc::VideoData::EMPTY);
+        !crate::panels::timeline_ui::is_drawn_cel(Some(v), cur_cid)
+    });
     let mode_tag = if app.ui.timeline.layer_motion_ui.auto_key { "AUTO-KEY" } else { "PREVIEW" };
     let layer_name = sanitize_ascii_truncated(&layer.name, 20);
-    let label = format!("LAYER MOTION: {layer_name} ({mode_tag})");
-    let label_g = painter.layout_no_wrap(label, crate::theme::semibold(10.5), t.accent_text);
+    let empty_suffix = if empty_video_frame { " [EMPTY FRAME]" } else { "" };
+    let label = format!("LAYER MOTION: {layer_name} ({mode_tag}){empty_suffix}");
+    let text_col = if empty_video_frame { t.warning } else { t.accent_text };
+    let border_col = if empty_video_frame { t.warning } else { t.accent };
+    let label_g = painter.layout_no_wrap(label, crate::theme::semibold(10.5), text_col);
     let bar_w = (label_g.size().x + 68.0).clamp(210.0, (canvas_rect.width() - 24.0).max(210.0));
     let bar_rect = Rect::from_center_size(pos2(canvas_rect.center().x, canvas_rect.top() + 20.0), vec2(bar_w, 24.0));
 
     painter.rect_filled(bar_rect, CornerRadius::from(4.0), t.card);
-    painter.rect_stroke(bar_rect, CornerRadius::from(4.0), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
-    painter.galley(pos2(bar_rect.left() + 10.0, bar_rect.center().y - label_g.size().y * 0.5), label_g, t.accent_text);
+    painter.rect_stroke(bar_rect, CornerRadius::from(4.0), Stroke::new(1.5, border_col), egui::StrokeKind::Inside);
+    painter.galley(pos2(bar_rect.left() + 10.0, bar_rect.center().y - label_g.size().y * 0.5), label_g, text_col);
 
     let mut collect = BannerCollect::default();
     let exit_rect = Rect::from_min_size(pos2(bar_rect.right() - 48.0, bar_rect.top() + 3.0), vec2(42.0, 18.0));
