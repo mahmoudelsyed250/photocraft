@@ -42,6 +42,7 @@ fn simple(layer: &Layer) -> bool {
         && layer.video.is_none()
         && !layer.has_active_anim_fx()
         && !layer.has_active_anim_motion()
+        && !layer.has_active_anim_puppet()
 }
 
 /// A layer the native path can composite: a visible raster layer the compositor would only blend
@@ -133,7 +134,8 @@ fn collect<'a>(layers: &'a [Layer], depth: SampleType, adjustments: bool, items:
                 && layer.blend_if.is_default()
                 && layer.advanced.is_default()
                 && !layer.has_active_anim_fx()
-                && !layer.has_active_anim_motion();
+                && !layer.has_active_anim_motion()
+                && !layer.has_active_anim_puppet();
             match layer.blend {
                 BlendMode::PassThrough if open => collect(&g.children, depth, adjustments, items, level + 1)?,
                 BlendMode::Normal if open => collect(&g.children, depth, false, items, level + 1)?,

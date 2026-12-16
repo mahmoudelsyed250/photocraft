@@ -38,6 +38,7 @@ impl<'a> UniformAreas<'a> {
             if effects
                 || l.has_active_anim_fx()
                 || l.has_active_anim_motion()
+                || l.has_active_anim_puppet()
                 || l.vector_mask.is_some()
                 || l.video.is_some()
                 || l.blend == BlendMode::Dissolve

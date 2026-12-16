@@ -259,6 +259,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         xmp: l.xmp.as_deref().map(str::to_string),
         anim_fx: l.anim_fx.as_deref().map(|fx| anim_fx_m(fx, sink)),
         anim_motion: l.anim_motion.as_deref().filter(|m| !m.is_empty()).cloned(),
+        anim_puppet: l.anim_puppet.as_deref().filter(|p| !p.is_empty()).cloned(),
     }
 }
 
@@ -728,6 +729,10 @@ impl Loader<'_> {
             motion.sanitize();
             (!motion.is_empty()).then(|| Box::new(motion))
         });
+        let anim_puppet = m.anim_puppet.clone().and_then(|mut p| {
+            p.sanitize();
+            (!p.is_empty()).then(|| Box::new(p))
+        });
         Ok(Layer {
             id: self.id(m.id),
             name: m.name.clone(),
@@ -761,6 +766,7 @@ impl Loader<'_> {
             maintain_size: m.maintain_size,
             anim_fx,
             anim_motion,
+            anim_puppet,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -1462,5 +1468,99 @@ mod tests {
         legacy_val.as_object_mut().expect("camera json object").remove("particles");
         let legacy_track: CameraTrack = serde_json::from_value(legacy_val).expect("deserialize legacy CameraTrack");
         assert_eq!(legacy_track.particles, CameraParticles::default());
+    }
+
+    #[test]
+    fn pcraft_round_trips_layer_puppet_and_loads_legacy_layer_without_anim_puppet() {
+        use photocraft_doc::puppet::{MAX_PUPPET_COORD_PX, MAX_PUPPET_ROTATION_DEG};
+        use photocraft_doc::{AnimPuppetDensity, AnimPuppetMode, CameraInterp, LayerPuppet, ScalarKey};
+
+        let mut doc = Document::new("anim-puppet", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+        let fmt = doc.pixel_format();
+
+        let mut puppet = LayerPuppet {
+            enabled: true,
+            mode: AnimPuppetMode::Rigid,
+            density: AnimPuppetDensity::More,
+            expansion: 4.5,
+            ..Default::default()
+        };
+        let p_root = puppet.add_pin([12.0, 32.0], Some("Shoulder".into())).expect("root pin");
+        let p_tip = puppet.add_pin([50.0, 32.0], Some("Hand".into())).expect("tip pin");
+        if let Some(root) = puppet.pin_mut(p_root) {
+            root.depth = -2;
+            root.dx.set_key(
+                ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+        }
+        if let Some(tip) = puppet.pin_mut(p_tip) {
+            tip.depth = 5;
+            tip.fixed_rotate = true;
+            tip.dx.set_key(
+                ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Bezier { cp1: [0.25, 1.2], cp2: [0.75, 0.9] }, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+            tip.dx.set_key(
+                ScalarKey { frame: 10, value: 18.5, interp: CameraInterp::Linear, breakdown: true },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+            tip.dy.set_key(
+                ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+            tip.dy.set_key(
+                ScalarKey { frame: 10, value: -14.0, interp: CameraInterp::Hold, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+            tip.rotate.set_key(
+                ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false },
+                0.0,
+                -MAX_PUPPET_ROTATION_DEG,
+                MAX_PUPPET_ROTATION_DEG,
+            );
+            tip.rotate.set_key(
+                ScalarKey { frame: 10, value: 35.0, interp: CameraInterp::Hold, breakdown: false },
+                0.0,
+                -MAX_PUPPET_ROTATION_DEG,
+                MAX_PUPPET_ROTATION_DEG,
+            );
+        }
+
+        let mut puppet_layer = photocraft_doc::Layer::raster("Arm", fmt);
+        puppet_layer.anim_puppet = Some(Box::new(puppet));
+        let mut empty_puppet_layer = photocraft_doc::Layer::raster("EmptyPuppet", fmt);
+        empty_puppet_layer.anim_puppet = Some(Box::new(LayerPuppet::default()));
+        doc.layers.push(puppet_layer);
+        doc.layers.push(empty_puppet_layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save anim puppet");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+
+        assert!(manifest.document.layers[0].anim_puppet.is_some());
+        assert!(manifest.document.layers[1].anim_puppet.is_none(), "empty LayerPuppet must be omitted from manifest");
+        let empty_json = serde_json::to_string(&manifest.document.layers[1]).expect("empty layer json");
+        assert!(!empty_json.contains("anim_puppet"), "omitted empty anim_puppet must not appear in JSON");
+
+        let loaded = crate::load_from_bytes(&bytes).expect("load anim puppet");
+        assert_eq!(loaded.layers[0].anim_puppet, doc.layers[0].anim_puppet, "LayerPuppet round-trips identically");
+        assert!(loaded.layers[1].anim_puppet.is_none(), "empty LayerPuppet reloads as None");
+
+        // Legacy LayerM JSON missing `anim_puppet` deserializes cleanly as None.
+        let mut legacy_val = serde_json::to_value(&manifest.document.layers[0]).expect("layer json");
+        legacy_val.as_object_mut().expect("layer json object").remove("anim_puppet");
+        let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
+        assert!(legacy_layer.anim_puppet.is_none());
     }
 }

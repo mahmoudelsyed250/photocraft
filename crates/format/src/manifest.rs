@@ -321,6 +321,9 @@ pub struct LayerM {
     /// Keyframed layer transform and Anim FX scalar curves (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anim_motion: Option<photocraft_doc::LayerMotion>,
+    /// Non-destructive keyframed Puppet Warp rig (missing in older files = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_puppet: Option<photocraft_doc::LayerPuppet>,
 }
 
 /// Painted Anim FX motion pin mask; its pixels live in the tile store like a layer mask.

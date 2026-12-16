@@ -150,7 +150,7 @@ pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Re
         && !crate::advanced::shapeless(layer)
         && !matches!(layer.content, photocraft_doc::LayerContent::Fill(_))
         && crate::extents::transparent_outside(layer);
-    let (base, is_unbounded) = if allow_unbounded {
+    let (mut base, is_unbounded) = if allow_unbounded {
         let b = crate::extents::layer_bounds(layer, unbounded);
         if b == unbounded {
             (crate::extents::layer_bounds(layer, canvas), false)
@@ -160,6 +160,12 @@ pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Re
     } else {
         (crate::extents::layer_bounds(layer, canvas), false)
     };
+    if layer.has_active_anim_puppet() {
+        let pb = crate::puppet::puppet_bounds_at(layer, canvas, frame);
+        if !pb.is_empty() {
+            base = if base.is_empty() { pb } else { base.union(&pb) };
+        }
+    }
     if base.is_empty() {
         return Rect::EMPTY;
     }

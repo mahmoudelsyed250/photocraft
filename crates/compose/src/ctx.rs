@@ -70,6 +70,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) anim_duration: usize,
     /// Prepared Anim FX buffers keyed by in-doc layer address, built once before parallel tiles.
     pub(crate) anim_fx_buffers: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<crate::anim_fx::PreparedAnimFx>>>,
+    /// Prepared Puppet Warp buffers keyed by in-doc layer address, built once before parallel tiles.
+    pub(crate) puppet_buffers: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<crate::puppet::PreparedPuppet>>>,
 }
 
 /// Memo of [`layer_identity`] for the layers of the document being rendered. The identity depends
@@ -156,6 +158,7 @@ impl<'a> Ctx<'a> {
             anim_fps,
             anim_duration,
             anim_fx_buffers: Default::default(),
+            puppet_buffers: Default::default(),
         }
     }
 
@@ -225,6 +228,43 @@ pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
         return;
     }
     todo.iter().for_each(build);
+}
+
+/// Prepare active Puppet Warp buffers for every visible layer in `layers` once before parallel
+/// tile rendering (children before parent groups), so Anim FX and Layer Effects reuse the deformed
+/// surface.
+pub(crate) fn prepare_puppet(layers: &[Layer], rect: Rect, cx: &Ctx, setting: impl Fn(&mut dyn FnMut()) + Sync) {
+    let mut todo = Vec::new();
+    puppet_layers(layers, rect, cx.canvas, cx.anim_frame, false, 0, &mut todo);
+    for l in todo {
+        setting(&mut || {
+            crate::puppet::prepare_layer(l, cx);
+        });
+    }
+}
+
+fn puppet_layers<'l>(layers: &'l [Layer], rect: Rect, canvas: Rect, frame: usize, ancestor_motion: bool, depth: u32, out: &mut Vec<&'l Layer>) {
+    let mut base_visible = true;
+    for l in layers {
+        if !l.clipped {
+            base_visible = l.visible;
+        }
+        if !l.visible || !base_visible {
+            continue;
+        }
+        let has_motion = ancestor_motion || l.has_active_anim_motion();
+        if let LayerContent::Group(g) = &l.content
+            && depth < PREPARE_DEPTH
+        {
+            puppet_layers(&g.children, rect, canvas, frame, has_motion, depth + 1, out);
+        }
+        if l.has_active_anim_puppet() {
+            let p_bounds = crate::puppet::puppet_bounds_at(l, canvas, frame);
+            if has_motion || l.has_active_anim_fx() || effects::has_effects(l) || !p_bounds.intersect(&rect).is_empty() {
+                out.push(l);
+            }
+        }
+    }
 }
 
 /// Prepare active Anim FX buffers for every visible layer in `layers` whose FX bounds intersect

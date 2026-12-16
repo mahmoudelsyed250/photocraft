@@ -200,6 +200,12 @@ impl Document {
         } else {
             false.hash(h);
         }
+        if let Some(p) = l.anim_puppet.as_deref().filter(|p| p.is_active()) {
+            true.hash(h);
+            p.hash_at(frame, h);
+        } else {
+            false.hash(h);
+        }
         canon_f32_bits(l.fill_opacity).hash(h);
         l.clipped.hash(h);
         l.ignore_camera.hash(h);
@@ -1460,5 +1466,56 @@ mod tests {
             doc.content_stamp(6),
             "3-step boil cycle wraps to identical content_stamp at frame 6 even when timing.speed > 0"
         );
+    }
+
+    #[test]
+    fn content_stamp_tracks_anim_puppet_and_preserves_held_frames() {
+        use crate::puppet::MAX_PUPPET_COORD_PX;
+        use crate::{CameraInterp, LayerPuppet, ScalarKey};
+
+        let mut still = Layer::raster("Limb", PixelFormat::RGBA8);
+        still.surface_mut().expect("raster").write_pixel(4, 4, &[1.0, 0.4, 0.2, 1.0]);
+        let mut doc = doc_with(still);
+        doc.timeline = Some(crate::Timeline::new(12, 24.0));
+
+        assert!(!doc.has_active_anim_puppet());
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1), "no puppet: static frames share a stamp");
+
+        let mut puppet = LayerPuppet::default();
+        let _anchor = puppet.add_pin([4.0, 4.0], Some("Root".into())).expect("root pin");
+        let tip = puppet.add_pin([20.0, 4.0], Some("Tip".into())).expect("tip pin");
+        let tip_track = puppet.pin_mut(tip).expect("tip track");
+        tip_track.dx.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        tip_track.dx.set_key(ScalarKey { frame: 2, value: 12.0, interp: CameraInterp::Hold, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        tip_track.dx.set_key(ScalarKey { frame: 5, value: 30.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        doc.layers[0].anim_puppet = Some(Box::new(puppet));
+
+        assert!(doc.has_active_anim_puppet());
+        assert_ne!(doc.content_stamp(0), doc.content_stamp(1), "moving puppet pin changes content_stamp");
+        assert_ne!(doc.content_stamp(1), doc.content_stamp(2));
+        // Frames 2..=4 sit on a Hold segment, so they keep identical stamps.
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(3), "held puppet segment keeps equal stamps");
+        assert_eq!(doc.content_stamp(3), doc.content_stamp(4), "held puppet segment keeps equal stamps");
+        assert_ne!(doc.content_stamp(4), doc.content_stamp(5), "jump at frame 5 changes stamp");
+
+        // Editing a pin key changes the stamp on affected frames.
+        let before_f1 = doc.content_stamp(1);
+        doc.layers[0]
+            .anim_puppet
+            .as_mut()
+            .expect("puppet")
+            .pin_mut(tip)
+            .expect("tip")
+            .dx
+            .set_key(ScalarKey { frame: 2, value: 24.0, interp: CameraInterp::Hold, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        assert_ne!(before_f1, doc.content_stamp(1));
+
+        // Disabling puppet restores time-invariant stamps.
+        let before_disable = doc.content_stamp(1);
+        doc.layers[0].anim_puppet.as_mut().expect("puppet").enabled = false;
+        assert!(!doc.has_active_anim_puppet());
+        assert_ne!(before_disable, doc.content_stamp(1));
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
+        assert_eq!(doc.content_stamp(1), doc.content_stamp(5));
     }
 }

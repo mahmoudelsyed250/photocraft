@@ -96,7 +96,7 @@ pub fn effect_source_bounds(layer: &Layer, canvas: Rect) -> Rect {
         }
     };
     let mut out = if layer.has_active_anim_fx() { join(base, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { base };
-    if layer.has_active_anim_motion() {
+    if layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         out = join(out, canvas);
     }
     out
@@ -109,7 +109,7 @@ pub fn effect_source_bounds(layer: &Layer, canvas: Rect) -> Rect {
 /// past the path (their pixels give the outline: psd-tools double-stroke-effects), and shapes
 /// with a density or feather.
 pub fn effect_outline(layer: &Layer) -> Option<&photocraft_doc::vector::Path> {
-    if layer.has_active_anim_fx() || layer.has_active_anim_motion() {
+    if layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         return None;
     }
     let LayerContent::Shape(sh) = &layer.content else { return None };
@@ -394,7 +394,7 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
         if layer.has_active_anim_fx() {
             bounds = join(bounds, crate::anim_fx::anim_fx_bounds(layer, canvas));
         }
-        if layer.has_active_anim_motion() {
+        if layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
             bounds = join(bounds, canvas);
         }
         return Some(if bounds.is_empty() { bounds } else { bounds.inflate(effects::margin(layer)).intersect(&canvas) });
@@ -422,7 +422,7 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
         _ => layer_bounds(layer, canvas),
     };
     let own = if layer.has_active_anim_fx() { join(own, crate::anim_fx::anim_fx_bounds(layer, canvas)) } else { own };
-    let own = if layer.has_active_anim_motion() { join(own, canvas) } else { own };
+    let own = if layer.has_active_anim_motion() || layer.has_active_anim_puppet() { join(own, canvas) } else { own };
     if own.is_empty() {
         return Some(Rect::EMPTY);
     }

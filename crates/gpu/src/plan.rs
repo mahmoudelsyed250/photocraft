@@ -64,6 +64,9 @@ pub fn plan(doc: &Document) -> Result<Plan<'_>, Unsupported> {
     if doc.has_active_anim_motion() {
         return Err(Unsupported("Layer Motion (composited on the CPU)".into()));
     }
+    if doc.has_active_anim_puppet() {
+        return Err(Unsupported("Animated Puppet Warp (composited on the CPU)".into()));
+    }
     let mut p = Planner::new(DocCtx::of(doc));
     let root = p.clear();
     // Start at the topmost layer that hides everything beneath it (an opaque fill layer): the
@@ -132,6 +135,29 @@ mod anim_fx_tests {
         // Active LayerMotion on a visible layer falls back to CPU.
         if let Some(m) = doc.layers[0].anim_motion.as_deref_mut() {
             m.enabled = true;
+        }
+        assert!(matches!(plan(&doc), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn plan_rejects_active_anim_puppet_for_cpu_fallback() {
+        use photocraft_doc::LayerPuppet;
+
+        let mut doc = Document::new("anim-puppet-gpu", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.layers.push(Layer::raster("Layer 1", PixelFormat::RGBA8));
+
+        // Plain document without LayerPuppet plans on GPU.
+        assert!(plan(&doc).is_ok());
+
+        // Disabled LayerPuppet stays on GPU.
+        let mut puppet = LayerPuppet { enabled: false, ..Default::default() };
+        let _ = puppet.add_pin([16.0, 16.0], None);
+        doc.layers[0].anim_puppet = Some(Box::new(puppet));
+        assert!(plan(&doc).is_ok());
+
+        // Active LayerPuppet falls back to CPU.
+        if let Some(p) = doc.layers[0].anim_puppet.as_deref_mut() {
+            p.enabled = true;
         }
         assert!(matches!(plan(&doc), Err(Unsupported(_))));
     }

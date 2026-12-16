@@ -58,6 +58,7 @@ pub(crate) fn render_content(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buff
 /// Render a layer's raw content (before procedural Anim FX) into an isolated buffer.
 /// Returns None for layers that operate on the backdrop (adjustments, pass-through groups).
 pub(crate) fn render_content_raw(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffer> {
+    let mut warped_puppet: Option<std::sync::Arc<crate::puppet::PreparedPuppet>> = None;
     let mut buf = match &layer.content {
         LayerContent::Group(g) => {
             let mut b = Buffer::transparent(rect);
@@ -79,12 +80,36 @@ pub(crate) fn render_content_raw(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<
             _ => render_fill(f, rect, fill_frame(layer, cx.canvas), cx.patterns, adjustment_quantum(cx.depth)),
         },
         LayerContent::Adjustment(_) => return None,
-        _ => match layer.surface() {
-            Some(s) => surface_to_scratch(s, rect),
-            None => Buffer::transparent(rect),
-        },
+        _ => {
+            if layer.has_active_anim_puppet()
+                && let Some(prep) = crate::puppet::prepared_or_eval(layer, cx)
+            {
+                let b = if prep.bounds.intersect(&rect).is_empty() && prep.surface.default_pixel().last().is_some_and(|a| *a <= 0.0) {
+                    Buffer::transparent(rect)
+                } else {
+                    surface_to_scratch(&prep.surface, rect)
+                };
+                if prep.mask.is_some() {
+                    warped_puppet = Some(prep);
+                }
+                b
+            } else {
+                match layer.surface() {
+                    Some(s) => surface_to_scratch(s, rect),
+                    None => Buffer::transparent(rect),
+                }
+            }
+        }
     };
-    if let Some(m) = mask_vals(layer, rect, cx) {
+    let effective_mask = if let Some(ref prep) = warped_puppet
+        && let Some(ref warped_mask) = prep.mask
+        && let Some(orig_mask) = layer.mask.as_ref().filter(|m| m.enabled)
+    {
+        Some(warped_mask_vals(warped_mask, orig_mask, layer.vector_mask.as_ref(), rect, cx))
+    } else {
+        mask_vals(layer, rect, cx)
+    };
+    if let Some(m) = effective_mask {
         for (p, k) in buf.px.iter_mut().zip(&m) {
             p[3] *= k;
         }
@@ -95,6 +120,75 @@ pub(crate) fn render_content_raw(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<
         blend_into(&mut buf, &surface_to_buffer(&stroke, rect), BlendMode::Normal, 1.0);
     }
     Some(buf)
+}
+
+/// Evaluates a puppet-warped linked layer mask (with its original density and optional feather)
+/// multiplied with any enabled vector mask over `rect`.
+fn warped_mask_vals(
+    warped_mask: &Surface,
+    orig_mask: &photocraft_doc::LayerMask,
+    vector_mask: Option<&photocraft_doc::VectorMask>,
+    rect: Rect,
+    cx: &Ctx,
+) -> Vec<f32> {
+    let rw = rect.width() as usize;
+    let rh = rect.height() as usize;
+    let mut v = photocraft_raster::scratch::take_cap(rw * rh);
+    let sp = crate::masks::feather_sigma(orig_mask.feather);
+    let temp_mask = photocraft_doc::LayerMask {
+        surface: warped_mask.clone(),
+        enabled: true,
+        linked: true,
+        density: orig_mask.density,
+        feather: 0.0,
+    };
+    if sp > 0.0 {
+        let padded = photocraft_vector::feather::grow(rect, sp);
+        let mut pm = Vec::new();
+        temp_mask.values_into(padded, &mut pm);
+        let pw = padded.width() as usize;
+        let ph = padded.height() as usize;
+        photocraft_vector::feather::gaussian(&mut pm, pw, ph, sp);
+        v.resize(rw * rh, 1.0);
+        let ox = (rect.x0 - padded.x0) as usize;
+        let oy = (rect.y0 - padded.y0) as usize;
+        for y in 0..rh {
+            let src_start = (oy + y) * pw + ox;
+            let dst_start = y * rw;
+            if let (Some(src), Some(dst)) = (pm.get(src_start..src_start + rw), v.get_mut(dst_start..dst_start + rw)) {
+                dst.copy_from_slice(src);
+            }
+        }
+    } else {
+        temp_mask.values_into(rect, &mut v);
+    }
+    if let Some(vm) = vector_mask.filter(|vm| vm.enabled) {
+        let sv = crate::masks::feather_sigma(vm.feather);
+        if sv > 0.0 {
+            let vpad = photocraft_vector::feather::grow(rect, sv);
+            let mut vvals = cx.vector_masks.values(vm, vpad);
+            let vw = vpad.width() as usize;
+            let vh = vpad.height() as usize;
+            photocraft_vector::feather::gaussian(&mut vvals, vw, vh, sv);
+            let ox = (rect.x0 - vpad.x0) as usize;
+            let oy = (rect.y0 - vpad.y0) as usize;
+            for y in 0..rh {
+                let src_start = (oy + y) * vw + ox;
+                let dst_start = y * rw;
+                if let (Some(src), Some(dst)) = (vvals.get(src_start..src_start + rw), v.get_mut(dst_start..dst_start + rw)) {
+                    for (a, &b) in dst.iter_mut().zip(src) {
+                        *a *= b;
+                    }
+                }
+            }
+        } else {
+            let vm_vals = cx.vector_masks.values(vm, rect);
+            for (a, b) in v.iter_mut().zip(vm_vals) {
+                *a *= b;
+            }
+        }
+    }
+    v
 }
 
 /// The shape `layer`'s effect maps are built from over `rect` (row-major; for the GPU
@@ -193,7 +287,7 @@ pub(crate) fn render_fill(f: &Fill, rect: Rect, canvas: Rect, patterns: &pattern
 /// could reach in from outside). Clipped layers depend on the base, so they
 /// vanish with it.
 pub(crate) fn empty_in(layer: &Layer, rect: Rect) -> bool {
-    if layer.has_active_anim_fx() || layer.has_active_anim_motion() {
+    if layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         return false;
     }
     if effects::has_effects(layer) {

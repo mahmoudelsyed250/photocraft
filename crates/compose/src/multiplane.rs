@@ -201,6 +201,18 @@ pub fn multiplane_cache_bytes() -> usize {
     multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).bytes
 }
 
+#[cfg(test)]
+pub(crate) fn multiplane_cache_stats() -> (u64, u64) {
+    let c = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    (c.hits, c.misses)
+}
+
+#[cfg(test)]
+pub(crate) fn multiplane_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn canonical_z(z: f32) -> f32 {
     let c = clamp_depth_z(z);
     if c == 0.0 { 0.0 } else { c }
@@ -210,7 +222,7 @@ fn layer_is_time_varying(layer: &Layer, depth: usize) -> bool {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return true;
     }
-    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() {
+    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         return true;
     }
     layer
@@ -268,6 +280,25 @@ fn hash_anim_motion_at(layer: &Layer, frame: usize, depth: usize, h: &mut Defaul
     }
 }
 
+fn hash_anim_puppet_at(layer: &Layer, frame: usize, depth: usize, h: &mut DefaultHasher) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    if let Some(p) = layer.anim_puppet.as_deref().filter(|p| p.is_active()) {
+        true.hash(h);
+        p.hash_at(frame, h);
+    } else {
+        false.hash(h);
+    }
+    if let Some(children) = layer.children() {
+        for c in children {
+            if c.visible {
+                hash_anim_puppet_at(c, frame, depth + 1, h);
+            }
+        }
+    }
+}
+
 fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, fps: f32, scene_duration: usize) -> u64 {
     let mut h = DefaultHasher::new();
     doc.id.0.hash(&mut h);
@@ -301,6 +332,7 @@ fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, f
         crate::fx_cache::layer_identity(layer, &mut h, &mut |_| {});
         hash_anim_fx_time(layer, frame, fps, scene_duration, tl_step, 0, &mut h);
         hash_anim_motion_at(layer, frame, 0, &mut h);
+        hash_anim_puppet_at(layer, frame, 0, &mut h);
     }
     h.finish()
 }
@@ -332,6 +364,12 @@ fn layer_bounds_with_anim_fx_at(layer: &Layer, doc_bounds: Rect, frame: usize, a
     let mut lb = crate::layer_bounds(layer, query_bounds);
     if lb == unbounded {
         lb = crate::layer_bounds(layer, doc_bounds);
+    }
+    if layer.has_active_anim_puppet() {
+        let pb = crate::puppet::puppet_bounds_at(layer, doc_bounds, frame);
+        if !pb.is_empty() {
+            lb = if lb.is_empty() { pb } else { lb.union(&pb) };
+        }
     }
     if layer.has_active_anim_fx() {
         let fx_b = crate::anim_fx::anim_fx_bounds_at(layer, doc_bounds, frame);
@@ -429,7 +467,7 @@ fn try_build_fast_path_plane(
     let unclipped_rest = !affine_is_identity(&unit_world_affine) || base.has_active_anim_motion();
     let raw_rest = layer_bounds_with_anim_fx_at(base, doc_bounds, frame, unclipped_rest, 0);
     let rest_content_bounds = if unclipped_rest { raw_rest } else { raw_rest.intersect(&doc_bounds) };
-    if base.has_active_anim_fx() && !doc_bounds.contains_rect(&rest_content_bounds) {
+    if (base.has_active_anim_fx() || base.has_active_anim_puppet()) && !doc_bounds.contains_rect(&rest_content_bounds) {
         return None;
     }
     let content_bounds = if affine_is_identity(&unit_world_affine) {
@@ -1473,8 +1511,7 @@ mod tests {
     use super::*;
 
     fn test_cache_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(PoisonError::into_inner)
+        multiplane_test_guard()
     }
 
     fn make_rect_layer(name: &str, rect: Rect, color: [f32; 4], z_depth: f32, maintain_size: bool) -> Layer {

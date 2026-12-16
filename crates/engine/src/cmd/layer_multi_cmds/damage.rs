@@ -174,6 +174,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         maintain_size,
         anim_fx,
         anim_motion,
+        anim_puppet,
         xmp: _,
     } = a;
     *id == b.id
@@ -202,6 +203,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
             _ => false,
         }
         && anim_motion.as_deref() == b.anim_motion.as_deref()
+        && anim_puppet.as_deref() == b.anim_puppet.as_deref()
         && match (content, &b.content) {
             (LayerContent::Raster(_), LayerContent::Raster(_)) => true,
             // Children are walked separately; only the group's own clipping frame counts.
@@ -472,9 +474,9 @@ fn timeline_anim_key(doc: &Document) -> Option<(usize, u32, usize)> {
     doc.timeline.as_ref().map(|t| (t.current, t.fps.to_bits(), t.duration))
 }
 
-/// Whether `l` carries time-varying procedural Anim FX or keyframed motion curves.
+/// Whether `l` carries time-varying procedural Anim FX, keyframed motion curves, or animated Puppet Warp.
 fn layer_has_time_anim(l: &Layer) -> bool {
-    l.has_active_anim_fx() || l.has_active_anim_motion()
+    l.has_active_anim_fx() || l.has_active_anim_motion() || l.has_active_anim_puppet()
 }
 
 fn layer_uses_whole_damage(x: &Layer, y: &Layer, a: &Document, b: &Document, spans_frame: bool) -> bool {
@@ -779,7 +781,7 @@ pub(crate) fn grow_hint(doc: &Document, hint: Rect) -> Rect {
     }
     let mut out = hint;
     if !hint.is_empty() {
-        if doc.has_active_anim_motion() {
+        if doc.has_active_anim_motion() || doc.has_active_anim_puppet() {
             return out.union(&doc.bounds());
         }
         walk(&doc.layers, 0, hint, doc.bounds(), &mut out);
@@ -1077,6 +1079,49 @@ mod anim_fx_damage_tests {
             super::grow_hint(&doc_b, Rect::new(18, 18, 22, 22)),
             doc_b.bounds(),
             "grow_hint must expand brush hints to full canvas when active LayerMotion is present"
+        );
+    }
+
+    #[test]
+    fn step_damage_handles_active_anim_puppet() {
+        use photocraft_doc::puppet::MAX_PUPPET_COORD_PX;
+        use photocraft_doc::{CameraInterp, LayerPuppet, ScalarKey};
+
+        let mut puppet_a = make_static_doc(512, 512);
+        let mut puppet = LayerPuppet::default();
+        let _root = puppet.add_pin([32.0, 32.0], Some("Root".into())).expect("root");
+        let tip = puppet.add_pin([128.0, 32.0], Some("Tip".into())).expect("tip");
+        if let Some(t) = puppet.pin_mut(tip) {
+            t.dx.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dx.set_key(ScalarKey { frame: 10, value: 40.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        puppet_a.layers[0].anim_puppet = Some(Box::new(puppet));
+
+        // Stepping timeline.current on a static layer with active anim_puppet returns None (unbounded redraw).
+        let mut puppet_stepped = puppet_a.clone();
+        if let Some(tl) = puppet_stepped.timeline.as_mut() {
+            tl.current = 1;
+        }
+        assert_eq!(step_damage(&puppet_a, &puppet_stepped), None);
+
+        // Editing a pin key on the same frame reports non-empty damage.
+        let mut puppet_edited = puppet_a.clone();
+        puppet_edited.layers[0]
+            .anim_puppet
+            .as_mut()
+            .expect("puppet")
+            .pin_mut(tip)
+            .expect("tip")
+            .dx
+            .set_key(ScalarKey { frame: 10, value: 90.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        let edited_damage = step_damage(&puppet_a, &puppet_edited);
+        assert!(edited_damage.is_none() || edited_damage.is_some_and(|r| !r.is_empty()), "editing a puppet pin key must report damage");
+
+        // grow_hint expands brush hints to full canvas when active anim_puppet is present.
+        assert_eq!(
+            super::grow_hint(&puppet_a, Rect::new(18, 18, 22, 22)),
+            puppet_a.bounds(),
+            "grow_hint must expand brush hints to full canvas when active LayerPuppet is present"
         );
     }
 }

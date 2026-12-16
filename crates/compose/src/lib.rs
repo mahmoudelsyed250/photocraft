@@ -38,6 +38,7 @@ pub mod particles;
 pub mod pattern;
 pub mod proxy;
 pub mod psblend;
+pub mod puppet;
 pub mod shape_split;
 pub mod smart_mix;
 mod uniform;
@@ -51,6 +52,7 @@ use psblend as blend;
 
 pub use advanced::advanced_active;
 pub use motion::{default_layer_pivot, layer_effective_z, layer_world_affine, transform_rect_bounds};
+pub use puppet::purge_puppet_cache;
 
 mod composite;
 mod content;

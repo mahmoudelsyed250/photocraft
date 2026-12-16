@@ -1,6 +1,6 @@
 use super::composite::composite_stack_at;
 use super::content::RENDER_TILE;
-use super::ctx::{Ctx, RenderVectorMasks, prepare_anim_fx, prepare_effects, prepare_tones};
+use super::ctx::{Ctx, RenderVectorMasks, prepare_anim_fx, prepare_effects, prepare_puppet, prepare_tones};
 use super::{Buffer, Document, Layer, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
 
 /// Every layer the compositor draws, groups before their children: hidden layers and everything
@@ -81,6 +81,10 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
             buf
         });
     }
+    // Animated Puppet Warp is evaluated once per active layer before Layer Effects and Anim FX.
+    prepare_puppet(&doc.layers, rect, cx, |f| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
+    });
     // Effect maps are built once, here, before any tile needs them (#276).
     prepare_effects(&doc.layers, rect, cx, |f| {
         photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
@@ -386,6 +390,7 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             anim_fps: 24.0,
             anim_duration: 24,
             anim_fx_buffers: Default::default(),
+            puppet_buffers: Default::default(),
         },
         advanced::Scope::ROOT,
     );

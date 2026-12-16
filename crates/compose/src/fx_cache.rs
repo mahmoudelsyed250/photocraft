@@ -85,6 +85,14 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
         false.hash(h);
     }
     layer.anim_motion.as_deref().map(|m| m.enabled).hash(h);
+    if let Some(p) = layer.anim_puppet.as_deref() {
+        true.hash(h);
+        p.enabled.hash(h);
+        p.mode.hash(h);
+        p.hash_rest_config_into(h);
+    } else {
+        false.hash(h);
+    }
     h.write_u8(0xfe);
 }
 
@@ -148,6 +156,7 @@ pub fn discard_unreadable_pixel_caches() {
         super::bounds::purge();
         super::masks::purge();
         super::shape_split::purge();
+        super::puppet::purge_puppet_cache();
     }
 }
 
@@ -190,7 +199,14 @@ fn tight_untransformed_effect_source_bounds(layer: &Layer, cx: &Ctx) -> Rect {
             _ => layer_bounds(layer, unbounded),
         }
     };
-    if layer.has_active_anim_fx() { join_rect(base, crate::anim_fx::anim_fx_bounds_at(layer, cx.canvas, cx.anim_frame)) } else { base }
+    let mut out = base;
+    if layer.has_active_anim_puppet() {
+        out = join_rect(out, crate::puppet::puppet_bounds_at(layer, cx.canvas, cx.anim_frame));
+    }
+    if layer.has_active_anim_fx() {
+        out = join_rect(out, crate::anim_fx::anim_fx_bounds_at(layer, cx.canvas, cx.anim_frame));
+    }
+    out
 }
 
 /// Where `layer`'s effect maps are built (see [`effect_maps`]) and whether that is clipped to the
@@ -215,7 +231,7 @@ pub(crate) fn effect_region(layer: &Layer, rect: Rect, cx: &Ctx) -> (Rect, bool)
 pub(crate) fn effect_region_with_motion(layer: &Layer, rect: Rect, world_affine: Affine, cx: &Ctx) -> (Rect, bool) {
     let m = effects::margin(layer);
     let has_spatial = !affine_is_identity(&world_affine);
-    let region = if has_spatial || layer.has_active_anim_motion() {
+    let region = if has_spatial || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         let base = tight_untransformed_effect_source_bounds(layer, cx);
         let moved = if has_spatial { transform_rect_bounds(base, &world_affine) } else { base };
         if moved.is_empty() { Rect::EMPTY } else { moved.inflate(m).intersect(&cx.canvas.inflate(m)) }
@@ -293,6 +309,38 @@ fn layer_tree_has_active_anim_motion(layer: &Layer, depth: u32) -> bool {
         return g.children.iter().any(|c| c.visible && layer_tree_has_active_anim_motion(c, depth + 1));
     }
     false
+}
+
+/// Whether `layer` or any visible descendant group child has an active Puppet Warp rig.
+fn layer_tree_has_active_anim_puppet(layer: &Layer, depth: u32) -> bool {
+    if layer.has_active_anim_puppet() {
+        return true;
+    }
+    if depth >= PREPARE_DEPTH {
+        return false;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        return g.children.iter().any(|c| c.visible && layer_tree_has_active_anim_puppet(c, depth + 1));
+    }
+    false
+}
+
+fn hash_layer_tree_puppet(layer: &Layer, frame: usize, depth: u32, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    if let Some(p) = layer.anim_puppet.as_deref().filter(|p| p.is_active()) {
+        true.hash(h);
+        p.hash_at(frame, h);
+    } else {
+        false.hash(h);
+    }
+    if depth >= PREPARE_DEPTH {
+        return;
+    }
+    if let LayerContent::Group(g) = &layer.content {
+        for c in g.children.iter().filter(|c| c.visible) {
+            hash_layer_tree_puppet(c, frame, depth + 1, h);
+        }
+    }
 }
 
 fn canon_f64_bits(v: f64) -> u64 {
@@ -385,6 +433,7 @@ pub(crate) fn effect_maps_with_motion(layer: &Layer, rect: Rect, world_affine: A
     let has_spatial = !affine_is_identity(&world_affine);
     let has_fx_tree = layer_tree_has_active_anim_fx(layer, 0);
     let has_motion_tree = layer_tree_has_active_anim_motion(layer, 0);
+    let has_puppet_tree = layer_tree_has_active_anim_puppet(layer, 0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cx.layer_keys.identity(layer, cx.doc).hash(&mut h);
     if has_fx_tree {
@@ -396,6 +445,9 @@ pub(crate) fn effect_maps_with_motion(layer: &Layer, rect: Rect, world_affine: A
             canon_f64_bits(v).hash(&mut h);
         }
         hash_layer_tree_motion(layer, cx.anim_frame, 0, &mut h);
+    }
+    if has_puppet_tree {
+        hash_layer_tree_puppet(layer, cx.anim_frame, 0, &mut h);
     }
     (region.x0, region.y0, region.x1, region.y1).hash(&mut h);
     (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);

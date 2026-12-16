@@ -23,6 +23,7 @@ pub mod import_conversion;
 pub mod mode;
 pub mod motion;
 pub mod pattern;
+pub mod puppet;
 pub mod slices;
 pub mod text;
 pub mod text_styles;
@@ -62,6 +63,7 @@ pub use frame_at::{FrameAt, FrameProps};
 pub use mode::{ColorTable, Duotone, DuotoneInk, StackMode};
 pub use motion::{AnimChannelId, LayerMotion, LayerTransformPose, ScalarKey, ScalarTrack};
 pub use pattern::Pattern;
+pub use puppet::{AnimPuppetDensity, AnimPuppetMode, EvaluatedPuppetPin, LayerPuppet, PuppetPinId, PuppetPinTrack};
 pub use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
 pub use photocraft_geom::{Affine, Rect, Size};
 pub use photocraft_raster::Surface;
@@ -722,6 +724,9 @@ pub struct Layer {
     /// Non-destructive keyframed transform and Anim FX scalar curves. Boxed and `None` by default,
     /// so ordinary layers pay one pointer.
     pub anim_motion: Option<Box<LayerMotion>>,
+    /// Non-destructive keyframed Puppet Warp rig. Boxed and `None` by default, so ordinary layers
+    /// pay one pointer.
+    pub anim_puppet: Option<Box<LayerPuppet>>,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -765,6 +770,7 @@ impl Layer {
             maintain_size: true,
             anim_fx: None,
             anim_motion: None,
+            anim_puppet: None,
             xmp: None,
         }
     }
@@ -777,6 +783,11 @@ impl Layer {
     /// Whether the layer carries enabled keyframed motion curves with at least one keyframe.
     pub fn has_active_anim_motion(&self) -> bool {
         self.anim_motion.as_deref().is_some_and(LayerMotion::is_active)
+    }
+
+    /// Whether the layer carries an enabled Puppet Warp rig with at least one pin.
+    pub fn has_active_anim_puppet(&self) -> bool {
+        self.anim_puppet.as_deref().is_some_and(LayerPuppet::is_active)
     }
     pub fn raster(name: impl Into<String>, format: PixelFormat) -> Self {
         Self::new(name, LayerContent::Raster(Surface::new(format)))
@@ -1173,6 +1184,20 @@ impl Document {
         let mut stack: Vec<&Layer> = self.layers.iter().collect();
         while let Some(layer) = stack.pop() {
             if layer.has_active_anim_motion() {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// True when at least one layer (at any nesting depth) has an active Puppet Warp rig.
+    pub fn has_active_anim_puppet(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.has_active_anim_puppet() {
                 return true;
             }
             if let Some(children) = layer.children() {

@@ -42,6 +42,7 @@ fn layer_supported(l: &Layer, depth: u32) -> bool {
         && l.fill_opacity.is_finite()
         && !l.has_active_anim_fx()
         && !l.has_active_anim_motion()
+        && !l.has_active_anim_puppet()
         && l.excluded_channels == 0
         && l.blend_if.is_default();
     // Effects on an adjustment layer (which has no pixels of its own to shape them) stay on the RGB

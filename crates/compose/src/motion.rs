@@ -154,6 +154,9 @@ fn rest_source_bounds(layer: &Layer, cx: &Ctx) -> Option<Rect> {
         LayerContent::Group(_) => crate::extents::effect_source_bounds(layer, unbounded),
         _ => crate::extents::layer_bounds(layer, unbounded),
     };
+    if layer.has_active_anim_puppet() {
+        b = join_rect(b, crate::puppet::puppet_bounds_at(layer, cx.canvas, cx.anim_frame));
+    }
     if layer.has_active_anim_fx() {
         b = join_rect(b, crate::anim_fx::anim_fx_bounds_at(layer, cx.canvas, cx.anim_frame));
     }
