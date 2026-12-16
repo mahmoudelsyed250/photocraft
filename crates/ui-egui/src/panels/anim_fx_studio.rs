@@ -9,8 +9,10 @@ use egui::{CornerRadius, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::anim_fx::{
     AnimFxMask, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES,
     MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
-    MAX_CEL_SHADOW_WIDTH_PX, MAX_LIGHT_RAYS_SAMPLES, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX,
-    MIN_LIGHT_RAYS_SAMPLES, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
+    MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES,
+    MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX,
+    MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
+    MotionAnchorMode,
 };
 use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH};
@@ -24,7 +26,7 @@ use crate::panels::layer_motion_panel::{
 };
 use crate::theme::Tokens;
 
-const PRESETS: [(&str, &str); 8] = [
+const PRESETS: [(&str, &str); 11] = [
     ("gentleBreeze", "Gentle Breeze"),
     ("strongWind", "Strong Wind"),
     ("underwaterSwirl", "Underwater Swirl"),
@@ -33,6 +35,9 @@ const PRESETS: [(&str, &str); 8] = [
     ("flagFlutter", "Flag Flutter"),
     ("animeCelDay", "Anime Cel Day"),
     ("dramaticRim", "Dramatic Rim"),
+    ("lineBoil", "Line Boil"),
+    ("heavyBoil", "Heavy Boil"),
+    ("scrollingClouds", "Scrolling Clouds"),
 ];
 
 const ANCHOR_MODES: [(MotionAnchorMode, &str, &str); 6] = [
@@ -176,6 +181,7 @@ struct AnimFxSnapshot {
     frame: usize,
     has_timeline: bool,
     scene_duration: usize,
+    timeline_step: u32,
     auto_key: bool,
 }
 
@@ -202,6 +208,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
     let has_timeline = doc.timeline.is_some();
     let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
     let scene_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+    let timeline_step = doc.timeline.as_ref().map_or(1, |t| t.step.max(1));
     let active_layer = st.active_layer.and_then(|id| {
         let layer = doc.layer(id)?;
         let locks = doc.effective_locks(id);
@@ -253,6 +260,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         frame,
         has_timeline,
         scene_duration,
+        timeline_step,
         auto_key: app.ui.timeline.layer_motion_ui.auto_key,
     })
 }
@@ -1073,6 +1081,329 @@ fn draw_turbulence_section(
             }
         });
     });
+}
+
+fn draw_line_boil_master_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        crate::icons::paint(ui, icon_rect, "pencil", 12.0, t.accent_text);
+        let mut enabled = layer.fx.line_boil.enabled;
+        if ui.checkbox(&mut enabled, RichText::new(tl!("Boil Enabled")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "enabled": enabled } })));
+        }
+        for (lbl, preset_id) in [("Boil 2s", "lineBoil"), ("Heavy 4s", "heavyBoil")] {
+            if compact_pill_button(ui, t, tl!(lbl), false).clicked() {
+                out.commands.push((
+                    "animation.fx.applyPreset",
+                    json!({
+                        "layer": lid,
+                        "preset": preset_id,
+                        "resetMask": state.reset_mask_on_preset,
+                    }),
+                ));
+            }
+        }
+        if crate::icons::button_with_icon_size(ui, "rotate-cw", 18.0, 11.0, false, tl!("Reset Line Boil"))
+            .on_hover_text(tl!("Reset Line Boil parameters"))
+            .clicked()
+        {
+            out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "lineBoil" })));
+        }
+    });
+}
+
+fn draw_line_boil_displacement_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let lb = layer.display_fx.line_boil;
+    let fctx = FxControlCtx { t, snap, layer };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Amp")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-boil-amp", lid)),
+                ch: AnimChannelId::FxLineBoilAmplitude,
+                stored: lb.amplitude_px,
+                speed: 0.2,
+                range: 0.0..=MAX_LINE_BOIL_AMPLITUDE_PX,
+                decimals: 1,
+                suffix: " px",
+            },
+            out,
+            |fx, v| fx.line_boil.amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lineBoil": { "amplitudePx": v } })),
+        );
+        ui.label(RichText::new(tl!("Scale")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-boil-scale", lid)),
+                ch: AnimChannelId::FxLineBoilScale,
+                stored: lb.scale_px,
+                speed: 1.0,
+                range: MIN_LINE_BOIL_SCALE_PX..=MAX_LINE_BOIL_SCALE_PX,
+                decimals: 1,
+                suffix: " px",
+            },
+            out,
+            |fx, v| fx.line_boil.scale_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "lineBoil": { "scalePx": v } })),
+        );
+    });
+}
+
+fn draw_line_boil_hold_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let lb = layer.fx.line_boil;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Hold")).size(10.5).color(t.text_dim));
+        let match_tip = format!("Match Timeline Step ({})", snap.timeline_step);
+        if compact_pill_button(ui, t, tl!("Match"), lb.hold_frames == 0)
+            .on_hover_text(match_tip)
+            .clicked()
+        {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": 0u8 } })));
+        }
+        for (lbl, h) in [("1s", 1u8), ("2s", 2u8), ("3s", 3u8), ("4s", 4u8)] {
+            if compact_pill_button(ui, t, lbl, lb.hold_frames == h).clicked() {
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": h } })));
+            }
+        }
+        let hold = drag_u32_control(
+            ui,
+            egui::Id::unique(("afx-boil-hold", lid)),
+            u32::from(lb.hold_frames),
+            0.1,
+            0..=u32::from(MAX_LINE_BOIL_HOLD_FRAMES),
+            " f",
+        );
+        apply_fx_u32_drag_result(snap, layer, &hold, out, |fx, v| fx.line_boil.hold_frames = v as u8, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": v } }))
+        });
+    });
+}
+
+fn draw_line_boil_cycle_seed_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let lb = layer.fx.line_boil;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Cycle")).size(10.5).color(t.text_dim));
+        for (lbl, s) in [("Free", 0u8), ("3-Step", 3u8), ("4-Step", 4u8)] {
+            if compact_pill_button(ui, t, tl!(lbl), lb.loop_steps == s).clicked() {
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "loopSteps": s } })));
+            }
+        }
+        let lp = drag_u32_control(
+            ui,
+            egui::Id::unique(("afx-boil-loop", lid)),
+            u32::from(lb.loop_steps),
+            0.1,
+            0..=u32::from(MAX_LINE_BOIL_LOOP_STEPS),
+            "",
+        );
+        apply_fx_u32_drag_result(snap, layer, &lp, out, |fx, v| fx.line_boil.loop_steps = v as u8, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lineBoil": { "loopSteps": v } }))
+        });
+        ui.label(RichText::new(tl!("Seed")).size(10.5).color(t.text_dim));
+        let sd = drag_u32_control(ui, egui::Id::unique(("afx-boil-seed", lid)), lb.seed, 1.0, 0..=u32::MAX, "");
+        apply_fx_u32_drag_result(snap, layer, &sd, out, |fx, v| fx.line_boil.seed = v, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "lineBoil": { "seed": v } }))
+        });
+        if compact_pill_button(ui, t, "+1", false).on_hover_text(tl!("Next line boil seed")).clicked() {
+            let next_seed = lb.seed.wrapping_add(1);
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "seed": next_seed } })));
+        }
+    });
+}
+
+fn draw_line_boil_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let title = if layer.fx.line_boil.enabled {
+        tl!("Stepped Line Boil (ON)")
+    } else {
+        tl!("Stepped Line Boil")
+    };
+    egui::CollapsingHeader::new(RichText::new(title).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique(("afx-boil-collapse", lid)))
+        .default_open(layer.fx.line_boil.enabled)
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!layer.locked, |ui| {
+                draw_line_boil_master_row(ui, t, layer, state, out);
+                draw_line_boil_displacement_row(ui, t, snap, layer, out);
+                draw_line_boil_hold_row(ui, t, snap, layer, out);
+                draw_line_boil_cycle_seed_row(ui, t, snap, layer, out);
+            });
+        });
+}
+
+fn draw_drift_master_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        crate::icons::paint(ui, icon_rect, "arrow-left-right", 12.0, t.accent_text);
+        let mut enabled = layer.fx.drift.enabled;
+        if ui.checkbox(&mut enabled, RichText::new(tl!("Drift Enabled")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "drift": { "enabled": enabled } })));
+        }
+        if compact_pill_button(ui, t, tl!("Clouds"), false).clicked() {
+            out.commands.push((
+                "animation.fx.applyPreset",
+                json!({
+                    "layer": lid,
+                    "preset": "scrollingClouds",
+                    "resetMask": state.reset_mask_on_preset,
+                }),
+            ));
+        }
+        if crate::icons::button_with_icon_size(ui, "rotate-cw", 18.0, 11.0, false, tl!("Reset Drift"))
+            .on_hover_text(tl!("Reset Drift parameters"))
+            .clicked()
+        {
+            out.commands.push(("animation.fx.clear", json!({ "layer": lid, "effect": "drift" })));
+        }
+    });
+}
+
+fn draw_drift_speed_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let dr = layer.display_fx.drift;
+    let fctx = FxControlCtx { t, snap, layer };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Speed X")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-drift-sx", lid)),
+                ch: AnimChannelId::FxDriftSpeedX,
+                stored: dr.speed_x_px_s,
+                speed: 2.0,
+                range: -MAX_DRIFT_SPEED_PX_S..=MAX_DRIFT_SPEED_PX_S,
+                decimals: 1,
+                suffix: " px/s",
+            },
+            out,
+            |fx, v| fx.drift.speed_x_px_s = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "drift": { "speedXPxS": v } })),
+        );
+        ui.label(RichText::new(tl!("Speed Y")).size(10.5).color(t.text_dim));
+        keyable_fx_drag_control(
+            ui,
+            &fctx,
+            KeyableFxFieldSpec {
+                id: egui::Id::unique(("afx-drift-sy", lid)),
+                ch: AnimChannelId::FxDriftSpeedY,
+                stored: dr.speed_y_px_s,
+                speed: 2.0,
+                range: -MAX_DRIFT_SPEED_PX_S..=MAX_DRIFT_SPEED_PX_S,
+                decimals: 1,
+                suffix: " px/s",
+            },
+            out,
+            |fx, v| fx.drift.speed_y_px_s = v,
+            |v| ("animation.fx.set", json!({ "layer": lid, "drift": { "speedYPxS": v } })),
+        );
+    });
+}
+
+fn draw_drift_wrap_row(ui: &mut egui::Ui, t: &Tokens, layer: &ActiveLayerFxSnap, out: &mut AnimFxCollect) {
+    let lid = layer.id.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        let mut wrap_x = layer.fx.drift.wrap_x;
+        if ui.checkbox(&mut wrap_x, RichText::new(tl!("Wrap X")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "drift": { "wrapX": wrap_x } })));
+        }
+        let mut wrap_y = layer.fx.drift.wrap_y;
+        if ui.checkbox(&mut wrap_y, RichText::new(tl!("Wrap Y")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "drift": { "wrapY": wrap_y } })));
+        }
+    });
+    if layer.fx.drift.enabled && (layer.fx.drift.wrap_x || layer.fx.drift.wrap_y) && layer.fx.timing.seamless_loop {
+        ui.label(
+            RichText::new(tl!("Seamless Loop snaps wrapped scroll to whole canvas wraps per cycle."))
+                .size(9.5)
+                .color(t.text_dim),
+        );
+    }
+}
+
+fn draw_drift_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    state: &AnimFxUiState,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let title = if layer.fx.drift.enabled {
+        tl!("Seamless Drift / Scroll (ON)")
+    } else {
+        tl!("Seamless Drift / Scroll")
+    };
+    egui::CollapsingHeader::new(RichText::new(title).size(11.0).strong().color(t.text))
+        .id_salt(egui::Id::unique(("afx-drift-collapse", lid)))
+        .default_open(layer.fx.drift.enabled)
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!layer.locked, |ui| {
+                draw_drift_master_row(ui, t, layer, state, out);
+                draw_drift_speed_row(ui, t, snap, layer, out);
+                draw_drift_wrap_row(ui, t, layer, out);
+            });
+        });
 }
 
 fn draw_pin_brush_controls(
@@ -2274,6 +2605,10 @@ fn draw_motion_tab(
     ui.separator();
     draw_turbulence_section(ui, t, snap, layer, out);
     ui.separator();
+    draw_line_boil_section(ui, t, snap, layer, state, out);
+    ui.separator();
+    draw_drift_section(ui, t, snap, layer, state, out);
+    ui.separator();
     draw_motion_mask_section(ui, t, snap, layer, state, out);
     draw_timing_section(ui, t, snap, layer, 0, out);
 }
@@ -3355,5 +3690,195 @@ mod tests {
         assert!(!prev.dragging, "resting preview must have dragging == false");
         let eval_fx = prev.motion.eval_fx_at(&layer_ak_off.fx, 5);
         assert!((eval_fx.cel_shading.light_angle_deg - 180.0).abs() < 1e-4);
+    }
+
+    fn scroll_label_into_view(h: &mut egui_kittest::Harness<'_, PhotocraftApp>, label: &str) {
+        use egui_kittest::kittest::Queryable;
+
+        let bottom = h.get_by_label(label).rect().max.y;
+        if bottom > 600.0 {
+            h.hover_at(pos2(110.0, 320.0));
+            h.event(egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -(bottom - 480.0)),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(4);
+        }
+    }
+
+    fn assert_keyable_boil_and_drift_channel_routing(
+        app: &mut PhotocraftApp,
+        lid: LayerId,
+        ch: AnimChannelId,
+        ch_id: &str,
+        (v0, v10, v_commit): (f32, f32, f32),
+    ) {
+        app.run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+        let snap_static = build_snapshot(app).expect("static snap");
+        let layer_static = snap_static.active_layer.as_ref().expect("layer");
+        let res = DragF32Result { value: v_commit, dragging: false, cancelled: false, committed: Some(v_commit) };
+        let mut out_static = AnimFxCollect::default();
+        apply_keyable_fx_drag_result(
+            &snap_static,
+            layer_static,
+            ch,
+            &res,
+            &mut out_static,
+            |fx, v| match ch {
+                AnimChannelId::FxLineBoilAmplitude => fx.line_boil.amplitude_px = v,
+                _ => fx.drift.speed_x_px_s = v,
+            },
+            |v| match ch {
+                AnimChannelId::FxLineBoilAmplitude => ("animation.fx.set", json!({ "layer": lid.0, "lineBoil": { "amplitudePx": v } })),
+                _ => ("animation.fx.set", json!({ "layer": lid.0, "drift": { "speedXPxS": v } })),
+            },
+        );
+        assert_eq!(out_static.commands.len(), 1);
+        assert_eq!(out_static.commands[0].0, "animation.fx.set");
+        assert!(out_static.set_motion_live_preview.is_none());
+
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 0, "channel": ch_id, "value": v0 }))
+            .expect("key F0");
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 10, "channel": ch_id, "value": v10 }))
+            .expect("key F10");
+
+        app.ui.timeline.layer_motion_ui.auto_key = true;
+        let snap_on = build_snapshot(app).expect("snap ak on");
+        let layer_on = snap_on.active_layer.as_ref().expect("layer");
+        let mut out_on = AnimFxCollect::default();
+        apply_keyable_fx_drag_result(
+            &snap_on,
+            layer_on,
+            ch,
+            &res,
+            &mut out_on,
+            |fx, v| fx.line_boil.amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid.0, "lineBoil": { "amplitudePx": v } })),
+        );
+        assert_eq!(out_on.commands.len(), 1);
+        assert_eq!(out_on.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_on.commands[0].1["channel"], ch_id);
+        assert_eq!(out_on.commands[0].1["frame"], 5);
+        assert_eq!(out_on.set_motion_live_preview, Some(None));
+
+        app.ui.timeline.layer_motion_ui.auto_key = false;
+        let snap_off = build_snapshot(app).expect("snap ak off");
+        let layer_off = snap_off.active_layer.as_ref().expect("layer");
+        let mut out_off = AnimFxCollect::default();
+        apply_keyable_fx_drag_result(
+            &snap_off,
+            layer_off,
+            ch,
+            &res,
+            &mut out_off,
+            |fx, v| fx.line_boil.amplitude_px = v,
+            |v| ("animation.fx.set", json!({ "layer": lid.0, "lineBoil": { "amplitudePx": v } })),
+        );
+        assert!(out_off.commands.is_empty(), "Auto-Key OFF on in-between frame must not commit setKey");
+        let preview = out_off
+            .set_motion_live_preview
+            .expect("must set live preview")
+            .expect("must be Some(preview)");
+        assert!(!preview.dragging, "resting preview must have dragging == false");
+    }
+
+    fn assert_line_boil_and_drift_rest_pose(app: &mut PhotocraftApp, lid: LayerId) {
+        app.ui.timeline.layer_motion_live_preview = None;
+        app.ui.timeline.anim_fx_live_preview = None;
+        app.run("animation.fx.clear", json!({ "layer": lid.0 })).expect("clear fx");
+
+        app.run("animation.fx.set", json!({ "layer": lid.0, "lineBoil": { "enabled": true } }))
+            .expect("enable only lineBoil");
+        {
+            let doc = &app.session.active().expect("doc").doc;
+            let layer = doc.layer(lid).expect("layer");
+            assert!(
+                crate::canvas::display::layer_has_active_warp_fx(layer),
+                "layer with only line_boil enabled must report active warp fx"
+            );
+        }
+
+        app.run("animation.fx.clear", json!({ "layer": lid.0 })).expect("clear fx");
+        app.run("animation.fx.set", json!({ "layer": lid.0, "drift": { "enabled": true } }))
+            .expect("enable only drift");
+        {
+            let doc = &app.session.active().expect("doc").doc;
+            let layer = doc.layer(lid).expect("layer");
+            assert!(
+                crate::canvas::display::layer_has_active_warp_fx(layer),
+                "layer with only drift enabled must report active warp fx"
+            );
+        }
+
+        app.run("animation.fx.set", json!({ "layer": lid.0, "lineBoil": { "enabled": true }, "drift": { "enabled": true } }))
+            .expect("enable both lineBoil and drift");
+        app.ui.timeline.layer_motion_ui.rest_pose = true;
+        let (rest_doc, rest_key) = crate::canvas::display_doc(app, 0);
+        assert_ne!(rest_key, 0, "rest pose must produce a non-zero preview key");
+        let rest_fx = rest_doc.layer(lid).expect("layer").anim_fx.as_deref().expect("anim_fx");
+        assert!(!rest_fx.line_boil.enabled, "Rest Pose must disable line_boil.enabled");
+        assert!(!rest_fx.drift.enabled, "Rest Pose must disable drift.enabled");
+        app.ui.timeline.layer_motion_ui.rest_pose = false;
+    }
+
+    #[test]
+    fn motion_tab_line_boil_and_drift_controls_presets_keying_and_rest_pose_at_220px() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+        app.run(
+            "animation.fx.set",
+            json!({
+                "layer": lid.0,
+                "lineBoil": { "enabled": true, "amplitudePx": 2.5, "scalePx": 20.0, "holdFrames": 2, "loopSteps": 3 },
+                "drift": { "enabled": true, "speedXPxS": 80.0, "wrapX": true, "wrapY": false }
+            }),
+        )
+        .expect("enable lineBoil and drift");
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 640.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    anim_fx_tab_body(app, ui, 0);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+
+        for lbl in ["Boil Enabled", "Boil 2s", "Heavy 4s", "Drift Enabled", "Clouds", "Wrap X", "Wrap Y"] {
+            assert!(h.query_by_label(lbl).is_some(), "{lbl} must render cleanly at 220px width");
+        }
+
+        scroll_label_into_view(&mut h, "Clouds");
+        h.get_by_label("Clouds").click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let fx = doc.layer(lid).expect("layer").anim_fx.as_deref().expect("anim_fx");
+            assert!(fx.drift.enabled, "Clouds preset must enable drift");
+            assert!((fx.drift.speed_x_px_s - 45.0).abs() < 1e-4, "Clouds preset must set speed_x_px_s == 45.0");
+        }
+
+        scroll_label_into_view(&mut h, "Reset Drift");
+        h.get_by_label("Reset Drift").click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let fx = doc.layer(lid).expect("layer").anim_fx.as_deref().expect("anim_fx");
+            assert_eq!(fx.drift, photocraft_doc::anim_fx::AnimFxDrift::default(), "Reset Drift must restore default drift");
+        }
+
+        let app = h.state_mut();
+        assert_keyable_boil_and_drift_channel_routing(app, lid, AnimChannelId::FxLineBoilAmplitude, "fxLineBoilAmplitude", (1.0, 5.0, 3.5));
+        assert_keyable_boil_and_drift_channel_routing(app, lid, AnimChannelId::FxDriftSpeedX, "fxDriftSpeedX", (10.0, 90.0, 55.0));
+        assert_line_boil_and_drift_rest_pose(app, lid);
     }
 }

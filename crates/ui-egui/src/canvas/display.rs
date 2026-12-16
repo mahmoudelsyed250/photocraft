@@ -285,7 +285,9 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
 }
 
 pub(crate) fn layer_has_active_warp_fx(layer: &photocraft_doc::Layer) -> bool {
-    layer.anim_fx.as_deref().is_some_and(|fx| fx.enabled && (fx.wave.enabled || fx.turbulence.enabled))
+    layer.anim_fx.as_deref().is_some_and(|fx| {
+        fx.enabled && (fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled || fx.drift.enabled)
+    })
 }
 
 fn layer_or_ancestor_has_active_motion(doc: &Document, layer_id: photocraft_doc::LayerId) -> bool {
@@ -322,6 +324,8 @@ fn disable_motion_and_warp_for_rest_pose(doc: &mut Document, layer_id: photocraf
     {
         fx.wave.enabled = false;
         fx.turbulence.enabled = false;
+        fx.line_boil.enabled = false;
+        fx.drift.enabled = false;
     }
 }
 

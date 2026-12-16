@@ -710,6 +710,15 @@ impl LayerAnimFx {
         self.enabled && self.has_any_effect()
     }
 
+    /// Whether any enabled effect depends on continuous timing phase (`timing.speed` / `phase`).
+    pub fn uses_continuous_phase(&self) -> bool {
+        self.wave.enabled
+            || self.turbulence.enabled
+            || self.drift.enabled
+            || self.water.enabled
+            || self.light_rays.enabled
+    }
+
     /// Replaces non-finite floats with defaults and clamps every field to its valid range.
     pub fn sanitize(&mut self) {
         self.timing.sanitize();

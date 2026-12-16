@@ -231,7 +231,8 @@ fn hash_anim_fx_time(layer: &Layer, frame: usize, fps: f32, scene_duration: usiz
         && fx.is_active()
     {
         let (phase, env) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
-        (true, canon_f32_bits(phase), canon_f32_bits(env)).hash(h);
+        let phase_bits = if fx.uses_continuous_phase() { canon_f32_bits(phase) } else { 0 };
+        (true, phase_bits, canon_f32_bits(env)).hash(h);
         if fx.line_boil.enabled {
             (true, fx.line_boil.eval_step_seed(frame, tl_step)).hash(h);
         }
@@ -2077,6 +2078,54 @@ mod tests {
             .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
             .fold(0.0f32, f32::max);
         assert!(fx_diff > 0.25, "keyed FxWaveAmplitude must alter multiplane output, diff={fx_diff}");
+        purge_multiplane_cache();
+    }
+
+    #[test]
+    fn test_multiplane_line_boil_hits_cache_within_hold_step_and_invalidates_on_step() {
+        use photocraft_doc::{AnimFxLineBoil, LayerAnimFx, Timeline};
+
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+
+        let snapshot = || {
+            let c = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            (c.hits, c.misses)
+        };
+
+        let mut doc = Document::new("mp-boil-cache", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut layer = make_rect_layer("Ink", Rect::from_xywh(16, 16, 32, 32), [0.1, 0.1, 0.1, 1.0], 0.0, true);
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            line_boil: AnimFxLineBoil { enabled: true, amplitude_px: 4.0, scale_px: 16.0, hold_frames: 2, loop_steps: 3, seed: 1 },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        let cam_idle = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+
+        let f0 = render_multiplane_frame_with_quality(&doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (h0, m0) = snapshot();
+        let f1 = render_multiplane_frame_with_quality(&doc, &cam_idle, 1, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (h1, m1) = snapshot();
+        assert_eq!(m1, m0, "held line-boil frame 1 must reuse cached plane with 0 extra misses even when timing.speed == 1.0");
+        assert!(h1 > h0, "held line-boil frame 1 must hit MultiplaneCache");
+        assert_eq!(f0.px, f1.px, "held line-boil frames 0 and 1 must produce identical pixels");
+
+        let f2 = render_multiplane_frame_with_quality(&doc, &cam_idle, 2, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (_, m2) = snapshot();
+        assert!(m2 > m1, "crossing line-boil hold step at frame 2 must miss MultiplaneCache");
+        let diff = f0
+            .px
+            .iter()
+            .zip(&f2.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(diff > 0.1, "crossing line-boil hold step must produce visibly different pixels, diff={diff}");
         purge_multiplane_cache();
     }
 }

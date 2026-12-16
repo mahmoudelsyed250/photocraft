@@ -183,7 +183,9 @@ impl Document {
                         std::borrow::Cow::Borrowed(fx)
                     };
                 let (phase, env) = eff_fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
-                canon_f32_bits(phase).hash(h);
+                if eff_fx.uses_continuous_phase() {
+                    canon_f32_bits(phase).hash(h);
+                }
                 canon_f32_bits(env).hash(h);
                 if eff_fx.line_boil.enabled {
                     eff_fx.line_boil.eval_step_seed(frame, timeline_step).hash(h);
@@ -1426,5 +1428,37 @@ mod tests {
         assert_eq!(doc.content_stamp(2), doc.content_stamp(3));
         assert_ne!(doc.content_stamp(2), doc.content_stamp(4));
         assert_eq!(doc.content_stamp(0), doc.content_stamp(6), "3-step boil cycle wraps to identical content_stamp at frame 6");
+    }
+
+    #[test]
+    fn content_stamp_holds_equal_within_line_boil_step_even_with_nonzero_timing_speed() {
+        use crate::{AnimFxLineBoil, AnimFxTiming, LayerAnimFx};
+
+        let mut layer = Layer::raster("InkLine", PixelFormat::RGBA8);
+        layer.surface_mut().expect("raster").write_pixel(0, 0, &[0.1, 0.1, 0.1, 1.0]);
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 1.0, ..Default::default() },
+            line_boil: AnimFxLineBoil { enabled: true, amplitude_px: 3.0, scale_px: 20.0, hold_frames: 2, loop_steps: 3, seed: 1 },
+            ..Default::default()
+        }));
+        let mut doc = doc_with(layer);
+        doc.timeline = Some(crate::Timeline::new(24, 24.0));
+
+        assert_eq!(
+            doc.content_stamp(0),
+            doc.content_stamp(1),
+            "held frames inside a boil step must share content_stamp even when timing.speed > 0"
+        );
+        assert_ne!(
+            doc.content_stamp(0),
+            doc.content_stamp(2),
+            "crossing a boil step must invalidate content_stamp"
+        );
+        assert_eq!(
+            doc.content_stamp(0),
+            doc.content_stamp(6),
+            "3-step boil cycle wraps to identical content_stamp at frame 6 even when timing.speed > 0"
+        );
     }
 }
