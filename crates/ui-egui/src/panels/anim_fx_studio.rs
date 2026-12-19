@@ -12,7 +12,7 @@ use photocraft_doc::anim_fx::{
     MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LIGHT_RAYS_SAMPLES,
     MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES, MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX, MAX_MASK_FEATHER_PX,
     MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX, MIN_TURBULENCE_OCTAVES,
-    MIN_WAVELENGTH_PX, MotionAnchorMode, eval_camera_wind_at,
+    MIN_WAVELENGTH_PX, MotionAnchorMode, eval_camera_wind_from_track,
 };
 use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH};
@@ -261,7 +261,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         .into_iter()
         .rev()
         .filter(|(_, _, l)| Some(l.id) != st.active_layer && !matches!(l.content, LayerContent::Adjustment(_)))
-        .map(|(_, _, l)| (l.id, sanitize_ascii_truncated(&l.name, 20)))
+        .map(|(_, _, l)| (l.id, format_layer_choice_name(l.id, &l.name, 20)))
         .collect();
     let camera_wind_px_s = active_layer.as_ref().and_then(|al| {
         let layer = doc.layer(al.id)?;
@@ -270,8 +270,8 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         } else {
             layer.z_depth
         };
-        let q_frame = al.display_fx.timing.quantized_frame(frame, timeline_step);
-        eval_camera_wind_at(doc, layer_z, q_frame, fps).map(|w| w.total_wind_x)
+        let q_frame = al.display_fx.timing.effective_step_frame(frame, timeline_step);
+        eval_live_camera_wind_px_s(app, doc, layer_z, frame, q_frame, fps)
     });
     Some(AnimFxSnapshot {
         doc_id: doc.id.0,
@@ -285,6 +285,49 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         timeline_step,
         auto_key: app.ui.timeline.layer_motion_ui.auto_key,
     })
+}
+
+fn eval_live_camera_wind_px_s(
+    app: &PhotocraftApp,
+    doc: &Document,
+    layer_z: f32,
+    frame: usize,
+    q_frame: usize,
+    fps: f32,
+) -> Option<f32> {
+    let cam = doc.active_camera_at(frame).filter(|c| c.enabled)?;
+    let pt_live = app.ui.timeline.particles_live_preview.filter(|p| p.camera_id == cam.id.0);
+    let fx_live = app.ui.timeline.camera_fx_live_preview.filter(|p| p.camera_id == cam.id.0 && p.frame == frame);
+    if pt_live.is_none() && fx_live.is_none() {
+        return eval_camera_wind_from_track(cam, layer_z, q_frame, fps).map(|w| w.total_wind_x);
+    }
+    let mut temp = cam.clone();
+    if let Some(pt) = pt_live
+        && let Some(slot) = temp.particle_layer_mut(pt.layer_index)
+    {
+        *slot = pt.particles;
+    }
+    if let Some(fx) = fx_live {
+        let interp = temp
+            .fx_track(fx.channel)
+            .and_then(|t| t.key_at(q_frame as u32))
+            .map_or(photocraft_doc::CameraInterp::Linear, |k| k.interp);
+        temp.set_fx_key(
+            fx.channel,
+            photocraft_doc::motion::ScalarKey { frame: q_frame as u32, value: fx.value, interp, breakdown: false },
+        );
+    }
+    eval_camera_wind_from_track(&temp, layer_z, q_frame, fps).map(|w| w.total_wind_x)
+}
+
+fn format_layer_choice_name(id: LayerId, raw: &str, max_chars: usize) -> String {
+    let has_non_ascii = !raw.is_ascii();
+    let has_ascii_alnum = raw.chars().any(|ch| ch.is_ascii_alphanumeric());
+    if has_non_ascii && !has_ascii_alnum {
+        format!("Layer #{}", id.0)
+    } else {
+        sanitize_ascii_truncated(raw, max_chars)
+    }
 }
 
 fn sanitize_ascii_truncated(raw: &str, max_chars: usize) -> String {
@@ -1053,7 +1096,14 @@ fn draw_wave_camera_wind_row(
         }
         let mut sync = w.sync_camera_wind;
         if ui.checkbox(&mut sync, RichText::new(tl!("Sync Camera Wind")).size(10.5)).changed() {
-            out.commands.push(("animation.fx.set", json!({ "layer": lid, "wave": { "syncCameraWind": sync } })));
+            let rem = w.angle_deg.rem_euclid(180.0);
+            let auto_angle = sync && rem.min(180.0 - rem) < 1.0 && !matches!(w.anchor_mode, MotionAnchorMode::Left | MotionAnchorMode::Right);
+            let wave_patch = if auto_angle {
+                json!({ "syncCameraWind": true, "angleDeg": 90.0 })
+            } else {
+                json!({ "syncCameraWind": sync })
+            };
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "wave": wave_patch })));
         }
     });
     if w.sync_camera_wind {
@@ -1649,7 +1699,12 @@ fn draw_motion_mask_matte_row(
                 }
                 for (cid, cname) in &snap.layer_choices {
                     if ui.selectable_label(cur_matte == Some(*cid), cname.as_str()).clicked() {
-                        out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "matteLayer": cid.0 })));
+                        let params = if layer.fx.motion_mask.as_ref().is_some_and(|m| !m.enabled) {
+                                json!({ "layer": lid, "matteLayer": cid.0, "enabled": true })
+                            } else {
+                                json!({ "layer": lid, "matteLayer": cid.0 })
+                            };
+                            out.commands.push(("animation.fx.mask.edit", params));
                     }
                 }
             });
@@ -4331,6 +4386,58 @@ mod tests {
         {
             let doc = &h_lr.state().session.active().expect("doc").doc;
             assert!(doc.layer(hero_id2).expect("hero").anim_fx.as_deref().expect("fx").light_rays.occluder_invert);
+        }
+    }
+
+    #[test]
+    fn wind_sync_auto_angle_matte_auto_enable_and_non_ascii_layer_choice_labels() {
+        use egui_kittest::kittest::Queryable;
+
+        assert_eq!(format_layer_choice_name(LayerId(7), "\u{0637}\u{0628}\u{0642}\u{0629}", 20), "Layer #7");
+        assert_eq!(format_layer_choice_name(LayerId(8), "TreeTrunk", 20), "TreeTrunk");
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+        app.run("animation.fx.set", json!({ "layer": lid.0, "wave": { "enabled": true, "angleDeg": 0.0, "anchorMode": "bottom" } }))
+            .expect("setup wave");
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 680.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    anim_fx_tab_body(app, ui, 0);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+        scroll_label_into_view(&mut h, "Sync Camera Wind");
+        h.get_by_label("Sync Camera Wind").click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let wave = doc.layer(lid).expect("layer").anim_fx.as_deref().expect("fx").wave;
+            assert!(wave.sync_camera_wind);
+            assert!((wave.angle_deg - 90.0).abs() < 1e-4, "expected auto angle 90.0, got {}", wave.angle_deg);
+        }
+
+        h.state_mut()
+            .run(
+                "animation.fx.set",
+                json!({ "layer": lid.0, "wave": { "syncCameraWind": false, "angleDeg": 0.0, "anchorMode": "left" } }),
+            )
+            .expect("setup left anchor");
+        h.run_steps(3);
+        scroll_label_into_view(&mut h, "Sync Camera Wind");
+        h.get_by_label("Sync Camera Wind").click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let wave = doc.layer(lid).expect("layer").anim_fx.as_deref().expect("fx").wave;
+            assert!(wave.sync_camera_wind);
+            assert!(wave.angle_deg.abs() < 1e-4, "Left anchor must keep angle 0.0, got {}", wave.angle_deg);
         }
     }
 }
