@@ -146,7 +146,10 @@ pub(crate) fn ensure_texture_in_view(
     }
     // Detail textures and partial redraws work in the document's own pixels.
     let reduced = reduced || bounds != committed;
-    let view = view.filter(|_| !reduced);
+    let interactive_drag = !reduced && interactive_timeline_drag_active(app, id.0);
+    let side = texture_side(ctx);
+    let interactive_cpu_proxy = cpu_interactive_proxy_target(&committed_doc, side, interactive_drag);
+    let view = view.filter(|_| !reduced && interactive_cpu_proxy.is_none());
     // A flipped view draws a GPU machine's canvas through here: an adjustment dialog's preview of
     // a large document (taken by the GPU path) would cost a full-size CPU composite per change.
     if crate::adjust_preview::shown_key(app) == Some(preview_key)
@@ -170,9 +173,27 @@ pub(crate) fn ensure_texture_in_view(
     };
     let preview_key = preview_key ^ display_key;
     let playing = app.ui.timeline.playing;
-    let factor = texture_factor([doc.size.width, doc.size.height], texture_side(ctx));
+    let factor = texture_factor([doc.size.width, doc.size.height], side);
     let (w, h) = ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1));
-    let (target_w, target_h) = expected_cpu_texture_size(&doc, w, h, preview_key, display_key, playing);
+    let (target_w, target_h) = match interactive_cpu_proxy {
+        Some((_, pw, ph)) => (pw, ph),
+        None => expected_cpu_texture_size(&doc, w, h, preview_key, display_key, playing),
+    };
+    let cur_frame = committed_doc.timeline.as_ref().map_or(0, |t| t.current);
+    let needs_upload = {
+        let existing = app.canvases.get(&cache_key(id, output));
+        existing.is_none_or(|c| {
+            c.tex_revision != revision
+                || c.tex_preview_key != preview_key
+                || c.texture.as_ref().is_none_or(|t| t.size() != [target_w as usize, target_h as usize])
+        })
+    };
+    let interactive_proxy = if needs_upload && let Some((k, _, _)) = interactive_cpu_proxy {
+        let (base_proxy, _) = get_or_build_interactive_proxy(&committed_doc, revision, cur_frame, k);
+        Some((k, patch_interactive_proxy_doc(app, &base_proxy, id.0, cur_frame, k)))
+    } else {
+        None
+    };
     let cache = app.canvases.entry(cache_key(id, output)).or_insert(CanvasCache {
         revision: 0,
         texture: None,
@@ -189,7 +210,7 @@ pub(crate) fn ensure_texture_in_view(
     if cache.tex_revision != revision || size_mismatch || cache.tex_preview_key != preview_key {
         let t0 = crate::gpu_canvas::now_ms();
         let current = cache.texture.as_mut().filter(|t| target_w == w && target_h == h && t.size() == [w as usize, h as usize]);
-        let updated = if let (Some(d), Some(t)) = (damage, current) {
+        let updated = if let (Some(d), Some(t)) = (damage.filter(|_| !interactive_drag), current) {
             // Only what the edit or stroke touched: the reduced texture's pixels over it, with the
             // values the whole reduction gives them (factor 1 is the plain composite of `d`).
             let buf = photocraft_compose::render_reduced_damage(&doc, w, h, d);
@@ -224,6 +245,8 @@ pub(crate) fn ensure_texture_in_view(
                     display_key,
                     t0,
                     playing,
+                    interactive_drag,
+                    interactive_proxy,
                 },
             )
         };
@@ -267,11 +290,134 @@ const MAX_DETAIL_VIEWS: usize = 4;
 /// Expected CPU canvas texture dimensions, applying the linked-sequence preview divisor while
 /// playing plain video frames so pausing snaps immediately back to full resolution.
 fn expected_cpu_texture_size(doc: &Document, w: u32, h: u32, preview_key: u64, display_key: u64, playing: bool) -> (u32, u32) {
-    if (doc.has_video_layers() || doc.has_active_anim_fx() || doc.has_active_anim_motion()) && is_plain_doc_key(preview_key ^ display_key) {
+    if super::playback_cache::doc_uses_playback_cache(doc) && is_plain_doc_key(preview_key ^ display_key) {
         super::playback_cache::linked_playback_target_size(doc, w, h, playing)
     } else {
         (w, h)
     }
+}
+
+/// Returns `true` when an interactive Anim FX, Layer Motion, or Puppet Warp slider/gizmo drag is
+/// currently active for `doc_id`.
+fn interactive_timeline_drag_active(app: &PhotocraftApp, doc_id: u64) -> bool {
+    let tl = &app.ui.timeline;
+    tl.anim_fx_live_preview.as_ref().is_some_and(|p| p.doc_id == doc_id)
+        || tl.anim_fx_gizmo_drag.is_some_and(|d| {
+            let id = match d {
+                crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::LightRaysOrigin { doc_id, .. }
+                | crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::WaterHorizon { doc_id, .. }
+                | crate::canvas::anim_fx_overlay::AnimFxGizmoDrag::CelLightAngle { doc_id, .. } => doc_id,
+            };
+            id == doc_id
+        })
+        || tl.layer_motion_gizmo_drag.as_ref().is_some_and(|d| d.doc_id == doc_id)
+        || tl.layer_motion_live_preview.as_ref().is_some_and(|p| p.doc_id == doc_id && p.dragging)
+        || tl.puppet_pin_drag.as_ref().is_some_and(|d| d.doc_id == doc_id)
+        || tl.puppet_live_preview.as_ref().is_some_and(|p| p.doc_id == doc_id && p.dragging)
+}
+
+fn interactive_proxy_factor(doc: &Document) -> Option<u32> {
+    let max_side = doc.size.width.max(doc.size.height);
+    if max_side < 768 || !photocraft_compose::proxy::interactive_proxy_eligible(doc) {
+        return None;
+    }
+    Some(if max_side >= 2560 { 4 } else { 2 })
+}
+
+fn cpu_interactive_proxy_target(doc: &Document, max_side: u32, interactive_drag: bool) -> Option<(u32, u32, u32)> {
+    if !interactive_drag {
+        return None;
+    }
+    let k = interactive_proxy_factor(doc)?;
+    let pw = doc.size.width.div_ceil(k).max(1);
+    let ph = doc.size.height.div_ceil(k).max(1);
+    (pw <= max_side && ph <= max_side).then_some((k, pw, ph))
+}
+
+type InteractiveUploadTag = (u64, u64, [u32; 2]);
+
+struct InteractiveProxyMemo {
+    doc_id: u64,
+    revision: u64,
+    cur_frame: usize,
+    factor: u32,
+    proxy_doc: Document,
+    last_uploaded_key: Option<InteractiveUploadTag>,
+}
+
+fn interactive_proxy_cache() -> &'static std::sync::Mutex<Option<InteractiveProxyMemo>> {
+    static INTERACTIVE_PROXY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<InteractiveProxyMemo>>> = std::sync::OnceLock::new();
+    INTERACTIVE_PROXY_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn get_or_build_interactive_proxy(committed_doc: &Document, revision: u64, cur_frame: usize, k: u32) -> (Document, Option<InteractiveUploadTag>) {
+    {
+        let guard = interactive_proxy_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(memo) = guard.as_ref()
+            && memo.doc_id == committed_doc.id.0
+            && memo.revision == revision
+            && memo.cur_frame == cur_frame
+            && memo.factor == k
+        {
+            return (memo.proxy_doc.clone(), memo.last_uploaded_key);
+        }
+    }
+    let resolved = committed_doc.frame_resolved();
+    let proxy_doc = photocraft_compose::proxy::interactive_proxy_document(resolved.doc(), k);
+    let mut guard = interactive_proxy_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(InteractiveProxyMemo {
+        doc_id: committed_doc.id.0,
+        revision,
+        cur_frame,
+        factor: k,
+        proxy_doc: proxy_doc.clone(),
+        last_uploaded_key: None,
+    });
+    (proxy_doc, None)
+}
+
+fn set_interactive_proxy_uploaded(doc_id: u64, revision: u64, cur_frame: usize, k: u32, tag: InteractiveUploadTag) {
+    let mut guard = interactive_proxy_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(memo) = guard.as_mut()
+        && memo.doc_id == doc_id
+        && memo.revision == revision
+        && memo.cur_frame == cur_frame
+        && memo.factor == k
+    {
+        memo.last_uploaded_key = Some(tag);
+    }
+}
+
+fn patch_interactive_proxy_doc(app: &PhotocraftApp, base_proxy: &Document, doc_id: u64, cur_frame: usize, k: u32) -> Document {
+    let mut patched = base_proxy.clone();
+    if let Some(preview) = app.ui.timeline.anim_fx_live_preview.as_ref().filter(|p| p.doc_id == doc_id)
+        && let Some(lm) = patched.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+    {
+        let mut fx = preview.fx.clone();
+        if let Some(v) = &lm.video
+            && !v.is_empty()
+            && let Some(ov_en) = v.overrides.at(cur_frame.min(v.len().saturating_sub(1))).and_then(|o| o.fx_enabled)
+        {
+            fx.enabled = ov_en;
+        }
+        photocraft_compose::proxy::scale_anim_fx_for_proxy(&mut fx, k);
+        lm.anim_fx = Some(Box::new(fx));
+    }
+    if let Some(preview) = app.ui.timeline.layer_motion_live_preview.as_ref().filter(|p| p.doc_id == doc_id && p.frame == cur_frame)
+        && let Some(lm) = patched.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+    {
+        let mut motion = preview.motion.clone();
+        photocraft_compose::proxy::scale_layer_motion_for_proxy(&mut motion, k);
+        lm.anim_motion = Some(Box::new(motion));
+    }
+    if let Some(preview) = app.ui.timeline.puppet_live_preview.as_ref().filter(|p| p.doc_id == doc_id && p.frame == cur_frame)
+        && let Some(lm) = patched.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+    {
+        let mut puppet = preview.puppet.clone();
+        photocraft_compose::proxy::scale_layer_puppet_for_proxy(&mut puppet, k);
+        lm.anim_puppet = Some(Box::new(puppet));
+    }
+    patched
 }
 
 /// Returns `(key_mix, all_linked_ready)` for playback-cache keying and gating on `LinkedSequence` layers.
@@ -298,6 +444,8 @@ struct CpuFullFrameReq<'a> {
     display_key: u64,
     t0: f64,
     playing: bool,
+    interactive_drag: bool,
+    interactive_proxy: Option<(u32, Document)>,
 }
 
 fn set_cpu_canvas_texture(
@@ -324,8 +472,31 @@ fn upload_cpu_full_frame(
     req: CpuFullFrameReq<'_>,
 ) -> bool {
     let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
-    let can_use_cache = (req.doc.has_video_layers() || req.doc.has_active_anim_fx() || req.doc.has_active_anim_motion())
-        && is_plain_doc_key(req.preview_key ^ req.display_key);
+    if let Some((k, patched)) = &req.interactive_proxy {
+        let full = {
+            let _draft = photocraft_compose::InteractiveDraftGuard::enter();
+            photocraft_compose::render_at_frame(patched, patched.bounds(), cur_frame)
+        };
+        let t1 = crate::gpu_canvas::now_ms();
+        let img = display_image(req.display, &full);
+        cache.texture_opaque = img.pixels.iter().all(|p| p.is_opaque());
+        set_cpu_canvas_texture(ctx, cache, req.id, req.output, img, *k);
+        perf.record("full", patched.size.width as u64 * patched.size.height as u64, t1 - req.t0, crate::gpu_canvas::now_ms() - t1);
+        return true;
+    }
+    if req.interactive_drag {
+        let full = {
+            let _draft = photocraft_compose::InteractiveDraftGuard::enter();
+            photocraft_compose::render_reduced_at_frame(req.doc, req.w, req.h, cur_frame)
+        };
+        let t1 = crate::gpu_canvas::now_ms();
+        let img = display_image(req.display, &full);
+        cache.texture_opaque = img.pixels.iter().all(|p| p.is_opaque());
+        set_cpu_canvas_texture(ctx, cache, req.id, req.output, img, req.factor);
+        perf.record("full", req.doc.size.width as u64 * req.doc.size.height as u64, t1 - req.t0, crate::gpu_canvas::now_ms() - t1);
+        return true;
+    }
+    let can_use_cache = super::playback_cache::doc_uses_playback_cache(req.doc) && is_plain_doc_key(req.preview_key ^ req.display_key);
     let (linked_mix, linked_ready) = if can_use_cache {
         linked_playback_cache_state(req.doc, cur_frame)
     } else {
@@ -714,9 +885,48 @@ pub(crate) fn playback_proxy_gpu_key(doc_id: u64) -> u64 {
     doc_id ^ (1u64 << 60)
 }
 
-/// Reduced-resolution GPU playback proxy for Half (`1/2`) and Quarter (`1/4`) linked-sequence
-/// playback, keeping the primary full-resolution GPU canvas texture untouched for instant pause.
+fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
+    let gpu = app.gpu.clone()?;
+    let (revision, committed_doc) = app.session.documents().get(idx).map(|st| (st.revision, st.doc.clone()))?;
+    if !interactive_timeline_drag_active(app, committed_doc.id.0) {
+        return None;
+    }
+    let k = interactive_proxy_factor(&committed_doc)?;
+    let (doc, raw_key) = display_doc(app, idx);
+    let (display, _) = canvas_display(app, &doc, None);
+    let display_key = texture_key(display.as_deref(), &doc);
+    let cur_frame = committed_doc.timeline.as_ref().map_or(0, |t| t.current);
+    let (proxy_doc, last_uploaded_key) = get_or_build_interactive_proxy(&committed_doc, revision, cur_frame, k);
+    let proxy_size = [proxy_doc.size.width.max(1), proxy_doc.size.height.max(1)];
+    if gpu.format_for(committed_doc.depth, proxy_size) != eframe::wgpu::TextureFormat::Rgba8Unorm
+        || u64::from(proxy_size[0]).saturating_mul(u64::from(proxy_size[1])) > 9_000_000
+    {
+        return None;
+    }
+    let proxy_key = playback_proxy_gpu_key(committed_doc.id.0);
+    let upload_tag = (raw_key, display_key, proxy_size);
+    if last_uploaded_key == Some(upload_tag) && gpu.has(proxy_key, proxy_size) {
+        return Some((k, proxy_key, proxy_size));
+    }
+    let patched = patch_interactive_proxy_doc(app, &proxy_doc, committed_doc.id.0, cur_frame, k);
+    let full = {
+        let _draft = photocraft_compose::InteractiveDraftGuard::enter();
+        photocraft_compose::render_at_frame(&patched, patched.bounds(), cur_frame)
+    };
+    let encoded = texture_buffer(display.as_deref(), &full);
+    let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
+    gpu.upload_full(proxy_key, proxy_size, &premul);
+    set_interactive_proxy_uploaded(committed_doc.id.0, revision, cur_frame, k, upload_tag);
+    Some((k, proxy_key, proxy_size))
+}
+
+/// Reduced-resolution GPU playback proxy for interactive Anim FX / Motion / Puppet drags and
+/// Half (`1/2`) / Quarter (`1/4`) linked-sequence playback, keeping the primary full-resolution
+/// GPU canvas texture untouched for instant snap-back on release or pause.
 pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
+    if let Some(proxy) = try_gpu_interactive_timeline_proxy(app, idx) {
+        return Some(proxy);
+    }
     if !app.ui.timeline.playing {
         return None;
     }
@@ -733,7 +943,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let (pw, ph) = super::playback_cache::linked_playback_target_size(&doc, doc.size.width, doc.size.height, true);
     let proxy_size = [pw, ph];
     if gpu.format_for(doc.depth, proxy_size) != eframe::wgpu::TextureFormat::Rgba8Unorm
-        || u64::from(pw).saturating_mul(u64::from(ph)) > 8_000_000
+        || u64::from(pw).saturating_mul(u64::from(ph)) > 9_000_000
     {
         return None;
     }
@@ -771,13 +981,26 @@ struct GpuPlaybackCacheReq<'a> {
     display_key: u64,
     size: [u32; 2],
     present: bool,
+    partial: bool,
+}
+
+fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_>, linked_ready: bool) -> bool {
+    if !linked_ready {
+        return false;
+    }
+    if playing {
+        return true;
+    }
+    !req.partial
+        && (u64::from(req.size[0]) * u64::from(req.size[1])) <= 2_500_000
+        && (req.doc.has_active_anim_fx() || req.doc.has_active_anim_motion() || req.doc.has_active_anim_puppet())
 }
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
-    if !app.ui.timeline.playing
-        || (!req.doc.has_video_layers() && !req.doc.has_active_anim_fx() && !req.doc.has_active_anim_motion())
+    let pixels = u64::from(req.size[0]) * u64::from(req.size[1]);
+    if !super::playback_cache::doc_uses_playback_cache(req.doc)
         || req.gpu.format_for(req.doc.depth, req.size) != eframe::wgpu::TextureFormat::Rgba8Unorm
-        || (u64::from(req.size[0]) * u64::from(req.size[1])) > 8_000_000
+        || pixels > 9_000_000
     {
         return false;
     }
@@ -790,15 +1013,16 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
         req.size[0],
         req.size[1],
     );
+    let playing = app.ui.timeline.playing;
     if let Some((premul, _)) = app.playback_cache.get(pb_key) {
         req.gpu.upload_full(req.id.0, req.size, premul);
-    } else if linked_ready {
+    } else if should_populate_gpu_playback_miss(playing, &req, linked_ready) {
         let full = photocraft_compose::render_reduced_at_frame(req.doc, req.size[0], req.size[1], cur_frame);
         let premul = crate::gpu_canvas::premultiply_rgba8(&full.px);
         let opaque = full.px.iter().all(|p| p[3] >= 0.999);
         req.gpu.upload_full(req.id.0, req.size, &premul);
         app.playback_cache.insert(pb_key, premul, opaque);
-    } else if req.present {
+    } else if playing && req.present {
         // GPU already displays a valid texture while the current linked frame decodes async;
         // leave cache.revision/preview_key stale so ensure_gpu renders as soon as sync completes.
         return true;
@@ -925,6 +1149,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         crate::render_path::note(app, id.0, crate::render_path::Path::Cpu(crate::render_path::CpuReason::CanvasTooLarge { bytes, budget }));
         return false;
     }
+    let partial = present && damage.is_some();
     if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
             app,
@@ -938,17 +1163,19 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
                 display_key,
                 size,
                 present,
+                partial,
             },
         )
     {
         return true;
     }
-    let partial = present && damage.is_some();
     let budget_start = crate::gpu_canvas::now_ms();
     gpu_budget(app, &gpu, idx, partial, visible);
     app.perf.stage.damage_ms += crate::gpu_canvas::now_ms() - budget_start;
     let defer = crate::background_redraw::enabled(app);
+    let _draft_guard = interactive_timeline_drag_active(app, id.0).then(photocraft_compose::InteractiveDraftGuard::enter);
     let r = gpu.refresh_with(id.0, &doc, if partial { damage } else { None }, display.as_deref(), defer);
+    drop(_draft_guard);
     app.perf.gpu_layer_fit = gpu.layer_fit();
     if r.kind == "lost" || r.kind == crate::gpu_canvas::REFRESH_OVER_BUDGET {
         // The device is gone (`gpu_status` then drops the GPU canvas) or the canvas is over the

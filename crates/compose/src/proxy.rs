@@ -4,7 +4,7 @@
 //! channel thumbnails, histograms, file previews), where a full-resolution composite of a 200 MP
 //! document would cost seconds and gigabytes.
 
-use photocraft_doc::{Document, Layer, LayerContent, Size, SmartObject};
+use photocraft_doc::{AnimChannelId, Document, Layer, LayerAnimFx, LayerContent, LayerMotion, LayerPuppet, Size, SmartObject};
 use photocraft_geom::{Affine, Rect};
 use photocraft_raster::Surface;
 
@@ -142,6 +142,133 @@ pub fn proxy_faithful(doc: &Document) -> bool {
     crate::visible_layers(&doc.layers)
         .iter()
         .all(|l| !crate::effects::has_effects(l) && !l.has_active_anim_fx() && l.vector_mask.as_ref().is_none_or(|v| !v.enabled || v.path.is_empty()))
+}
+
+/// Whether `doc` can be previewed on a downsampled interactive proxy during live Anim FX,
+/// Layer Motion, or Puppet Warp slider/gizmo drags (free of layer effects and nonempty vector masks).
+pub fn interactive_proxy_eligible(doc: &Document) -> bool {
+    crate::visible_layers(&doc.layers)
+        .iter()
+        .all(|l| !crate::effects::has_effects(l) && l.vector_mask.as_ref().is_none_or(|v| !v.enabled || v.path.is_empty()))
+}
+
+/// Scales every pixel-unit parameter and motion pin mask in `fx` by `1 / k` for a `k`-downsampled
+/// interactive proxy document, leaving angles, frequencies, opacities, and normalized coordinates untouched.
+pub fn scale_anim_fx_for_proxy(fx: &mut LayerAnimFx, k: u32) {
+    if k <= 1 {
+        return;
+    }
+    let inv = 1.0 / k as f32;
+    fx.wave.amplitude_px *= inv;
+    fx.wave.wavelength_px *= inv;
+    fx.turbulence.strength_px *= inv;
+    fx.turbulence.scale_px *= inv;
+    fx.line_boil.amplitude_px *= inv;
+    fx.line_boil.scale_px *= inv;
+    fx.drift.speed_x_px_s *= inv;
+    fx.drift.speed_y_px_s *= inv;
+    fx.cel_shading.shadow_width_px *= inv;
+    fx.cel_shading.rim_width_px *= inv;
+    fx.water.wave_amplitude_px *= inv;
+    if let Some(m) = &mut fx.motion_mask {
+        m.surface = downsample(&m.surface, k);
+        m.feather_px *= inv;
+    }
+    fx.sanitize();
+}
+
+#[inline]
+fn is_pixel_motion_channel(ch: AnimChannelId) -> bool {
+    matches!(
+        ch,
+        AnimChannelId::PosX
+            | AnimChannelId::PosY
+            | AnimChannelId::FxWaveAmplitude
+            | AnimChannelId::FxWaveWavelength
+            | AnimChannelId::FxTurbStrength
+            | AnimChannelId::FxTurbScale
+            | AnimChannelId::FxWaterAmplitude
+            | AnimChannelId::FxCelShadowWidth
+            | AnimChannelId::FxCelRimWidth
+            | AnimChannelId::FxLineBoilAmplitude
+            | AnimChannelId::FxLineBoilScale
+            | AnimChannelId::FxDriftSpeedX
+            | AnimChannelId::FxDriftSpeedY
+    )
+}
+
+/// Scales pixel-unit pivot and keyframe tracks in `m` by `1 / k` for a `k`-downsampled interactive
+/// proxy document, preserving angles, frequencies, scales, opacities, and normalized channels.
+pub fn scale_layer_motion_for_proxy(m: &mut LayerMotion, k: u32) {
+    if k <= 1 {
+        return;
+    }
+    let inv = 1.0 / k as f32;
+    if let Some(pivot) = &mut m.pivot {
+        pivot[0] *= inv;
+        pivot[1] *= inv;
+    }
+    for (ch, track) in &mut m.tracks {
+        if is_pixel_motion_channel(*ch) {
+            for key in &mut track.keys {
+                key.value *= inv;
+            }
+        }
+    }
+}
+
+/// Scales mesh expansion and every pin's rest position and displacement tracks in `p` by `1 / k`
+/// for a `k`-downsampled interactive proxy document.
+pub fn scale_layer_puppet_for_proxy(p: &mut LayerPuppet, k: u32) {
+    if k <= 1 {
+        return;
+    }
+    let inv = 1.0 / k as f32;
+    p.expansion *= inv;
+    for pin in &mut p.pins {
+        pin.src[0] *= inv;
+        pin.src[1] *= inv;
+        for key in &mut pin.dx.keys {
+            key.value *= inv;
+        }
+        for key in &mut pin.dy.keys {
+            key.value *= inv;
+        }
+    }
+    p.sanitize();
+}
+
+fn scale_interactive_layer(l: &mut Layer, k: u32) {
+    if let Some(m) = &mut l.mask {
+        m.feather /= k as f32;
+    }
+    if let Some(fx) = l.anim_fx.as_deref_mut() {
+        scale_anim_fx_for_proxy(fx, k);
+    }
+    if let Some(m) = l.anim_motion.as_deref_mut() {
+        scale_layer_motion_for_proxy(m, k);
+    }
+    if let Some(pup) = l.anim_puppet.as_deref_mut() {
+        scale_layer_puppet_for_proxy(pup, k);
+    }
+    if let LayerContent::Group(g) = &mut l.content {
+        for c in &mut g.children {
+            scale_interactive_layer(c, k);
+        }
+    }
+}
+
+/// Builds a `k`-downsampled interactive proxy of `doc` with Anim FX, Layer Motion, Puppet Warp,
+/// and raster mask feather parameters scaled into proxy pixel coordinates.
+pub fn interactive_proxy_document(doc: &Document, k: u32) -> Document {
+    let mut p = proxy_document(doc, k);
+    if k <= 1 {
+        return p;
+    }
+    for l in &mut p.layers {
+        scale_interactive_layer(l, k);
+    }
+    p
 }
 
 #[cfg(test)]
@@ -417,5 +544,133 @@ mod tests {
         assert_eq!(actual.rect, Rect::new(0, 0, 4, 4));
         let coverage = u16_coverage(0.25);
         assert_eq!(actual.px, vec![[coverage, 0.0, 1.0 - coverage, 1.0]; 16]);
+    }
+
+    fn assert_near(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-5, "expected {expected}, got {actual}");
+    }
+
+    fn assert_proxy_anim_fx(proxy: &Document) {
+        let p_fx = proxy.layers[1].anim_fx.as_deref().expect("proxy anim_fx");
+        for (actual, expected) in [
+            (p_fx.wave.amplitude_px, 10.0),
+            (p_fx.wave.wavelength_px, 50.0),
+            (p_fx.wave.angle_deg, 45.0),
+            (p_fx.wave.frequency_hz, 1.5),
+            (p_fx.turbulence.strength_px, 6.0),
+            (p_fx.turbulence.scale_px, 40.0),
+            (p_fx.turbulence.speed_hz, 0.75),
+            (p_fx.line_boil.amplitude_px, 2.0),
+            (p_fx.line_boil.scale_px, 12.0),
+            (p_fx.drift.speed_x_px_s, 30.0),
+            (p_fx.drift.speed_y_px_s, -10.0),
+            (p_fx.cel_shading.shadow_width_px, 8.0),
+            (p_fx.cel_shading.rim_width_px, 3.0),
+            (p_fx.cel_shading.light_angle_deg, 225.0),
+            (p_fx.water.wave_amplitude_px, 5.0),
+            (p_fx.water.wave_frequency, 14.0),
+            (p_fx.motion_mask.as_ref().expect("motion_mask").feather_px, 4.0),
+            (proxy.layers[1].mask.as_ref().expect("mask").feather, 3.0),
+        ] {
+            assert_near(actual, expected);
+        }
+    }
+
+    fn assert_proxy_motion_and_puppet(proxy: &Document) {
+        let p_motion = proxy.layers[1].anim_motion.as_deref().expect("proxy anim_motion");
+        assert_eq!(p_motion.pivot, Some([20.0, 10.0]));
+        assert_near(p_motion.tracks[&AnimChannelId::PosX].keys[0].value, 15.0);
+        assert_near(p_motion.tracks[&AnimChannelId::FxWaveAmplitude].keys[0].value, 8.0);
+        assert_near(p_motion.tracks[&AnimChannelId::Rotation].keys[0].value, 90.0);
+        assert_near(p_motion.tracks[&AnimChannelId::FxWaveFrequency].keys[0].value, 2.5);
+
+        let p_puppet = proxy.layers[1].anim_puppet.as_deref().expect("proxy anim_puppet");
+        assert_near(p_puppet.expansion, 2.0);
+        assert_eq!(p_puppet.pins[0].src, [25.0, 15.0]);
+        assert_near(p_puppet.pins[0].dx.keys[0].value, 6.0);
+        assert_near(p_puppet.pins[0].dy.keys[0].value, -4.0);
+        assert_near(p_puppet.pins[0].rotate.keys[0].value, 30.0);
+    }
+
+    #[test]
+    fn interactive_proxy_scales_anim_fx_motion_and_puppet_pixel_parameters() {
+        use photocraft_doc::puppet::MAX_PUPPET_COORD_PX;
+        use photocraft_doc::{
+            AnimFxCelShading, AnimFxDrift, AnimFxLineBoil, AnimFxMask, AnimFxTurbulence, AnimFxWater, AnimFxWave, CameraInterp, ScalarKey,
+        };
+
+        let mut doc = two_colors(Size::new(200, 120), SampleType::U8);
+        let mut mask = LayerMask::reveal_all();
+        mask.feather = 6.0;
+        doc.layers[1].mask = Some(mask);
+
+        let mut motion_mask = AnimFxMask::full_motion();
+        motion_mask.feather_px = 8.0;
+        doc.layers[1].anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 20.0,
+                wavelength_px: 100.0,
+                frequency_hz: 1.5,
+                angle_deg: 45.0,
+                ..Default::default()
+            },
+            turbulence: AnimFxTurbulence {
+                enabled: true,
+                strength_px: 12.0,
+                scale_px: 80.0,
+                speed_hz: 0.75,
+                ..Default::default()
+            },
+            line_boil: AnimFxLineBoil { enabled: true, amplitude_px: 4.0, scale_px: 24.0, ..Default::default() },
+            drift: AnimFxDrift { enabled: true, speed_x_px_s: 60.0, speed_y_px_s: -20.0, ..Default::default() },
+            cel_shading: AnimFxCelShading {
+                enabled: true,
+                light_angle_deg: 225.0,
+                shadow_width_px: 16.0,
+                rim_width_px: 6.0,
+                ..Default::default()
+            },
+            water: AnimFxWater { enabled: true, wave_amplitude_px: 10.0, wave_frequency: 14.0, ..Default::default() },
+            motion_mask: Some(motion_mask),
+            ..Default::default()
+        }));
+
+        let mut motion = LayerMotion { enabled: true, pivot: Some([40.0, 20.0]), ..Default::default() };
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 30.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::Rotation, ScalarKey { frame: 0, value: 90.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::FxWaveAmplitude, ScalarKey { frame: 0, value: 16.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::FxWaveFrequency, ScalarKey { frame: 0, value: 2.5, interp: CameraInterp::Linear, breakdown: false });
+        doc.layers[1].anim_motion = Some(Box::new(motion));
+
+        let mut puppet = LayerPuppet { expansion: 4.0, ..Default::default() };
+        let pin = puppet.add_pin([50.0, 30.0], Some("Pin".into())).expect("pin");
+        if let Some(t) = puppet.pin_mut(pin) {
+            t.dx.set_key(ScalarKey { frame: 0, value: 12.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 0, value: -8.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.rotate.set_key(ScalarKey { frame: 0, value: 30.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -36_000.0, 36_000.0);
+        }
+        doc.layers[1].anim_puppet = Some(Box::new(puppet));
+
+        assert!(interactive_proxy_eligible(&doc));
+        let proxy = interactive_proxy_document(&doc, 2);
+        assert_eq!((proxy.size.width, proxy.size.height), (100, 60));
+        assert_proxy_anim_fx(&proxy);
+        assert_proxy_motion_and_puppet(&proxy);
+
+        // Layer effects and enabled nonempty vector masks disqualify interactive_proxy_eligible.
+        doc.layers[1].effects.items.push(Effect::default_drop_shadow());
+        doc.layers[1].effects.enabled = true;
+        assert!(!interactive_proxy_eligible(&doc));
+        doc.layers[1].effects.enabled = false;
+        assert!(interactive_proxy_eligible(&doc));
+
+        let mut vm = VectorMask::new(Path::new(vec![Subpath::polygon(&[(10.0, 10.0), (50.0, 10.0), (50.0, 50.0)])]));
+        doc.layers[1].vector_mask = Some(vm.clone());
+        assert!(!interactive_proxy_eligible(&doc));
+        vm.enabled = false;
+        doc.layers[1].vector_mask = Some(vm);
+        assert!(interactive_proxy_eligible(&doc));
     }
 }

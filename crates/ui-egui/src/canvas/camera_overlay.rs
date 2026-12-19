@@ -1,7 +1,9 @@
 //! Canvas 2D Camera Viewfinder overlay, live Camera View projection (with Motion Blur + HUD-pinned
 //! layers), workspace navigation separation, and interactive gizmo hosting.
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, pos2, vec2};
 use photocraft_doc::{CameraPose, CameraTrack, Document};
@@ -42,6 +44,101 @@ impl Default for CameraViewWorkspaceNav {
 }
 
 const MAX_PREVIEW_CACHE_SLOTS: usize = 4;
+const MAX_CAMERA_FRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+type CameraFrameCacheKey = (u64, u32, u32);
+
+struct CameraFrameCacheEntry {
+    rgba_bytes: Vec<u8>,
+    tick: u64,
+}
+
+struct CameraFrameCache {
+    entries: HashMap<CameraFrameCacheKey, CameraFrameCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl CameraFrameCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: CameraFrameCacheKey) -> Option<Vec<u8>> {
+        self.tick = self.tick.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.tick = self.tick;
+            #[cfg(test)]
+            {
+                self.hits = self.hits.saturating_add(1);
+            }
+            return Some(entry.rgba_bytes.clone());
+        }
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: CameraFrameCacheKey, rgba_bytes: Vec<u8>) {
+        let bytes = rgba_bytes.len();
+        if bytes == 0 || bytes > MAX_CAMERA_FRAME_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.rgba_bytes.len());
+        }
+        while self.total_bytes.saturating_add(bytes) > MAX_CAMERA_FRAME_CACHE_BYTES {
+            let Some(victim) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(&k, _)| k) else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.rgba_bytes.len());
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, CameraFrameCacheEntry { rgba_bytes, tick: self.tick });
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
+fn camera_frame_cache() -> &'static Mutex<CameraFrameCache> {
+    static CACHE: OnceLock<Mutex<CameraFrameCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CameraFrameCache::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn purge_camera_frame_cache() {
+    camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+#[cfg(test)]
+pub(crate) fn camera_frame_cache_stats() -> (u64, u64) {
+    let c = camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    (c.hits, c.misses)
+}
 
 /// Live transient Multiplane Studio drag preview (settings and/or layer Z override) without Undo spam.
 #[derive(Clone, Debug, PartialEq)]
@@ -147,17 +244,19 @@ impl CameraPreviewCachePool {
         Some(&mut entry.cache)
     }
 
-    pub(crate) fn upsert_rendered(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsert_rgba_bytes(
         &mut self,
         key: PreviewCacheKey,
         ctx: &egui::Context,
         scene_fp: u64,
         now: f64,
-        buf: &photocraft_compose::Buffer,
+        w: u32,
+        h: u32,
+        rgba_bytes: Vec<u8>,
     ) {
-        let w = buf.rect.width().max(1);
-        let h = buf.rect.height().max(1);
-        let rgba_bytes = buffer_to_rgba_bytes(buf);
+        let w = w.max(1);
+        let h = h.max(1);
         let img = rgba_bytes_to_color_image(&rgba_bytes, w as usize, h as usize);
         let invalid_gray_fp = scene_fp.wrapping_add(1);
         let used = self.next_tick();
@@ -206,6 +305,21 @@ impl CameraPreviewCachePool {
             },
             last_used: used,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upsert_rendered(
+        &mut self,
+        key: PreviewCacheKey,
+        ctx: &egui::Context,
+        scene_fp: u64,
+        now: f64,
+        buf: &photocraft_compose::Buffer,
+    ) {
+        let w = buf.rect.width().max(1);
+        let h = buf.rect.height().max(1);
+        let rgba_bytes = buffer_to_rgba_bytes(buf);
+        self.upsert_rgba_bytes(key, ctx, scene_fp, now, w, h, rgba_bytes);
     }
 
     #[cfg(test)]
@@ -579,7 +693,7 @@ fn update_camera_view_workspace_nav(
 
 struct SceneFingerprintInput<'a> {
     doc: &'a Document,
-    revision: u64,
+    content_stamp: u64,
     frame: usize,
     cam: &'a CameraTrack,
     pose: CameraPose,
@@ -592,7 +706,7 @@ struct SceneFingerprintInput<'a> {
 fn live_preview_scene_fingerprint(inp: &SceneFingerprintInput<'_>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     inp.doc.id.0.hash(&mut h);
-    inp.revision.hash(&mut h);
+    inp.content_stamp.hash(&mut h);
     inp.frame.hash(&mut h);
     inp.cam.id.0.hash(&mut h);
     inp.cam.enabled.hash(&mut h);
@@ -940,11 +1054,50 @@ pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
         || app.ui.timeline.camera_preset_preview.is_some()
 }
 
+fn build_preview_override_camera_with_drag(
+    app: &PhotocraftApp,
+    cam: &CameraTrack,
+    frame: usize,
+    fps: f32,
+    interactive_drag: bool,
+) -> (Option<CameraTrack>, CameraPose, photocraft_doc::CameraDepthPose) {
+    let (mut temp_cam, pose, depth_pose) = build_preview_override_camera(app, cam, frame, fps);
+    if interactive_drag && temp_cam.as_ref().unwrap_or(cam).motion_blur.enabled {
+        let mut overridden = temp_cam.unwrap_or_else(|| cam.clone());
+        overridden.motion_blur.enabled = false;
+        temp_cam = Some(overridden);
+    }
+    (temp_cam, pose, depth_pose)
+}
+
+fn camera_preview_throttle_remaining(
+    pool: &CameraPreviewCachePool,
+    pool_key: PreviewCacheKey,
+    now: f64,
+    stroke_active: bool,
+    interactive_drag: bool,
+) -> Option<f64> {
+    let window = if stroke_active {
+        0.05
+    } else if interactive_drag {
+        0.016
+    } else {
+        return None;
+    };
+    pool.get(pool_key).and_then(|c| {
+        let elapsed = now - c.last_render_time;
+        (now >= c.last_render_time && elapsed < window).then_some(window - elapsed)
+    })
+}
+
 /// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.
 pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &CameraPreviewRequest<'_>) -> Option<egui::TextureId> {
+    let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
+    let interactive_drag = is_preview_interactive_drag(app);
     let live = super::strokes::live_stroke(app, req.idx);
     let live_hash = live.map_or(0, |l| l.display_key().wrapping_mul(0x517c_c1b7_2722_0a95));
     let st = app.session.documents().get(req.idx)?;
+    let content_stamp = st.doc.content_stamp(req.frame);
     let doc = live.map_or(&st.doc, |l| l.doc());
     let tl = doc.timeline.as_ref()?;
     let default_cam = CameraTrack::default();
@@ -989,11 +1142,11 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
     let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash ^ puppet_hash ^ live_hash;
     let resolved = frame_doc.doc();
 
-    let (temp_cam, pose, depth_pose) = build_preview_override_camera(app, cam, req.frame, tl.fps);
+    let (temp_cam, pose, depth_pose) = build_preview_override_camera_with_drag(app, cam, req.frame, tl.fps, interactive_drag);
     let render_cam = temp_cam.as_ref().unwrap_or(cam);
     let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
         doc: resolved,
-        revision: st.revision,
+        content_stamp,
         frame: req.frame,
         cam: render_cam,
         pose,
@@ -1003,8 +1156,6 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         extra_override_hash,
     });
 
-    let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
-    let interactive_drag = is_preview_interactive_drag(app);
     let half_res = stroke_active || interactive_drag;
     let req_w = req.req_w.max(16);
     let req_h = req.req_h.max(16);
@@ -1021,20 +1172,36 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         .is_some_and(|c| c.scene_fingerprint == scene_fp && c.out_w >= target_w && c.out_h >= target_h);
 
     if !cache_hit {
-        let throttle_rem = if stroke_active || interactive_drag {
-            app.ui.timeline.camera_preview_cache.get(pool_key).and_then(|c| {
-                let elapsed = now - c.last_render_time;
-                (now >= c.last_render_time && elapsed < 0.10).then_some(0.10 - elapsed)
-            })
-        } else {
-            None
-        };
-        if let Some(rem_sec) = throttle_rem {
+        let ram_hit = (!interactive_drag && !stroke_active)
+            .then(|| camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).get((scene_fp, target_w, target_h)))
+            .flatten();
+        if let Some(rgba_bytes) = ram_hit {
+            app.ui
+                .timeline
+                .camera_preview_cache
+                .upsert_rgba_bytes(pool_key, req.ctx, scene_fp, now, target_w, target_h, rgba_bytes);
+        } else if let Some(rem_sec) =
+            camera_preview_throttle_remaining(&app.ui.timeline.camera_preview_cache, pool_key, now, stroke_active, interactive_drag)
+        {
             let wait_ms = ((rem_sec * 1000.0).ceil() as u64).clamp(1, 100);
             req.ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms));
         } else {
+            let _draft = if interactive_drag { Some(photocraft_compose::InteractiveDraftGuard::enter()) } else { None };
             let buf = photocraft_compose::camera::render_camera_frame(resolved, render_cam, req.frame, tl.fps, target_w, target_h);
-            app.ui.timeline.camera_preview_cache.upsert_rendered(pool_key, req.ctx, scene_fp, now, &buf);
+            drop(_draft);
+            let w = buf.rect.width().max(1);
+            let h = buf.rect.height().max(1);
+            let rgba_bytes = buffer_to_rgba_bytes(&buf);
+            if !interactive_drag && !stroke_active {
+                camera_frame_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((scene_fp, w, h), rgba_bytes.clone());
+            }
+            app.ui
+                .timeline
+                .camera_preview_cache
+                .upsert_rgba_bytes(pool_key, req.ctx, scene_fp, now, w, h, rgba_bytes);
         }
     }
 
@@ -1898,5 +2065,146 @@ mod tests {
             .expect("active camera")
             .particles;
         assert_eq!(committed_pt, photocraft_doc::CameraParticles::default());
+    }
+
+    #[test]
+    fn camera_frame_cache_hits_across_revisions_and_bypasses_motion_blur_during_drag() {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(PoisonError::into_inner);
+        purge_camera_frame_cache();
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 64, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", serde_json::json!({ "duration": 12, "fps": 24.0 })).unwrap();
+        app.run("animation.camera.enable", serde_json::json!({ "enabled": true })).unwrap();
+
+        let cam_id = {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = std::sync::Arc::make_mut(&mut st.doc);
+            let cam = doc
+                .cameras
+                .as_mut()
+                .and_then(|r| r.active_camera_mut())
+                .or_else(|| doc.timeline.as_mut().and_then(|tl| tl.camera.as_mut()))
+                .expect("active camera");
+            cam.motion_blur.enabled = true;
+            cam.motion_blur.samples = 4;
+            cam.set_key(photocraft_doc::CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..Default::default() });
+            cam.set_key(photocraft_doc::CameraKey { frame: 8, x: 12.0, y: 0.0, zoom: 1.2, rotation: 0.0, ..Default::default() });
+            cam.id
+        };
+
+        let fp_for_frame0 = |app: &PhotocraftApp| {
+            let st = app.session.active().expect("active doc");
+            let cam = active_camera_for_preview(&st.doc, 0).expect("camera");
+            let pose = cam.eval_final_at(0, 24.0);
+            let depth_pose = cam.multiplane.eval_depth_at(0);
+            live_preview_scene_fingerprint(&SceneFingerprintInput {
+                doc: &st.doc,
+                content_stamp: st.doc.content_stamp(0),
+                frame: 0,
+                cam,
+                pose,
+                depth_pose,
+                preview_divisor: 1,
+                linked_state_hash: 0,
+                extra_override_hash: 0,
+            })
+        };
+
+        let rev_before = app.session.active().expect("doc").revision;
+        let fp_before = fp_for_frame0(&app);
+
+        let ctx = egui::Context::default();
+        // Render frame 0 -> populates CameraFrameCache (0 hits, 1 miss).
+        assert!(ensure_camera_preview_texture(
+            &mut app,
+            &CameraPreviewRequest {
+                ctx: &ctx,
+                idx: 0,
+                cam_id,
+                frame: 0,
+                req_w: 64,
+                req_h: 64,
+                value_check: false,
+                throttle_stroke: false,
+            },
+        )
+        .is_some());
+        assert_eq!(camera_frame_cache_stats(), (0, 1));
+
+        // Scrub playhead to frame 4 (bumps revision) and render frame 4 -> overwrites single pool slot (0 hits, 2 misses).
+        app.run("timeline.goto", serde_json::json!({ "frame": 4 })).unwrap();
+        let rev_after_scrub = app.session.active().expect("doc").revision;
+        assert_ne!(rev_before, rev_after_scrub, "timeline.goto must bump document revision");
+        assert_eq!(
+            fp_before,
+            fp_for_frame0(&app),
+            "live_preview_scene_fingerprint must stay identical across playhead revision bumps for the same frame/content"
+        );
+        assert!(ensure_camera_preview_texture(
+            &mut app,
+            &CameraPreviewRequest {
+                ctx: &ctx,
+                idx: 0,
+                cam_id,
+                frame: 4,
+                req_w: 64,
+                req_h: 64,
+                value_check: false,
+                throttle_stroke: false,
+            },
+        )
+        .is_some());
+        assert_eq!(camera_frame_cache_stats(), (0, 2));
+
+        // Scrub back to frame 0 (another revision bump): CameraPreviewCachePool misses, CameraFrameCache hits!
+        app.run("timeline.goto", serde_json::json!({ "frame": 0 })).unwrap();
+        assert!(ensure_camera_preview_texture(
+            &mut app,
+            &CameraPreviewRequest {
+                ctx: &ctx,
+                idx: 0,
+                cam_id,
+                frame: 0,
+                req_w: 64,
+                req_h: 64,
+                value_check: false,
+                throttle_stroke: false,
+            },
+        )
+        .is_some());
+        assert_eq!(
+            camera_frame_cache_stats(),
+            (1, 2),
+            "scrubbing back to frame 0 across revision bumps must hit CameraFrameCache without re-rendering"
+        );
+
+        // Interactive drag disables motion_blur in preview override and restores it once drag ends.
+        let cam = active_camera_for_preview(&app.session.active().expect("doc").doc, 0)
+            .expect("camera")
+            .clone();
+        assert!(cam.motion_blur.enabled);
+
+        app.ui.timeline.post_fx_live_preview = Some(CameraPostFxLivePreview {
+            camera_id: cam.id.0,
+            post_fx: cam.post_fx,
+        });
+        assert!(is_preview_interactive_drag(&app));
+        let (drag_override, _, _) = build_preview_override_camera_with_drag(&app, &cam, 0, 24.0, true);
+        assert!(
+            !drag_override.as_ref().unwrap_or(&cam).motion_blur.enabled,
+            "interactive_drag must disable motion_blur in preview override"
+        );
+
+        app.ui.timeline.post_fx_live_preview = None;
+        assert!(!is_preview_interactive_drag(&app));
+        let (idle_override, _, _) = build_preview_override_camera_with_drag(&app, &cam, 0, 24.0, false);
+        assert!(
+            idle_override.as_ref().unwrap_or(&cam).motion_blur.enabled,
+            "ending interactive_drag must restore motion_blur"
+        );
+
+        purge_camera_frame_cache();
     }
 }

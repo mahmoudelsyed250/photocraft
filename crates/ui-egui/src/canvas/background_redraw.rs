@@ -557,6 +557,9 @@ fn draw(
     ctx: &egui::Context,
     #[cfg(test)] reached_hold: &AtomicBool,
 ) {
+    if !stop.load(Ordering::Relaxed) && (doc.has_active_anim_fx() || doc.has_active_anim_puppet()) {
+        photocraft_compose::prepare_doc_anim_caches(doc);
+    }
     for batch in todo.chunks(BATCH) {
         // A test may hold the worker here; a cancelled redraw must still exit, not wait for release.
         #[cfg(test)]

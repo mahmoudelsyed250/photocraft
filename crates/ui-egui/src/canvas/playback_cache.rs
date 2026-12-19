@@ -162,9 +162,14 @@ pub(crate) fn linked_playback_target_size(doc: &photocraft_doc::Document, base_w
     (base_w.max(1), base_h.max(1))
 }
 
+/// Returns `true` when `doc` uses frame-based timeline animation features eligible for `PlaybackCache`.
+pub(crate) fn doc_uses_playback_cache(doc: &photocraft_doc::Document) -> bool {
+    doc.has_video_layers() || doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet()
+}
+
 /// Immediate O(1) check whether `frame` of `doc` is already composited in `app.playback_cache`.
 pub(crate) fn is_frame_in_playback_cache(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document, frame: usize) -> bool {
-    if !doc.has_video_layers() && !doc.has_active_anim_fx() && !doc.has_active_anim_motion() {
+    if !doc_uses_playback_cache(doc) {
         return false;
     }
     let playing = app.ui.timeline.playing;
@@ -355,6 +360,39 @@ mod tests {
         assert!(!doc.has_video_layers());
         assert!(!doc.has_active_anim_fx());
         assert!(doc.has_active_anim_motion());
+
+        let (_, cpu_display_key) = super::super::canvas_display(&app, &doc, None);
+        let key = (doc.id, doc.content_stamp(2), cpu_display_key, 64, 64);
+        app.playback_cache.insert(key, vec![255; 64 * 64 * 4], true);
+
+        assert!(is_frame_in_playback_cache(&app, &doc, 2));
+        assert!(!is_frame_in_playback_cache(&app, &doc, 5));
+    }
+
+    #[test]
+    fn playback_cache_recognizes_static_layer_with_active_anim_puppet() {
+        use photocraft_doc::puppet::MAX_PUPPET_COORD_PX;
+        use photocraft_doc::{CameraInterp, LayerPuppet, ScalarKey, Timeline};
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut doc = Document::new("static-anim-puppet", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 48, current: 0, work_start: 0, work_end: 48, ..Default::default() });
+        let mut layer = Layer::raster("StaticPuppet", PixelFormat::RGBA8);
+        let mut rig = LayerPuppet::default();
+        let _root = rig.add_pin([16.0, 32.0], Some("Root".into())).expect("root");
+        let tip = rig.add_pin([48.0, 32.0], Some("Tip".into())).expect("tip");
+        if let Some(t) = rig.pin_mut(tip) {
+            t.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 10, value: -16.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        layer.anim_puppet = Some(Box::new(rig));
+        doc.layers.push(layer);
+
+        assert!(!doc.has_video_layers());
+        assert!(!doc.has_active_anim_fx());
+        assert!(!doc.has_active_anim_motion());
+        assert!(doc.has_active_anim_puppet());
+        assert!(doc_uses_playback_cache(&doc));
 
         let (_, cpu_display_key) = super::super::canvas_display(&app, &doc, None);
         let key = (doc.id, doc.content_stamp(2), cpu_display_key, 64, 64);

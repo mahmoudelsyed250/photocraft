@@ -22,6 +22,9 @@ use crate::ctx::Ctx;
 /// Maximum number of prepared ARAP solvers retained in the global LRU cache.
 const MAX_PUPPET_SOLVER_CACHE: usize = 32;
 
+/// Default memory budget (`128 MiB`) for the global cross-render `PreparedPuppet` LRU cache.
+pub const DEFAULT_PUPPET_RESULT_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
 /// Maximum bounding-box area (16 MP) allowed for a deformed animated puppet result before falling
 /// back gracefully to a no-op so hostile pin offsets never OOM.
 pub(crate) const MAX_ANIM_PUPPET_PIXELS: f64 = 16_777_216.0;
@@ -108,19 +111,125 @@ impl PuppetSolverCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PuppetResultKey {
+    surface_fp: u64,
+    mask_fp: u64,
+    rest_bounds: [i32; 4],
+    rest_hash: u64,
+    evaluated_pins_hash: u64,
+}
+
+struct PuppetResultEntry {
+    prepared: Arc<PreparedPuppet>,
+    bytes: usize,
+    tick: u64,
+    _pins: Vec<Weak<Tile>>,
+}
+
+struct PuppetResultCache {
+    entries: HashMap<PuppetResultKey, PuppetResultEntry>,
+    total_bytes: usize,
+    tick: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl PuppetResultCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: PuppetResultKey) -> Option<Arc<PreparedPuppet>> {
+        self.tick = self.tick.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.tick = self.tick;
+            #[cfg(test)]
+            {
+                self.hits = self.hits.saturating_add(1);
+            }
+            return Some(Arc::clone(&entry.prepared));
+        }
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: PuppetResultKey, prepared: Arc<PreparedPuppet>, bytes: usize, pins: Vec<Weak<Tile>>) {
+        if bytes > DEFAULT_PUPPET_RESULT_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while self.total_bytes.saturating_add(bytes) > DEFAULT_PUPPET_RESULT_CACHE_BYTES {
+            let Some(victim) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(&k, _)| k) else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, PuppetResultEntry { prepared, bytes, tick: self.tick, _pins: pins });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+        #[cfg(test)]
+        {
+            self.hits = 0;
+            self.misses = 0;
+        }
+    }
+}
+
 fn solver_cache() -> &'static Mutex<PuppetSolverCache> {
     static CACHE: OnceLock<Mutex<PuppetSolverCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(PuppetSolverCache::new()))
 }
 
-/// Drops every cached Puppet Warp mesh and Cholesky solver.
+fn result_cache() -> &'static Mutex<PuppetResultCache> {
+    static CACHE: OnceLock<Mutex<PuppetResultCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PuppetResultCache::new()))
+}
+
+fn prepared_puppet_bytes(p: &PreparedPuppet) -> usize {
+    let surf_bytes = photocraft_raster::stored_tiles_bytes(p.surface.tile_count() as u64, &p.surface.format());
+    let mask_bytes = p.mask.as_ref().map_or(0, |m| photocraft_raster::stored_tiles_bytes(m.tile_count() as u64, &m.format()));
+    usize::try_from(surf_bytes.saturating_add(mask_bytes)).unwrap_or(usize::MAX)
+}
+
+/// Drops every cached Puppet Warp mesh, Cholesky solver, and deformed result.
 pub fn purge_puppet_cache() {
     solver_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
+    result_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 #[cfg(test)]
 pub(crate) fn puppet_cache_stats() -> (u64, u64) {
     let c = solver_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    (c.hits, c.misses)
+}
+
+#[cfg(test)]
+pub(crate) fn puppet_result_cache_stats() -> (u64, u64) {
+    let c = result_cache().lock().unwrap_or_else(PoisonError::into_inner);
     (c.hits, c.misses)
 }
 
@@ -192,10 +301,37 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
     puppet.hash_rest_config_into(&mut rest_hasher);
     let rest_hash = rest_hasher.finish();
 
-    let (surface_fp, pins, readable) = surface_fingerprint_and_pins(src);
+    let (surface_fp, solver_pins, surface_readable) = surface_fingerprint_and_pins(src);
+    let mut result_pins = solver_pins.clone();
+    let mut result_readable = surface_readable;
+    let mask_fp = if let Some(m) = layer.mask.as_ref().filter(|m| m.enabled && m.linked) {
+        let (mfp, mpins, mread) = surface_fingerprint_and_pins(&m.surface);
+        result_readable &= mread;
+        result_pins.extend(mpins);
+        mfp
+    } else {
+        0
+    };
+    let mut eval_hasher = DefaultHasher::new();
+    puppet.hash_at(frame, &mut eval_hasher);
+    let evaluated_pins_hash = eval_hasher.finish();
+
+    let rest_bounds_arr = [rest_bounds.x0, rest_bounds.y0, rest_bounds.x1, rest_bounds.y1];
+    let result_key = PuppetResultKey {
+        surface_fp,
+        mask_fp,
+        rest_bounds: rest_bounds_arr,
+        rest_hash,
+        evaluated_pins_hash,
+    };
+    if let Some(cached) = result_cache().lock().unwrap_or_else(PoisonError::into_inner).get(result_key) {
+        return Some(cached);
+    }
+
+    let result_generation = photocraft_raster::spill::read_error_generation();
     let key = PuppetSolverKey {
         surface_fp,
-        bounds: [rest_bounds.x0, rest_bounds.y0, rest_bounds.x1, rest_bounds.y1],
+        bounds: rest_bounds_arr,
         rest_hash,
     };
 
@@ -212,8 +348,8 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
                 };
                 let mesh = build_mesh(src, rest_bounds, algo_density(puppet.density), exp);
                 let built = Arc::new(PuppetSolver::new(mesh, &pin_src, &fixed_rot));
-                if readable && photocraft_raster::spill::check_since(generation).is_ok() && !built.mesh.tris.is_empty() {
-                    solver_cache().lock().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&built), pins);
+                if surface_readable && photocraft_raster::spill::check_since(generation).is_ok() && !built.mesh.tris.is_empty() {
+                    solver_cache().lock().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&built), solver_pins);
                 }
                 built
             }
@@ -252,7 +388,17 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
         .filter(|m| m.enabled && m.linked)
         .map(|m| render_mask(&m.surface, &solver.mesh, &deformed, &order, Interp::Bilinear));
     let bounds = surface.content_bounds();
-    Some(Arc::new(PreparedPuppet { surface, mask, bounds }))
+    let prepared = Arc::new(PreparedPuppet { surface, mask, bounds });
+    if result_readable && photocraft_raster::spill::check_since(result_generation).is_ok() {
+        let bytes = prepared_puppet_bytes(&prepared);
+        if bytes <= DEFAULT_PUPPET_RESULT_CACHE_BYTES {
+            result_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(result_key, Arc::clone(&prepared), bytes, result_pins);
+        }
+    }
+    Some(prepared)
 }
 
 /// Pre-populates `cx.puppet_buffers` for `layer` once before parallel tile rendering.
@@ -503,6 +649,43 @@ mod tests {
         assert!(native_lab::LabStack::new(&lab_doc).is_some());
 
         purge_multiplane_cache();
+        purge_puppet_cache();
+    }
+
+    #[test]
+    fn puppet_result_cache_reuses_deformed_surface_across_renders_and_invalidates_on_pin_edit() {
+        let _guard = puppet_test_guard();
+        purge_puppet_cache();
+
+        let mut doc = bar_doc();
+        let mut rig = LayerPuppet::default();
+        let _root = rig.add_pin([28.0, 64.0], Some("Anchor".into())).expect("anchor");
+        let tip = rig.add_pin([100.0, 64.0], Some("Tip".into())).expect("tip");
+        if let Some(t) = rig.pin_mut(tip) {
+            t.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 4, value: -20.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        doc.layers[0].anim_puppet = Some(Box::new(rig));
+
+        let f4_first = render_at_frame(&doc, doc.bounds(), 4);
+        assert_eq!(puppet_result_cache_stats(), (0, 1), "first render of frame 4 must miss PuppetResultCache once");
+
+        // Second separate render at frame 4 simulates another parallel background redraw block.
+        let f4_second = render_at_frame(&doc, doc.bounds(), 4);
+        assert_eq!(f4_first.px, f4_second.px);
+        let (hits, misses) = puppet_result_cache_stats();
+        assert_eq!((hits, misses), (1, 1), "second render of frame 4 must hit PuppetResultCache with zero extra misses");
+
+        // Moving the pin key at frame 4 must invalidate PuppetResultCache and change output pixels.
+        if let Some(t) = doc.layers[0].anim_puppet.as_deref_mut().and_then(|p| p.pin_mut(tip)) {
+            t.dy.set_key(ScalarKey { frame: 4, value: 24.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        let f4_edited = render_at_frame(&doc, doc.bounds(), 4);
+        let (hits_after, misses_after) = puppet_result_cache_stats();
+        assert_eq!(misses_after, misses + 1, "moving a pin key must cause a new PuppetResultCache miss");
+        assert_eq!(hits_after, hits);
+        assert_ne!(f4_first.px, f4_edited.px, "moving a pin key must produce different deformed pixels");
+
         purge_puppet_cache();
     }
 }

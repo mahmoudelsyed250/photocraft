@@ -51,6 +51,7 @@ use photocraft_raster::{Rgba8Image, Surface};
 use psblend as blend;
 
 pub use advanced::advanced_active;
+pub use anim_fx::{InteractiveDraftGuard, purge_anim_fx_cache};
 pub use motion::{default_layer_pivot, layer_effective_z, layer_world_affine, transform_rect_bounds};
 pub use puppet::purge_puppet_cache;
 
@@ -100,6 +101,30 @@ pub use render::{
     flatten, flatten_to_surface, flatten_to_surface_at_frame, render, render_at_frame, render_bands, render_layer, render_layer_in, render_tiled,
     render_tiled_at_frame,
 };
+
+/// Pre-warms the global Puppet Warp and Anim FX caches once over `doc.bounds()` before multi-block
+/// parallel background redraws so every block hits the global caches without duplicate work.
+pub fn prepare_doc_anim_caches(doc: &Document) {
+    if !doc.has_active_anim_fx() && !doc.has_active_anim_puppet() {
+        return;
+    }
+    let rect = doc.bounds();
+    if rect.is_empty() {
+        return;
+    }
+    let lab = doc.mode == photocraft_color::ColorMode::Lab;
+    let hdr = doc.depth == photocraft_color::SampleType::F32;
+    let cmyk = cmyk_space(doc);
+    let cmyk = cmyk.as_ref();
+    let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
+    let cx = Ctx::for_doc(doc, &patterns);
+    ctx::prepare_puppet(&doc.layers, rect, &cx, |f| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
+    });
+    ctx::prepare_anim_fx(&doc.layers, rect, &cx, |f| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
+    });
+}
 
 /// Straight-alpha RGBA float buffer covering a rectangle.
 ///
