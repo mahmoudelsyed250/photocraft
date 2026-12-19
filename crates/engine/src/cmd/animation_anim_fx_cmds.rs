@@ -5,10 +5,10 @@
 use photocraft_doc::anim_fx::{
     AnimFxCelShading, AnimFxDrift, AnimFxLightRays, AnimFxLineBoil, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, LayerAnimFx,
     MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET,
-    MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S,
-    MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES, MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX,
-    MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX,
-    MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
+    MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_ANIM_FX_STEP_FRAMES, MAX_CAMERA_WIND_RESPONSE, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
+    MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES,
+    MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX,
+    MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, MotionAnchorMode,
 };
 use photocraft_doc::{Document, FrameOverride, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, PixelFormat, Rect, Surface};
 use serde_json::{Map, Value, json};
@@ -142,6 +142,29 @@ fn opt_frame_param(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Option
         .ok_or_else(|| bad(cmd, format!("`frame` must be an integer in 0..={MAX_DURATION}, got {v}")))
 }
 
+fn opt_layer_id(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<Option<LayerId>>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| bad(cmd, format!("`{key}` must be null or a non-negative integer LayerId, got {v}")))?;
+            Ok(Some(Some(LayerId(n))))
+        }
+    }
+}
+
+fn validate_ref_layer(cmd: &str, doc: &Document, self_id: LayerId, ref_id: LayerId) -> Result<()> {
+    if ref_id == self_id {
+        return Err(bad(cmd, "layer cannot reference itself"));
+    }
+    if doc.layer(ref_id).is_none() {
+        return Err(EngineError::NoLayer(ref_id));
+    }
+    Ok(())
+}
+
 fn parse_anchor_mode(cmd: &str, s: &str) -> Result<MotionAnchorMode> {
     match s {
         "none" => Ok(MotionAnchorMode::None),
@@ -166,6 +189,7 @@ struct TimingPatch {
     end_frame: Option<Option<u32>>,
     fade_in_frames: Option<u32>,
     fade_out_frames: Option<u32>,
+    step_frames: Option<u8>,
 }
 
 impl TimingPatch {
@@ -191,6 +215,7 @@ impl TimingPatch {
             end_frame,
             fade_in_frames: opt_u32(cmd, o, "fadeInFrames", 0, MAX_ANIM_FX_FADE_FRAMES)?,
             fade_out_frames: opt_u32(cmd, o, "fadeOutFrames", 0, MAX_ANIM_FX_FADE_FRAMES)?,
+            step_frames: opt_u8(cmd, o, "stepFrames", 0, MAX_ANIM_FX_STEP_FRAMES)?,
         })
     }
 
@@ -203,6 +228,7 @@ impl TimingPatch {
             && self.end_frame.is_none()
             && self.fade_in_frames.is_none()
             && self.fade_out_frames.is_none()
+            && self.step_frames.is_none()
     }
 
     fn apply(&self, dst: &mut AnimFxTiming) {
@@ -230,6 +256,9 @@ impl TimingPatch {
         if let Some(v) = self.fade_out_frames {
             dst.fade_out_frames = v;
         }
+        if let Some(v) = self.step_frames {
+            dst.step_frames = v;
+        }
     }
 }
 
@@ -243,6 +272,8 @@ struct WavePatch {
     sway_bias: Option<f32>,
     anchor_mode: Option<MotionAnchorMode>,
     anchor_softness: Option<f32>,
+    sync_camera_wind: Option<bool>,
+    camera_wind_response: Option<f32>,
 }
 
 impl WavePatch {
@@ -261,6 +292,8 @@ impl WavePatch {
             sway_bias: opt_f32(cmd, o, "swayBias", -3.0, 3.0)?,
             anchor_mode,
             anchor_softness: opt_f32(cmd, o, "anchorSoftness", 0.0, 1.0)?,
+            sync_camera_wind: opt_bool(cmd, o, "syncCameraWind")?,
+            camera_wind_response: opt_f32(cmd, o, "cameraWindResponse", 0.0, MAX_CAMERA_WIND_RESPONSE)?,
         })
     }
 
@@ -273,6 +306,8 @@ impl WavePatch {
             && self.sway_bias.is_none()
             && self.anchor_mode.is_none()
             && self.anchor_softness.is_none()
+            && self.sync_camera_wind.is_none()
+            && self.camera_wind_response.is_none()
     }
 
     fn apply(&self, dst: &mut AnimFxWave) {
@@ -299,6 +334,12 @@ impl WavePatch {
         }
         if let Some(v) = self.anchor_softness {
             dst.anchor_softness = v;
+        }
+        if let Some(v) = self.sync_camera_wind {
+            dst.sync_camera_wind = v;
+        }
+        if let Some(v) = self.camera_wind_response {
+            dst.camera_wind_response = v;
         }
     }
 }
@@ -375,6 +416,9 @@ struct LightRaysPatch {
     shimmer_speed: Option<f32>,
     color_rgb: Option<[f32; 3]>,
     blend_additive: Option<bool>,
+    occluder_layer: Option<Option<LayerId>>,
+    occluder_strength: Option<f32>,
+    occluder_invert: Option<bool>,
 }
 
 impl LightRaysPatch {
@@ -391,6 +435,9 @@ impl LightRaysPatch {
             shimmer_speed: opt_f32(cmd, o, "shimmerSpeed", 0.0, MAX_ANIM_FX_FREQ_HZ)?,
             color_rgb: opt_rgb(cmd, o, "colorRgb")?,
             blend_additive: opt_bool(cmd, o, "blendAdditive")?,
+            occluder_layer: opt_layer_id(cmd, o, "occluderLayer")?,
+            occluder_strength: opt_f32(cmd, o, "occluderStrength", 0.0, 1.0)?,
+            occluder_invert: opt_bool(cmd, o, "occluderInvert")?,
         })
     }
 
@@ -406,6 +453,9 @@ impl LightRaysPatch {
             && self.shimmer_speed.is_none()
             && self.color_rgb.is_none()
             && self.blend_additive.is_none()
+            && self.occluder_layer.is_none()
+            && self.occluder_strength.is_none()
+            && self.occluder_invert.is_none()
     }
 
     fn apply(&self, dst: &mut AnimFxLightRays) {
@@ -441,6 +491,15 @@ impl LightRaysPatch {
         }
         if let Some(v) = self.blend_additive {
             dst.blend_additive = v;
+        }
+        if let Some(v) = self.occluder_layer {
+            dst.occluder_layer = v;
+        }
+        if let Some(v) = self.occluder_strength {
+            dst.occluder_strength = v;
+        }
+        if let Some(v) = self.occluder_invert {
+            dst.occluder_invert = v;
         }
     }
 }
@@ -734,6 +793,8 @@ struct MaskMetaPatch {
     enabled: Option<bool>,
     invert: Option<bool>,
     feather_px: Option<f32>,
+    matte_layer: Option<Option<LayerId>>,
+    matte_pins_motion: Option<bool>,
 }
 
 impl MaskMetaPatch {
@@ -742,7 +803,17 @@ impl MaskMetaPatch {
             enabled: opt_bool(cmd, o, "enabled")?,
             invert: opt_bool(cmd, o, "invert")?,
             feather_px: opt_f32(cmd, o, "featherPx", 0.0, MAX_MASK_FEATHER_PX)?,
+            matte_layer: opt_layer_id(cmd, o, "matteLayer")?,
+            matte_pins_motion: opt_bool(cmd, o, "mattePinsMotion")?,
         })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.invert.is_none()
+            && self.feather_px.is_none()
+            && self.matte_layer.is_none()
+            && self.matte_pins_motion.is_none()
     }
 
     fn apply(&self, dst: &mut AnimFxMask) {
@@ -754,6 +825,12 @@ impl MaskMetaPatch {
         }
         if let Some(v) = self.feather_px {
             dst.feather_px = v;
+        }
+        if let Some(v) = self.matte_layer {
+            dst.matte_layer = v;
+        }
+        if let Some(v) = self.matte_pins_motion {
+            dst.matte_pins_motion = v;
         }
     }
 }
@@ -792,7 +869,7 @@ impl FxSetPatch {
             || cel_shading.as_ref().is_some_and(|p| !p.is_empty())
             || line_boil.as_ref().is_some_and(|p| !p.is_empty())
             || drift.as_ref().is_some_and(|p| !p.is_empty())
-            || motion_mask.is_some();
+            || motion_mask.as_ref().is_some_and(|p| !p.is_empty());
         if !has_any {
             return Err(bad(cmd, "expected at least one Anim FX update key"));
         }
@@ -845,6 +922,12 @@ fn fx_set(s: &mut Session, p: &Value) -> Result<Value> {
     {
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         ensure_fx_layer_unlocked(doc, id)?;
+        if let Some(Some(rid)) = patch.light_rays.as_ref().and_then(|lr| lr.occluder_layer) {
+            validate_ref_layer(cmd, doc, id, rid)?;
+        }
+        if let Some(Some(rid)) = patch.motion_mask.as_ref().and_then(|mm| mm.matte_layer) {
+            validate_ref_layer(cmd, doc, id, rid)?;
+        }
         if let Some(cur) = doc.layer(id).and_then(|l| l.anim_fx.as_deref()) {
             let mut preview = cur.clone();
             patch.apply(&mut preview);
@@ -860,6 +943,12 @@ fn fx_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Set Anim FX", move |doc, _| {
         ensure_fx_layer_unlocked(doc, id)?;
+        if let Some(Some(rid)) = patch.light_rays.as_ref().and_then(|lr| lr.occluder_layer) {
+            validate_ref_layer(cmd, doc, id, rid)?;
+        }
+        if let Some(Some(rid)) = patch.motion_mask.as_ref().and_then(|mm| mm.matte_layer) {
+            validate_ref_layer(cmd, doc, id, rid)?;
+        }
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let fx = layer.anim_fx.get_or_insert_with(|| Box::new(LayerAnimFx::default()));
         patch.apply(fx);
@@ -1026,6 +1115,7 @@ impl AnimFxPreset {
                     sway_bias: 0.15,
                     anchor_mode: MotionAnchorMode::Bottom,
                     anchor_softness: 0.7,
+                    ..AnimFxWave::default()
                 };
             }
             Self::StrongWind => {
@@ -1074,6 +1164,7 @@ impl AnimFxPreset {
                     shimmer_speed: 0.4,
                     color_rgb: [1.0, 0.94, 0.76],
                     blend_additive: true,
+                    ..AnimFxLightRays::default()
                 };
             }
             Self::LakeReflection => {
@@ -1101,6 +1192,7 @@ impl AnimFxPreset {
                     sway_bias: 0.2,
                     anchor_mode: MotionAnchorMode::Left,
                     anchor_softness: 0.55,
+                    ..AnimFxWave::default()
                 };
             }
             Self::AnimeCelDay => {
@@ -1429,8 +1521,24 @@ fn mask_surface_from_selection(selection: &Surface, bounds: Rect, pin_selection:
 
 fn mask_edit_reply(id: LayerId, mask: Option<&AnimFxMask>) -> Value {
     match mask {
-        Some(m) => json!({ "layer": id.0, "hasMotionMask": true, "enabled": m.enabled, "invert": m.invert, "featherPx": m.feather_px }),
-        None => json!({ "layer": id.0, "hasMotionMask": false, "enabled": false, "invert": false, "featherPx": 0.0 }),
+        Some(m) => json!({
+            "layer": id.0,
+            "hasMotionMask": true,
+            "enabled": m.enabled,
+            "invert": m.invert,
+            "featherPx": m.feather_px,
+            "matteLayer": m.matte_layer.map(|lid| lid.0),
+            "mattePinsMotion": m.matte_pins_motion,
+        }),
+        None => json!({
+            "layer": id.0,
+            "hasMotionMask": false,
+            "enabled": false,
+            "invert": false,
+            "featherPx": 0.0,
+            "matteLayer": Value::Null,
+            "mattePinsMotion": true,
+        }),
     }
 }
 
@@ -1442,13 +1550,24 @@ fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let enabled = opt_bool(cmd, obj, "enabled")?;
     let invert_flag = if obj.contains_key("invertFlag") { opt_bool(cmd, obj, "invertFlag")? } else { opt_bool(cmd, obj, "invert")? };
     let feather_px = opt_f32(cmd, obj, "featherPx", 0.0, MAX_MASK_FEATHER_PX)?;
-    if op.is_none() && enabled.is_none() && invert_flag.is_none() && feather_px.is_none() {
-        return Err(bad(cmd, "expected at least one of `op`, `enabled`, `invertFlag`, or `featherPx`"));
+    let matte_layer = opt_layer_id(cmd, obj, "matteLayer")?;
+    let matte_pins_motion = opt_bool(cmd, obj, "mattePinsMotion")?;
+    if op.is_none()
+        && enabled.is_none()
+        && invert_flag.is_none()
+        && feather_px.is_none()
+        && matte_layer.is_none()
+        && matte_pins_motion.is_none()
+    {
+        return Err(bad(cmd, "expected at least one of `op`, `enabled`, `invertFlag`, `featherPx`, `matteLayer`, or `mattePinsMotion`"));
     }
     let id = layer_param(s, p)?;
     {
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         ensure_fx_layer_unlocked(doc, id)?;
+        if let Some(Some(rid)) = matte_layer {
+            validate_ref_layer(cmd, doc, id, rid)?;
+        }
         if op == Some(MaskEditOp::FromSelection) && doc.selection.is_none() {
             return Err(bad(cmd, "no active selection"));
         }
@@ -1461,6 +1580,8 @@ fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
             && enabled.is_none_or(|v| v == m.enabled)
             && invert_flag.is_none_or(|v| v == m.invert)
             && feather_px.is_none_or(|v| v.to_bits() == m.feather_px.to_bits())
+            && matte_layer.is_none_or(|v| v == m.matte_layer)
+            && matte_pins_motion.is_none_or(|v| v == m.matte_pins_motion)
         {
             return Ok(mask_edit_reply(id, Some(m)));
         }
@@ -1468,6 +1589,9 @@ fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
     s.edit("Edit Anim FX Motion Mask", move |doc, _| {
         ensure_fx_layer_unlocked(doc, id)?;
+        if let Some(Some(rid)) = matte_layer {
+            validate_ref_layer(cmd, doc, id, rid)?;
+        }
         let built_selection = if op == Some(MaskEditOp::FromSelection) {
             let sel = doc.selection.as_ref().ok_or_else(|| bad(cmd, "no active selection"))?;
             Some(mask_surface_from_selection(sel, doc.bounds(), pin_selection)?)
@@ -1505,6 +1629,12 @@ fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(v) = feather_px {
                 mask.feather_px = v;
+            }
+            if let Some(v) = matte_layer {
+                mask.matte_layer = v;
+            }
+            if let Some(v) = matte_pins_motion {
+                mask.matte_pins_motion = v;
             }
         }
         fx.sanitize();
@@ -1838,8 +1968,17 @@ fn fx_get(s: &mut Session, p: &Value) -> Result<Value> {
         }));
     };
 
-    let (phase, envelope) = fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
-    let mask_meta = fx.motion_mask.as_ref().map(|m| json!({ "enabled": m.enabled, "invert": m.invert, "featherPx": m.feather_px }));
+    let timeline_step = doc.timeline.as_ref().map_or(1, |t| t.step.max(1));
+    let (phase, envelope) = fx.timing.eval_time_and_envelope_stepped(frame, fps, scene_duration, timeline_step);
+    let mask_meta = fx.motion_mask.as_ref().map(|m| {
+        json!({
+            "enabled": m.enabled,
+            "invert": m.invert,
+            "featherPx": m.feather_px,
+            "matteLayer": m.matte_layer.map(|lid| lid.0),
+            "mattePinsMotion": m.matte_pins_motion,
+        })
+    });
     Ok(json!({
         "layer": id.0,
         "hasAnimFx": true,
@@ -1871,7 +2010,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..600?,"wavelengthPx":8..6000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-3..3?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..600?,"scalePx":8..6000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..300?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..350?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..150?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..64?,"scalePx":4..200?,"holdFrames":0..24?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-16000..16000?,"speedYPxS":-16000..16000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..256?}?}"##,
+            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?,"stepFrames":0..24?}?,"wave":{"enabled":bool?,"amplitudePx":0..600?,"wavelengthPx":8..6000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-3..3?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?,"syncCameraWind":bool?,"cameraWindResponse":0..3?}?,"turbulence":{"enabled":bool?,"strengthPx":0..600?,"scalePx":8..6000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?,"occluderLayer":id|null?,"occluderStrength":0..1?,"occluderInvert":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..300?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..350?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..150?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..64?,"scalePx":4..200?,"holdFrames":0..24?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-16000..16000?,"speedYPxS":-16000..16000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..256?,"matteLayer":id|null?,"mattePinsMotion":bool?}?}"##,
             enabled: has_layer_target,
             run: fx_set,
             journal: true,
@@ -1911,7 +2050,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Edit Anim FX Motion Mask",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"op":"pinAll|moveAll|invert|clear|fromSelection"?,"pinSelection":bool=true,"enabled":bool?,"invertFlag":bool?,"featherPx":0..256?}"##,
+            params: r##"{"layer":id?,"op":"pinAll|moveAll|invert|clear|fromSelection"?,"pinSelection":bool=true,"enabled":bool?,"invertFlag":bool?,"featherPx":0..256?,"matteLayer":id|null?,"mattePinsMotion":bool?}"##,
             enabled: has_layer_target,
             run: fx_mask_edit,
             journal: true,
@@ -2623,5 +2762,92 @@ mod tests {
         assert_line_boil_and_drift_set_get(&mut s, id);
         assert_line_boil_and_drift_presets_and_clear(&mut s, id);
         assert_line_boil_and_drift_hostile_rejection(&mut s);
+    }
+
+    #[test]
+    fn anim_fx_step_camera_wind_matte_and_occluder_commands_and_hostile_rejection() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 24, "fps": 24.0 })).unwrap();
+        let ref_id = s
+            .edit("Add Matte/Occluder Ref Layer", |doc, active| {
+                let l = Layer::raster("MatteRef", doc.pixel_format());
+                let lid = l.id;
+                doc.layers.push(l);
+                *active = Some(lid);
+                Ok(lid)
+            })
+            .unwrap();
+        let hero_id = s
+            .edit("Add Hero Layer", |doc, active| {
+                let l = Layer::raster("Hero", doc.pixel_format());
+                let lid = l.id;
+                doc.layers.push(l);
+                *active = Some(lid);
+                Ok(lid)
+            })
+            .unwrap();
+
+        let rev_before = s.active().unwrap().revision;
+        s.execute(
+            "animation.fx.set",
+            json!({
+                "layer": hero_id.0,
+                "timing": { "stepFrames": 2, "seamlessLoop": true, "loopFrames": 24 },
+                "wave": { "enabled": true, "syncCameraWind": true, "cameraWindResponse": 1.75 },
+                "lightRays": { "enabled": true, "occluderLayer": ref_id.0, "occluderStrength": 0.85, "occluderInvert": true },
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().revision, rev_before + 1);
+
+        let g0 = s.execute("animation.fx.get", json!({ "layer": hero_id.0, "frame": 0 })).unwrap();
+        let g1 = s.execute("animation.fx.get", json!({ "layer": hero_id.0, "frame": 1 })).unwrap();
+        let g2 = s.execute("animation.fx.get", json!({ "layer": hero_id.0, "frame": 2 })).unwrap();
+        assert_eq!(g0["animFx"]["timing"]["stepFrames"], 2);
+        assert_eq!(g0["animFx"]["wave"]["syncCameraWind"], true);
+        assert_eq!(g0["animFx"]["wave"]["cameraWindResponse"], 1.75);
+        assert_eq!(g0["animFx"]["lightRays"]["occluderLayer"], ref_id.0);
+        assert_eq!(g0["animFx"]["lightRays"]["occluderInvert"], true);
+        assert_eq!(g0["phase"], g1["phase"], "fx.get must report stepped phase");
+        assert_ne!(g1["phase"], g2["phase"]);
+
+        let mm = s
+            .execute(
+                "animation.fx.mask.edit",
+                json!({ "layer": hero_id.0, "matteLayer": ref_id.0, "mattePinsMotion": false }),
+            )
+            .unwrap();
+        assert_eq!(mm["matteLayer"], ref_id.0);
+        assert_eq!(mm["mattePinsMotion"], false);
+        let g_mm = s.execute("animation.fx.get", json!({ "layer": hero_id.0 })).unwrap();
+        assert_eq!(g_mm["motionMaskMeta"]["matteLayer"], ref_id.0);
+        assert_eq!(g_mm["motionMaskMeta"]["mattePinsMotion"], false);
+
+        // 1-step Undo / Redo on mask edit.
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        assert!(s.execute("animation.fx.get", json!({ "layer": hero_id.0 })).unwrap()["motionMaskMeta"].is_null());
+        assert_eq!(s.execute("edit.redo", json!({})).unwrap(), true);
+        assert_eq!(s.execute("animation.fx.get", json!({ "layer": hero_id.0 })).unwrap()["motionMaskMeta"]["matteLayer"], ref_id.0);
+
+        // Hostile rejection without bumping revision.
+        let rev_safe = s.active().unwrap().revision;
+        for (cmd, params) in [
+            ("animation.fx.set", json!({ "layer": hero_id.0, "timing": { "stepFrames": 25 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "timing": { "stepFrames": -1 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "wave": { "cameraWindResponse": 3.5 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "wave": { "cameraWindResponse": -0.1 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "lightRays": { "occluderStrength": 1.5 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "lightRays": { "occluderLayer": hero_id.0 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "lightRays": { "occluderLayer": 999_999 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "lightRays": { "occluderLayer": -5 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "motionMask": { "matteLayer": hero_id.0 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "motionMask": {} })),
+            ("animation.fx.mask.edit", json!({ "layer": hero_id.0, "matteLayer": hero_id.0 })),
+            ("animation.fx.mask.edit", json!({ "layer": hero_id.0, "matteLayer": 999_999 })),
+            ("animation.fx.mask.edit", json!({ "layer": hero_id.0, "matteLayer": "bad" })),
+        ] {
+            assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} must reject {params}");
+        }
+        assert_eq!(s.active().unwrap().revision, rev_safe, "rejected calls must not bump revision");
     }
 }

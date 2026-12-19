@@ -57,6 +57,10 @@ pub const MAX_LINE_BOIL_SCALE_PX: f32 = 200.0;
 pub const MAX_LINE_BOIL_HOLD_FRAMES: u8 = 24;
 /// Maximum distinct drawings in a cyclic line-boil loop (`0` = Free non-repeating).
 pub const MAX_LINE_BOIL_LOOP_STEPS: u8 = 64;
+/// Maximum frames held per shared continuous Anim FX timing step (`0` = Match Timeline Step).
+pub const MAX_ANIM_FX_STEP_FRAMES: u8 = 24;
+/// Highest camera wind sync response multiplier on Wave / Wind Sway.
+pub const MAX_CAMERA_WIND_RESPONSE: f32 = 3.0;
 /// Largest absolute drift / scroll speed along either axis, in document pixels per second.
 pub const MAX_DRIFT_SPEED_PX_S: f32 = 16_000.0;
 
@@ -110,11 +114,23 @@ pub struct AnimFxTiming {
     pub fade_in_frames: u32,
     /// Frames ramping the envelope down to `end_frame` (only with an `end_frame`).
     pub fade_out_frames: u32,
+    /// Hold cadence for continuous Anim FX (`0` = Match Timeline Step, `1` = smooth 1s, `2..=24` = hold N frames).
+    pub step_frames: u8,
 }
 
 impl Default for AnimFxTiming {
     fn default() -> Self {
-        Self { speed: 1.0, phase_offset: 0.0, seamless_loop: true, loop_frames: 0, start_frame: 0, end_frame: None, fade_in_frames: 0, fade_out_frames: 0 }
+        Self {
+            speed: 1.0,
+            phase_offset: 0.0,
+            seamless_loop: true,
+            loop_frames: 0,
+            start_frame: 0,
+            end_frame: None,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            step_frames: 1,
+        }
     }
 }
 
@@ -127,6 +143,7 @@ impl AnimFxTiming {
         self.end_frame = self.end_frame.map(|e| e.clamp(self.start_frame, MAX_ANIM_FX_RANGE_FRAME));
         self.fade_in_frames = self.fade_in_frames.min(MAX_ANIM_FX_FADE_FRAMES);
         self.fade_out_frames = self.fade_out_frames.min(MAX_ANIM_FX_FADE_FRAMES);
+        self.step_frames = self.step_frames.min(MAX_ANIM_FX_STEP_FRAMES);
     }
 
     pub fn hash_into(&self, h: &mut impl Hasher) {
@@ -138,6 +155,17 @@ impl AnimFxTiming {
         self.end_frame.hash(h);
         self.fade_in_frames.hash(h);
         self.fade_out_frames.hash(h);
+        self.step_frames.hash(h);
+    }
+
+    /// Quantizes `frame` onto the shared continuous Anim FX step cadence (`0` = Match Timeline Step).
+    pub fn quantized_frame(&self, frame: usize, timeline_step: u32) -> usize {
+        let step = if self.step_frames == 0 {
+            timeline_step.clamp(1, u32::from(MAX_ANIM_FX_STEP_FRAMES)) as usize
+        } else {
+            usize::from(self.step_frames.clamp(1, MAX_ANIM_FX_STEP_FRAMES))
+        };
+        if step <= 1 { frame } else { (frame / step) * step }
     }
 
     /// Activity envelope in `0.0..=1.0` at `frame`: `0` outside `start_frame..=end_frame`, ramped
@@ -165,27 +193,44 @@ impl AnimFxTiming {
         if env.is_finite() { env.clamp(0.0, 1.0) } else { 0.0 }
     }
 
-    /// `(phase_in_cycles, envelope)` at `frame`. With `seamless_loop` the number of cycles per
-    /// loop is a whole number, so frame `0` and frame `cycle_len` evaluate identically; otherwise
-    /// the phase is free-running real time × speed. Non-finite or non-positive `fps` falls back
-    /// to 24.
-    pub fn eval_time_and_envelope(&self, frame: usize, fps: f32, scene_duration: usize) -> (f32, f32) {
+    /// `(phase_in_cycles, envelope)` at `frame`, quantized to `step_frames` / `timeline_step`
+    /// while keeping `start_frame..=end_frame` range boundaries exact.
+    pub fn eval_time_and_envelope_stepped(&self, frame: usize, fps: f32, scene_duration: usize, timeline_step: u32) -> (f32, f32) {
         let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 24.0 };
         let speed = finite_clamp(self.speed, 1.0, 0.0, MAX_ANIM_FX_SPEED);
         let phase_offset = finite_clamp(self.phase_offset, 0.0, -MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_PHASE_OFFSET);
-        let env = self.envelope(frame);
+        let f_u64 = u64::try_from(frame).unwrap_or(u64::MAX);
+        let start_u64 = u64::from(self.start_frame);
+        let end_u64 = self.end_frame.map(u64::from);
+        let inverted_range = end_u64.is_some_and(|e| e < start_u64);
+        let out_of_range = f_u64 < start_u64 || end_u64.is_some_and(|e| f_u64 > e || e < start_u64);
+        let q_raw = self.quantized_frame(frame, timeline_step);
+        let q = if inverted_range {
+            q_raw
+        } else {
+            q_raw.clamp(self.start_frame as usize, self.end_frame.map_or(usize::MAX, |e| e as usize))
+        };
+        let env = if out_of_range { 0.0 } else { self.envelope(q) };
         let phase = if self.seamless_loop {
             let cycle_len = if self.loop_frames > 0 { self.loop_frames.min(MAX_ANIM_FX_LOOP_FRAMES) as usize } else { scene_duration.max(1) };
             if speed <= 0.0 {
                 phase_offset
             } else {
                 let cycles = (speed * (cycle_len as f32 / safe_fps)).round().max(1.0);
-                ((frame % cycle_len) as f32 / cycle_len as f32) * cycles + phase_offset
+                ((q % cycle_len) as f32 / cycle_len as f32) * cycles + phase_offset
             }
         } else {
-            (frame as f32 / safe_fps) * speed + phase_offset
+            (q as f32 / safe_fps) * speed + phase_offset
         };
         (if phase.is_finite() { phase } else { phase_offset }, env)
+    }
+
+    /// `(phase_in_cycles, envelope)` at `frame`. With `seamless_loop` the number of cycles per
+    /// loop is a whole number, so frame `0` and frame `cycle_len` evaluate identically; otherwise
+    /// the phase is free-running real time × speed. Non-finite or non-positive `fps` falls back
+    /// to 24.
+    pub fn eval_time_and_envelope(&self, frame: usize, fps: f32, scene_duration: usize) -> (f32, f32) {
+        self.eval_time_and_envelope_stepped(frame, fps, scene_duration, 1)
     }
 }
 
@@ -209,6 +254,10 @@ pub struct AnimFxWave {
     pub anchor_mode: MotionAnchorMode,
     /// How gradually motion grows away from the anchor, `0.0..=1.0`.
     pub anchor_softness: f32,
+    /// Modulate wave amplitude and directional sway bias from the active camera's particle wind and gusts.
+    pub sync_camera_wind: bool,
+    /// Scaling factor for synced camera wind response, `0.0..=3.0`.
+    pub camera_wind_response: f32,
 }
 
 impl Default for AnimFxWave {
@@ -222,6 +271,8 @@ impl Default for AnimFxWave {
             sway_bias: 0.0,
             anchor_mode: MotionAnchorMode::None,
             anchor_softness: 0.65,
+            sync_camera_wind: false,
+            camera_wind_response: 1.0,
         }
     }
 }
@@ -238,6 +289,7 @@ impl AnimFxWave {
         }
         self.sway_bias = finite_clamp(self.sway_bias, 0.0, -3.0, 3.0);
         self.anchor_softness = finite_clamp(self.anchor_softness, d.anchor_softness, 0.0, 1.0);
+        self.camera_wind_response = finite_clamp(self.camera_wind_response, d.camera_wind_response, 0.0, MAX_CAMERA_WIND_RESPONSE);
     }
 
     pub fn hash_into(&self, h: &mut impl Hasher) {
@@ -249,7 +301,92 @@ impl AnimFxWave {
         canon_bits(self.sway_bias).hash(h);
         self.anchor_mode.hash(h);
         canon_bits(self.anchor_softness).hash(h);
+        self.sync_camera_wind.hash(h);
+        canon_bits(self.camera_wind_response).hash(h);
     }
+}
+
+/// Deterministic camera wind + analytical gust sample evaluated from the active camera's particles.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraWindSample {
+    pub wind_px_s: f32,
+    pub gust_vx: f32,
+    pub total_wind_x: f32,
+}
+
+fn wind_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn wind_unit_f32(seed: u64, particle_idx: u32, stream: u64) -> f32 {
+    let h = wind_splitmix64(seed ^ stream.wrapping_mul(0x517c_c1b7_2722_0a95));
+    let h = wind_splitmix64(h ^ u64::from(particle_idx).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    ((h >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+}
+
+/// Evaluates the active enabled camera's particle wind and gust velocity at `(layer_z, frame, fps)`.
+/// Matches the analytical gust envelope in `photocraft-compose::particles::eval_wind_gust`.
+pub fn eval_camera_wind_at(doc: &crate::Document, layer_z: f32, frame: usize, fps: f32) -> Option<CameraWindSample> {
+    let cam = doc.active_camera_at(frame).filter(|c| c.enabled)?;
+    let mut chosen = None;
+    for idx in 0..cam.particle_layer_count() {
+        if let Some(p) = cam.eval_particle_layer_at(idx, frame).filter(|p| p.is_active()) {
+            chosen = Some(p);
+            break;
+        }
+    }
+    let p = chosen.or_else(|| cam.eval_particle_layer_at(0, frame))?;
+    let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
+    let safe_z = if layer_z.is_finite() { layer_z } else { 0.0 };
+    let wind_px_s = if p.wind_px_s.is_finite() { p.wind_px_s } else { 0.0 };
+    let gust_strength = if p.gust_strength.is_finite() { p.gust_strength.max(0.0) } else { 0.0 };
+    let z_min = if p.z_min.is_finite() { p.z_min } else { 0.0 };
+    let gust_vx = if gust_strength <= 1e-4 {
+        0.0
+    } else {
+        let p0 = f64::from(wind_unit_f32(p.seed, 0, 99)) * std::f64::consts::TAU;
+        let t = (frame as f64 / safe_fps) - f64::from((safe_z - z_min).clamp(-2000.0, 2000.0)) * 0.0004;
+        let p1 = p0;
+        let p2 = p0 * 1.7 + 1.1;
+        let p3 = p0 * 0.6 + 2.4;
+        let (w1, w2, w3) = (0.55_f64, 1.23_f64, 0.27_f64);
+        let env_v = 0.55 + 0.25 * (w1 * t + p1).sin() + 0.18 * (w2 * t + p2).sin() + 0.12 * (w3 * t + p3).sin();
+        let wind_sign = if wind_px_s < 0.0 { -1.0 } else { 1.0 };
+        let amp_x = f64::from(gust_strength) * f64::from(wind_px_s.abs().max(220.0)) * wind_sign * 0.95;
+        let g = (amp_x * env_v) as f32;
+        if g.is_finite() { g } else { 0.0 }
+    };
+    let total_wind_x = wind_px_s + gust_vx;
+    Some(CameraWindSample {
+        wind_px_s,
+        gust_vx,
+        total_wind_x: if total_wind_x.is_finite() { total_wind_x } else { wind_px_s },
+    })
+}
+
+/// Returns `(eff_amplitude_px, eff_sway_bias)` for `w` modulated by an optional [`CameraWindSample`].
+pub fn effective_wave_wind_params(w: &AnimFxWave, wind: Option<CameraWindSample>) -> (f32, f32) {
+    let d = AnimFxWave::default();
+    let base_amp = finite_clamp(w.amplitude_px, d.amplitude_px, 0.0, MAX_ANIM_FX_AMPLITUDE_PX);
+    let base_bias = finite_clamp(w.sway_bias, d.sway_bias, -3.0, 3.0);
+    if !w.sync_camera_wind {
+        return (base_amp, base_bias);
+    }
+    let Some(sample) = wind else {
+        return (base_amp, base_bias);
+    };
+    let resp = finite_clamp(w.camera_wind_response, d.camera_wind_response, 0.0, MAX_CAMERA_WIND_RESPONSE);
+    let total_x = if sample.total_wind_x.is_finite() { sample.total_wind_x } else { 0.0 };
+    let norm = (total_x / 300.0).clamp(-4.0, 4.0);
+    let angle = if w.angle_deg.is_finite() { w.angle_deg } else { 0.0 };
+    let perp_x = -angle.to_radians().sin();
+    let align = if perp_x.abs() > 1e-4 { perp_x.signum() } else { 1.0 };
+    let eff_amp = (base_amp * (1.0 + norm.abs() * 0.65 * resp)).clamp(0.0, MAX_ANIM_FX_AMPLITUDE_PX);
+    let eff_bias = (base_bias + norm * align * 0.45 * resp).clamp(-3.0, 3.0);
+    (eff_amp, eff_bias)
 }
 
 /// Swirl / turbulence displacement (deterministic fractal noise keyed by `seed`).
@@ -315,6 +452,13 @@ pub struct AnimFxLightRays {
     pub color_rgb: [f32; 3],
     /// Screen/add the rays over the layer (`false` = normal blend).
     pub blend_additive: bool,
+    /// Optional layer whose resolved alpha occludes bright-pixel ray emission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occluder_layer: Option<crate::LayerId>,
+    /// Occlusion strength in `0.0..=1.0` (`1.0` fully blocks emission behind opaque occluder alpha).
+    pub occluder_strength: f32,
+    /// Invert occluder alpha so transparent cutouts emit rays (window/canopy shafts).
+    pub occluder_invert: bool,
 }
 
 impl Default for AnimFxLightRays {
@@ -331,6 +475,9 @@ impl Default for AnimFxLightRays {
             shimmer_speed: 0.5,
             color_rgb: [1.0, 0.94, 0.78],
             blend_additive: true,
+            occluder_layer: None,
+            occluder_strength: 1.0,
+            occluder_invert: false,
         }
     }
 }
@@ -347,6 +494,7 @@ impl AnimFxLightRays {
         self.shimmer_amount = finite_clamp(self.shimmer_amount, d.shimmer_amount, 0.0, 1.0);
         self.shimmer_speed = finite_clamp(self.shimmer_speed, d.shimmer_speed, 0.0, MAX_ANIM_FX_FREQ_HZ);
         sanitize_rgb(&mut self.color_rgb, d.color_rgb);
+        self.occluder_strength = finite_clamp(self.occluder_strength, d.occluder_strength, 0.0, 1.0);
     }
 
     pub fn hash_into(&self, h: &mut impl Hasher) {
@@ -363,6 +511,9 @@ impl AnimFxLightRays {
             canon_bits(c).hash(h);
         }
         self.blend_additive.hash(h);
+        self.occluder_layer.hash(h);
+        canon_bits(self.occluder_strength).hash(h);
+        self.occluder_invert.hash(h);
     }
 }
 
@@ -624,6 +775,10 @@ pub struct AnimFxMask {
     pub invert: bool,
     /// `0.0..=256.0` document pixels.
     pub feather_px: f32,
+    /// Optional layer whose resolved alpha combines multiplicatively with the painted mask.
+    pub matte_layer: Option<crate::LayerId>,
+    /// When `true` (default), opaque matte alpha pins motion (`1 - a`); when `false`, motion happens inside matte alpha (`a`).
+    pub matte_pins_motion: bool,
 }
 
 impl Default for AnimFxMask {
@@ -635,12 +790,26 @@ impl Default for AnimFxMask {
 impl AnimFxMask {
     /// Everything moves (default white).
     pub fn full_motion() -> Self {
-        Self { surface: Surface::with_default(PixelFormat::GRAY8, &[1.0]), enabled: true, invert: false, feather_px: 0.0 }
+        Self {
+            surface: Surface::with_default(PixelFormat::GRAY8, &[1.0]),
+            enabled: true,
+            invert: false,
+            feather_px: 0.0,
+            matte_layer: None,
+            matte_pins_motion: true,
+        }
     }
 
     /// Everything is pinned (default black).
     pub fn pinned_all() -> Self {
-        Self { surface: Surface::with_default(PixelFormat::GRAY8, &[0.0]), enabled: true, invert: false, feather_px: 0.0 }
+        Self {
+            surface: Surface::with_default(PixelFormat::GRAY8, &[0.0]),
+            enabled: true,
+            invert: false,
+            feather_px: 0.0,
+            matte_layer: None,
+            matte_pins_motion: true,
+        }
     }
 
     /// Clamps the feather and forces the surface to single-channel grayscale without alpha
@@ -654,7 +823,11 @@ impl AnimFxMask {
     }
 
     fn scalars_equal(&self, other: &Self) -> bool {
-        self.enabled == other.enabled && self.invert == other.invert && self.feather_px.to_bits() == other.feather_px.to_bits()
+        self.enabled == other.enabled
+            && self.invert == other.invert
+            && self.feather_px.to_bits() == other.feather_px.to_bits()
+            && self.matte_layer == other.matte_layer
+            && self.matte_pins_motion == other.matte_pins_motion
     }
 }
 
@@ -751,6 +924,8 @@ impl LayerAnimFx {
             m.enabled.hash(h);
             m.invert.hash(h);
             canon_bits(m.feather_px).hash(h);
+            m.matte_layer.hash(h);
+            m.matte_pins_motion.hash(h);
         } else {
             false.hash(h);
         }
@@ -849,6 +1024,7 @@ mod tests {
             end_frame: Some(3),
             fade_in_frames: u32::MAX,
             fade_out_frames: u32::MAX,
+            step_frames: 255,
         };
         let wave = AnimFxWave {
             enabled: true,
@@ -859,6 +1035,8 @@ mod tests {
             sway_bias: 7.0,
             anchor_mode: MotionAnchorMode::Bottom,
             anchor_softness: f32::NAN,
+            sync_camera_wind: true,
+            camera_wind_response: 99.0,
         };
         let turbulence = AnimFxTurbulence { enabled: true, strength_px: -1.0, scale_px: f32::NAN, speed_hz: 99.0, octaves: 0, swirl_amount: -9.0, seed: 7 };
         let light_rays = AnimFxLightRays {
@@ -873,6 +1051,9 @@ mod tests {
             shimmer_speed: -1.0,
             color_rgb: [f32::NAN, 5.0, -1.0],
             blend_additive: false,
+            occluder_layer: Some(crate::LayerId(7)),
+            occluder_strength: 5.0,
+            occluder_invert: true,
         };
         let water = AnimFxWater {
             enabled: true,
@@ -937,6 +1118,7 @@ mod tests {
                 end_frame: Some(MAX_ANIM_FX_RANGE_FRAME),
                 fade_in_frames: MAX_ANIM_FX_FADE_FRAMES,
                 fade_out_frames: MAX_ANIM_FX_FADE_FRAMES,
+                step_frames: MAX_ANIM_FX_STEP_FRAMES,
             }
         );
         assert_eq!(
@@ -950,6 +1132,8 @@ mod tests {
                 sway_bias: 3.0,
                 anchor_mode: MotionAnchorMode::Bottom,
                 anchor_softness: 0.65,
+                sync_camera_wind: true,
+                camera_wind_response: MAX_CAMERA_WIND_RESPONSE,
             }
         );
         assert_eq!(
@@ -978,6 +1162,9 @@ mod tests {
                 shimmer_speed: 0.0,
                 color_rgb: [1.0, 1.0, 0.0],
                 blend_additive: false,
+                occluder_layer: Some(crate::LayerId(7)),
+                occluder_strength: 1.0,
+                occluder_invert: true,
             }
         );
         assert_eq!(
@@ -1155,5 +1342,104 @@ mod tests {
         bad_drift.sanitize();
         assert_eq!(bad_drift.speed_x_px_s, MAX_DRIFT_SPEED_PX_S);
         assert_eq!(bad_drift.speed_y_px_s, 0.0);
+    }
+
+    #[test]
+    fn timing_step_frames_quantizes_phase_preserves_range_and_seamless_loop() {
+        let fps = 24.0;
+        let stepped = AnimFxTiming {
+            speed: 1.0,
+            phase_offset: 0.0,
+            seamless_loop: true,
+            loop_frames: 24,
+            start_frame: 2,
+            end_frame: Some(26),
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            step_frames: 2,
+        };
+        let (p0, e0) = stepped.eval_time_and_envelope_stepped(0, fps, 48, 1);
+        let (p1, e1) = stepped.eval_time_and_envelope_stepped(1, fps, 48, 1);
+        assert_eq!((e0, e1), (0.0, 0.0), "exact start_frame cutoff");
+        assert_eq!(p0, p1, "step_frames=2 holds phase on frames 0 and 1");
+
+        let (p2, e2) = stepped.eval_time_and_envelope_stepped(2, fps, 48, 1);
+        let (p3, e3) = stepped.eval_time_and_envelope_stepped(3, fps, 48, 1);
+        let (p4, e4) = stepped.eval_time_and_envelope_stepped(4, fps, 48, 1);
+        assert_eq!((p2, e2), (p3, e3), "frames 2 and 3 share stepped phase/envelope");
+        assert_eq!(e2, 1.0);
+        assert_eq!(e4, 1.0);
+        assert_ne!(p2, p4, "phase steps at frame 4");
+
+        let (_, e_after) = stepped.eval_time_and_envelope_stepped(27, fps, 48, 1);
+        assert_eq!(e_after, 0.0, "exact end_frame cutoff");
+
+        let loop_t = AnimFxTiming { seamless_loop: true, loop_frames: 24, step_frames: 2, ..Default::default() };
+        assert_eq!(
+            loop_t.eval_time_and_envelope_stepped(0, fps, 48, 1),
+            loop_t.eval_time_and_envelope_stepped(24, fps, 48, 1),
+            "seamless_loop remains bit-exact at frame 0 vs loop_frames"
+        );
+
+        let match_tl = AnimFxTiming { step_frames: 0, loop_frames: 24, ..Default::default() };
+        assert_eq!(
+            match_tl.eval_time_and_envelope_stepped(0, fps, 48, 3).0,
+            match_tl.eval_time_and_envelope_stepped(2, fps, 48, 3).0
+        );
+        assert_ne!(
+            match_tl.eval_time_and_envelope_stepped(2, fps, 48, 3).0,
+            match_tl.eval_time_and_envelope_stepped(3, fps, 48, 3).0
+        );
+    }
+
+    #[test]
+    fn camera_wind_sync_evaluates_gusts_and_modulates_wave_directionally() {
+        use photocraft_color::{ColorMode, SampleType};
+        use photocraft_geom::Size;
+
+        let mut doc = crate::Document::new("wind-sync", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        let wave_off = AnimFxWave { enabled: true, amplitude_px: 12.0, sway_bias: 0.1, sync_camera_wind: false, ..Default::default() };
+        let wave_on = AnimFxWave {
+            enabled: true,
+            amplitude_px: 12.0,
+            sway_bias: 0.1,
+            angle_deg: 90.0,
+            sync_camera_wind: true,
+            camera_wind_response: 1.5,
+            ..Default::default()
+        };
+        assert_eq!(eval_camera_wind_at(&doc, 0.0, 0, 24.0), None);
+        assert_eq!(effective_wave_wind_params(&wave_on, None), (12.0, 0.1), "neutral when no active camera");
+
+        let cam = crate::CameraTrack {
+            enabled: true,
+            particles: crate::CameraParticles {
+                enabled: true,
+                wind_px_s: 300.0,
+                gust_strength: 0.8,
+                seed: 42,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        doc.cameras = Some(crate::CameraRig::from_single(cam));
+
+        let pos_w = eval_camera_wind_at(&doc, 0.0, 5, 24.0).expect("positive wind sample");
+        assert!(pos_w.gust_vx > 0.0 && pos_w.total_wind_x > pos_w.wind_px_s);
+        assert_eq!(pos_w, eval_camera_wind_at(&doc, 0.0, 5, 24.0).expect("deterministic wind"));
+
+        let (amp_off, bias_off) = effective_wave_wind_params(&wave_off, Some(pos_w));
+        assert_eq!((amp_off, bias_off), (12.0, 0.1), "disabled sync stays neutral");
+
+        let (amp_pos, bias_pos) = effective_wave_wind_params(&wave_on, Some(pos_w));
+        assert!(amp_pos > 12.0, "positive wind boosts amplitude, got {amp_pos}");
+        assert!(bias_pos < 0.1, "angle_deg=90 has perp_x=-1 so positive wind shifts bias negative, got {bias_pos}");
+
+        doc.cameras.as_mut().expect("rig").tracks[0].particles.wind_px_s = -300.0;
+        let neg_w = eval_camera_wind_at(&doc, 0.0, 5, 24.0).expect("negative wind sample");
+        assert!(neg_w.gust_vx < 0.0 && neg_w.total_wind_x < neg_w.wind_px_s);
+        let (amp_neg, bias_neg) = effective_wave_wind_params(&wave_on, Some(neg_w));
+        assert!(amp_neg > 12.0, "negative wind boosts amplitude, got {amp_neg}");
+        assert!(bias_neg > 0.1, "negative wind flips sway bias sign, got {bias_neg}");
     }
 }

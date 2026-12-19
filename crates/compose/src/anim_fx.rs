@@ -13,14 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use photocraft_doc::anim_fx::{
-    MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY,
-    MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_SCALE_PX,
-    MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX,
-    MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
+    CameraWindSample, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES, MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_SPEED,
+    MAX_CAMERA_WIND_RESPONSE, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S,
+    MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_SCALE_PX, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX,
+    MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, effective_wave_wind_params,
+    eval_camera_wind_at,
 };
 use photocraft_doc::{
-    AnimFxCelShading, AnimFxLightRays, AnimFxLineBoil, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Fill, Layer,
-    LayerAnimFx, LayerContent, MotionAnchorMode,
+    AnimFxCelShading, AnimFxLightRays, AnimFxLineBoil, AnimFxMask, AnimFxTiming, AnimFxTurbulence, AnimFxWater, AnimFxWave, Document, Fill, Layer,
+    LayerAnimFx, LayerContent, LayerId, MotionAnchorMode,
 };
 use photocraft_geom::Rect;
 use photocraft_raster::Tile;
@@ -295,8 +296,9 @@ fn cel_shading_blur_pad(cs: &AnimFxCelShading) -> i32 {
     (sh_blur.max(rim_blur) * 1.5).ceil().clamp(2.0, 48.0) as i32
 }
 
-/// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` at `frame`.
-pub fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
+/// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` at `frame`,
+/// using `doc` (when present) to evaluate synced camera wind instead of a conservative cap.
+pub fn anim_fx_bounds_for_doc_at(doc: Option<&Document>, layer: &Layer, canvas: Rect, frame: usize, fps: f32) -> Rect {
     if canvas.is_empty() {
         return Rect::EMPTY;
     }
@@ -333,8 +335,33 @@ pub fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
     if base.is_empty() {
         return Rect::EMPTY;
     }
-    let wave_amp = if fx.wave.enabled { finite_clamp(fx.wave.amplitude_px, 10.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
-    let sway_bias = if fx.wave.enabled { finite_clamp(fx.wave.sway_bias, 0.0, -3.0, 3.0) } else { 0.0 };
+    let (wave_amp, sway_bias) = if fx.wave.enabled {
+        if fx.wave.sync_camera_wind {
+            match doc {
+                Some(d) => {
+                    let tl_step = d.timeline.as_ref().map_or(1, |t| t.step.max(1));
+                    let q_frame = fx.timing.quantized_frame(frame, tl_step);
+                    let wind = eval_camera_wind_at(d, crate::motion::layer_effective_z(layer, frame), q_frame, fps);
+                    effective_wave_wind_params(&fx.wave, wind)
+                }
+                None => {
+                    let base_amp = finite_clamp(fx.wave.amplitude_px, 10.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX);
+                    let base_bias = finite_clamp(fx.wave.sway_bias, 0.0, -3.0, 3.0);
+                    let resp = finite_clamp(fx.wave.camera_wind_response, 1.0, 0.0, MAX_CAMERA_WIND_RESPONSE);
+                    let max_amp = (base_amp * (1.0 + 4.0 * 0.65 * resp)).clamp(0.0, MAX_ANIM_FX_AMPLITUDE_PX);
+                    let max_bias = (base_bias.abs() + 4.0 * 0.45 * resp).min(3.0);
+                    (max_amp, max_bias)
+                }
+            }
+        } else {
+            (
+                finite_clamp(fx.wave.amplitude_px, 10.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX),
+                finite_clamp(fx.wave.sway_bias, 0.0, -3.0, 3.0),
+            )
+        }
+    } else {
+        (0.0, 0.0)
+    };
     let turb_strength = if fx.turbulence.enabled { finite_clamp(fx.turbulence.strength_px, 8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
     let boil_amp = if fx.line_boil.enabled { finite_clamp(fx.line_boil.amplitude_px, 2.0, 0.0, MAX_LINE_BOIL_AMPLITUDE_PX) } else { 0.0 };
     let mut max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength + boil_amp).ceil() as i32 + 2;
@@ -343,6 +370,11 @@ pub fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
     }
     let inflated = base.inflate(max_disp);
     if is_unbounded { inflated } else { inflated.intersect(&canvas) }
+}
+
+/// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` at `frame`.
+pub fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
+    anim_fx_bounds_for_doc_at(None, layer, canvas, frame, 24.0)
 }
 
 /// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` (at frame 0).
@@ -691,6 +723,169 @@ fn read_mask_downscaled(mask: &AnimFxMask, grid: GridSpace) -> Vec<f32> {
     weights
 }
 
+fn strip_anim_fx_recursive(layer: &mut Layer, depth: usize) {
+    if depth > photocraft_doc::MAX_GROUP_DEPTH {
+        return;
+    }
+    layer.anim_fx = None;
+    if let LayerContent::Group(g) = &mut layer.content {
+        for child in &mut g.children {
+            strip_anim_fx_recursive(child, depth + 1);
+        }
+    }
+}
+
+/// Renders a live, animated, or hidden reference layer's resolved alpha over `grid` without
+/// allowing self-references or recursive Anim FX evaluation (breaking A<->B cycles).
+fn render_ref_layer_alpha(
+    doc: &Document,
+    self_id: LayerId,
+    ref_id: LayerId,
+    grid: GridSpace,
+    downscaled: bool,
+    cx: &Ctx,
+) -> Option<Vec<f32>> {
+    if ref_id == self_id {
+        return None;
+    }
+    let ref_layer = doc.layer(ref_id)?;
+    if matches!(ref_layer.content, LayerContent::Adjustment(_)) {
+        return None;
+    }
+    let world_affine = crate::motion::layer_world_affine(doc, ref_id, cx.anim_frame);
+    let mut cloned = ref_layer.clone();
+    cloned.visible = true;
+    cloned.opacity = 1.0;
+    cloned.blend = photocraft_color::BlendMode::Normal;
+    cloned.clipped = false;
+    // `world_affine` already includes `ref_layer`'s own local motion; clear it so `composite_layer` applies it once.
+    cloned.anim_motion = None;
+    strip_anim_fx_recursive(&mut cloned, 0);
+    let scope = crate::advanced::Scope { root: true, isolated: false, world_affine };
+
+    if !downscaled {
+        let mut buf = Buffer::transparent(grid.work_rect);
+        crate::composite::composite_layer(&cloned, &[], &mut buf, cx, None, scope);
+        let mut out = buf.px.iter().map(|p| clamp_px(p[3])).collect::<Vec<_>>();
+        out.resize(grid.w.saturating_mul(grid.h), 0.0);
+        return Some(out);
+    }
+
+    let mut out = vec![0.0f32; grid.w.saturating_mul(grid.h)];
+    let rw = grid.work_rect.width().max(1);
+    let tile_w = (DOWNSAMPLE_STRIP_PIXELS.min(16_384) as u32).min(rw).max(1) as i32;
+    let max_strip_h = (DOWNSAMPLE_STRIP_PIXELS / u64::from(tile_w.max(1) as u32)).clamp(1, 256) as i32;
+    let mut gy = 0usize;
+    while gy < grid.h {
+        let sy0 = (grid.doc_y(gy).floor() as i32).clamp(grid.work_rect.y0, grid.work_rect.y1 - 1);
+        let mut gy_end = gy + 1;
+        let mut sy1 = (sy0 + 2).min(grid.work_rect.y1);
+        while gy_end < grid.h {
+            let next_y = (grid.doc_y(gy_end).floor() as i32).clamp(grid.work_rect.y0, grid.work_rect.y1 - 1);
+            let next_y1 = (next_y + 2).min(grid.work_rect.y1);
+            if next_y1.saturating_sub(sy0) > max_strip_h {
+                break;
+            }
+            sy1 = next_y1;
+            gy_end += 1;
+        }
+        let mut gx = 0usize;
+        while gx < grid.w {
+            let sx0 = (grid.doc_x(gx).floor() as i32).clamp(grid.work_rect.x0, grid.work_rect.x1 - 1);
+            let mut gx_end = gx + 1;
+            let mut sx1 = (sx0 + 2).min(grid.work_rect.x1);
+            while gx_end < grid.w {
+                let next_x = (grid.doc_x(gx_end).floor() as i32).clamp(grid.work_rect.x0, grid.work_rect.x1 - 1);
+                let next_x1 = (next_x + 2).min(grid.work_rect.x1);
+                if next_x1.saturating_sub(sx0) > tile_w {
+                    break;
+                }
+                sx1 = next_x1;
+                gx_end += 1;
+            }
+            let strip_rect = Rect::new(sx0, sy0, sx1, sy1);
+            let mut strip = Buffer::transparent(strip_rect);
+            crate::composite::composite_layer(&cloned, &[], &mut strip, cx, None, scope);
+            let sw = strip_rect.width() as usize;
+            let sh = strip_rect.height() as usize;
+            let alpha_map: Vec<f32> = strip.px.iter().map(|p| clamp_px(p[3])).collect();
+            for y in gy..gy_end {
+                let sy = grid.doc_y(y) - strip_rect.y0 as f32;
+                let row_off = y * grid.w;
+                for x in gx..gx_end {
+                    let sx = grid.doc_x(x) - strip_rect.x0 as f32;
+                    if let Some(dst) = out.get_mut(row_off + x) {
+                        *dst = sample_bilinear_clamped_f32(&alpha_map, sw, sh, sx, sy);
+                    }
+                }
+            }
+            gx = gx_end;
+        }
+        gy = gy_end;
+    }
+    Some(out)
+}
+
+fn read_painted_mask_weights(mask: &AnimFxMask, grid: GridSpace, downscaled: bool) -> Vec<f32> {
+    let n = grid.w.saturating_mul(grid.h);
+    let default_v = clamp_px(mask.surface.default_pixel().first().copied().unwrap_or(1.0));
+    if mask.surface.tile_count() == 0 || !mask.surface.has_tiles_in(grid.work_rect) {
+        return vec![default_v; n];
+    }
+    let mut weights = if !downscaled {
+        let ch = mask.surface.format().channels().max(1);
+        match mask.surface.try_read_region(grid.work_rect) {
+            Ok(raw) if ch == 1 && raw.len() == n => raw.into_iter().map(clamp_px).collect(),
+            Ok(raw) => raw.chunks_exact(ch).map(|c| clamp_px(c.first().copied().unwrap_or(default_v))).collect(),
+            Err(_) => vec![default_v; n],
+        }
+    } else {
+        read_mask_downscaled(mask, grid)
+    };
+    if weights.len() != n {
+        weights.resize(n, default_v);
+    }
+    weights
+}
+
+fn finalize_mask_weights(mask: &AnimFxMask, mut weights: Vec<f32>, grid: GridSpace) -> MotionMaskEval {
+    let feather_px = finite_clamp(mask.feather_px, 0.0, 0.0, MAX_MASK_FEATHER_PX);
+    let scaled_feather = feather_px * 0.5 * (grid.scale_x + grid.scale_y);
+    if scaled_feather > 0.25 {
+        weights = blur_mask_weights(&weights, grid.w, grid.h, scaled_feather);
+    }
+    if mask.invert {
+        for w in &mut weights {
+            *w = (1.0 - *w).clamp(0.0, 1.0);
+        }
+    }
+    MotionMaskEval::PerPixel(weights)
+}
+
+fn build_motion_mask_weights_ctx(
+    mask: Option<&AnimFxMask>,
+    self_id: LayerId,
+    grid: GridSpace,
+    downscaled: bool,
+    cx: &Ctx,
+) -> MotionMaskEval {
+    let Some(mask) = mask.filter(|m| m.enabled) else {
+        return MotionMaskEval::FullMotion;
+    };
+    if let Some(ref_id) = mask.matte_layer
+        && let Some(doc) = cx.doc
+        && let Some(occ_alpha) = render_ref_layer_alpha(doc, self_id, ref_id, grid, downscaled, cx)
+    {
+        let mut weights = read_painted_mask_weights(mask, grid, downscaled);
+        for (w, occ_a) in weights.iter_mut().zip(occ_alpha) {
+            let matte_w = if mask.matte_pins_motion { 1.0 - occ_a } else { occ_a };
+            *w = (*w * matte_w).clamp(0.0, 1.0);
+        }
+        return finalize_mask_weights(mask, weights, grid);
+    }
+    build_motion_mask_weights(Some(mask), grid, downscaled)
+}
+
 fn build_motion_mask_weights(mask: Option<&AnimFxMask>, grid: GridSpace, downscaled: bool) -> MotionMaskEval {
     let Some(mask) = mask.filter(|m| m.enabled) else {
         return MotionMaskEval::FullMotion;
@@ -706,31 +901,8 @@ fn build_motion_mask_weights(mask: Option<&AnimFxMask>, grid: GridSpace, downsca
             MotionMaskEval::Uniform(eff)
         };
     }
-    let n = grid.w.saturating_mul(grid.h);
-    let mut weights = if !downscaled {
-        let ch = mask.surface.format().channels().max(1);
-        match mask.surface.try_read_region(grid.work_rect) {
-            Ok(raw) if ch == 1 && raw.len() == n => raw.into_iter().map(clamp_px).collect(),
-            Ok(raw) => raw.chunks_exact(ch).map(|c| clamp_px(c.first().copied().unwrap_or(1.0))).collect(),
-            Err(_) => vec![1.0; n],
-        }
-    } else {
-        read_mask_downscaled(mask, grid)
-    };
-    if weights.len() != n {
-        weights.resize(n, 1.0);
-    }
-    let feather_px = finite_clamp(mask.feather_px, 0.0, 0.0, MAX_MASK_FEATHER_PX);
-    let scaled_feather = feather_px * 0.5 * (grid.scale_x + grid.scale_y);
-    if scaled_feather > 0.25 {
-        weights = blur_mask_weights(&weights, grid.w, grid.h, scaled_feather);
-    }
-    if mask.invert {
-        for w in &mut weights {
-            *w = (1.0 - *w).clamp(0.0, 1.0);
-        }
-    }
-    MotionMaskEval::PerPixel(weights)
+    let weights = read_painted_mask_weights(mask, grid, downscaled);
+    finalize_mask_weights(mask, weights, grid)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -977,20 +1149,21 @@ struct WaveEval {
 }
 
 impl WaveEval {
-    fn from_cfg(w: &AnimFxWave, timing: &AnimFxTiming, env: f32, frame: usize, fps: f32, duration: usize) -> Self {
+    fn from_cfg(w: &AnimFxWave, timing: &AnimFxTiming, wind: Option<CameraWindSample>, env: f32, q_frame: usize, fps: f32, duration: usize) -> Self {
         let angle = finite_clamp(w.angle_deg, 0.0, -36000.0, 36000.0).to_radians();
         let (c, s) = (angle.cos(), angle.sin());
         let wavelength = finite_clamp(w.wavelength_px, 160.0, MIN_WAVELENGTH_PX, MAX_WAVELENGTH_PX);
+        let (eff_amp, eff_bias) = effective_wave_wind_params(w, wind);
         Self {
             enabled: w.enabled,
-            amp_env: finite_clamp(w.amplitude_px, 10.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) * env,
+            amp_env: eff_amp * env,
             inv_wavelength: 1.0 / wavelength,
             dir: (c, s),
             perp: (-s, c),
-            sway_bias: finite_clamp(w.sway_bias, 0.0, -3.0, 3.0),
+            sway_bias: eff_bias,
             anchor_mode: w.anchor_mode,
             anchor_softness: finite_clamp(w.anchor_softness, 0.65, 0.0, 1.0),
-            theta: effect_theta(timing, w.frequency_hz, frame, fps, duration),
+            theta: effect_theta(timing, w.frequency_hz, q_frame, fps, duration),
         }
     }
 
@@ -1188,16 +1361,19 @@ fn apply_motion_pass(
     src: &Buffer,
     grid: GridSpace,
     mask_eval: &MotionMaskEval,
+    wind: Option<CameraWindSample>,
     env: f32,
     frame: usize,
+    q_frame: usize,
     fps: f32,
     duration: usize,
     timeline_step: u32,
 ) -> Buffer {
     let anchor_rect = compute_wave_anchor_rect(layer, grid.canvas);
-    let wave = WaveEval::from_cfg(&fx.wave, &fx.timing, env, frame, fps, duration);
-    let turb = TurbEval::from_cfg(&fx.turbulence, &fx.timing, env, frame, fps, duration);
+    let wave = WaveEval::from_cfg(&fx.wave, &fx.timing, wind, env, q_frame, fps, duration);
+    let turb = TurbEval::from_cfg(&fx.turbulence, &fx.timing, env, q_frame, fps, duration);
     let coarse_turb = CoarseTurbField::build(turb, grid);
+    // Keep AnimFxLineBoil on unquantized `frame` so its independent `hold_frames` is preserved.
     let boil = LineBoilEval::from_cfg(&fx.line_boil, env, frame, timeline_step);
     let premul_px = precompute_premul(&src.px);
     let pgrid = PremulGrid { rect: Rect::from_xywh(0, 0, grid.w as u32, grid.h as u32), stride: grid.w, px: &premul_px };
@@ -1635,12 +1811,31 @@ fn pixel_emission(p: [f32; 4], threshold: f32, inv_span: f32) -> f32 {
     ((luma - threshold) * inv_span).clamp(0.0, 1.0)
 }
 
-fn build_emission_map(px: &[[f32; 4]], threshold: f32) -> Vec<f32> {
+fn build_emission_map(px: &[[f32; 4]], threshold: f32, occ_alpha: Option<&[f32]>, occ_strength: f32, occ_invert: bool) -> Vec<f32> {
     let inv_span = if threshold < 1.0 { 1.0 / (1.0 - threshold) } else { 0.0 };
-    px.iter().map(|&p| pixel_emission(p, threshold, inv_span)).collect()
+    px.iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let mut e = pixel_emission(p, threshold, inv_span);
+            if let Some(occ) = occ_alpha {
+                let oa = occ.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let block = if occ_invert { 1.0 - oa } else { oa };
+                e *= (1.0 - block * occ_strength).clamp(0.0, 1.0);
+            }
+            e
+        })
+        .collect()
 }
 
-fn build_half_emission_map(px: &[[f32; 4]], w: usize, h: usize, threshold: f32) -> (Vec<f32>, usize, usize) {
+fn build_half_emission_map(
+    px: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    threshold: f32,
+    occ_alpha: Option<&[f32]>,
+    occ_strength: f32,
+    occ_invert: bool,
+) -> (Vec<f32>, usize, usize) {
     let hw = w.div_ceil(2).max(1);
     let hh = h.div_ceil(2).max(1);
     let inv_span = if threshold < 1.0 { 1.0 / (1.0 - threshold) } else { 0.0 };
@@ -1656,8 +1851,15 @@ fn build_half_emission_map(px: &[[f32; 4]], w: usize, h: usize, threshold: f32) 
             for sy in sy0..sy1 {
                 let row_off = sy * w;
                 for sx in sx0..sx1 {
-                    if let Some(&p) = px.get(row_off + sx) {
-                        sum += pixel_emission(p, threshold, inv_span);
+                    let idx = row_off + sx;
+                    if let Some(&p) = px.get(idx) {
+                        let mut e = pixel_emission(p, threshold, inv_span);
+                        if let Some(occ) = occ_alpha {
+                            let oa = occ.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                            let block = if occ_invert { 1.0 - oa } else { oa };
+                            e *= (1.0 - block * occ_strength).clamp(0.0, 1.0);
+                        }
+                        sum += e;
                     }
                     count += 1;
                 }
@@ -1766,8 +1968,8 @@ fn eval_light_ray_pixel(emit: &[f32], grid: GridSpace, r: LightRaysEval, gx: usi
     blend_light_ray_pixel(doc_x, doc_y, r, ray_raw, base)
 }
 
-fn apply_light_rays_half_res(src: &Buffer, grid: GridSpace, r: LightRaysEval) -> Buffer {
-    let (emit_half, hw, hh) = build_half_emission_map(&src.px, grid.w, grid.h, r.threshold);
+fn apply_light_rays_half_res(src: &Buffer, grid: GridSpace, r: LightRaysEval, occ_alpha: Option<&[f32]>, occ_strength: f32, occ_invert: bool) -> Buffer {
+    let (emit_half, hw, hh) = build_half_emission_map(&src.px, grid.w, grid.h, r.threshold, occ_alpha, occ_strength, occ_invert);
     if !emit_half.iter().any(|&v| v > 1e-6) {
         return src.clone();
     }
@@ -1830,15 +2032,35 @@ fn apply_light_rays_half_res(src: &Buffer, grid: GridSpace, r: LightRaysEval) ->
     dst
 }
 
-fn apply_light_rays_pass(fx: &LayerAnimFx, src: &Buffer, grid: GridSpace, env: f32, frame: usize, fps: f32, duration: usize) -> Buffer {
-    let r = LightRaysEval::from_cfg(&fx.light_rays, &fx.timing, grid.canvas, env, frame, fps, duration);
+#[allow(clippy::too_many_arguments)]
+fn apply_light_rays_pass(
+    self_id: LayerId,
+    fx: &LayerAnimFx,
+    src: &Buffer,
+    grid: GridSpace,
+    downscaled: bool,
+    env: f32,
+    q_frame: usize,
+    cx: &Ctx,
+) -> Buffer {
+    let r = LightRaysEval::from_cfg(&fx.light_rays, &fx.timing, grid.canvas, env, q_frame, cx.anim_fps, cx.anim_duration);
     if r.intensity_env <= 1e-6 || r.threshold >= 1.0 {
         return src.clone();
     }
+    let occ_strength = finite_clamp(fx.light_rays.occluder_strength, 1.0, 0.0, 1.0);
+    let occ_invert = fx.light_rays.occluder_invert;
+    let occ_alpha = if occ_strength > 1e-6
+        && let Some(ref_id) = fx.light_rays.occluder_layer
+        && let Some(doc) = cx.doc
+    {
+        render_ref_layer_alpha(doc, self_id, ref_id, grid, downscaled, cx)
+    } else {
+        None
+    };
     if grid.w >= 256 && grid.h >= 256 {
-        return apply_light_rays_half_res(src, grid, r);
+        return apply_light_rays_half_res(src, grid, r, occ_alpha.as_deref(), occ_strength, occ_invert);
     }
-    let emit = build_emission_map(&src.px, r.threshold);
+    let emit = build_emission_map(&src.px, r.threshold, occ_alpha.as_deref(), occ_strength, occ_invert);
     if !emit.iter().any(|&v| v > 1e-6) {
         return src.clone();
     }
@@ -1871,45 +2093,92 @@ fn apply_light_rays_pass(fx: &LayerAnimFx, src: &Buffer, grid: GridSpace, env: f
 // ---------------------------------------------------------------------------------------------
 // Entrypoints & per-Ctx caching
 
-fn hash_anim_fx_pass_time_state(layer: &Layer, fx: &LayerAnimFx, work_rect: Rect, env: f32, cx: &Ctx, h: &mut DefaultHasher) {
+struct AnimFxTimeHashCtx {
+    env: f32,
+    q_frame: usize,
+    tl_step: u32,
+    wind: Option<CameraWindSample>,
+}
+
+fn hash_anim_fx_pass_time_state(
+    layer: &Layer,
+    fx: &LayerAnimFx,
+    work_rect: Rect,
+    tctx: AnimFxTimeHashCtx,
+    cx: &Ctx,
+    h: &mut DefaultHasher,
+) {
+    let AnimFxTimeHashCtx { env, q_frame, tl_step, wind } = tctx;
     if fx.drift.enabled {
         let safe_fps = if cx.anim_fps.is_finite() && cx.anim_fps > 0.0 { cx.anim_fps } else { 24.0 };
         let tile_w = work_rect.width().max(1) as f32;
         let tile_h = work_rect.height().max(1) as f32;
-        let ox = eval_drift_axis_offset(fx.drift.speed_x_px_s, fx.drift.wrap_x, tile_w, &fx.timing, cx.anim_frame, safe_fps, cx.anim_duration) * env;
-        let oy = eval_drift_axis_offset(fx.drift.speed_y_px_s, fx.drift.wrap_y, tile_h, &fx.timing, cx.anim_frame, safe_fps, cx.anim_duration) * env;
+        let ox = eval_drift_axis_offset(fx.drift.speed_x_px_s, fx.drift.wrap_x, tile_w, &fx.timing, q_frame, safe_fps, cx.anim_duration) * env;
+        let oy = eval_drift_axis_offset(fx.drift.speed_y_px_s, fx.drift.wrap_y, tile_h, &fx.timing, q_frame, safe_fps, cx.anim_duration) * env;
         (canon_f32_bits(ox), canon_f32_bits(oy)).hash(h);
     }
     if fx.wave.enabled {
-        let wave = WaveEval::from_cfg(&fx.wave, &fx.timing, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        let wave = WaveEval::from_cfg(&fx.wave, &fx.timing, wind, env, q_frame, cx.anim_fps, cx.anim_duration);
         let anchor_rect = compute_wave_anchor_rect(layer, cx.canvas);
         canon_f32_bits(wave.theta).hash(h);
+        if fx.wave.sync_camera_wind {
+            wind.map(|w| canon_f32_bits(w.total_wind_x)).hash(h);
+        }
         [anchor_rect.x0, anchor_rect.y0, anchor_rect.x1, anchor_rect.y1].hash(h);
     }
     if fx.turbulence.enabled {
-        let turb = TurbEval::from_cfg(&fx.turbulence, &fx.timing, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        let turb = TurbEval::from_cfg(&fx.turbulence, &fx.timing, env, q_frame, cx.anim_fps, cx.anim_duration);
         (canon_f32_bits(turb.loop_x), canon_f32_bits(turb.loop_y)).hash(h);
     }
     if fx.line_boil.enabled {
-        let tl_step = cx.doc.and_then(|d| d.timeline.as_ref()).map_or(1, |t| t.step.max(1));
         fx.line_boil.eval_step_seed(cx.anim_frame, tl_step).hash(h);
     }
     if fx.water.enabled {
-        let water = WaterEval::from_cfg(&fx.water, &fx.timing, cx.canvas, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        let water = WaterEval::from_cfg(&fx.water, &fx.timing, cx.canvas, env, q_frame, cx.anim_fps, cx.anim_duration);
         canon_f32_bits(water.theta).hash(h);
     }
     if fx.light_rays.enabled {
-        let rays = LightRaysEval::from_cfg(&fx.light_rays, &fx.timing, cx.canvas, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        let rays = LightRaysEval::from_cfg(&fx.light_rays, &fx.timing, cx.canvas, env, q_frame, cx.anim_fps, cx.anim_duration);
         canon_f32_bits(rays.theta).hash(h);
     }
 }
 
+fn hash_ref_layer_for_cache(
+    doc: &Document,
+    self_id: LayerId,
+    ref_id: LayerId,
+    frame: usize,
+    h: &mut DefaultHasher,
+    pins: &mut Vec<Weak<Tile>>,
+    readable: &mut bool,
+) {
+    if ref_id == self_id {
+        return;
+    }
+    let Some(ref_layer) = doc.layer(ref_id) else {
+        return;
+    };
+    ref_id.0.hash(h);
+    crate::fx_cache::layer_identity(ref_layer, h, &mut |t| {
+        *readable &= t.scratch_health().is_ok();
+        pins.push(Arc::downgrade(t));
+    });
+    let aff = crate::motion::layer_world_affine(doc, ref_id, frame);
+    for c in aff.m {
+        (if c.is_nan() || c == 0.0 { 0.0f64.to_bits() } else { c.to_bits() }).hash(h);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_anim_fx_cache_key(
     layer: &Layer,
     fx: &LayerAnimFx,
     work_rect: Rect,
     downscaled: bool,
     env: f32,
+    q_frame: usize,
+    tl_step: u32,
+    wind: Option<CameraWindSample>,
     cx: &Ctx,
 ) -> (AnimFxCacheKey, Vec<Weak<Tile>>, bool) {
     let mut h = DefaultHasher::new();
@@ -1927,7 +2196,21 @@ fn build_anim_fx_cache_key(
     downscaled.hash(&mut h);
     fx.hash_scalars_into(&mut h);
     canon_f32_bits(env).hash(&mut h);
-    hash_anim_fx_pass_time_state(layer, fx, work_rect, env, cx, &mut h);
+    hash_anim_fx_pass_time_state(layer, fx, work_rect, AnimFxTimeHashCtx { env, q_frame, tl_step, wind }, cx, &mut h);
+    if let Some(doc) = cx.doc {
+        if (fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled)
+            && let Some(mask) = fx.motion_mask.as_ref().filter(|m| m.enabled)
+            && let Some(ref_id) = mask.matte_layer
+        {
+            hash_ref_layer_for_cache(doc, layer.id, ref_id, cx.anim_frame, &mut h, &mut pins, &mut readable);
+        }
+        if fx.light_rays.enabled
+            && fx.light_rays.occluder_strength > 1e-6
+            && let Some(ref_id) = fx.light_rays.occluder_layer
+        {
+            hash_ref_layer_for_cache(doc, layer.id, ref_id, cx.anim_frame, &mut h, &mut pins, &mut readable);
+        }
+    }
     if layer.has_active_anim_puppet()
         && let Some(p) = layer.anim_puppet.as_deref()
     {
@@ -1946,11 +2229,18 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     if !fx.is_active() {
         return None;
     }
-    let (_, env) = fx.timing.eval_time_and_envelope(cx.anim_frame, cx.anim_fps, cx.anim_duration);
+    let tl_step = cx.doc.and_then(|d| d.timeline.as_ref()).map_or(1, |t| t.step.max(1));
+    let (_, env) = fx.timing.eval_time_and_envelope_stepped(cx.anim_frame, cx.anim_fps, cx.anim_duration, tl_step);
     if env <= 1e-6 {
         return None;
     }
-    let work_rect = anim_fx_bounds_at(layer, cx.canvas, cx.anim_frame);
+    let q_frame = fx.timing.quantized_frame(cx.anim_frame, tl_step);
+    let wind = if fx.wave.enabled && fx.wave.sync_camera_wind {
+        cx.doc.and_then(|d| eval_camera_wind_at(d, crate::motion::layer_effective_z(layer, cx.anim_frame), q_frame, cx.anim_fps))
+    } else {
+        None
+    };
+    let work_rect = anim_fx_bounds_for_doc_at(cx.doc, layer, cx.canvas, cx.anim_frame, cx.anim_fps);
     if work_rect.is_empty() {
         return None;
     }
@@ -1959,7 +2249,7 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     let cache_meta = if draft {
         None
     } else {
-        let (key, pins, readable) = build_anim_fx_cache_key(layer, &fx, work_rect, downscaled, env, cx);
+        let (key, pins, readable) = build_anim_fx_cache_key(layer, &fx, work_rect, downscaled, env, q_frame, tl_step, wind, cx);
         if let Some(cached) = anim_fx_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key) {
             return Some(cached);
         }
@@ -1970,23 +2260,22 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     let mut buf = render_base_into_grid(layer, grid, downscaled, cx)?;
 
     if fx.drift.enabled {
-        buf = apply_drift_pass(&fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        buf = apply_drift_pass(&fx, &buf, grid, env, q_frame, cx.anim_fps, cx.anim_duration);
     }
     if fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled {
-        let tl_step = cx.doc.and_then(|d| d.timeline.as_ref()).map_or(1, |t| t.step.max(1));
-        let mask_eval = build_motion_mask_weights(fx.motion_mask.as_ref(), grid, downscaled);
+        let mask_eval = build_motion_mask_weights_ctx(fx.motion_mask.as_ref(), layer.id, grid, downscaled, cx);
         if !matches!(mask_eval, MotionMaskEval::PinnedAll) {
-            buf = apply_motion_pass(layer, &fx, &buf, grid, &mask_eval, env, cx.anim_frame, cx.anim_fps, cx.anim_duration, tl_step);
+            buf = apply_motion_pass(layer, &fx, &buf, grid, &mask_eval, wind, env, cx.anim_frame, q_frame, cx.anim_fps, cx.anim_duration, tl_step);
         }
     }
     if fx.cel_shading.enabled {
         buf = apply_cel_shading_pass(&fx, &buf, grid, env);
     }
     if fx.water.enabled {
-        buf = apply_water_pass(&fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        buf = apply_water_pass(&fx, &buf, grid, env, q_frame, cx.anim_fps, cx.anim_duration);
     }
     if fx.light_rays.enabled {
-        buf = apply_light_rays_pass(&fx, &buf, grid, env, cx.anim_frame, cx.anim_fps, cx.anim_duration);
+        buf = apply_light_rays_pass(layer.id, &fx, &buf, grid, downscaled, env, q_frame, cx);
     }
 
     let premul_downscaled = if downscaled { Some(precompute_premul(&buf.px)) } else { None };
@@ -2080,7 +2369,8 @@ pub(crate) fn slice_or_eval(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buffe
     if !fx.is_active() {
         return None;
     }
-    let (_, env) = fx.timing.eval_time_and_envelope(cx.anim_frame, cx.anim_fps, cx.anim_duration);
+    let tl_step = cx.doc.and_then(|d| d.timeline.as_ref()).map_or(1, |t| t.step.max(1));
+    let (_, env) = fx.timing.eval_time_and_envelope_stepped(cx.anim_frame, cx.anim_fps, cx.anim_duration, tl_step);
     if env <= 1e-6 {
         return None;
     }
@@ -2154,6 +2444,8 @@ mod tests {
                 sway_bias: 0.0,
                 anchor_mode: MotionAnchorMode::None,
                 anchor_softness: 0.5,
+                sync_camera_wind: false,
+                camera_wind_response: 1.0,
             },
             turbulence: AnimFxTurbulence::default(),
             light_rays: AnimFxLightRays::default(),
@@ -2288,6 +2580,7 @@ mod tests {
                 shimmer_speed: 1.0,
                 color_rgb: [1.0, 0.85, 0.45],
                 blend_additive: true,
+                ..Default::default()
             },
             ..Default::default()
         }));
@@ -3083,6 +3376,7 @@ mod tests {
                 shimmer_speed: 1.0,
                 color_rgb: [1.0, 0.9, 0.5],
                 blend_additive: true,
+                ..Default::default()
             },
             ..Default::default()
         }));
@@ -3111,6 +3405,192 @@ mod tests {
         thresh_doc.layers[0].anim_fx.as_mut().expect("fx").light_rays.threshold = 1.0;
         let thresh_out = render_at_frame(&thresh_doc, doc.bounds(), 4);
         assert_eq!(thresh_out.px, without_rays.px, "light rays with threshold = 1.0 must return unmodified pixels");
+
+        super::purge_anim_fx_cache();
+    }
+
+    #[test]
+    fn step_timing_holds_wave_pixels_and_camera_wind_sync_boosts_sway() {
+        let _guard = super::anim_fx_test_guard();
+        super::purge_anim_fx_cache();
+
+        let mut doc = make_doc_with_timeline(64, 64, 48);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::new(28, 8, 36, 56), &[0.9, 0.3, 0.1, 1.0]);
+        let mut layer = Layer::new("Grass", LayerContent::Raster(surf));
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, step_frames: 2, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 6.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                sync_camera_wind: false,
+                camera_wind_response: 1.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        let f0 = render_at_frame(&doc, doc.bounds(), 0);
+        let f1 = render_at_frame(&doc, doc.bounds(), 1);
+        let f2 = render_at_frame(&doc, doc.bounds(), 2);
+        assert_eq!(f0.px, f1.px, "step_frames=2 must hold bit-exact wave pixels on frames 0 and 1");
+        assert!(max_abs_diff(&f0, &f2) > 0.1, "wave must step on frame 2");
+
+        // Enable camera wind sync with strong camera wind -> visibly stronger sway/bias.
+        let cam = CameraTrack {
+            enabled: true,
+            particles: photocraft_doc::CameraParticles {
+                enabled: true,
+                wind_px_s: 600.0,
+                gust_strength: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        doc.cameras = Some(photocraft_doc::CameraRig::from_single(cam));
+        doc.layers[0].anim_fx.as_mut().expect("fx").wave.sync_camera_wind = true;
+        let f0_wind = render_at_frame(&doc, doc.bounds(), 0);
+        let f1_wind = render_at_frame(&doc, doc.bounds(), 1);
+        assert_eq!(f0_wind.px, f1_wind.px, "held frames with wind sync stay bit-exact identical");
+        assert!(max_abs_diff(&f0, &f0_wind) > 0.25, "sync_camera_wind must visibly alter displacement under strong wind");
+
+        super::purge_anim_fx_cache();
+    }
+
+    #[test]
+    fn dynamic_matte_layer_pins_motion_and_light_rays_occluder_carves_shadow_shafts() {
+        let _guard = super::anim_fx_test_guard();
+        super::purge_anim_fx_cache();
+
+        // 1) Hidden matte layer pinning bottom half of a waving stripe.
+        let mut doc = make_doc_with_timeline(64, 64, 48);
+        let mut stripe_surf = Surface::new(PixelFormat::RGBA8);
+        stripe_surf.fill_rect(Rect::new(28, 8, 36, 56), &[1.0, 0.2, 0.1, 1.0]);
+        let mut matte_surf = Surface::new(PixelFormat::RGBA8);
+        matte_surf.fill_rect(Rect::new(0, 32, 64, 64), &[1.0, 1.0, 1.0, 1.0]);
+        let mut matte_layer = Layer::new("HiddenMatte", LayerContent::Raster(matte_surf));
+        matte_layer.visible = false;
+        let matte_id = matte_layer.id;
+
+        let mut stripe = Layer::new("Stripe", LayerContent::Raster(stripe_surf));
+        let mut mask = AnimFxMask::full_motion();
+        mask.matte_layer = Some(matte_id);
+        mask.matte_pins_motion = true;
+        stripe.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 8.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                ..Default::default()
+            },
+            motion_mask: Some(mask),
+            ..Default::default()
+        }));
+        doc.layers.push(matte_layer);
+        doc.layers.push(stripe);
+
+        let p0 = render_at_frame(&doc, doc.bounds(), 0);
+        let p6 = render_at_frame(&doc, doc.bounds(), 6);
+        assert_eq!(p0.get(32, 44), p6.get(32, 44), "hidden matte with matte_pins_motion=true must pin bottom half");
+        let mut top_diff = 0.0f32;
+        for y in 10..28 {
+            for x in 20..44 {
+                top_diff = top_diff.max((p0.get(x, y)[3] - p6.get(x, y)[3]).abs());
+            }
+        }
+        assert!(top_diff > 0.3, "unmatted top half must still wave, diff={top_diff}");
+
+        // Flip matte_pins_motion = false -> motion happens only INSIDE matte alpha (bottom moves, top pinned).
+        doc.layers[1].anim_fx.as_mut().expect("fx").motion_mask.as_mut().expect("mask").matte_pins_motion = false;
+        let m0 = render_at_frame(&doc, doc.bounds(), 0);
+        let m6 = render_at_frame(&doc, doc.bounds(), 6);
+        assert_eq!(m0.get(32, 16), m6.get(32, 16), "matte_pins_motion=false must pin outside matte alpha");
+        let mut bot_diff = 0.0f32;
+        for y in 36..52 {
+            for x in 20..44 {
+                bot_diff = bot_diff.max((m0.get(x, y)[3] - m6.get(x, y)[3]).abs());
+            }
+        }
+        assert!(bot_diff > 0.3, "inside matte alpha must move when matte_pins_motion=false, diff={bot_diff}");
+
+        // 2) Light Rays occluder layer blocks emission behind its silhouette (and inverts when occluder_invert=true).
+        let mut rdoc = make_doc_with_timeline(64, 64, 24);
+        let mut sun_surf = Surface::new(PixelFormat::RGBA8);
+        sun_surf.fill_rect(Rect::new(16, 4, 48, 16), &[1.0, 1.0, 1.0, 1.0]);
+        let mut occ_surf = Surface::new(PixelFormat::RGBA8);
+        occ_surf.fill_rect(Rect::new(26, 0, 38, 24), &[0.0, 0.0, 0.0, 1.0]);
+        let mut occ_layer = Layer::new("Trunk", LayerContent::Raster(occ_surf));
+        occ_layer.visible = false;
+        let occ_id = occ_layer.id;
+        let mut sun = Layer::new("Sun", LayerContent::Raster(sun_surf));
+        sun.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            light_rays: AnimFxLightRays {
+                enabled: true,
+                source_x: 0.5,
+                source_y: 0.1,
+                intensity: 1.6,
+                length: 0.9,
+                threshold: 0.4,
+                samples: 24,
+                occluder_layer: Some(occ_id),
+                occluder_strength: 1.0,
+                occluder_invert: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        rdoc.layers.push(occ_layer);
+        rdoc.layers.push(sun);
+
+        let r_occ = render_at_frame(&rdoc, rdoc.bounds(), 0);
+        let behind_trunk = r_occ.get(32, 34)[3];
+        let side_gap = r_occ.get(20, 34)[3];
+        assert!(side_gap > behind_trunk + 0.05, "occluder must block center shaft: side={side_gap}, center={behind_trunk}");
+
+        rdoc.layers[1].anim_fx.as_mut().expect("fx").light_rays.occluder_invert = true;
+        let r_inv = render_at_frame(&rdoc, rdoc.bounds(), 0);
+        let inv_center = r_inv.get(32, 34)[3];
+        let inv_side = r_inv.get(20, 34)[3];
+        assert!(inv_center > inv_side + 0.05, "inverted occluder must carve window shaft: center={inv_center}, side={inv_side}");
+
+        // 3) Cyclic A<->B reference terminates cleanly without recursion or panic.
+        let mut cdoc = make_doc_with_timeline(32, 32, 24);
+        let mut surf_a = Surface::new(PixelFormat::RGBA8);
+        surf_a.fill_rect(Rect::new(8, 8, 24, 24), &[1.0, 0.5, 0.2, 1.0]);
+        let mut surf_b = Surface::new(PixelFormat::RGBA8);
+        surf_b.fill_rect(Rect::new(12, 12, 20, 20), &[0.2, 0.5, 1.0, 1.0]);
+        let mut a = Layer::new("A", LayerContent::Raster(surf_a));
+        let mut b = Layer::new("B", LayerContent::Raster(surf_b));
+        let (a_id, b_id) = (a.id, b.id);
+        let mut ma = AnimFxMask::full_motion();
+        ma.matte_layer = Some(b_id);
+        let mut mb = AnimFxMask::full_motion();
+        mb.matte_layer = Some(a_id);
+        a.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, amplitude_px: 4.0, ..Default::default() },
+            motion_mask: Some(ma),
+            ..Default::default()
+        }));
+        b.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, amplitude_px: 4.0, ..Default::default() },
+            motion_mask: Some(mb),
+            ..Default::default()
+        }));
+        cdoc.layers.push(a);
+        cdoc.layers.push(b);
+        let _ = render_at_frame(&cdoc, cdoc.bounds(), 3);
 
         super::purge_anim_fx_cache();
     }

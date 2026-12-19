@@ -83,7 +83,14 @@ struct RaysUniform {
     source_len: vec4<f32>,       // sx, sy, max_len, intensity_env
     params: vec4<f32>,           // threshold, decay, shimmer_amount, theta
     color_rgb: vec4<f32>,        // r, g, b, inv_span
-    counts: vec4<u32>,           // samples, blend_additive, 0, 0
+    counts: vec4<u32>,           // samples, blend_additive, has_occluder, occluder_invert
+    occluder: vec4<f32>,         // strength, 0, 0, 0
+};
+
+struct MaskCombineUniform {
+    work_origin_size: vec4<f32>, // work_x0, work_y0, work_w, work_h
+    mask_origin_size: vec4<f32>, // mask_x0, mask_y0, mask_w, mask_h
+    params: vec4<f32>,           // default_val, has_mask_tex, invert_matte, 0
 };
 
 struct ComposeUniform {
@@ -108,6 +115,7 @@ struct ComposeUniform {
 @group(0) @binding(8) var<uniform> u_water: WaterUniform;
 @group(0) @binding(9) var<uniform> u_rays: RaysUniform;
 @group(0) @binding(10) var<uniform> u_compose: ComposeUniform;
+@group(0) @binding(11) var<uniform> u_mask_combine: MaskCombineUniform;
 
 // ---- Common Helpers ------------------------------------------------------------------------
 
@@ -496,6 +504,28 @@ fn eval_motion_mask(doc_p: vec2<i32>) -> f32 {
 }
 
 @fragment
+fn fs_anim_mask_combine(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let gp = vec2<i32>(floor(pos.xy));
+    let doc_x = u_mask_combine.work_origin_size.x + f32(gp.x);
+    let doc_y = u_mask_combine.work_origin_size.y + f32(gp.y);
+    var painted = clamp(u_mask_combine.params.x, 0.0, 1.0);
+    if (u_mask_combine.params.y >= 0.5) {
+        let mp = vec2<i32>(
+            i32(floor(doc_x - u_mask_combine.mask_origin_size.x)),
+            i32(floor(doc_y - u_mask_combine.mask_origin_size.y)),
+        );
+        let m_sz = vec2<i32>(i32(u_mask_combine.mask_origin_size.z), i32(u_mask_combine.mask_origin_size.w));
+        if (inside_i32(mp, m_sz)) {
+            painted = clamp(textureLoad(tex_a, mp, 0).r, 0.0, 1.0);
+        }
+    }
+    let occ_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+    let matte_w = select(occ_a, 1.0 - occ_a, u_mask_combine.params.z >= 0.5);
+    let out_w = clamp(painted * matte_w, 0.0, 1.0);
+    return vec4<f32>(out_w, 0.0, 0.0, 1.0);
+}
+
+@fragment
 fn fs_anim_motion(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let gp = vec2<i32>(floor(pos.xy));
     let work_sz = vec2<i32>(i32(u_motion.work_origin_size.z), i32(u_motion.work_origin_size.w));
@@ -675,7 +705,12 @@ fn fs_anim_emit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let a = clamp(p.a, 0.0, 1.0);
     let rgb = clamp(p.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let luma = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) * a;
-    let emit = clamp((luma - threshold) * u_rays.color_rgb.w, 0.0, 1.0);
+    var emit = clamp((luma - threshold) * u_rays.color_rgb.w, 0.0, 1.0);
+    if (u_rays.counts.z != 0u) {
+        let occ_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+        let block = select(occ_a, 1.0 - occ_a, u_rays.counts.w != 0u);
+        emit = emit * clamp(1.0 - block * u_rays.occluder.x, 0.0, 1.0);
+    }
     return vec4<f32>(emit, 0.0, 0.0, 1.0);
 }
 

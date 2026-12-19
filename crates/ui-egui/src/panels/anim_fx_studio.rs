@@ -8,11 +8,11 @@ use std::hash::{Hash, Hasher};
 use egui::{CornerRadius, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::anim_fx::{
     AnimFxMask, LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FADE_FRAMES, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_LOOP_FRAMES,
-    MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
-    MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LIGHT_RAYS_SAMPLES, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES,
-    MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX, MAX_MASK_FEATHER_PX, MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX,
-    MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX, MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
-    MotionAnchorMode,
+    MAX_ANIM_FX_PHASE_OFFSET, MAX_ANIM_FX_RANGE_FRAME, MAX_ANIM_FX_SPEED, MAX_ANIM_FX_STEP_FRAMES, MAX_CAMERA_WIND_RESPONSE,
+    MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LIGHT_RAYS_SAMPLES,
+    MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_HOLD_FRAMES, MAX_LINE_BOIL_LOOP_STEPS, MAX_LINE_BOIL_SCALE_PX, MAX_MASK_FEATHER_PX,
+    MAX_TURBULENCE_OCTAVES, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX, MIN_LIGHT_RAYS_SAMPLES, MIN_LINE_BOIL_SCALE_PX, MIN_TURBULENCE_OCTAVES,
+    MIN_WAVELENGTH_PX, MotionAnchorMode, eval_camera_wind_at,
 };
 use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH};
@@ -177,6 +177,8 @@ struct ActiveLayerFxSnap {
 struct AnimFxSnapshot {
     doc_id: u64,
     active_layer: Option<ActiveLayerFxSnap>,
+    layer_choices: Vec<(LayerId, String)>,
+    camera_wind_px_s: Option<f32>,
     has_selection: bool,
     frame: usize,
     has_timeline: bool,
@@ -253,9 +255,29 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
             effective_fx_enabled,
         })
     });
+    let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
+    let layer_choices: Vec<(LayerId, String)> = doc
+        .walk()
+        .into_iter()
+        .rev()
+        .filter(|(_, _, l)| Some(l.id) != st.active_layer && !matches!(l.content, LayerContent::Adjustment(_)))
+        .map(|(_, _, l)| (l.id, sanitize_ascii_truncated(&l.name, 20)))
+        .collect();
+    let camera_wind_px_s = active_layer.as_ref().and_then(|al| {
+        let layer = doc.layer(al.id)?;
+        let layer_z = if al.effective_motion.enabled {
+            al.effective_motion.eval_transform_at(frame, layer.z_depth).depth_z.unwrap_or(layer.z_depth)
+        } else {
+            layer.z_depth
+        };
+        let q_frame = al.display_fx.timing.quantized_frame(frame, timeline_step);
+        eval_camera_wind_at(doc, layer_z, q_frame, fps).map(|w| w.total_wind_x)
+    });
     Some(AnimFxSnapshot {
         doc_id: doc.id.0,
         active_layer,
+        layer_choices,
+        camera_wind_px_s,
         has_selection: doc.selection.is_some(),
         frame,
         has_timeline,
@@ -1014,6 +1036,51 @@ fn draw_wave_anchor_row(
     });
 }
 
+fn draw_wave_camera_wind_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let w = layer.fx.wave;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        if w.sync_camera_wind {
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+            crate::icons::paint(ui, icon_rect, "link", 11.0, t.accent_text);
+        }
+        let mut sync = w.sync_camera_wind;
+        if ui.checkbox(&mut sync, RichText::new(tl!("Sync Camera Wind")).size(10.5)).changed() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "wave": { "syncCameraWind": sync } })));
+        }
+    });
+    if w.sync_camera_wind {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(RichText::new(tl!("Response")).size(10.5).color(t.text_dim));
+            let resp = drag_f32_control(
+                ui,
+                egui::Id::unique(("afx-wave-wind-resp", lid)),
+                w.camera_wind_response,
+                0.05,
+                0.0..=MAX_CAMERA_WIND_RESPONSE,
+                2,
+                "x",
+            );
+            apply_fx_drag_result(snap, layer, &resp, out, |fx, v| fx.wave.camera_wind_response = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "wave": { "cameraWindResponse": v } }))
+            });
+            let readout = match snap.camera_wind_px_s {
+                Some(v) => format!("Cam: {v:+.0} px/s"),
+                None => tl!("No active camera").to_owned(),
+            };
+            ui.label(RichText::new(readout).size(9.5).color(t.text_dim));
+        });
+    }
+}
+
 fn draw_wave_section(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1032,6 +1099,7 @@ fn draw_wave_section(
         }
         draw_wave_sliders(ui, t, snap, layer, out);
         draw_wave_anchor_row(ui, t, snap, layer, out);
+        draw_wave_camera_wind_row(ui, t, snap, layer, out);
     });
 }
 
@@ -1551,6 +1619,54 @@ fn draw_pin_brush_controls(
     });
 }
 
+fn draw_motion_mask_matte_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let cur_matte = layer.fx.motion_mask.as_ref().and_then(|m| m.matte_layer);
+    let pins_motion = layer.fx.motion_mask.as_ref().is_none_or(|m| m.matte_pins_motion);
+    let selected_label = match cur_matte {
+        None => tl!("None (Painted)").to_owned(),
+        Some(mid) => snap
+            .layer_choices
+            .iter()
+            .find(|(id, _)| *id == mid)
+            .map_or_else(|| format!("Layer {}", mid.0), |(_, name)| name.clone()),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Matte Layer")).size(10.5).color(t.text_dim));
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique(("afx-mask-matte", lid)))
+            .width(110.0)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(cur_matte.is_none(), tl!("None (Painted)")).clicked() {
+                    out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "matteLayer": Value::Null })));
+                }
+                for (cid, cname) in &snap.layer_choices {
+                    if ui.selectable_label(cur_matte == Some(*cid), cname.as_str()).clicked() {
+                        out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "matteLayer": cid.0 })));
+                    }
+                }
+            });
+    });
+    if cur_matte.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            if compact_pill_button(ui, t, tl!("Pin Matte"), pins_motion).clicked() {
+                out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "mattePinsMotion": true })));
+            }
+            if compact_pill_button(ui, t, tl!("Move Inside"), !pins_motion).clicked() {
+                out.commands.push(("animation.fx.mask.edit", json!({ "layer": lid, "mattePinsMotion": false })));
+            }
+        });
+    }
+}
+
 fn draw_motion_mask_section(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1598,6 +1714,7 @@ fn draw_motion_mask_section(
                         |v| ("animation.fx.mask.edit", json!({ "layer": lid, "featherPx": v })),
                     );
                 });
+                draw_motion_mask_matte_row(ui, t, snap, layer, out);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
                     for (lbl, op) in [("Pin All", "pinAll"), ("Move All", "moveAll"), ("Invert", "invert")] {
@@ -1864,6 +1981,56 @@ fn draw_light_rays_params(
     });
 }
 
+fn draw_light_rays_occluder_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let lr = layer.fx.light_rays;
+    let selected_label = match lr.occluder_layer {
+        None => tl!("None").to_owned(),
+        Some(oid) => snap
+            .layer_choices
+            .iter()
+            .find(|(id, _)| *id == oid)
+            .map_or_else(|| format!("Layer {}", oid.0), |(_, name)| name.clone()),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Occluder")).size(10.5).color(t.text_dim));
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique(("afx-lr-occluder", lid)))
+            .width(110.0)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(lr.occluder_layer.is_none(), tl!("None")).clicked() {
+                    out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "occluderLayer": Value::Null } })));
+                }
+                for (cid, cname) in &snap.layer_choices {
+                    if ui.selectable_label(lr.occluder_layer == Some(*cid), cname.as_str()).clicked() {
+                        out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "occluderLayer": cid.0 } })));
+                    }
+                }
+            });
+    });
+    if lr.occluder_layer.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(RichText::new(tl!("Strength")).size(10.5).color(t.text_dim));
+            let st = drag_f32_control(ui, egui::Id::unique(("afx-lr-occ-str", lid)), lr.occluder_strength, 0.02, 0.0..=1.0, 2, "");
+            apply_fx_drag_result(snap, layer, &st, out, |fx, v| fx.light_rays.occluder_strength = v, |v| {
+                ("animation.fx.set", json!({ "layer": lid, "lightRays": { "occluderStrength": v } }))
+            });
+            let mut inv = lr.occluder_invert;
+            if ui.checkbox(&mut inv, RichText::new(tl!("Invert (Window)")).size(10.5)).changed() {
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "lightRays": { "occluderInvert": inv } })));
+            }
+        });
+    }
+}
+
 fn draw_light_rays_section(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1882,6 +2049,7 @@ fn draw_light_rays_section(
         }
         draw_light_rays_origin_row(ui, t, snap, layer, out);
         draw_light_rays_params(ui, t, snap, layer, out);
+        draw_light_rays_occluder_row(ui, t, snap, layer, out);
     });
 }
 
@@ -2535,6 +2703,42 @@ fn draw_cel_rim_section(
     });
 }
 
+fn draw_timing_step_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    tab: usize,
+    out: &mut AnimFxCollect,
+) {
+    let lid = layer.id.0;
+    let step_frames = layer.fx.timing.step_frames;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        ui.label(RichText::new(tl!("Step")).size(10.5).color(t.text_dim));
+        let match_tip = format!("Match Timeline Step ({})", snap.timeline_step);
+        if compact_pill_button(ui, t, tl!("Match"), step_frames == 0).on_hover_text(match_tip).clicked() {
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": 0u8 } })));
+        }
+        for (lbl, st) in [("1s", 1u8), ("2s", 2u8), ("3s", 3u8), ("4s", 4u8)] {
+            if compact_pill_button(ui, t, lbl, step_frames == st).clicked() {
+                out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": st } })));
+            }
+        }
+        let drag = drag_u32_control(
+            ui,
+            egui::Id::unique(("afx-tm-step", tab, lid)),
+            u32::from(step_frames),
+            0.1,
+            0..=u32::from(MAX_ANIM_FX_STEP_FRAMES),
+            " f",
+        );
+        apply_fx_u32_drag_result(snap, layer, &drag, out, |fx, v| fx.timing.step_frames = v as u8, |v| {
+            ("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": v } }))
+        });
+    });
+}
+
 fn draw_timing_loop_row(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -2592,6 +2796,7 @@ fn draw_timing_loop_row(
         });
         ui.label(RichText::new(tl!("0 = Scene")).size(9.5).color(t.text_dim));
     });
+    draw_timing_step_row(ui, t, snap, layer, tab, out);
 }
 
 fn draw_timing_range_row(
@@ -4021,6 +4226,111 @@ mod tests {
             let track = motion.track(AnimChannelId::FxWaveAmplitude).expect("wave amplitude track");
             assert!(track.key_at(5).is_none(), "clicking keyed diamond at F5 must delete the key");
             assert!(track.key_at(0).is_some(), "deleting F5 key must preserve F0 key");
+        }
+    }
+
+    #[test]
+    fn anim_fx_studio_renders_wind_sync_step_timing_matte_and_occluder_at_220px() {
+        use egui_kittest::kittest::Queryable;
+
+        fn build_app() -> (PhotocraftApp, LayerId, LayerId) {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+            app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+            let ref_id = app
+                .session
+                .edit("Add TrunkRef", |doc, active| {
+                    let l = Layer::raster("TrunkRef", doc.pixel_format());
+                    let lid = l.id;
+                    doc.layers.push(l);
+                    *active = Some(lid);
+                    Ok(lid)
+                })
+                .expect("ref layer");
+            let hero_id = app
+                .session
+                .edit("Add HeroFx", |doc, active| {
+                    let l = Layer::raster("HeroFx", doc.pixel_format());
+                    let lid = l.id;
+                    doc.layers.push(l);
+                    *active = Some(lid);
+                    Ok(lid)
+                })
+                .expect("hero layer");
+            app.run(
+                "animation.fx.set",
+                json!({
+                    "layer": hero_id.0,
+                    "wave": { "enabled": true, "syncCameraWind": true, "cameraWindResponse": 1.2 },
+                    "lightRays": { "enabled": true, "occluderLayer": ref_id.0, "occluderStrength": 0.9 },
+                    "motionMask": { "enabled": true, "matteLayer": ref_id.0, "mattePinsMotion": true },
+                }),
+            )
+            .expect("configure fx");
+            (app, ref_id, hero_id)
+        }
+
+        let (app, _ref_id, hero_id) = build_app();
+
+        // 1) Motion tab at 220px width: wind sync, matte controls, and step timing pills.
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 680.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    anim_fx_tab_body(app, ui, 0);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+        for lbl in ["Sync Camera Wind", "Response", "No active camera", "Matte Layer", "Pin Matte", "Move Inside"] {
+            assert!(h.query_by_label(lbl).is_some(), "motion tab must render {lbl} at 220px");
+        }
+        scroll_label_into_view(&mut h, "Move Inside");
+        h.get_by_label("Move Inside").click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let mask = doc.layer(hero_id).expect("hero").anim_fx.as_deref().expect("fx").motion_mask.as_ref().expect("mask");
+            assert!(!mask.matte_pins_motion, "Move Inside pill must set matte_pins_motion = false");
+        }
+
+        // Expand Timing & Seamless Loop and click "2s" step pill (line boil stays collapsed so labels are unique).
+        scroll_label_into_view(&mut h, "Timing & Seamless Loop");
+        h.get_by_label("Timing & Seamless Loop").click();
+        h.run_steps(3);
+        for lbl in ["Step", "Match", "1s", "2s", "3s", "4s"] {
+            assert!(h.query_by_label(lbl).is_some(), "timing section must render {lbl} at 220px");
+        }
+        scroll_label_into_view(&mut h, "2s");
+        h.get_by_label("2s").click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            assert_eq!(doc.layer(hero_id).expect("hero").anim_fx.as_deref().expect("fx").timing.step_frames, 2);
+        }
+
+        // 2) Light Rays tab at 220px width: Occluder combo, Strength drag, and Invert (Window) checkbox.
+        let (app2, _ref_id2, hero_id2) = build_app();
+        let mut h_lr = egui_kittest::Harness::builder().with_size(vec2(220.0, 560.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    anim_fx_tab_body(app, ui, 1);
+                }
+            },
+            app2,
+        );
+        PhotocraftApp::setup_context(&h_lr.ctx, crate::theme::ThemeKind::ALL[0]);
+        h_lr.run_steps(3);
+        for lbl in ["Occluder", "Strength", "Invert (Window)"] {
+            assert!(h_lr.query_by_label(lbl).is_some(), "light rays tab must render {lbl} at 220px");
+        }
+        scroll_label_into_view(&mut h_lr, "Invert (Window)");
+        h_lr.get_by_label("Invert (Window)").click();
+        h_lr.run_steps(3);
+        {
+            let doc = &h_lr.state().session.active().expect("doc").doc;
+            assert!(doc.layer(hero_id2).expect("hero").anim_fx.as_deref().expect("fx").light_rays.occluder_invert);
         }
     }
 }

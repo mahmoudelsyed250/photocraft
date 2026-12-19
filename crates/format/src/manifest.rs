@@ -336,6 +336,10 @@ pub struct AnimFxMaskM {
     pub invert: bool,
     #[serde(default)]
     pub feather_px: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matte_layer: Option<u64>,
+    #[serde(default = "default_true")]
+    pub matte_pins_motion: bool,
 }
 
 /// A layer's procedural animation FX. Sanitized on load.

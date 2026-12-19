@@ -109,6 +109,31 @@ fn surface_m(s: &Surface, sink: &mut dyn Sink) -> SurfaceM {
     SurfaceM { format: f, default: hex(&dp), tiles: s.tiles().map(|(c, t)| TileRef::new(c.tx, c.ty, sink.tile(f, t))).collect() }
 }
 
+fn remap_anim_fx_layer_refs(layers: &mut [Layer], id_map: &std::collections::HashMap<u64, LayerId>, depth: usize) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    for layer in layers {
+        let self_id = layer.id;
+        if let Some(fx) = layer.anim_fx.as_deref_mut() {
+            if let Some(mask) = fx.motion_mask.as_mut() {
+                mask.matte_layer = mask
+                    .matte_layer
+                    .and_then(|old| id_map.get(&old.0).copied())
+                    .filter(|&mapped| mapped != self_id);
+            }
+            fx.light_rays.occluder_layer = fx
+                .light_rays
+                .occluder_layer
+                .and_then(|old| id_map.get(&old.0).copied())
+                .filter(|&mapped| mapped != self_id);
+        }
+        if let LayerContent::Group(g) = &mut layer.content {
+            remap_anim_fx_layer_refs(&mut g.children, id_map, depth + 1);
+        }
+    }
+}
+
 fn opt_blob(b: &Option<Arc<Vec<u8>>>, sink: &mut dyn Sink) -> Option<Hash> {
     b.as_ref().map(|b| sink.blob(b))
 }
@@ -282,6 +307,8 @@ fn anim_fx_m(fx: &photocraft_doc::LayerAnimFx, sink: &mut dyn Sink) -> LayerAnim
             enabled: m.enabled,
             invert: m.invert,
             feather_px: m.feather_px,
+            matte_layer: m.matte_layer.map(|id| id.0),
+            matte_pins_motion: m.matte_pins_motion,
         }),
     }
 }
@@ -705,6 +732,8 @@ impl Loader<'_> {
                         enabled: mm.enabled,
                         invert: mm.invert,
                         feather_px: mm.feather_px,
+                        matte_layer: mm.matte_layer.map(LayerId),
+                        matte_pins_motion: mm.matte_pins_motion,
                     }),
                     None => None,
                 };
@@ -795,7 +824,8 @@ impl Loader<'_> {
             max_ids(&m.layers, 0, &mut max)?;
             self.preserve_ids = reserve_ids_through(max);
         }
-        let layers = m.layers.iter().map(|l| self.layer(l, 0)).collect::<Result<Vec<_>>>()?;
+        let mut layers = m.layers.iter().map(|l| self.layer(l, 0)).collect::<Result<Vec<_>>>()?;
+        remap_anim_fx_layer_refs(&mut layers, &self.id_map, 0);
         let mut channels = Vec::with_capacity(m.channels.len());
         for c in &m.channels {
             channels.push(self.channel(c)?);
@@ -1215,6 +1245,7 @@ mod tests {
                 end_frame: Some(40),
                 fade_in_frames: 4,
                 fade_out_frames: 6,
+                step_frames: 2,
             },
             wave: AnimFxWave {
                 enabled: true,
@@ -1225,9 +1256,20 @@ mod tests {
                 sway_bias: 0.4,
                 anchor_mode: MotionAnchorMode::Bottom,
                 anchor_softness: 0.8,
+                sync_camera_wind: true,
+                camera_wind_response: 1.75,
             },
             turbulence: AnimFxTurbulence { enabled: true, strength_px: 6.0, scale_px: 90.0, speed_hz: 0.3, octaves: 3, swirl_amount: -0.5, seed: 42 },
-            light_rays: AnimFxLightRays { enabled: true, source_x: 0.2, source_y: -0.1, samples: 32, color_rgb: [0.9, 0.8, 0.6], ..Default::default() },
+            light_rays: AnimFxLightRays {
+                enabled: true,
+                source_x: 0.2,
+                source_y: -0.1,
+                samples: 32,
+                color_rgb: [0.9, 0.8, 0.6],
+                occluder_strength: 0.8,
+                occluder_invert: true,
+                ..Default::default()
+            },
             water: AnimFxWater { enabled: true, horizon_y: 0.55, wave_amplitude_px: 9.0, tint_rgb: [0.1, 0.3, 0.5], ..Default::default() },
             cel_shading: AnimFxCelShading {
                 enabled: true,
@@ -1281,10 +1323,35 @@ mod tests {
         legacy_fx_obj.remove("cel_shading");
         legacy_fx_obj.remove("line_boil");
         legacy_fx_obj.remove("drift");
+        if let Some(t) = legacy_fx_obj.get_mut("timing").and_then(serde_json::Value::as_object_mut) {
+            t.remove("stepFrames");
+        }
+        if let Some(w) = legacy_fx_obj.get_mut("wave").and_then(serde_json::Value::as_object_mut) {
+            w.remove("syncCameraWind");
+            w.remove("cameraWindResponse");
+        }
+        if let Some(lr) = legacy_fx_obj.get_mut("light_rays").and_then(serde_json::Value::as_object_mut) {
+            lr.remove("occluderLayer");
+            lr.remove("occluderStrength");
+            lr.remove("occluderInvert");
+        }
+        if let Some(mm) = legacy_fx_obj.get_mut("motion_mask").and_then(serde_json::Value::as_object_mut) {
+            mm.remove("matte_layer");
+            mm.remove("matte_pins_motion");
+        }
         let legacy_fx: LayerAnimFxM = serde_json::from_value(legacy_fx_val).expect("deserialize legacy LayerAnimFxM");
         assert_eq!(legacy_fx.cel_shading, AnimFxCelShading::default());
         assert_eq!(legacy_fx.line_boil, AnimFxLineBoil::default());
         assert_eq!(legacy_fx.drift, AnimFxDrift::default());
+        assert_eq!(legacy_fx.timing.step_frames, 1);
+        assert!(!legacy_fx.wave.sync_camera_wind);
+        assert_eq!(legacy_fx.wave.camera_wind_response, 1.0);
+        assert_eq!(legacy_fx.light_rays.occluder_layer, None);
+        assert_eq!(legacy_fx.light_rays.occluder_strength, 1.0);
+        assert!(!legacy_fx.light_rays.occluder_invert);
+        let legacy_mm = legacy_fx.motion_mask.as_ref().expect("legacy mask");
+        assert_eq!(legacy_mm.matte_layer, None);
+        assert!(legacy_mm.matte_pins_motion);
 
         // Legacy LayerM JSON without `anim_fx` loads as none.
         let mut legacy_val = serde_json::to_value(lm).expect("layer json");
@@ -1564,5 +1631,78 @@ mod tests {
         legacy_val.as_object_mut().expect("layer json object").remove("anim_puppet");
         let legacy_layer: LayerM = serde_json::from_value(legacy_val).expect("deserialize legacy LayerM");
         assert!(legacy_layer.anim_puppet.is_none());
+    }
+
+    #[test]
+    fn pcraft_remaps_anim_fx_matte_and_occluder_layer_ids_and_defaults_legacy() {
+        use photocraft_doc::{AnimFxLightRays, AnimFxMask, AnimFxTiming, AnimFxWave, LayerAnimFx};
+
+        let mut doc = Document::new("anim-fx-refs", photocraft_geom::Size::new(32, 32), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        let fmt = doc.pixel_format();
+        let matte_layer = photocraft_doc::Layer::raster("Matte", fmt);
+        let matte_id = matte_layer.id;
+        let occ_layer = photocraft_doc::Layer::raster("Occluder", fmt);
+        let occ_id = occ_layer.id;
+
+        let mut fx_layer = photocraft_doc::Layer::raster("Hero", fmt);
+        let mut mask = AnimFxMask::full_motion();
+        mask.matte_layer = Some(matte_id);
+        mask.matte_pins_motion = false;
+        fx_layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { step_frames: 3, ..Default::default() },
+            wave: AnimFxWave { enabled: true, sync_camera_wind: true, camera_wind_response: 2.0, ..Default::default() },
+            light_rays: AnimFxLightRays {
+                enabled: true,
+                occluder_layer: Some(occ_id),
+                occluder_strength: 0.75,
+                occluder_invert: true,
+                ..Default::default()
+            },
+            motion_mask: Some(mask),
+            ..Default::default()
+        }));
+
+        doc.layers.push(matte_layer);
+        doc.layers.push(occ_layer);
+        doc.layers.push(fx_layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save refs");
+        let loaded_same = crate::load_from_bytes(&bytes).expect("load preserve ids");
+        let same_fx = loaded_same.layers[2].anim_fx.as_deref().expect("fx");
+        assert_eq!(same_fx.timing.step_frames, 3);
+        assert!(same_fx.wave.sync_camera_wind);
+        assert_eq!(same_fx.wave.camera_wind_response, 2.0);
+        assert_eq!(same_fx.motion_mask.as_ref().expect("mask").matte_layer, Some(matte_id));
+        assert!(!same_fx.motion_mask.as_ref().expect("mask").matte_pins_motion);
+        assert_eq!(same_fx.light_rays.occluder_layer, Some(occ_id));
+        assert_eq!(same_fx.light_rays.occluder_strength, 0.75);
+        assert!(same_fx.light_rays.occluder_invert);
+
+        // Reload with preserve_ids = false: matte_layer and occluder_layer remap to the fresh LayerIds.
+        let remapped = crate::load_from_bytes_with(&bytes, &crate::LoadOptions { preserve_ids: false, ..Default::default() })
+            .expect("load remapped ids");
+        let new_matte_id = remapped.layers[0].id;
+        let new_occ_id = remapped.layers[1].id;
+        assert_ne!(new_matte_id, matte_id);
+        assert_ne!(new_occ_id, occ_id);
+        let remapped_fx = remapped.layers[2].anim_fx.as_deref().expect("remapped fx");
+        assert_eq!(remapped_fx.motion_mask.as_ref().expect("mask").matte_layer, Some(new_matte_id));
+        assert_eq!(remapped_fx.light_rays.occluder_layer, Some(new_occ_id));
+
+        // Legacy JSON missing new fields deserializes with defaults.
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let fm = manifest.document.layers[2].anim_fx.as_ref().expect("manifest fx");
+        let mut val = serde_json::to_value(fm).expect("fx json");
+        let obj = val.as_object_mut().expect("obj");
+        obj.get_mut("timing").and_then(serde_json::Value::as_object_mut).expect("timing").remove("stepFrames");
+        obj.get_mut("wave").and_then(serde_json::Value::as_object_mut).expect("wave").remove("syncCameraWind");
+        obj.get_mut("light_rays").and_then(serde_json::Value::as_object_mut).expect("lr").remove("occluderLayer");
+        obj.get_mut("motion_mask").and_then(serde_json::Value::as_object_mut).expect("mm").remove("matte_layer");
+        let legacy: LayerAnimFxM = serde_json::from_value(val).expect("legacy fx");
+        assert_eq!(legacy.timing.step_frames, 1);
+        assert!(!legacy.wave.sync_camera_wind);
+        assert_eq!(legacy.light_rays.occluder_layer, None);
+        assert_eq!(legacy.motion_mask.expect("mm").matte_layer, None);
     }
 }

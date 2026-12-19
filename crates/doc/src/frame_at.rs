@@ -184,11 +184,22 @@ impl Document {
                     } else {
                         std::borrow::Cow::Borrowed(fx)
                     };
-                let (phase, env) = eff_fx.timing.eval_time_and_envelope(frame, fps, scene_duration);
+                let (phase, env) = eff_fx.timing.eval_time_and_envelope_stepped(frame, fps, scene_duration, timeline_step);
                 if eff_fx.uses_continuous_phase() {
                     canon_f32_bits(phase).hash(h);
                 }
                 canon_f32_bits(env).hash(h);
+                if eff_fx.wave.enabled && eff_fx.wave.sync_camera_wind {
+                    let q_frame = eff_fx.timing.quantized_frame(frame, timeline_step);
+                    let layer_z = l
+                        .anim_motion
+                        .as_deref()
+                        .filter(|m| m.is_active())
+                        .and_then(|m| m.eval_transform_at(frame, l.z_depth).depth_z)
+                        .unwrap_or(l.z_depth);
+                    let wind_bits = crate::anim_fx::eval_camera_wind_at(self, layer_z, q_frame, fps).map(|w| canon_f32_bits(w.total_wind_x));
+                    wind_bits.hash(h);
+                }
                 if eff_fx.line_boil.enabled {
                     eff_fx.line_boil.eval_step_seed(frame, timeline_step).hash(h);
                 }
@@ -1594,5 +1605,59 @@ mod tests {
         assert_ne!(before_disable, doc.content_stamp(1));
         assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
         assert_eq!(doc.content_stamp(1), doc.content_stamp(5));
+    }
+
+    #[test]
+    fn content_stamp_holds_equal_within_timing_step_and_tracks_camera_wind_sync() {
+        use crate::{AnimFxTiming, AnimFxWave, CameraRig, CameraTrack, LayerAnimFx, Timeline};
+
+        let mut doc = Document::new("stamp-step-wind", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut layer = Layer::raster("Grass", doc.pixel_format());
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, step_frames: 2, ..Default::default() },
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 10.0,
+                wavelength_px: 64.0,
+                frequency_hz: 1.0,
+                sync_camera_wind: true,
+                camera_wind_response: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        // step_frames = 2 shares identical content_stamp on held frames (0, 1) and steps at frame 2.
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1), "held frames 0 and 1 must share content_stamp");
+        assert_ne!(doc.content_stamp(1), doc.content_stamp(2), "frame 2 must step to a new content_stamp");
+
+        // Changing camera particle wind invalidates the stamp when sync_camera_wind is enabled.
+        let cam = CameraTrack {
+            enabled: true,
+            particles: crate::CameraParticles {
+                enabled: false,
+                wind_px_s: 120.0,
+                gust_strength: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        doc.cameras = Some(CameraRig::from_single(cam));
+        let stamp_w120 = doc.content_stamp(0);
+        assert_eq!(stamp_w120, doc.content_stamp(1), "held frames with wind sync still share content_stamp");
+
+        doc.cameras.as_mut().expect("rig").tracks[0].particles.wind_px_s = 420.0;
+        let stamp_w420 = doc.content_stamp(0);
+        assert_ne!(stamp_w120, stamp_w420, "camera wind change must invalidate content_stamp");
+
+        // Disabling sync_camera_wind makes the stamp ignore camera wind changes.
+        doc.layers[0].anim_fx.as_mut().expect("fx").wave.sync_camera_wind = false;
+        let stamp_unsynced_a = doc.content_stamp(0);
+        doc.cameras.as_mut().expect("rig").tracks[0].particles.wind_px_s = -200.0;
+        let stamp_unsynced_b = doc.content_stamp(0);
+        assert_eq!(stamp_unsynced_a, stamp_unsynced_b, "unsynced wave must not change stamp when camera wind changes");
     }
 }
