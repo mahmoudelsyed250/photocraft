@@ -1574,40 +1574,7 @@ fn apply_handheld_keyable_axis(
         }
         return DragAction::Idle;
     }
-    if kstate == ChannelKeyState::Static {
-        return action;
-    }
-    match action {
-        DragAction::Idle => {}
-        DragAction::Drafting(v) => {
-            res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
-                camera_id: cam.id.0,
-                frame: fx_ctx.cur,
-                channel: ch,
-                value: v,
-                dragging: true,
-            }));
-        }
-        DragAction::Cancelled => res.set_camera_fx_preview = Some(None),
-        DragAction::Committed(v) => {
-            if fx_ctx.auto_key || kstate == ChannelKeyState::Keyed {
-                res.set_camera_fx_preview = Some(None);
-                res.actions.push((
-                    "animation.camera.fx.setKey",
-                    json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
-                ));
-            } else {
-                res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
-                    camera_id: cam.id.0,
-                    frame: fx_ctx.cur,
-                    channel: ch,
-                    value: v,
-                    dragging: false,
-                }));
-            }
-        }
-    }
-    DragAction::Idle
+    action
 }
 
 fn paint_handheld_fields(
@@ -1673,30 +1640,127 @@ pub(crate) fn apply_handheld_xy_link(base_x: f32, base_y: f32, new_x: f32, new_y
     (clamp_amp(x), clamp_amp(y))
 }
 
-fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: HandheldFieldActions, link_xy: bool) -> bool {
+fn commit_handheld_axis_value(
+    cam: &CameraTrack,
+    fx_ctx: FxUiCtx,
+    ch: photocraft_doc::CameraFxChannelId,
+    val: f32,
+    draft_static: &mut photocraft_doc::HandheldShake,
+    res: &mut CameraMenuResult,
+    wrote_resting_preview: &mut bool,
+) -> bool {
+    use crate::panels::layer_motion_panel::ChannelKeyState;
+    let st = camera_fx_key_state(cam, ch, fx_ctx.cur as u32);
+    let v = val.clamp(0.0, 2_000.0);
+    if st == ChannelKeyState::Static {
+        if ch == photocraft_doc::CameraFxChannelId::HandheldXAmp {
+            draft_static.x_amp = v;
+        } else {
+            draft_static.y_amp = v;
+        }
+        draft_static.preset = HandheldPreset::Custom;
+        return true;
+    }
+    if fx_ctx.auto_key || st == ChannelKeyState::Keyed {
+        if !*wrote_resting_preview {
+            res.set_camera_fx_preview = Some(None);
+        }
+        res.actions.push((
+            "animation.camera.fx.setKey",
+            json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
+        ));
+    } else {
+        *wrote_resting_preview = true;
+        res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+            camera_id: cam.id.0,
+            frame: fx_ctx.cur,
+            channel: ch,
+            value: v,
+            dragging: false,
+        }));
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_handheld_xy_actions(
+    cam: &CameraTrack,
+    fx_ctx: FxUiCtx,
+    eval_hh: &photocraft_doc::HandheldShake,
+    draft_static: &mut photocraft_doc::HandheldShake,
+    act_x: DragAction<f32>,
+    act_y: DragAction<f32>,
+    link_xy: bool,
+    res: &mut CameraMenuResult,
+) -> bool {
+    use crate::panels::layer_motion_panel::ChannelKeyState;
+    let xch = photocraft_doc::CameraFxChannelId::HandheldXAmp;
+    let ych = photocraft_doc::CameraFxChannelId::HandheldYAmp;
+    let base_x = fx_ctx.override_val(cam.id.0, xch, eval_hh.x_amp);
+    let base_y = fx_ctx.override_val(cam.id.0, ych, eval_hh.y_amp);
+    let x_st = camera_fx_key_state(cam, xch, fx_ctx.cur as u32);
+    let y_st = camera_fx_key_state(cam, ych, fx_ctx.cur as u32);
+
+    if matches!(act_x, DragAction::Cancelled) || matches!(act_y, DragAction::Cancelled) {
+        if x_st != ChannelKeyState::Static || y_st != ChannelKeyState::Static {
+            res.set_camera_fx_preview = Some(None);
+        }
+        return false;
+    }
+
+    let x_commit = match act_x { DragAction::Committed(v) => Some(v), _ => None };
+    let y_commit = match act_y { DragAction::Committed(v) => Some(v), _ => None };
+    if x_commit.is_some() || y_commit.is_some() {
+        let (nx, ny) = apply_handheld_xy_link(
+            base_x,
+            base_y,
+            x_commit.unwrap_or(base_x),
+            y_commit.unwrap_or(base_y),
+            link_xy,
+        );
+        let mut wrote_resting = false;
+        let mut dirty = false;
+        if x_commit.is_some() || (y_commit.is_some() && link_xy) {
+            dirty |= commit_handheld_axis_value(cam, fx_ctx, xch, nx, draft_static, res, &mut wrote_resting);
+        }
+        if y_commit.is_some() || (x_commit.is_some() && link_xy) {
+            dirty |= commit_handheld_axis_value(cam, fx_ctx, ych, ny, draft_static, res, &mut wrote_resting);
+        }
+        return dirty;
+    }
+
+    let x_draft = match act_x { DragAction::Drafting(v) => Some(v), _ => None };
+    let y_draft = match act_y { DragAction::Drafting(v) => Some(v), _ => None };
+    if x_draft.is_some() || y_draft.is_some() {
+        let (nx, ny) = apply_handheld_xy_link(
+            base_x,
+            base_y,
+            x_draft.unwrap_or(base_x),
+            y_draft.unwrap_or(base_y),
+            link_xy,
+        );
+        let preview = if (x_draft.is_some() || (link_xy && y_draft.is_some())) && x_st != ChannelKeyState::Static {
+            Some((xch, nx))
+        } else if (y_draft.is_some() || (link_xy && x_draft.is_some())) && y_st != ChannelKeyState::Static {
+            Some((ych, ny))
+        } else {
+            None
+        };
+        if let Some((ch, value)) = preview {
+            res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+                camera_id: cam.id.0,
+                frame: fx_ctx.cur,
+                channel: ch,
+                value,
+                dragging: true,
+            }));
+        }
+    }
+    false
+}
+
+fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: &HandheldFieldActions) -> bool {
     let mut commit = false;
-    let base_x = hh.x_amp;
-    let base_y = hh.y_amp;
-    let mut xy_changed = false;
-    let mut next_x = base_x;
-    let mut next_y = base_y;
-    if let DragAction::Committed(amp) = act.x_amp {
-        next_x = amp.clamp(0.0, 2_000.0);
-        hh.preset = HandheldPreset::Custom;
-        commit = true;
-        xy_changed = true;
-    }
-    if let DragAction::Committed(amp) = act.y_amp {
-        next_y = amp.clamp(0.0, 2_000.0);
-        hh.preset = HandheldPreset::Custom;
-        commit = true;
-        xy_changed = true;
-    }
-    if xy_changed {
-        let (x, y) = apply_handheld_xy_link(base_x, base_y, next_x, next_y, link_xy);
-        hh.x_amp = x;
-        hh.y_amp = y;
-    }
     if let DragAction::Committed(freq) = act.freq {
         hh.freq = freq;
         hh.preset = HandheldPreset::Custom;
@@ -1720,10 +1784,11 @@ fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: Han
 }
 
 fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, fx_ctx: FxUiCtx, res: &mut CameraMenuResult) {
-    let mut hh = cam.eval_handheld_at_f64(fx_ctx.cur as f64);
+    let mut static_hh = cam.handheld;
+    let eval_hh = cam.eval_handheld_at_f64(fx_ctx.cur as f64);
     let link_id = egui::Id::unique(("cam-hh-link-xy", cam.id.0));
     let mut link_xy = ui.ctx().data(|d| d.get_temp::<bool>(link_id)).unwrap_or(false);
-    let mut commit = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
+    let mut commit = ui.checkbox(&mut static_hh.enabled, tl!("Handheld Shake")).changed();
     ui.horizontal_wrapped(|ui| {
         for (preset, key, label) in [
             (HandheldPreset::Subtle, "subtle", "Subtle"),
@@ -1731,32 +1796,35 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
             (HandheldPreset::Action, "strong", "Strong"),
             (HandheldPreset::Custom, "custom", "Custom"),
         ] {
-            if ui.selectable_label(hh.enabled && hh.preset == preset, label).clicked() {
+            if ui.selectable_label(static_hh.enabled && static_hh.preset == preset, label).clicked() {
                 res.actions.push(("animation.camera.shake.setHandheld", json!({ "cameraId": cam.id.0, "preset": key, "enabled": true })));
             }
         }
     });
+    let mut display_hh = eval_hh;
+    display_hh.enabled = static_hh.enabled;
     let scope_id = ui.scope_id();
     let hk = HandheldKeyableUi { cam, fx_ctx, link_xy };
-    let act = paint_handheld_fields(ui, t, scope_id, &hk, &hh, res);
-    if hh.enabled && act.toggle_link {
+    let act = paint_handheld_fields(ui, t, scope_id, &hk, &display_hh, res);
+    if static_hh.enabled && act.toggle_link {
         link_xy = !link_xy;
         ui.ctx().data_mut(|d| d.insert_temp(link_id, link_xy));
     }
-    commit |= apply_handheld_field_commits(&mut hh, act, link_xy);
+    commit |= apply_handheld_xy_actions(cam, fx_ctx, &eval_hh, &mut static_hh, act.x_amp, act.y_amp, link_xy, res);
+    commit |= apply_handheld_field_commits(&mut static_hh, &act);
     if commit {
         res.actions.push((
             "animation.camera.shake.setHandheld",
             json!({
                 "cameraId": cam.id.0,
-                "enabled": hh.enabled,
-                "preset": handheld_preset_key(hh.preset),
-                "xAmp": hh.x_amp,
-                "yAmp": hh.y_amp,
-                "rotAmp": hh.rot_amp,
-                "freq": hh.freq,
-                "smoothing": hh.smoothing,
-                "seed": hh.seed,
+                "enabled": static_hh.enabled,
+                "preset": handheld_preset_key(static_hh.preset),
+                "xAmp": static_hh.x_amp,
+                "yAmp": static_hh.y_amp,
+                "rotAmp": static_hh.rot_amp,
+                "freq": static_hh.freq,
+                "smoothing": static_hh.smoothing,
+                "seed": static_hh.seed,
             }),
         ));
     }
@@ -2020,7 +2088,8 @@ fn post_fx_sub_toggle_payload(cam_id: u64, master_enabled: bool, section_key: &s
 }
 
 fn push_post_fx_live_or_commit<T: Copy>(
-    cam: &CameraTrack,
+    cam_id: u64,
+    eff_pf: CameraPostFx,
     action: DragAction<T>,
     apply_draft: impl FnOnce(&mut CameraPostFx, T),
     commit_payload: impl FnOnce(T) -> Value,
@@ -2029,10 +2098,10 @@ fn push_post_fx_live_or_commit<T: Copy>(
     match action {
         DragAction::Idle => {}
         DragAction::Drafting(v) => {
-            let mut draft = cam.post_fx;
+            let mut draft = eff_pf;
             apply_draft(&mut draft, v);
             res.set_post_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraPostFxLivePreview {
-                camera_id: cam.id.0,
+                camera_id: cam_id,
                 post_fx: draft,
             }));
         }
@@ -2224,6 +2293,7 @@ fn apply_fx_diamond_and_action(
 ) {
     use crate::panels::layer_motion_panel::ChannelKeyState;
     let key_state = camera_fx_key_state(cam, ch, fx_ctx.cur as u32);
+    let eff_val = fx_ctx.override_val(cam.id.0, ch, cur_val);
     if diamond_clicked {
         if let DragAction::Committed(v) = action {
             res.set_camera_fx_preview = Some(None);
@@ -2243,13 +2313,13 @@ fn apply_fx_diamond_and_action(
         } else {
             res.actions.push((
                 "animation.camera.fx.setKey",
-                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": cur_val }),
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": eff_val }),
             ));
         }
         return;
     }
     if key_state == ChannelKeyState::Static {
-        push_post_fx_live_or_commit(cam, action, apply_static, static_commit, res);
+        push_post_fx_live_or_commit(cam.id.0, cam.eval_post_fx_at(fx_ctx.cur), action, apply_static, static_commit, res);
         return;
     }
     match action {
@@ -2504,7 +2574,7 @@ fn paint_post_fx_bloom_section(
                 range: 0.0..=1.0,
                 suffix: "",
             });
-            push_post_fx_live_or_commit(cam, a_knee, |pf, v| pf.bloom.soft_knee = v, |v| json!({ "cameraId": cid, "bloom": { "softKnee": v } }), res);
+            push_post_fx_live_or_commit(cid, eff_pf, a_knee, |pf, v| pf.bloom.soft_knee = v, |v| json!({ "cameraId": cid, "bloom": { "softKnee": v } }), res);
 
             let ch_int = photocraft_doc::CameraFxChannelId::BloomIntensity;
             let (a_int, d_int) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_int, PostFxF32Spec {
@@ -2636,7 +2706,7 @@ fn paint_post_fx_vignette_section(
                 range: 0.0..=1.0,
                 suffix: "",
             });
-            push_post_fx_live_or_commit(cam, a_rnd, |pf, v| pf.vignette.roundness = v, |v| json!({ "cameraId": cid, "vignette": { "roundness": v } }), res);
+            push_post_fx_live_or_commit(cid, eff_pf, a_rnd, |pf, v| pf.vignette.roundness = v, |v| json!({ "cameraId": cid, "vignette": { "roundness": v } }), res);
 
             let a_fea = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.vignette.enabled, PostFxF32Spec {
                 salt: "vig-fea",
@@ -2646,7 +2716,7 @@ fn paint_post_fx_vignette_section(
                 range: 0.05..=1.0,
                 suffix: "",
             });
-            push_post_fx_live_or_commit(cam, a_fea, |pf, v| pf.vignette.feather = v, |v| json!({ "cameraId": cid, "vignette": { "feather": v } }), res);
+            push_post_fx_live_or_commit(cid, eff_pf, a_fea, |pf, v| pf.vignette.feather = v, |v| json!({ "cameraId": cid, "vignette": { "feather": v } }), res);
 
             let mut col = eff_pf.vignette.color_rgb;
             if ui.add_enabled_ui(eff_pf.vignette.enabled, |ui| post_fx_rgb_button(ui, "Color", &mut col)).inner {
@@ -2698,7 +2768,7 @@ fn paint_post_fx_grain_section(
                 range: MIN_POST_FX_GRAIN_SIZE..=MAX_POST_FX_GRAIN_SIZE,
                 suffix: "x",
             });
-            push_post_fx_live_or_commit(cam, a_sz, |pf, v| pf.film_grain.size = v, |v| json!({ "cameraId": cid, "filmGrain": { "size": v } }), res);
+            push_post_fx_live_or_commit(cid, eff_pf, a_sz, |pf, v| pf.film_grain.size = v, |v| json!({ "cameraId": cid, "filmGrain": { "size": v } }), res);
 
             ui.horizontal_wrapped(|ui| {
                 let mut colored = eff_pf.film_grain.colored;
@@ -2722,7 +2792,7 @@ fn paint_post_fx_grain_section(
             });
 
             let a_seed = post_fx_seed_field(ui, t, scope_id, cid, eff_pf.film_grain.enabled, cam.post_fx.film_grain.seed);
-            push_post_fx_live_or_commit(cam, a_seed, |pf, v| pf.film_grain.seed = v, |v| json!({ "cameraId": cid, "filmGrain": { "seed": v } }), res);
+            push_post_fx_live_or_commit(cid, eff_pf, a_seed, |pf, v| pf.film_grain.seed = v, |v| json!({ "cameraId": cid, "filmGrain": { "seed": v } }), res);
         });
 }
 
@@ -2768,7 +2838,7 @@ fn paint_post_fx_letterbox_section(
                 range: 0.0..=1.0,
                 suffix: "",
             });
-            push_post_fx_live_or_commit(cam, a_op, |pf, v| pf.letterbox.opacity = v, |v| json!({ "cameraId": cid, "letterbox": { "opacity": v } }), res);
+            push_post_fx_live_or_commit(cid, eff_pf, a_op, |pf, v| pf.letterbox.opacity = v, |v| json!({ "cameraId": cid, "letterbox": { "opacity": v } }), res);
 
             let mut col = eff_pf.letterbox.color_rgb;
             if ui.add_enabled_ui(eff_pf.letterbox.enabled, |ui| post_fx_rgb_button(ui, "Color", &mut col)).inner {
@@ -4281,5 +4351,92 @@ mod tests {
         // Unlinked channels clamp independently.
         let (x, y) = apply_handheld_xy_link(100.0, 50.0, -10.0, 3_000.0, false);
         assert!(x.abs() < 1e-4 && (y - 2_000.0).abs() < 1e-4, "got ({x}, {y})");
+    }
+
+    #[test]
+    fn post_fx_diamond_keys_resting_preview_and_handheld_preserves_static_xy() {
+        use photocraft_doc::motion::ScalarKey;
+        use photocraft_doc::CameraFxChannelId;
+
+        let mut cam = CameraTrack { id: photocraft_doc::CameraId(11), ..Default::default() };
+        cam.post_fx.enabled = true;
+        cam.post_fx.bloom.enabled = true;
+        cam.set_fx_key(CameraFxChannelId::BloomIntensity, ScalarKey { frame: 0, value: 0.2, ..ScalarKey::default() });
+        cam.set_fx_key(CameraFxChannelId::BloomIntensity, ScalarKey { frame: 10, value: 0.8, ..ScalarKey::default() });
+
+        let fx_ctx = FxUiCtx {
+            cur: 5,
+            auto_key: false,
+            fx_live: Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+                camera_id: cam.id.0,
+                frame: 5,
+                channel: CameraFxChannelId::BloomIntensity,
+                value: 2.25,
+                dragging: false,
+            }),
+        };
+        let mut res = CameraMenuResult::default();
+        apply_fx_diamond_and_action(
+            &cam,
+            fx_ctx,
+            CameraFxChannelId::BloomIntensity,
+            0.5,
+            DragAction::Idle,
+            true,
+            |pf, v| pf.bloom.intensity = v,
+            |v| json!({ "cameraId": cam.id.0, "bloom": { "intensity": v } }),
+            &mut res,
+        );
+        assert_eq!(res.actions.len(), 1);
+        assert_eq!(res.actions[0].0, "animation.camera.fx.setKey");
+        assert!((res.actions[0].1["value"].as_f64().unwrap() - 2.25).abs() < 1e-4);
+
+        // Editing Handheld freq while HandheldXAmp is keyed must not overwrite static x_amp/y_amp.
+        let mut hh_cam = CameraTrack { id: photocraft_doc::CameraId(12), ..Default::default() };
+        hh_cam.handheld.enabled = true;
+        hh_cam.handheld.x_amp = 10.0;
+        hh_cam.handheld.y_amp = 20.0;
+        hh_cam.handheld.freq = 2.0;
+        hh_cam.set_fx_key(CameraFxChannelId::HandheldXAmp, ScalarKey { frame: 0, value: 40.0, ..ScalarKey::default() });
+
+        let eval_hh = hh_cam.eval_handheld_at_f64(0.0);
+        let mut draft_static = hh_cam.handheld;
+        let act_freq = HandheldFieldActions {
+            x_amp: DragAction::Idle,
+            toggle_link: false,
+            y_amp: DragAction::Idle,
+            freq: DragAction::Committed(4.5),
+            rot: DragAction::Idle,
+            smooth: DragAction::Idle,
+            seed: DragAction::Idle,
+        };
+        let hh_ctx = FxUiCtx { cur: 0, auto_key: true, fx_live: None };
+        let mut hh_res = CameraMenuResult::default();
+        assert!(!apply_handheld_xy_actions(&hh_cam, hh_ctx, &eval_hh, &mut draft_static, act_freq.x_amp, act_freq.y_amp, false, &mut hh_res));
+        assert!(apply_handheld_field_commits(&mut draft_static, &act_freq));
+        assert!((draft_static.x_amp - 10.0).abs() < 1e-4, "static x_amp must be preserved");
+        assert!((draft_static.y_amp - 20.0).abs() < 1e-4, "static y_amp must be preserved");
+        assert!((draft_static.freq - 4.5).abs() < 1e-4);
+
+        // Link X/Y across keyed X (40) and static Y (20): editing X to 80 keys X=80 and updates static Y=40.
+        let mut link_static = hh_cam.handheld;
+        let mut link_res = CameraMenuResult::default();
+        let dirty = apply_handheld_xy_actions(
+            &hh_cam,
+            hh_ctx,
+            &eval_hh,
+            &mut link_static,
+            DragAction::Committed(80.0),
+            DragAction::Idle,
+            true,
+            &mut link_res,
+        );
+        assert!(dirty, "static Y must be marked dirty for setHandheld commit");
+        assert!((link_static.x_amp - 10.0).abs() < 1e-4, "static X must remain untouched while keyed");
+        assert!((link_static.y_amp - 40.0).abs() < 1e-4, "linked static Y must scale to 40.0");
+        assert_eq!(link_res.actions.len(), 1);
+        assert_eq!(link_res.actions[0].0, "animation.camera.fx.setKey");
+        assert_eq!(link_res.actions[0].1["channel"], "handheldXAmp");
+        assert!((link_res.actions[0].1["value"].as_f64().unwrap() - 80.0).abs() < 1e-4);
     }
 }

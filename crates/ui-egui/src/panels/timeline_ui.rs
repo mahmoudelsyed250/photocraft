@@ -2298,7 +2298,11 @@ pub(crate) fn trigger_camera_graph_frame_fit(app: &mut PhotocraftApp, ctx: &egui
             !app.ui.timeline.camera_graph.layer_graph.selected_keys.is_empty()
         }
         crate::panels::timeline_layer_graph::GraphTargetMode::Camera => {
-            app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty())
+            if app.ui.timeline.camera_graph.fx_graph.active_channel.is_some() {
+                !app.ui.timeline.camera_graph.fx_graph.selected_keys.is_empty()
+            } else {
+                app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty())
+            }
         }
     };
     app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::Auto);

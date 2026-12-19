@@ -139,8 +139,10 @@ impl Document {
             }
             cam.post_fx.hash_into(&mut h);
             cam.particles.hash_into(&mut h);
-            if cam.particles.is_active()
-                || (cam.post_fx.is_active() && cam.post_fx.film_grain.enabled && cam.post_fx.film_grain.animated)
+            cam.hash_fx_at(frame, &mut h);
+            let eff_post_fx = cam.eval_post_fx_at(frame);
+            if cam.has_active_particles_at(frame)
+                || (eff_post_fx.is_active() && eff_post_fx.film_grain.enabled && eff_post_fx.film_grain.animated)
             {
                 frame.hash(&mut h);
             }
@@ -1412,6 +1414,81 @@ mod tests {
 
         doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").particles.count = 240;
         assert_ne!(particles_f0, doc.content_stamp(0), "editing camera particles must invalidate content_stamp");
+    }
+
+    #[test]
+    fn content_stamp_tracks_extra_particle_layers_and_fx_tracks() {
+        use crate::motion::ScalarKey;
+        use crate::{CameraFxChannelId, CameraInterp, CameraParticles, ParticleLayerSlot};
+
+        let mut doc = animated();
+        doc.layers[0].video.as_mut().expect("video").exposure = vec![CelId(1); 6];
+        let mut tl = crate::Timeline::new(6, 24.0);
+        let mut cam = crate::CameraTrack::default();
+        cam.set_key(crate::CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, interp: CameraInterp::Hold, ..Default::default() });
+        cam.particles.enabled = false;
+        tl.camera = Some(cam);
+        doc.timeline = Some(tl);
+
+        let base_f0 = doc.content_stamp(0);
+        assert_eq!(base_f0, doc.content_stamp(1));
+
+        // L2 particles enabled/edited while L1 stays disabled must invalidate stamp.
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").extra_particle_layers.push(
+            CameraParticles { enabled: true, count: 100, opacity: 0.7, ..CameraParticles::default() },
+        );
+        let l2_f0 = doc.content_stamp(0);
+        assert_ne!(base_f0, l2_f0, "enabling L2 particles must invalidate content_stamp");
+        assert_ne!(l2_f0, doc.content_stamp(1), "active L2 particles must vary content_stamp per frame");
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").extra_particle_layers[0].count = 250;
+        assert_ne!(l2_f0, doc.content_stamp(0), "editing L2 particles must invalidate content_stamp");
+
+        // Clear extra layers and test BloomIntensity, HazeDensity, and ParticleWind(L1) FX curves.
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").extra_particle_layers.clear();
+        let no_fx_f0 = doc.content_stamp(0);
+        assert_eq!(no_fx_f0, doc.content_stamp(1));
+
+        {
+            let c = doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam");
+            c.post_fx.enabled = true;
+            c.post_fx.bloom.enabled = true;
+            c.set_fx_key(CameraFxChannelId::BloomIntensity, ScalarKey { frame: 0, value: 1.2, interp: CameraInterp::Hold, breakdown: false });
+        }
+        let bloom_f0 = doc.content_stamp(0);
+        assert_ne!(no_fx_f0, bloom_f0, "keying BloomIntensity must invalidate content_stamp");
+        assert_eq!(bloom_f0, doc.content_stamp(1), "held static non-animated BloomIntensity keeps equal stamps");
+
+        {
+            let c = doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam");
+            c.multiplane.enabled = true;
+            c.multiplane.haze.enabled = true;
+            c.set_fx_key(CameraFxChannelId::HazeDensity, ScalarKey { frame: 0, value: 0.4, interp: CameraInterp::Hold, breakdown: false });
+        }
+        let haze_f0 = doc.content_stamp(0);
+        assert_ne!(bloom_f0, haze_f0, "keying HazeDensity must invalidate content_stamp");
+        assert_eq!(haze_f0, doc.content_stamp(1), "held static non-animated HazeDensity keeps equal stamps");
+
+        doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam").set_fx_key(
+            CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1),
+            ScalarKey { frame: 0, value: 120.0, interp: CameraInterp::Hold, breakdown: false },
+        );
+        let wind_f0 = doc.content_stamp(0);
+        assert_ne!(haze_f0, wind_f0, "keying ParticleWind(L1) must invalidate content_stamp");
+
+        // Keyed GrainAmount enabling animated grain must differentiate held frames f2 != f3.
+        {
+            let c = doc.timeline.as_mut().expect("tl").camera.as_mut().expect("cam");
+            c.fx_tracks.clear();
+            c.multiplane.enabled = false;
+            c.post_fx = crate::CameraPostFx::default();
+            c.post_fx.enabled = true;
+            c.post_fx.film_grain.enabled = true;
+            c.post_fx.film_grain.animated = true;
+            c.post_fx.film_grain.amount = 0.0;
+            c.set_fx_key(CameraFxChannelId::GrainAmount, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false });
+            c.set_fx_key(CameraFxChannelId::GrainAmount, ScalarKey { frame: 2, value: 0.5, interp: CameraInterp::Hold, breakdown: false });
+        }
+        assert_ne!(doc.content_stamp(2), doc.content_stamp(3), "animated keyed GrainAmount must vary content_stamp across held frames");
     }
 
     #[test]

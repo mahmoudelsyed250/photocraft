@@ -2122,8 +2122,12 @@ impl CameraTrack {
         for layer in &mut self.extra_particle_layers {
             layer.sanitize();
         }
+        let layer_count = self.particle_layer_count();
         let mut clean_fx = BTreeMap::new();
         for (ch, mut track) in std::mem::take(&mut self.fx_tracks) {
+            if ch.particle_slot().is_some_and(|s| s.index() >= layer_count) {
+                continue;
+            }
             let (def, lo, hi) = ch.bounds();
             track.normalize(def, lo, hi);
             if !track.is_empty() && clean_fx.len() < MAX_CAMERA_FX_CHANNELS {
@@ -3201,5 +3205,29 @@ mod tests {
         assert!((decoded.eval_post_fx_at(5).vignette.intensity - CameraPostFx::default().vignette.intensity).abs() < 1e-4);
         assert!((decoded.eval_handheld_at_f64(5.0).x_amp - 12.0).abs() < 1e-4);
         assert!((decoded.eval_handheld_at_f64(5.0).y_amp - HandheldShake::default().y_amp).abs() < 1e-4);
+    }
+
+    #[test]
+    fn normalize_prunes_orphaned_particle_fx_channels() {
+        let mut track = CameraTrack::default();
+        track.extra_particle_layers.push(CameraParticles { enabled: true, seed: 2, ..CameraParticles::default() });
+        track.extra_particle_layers.push(CameraParticles { enabled: true, seed: 3, ..CameraParticles::default() });
+        track.extra_particle_layers.push(CameraParticles { enabled: true, seed: 4, ..CameraParticles::default() });
+        assert_eq!(track.particle_layer_count(), 4);
+
+        let key = |frame, value| ScalarKey { frame, value, ..ScalarKey::default() };
+        track.set_fx_key(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1), key(0, 10.0));
+        track.set_fx_key(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L3), key(0, 30.0));
+        track.set_fx_key(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L4), key(0, 40.0));
+        track.set_fx_key(CameraFxChannelId::BloomIntensity, key(0, 1.5));
+
+        // Shrink to 3 total layers (L1 + 2 extra layers: L2, L3).
+        track.extra_particle_layers.truncate(2);
+        track.normalize();
+        assert_eq!(track.particle_layer_count(), 3);
+        assert!(track.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L4)).is_none(), "L4 orphan FX track must be pruned");
+        assert!(track.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).is_some());
+        assert!(track.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L3)).is_some());
+        assert!(track.fx_track(CameraFxChannelId::BloomIntensity).is_some());
     }
 }

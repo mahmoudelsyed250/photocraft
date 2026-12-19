@@ -1353,6 +1353,29 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
     resolve_preview_texture_id(cache, req.ctx, req.value_check)
 }
 
+pub(crate) fn camera_has_composed_fx_live(
+    cam: &CameraTrack,
+    fx_live: Option<CameraFxLivePreview>,
+    frame: usize,
+) -> (bool, bool) {
+    if !cam.enabled {
+        return (false, false);
+    }
+    let Some(fx) = fx_live.filter(|p| p.camera_id == cam.id.0 && p.frame == frame) else {
+        return (cam.eval_post_fx_at(frame).is_active(), cam.has_active_particles_at(frame));
+    };
+    let mut temp = cam.clone();
+    let interp = temp
+        .fx_track(fx.channel)
+        .and_then(|t| t.key_at(frame as u32))
+        .map_or(photocraft_doc::CameraInterp::Linear, |k| k.interp);
+    temp.set_fx_key(
+        fx.channel,
+        photocraft_doc::motion::ScalarKey { frame: frame as u32, value: fx.value, interp, breakdown: false },
+    );
+    (temp.eval_post_fx_at(frame).is_active(), temp.has_active_particles_at(frame))
+}
+
 fn paint_live_camera_frame_preview(
     app: &mut PhotocraftApp,
     painter: &egui::Painter,
@@ -1370,6 +1393,7 @@ fn paint_live_camera_frame_preview(
         .is_some_and(|p| p.enable_multiplane || p.depth_pose.is_some());
     let pf_live = app.ui.timeline.post_fx_live_preview;
     let pt_live = app.ui.timeline.particles_live_preview;
+    let fx_live = app.ui.timeline.camera_fx_live_preview;
     let aperture = st_cam.aperture;
     let frame = st_cam.frame;
     let Some((cam_id, out_spec)) = app.session.documents().get(idx).and_then(|st| {
@@ -1383,11 +1407,12 @@ fn paint_live_camera_frame_preview(
             .or_else(|| has_preset_preview.then_some(&default_cam))?;
         let pf_live_active = pf_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.post_fx.is_active());
         let pt_live_active = pt_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.particles.is_active());
+        let (fx_post_active, fx_pt_active) = camera_has_composed_fx_live(cam, fx_live, frame);
         let needs_composed = preset_needs_composed
             || pf_live_active
             || pt_live_active
-            || (cam.enabled && cam.eval_post_fx_at(frame).is_active())
-            || (cam.enabled && cam.has_active_particles_at(frame))
+            || fx_post_active
+            || fx_pt_active
             || camera_needs_composed_preview(&st.doc, cam);
         if has_preset_preview && !needs_composed {
             return None;
@@ -1447,16 +1472,16 @@ pub(crate) fn finish_camera_view(
     }
     paint_live_camera_frame_preview(app, painter, ctx, rect, idx, &st_cam);
     let pf_live = app.ui.timeline.post_fx_live_preview;
+    let fx_live = app.ui.timeline.camera_fx_live_preview;
     let cam_meta = app.session.documents().get(idx).and_then(|st| {
         let cam = st.doc.cameras.as_ref().and_then(|r| r.camera(st_cam.camera_id)).or_else(|| active_camera_for_preview(&st.doc, st_cam.frame))?;
         let mut guides = cam.safe_guides;
         guides.matte_opacity = crate::panels::timeline_camera::effective_matte_opacity(ctx, cam);
-        let post_fx_active = cam.enabled
-            && pf_live
-                .as_ref()
-                .filter(|p| p.camera_id == cam.id.0)
-                .map_or_else(|| cam.eval_post_fx_at(st_cam.frame), |p| p.post_fx)
-                .is_active();
+        let post_fx_active = if let Some(p) = pf_live.as_ref().filter(|p| p.camera_id == cam.id.0) {
+            cam.enabled && p.post_fx.is_active()
+        } else {
+            camera_has_composed_fx_live(cam, fx_live, st_cam.frame).0
+        };
         Some((guides, cam.motion_blur, post_fx_active))
     });
     let preset_preview = app.ui.timeline.camera_preset_preview.is_some();
@@ -1707,11 +1732,12 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
         .particles_live_preview
         .as_ref()
         .is_some_and(|p| p.camera_id == inp.cam.id.0 && inp.cam.enabled && p.particles.is_active());
+    let (fx_post_active, fx_pt_active) = camera_has_composed_fx_live(inp.cam, app.ui.timeline.camera_fx_live_preview, inp.frame);
     if preset_needs_composed
         || pf_live_active
         || pt_live_active
-        || (inp.cam.enabled && inp.cam.eval_post_fx_at(inp.frame).is_active())
-        || (inp.cam.enabled && inp.cam.has_active_particles_at(inp.frame))
+        || fx_post_active
+        || fx_pt_active
         || camera_needs_composed_preview(inp.doc, inp.cam)
     {
         let out_spec = inp.cam.output_size(inp.doc.size);
@@ -1922,6 +1948,7 @@ fn apply_pip_header_actions(app: &mut PhotocraftApp, collect: PipHeaderCollect, 
         app.ui.timeline.multiplane_live_preview = None;
         app.ui.timeline.post_fx_live_preview = None;
         app.ui.timeline.particles_live_preview = None;
+        app.ui.timeline.camera_fx_live_preview = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.camera_pip_drag = None;
@@ -2410,5 +2437,38 @@ mod tests {
         }
         assert_eq!(gray.pixels[3], Color32::WHITE);
         assert_eq!(gray.pixels[7], Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn camera_fx_live_preview_enables_composed_preview_from_zero() {
+        use photocraft_doc::{CameraFxChannelId, ParticleLayerSlot};
+
+        let mut cam = CameraTrack { id: photocraft_doc::CameraId(7), enabled: true, ..Default::default() };
+        cam.post_fx.enabled = true;
+        cam.post_fx.bloom.enabled = true;
+        cam.post_fx.bloom.intensity = 0.0;
+        let bloom_prev = CameraFxLivePreview {
+            camera_id: cam.id.0,
+            frame: 0,
+            channel: CameraFxChannelId::BloomIntensity,
+            value: 1.5,
+            dragging: true,
+        };
+        assert!(camera_has_composed_fx_live(&cam, Some(bloom_prev), 0).0, "BloomIntensity live preview must enable composed Post-FX");
+
+        let mut pt_cam = CameraTrack { id: photocraft_doc::CameraId(8), enabled: true, ..Default::default() };
+        pt_cam.particles.enabled = true;
+        pt_cam.particles.count = 0;
+        pt_cam.particles.opacity = 0.8;
+        assert!(!camera_has_composed_fx_live(&pt_cam, None, 0).1, "count=0 particles must start inactive");
+        let pt_prev = CameraFxLivePreview {
+            camera_id: pt_cam.id.0,
+            frame: 0,
+            channel: CameraFxChannelId::ParticleCount(ParticleLayerSlot::L1),
+            value: 200.0,
+            dragging: true,
+        };
+        assert!(camera_has_composed_fx_live(&pt_cam, Some(pt_prev), 0).1, "ParticleCount live preview from 0 to 200 must enable composed particles");
+        assert!(!camera_has_composed_fx_live(&pt_cam, Some(pt_prev), 2).1, "mismatched frame must ignore live FX preview");
     }
 }

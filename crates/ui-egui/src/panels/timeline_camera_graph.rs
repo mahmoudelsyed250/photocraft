@@ -1336,6 +1336,100 @@ fn compute_auto_tangent_fx(keys: &[ScalarKey], seg_idx: usize) -> CameraInterp {
     compute_auto_tangent_points(&pts, seg_idx, GraphChannel::X)
 }
 
+fn paint_fx_toolbar_key_fields(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    ch: CameraFxChannelId,
+    max_f: u32,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    let first_sel = graph.fx_graph.selected_keys.iter().next().copied();
+    let Some(k) = first_sel.and_then(|f| cam.fx_track(ch).and_then(|tr| tr.key_at(f))).copied() else {
+        return;
+    };
+    let f_draft_id = egui::Id::unique(("cg-fx-frame-draft", cam.id.0, ch.id()));
+    let v_draft_id = egui::Id::unique(("cg-fx-val-draft", cam.id.0, ch.id()));
+    let mut f_1based = ui.ctx().data(|d| d.get_temp::<u32>(f_draft_id)).unwrap_or(k.frame + 1);
+    let mut v_edit = ui.ctx().data(|d| d.get_temp::<f32>(v_draft_id)).unwrap_or(k.value);
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    ui.label(RichText::new("F").size(9.5).color(t.text_dim));
+    let fr = ui
+        .add_enabled_ui(!cam.locked, |ui| {
+            ui.add_sized(
+                vec2(46.0, 20.0),
+                egui::DragValue::new(&mut f_1based).speed(0.25).range(1..=(max_f + 1)),
+            )
+        })
+        .inner;
+    if fr.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(f_draft_id, f_1based));
+    }
+    let f_commit = (fr.drag_stopped() || (fr.lost_focus() && !esc_pressed)) && f_1based.saturating_sub(1) != k.frame;
+    if f_commit && !cam.locked {
+        let nf = f_1based.saturating_sub(1).min(max_f);
+        res.stop = true;
+        res.actions.push((
+            "animation.camera.fx.editKeys",
+            json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": [{ "origFrame": k.frame, "newFrame": nf }] }),
+        ));
+        graph.fx_graph.selected_keys.remove(&k.frame);
+        graph.fx_graph.selected_keys.insert(nf);
+        if graph.fx_graph.key_anchor == Some(k.frame) {
+            graph.fx_graph.key_anchor = Some(nf);
+        }
+        ui.ctx().data_mut(|d| d.remove::<u32>(f_draft_id));
+    } else if (!fr.has_focus() && !fr.dragged()) || (esc_pressed && (fr.has_focus() || fr.lost_focus())) {
+        ui.ctx().data_mut(|d| d.remove::<u32>(f_draft_id));
+    }
+
+    let (_, lo, hi) = ch.bounds();
+    ui.label(RichText::new("V").size(9.5).color(t.text_dim));
+    let vr = ui
+        .add_enabled_ui(!cam.locked, |ui| {
+            ui.add_sized(
+                vec2(72.0, 20.0),
+                egui::DragValue::new(&mut v_edit).speed(((hi - lo) * 0.005).max(0.01)).range(lo..=hi),
+            )
+        })
+        .inner;
+    if vr.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(v_draft_id, v_edit));
+    }
+    let v_commit = (vr.drag_stopped() || (vr.lost_focus() && !esc_pressed)) && (v_edit - k.value).abs() > 1e-4;
+    if v_commit && !cam.locked {
+        res.stop = true;
+        res.actions.push((
+            "animation.camera.fx.editKeys",
+            json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": [{ "origFrame": k.frame, "value": v_edit.clamp(lo, hi) }] }),
+        ));
+        ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
+    } else if (!vr.has_focus() && !vr.dragged()) || (esc_pressed && (vr.has_focus() || vr.lost_focus())) {
+        ui.ctx().data_mut(|d| d.remove::<f32>(v_draft_id));
+    }
+
+    let bkd_clicked = ui.add_enabled_ui(!cam.locked, |ui| ui.selectable_label(k.breakdown, "Bkd")).inner.clicked();
+    if bkd_clicked && !cam.locked {
+        let next_bkd = !k.breakdown;
+        let edits: Vec<Value> = graph
+            .fx_graph
+            .selected_keys
+            .iter()
+            .filter(|&&f| cam.fx_track(ch).is_some_and(|tr| tr.key_at(f).is_some()))
+            .map(|&f| json!({ "origFrame": f, "breakdown": next_bkd }))
+            .collect();
+        if !edits.is_empty() {
+            res.stop = true;
+            res.actions.push((
+                "animation.camera.fx.editKeys",
+                json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": edits }),
+            ));
+        }
+    }
+}
+
 fn paint_fx_toolbar_primary_row(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1348,35 +1442,7 @@ fn paint_fx_toolbar_primary_row(
     };
     ui.label(RichText::new(ch.label()).size(10.0).strong().color(fx_channel_color(ch)));
     let max_f = params.tl.duration.saturating_sub(1) as u32;
-    let first_sel = graph.fx_graph.selected_keys.iter().next().copied();
-    let sel_key = first_sel.and_then(|f| cam.fx_track(ch).and_then(|tr| tr.key_at(f))).copied();
-    if let Some(k) = sel_key {
-        let mut f_val = k.frame;
-        ui.label(RichText::new("F").size(9.5).color(t.text_dim));
-        let fr = ui.add(egui::DragValue::new(&mut f_val).speed(0.2).range(0..=max_f));
-        if fr.lost_focus() && f_val != k.frame && !cam.locked {
-            res.actions.push((
-                "animation.camera.fx.editKeys",
-                json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": [{ "origFrame": k.frame, "newFrame": f_val }] }),
-            ));
-        }
-        let (_, lo, hi) = ch.bounds();
-        let mut v_val = k.value;
-        ui.label(RichText::new("V").size(9.5).color(t.text_dim));
-        let vr = ui.add(egui::DragValue::new(&mut v_val).speed(((hi - lo) * 0.005).max(0.01)).range(lo..=hi));
-        if (vr.drag_stopped() || vr.lost_focus()) && (v_val - k.value).abs() > 1e-4 && !cam.locked {
-            res.actions.push((
-                "animation.camera.fx.editKeys",
-                json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": [{ "origFrame": k.frame, "value": v_val }] }),
-            ));
-        }
-        if ui.selectable_label(k.breakdown, "Bkd").clicked() && !cam.locked {
-            res.actions.push((
-                "animation.camera.fx.editKeys",
-                json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": [{ "origFrame": k.frame, "breakdown": !k.breakdown }] }),
-            ));
-        }
-    }
+    paint_fx_toolbar_key_fields(ui, t, cam, ch, max_f, graph, res);
     if ui.small_button("Fit All").clicked() {
         graph.pending_fit = Some(GraphFitRequest::All);
     }
@@ -1414,11 +1480,7 @@ fn push_fx_tangent_edits(
             3 => CameraInterp::Hold,
             _ => CameraInterp::EaseInOut,
         };
-        let interp_val = match interp {
-            CameraInterp::Bezier { cp1, cp2 } => json!({ "bezier": { "cp1": cp1, "cp2": cp2 } }),
-            other => json!(interp_key_str(other)),
-        };
-        edits.push(json!({ "origFrame": f, "interp": interp_val }));
+        edits.push(json!({ "origFrame": f, "interp": interp_json_val(interp) }));
     }
     if !edits.is_empty() {
         res.actions.push(("animation.camera.fx.editKeys", json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": edits })));
@@ -1491,7 +1553,7 @@ fn collect_fx_bezier_handles(
         } else {
             (a.frame as usize..=b.frame as usize).contains(&cur)
         };
-        if !show && !graph.fx_graph.bezier_drag.is_some_and(|d| d.key_frame == a.frame) {
+        if !show && !graph.fx_graph.bezier_drag.is_some_and(|d| d.key_frame == a.frame || d.paired_key_frame == Some(a.frame)) {
             continue;
         }
         let interp = fx_effective_interp(cam.id.0, a, ch, graph.fx_graph.bezier_drag);
@@ -1499,7 +1561,10 @@ fn collect_fx_bezier_handles(
         let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
         let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
         let y0 = scale.y_of(a.value);
-        let y1 = scale.y_of(b.value);
+        let mut y1 = scale.y_of(b.value);
+        if (y1 - y0).abs() < 2.0 {
+            y1 = y0 - 24.0;
+        }
         let p0 = pos2(x0, y0);
         let p1 = pos2(x1, y1);
         let h1 = pos2(x0 + (x1 - x0) * cp1[0], y0 + (y1 - y0) * cp1[1]);
@@ -1518,21 +1583,229 @@ fn paint_fx_grid(
     ch: CameraFxChannelId,
     content_x0: f32,
     p: f32,
+    fps: f32,
     len: usize,
     cur: usize,
 ) {
-    painter.rect_filled(plot_rect, CornerRadius::ZERO, t.field);
+    painter.rect_filled(plot_rect, CornerRadius::ZERO, t.chrome);
+    let grid_stroke = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
     for i in 0..=4 {
         let u = i as f32 / 4.0;
         let y = plot_rect.top() + GRAPH_PAD_Y + u * (plot_rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
         let val = scale.max_v + (scale.min_v - scale.max_v) * u;
-        painter.line_segment([pos2(plot_rect.left(), y), pos2(plot_rect.right(), y)], Stroke::new(1.0, t.card_border.gamma_multiply(0.45)));
+        painter.line_segment([pos2(plot_rect.left(), y), pos2(plot_rect.right(), y)], grid_stroke);
         painter.text(pos2(plot_rect.left() + 4.0, y - 2.0), Align2::LEFT_BOTTOM, format!("{val:.2}{}", ch.unit()), FontId::monospace(9.0), t.text_dim);
     }
+    timeline_ruler::paint_adaptive_grid(painter, t, plot_rect, content_x0, p, fps, 0..=len.saturating_sub(1));
     let play_x = content_x0 + (cur.min(len.saturating_sub(1)) as f32 + 0.5) * p;
     if (plot_rect.left() - 2.0..=plot_rect.right() + 2.0).contains(&play_x) {
-        painter.line_segment([pos2(play_x, plot_rect.top()), pos2(play_x, plot_rect.bottom())], Stroke::new(1.2, PLAYHEAD_YELLOW));
+        painter.line_segment([pos2(play_x, plot_rect.top()), pos2(play_x, plot_rect.bottom())], Stroke::new(1.6, PLAYHEAD_YELLOW));
     }
+}
+
+fn find_hit_fx_key(
+    pos: Pos2,
+    cam: &CameraTrack,
+    active_ch: CameraFxChannelId,
+    plot_rect: Rect,
+    content_x0: f32,
+    p: f32,
+    graph: &CameraGraphState,
+) -> Option<(u32, CameraFxChannelId, ChannelScale)> {
+    let iter = std::iter::once(active_ch)
+        .chain(graph.fx_graph.visible_channels.iter().copied().filter(|&c| c != active_ch));
+    for ch in iter {
+        let Some(tr) = cam.fx_track(ch) else { continue };
+        let sc = fx_scale_for_channel(cam, ch, graph, plot_rect);
+        if let Some(k) = tr.keys.iter().find(|k| {
+            let center = pos2(content_x0 + (k.frame as f32 + 0.5) * p, sc.y_of(k.value));
+            pos.distance(center) <= KEY_HIT_PX
+        }) {
+            return Some((k.frame, ch, sc));
+        }
+    }
+    None
+}
+
+fn fx_paired_segment_endpoints(
+    pf: u32,
+    handles: &[BezierHandleVisual],
+    keys: &[ScalarKey],
+    scale: ChannelScale,
+    content_x0: f32,
+    p: f32,
+) -> Option<(Pos2, Pos2)> {
+    if let Some(phv) = handles.iter().find(|h| h.key_frame == pf) {
+        return Some((phv.p0, phv.p1));
+    }
+    let idx = keys.iter().position(|k| k.frame == pf)?;
+    let a = keys.get(idx)?;
+    let b = keys.get(idx + 1)?;
+    let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
+    let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
+    let y0 = scale.y_of(a.value);
+    let mut y1 = scale.y_of(b.value);
+    if (y1 - y0).abs() < 2.0 {
+        y1 = y0 - 24.0;
+    }
+    Some((pos2(x0, y0), pos2(x1, y1)))
+}
+
+fn update_fx_bezier_drag(
+    pos: Pos2,
+    handles: &[BezierHandleVisual],
+    keys: &[ScalarKey],
+    scale: ChannelScale,
+    content_x0: f32,
+    p: f32,
+    graph: &mut CameraGraphState,
+) {
+    let Some(mut bd) = graph.fx_graph.bezier_drag else { return };
+    let Some(hv) = handles.iter().find(|h| h.key_frame == bd.key_frame) else { return };
+    let dx = (hv.p1.x - hv.p0.x).max(1.0);
+    let dy = if (hv.p1.y - hv.p0.y).abs() < 2.0 { -24.0 } else { hv.p1.y - hv.p0.y };
+    let mut nx = ((pos.x - hv.p0.x) / dx).clamp(0.0, 1.0);
+    if !graph.weighted_tangents {
+        nx = if bd.handle_idx == 1 { 0.33 } else { 0.67 };
+    }
+    let ny = ((pos.y - hv.p0.y) / dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
+    if bd.handle_idx == 1 {
+        bd.cp1 = [nx, ny];
+    } else {
+        bd.cp2 = [nx, ny];
+    }
+    if graph.unified_tangents
+        && let Some(pf) = bd.paired_key_frame
+        && let Some((pp0, pp1)) = fx_paired_segment_endpoints(pf, handles, keys, scale, content_x0, p)
+    {
+        let p_dx = (pp1.x - pp0.x).max(1.0);
+        let p_dy = if (pp1.y - pp0.y).abs() < 2.0 { -24.0 } else { pp1.y - pp0.y };
+        if bd.handle_idx == 1 {
+            let hx = hv.p0.x + dx * bd.cp1[0];
+            let hy = hv.p0.y + dy * bd.cp1[1];
+            let vx = (hx - hv.p0.x).max(1.0);
+            let slope = (hy - hv.p0.y) / vx;
+            let opp_y = hv.p0.y - slope * ((1.0 - bd.paired_cp2[0]) * p_dx);
+            bd.paired_cp2[1] = ((opp_y - pp0.y) / p_dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
+        } else {
+            let hx = hv.p0.x + dx * bd.cp2[0];
+            let hy = hv.p0.y + dy * bd.cp2[1];
+            let vx = (hv.p1.x - hx).max(1.0);
+            let slope = (hv.p1.y - hy) / vx;
+            let opp_y = hv.p1.y + slope * (bd.paired_cp1[0] * p_dx);
+            bd.paired_cp1[1] = ((opp_y - pp0.y) / p_dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
+        }
+    }
+    graph.fx_graph.bezier_drag = Some(bd);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_fx_key_drag(
+    ui: &egui::Ui,
+    pos: Pos2,
+    shift: bool,
+    cam: &CameraTrack,
+    plot_rect: Rect,
+    p: f32,
+    len: usize,
+    cur: usize,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    let Some(mut kd) = graph.fx_graph.key_drag.take() else { return };
+    let delta = pos - kd.start_pos;
+    if delta.length() > 1.5 {
+        kd.moved = true;
+    }
+    if !shift {
+        kd.axis_lock = KeyDragAxisLock::Free;
+    } else if kd.axis_lock == KeyDragAxisLock::Free && delta.length() > 3.0 {
+        kd.axis_lock = if delta.x.abs() >= delta.y.abs() { KeyDragAxisLock::Horizontal } else { KeyDragAxisLock::Vertical };
+    }
+    let scale = ChannelScale { min_v: kd.locked_scale.0, max_v: kd.locked_scale.1, rect: plot_rect };
+    let usable_h = (plot_rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
+    kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical { 0 } else { (delta.x / p.max(1.0)).round() as i32 };
+    kd.value_delta = if kd.axis_lock == KeyDragAxisLock::Horizontal { 0.0 } else { -(delta.y / usable_h) * (scale.max_v - scale.min_v) };
+    let ch = kd.channel;
+    let (def, lo, hi) = ch.bounds();
+    let max_f = len.saturating_sub(1) as i64;
+    let target_f = (i64::from(kd.grab_frame) + i64::from(kd.frame_delta)).clamp(0, max_f) as usize;
+    let show_f = target_f + 1;
+    let show_v = (kd.start_val + kd.value_delta).clamp(lo, hi);
+    let badge = format!("F{show_f} | {}: {show_v:.2}{}", ch.label(), ch.unit());
+    ui.painter().text(pos2(pos.x + 12.0, pos.y - 12.0), Align2::LEFT_BOTTOM, badge, FontId::monospace(10.0), PLAYHEAD_YELLOW);
+    graph.fx_graph.key_drag = Some(kd);
+    let pkeys = fx_preview_keys(cam, ch, graph.fx_graph.key_drag.as_ref(), len);
+    let eval_at_cur = photocraft_doc::motion::ScalarTrack { keys: pkeys }.eval_at_f64(cur as f64, def, lo, hi);
+    res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+        camera_id: cam.id.0,
+        frame: cur,
+        channel: ch,
+        value: eval_at_cur,
+        dragging: true,
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_fx_playhead_scrub(
+    ui: &egui::Ui,
+    pos_x: f32,
+    plot_rect: Rect,
+    p: f32,
+    len: usize,
+    cur: usize,
+    scroll: &mut GraphRulerScroll<'_>,
+    res: &mut CameraMenuResult,
+) {
+    let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
+    let dt = ui.input(|i| i.unstable_dt);
+    let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+        pointer_x: pos_x,
+        vis_left: plot_rect.left(),
+        vis_right: plot_rect.right(),
+        scroll_x: cur_sx,
+        max_scroll_x: scroll.max_sx,
+        pitch: p,
+        duration: len,
+        dt,
+    });
+    res.stop = true;
+    if let Some(new_sx) = edge_sx {
+        *scroll.scroll_x = new_sx;
+        *scroll.zoom_scroll_changed = true;
+        ui.ctx().request_repaint();
+    }
+    if target != cur {
+        res.scrubbed_frame = Some(target);
+        res.scrub_is_drag = true;
+        res.actions.push(("timeline.setFrame", json!({ "frame": target })));
+    }
+}
+
+fn handle_fx_delete_key(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    cam: &CameraTrack,
+    active_ch: CameraFxChannelId,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    let text_focus = crate::shortcut_dispatch::Focus::of(ui.ctx()) == crate::shortcut_dispatch::Focus::Text;
+    if text_focus || cam.locked || !(resp.hovered() || resp.has_focus()) || graph.fx_graph.selected_keys.is_empty() {
+        return;
+    }
+    if !ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+        return;
+    }
+    let frames: Vec<u32> = graph.fx_graph.selected_keys.iter().copied().collect();
+    graph.fx_graph.selected_keys.clear();
+    graph.fx_graph.key_anchor = None;
+    res.stop = true;
+    res.set_camera_fx_preview = Some(None);
+    res.actions.push((
+        "animation.camera.fx.deleteKeys",
+        json!({ "cameraId": cam.id.0, "channel": active_ch.id(), "frames": frames }),
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1540,18 +1813,20 @@ fn paint_and_interact_fx_graph_plot(
     ui: &mut egui::Ui,
     t: &Tokens,
     plot_rect: Rect,
-    params: &CameraGraphParams<'_>,
+    params: &mut CameraGraphParams<'_>,
     content_x0: f32,
     p: f32,
+    render_max_sx: f32,
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
     let (Some(cam), Some(active_ch)) = (params.cam, graph.fx_graph.active_channel) else { return };
     let len = params.tl.duration.max(1);
     let cur = params.tl.current.min(len - 1);
+    let fps = params.tl.fps;
     let active_scale = fx_scale_for_channel(cam, active_ch, graph, plot_rect);
     let painter = ui.painter().with_clip_rect(plot_rect);
-    paint_fx_grid(&painter, t, plot_rect, active_scale, active_ch, content_x0, p, len, cur);
+    paint_fx_grid(&painter, t, plot_rect, active_scale, active_ch, content_x0, p, fps, len, cur);
     let mut pts_scratch = std::mem::take(&mut graph.curve_pts_scratch);
     for &ch in &graph.fx_graph.visible_channels {
         if ch != active_ch && cam.fx_track(ch).is_some() {
@@ -1564,18 +1839,34 @@ fn paint_and_interact_fx_graph_plot(
     let handles = collect_fx_bezier_handles(cam, active_ch, active_scale, content_x0, p, cur, graph);
     paint_bezier_handles(&painter, t, fx_channel_color(active_ch), &handles);
 
+    if (graph.fx_graph.has_active_drag() || graph.playhead_drag) && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        graph.fx_graph.cancel_drag();
+        graph.playhead_drag = false;
+        res.set_camera_fx_preview = Some(None);
+        return;
+    }
+
     let resp = ui.interact(plot_rect, egui::Id::unique("cg-fx-plot"), Sense::click_and_drag());
+    let ph_x = content_x0 + (cur as f32 + 0.5) * p;
+    if graph.playhead_drag || (!graph.fx_graph.has_active_drag() && resp.hover_pos().is_some_and(|hp| (hp.x - ph_x).abs() <= PLAYHEAD_HIT_PX)) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
     let pointer = resp.interact_pointer_pos();
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = pointer
     {
-        handle_fx_drag_start(pos, cam, active_ch, active_scale, content_x0, p, cur, &handles, graph);
+        handle_fx_drag_start(pos, cam, active_ch, plot_rect, content_x0, p, cur, &handles, graph);
     }
     if resp.dragged_by(egui::PointerButton::Primary)
         && let Some(pos) = pointer
     {
         let shift = ui.input(|i| i.modifiers.shift);
-        handle_fx_drag_update(pos, shift, cam, active_ch, plot_rect, content_x0, p, len, &handles, graph, res);
+        let mut scroll = GraphRulerScroll {
+            scroll_x: params.scroll_x,
+            max_sx: render_max_sx,
+            zoom_scroll_changed: params.zoom_scroll_changed,
+        };
+        handle_fx_drag_update(ui, pos, shift, cam, active_ch, active_scale, plot_rect, content_x0, p, len, cur, &handles, &mut scroll, graph, res);
     }
     if let Some((a, b)) = graph.fx_graph.box_select {
         let br = Rect::from_two_pos(a, b);
@@ -1588,33 +1879,18 @@ fn paint_and_interact_fx_graph_plot(
     if resp.clicked()
         && let Some(pos) = pointer
     {
-        handle_fx_click(pos, cam, active_ch, active_scale, content_x0, p, ui.input(|i| i.modifiers.shift), graph);
+        handle_fx_click(pos, cam, active_ch, plot_rect, content_x0, p, ui.input(|i| i.modifiers.shift), graph);
     }
-    if (resp.hovered() || resp.has_focus())
-        && !cam.locked
-        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-    {
-        for &f in &graph.fx_graph.selected_keys {
-            res.actions.push(("animation.camera.fx.deleteKey", json!({ "cameraId": cam.id.0, "frame": f, "channel": active_ch.id() })));
-        }
-    }
+    handle_fx_delete_key(ui, &resp, cam, active_ch, graph, res);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_fx_drag_start(
+fn try_start_fx_bezier_drag(
     pos: Pos2,
     cam: &CameraTrack,
     ch: CameraFxChannelId,
-    scale: ChannelScale,
-    content_x0: f32,
-    p: f32,
-    cur: usize,
     handles: &[BezierHandleVisual],
     graph: &mut CameraGraphState,
-) {
-    if cam.locked {
-        return;
-    }
+) -> bool {
     for hv in handles {
         let hit = if pos.distance(hv.h1) <= HANDLE_HIT_PX {
             Some(1u8)
@@ -1623,59 +1899,79 @@ fn handle_fx_drag_start(
         } else {
             None
         };
-        if let Some(handle_idx) = hit {
-            let (paired_key_frame, paired_cp1, paired_cp2) = cam
-                .fx_track(ch)
-                .and_then(|tr| {
-                    let pair_idx = if handle_idx == 1 { hv.seg_idx.checked_sub(1) } else { Some(hv.seg_idx + 1) }?;
-                    let pk = tr.keys.get(pair_idx)?;
-                    if pair_idx + 1 >= tr.keys.len() {
-                        return None;
-                    }
-                    let (p1, p2) = canonical_bezier_cps(pk.interp)?;
-                    Some((Some(pk.frame), p1, p2))
-                })
-                .unwrap_or((None, [0.33, 0.33], [0.67, 0.67]));
-            graph.fx_graph.bezier_drag = Some(FxBezierHandleDrag {
+        let Some(handle_idx) = hit else { continue };
+        let (paired_key_frame, paired_cp1, paired_cp2) = cam
+            .fx_track(ch)
+            .and_then(|tr| {
+                let pair_idx = if handle_idx == 1 { hv.seg_idx.checked_sub(1) } else { Some(hv.seg_idx + 1) }?;
+                let pk = tr.keys.get(pair_idx)?;
+                if pair_idx + 1 >= tr.keys.len() {
+                    return None;
+                }
+                let (p1, p2) = canonical_bezier_cps(pk.interp)?;
+                Some((Some(pk.frame), p1, p2))
+            })
+            .unwrap_or((None, [0.33, 0.33], [0.67, 0.67]));
+        graph.fx_graph.bezier_drag = Some(FxBezierHandleDrag {
+            cam_id: cam.id.0,
+            key_frame: hv.key_frame,
+            channel: ch,
+            handle_idx,
+            cp1: hv.cp1,
+            cp2: hv.cp2,
+            paired_key_frame,
+            paired_cp1,
+            paired_cp2,
+        });
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_fx_drag_start(
+    pos: Pos2,
+    cam: &CameraTrack,
+    ch: CameraFxChannelId,
+    plot_rect: Rect,
+    content_x0: f32,
+    p: f32,
+    cur: usize,
+    handles: &[BezierHandleVisual],
+    graph: &mut CameraGraphState,
+) {
+    if !cam.locked {
+        if try_start_fx_bezier_drag(pos, cam, ch, handles, graph) {
+            return;
+        }
+        if let Some((kf, hit_ch, hit_scale)) = find_hit_fx_key(pos, cam, ch, plot_rect, content_x0, p, graph)
+            && let Some(k) = cam.fx_track(hit_ch).and_then(|tr| tr.key_at(kf))
+        {
+            if hit_ch != ch {
+                graph.fx_graph.active_channel = Some(hit_ch);
+                graph.fx_graph.selected_keys.clear();
+            }
+            if !graph.fx_graph.selected_keys.contains(&kf) {
+                graph.fx_graph.selected_keys.clear();
+                graph.fx_graph.selected_keys.insert(kf);
+                graph.fx_graph.key_anchor = Some(kf);
+            }
+            let frames: Vec<u32> = graph.fx_graph.selected_keys.iter().copied().collect();
+            graph.fx_graph.key_drag = Some(FxGraphKeyDrag {
                 cam_id: cam.id.0,
-                key_frame: hv.key_frame,
-                channel: ch,
-                handle_idx,
-                cp1: hv.cp1,
-                cp2: hv.cp2,
-                paired_key_frame,
-                paired_cp1,
-                paired_cp2,
+                channel: hit_ch,
+                grab_frame: kf,
+                frames,
+                start_pos: pos,
+                start_val: k.value,
+                locked_scale: (hit_scale.min_v, hit_scale.max_v),
+                frame_delta: 0,
+                value_delta: 0.0,
+                axis_lock: KeyDragAxisLock::Free,
+                moved: false,
             });
             return;
         }
-    }
-    if let Some(tr) = cam.fx_track(ch)
-        && let Some(k) = tr.keys.iter().find(|k| {
-            let center = pos2(content_x0 + (k.frame as f32 + 0.5) * p, scale.y_of(k.value));
-            pos.distance(center) <= KEY_HIT_PX
-        })
-    {
-        if !graph.fx_graph.selected_keys.contains(&k.frame) {
-            graph.fx_graph.selected_keys.clear();
-            graph.fx_graph.selected_keys.insert(k.frame);
-            graph.fx_graph.key_anchor = Some(k.frame);
-        }
-        let frames: Vec<u32> = graph.fx_graph.selected_keys.iter().copied().collect();
-        graph.fx_graph.key_drag = Some(FxGraphKeyDrag {
-            cam_id: cam.id.0,
-            channel: ch,
-            grab_frame: k.frame,
-            frames,
-            start_pos: pos,
-            start_val: k.value,
-            locked_scale: (scale.min_v, scale.max_v),
-            frame_delta: 0,
-            value_delta: 0.0,
-            axis_lock: KeyDragAxisLock::Free,
-            moved: false,
-        });
-        return;
     }
     let play_x = content_x0 + (cur as f32 + 0.5) * p;
     if (pos.x - play_x).abs() <= PLAYHEAD_HIT_PX {
@@ -1687,79 +1983,33 @@ fn handle_fx_drag_start(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_fx_drag_update(
+    ui: &egui::Ui,
     pos: Pos2,
     shift: bool,
     cam: &CameraTrack,
     ch: CameraFxChannelId,
+    scale: ChannelScale,
     plot_rect: Rect,
     content_x0: f32,
     p: f32,
     len: usize,
+    cur: usize,
     handles: &[BezierHandleVisual],
+    scroll: &mut GraphRulerScroll<'_>,
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
-    if let Some(bd) = &mut graph.fx_graph.bezier_drag
-        && let Some(hv) = handles.iter().find(|h| h.key_frame == bd.key_frame)
-    {
-        let span_x = (hv.p1.x - hv.p0.x).max(1.0);
-        let span_y = hv.p1.y - hv.p0.y;
-        let mut nx = ((pos.x - hv.p0.x) / span_x).clamp(0.0, 1.0);
-        let ny = if span_y.abs() > 1e-3 { ((pos.y - hv.p0.y) / span_y).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y) } else { 0.5 };
-        if !graph.weighted_tangents {
-            nx = if bd.handle_idx == 1 { 0.33 } else { 0.67 };
-        }
-        if bd.handle_idx == 1 {
-            bd.cp1 = [nx, ny];
-        } else {
-            bd.cp2 = [nx, ny];
-        }
-        if graph.unified_tangents
-            && bd.paired_key_frame.is_some()
-        {
-            if bd.handle_idx == 1 {
-                let slope = ny / nx.max(0.05);
-                let px = if graph.weighted_tangents { (1.0 - nx).clamp(0.05, 1.0) } else { 0.67 };
-                bd.paired_cp2 = [px, (1.0 - slope * (1.0 - px)).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y)];
-            } else {
-                let slope = (1.0 - ny) / (1.0 - nx).max(0.05);
-                let px = if graph.weighted_tangents { (1.0 - nx).clamp(0.0, 0.95) } else { 0.33 };
-                bd.paired_cp1 = [px, (slope * px).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y)];
-            }
-        }
+    if graph.fx_graph.bezier_drag.is_some() {
+        let keys = cam.fx_track(ch).map(|tr| tr.keys.as_slice()).unwrap_or(&[]);
+        update_fx_bezier_drag(pos, handles, keys, scale, content_x0, p, graph);
         return;
     }
-    if let Some(kd) = &mut graph.fx_graph.key_drag {
-        let delta = pos - kd.start_pos;
-        if delta.length() > 1.5 {
-            kd.moved = true;
-        }
-        if shift && kd.axis_lock == KeyDragAxisLock::Free && delta.length() > 3.0 {
-            kd.axis_lock = if delta.x.abs() >= delta.y.abs() { KeyDragAxisLock::Horizontal } else { KeyDragAxisLock::Vertical };
-        }
-        let scale = ChannelScale { min_v: kd.locked_scale.0, max_v: kd.locked_scale.1, rect: plot_rect };
-        let usable_h = (plot_rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
-        let df = if kd.axis_lock == KeyDragAxisLock::Vertical { 0 } else { (delta.x / p.max(1.0)).round() as i32 };
-        let dv = if kd.axis_lock == KeyDragAxisLock::Horizontal { 0.0 } else { -(delta.y / usable_h) * (scale.max_v - scale.min_v) };
-        kd.frame_delta = df;
-        kd.value_delta = dv;
-        let (_, lo, hi) = ch.bounds();
-        let preview_val = (kd.start_val + dv).clamp(lo, hi);
-        let target_f = (kd.grab_frame as i64 + i64::from(df)).clamp(0, len.saturating_sub(1) as i64) as usize;
-        res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
-            camera_id: cam.id.0,
-            frame: target_f,
-            channel: ch,
-            value: preview_val,
-            dragging: true,
-        }));
+    if graph.fx_graph.key_drag.is_some() {
+        update_fx_key_drag(ui, pos, shift, cam, plot_rect, p, len, cur, graph, res);
         return;
     }
     if graph.playhead_drag {
-        let f = (((pos.x - content_x0) / p.max(1.0)).floor() as i64).clamp(0, len.saturating_sub(1) as i64) as usize;
-        res.scrubbed_frame = Some(f);
-        res.scrub_is_drag = true;
-        res.actions.push(("timeline.setFrame", json!({ "frame": f })));
+        handle_fx_playhead_scrub(ui, pos.x, plot_rect, p, len, cur, scroll, res);
     } else if let Some((start, _)) = graph.fx_graph.box_select {
         graph.fx_graph.box_select = Some((start, pos));
     }
@@ -1778,22 +2028,23 @@ fn handle_fx_drag_stop(
 ) {
     if let Some(bd) = graph.fx_graph.bezier_drag.take() {
         let interp = CameraInterp::Bezier { cp1: bd.cp1, cp2: bd.cp2 }.sanitized();
-        let mut edits = vec![json!({ "origFrame": bd.key_frame, "interp": interp })];
+        let mut edits = vec![json!({ "origFrame": bd.key_frame, "interp": interp_json_val(interp) })];
         if graph.unified_tangents
             && let Some(pf) = bd.paired_key_frame
         {
             let p_interp = CameraInterp::Bezier { cp1: bd.paired_cp1, cp2: bd.paired_cp2 }.sanitized();
-            edits.push(json!({ "origFrame": pf, "interp": p_interp }));
+            edits.push(json!({ "origFrame": pf, "interp": interp_json_val(p_interp) }));
         }
-        res.actions.push(("animation.camera.fx.editKeys", json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": edits })));
+        res.stop = true;
+        res.actions.push(("animation.camera.fx.editKeys", json!({ "cameraId": cam.id.0, "channel": bd.channel.id(), "edits": edits })));
         return;
     }
     if let Some(kd) = graph.fx_graph.key_drag.take() {
         res.set_camera_fx_preview = Some(None);
         if kd.moved
-            && let Some(tr) = cam.fx_track(ch)
+            && let Some(tr) = cam.fx_track(kd.channel)
         {
-            let (_, lo, hi) = ch.bounds();
+            let (_, lo, hi) = kd.channel.bounds();
             let max_f = len.saturating_sub(1) as u32;
             let mut edits = Vec::new();
             let mut new_sel = BTreeSet::new();
@@ -1806,8 +2057,9 @@ fn handle_fx_drag_stop(
                 }
             }
             if !edits.is_empty() {
+                res.stop = true;
                 graph.fx_graph.selected_keys = new_sel;
-                res.actions.push(("animation.camera.fx.editKeys", json!({ "cameraId": cam.id.0, "channel": ch.id(), "edits": edits })));
+                res.actions.push(("animation.camera.fx.editKeys", json!({ "cameraId": cam.id.0, "channel": kd.channel.id(), "edits": edits })));
             }
         }
         return;
@@ -1835,26 +2087,26 @@ fn handle_fx_click(
     pos: Pos2,
     cam: &CameraTrack,
     ch: CameraFxChannelId,
-    scale: ChannelScale,
+    plot_rect: Rect,
     content_x0: f32,
     p: f32,
     shift: bool,
     graph: &mut CameraGraphState,
 ) {
-    let Some(tr) = cam.fx_track(ch) else { return };
-    if let Some(k) = tr.keys.iter().find(|k| {
-        let center = pos2(content_x0 + (k.frame as f32 + 0.5) * p, scale.y_of(k.value));
-        pos.distance(center) <= KEY_HIT_PX
-    }) {
-        if shift {
-            if !graph.fx_graph.selected_keys.remove(&k.frame) {
-                graph.fx_graph.selected_keys.insert(k.frame);
+    if let Some((kf, hit_ch, _)) = find_hit_fx_key(pos, cam, ch, plot_rect, content_x0, p, graph) {
+        if hit_ch != ch {
+            graph.fx_graph.active_channel = Some(hit_ch);
+            graph.fx_graph.selected_keys.clear();
+            graph.fx_graph.selected_keys.insert(kf);
+        } else if shift {
+            if !graph.fx_graph.selected_keys.remove(&kf) {
+                graph.fx_graph.selected_keys.insert(kf);
             }
         } else {
             graph.fx_graph.selected_keys.clear();
-            graph.fx_graph.selected_keys.insert(k.frame);
+            graph.fx_graph.selected_keys.insert(kf);
         }
-        graph.fx_graph.key_anchor = Some(k.frame);
+        graph.fx_graph.key_anchor = Some(kf);
     } else if !shift {
         graph.fx_graph.selected_keys.clear();
     }
@@ -2029,7 +2281,7 @@ fn paint_outliner_channel_row(
     let row_h = 18.0;
     let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(40.0), row_h), Sense::hover());
     let idx = ch as usize;
-    let in_cam_mode = graph.target_mode == GraphTargetMode::Camera;
+    let in_cam_mode = graph.target_mode == GraphTargetMode::Camera && graph.fx_graph.active_channel.is_none();
     let vis = in_cam_mode && is_active_cam && graph.visible[idx];
     let is_cur = in_cam_mode && is_active_cam && graph.active_channel == ch;
     if is_cur {
@@ -3104,6 +3356,7 @@ fn apply_graph_playhead_follow(
         || graph.key_drag.is_some()
         || graph.bezier_drag.is_some()
         || graph.layer_graph.has_active_drag()
+        || graph.fx_graph.has_active_drag()
         || ui.input(|i| i.pointer.primary_down());
     if prev_cur.is_some_and(|p_cur| p_cur != cur) && !any_drag {
         let max_sx = ((len as f32 * *params.pitch) - plot_rect.width().max(1.0)).max(0.0);
@@ -3334,7 +3587,7 @@ pub(crate) fn paint_camera_graph_editor(
         return;
     }
     if cam_ui.graph.fx_graph.active_channel.is_some() {
-        paint_and_interact_fx_graph_plot(ui, t, plot_rect, params, content_x0, p, cam_ui.graph, res);
+        paint_and_interact_fx_graph_plot(ui, t, plot_rect, params, content_x0, p, render_max_sx, cam_ui.graph, res);
         return;
     }
     let first_vis = (((plot_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(len - 1);
@@ -3635,5 +3888,97 @@ mod tests {
         assert_eq!(edit_res.actions[0].0, "animation.camera.fx.editKeys");
         assert_eq!(edit_res.actions[0].1["channel"], "bloomIntensity");
         assert_eq!(edit_res.actions[0].1["edits"][0]["interp"], "hold");
+    }
+
+    #[test]
+    fn fx_graph_flat_bezier_handles_and_batch_delete_keys() {
+        let mut cam = CameraTrack { id: photocraft_doc::CameraId(5), ..Default::default() };
+        let ch = CameraFxChannelId::BloomIntensity;
+        let bez = CameraInterp::Bezier { cp1: [0.33, 0.33], cp2: [0.67, 0.67] };
+        cam.set_fx_key(ch, ScalarKey { frame: 0, value: 1.0, interp: bez, breakdown: false });
+        cam.set_fx_key(ch, ScalarKey { frame: 10, value: 1.0, interp: bez, breakdown: false });
+
+        let plot_rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+        let scale = ChannelScale { min_v: 0.0, max_v: 2.0, rect: plot_rect };
+        let mut graph = CameraGraphState::default();
+        graph.fx_graph.focus(ch);
+        let handles = collect_fx_bezier_handles(&cam, ch, scale, 0.0, 10.0, 5, &graph);
+        assert_eq!(handles.len(), 1);
+        assert!(
+            (handles[0].p1.y - (handles[0].p0.y - 24.0)).abs() < 1e-3,
+            "flat-segment handle p1.y must offset by -24.0: p0.y={} p1.y={}",
+            handles[0].p0.y,
+            handles[0].p1.y,
+        );
+
+        graph.fx_graph.selected_keys.insert(0);
+        graph.fx_graph.selected_keys.insert(10);
+        let tl = photocraft_doc::Timeline::new(24, 24.0);
+        let mut scroll_x = 0.0f32;
+        let mut pitch = 10.0f32;
+        let mut sync_zoom = false;
+        let mut zoom_changed = false;
+        let mut sync_re = false;
+        let ctx = egui::Context::default();
+        crate::PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+
+        let hover_in = egui::RawInput {
+            screen_rect: Some(plot_rect),
+            events: vec![egui::Event::PointerMoved(plot_rect.center())],
+            ..Default::default()
+        };
+        let mut res = CameraMenuResult::default();
+        let mut run_step = |input: egui::RawInput, graph: &mut CameraGraphState, res: &mut CameraMenuResult| {
+            let _ = ctx.run_ui(input, |ui| {
+                let t = Tokens::get(ui.ctx());
+                let mut params = CameraGraphParams {
+                    doc: None,
+                    tl: &tl,
+                    cam: Some(&cam),
+                    full_rect: plot_rect,
+                    scroll_x: &mut scroll_x,
+                    pitch: &mut pitch,
+                    max_pitch: 96.0,
+                    outliner_w_override: None,
+                    show_ruler: false,
+                    show_settings_btn: false,
+                    settings_open: false,
+                    settings_id: egui::Id::unique("test-fx-del"),
+                    auto_key: true,
+                    free_preview: None,
+                    depth_free_preview: None,
+                    locks_by_cam: &[],
+                    sync_zoom_scroll: &mut sync_zoom,
+                    zoom_scroll_changed: &mut zoom_changed,
+                    sync_reenabled: &mut sync_re,
+                    layer_auto_key: false,
+                    layer_motion_live_preview: None,
+                };
+                paint_and_interact_fx_graph_plot(ui, &t, plot_rect, &mut params, 0.0, 10.0, 0.0, graph, res);
+            });
+        };
+        run_step(hover_in, &mut graph, &mut res);
+
+        let del_in = egui::RawInput {
+            screen_rect: Some(plot_rect),
+            events: vec![
+                egui::Event::PointerMoved(plot_rect.center()),
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        run_step(del_in, &mut graph, &mut res);
+        assert_eq!(res.actions.len(), 1, "multi-key FX delete must emit 1 atomic batch command");
+        assert_eq!(res.actions[0].0, "animation.camera.fx.deleteKeys");
+        assert_eq!(res.actions[0].1["channel"], "bloomIntensity");
+        assert_eq!(res.actions[0].1["frames"], json!([0, 10]));
+        assert!(res.stop);
+        assert!(graph.fx_graph.selected_keys.is_empty());
     }
 }

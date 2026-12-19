@@ -1231,7 +1231,8 @@ fn keyable_particle_f32_field(
     let d_clicked = mp_fx_diamond_and_tooltip(ui, t, snap, ch, kstate);
     ui.label(RichText::new(tl!(label)).size(10.5).color(t.text_dim));
     let stored = cfg.stored;
-    let (res, resp) = drag_f32_inner(ui, cfg, Some(style), true);
+    let enabled = !(kstate != ChannelKeyState::Static && snap.cam_locked);
+    let (res, resp) = drag_f32_inner(ui, cfg, Some(style), enabled);
     let mut reset_m = serde_json::Map::new();
     reset_m.insert(field_key.into(), json!(ch.bounds().0));
     let mspec = mp_fx_menu_spec(snap, ch, stored, Some(("animation.camera.setParticles", particles_layer_payload(snap, reset_m))));
@@ -1266,7 +1267,8 @@ fn keyable_haze_f32_field(
     let d_clicked = mp_fx_diamond_and_tooltip(ui, t, snap, ch, kstate);
     ui.label(RichText::new(tl!(label)).size(10.5).color(t.text_dim));
     let stored = cfg.stored;
-    let (res, resp) = drag_f32_inner(ui, cfg, Some(style), true);
+    let enabled = !(kstate != ChannelKeyState::Static && snap.cam_locked);
+    let (res, resp) = drag_f32_inner(ui, cfg, Some(style), enabled);
     let mut reset_m = serde_json::Map::new();
     reset_m.insert("haze".into(), json!({ json_key: ch.bounds().0 }));
     let mspec = mp_fx_menu_spec(snap, ch, stored, Some(("animation.camera.setMultiplane", cam_payload(snap, reset_m))));
@@ -2431,6 +2433,7 @@ fn draw_particles_layer_bar(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnap
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, format!("Particle Layer {slot_label}")));
             if resp.clicked() {
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.set_active_particle_layer = Some(idx);
             }
             let eye_icon = if layer.enabled { "eye" } else { "eye-off" };
@@ -2439,6 +2442,7 @@ fn draw_particles_layer_bar(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnap
                 m.insert("layerIndex".into(), json!(idx));
                 m.insert("enabled".into(), json!(!layer.enabled));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
             }
         }
@@ -2446,6 +2450,7 @@ fn draw_particles_layer_bar(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnap
             if crate::icons::button_with_icon_size(ui, "plus", 16.0, 10.0, false, tl!("Add Particle Layer")).clicked() {
                 let mut m = serde_json::Map::new();
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.set_active_particle_layer = Some(count.min(MAX_PARTICLE_LAYERS - 1));
                 m.insert("preset".into(), json!("snow"));
                 out.commands.push(("animation.camera.particles.addLayer", cam_payload(snap, m)));
@@ -2454,6 +2459,7 @@ fn draw_particles_layer_bar(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnap
                 let mut m = serde_json::Map::new();
                 m.insert("layerIndex".into(), json!(snap.active_particle_layer));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.set_active_particle_layer = Some(count.min(MAX_PARTICLE_LAYERS - 1));
                 out.commands.push(("animation.camera.particles.duplicateLayer", cam_payload(snap, m)));
             }
@@ -2463,6 +2469,7 @@ fn draw_particles_layer_bar(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnap
                 let mut m = serde_json::Map::new();
                 m.insert("layerIndex".into(), json!(snap.active_particle_layer));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.set_active_particle_layer = Some(snap.active_particle_layer.min(count.saturating_sub(2)));
                 out.commands.push(("animation.camera.particles.deleteLayer", cam_payload(snap, m)));
             }
@@ -2480,14 +2487,16 @@ fn draw_particles_header_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplan
             let mut m = serde_json::Map::new();
             m.insert("enabled".into(), json!(enabled));
             out.set_particles_live_preview = Some(None);
+            out.set_camera_fx_preview = Some(None);
             out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
-        let can_reset = !snap.effective_particles.is_default();
+        let can_reset = !snap.particles.is_default() || !snap.effective_particles.is_default();
         ui.add_enabled_ui(can_reset, |ui| {
             if crate::icons::button_with_icon_size(ui, "rotate-cw", 18.0, 11.0, false, tl!("Reset Particles")).clicked() {
                 let mut m = serde_json::Map::new();
                 m.insert("reset".into(), json!(true));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
             }
         });
@@ -2515,6 +2524,7 @@ fn draw_particles_presets_row(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSn
                 let mut m = serde_json::Map::new();
                 m.insert("preset".into(), json!(key));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 if key == "blizzardStorm" {
                     out.set_active_particle_layer = Some(0);
                     out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
@@ -2550,6 +2560,7 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
                 let mut m = serde_json::Map::new();
                 m.insert("kind".into(), json!(key));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
             }
         }
@@ -2560,6 +2571,7 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
             let mut m = serde_json::Map::new();
             m.insert("additive".into(), json!(additive));
             out.set_particles_live_preview = Some(None);
+            out.set_camera_fx_preview = Some(None);
             out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
     });
@@ -2575,14 +2587,19 @@ fn draw_particles_appearance_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multi
         let kstate = mp_fx_key_state(snap, ch_cnt);
         let d_cnt = mp_fx_diamond_and_tooltip(ui, t, snap, ch_cnt, kstate);
         ui.label(RichText::new(tl!("Count")).size(10.5).color(t.text_dim));
-        let (cnt, cnt_resp) = drag_u64_inner(
-            ui,
-            egui::Id::unique(("mp-pt-count", snap.cam_id, snap.active_particle_layer)),
-            u64::from(pt.count),
-            2.0,
-            0..=u64::from(MAX_PARTICLE_COUNT),
-            Some(channel_field_style(t, kstate)),
-        );
+        let cnt_enabled = !(kstate != ChannelKeyState::Static && snap.cam_locked);
+        let (cnt, cnt_resp) = ui
+            .add_enabled_ui(cnt_enabled, |ui| {
+                drag_u64_inner(
+                    ui,
+                    egui::Id::unique(("mp-pt-count", snap.cam_id, snap.active_particle_layer)),
+                    u64::from(pt.count),
+                    2.0,
+                    0..=u64::from(MAX_PARTICLE_COUNT),
+                    Some(channel_field_style(t, kstate)),
+                )
+            })
+            .inner;
         let mut reset_m = serde_json::Map::new();
         reset_m.insert("count".into(), json!(ch_cnt.bounds().0.round() as u16));
         let mspec = mp_fx_menu_spec(snap, ch_cnt, f32::from(pt.count), Some(("animation.camera.setParticles", particles_layer_payload(snap, reset_m))));
@@ -2819,6 +2836,7 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
                 m.insert("zMin".into(), json!(lo));
                 m.insert("zMax".into(), json!(hi));
                 out.set_particles_live_preview = Some(None);
+                out.set_camera_fx_preview = Some(None);
                 out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
             }
         }
@@ -2846,6 +2864,7 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
             let mut m = serde_json::Map::new();
             m.insert("seed".into(), json!(next));
             out.set_particles_live_preview = Some(None);
+            out.set_camera_fx_preview = Some(None);
             out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
     });

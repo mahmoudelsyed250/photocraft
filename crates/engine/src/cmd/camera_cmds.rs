@@ -4348,6 +4348,43 @@ fn delete_fx_key(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn delete_fx_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.fx.deleteKeys";
+    req_object(cmd, p)?;
+    let duration = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        tl.duration.max(1)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let ch = parse_fx_channel(cmd, p)?;
+    let frames = parse_frame_list(cmd, p, "frames", duration)?;
+
+    s.edit("Delete Camera FX Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let mut deleted = 0usize;
+        let mut remove_empty = false;
+        let mut key_count = 0usize;
+        if let Some(tr) = track.fx_tracks.get_mut(&ch) {
+            let before = tr.len();
+            tr.keys.retain(|k| frames.binary_search(&k.frame).is_err());
+            deleted = before.saturating_sub(tr.len());
+            key_count = tr.len();
+            remove_empty = tr.is_empty();
+        }
+        if remove_empty {
+            track.fx_tracks.remove(&ch);
+        }
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "channel": ch.id(), "deleted": deleted, "keyCount": key_count }))
+    })
+}
+
 struct FxKeyEditSpec {
     orig_frame: u32,
     new_frame: u32,
@@ -5245,6 +5282,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_timeline,
             journal: true,
             run: delete_fx_key,
+        },
+        CommandSpec {
+            id: "animation.camera.fx.deleteKeys",
+            label: "Delete Camera FX Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, channel:str, frames:[u32]} → {cameraId, channel, deleted, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: delete_fx_keys,
         },
         CommandSpec {
             id: "animation.camera.fx.editKeys",
@@ -6956,5 +7003,56 @@ mod tests {
         ] {
             assert!(s.execute(cmd, bad.clone()).is_err(), "expected {cmd} {bad} to fail");
         }
+    }
+
+    #[test]
+    fn delete_fx_keys_batch_is_atomic_and_rejects_hostile() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        s.execute("animation.camera.add", json!({})).unwrap();
+
+        for (frame, val) in [(0, 0.5), (5, 1.5), (10, 2.5)] {
+            s.execute("animation.camera.fx.setKey", json!({"channel": "bloomIntensity", "frame": frame, "value": val})).unwrap();
+        }
+        let past_before = s.active().unwrap().history.past_len();
+        let del = s.execute("animation.camera.fx.deleteKeys", json!({"channel": "bloomIntensity", "frames": [0, 10]})).unwrap();
+        assert_eq!(del["deleted"], 2);
+        assert_eq!(del["keyCount"], 1);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1);
+        {
+            let tr = s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::BloomIntensity).unwrap();
+            assert_eq!(tr.len(), 1);
+            assert!(tr.key_at(5).is_some());
+        }
+
+        // Single Undo restores both deleted keys.
+        assert!(s.undo());
+        {
+            let tr = s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::BloomIntensity).unwrap();
+            assert_eq!(tr.len(), 3);
+            assert!(tr.key_at(0).is_some() && tr.key_at(5).is_some() && tr.key_at(10).is_some());
+        }
+        assert!(s.redo());
+
+        // Deleting the last remaining key removes the empty FX track entry.
+        let del_last = s.execute("animation.camera.fx.deleteKeys", json!({"channel": "bloomIntensity", "frames": [5]})).unwrap();
+        assert_eq!(del_last["deleted"], 1);
+        assert_eq!(del_last["keyCount"], 0);
+        assert!(s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::BloomIntensity).is_none());
+
+        // Hostile inputs and locked camera fail with Err.
+        s.execute("animation.camera.fx.setKey", json!({"channel": "bloomIntensity", "frame": 2, "value": 1.0})).unwrap();
+        for bad in [
+            json!({"channel": "bloomIntensity", "frames": []}),
+            json!({"channel": "bloomIntensity", "frames": [999]}),
+            json!({"channel": "bloomIntensity", "frames": [-1]}),
+            json!({"channel": "bloomIntensity", "frames": "bad"}),
+            json!({"channel": "unknownChannel", "frames": [2]}),
+        ] {
+            assert!(s.execute("animation.camera.fx.deleteKeys", bad.clone()).is_err(), "expected {bad} to fail");
+        }
+        s.execute("animation.camera.setSettings", json!({"locked": true})).unwrap();
+        assert!(s.execute("animation.camera.fx.deleteKeys", json!({"channel": "bloomIntensity", "frames": [2]})).is_err());
     }
 }
