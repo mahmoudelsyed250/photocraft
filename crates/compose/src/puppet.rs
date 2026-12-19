@@ -29,6 +29,16 @@ pub const DEFAULT_PUPPET_RESULT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// back gracefully to a no-op so hostile pin offsets never OOM.
 pub(crate) const MAX_ANIM_PUPPET_PIXELS: f64 = 16_777_216.0;
 
+/// Solved per-frame Puppet Warp mesh shared by CPU rasterization and GPU triangle rendering.
+#[derive(Clone, Debug)]
+pub struct SolvedPuppetMesh {
+    pub rest_bounds: Rect,
+    pub rest_verts: Vec<[f64; 2]>,
+    pub deformed_verts: Vec<[f64; 2]>,
+    pub tris: Vec<[usize; 3]>,
+    pub draw_order: Vec<usize>,
+}
+
 /// Prepared per-frame puppet deformation result shared across all render tiles in [`Ctx`].
 pub(crate) struct PreparedPuppet {
     pub(crate) surface: Surface,
@@ -274,69 +284,31 @@ fn surface_fingerprint_and_pins(s: &Surface) -> (u64, Vec<Weak<Tile>>, bool) {
     (h.finish(), pins, readable)
 }
 
-/// Evaluates `layer`'s active animated Puppet Warp at `frame`, returning `None` when inactive,
-/// identity, non-surface-backed, empty, or oversized/invalid (graceful no-op fallback).
-pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<PreparedPuppet>> {
-    let puppet = layer.anim_puppet.as_deref().filter(|p| p.is_active())?;
-    if puppet.is_identity_at(frame) {
-        return None;
-    }
-    let src = layer.surface()?;
-    let rest_bounds = crate::bounds::content_bounds(src);
-    if rest_bounds.is_empty() {
-        return None;
-    }
-    let evaluated = puppet.eval_at(frame);
-    if evaluated.is_empty() {
-        return None;
-    }
+struct SolvedPuppetCore {
+    solver: Arc<PuppetSolver>,
+    deformed: Vec<[f64; 2]>,
+    order: Vec<usize>,
+}
 
+#[allow(clippy::too_many_arguments)]
+fn solve_puppet_core(
+    puppet: &photocraft_doc::LayerPuppet,
+    src: &Surface,
+    rest_bounds: Rect,
+    evaluated: &[photocraft_doc::puppet::EvaluatedPuppetPin],
+    surface_fp: u64,
+    solver_pins: Vec<Weak<Tile>>,
+    surface_readable: bool,
+    rest_hash: u64,
+) -> Option<SolvedPuppetCore> {
     let pin_src: Vec<[f64; 2]> = evaluated.iter().map(|p| p.src).collect();
     let pin_dst: Vec<[f64; 2]> = evaluated.iter().map(|p| p.dst).collect();
     let pin_rot: Vec<Option<f64>> = evaluated.iter().map(|p| p.rotate).collect();
     let fixed_rot: Vec<bool> = puppet.pins.iter().map(|p| p.fixed_rotate).collect();
     let pin_depths: Vec<i32> = evaluated.iter().map(|p| p.depth).collect();
 
-    let mut rest_hasher = DefaultHasher::new();
-    puppet.hash_rest_config_into(&mut rest_hasher);
-    let rest_hash = rest_hasher.finish();
-
-    let (surface_fp, solver_pins, surface_readable) = surface_fingerprint_and_pins(src);
-    let mut result_pins = solver_pins.clone();
-    let mut result_readable = surface_readable;
-    let mask_fp = if let Some(m) = layer.mask.as_ref().filter(|m| m.enabled && m.linked) {
-        let (mfp, mpins, mread) = surface_fingerprint_and_pins(&m.surface);
-        result_readable &= mread;
-        result_pins.extend(mpins);
-        mfp
-    } else {
-        0
-    };
-    let mut eval_hasher = DefaultHasher::new();
-    puppet.hash_at(frame, &mut eval_hasher);
-    let evaluated_pins_hash = eval_hasher.finish();
-
-    let draft = crate::anim_fx::is_interactive_draft();
     let rest_bounds_arr = [rest_bounds.x0, rest_bounds.y0, rest_bounds.x1, rest_bounds.y1];
-    let result_key = PuppetResultKey {
-        surface_fp,
-        mask_fp,
-        rest_bounds: rest_bounds_arr,
-        rest_hash,
-        evaluated_pins_hash,
-    };
-    if !draft
-        && let Some(cached) = result_cache().lock().unwrap_or_else(PoisonError::into_inner).get(result_key)
-    {
-        return Some(cached);
-    }
-
-    let result_generation = photocraft_raster::spill::read_error_generation();
-    let key = PuppetSolverKey {
-        surface_fp,
-        bounds: rest_bounds_arr,
-        rest_hash,
-    };
+    let key = PuppetSolverKey { surface_fp, bounds: rest_bounds_arr, rest_hash };
 
     let solver = {
         let cached = solver_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key);
@@ -384,12 +356,99 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
     }
 
     let order = solver.draw_order(&pin_depths, &pin_src);
-    let surface = render(src, rest_bounds, &solver.mesh, &deformed, &order, Interp::Bilinear);
+    Some(SolvedPuppetCore { solver, deformed, order })
+}
+
+/// Solves `layer`'s animated Puppet Warp mesh at `frame` using the shared [`PuppetSolverCache`]
+/// without rasterizing pixels on the CPU. Returns `None` when inactive, identity, non-surface,
+/// empty, or oversized/invalid.
+pub fn solve_puppet_mesh_at(layer: &Layer, frame: usize) -> Option<SolvedPuppetMesh> {
+    let puppet = layer.anim_puppet.as_deref().filter(|p| p.is_active())?;
+    if puppet.is_identity_at(frame) {
+        return None;
+    }
+    let src = layer.surface()?;
+    let rest_bounds = crate::bounds::content_bounds(src);
+    if rest_bounds.is_empty() {
+        return None;
+    }
+    let evaluated = puppet.eval_at(frame);
+    if evaluated.is_empty() {
+        return None;
+    }
+    let mut rest_hasher = DefaultHasher::new();
+    puppet.hash_rest_config_into(&mut rest_hasher);
+    let rest_hash = rest_hasher.finish();
+    let (surface_fp, solver_pins, surface_readable) = surface_fingerprint_and_pins(src);
+    let solved = solve_puppet_core(puppet, src, rest_bounds, &evaluated, surface_fp, solver_pins, surface_readable, rest_hash)?;
+    Some(SolvedPuppetMesh {
+        rest_bounds,
+        rest_verts: solved.solver.mesh.verts.clone(),
+        deformed_verts: solved.deformed,
+        tris: solved.solver.mesh.tris.clone(),
+        draw_order: solved.order,
+    })
+}
+
+/// Evaluates `layer`'s active animated Puppet Warp at `frame`, returning `None` when inactive,
+/// identity, non-surface-backed, empty, or oversized/invalid (graceful no-op fallback).
+pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<PreparedPuppet>> {
+    let puppet = layer.anim_puppet.as_deref().filter(|p| p.is_active())?;
+    if puppet.is_identity_at(frame) {
+        return None;
+    }
+    let src = layer.surface()?;
+    let rest_bounds = crate::bounds::content_bounds(src);
+    if rest_bounds.is_empty() {
+        return None;
+    }
+    let evaluated = puppet.eval_at(frame);
+    if evaluated.is_empty() {
+        return None;
+    }
+
+    let mut rest_hasher = DefaultHasher::new();
+    puppet.hash_rest_config_into(&mut rest_hasher);
+    let rest_hash = rest_hasher.finish();
+
+    let (surface_fp, solver_pins, surface_readable) = surface_fingerprint_and_pins(src);
+    let mut result_pins = solver_pins.clone();
+    let mut result_readable = surface_readable;
+    let mask_fp = if let Some(m) = layer.mask.as_ref().filter(|m| m.enabled && m.linked) {
+        let (mfp, mpins, mread) = surface_fingerprint_and_pins(&m.surface);
+        result_readable &= mread;
+        result_pins.extend(mpins);
+        mfp
+    } else {
+        0
+    };
+    let mut eval_hasher = DefaultHasher::new();
+    puppet.hash_at(frame, &mut eval_hasher);
+    let evaluated_pins_hash = eval_hasher.finish();
+
+    let draft = crate::anim_fx::is_interactive_draft();
+    let rest_bounds_arr = [rest_bounds.x0, rest_bounds.y0, rest_bounds.x1, rest_bounds.y1];
+    let result_key = PuppetResultKey {
+        surface_fp,
+        mask_fp,
+        rest_bounds: rest_bounds_arr,
+        rest_hash,
+        evaluated_pins_hash,
+    };
+    if !draft
+        && let Some(cached) = result_cache().lock().unwrap_or_else(PoisonError::into_inner).get(result_key)
+    {
+        return Some(cached);
+    }
+
+    let result_generation = photocraft_raster::spill::read_error_generation();
+    let solved = solve_puppet_core(puppet, src, rest_bounds, &evaluated, surface_fp, solver_pins, surface_readable, rest_hash)?;
+    let surface = render(src, rest_bounds, &solved.solver.mesh, &solved.deformed, &solved.order, Interp::Bilinear);
     let mask = layer
         .mask
         .as_ref()
         .filter(|m| m.enabled && m.linked)
-        .map(|m| render_mask(&m.surface, &solver.mesh, &deformed, &order, Interp::Bilinear));
+        .map(|m| render_mask(&m.surface, &solved.solver.mesh, &solved.deformed, &solved.order, Interp::Bilinear));
     let bounds = surface.content_bounds();
     let prepared = Arc::new(PreparedPuppet { surface, mask, bounds });
     if !draft && result_readable && photocraft_raster::spill::check_since(result_generation).is_ok() {
@@ -723,6 +782,50 @@ mod tests {
         assert_eq!(puppet_result_cache_stats(), (0, 1));
         let _ = render_at_frame(&doc, doc.bounds(), 4);
         assert_eq!(puppet_result_cache_stats(), (1, 1));
+
+        purge_puppet_cache();
+    }
+
+    #[test]
+    fn solve_puppet_mesh_at_shares_solver_cache_and_rejects_identity_or_oversized() {
+        let _guard = puppet_test_guard();
+        purge_puppet_cache();
+
+        let mut doc = bar_doc();
+        let mut rig = LayerPuppet::default();
+        let _root = rig.add_pin([28.0, 64.0], Some("Anchor".into())).expect("anchor");
+        let tip = rig.add_pin([100.0, 64.0], Some("Tip".into())).expect("tip");
+        if let Some(t) = rig.pin_mut(tip) {
+            t.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 10, value: -24.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        doc.layers[0].anim_puppet = Some(Box::new(rig));
+
+        // Identity frame returns None without touching PuppetSolverCache.
+        assert!(solve_puppet_mesh_at(&doc.layers[0], 0).is_none());
+        assert_eq!(puppet_cache_stats(), (0, 0));
+
+        // Deformed frame returns valid mesh and populates PuppetSolverCache once.
+        let solved = solve_puppet_mesh_at(&doc.layers[0], 10).expect("deformed puppet mesh");
+        assert!(!solved.rest_bounds.is_empty());
+        assert!(!solved.rest_verts.is_empty());
+        assert_eq!(solved.rest_verts.len(), solved.deformed_verts.len());
+        assert!(!solved.tris.is_empty());
+        assert_eq!(solved.draw_order.len(), solved.tris.len());
+        assert_eq!(puppet_cache_stats(), (0, 1));
+
+        // Calling render_at_frame alongside solve_puppet_mesh_at hits the exact same cached solver.
+        let _ = render_at_frame(&doc, doc.bounds(), 10);
+        assert_eq!(puppet_cache_stats(), (1, 1), "render_at_frame must hit solver cached by solve_puppet_mesh_at");
+        let _ = solve_puppet_mesh_at(&doc.layers[0], 6).expect("intermediate deformed puppet mesh");
+        assert_eq!(puppet_cache_stats(), (2, 1), "subsequent solve_puppet_mesh_at must incur zero extra misses");
+
+        // Hostile oversized pin offset returns None cleanly.
+        let mut hostile_doc = doc.clone();
+        if let Some(t) = hostile_doc.layers[0].anim_puppet.as_deref_mut().and_then(|p| p.pin_mut(tip)) {
+            t.dx.keys.push(ScalarKey { frame: 15, value: 1_000_000.0, interp: CameraInterp::Hold, breakdown: false });
+        }
+        assert!(solve_puppet_mesh_at(&hostile_doc.layers[0], 15).is_none());
 
         purge_puppet_cache();
     }

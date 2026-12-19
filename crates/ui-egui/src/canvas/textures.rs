@@ -891,8 +891,11 @@ fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Op
     if !interactive_timeline_drag_active(app, committed_doc.id.0) {
         return None;
     }
-    let k = interactive_proxy_factor(&committed_doc)?;
     let (doc, raw_key) = display_doc(app, idx);
+    if gpu.supports_anim_gpu(&doc) {
+        return None;
+    }
+    let k = interactive_proxy_factor(&committed_doc)?;
     let (display, _) = canvas_display(app, &doc, None);
     let display_key = texture_key(display.as_deref(), &doc);
     let cur_frame = committed_doc.timeline.as_ref().map_or(0, |t| t.current);
@@ -1000,6 +1003,11 @@ fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_
 }
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
+    if req.gpu.supports_anim_gpu(req.doc) {
+        let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
+        let (_, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
+        return app.ui.timeline.playing && !linked_ready && req.present;
+    }
     let pixels = u64::from(req.size[0]) * u64::from(req.size[1]);
     if !super::playback_cache::doc_uses_playback_cache(req.doc)
         || req.gpu.format_for(req.doc.depth, req.size) != eframe::wgpu::TextureFormat::Rgba8Unorm
@@ -1067,6 +1075,12 @@ fn deferred_playback_cache_key(
         return None;
     }
     Some((id, committed_doc.content_stamp(cur_frame), (display_key ^ (1u64 << 63)) ^ linked_mix, size[0], size[1]))
+}
+
+fn maybe_start_anim_gpu(gpu: &crate::gpu_canvas::GpuCanvas, ctx: &egui::Context, doc: &Document) {
+    if gpu.supports_anim_gpu(doc) {
+        gpu.start_anim_gpu(ctx);
+    }
 }
 
 /// GPU path: make sure document `idx` is current in the GPU canvas. Edits draw their damage;
@@ -1181,6 +1195,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         return false;
     }
     let partial = present && damage.is_some();
+    maybe_start_anim_gpu(&gpu, ctx, &doc);
     if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
             app,

@@ -266,7 +266,7 @@ fn sanitize_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 
 /// Evaluates `layer`'s effective [`LayerAnimFx`] at `frame`, applying any enabled keyed FX scalar
 /// overrides from `layer.anim_motion` without mutating the document.
-pub(crate) fn effective_anim_fx(layer: &Layer, frame: usize) -> Option<std::borrow::Cow<'_, LayerAnimFx>> {
+pub fn effective_anim_fx(layer: &Layer, frame: usize) -> Option<std::borrow::Cow<'_, LayerAnimFx>> {
     let fx = layer.anim_fx.as_deref()?;
     if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.enabled && m.has_fx_keys()) {
         Some(std::borrow::Cow::Owned(m.eval_fx_at(fx, frame)))
@@ -290,7 +290,7 @@ fn cel_shading_blur_pad(cs: &AnimFxCelShading) -> i32 {
 }
 
 /// Document-space bounds that `layer`'s active Anim FX can affect within `canvas` at `frame`.
-pub(crate) fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
+pub fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
     if canvas.is_empty() {
         return Rect::EMPTY;
     }
@@ -347,7 +347,7 @@ pub(crate) fn anim_fx_bounds(layer: &Layer, canvas: Rect) -> Rect {
 /// Exact angular phase (radians) for an effect oscillating at `hz`.
 /// When `timing.seamless_loop` is enabled, `eff_cycles` is quantized to an integer >= 1 so
 /// frame `0` and frame `loop_frames` produce bit-exact identical angles with zero seam jump.
-pub(crate) fn effect_theta(timing: &AnimFxTiming, hz: f32, frame: usize, fps: f32, scene_duration: usize) -> f32 {
+pub fn effect_theta(timing: &AnimFxTiming, hz: f32, frame: usize, fps: f32, scene_duration: usize) -> f32 {
     let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 24.0 };
     let speed = finite_clamp(timing.speed, 1.0, 0.0, MAX_ANIM_FX_SPEED);
     let hz = finite_clamp(hz, 0.0, 0.0, MAX_ANIM_FX_FREQ_HZ);
@@ -793,7 +793,8 @@ fn fbm_2d(x: f32, y: f32, octaves: u8, seed: u32) -> f32 {
 // ---------------------------------------------------------------------------------------------
 // Pass 0.5 — Seamless UV-Wrapping Drift / Scroll
 
-fn eval_drift_axis_offset(
+#[allow(clippy::too_many_arguments)]
+pub fn eval_drift_axis_offset(
     speed_px_s: f32,
     wrap: bool,
     tile_dim: f32,
@@ -1091,7 +1092,7 @@ impl LineBoilEval {
     }
 }
 
-fn compute_wave_anchor_rect(layer: &Layer, canvas: Rect) -> Rect {
+pub fn compute_wave_anchor_rect(layer: &Layer, canvas: Rect) -> Rect {
     let r = if layer.has_active_anim_motion() {
         let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
         let b = crate::extents::layer_bounds(layer, unbounded);

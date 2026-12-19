@@ -153,6 +153,8 @@ enum HighPolicy {
     Always,
 }
 
+type AnimGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<std::sync::Mutex<photocraft_gpu::AnimGpuRenderer>>>>>;
+
 /// Uploads documents to the GPU and paints them. Cheap to clone.
 ///
 /// Once the device is lost or reports an uncaptured error (see [`GpuCanvas::fault`]), every
@@ -174,6 +176,9 @@ pub struct GpuCanvas {
     camera_raw_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     compositor_build: compositor_build::Slot,
     compositor_completion: compositor_build::Completion,
+    /// Self-contained GPU animation compositor, lazily built on a background thread when first needed.
+    anim_gpu: AnimGpuSlot,
+    anim_gpu_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Whether `regenerate_mips` builds each level in a scratch texture and copies it back: on
@@ -242,7 +247,71 @@ impl GpuCanvas {
             camera_raw_started: Default::default(),
             compositor_build: Default::default(),
             compositor_completion: Default::default(),
+            anim_gpu: Default::default(),
+            anim_gpu_started: Default::default(),
         }
+    }
+
+    /// Whether `doc` can be composited on GPU by [`photocraft_gpu::AnimGpuRenderer`].
+    pub fn supports_anim_gpu(&self, doc: &photocraft_doc::Document) -> bool {
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+            || self.fault().is_some()
+            || cfg!(target_arch = "wasm32")
+            || self.rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+            || matches!(self.anim_gpu.get(), Some(None))
+        {
+            return false;
+        }
+        photocraft_gpu::AnimGpuRenderer::supports(doc, self.max_texture_side() as u32).is_ok()
+    }
+
+    /// Starts building [`photocraft_gpu::AnimGpuRenderer`] once on a background thread and
+    /// requests a repaint when ready.
+    pub fn start_anim_gpu(&self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                || std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+                || self.fault().is_some()
+            {
+                return;
+            }
+            if self.anim_gpu_started.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let device = self.rs.device.clone();
+            let acc_format = photocraft_gpu::Compositor::preferred_acc_format(&self.rs.adapter);
+            let health = self.health.clone();
+            let slot = self.anim_gpu.clone();
+            let ctx = ctx.clone();
+            let spawned = std::thread::Builder::new().name("anim-gpu-pipeline".into()).spawn(move || {
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    photocraft_gpu::AnimGpuRenderer::new(&device, acc_format)
+                }));
+                let ready = match built {
+                    Ok(Ok(mut renderer)) => {
+                        renderer.set_health(health);
+                        Some(std::sync::Arc::new(std::sync::Mutex::new(renderer)))
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("anim-gpu pipeline build failed: {e}");
+                        None
+                    }
+                    Err(_) => {
+                        log::warn!("anim-gpu pipeline build panicked");
+                        None
+                    }
+                };
+                let _ = slot.set(ready);
+                ctx.request_repaint();
+            });
+            if let Err(e) = spawned {
+                log::warn!("failed to spawn anim-gpu-pipeline build thread: {e}");
+                let _ = self.anim_gpu.set(None);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
     }
 
     /// Start compositor compilation off the UI thread on native hardware.
@@ -337,6 +406,9 @@ impl GpuCanvas {
     /// Free every GPU resource the canvas holds (compositor pages, document textures, LUTs) after
     /// a fault; the paint callback draws nothing from then on.
     pub fn release(&self) {
+        if let Some(Some(anim)) = self.anim_gpu.get() {
+            anim.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_caches();
+        }
         let mut r = self.rs.renderer.write();
         if let Some(res) = r.callback_resources.get_mut::<Resources>() {
             res.compositor = None;
@@ -844,6 +916,79 @@ impl GpuCanvas {
         result
     }
 
+    /// Composite an animated RGB document (`LayerPuppet`, `LayerAnimFx`, and/or `LayerMotion`)
+    /// directly into its display texture tiles via [`photocraft_gpu::AnimGpuRenderer`] with zero
+    /// CPU readback.
+    pub fn composite_anim(
+        &self,
+        doc: &photocraft_doc::Document,
+        encode_srgb: bool,
+    ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let size = [doc.size.width, doc.size.height];
+        if size[0] == 0 || size[1] == 0 {
+            return Err(photocraft_gpu::Unsupported("empty document".into()));
+        }
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() {
+            return Err(photocraft_gpu::Unsupported("disabled by PHOTOCRAFT_CPU_COMPOSE".into()));
+        }
+        if let Some(f) = self.fault() {
+            return Err(photocraft_gpu::Unsupported(f.to_string()));
+        }
+        photocraft_gpu::AnimGpuRenderer::supports(doc, self.max_texture_side() as u32)?;
+        let anim_arc = match self.anim_gpu.get() {
+            None => return Err(photocraft_gpu::Unsupported(COMPOSITOR_BUILDING.into())),
+            Some(None) => return Err(photocraft_gpu::Unsupported("animation GPU pipeline build failed".into())),
+            Some(Some(a)) => a.clone(),
+        };
+        let mut anim = anim_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        anim.set_health(self.health.clone());
+
+        let mut renderer = self.rs.renderer.write();
+        let Some(res) = renderer.callback_resources.get_mut::<Resources>() else {
+            return Err(photocraft_gpu::Unsupported("no GPU canvas".into()));
+        };
+        let key = doc.id.0;
+        let format = self.format_for(doc.depth, size);
+        let fresh = res.docs.get(&key).is_none_or(|d| d.size != size || d.format != format);
+        if fresh {
+            let Some(tex) = DocTextures::new_for(device, res, key, size, self.tile, format) else {
+                res.docs.remove(&key);
+                return Err(photocraft_gpu::Unsupported(OVER_CANVAS_BUDGET.into()));
+            };
+            res.docs.insert(key, tex);
+        }
+        let (Some(pipe), Some(d)) = (res.encode_pipeline(format), res.docs.get(&key)) else {
+            return Err(photocraft_gpu::Unsupported(format!("no {format:?} canvas texture or pipeline")));
+        };
+        let bgl = &res.encode_bgl;
+        let keep_hdr = i32::from(format == FORMAT_HIGH);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            anim.render(device, queue, doc, |enc, out| {
+                encode_chunk_into_tiles(device, pipe, bgl, d, enc, out, encode_srgb, keep_hdr);
+            })
+        }));
+        let Ok(result) = result else {
+            self.health.mark(photocraft_gpu::Fault::Lost("the animation GPU compositor stopped (internal error)".into()));
+            res.docs.remove(&key);
+            return Err(photocraft_gpu::Unsupported("GPU device lost".into()));
+        };
+        let result = match self.fault() {
+            Some(f) => Err(photocraft_gpu::Unsupported(f.to_string())),
+            None => result,
+        };
+        if result.is_ok() {
+            d.regenerate_mips(device, queue, res, [0, 0, size[0], size[1]]);
+            if std::env::var_os("PHOTOCRAFT_GPU_SYNC").is_some() {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.health.wait(device, None);
+            }
+        } else if fresh {
+            res.docs.remove(&key);
+        }
+        result
+    }
+
     /// Bring document `key`'s display texture up to date with `doc`: only `damage` when given (a
     /// brush stroke on an already uploaded document), else everything. The wgpu compositor renders
     /// straight into the texture when it supports the document; otherwise the CPU compositor does.
@@ -896,11 +1041,19 @@ impl GpuCanvas {
         }
         let region = damage.unwrap_or(bounds);
         let encode_srgb = display.is_some_and(|d| d.encode_srgb);
-        let gpu = if key == doc.id.0 { self.composite(doc, region, encode_srgb) } else { Err(photocraft_gpu::Unsupported("preview texture".into())) };
+        let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
+        let gpu = if key != doc.id.0 {
+            Err(photocraft_gpu::Unsupported("preview texture".into()))
+        } else if is_anim {
+            self.composite_anim(doc, encode_srgb)
+        } else {
+            self.composite(doc, region, encode_srgb)
+        };
         match gpu {
             Ok(stats) => {
-                out.kind = if damage.is_some() { "gpu-rect" } else { "gpu-full" };
-                out.px = region.width() as u64 * region.height() as u64;
+                out.kind = if !is_anim && damage.is_some() { "gpu-rect" } else { "gpu-full" };
+                let out_rect = if is_anim { bounds } else { region };
+                out.px = out_rect.width() as u64 * out_rect.height() as u64;
                 // Encoding and submitting only: the GPU is still running this work.
                 out.composite_ms = now_ms() - t0;
                 out.uploads = stats.tiles_uploaded as u64;
@@ -1006,6 +1159,9 @@ impl GpuCanvas {
         // their pages and effect maps resident after closing (#4529).
         if let Some(c) = res.compositor.as_mut() {
             c.retain_docs(|d| live.contains(&d.0));
+        }
+        if let Some(Some(anim)) = self.anim_gpu.get() {
+            anim.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(|d| live.contains(&d.0));
         }
         // LUTs and identity-transform signatures can outlive document textures. Prune both,
         // or a preserved-ID reopen can skip rebuilding a missing LUT.
@@ -1125,6 +1281,53 @@ impl GpuCanvas {
     /// Add the paint callback drawing `params` into `rect` (clipped by the painter's clip rect).
     pub fn paint(painter: &egui::Painter, rect: egui::Rect, params: ViewParams) {
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, CanvasCallback { rect, params }));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_chunk_into_tiles(
+    device: &wgpu::Device,
+    pipe: &wgpu::RenderPipeline,
+    bgl: &wgpu::BindGroupLayout,
+    d: &DocTextures,
+    enc: &mut wgpu::CommandEncoder,
+    out: photocraft_gpu::ChunkOut<'_>,
+    encode_srgb: bool,
+    keep_hdr: i32,
+) {
+    for t in &d.tiles {
+        let [tx, ty, tw, th] = t.rect.map(|v| v as i32);
+        let r = out.rect.intersect(&photocraft_geom::Rect::from_xywh(tx, ty, tw as u32, th as u32));
+        if r.is_empty() {
+            continue;
+        }
+        let offset = [out.rect.x0 - tx, out.rect.y0 - ty, i32::from(encode_srgb), keep_hdr];
+        let ubuf = init_buffer(device, "pc_encode", &offset.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::UNIFORM);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pc_encode"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(out.view) },
+                wgpu::BindGroupEntry { binding: 1, resource: ubuf.as_entire_binding() },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pc_encode"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.levels[0],
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &bg, &[0]);
+        pass.set_scissor_rect((r.x0 - tx) as u32, (r.y0 - ty) as u32, r.width(), r.height());
+        pass.draw(0..3, 0..1);
     }
 }
 
