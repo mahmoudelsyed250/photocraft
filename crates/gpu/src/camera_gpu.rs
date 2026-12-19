@@ -35,7 +35,7 @@ pub const DEFAULT_CAMERA_GPU_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_CAMERA_GPU_CACHE_BYTES: u64 = 64 << 20;
 const MAX_SCRATCH_POOL: usize = 24;
 const MAX_ACC_POOL: usize = 8;
-const MAX_SHUTTER_SAMPLES: usize = 8;
+const MAX_SHUTTER_SAMPLES: usize = 16;
 
 const DOF_ACTIVE_EPSILON: f32 = 0.25;
 const DOF_DOWNSAMPLE_2X_THRESHOLD: f32 = 6.0;
@@ -1061,7 +1061,7 @@ impl CameraGpuRenderer {
         total_shutter: usize,
     ) {
         let count = affines.len().min(MAX_SHUTTER_SAMPLES);
-        let mut bytes = Vec::with_capacity(288);
+        let mut bytes = Vec::with_capacity(544);
         write_f32s(&mut bytes, &[screen_rect.x0 as f32, screen_rect.y0 as f32, src_sz[0] as f32, src_sz[1] as f32]);
         write_u32s(&mut bytes, &[count as u32, total_shutter.max(1) as u32, 0, 0]);
         for i in 0..MAX_SHUTTER_SAMPLES {
@@ -1272,6 +1272,7 @@ impl CameraGpuRenderer {
                 ParticleKind::Dust => 2u32,
                 ParticleKind::Sakura => 3u32,
                 ParticleKind::Embers => 4u32,
+                ParticleKind::WindMist => 5u32,
             };
             write_f32s(
                 &mut inst_bytes,
@@ -2149,7 +2150,7 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, acc_forma
     });
     let resample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("pc_cam_resample_bgl"),
-        entries: &[tex_bgl_entry(0), uniform_bgl_entry(2, 288, frag)],
+        entries: &[tex_bgl_entry(0), uniform_bgl_entry(2, 544, frag)],
     });
     let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("pc_cam_blur_bgl"),

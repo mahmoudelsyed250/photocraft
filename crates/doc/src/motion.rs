@@ -462,7 +462,7 @@ impl AnimChannelId {
             Self::FxWaveWavelength => (160.0, MIN_WAVELENGTH_PX, MAX_WAVELENGTH_PX),
             Self::FxWaveFrequency => (0.6, 0.0, MAX_ANIM_FX_FREQ_HZ),
             Self::FxWaveAngle => (0.0, -MAX_MOTION_ROTATION_DEG, MAX_MOTION_ROTATION_DEG),
-            Self::FxWaveSwayBias => (0.0, -1.0, 1.0),
+            Self::FxWaveSwayBias => (0.0, -3.0, 3.0),
             Self::FxTurbStrength => (8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX),
             Self::FxTurbScale => (140.0, MIN_WAVELENGTH_PX, MAX_WAVELENGTH_PX),
             Self::FxTurbSpeed => (0.4, 0.0, MAX_ANIM_FX_FREQ_HZ),

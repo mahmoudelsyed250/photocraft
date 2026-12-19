@@ -403,7 +403,7 @@ fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut Uni
         acc.upper_flattenable = false;
         return;
     }
-    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() {
+    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         acc.is_static = false;
     }
     if layer.advanced.knockout != Knockout::None {
@@ -999,6 +999,7 @@ fn layer_is_fast_rgba8_eligible(layer: &photocraft_doc::Layer) -> bool {
         || layer.advanced != AdvancedBlending::default()
         || layer.has_active_anim_fx()
         || layer.has_active_anim_motion()
+        || layer.has_active_anim_puppet()
     {
         return false;
     }
@@ -4434,5 +4435,72 @@ mod tests {
         assert!(f0.get(14, 30)[0] > 0.9, "frame 0 foreground should sit at rest position");
         assert!(f6.get(14, 30)[0] < 0.2, "frame 6 foreground should move away from rest position");
         assert!(f6.get(42, 30)[0] > 0.9, "frame 6 foreground should land at translated position");
+    }
+
+    #[test]
+    fn playblast_preserves_static_layer_anim_puppet() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::puppet::MAX_PUPPET_COORD_PX;
+        use photocraft_doc::{AnimPuppetDensity, AnimPuppetMode, CameraInterp, Layer, LayerPuppet, ScalarKey, Timeline};
+
+        let size = Size::new(64, 64);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("anim-puppet-playblast", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+
+        let mut bg = Layer::raster("Background", fmt);
+        bg.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 64), &[0.1, 0.1, 0.2, 1.0]);
+
+        let mut fg = Layer::raster("PuppetArm", fmt);
+        fg.surface_mut().unwrap().fill_rect(Rect::from_xywh(12, 24, 40, 16), &[1.0, 0.4, 0.1, 1.0]);
+
+        let mut puppet = LayerPuppet {
+            enabled: true,
+            mode: AnimPuppetMode::Normal,
+            density: AnimPuppetDensity::Normal,
+            expansion: 2.0,
+            ..Default::default()
+        };
+        let p_root = puppet.add_pin([16.0, 32.0], Some("Root".into())).expect("root pin");
+        let p_tip = puppet.add_pin([48.0, 32.0], Some("Tip".into())).expect("tip pin");
+        if let Some(root) = puppet.pin_mut(p_root) {
+            root.dx.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        if let Some(tip) = puppet.pin_mut(p_tip) {
+            tip.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            tip.dy.set_key(ScalarKey { frame: 8, value: -18.0, interp: CameraInterp::Hold, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        fg.anim_puppet = Some(Box::new(puppet));
+
+        doc.layers = vec![bg, fg];
+        assert!(!doc.has_video_layers());
+        assert!(doc.has_active_anim_puppet());
+
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: false,
+            resample: CameraResampleQuality::Bilinear,
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::Balanced,
+        };
+        assert!(!is_fast_rgba8_eligible(&doc, opts), "active LayerPuppet must bypass flat fast RGBA8 path");
+
+        let mut flattened = doc.clone();
+        flatten_static_spans_for_export(&mut flattened);
+        assert_eq!(flattened.layers.len(), 2, "static LayerPuppet layer must not be flattened into background");
+        assert!(flattened.layers[1].anim_puppet.is_some(), "LayerPuppet config must survive static-span flattening");
+
+        let f0 = render_playblast_frame(&flattened, 0, size.width, size.height, false, CameraResampleQuality::Bilinear);
+        let f8 = render_playblast_frame(&flattened, 8, size.width, size.height, false, CameraResampleQuality::Bilinear);
+        let max_diff = f0
+            .px
+            .iter()
+            .zip(&f8.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 0.25, "playblast frame 0 vs frame 8 must visibly animate static LayerPuppet, diff={max_diff}");
     }
 }

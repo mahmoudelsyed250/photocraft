@@ -4,14 +4,15 @@
 // zero optional extensions, single-return switches for DX12 FXC compatibility).
 //
 // Pass overview:
-// - Pass 1: fs_plane_resample      (up to 8 shutter samples in premultiplied RGBA)
+// - Pass 1: fs_plane_resample      (up to 16 shutter samples in premultiplied RGBA)
 // - Pass 2: fs_downsample_2x, fs_blur_rgba_h, fs_blur_rgba_v (DoF + HDR Bloom separable blur)
 // - Pass 3: fs_plane_composite     (unpremul + Atmospheric Haze + 26 Photoshop blend modes + additive particles)
-// - Pass 4: vs_particle, fs_particle (instanced Z-interleaved 2.5D particles: Rain/Snow/Dust/Sakura/Embers)
+// - Pass 4: vs_particle, fs_particle (instanced Z-interleaved 2.5D particles: Rain/Snow/Dust/Sakura/Embers/WindMist)
 // - Pass 5: fs_post_ca, fs_post_bloom_extract, fs_post_bloom_composite, fs_post_vig_grain_lb
 // - Pass 6: fs_camera_output       (HUD-pinned layer composite + optional Rec.709 Value Check -> premul sRGB RGBA8)
 
 const EDGE: f32 = 1e-4;
+const PI: f32 = 3.14159265359;
 const FRAC_1_SQRT_2: f32 = 0.70710678118;
 const F32_MAX: f32 = 0x1.fffffep+127f;
 
@@ -27,9 +28,9 @@ const VGL_FLAG_LETTERBOX: u32 = 8u;
 
 struct PlaneResampleUniform {
     roi_src: vec4<f32>,          // roi_x0, roi_y0, src_w, src_h
-    counts: vec4<u32>,           // sample_count (1..=8), total_shutter_samples, 0, 0
-    aff_row0: array<vec4<f32>, 8>, // (a, c, e, 0) mapping viewport_xy -> premul texel sx
-    aff_row1: array<vec4<f32>, 8>, // (b, d, f, 0) mapping viewport_xy -> premul texel sy
+    counts: vec4<u32>,           // sample_count (1..=16), total_shutter_samples, 0, 0
+    aff_row0: array<vec4<f32>, 16>, // (a, c, e, 0) mapping viewport_xy -> premul texel sx
+    aff_row1: array<vec4<f32>, 16>, // (b, d, f, 0) mapping viewport_xy -> premul texel sy
 };
 
 struct BlurUniform {
@@ -211,7 +212,7 @@ fn fs_straight_to_premul(@builtin(position) pos: vec4<f32>) -> @location(0) vec4
 fn fs_plane_resample(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let vp_pt = u_resample.roi_src.xy + pos.xy;
     let src_sz = vec2<i32>(i32(u_resample.roi_src.z), i32(u_resample.roi_src.w));
-    let count = min(u_resample.counts.x, 8u);
+    let count = min(u_resample.counts.x, 16u);
     let denom = f32(max(u_resample.counts.y, 1u));
     var acc = vec4<f32>(0.0);
     for (var i = 0u; i < count; i = i + 1u) {
@@ -546,18 +547,25 @@ fn particle_quad_corner(vi: u32) -> vec2<f32> {
     return c[vi];
 }
 
+fn snow_half_stretch(eff_r: f32, speed_mag: f32) -> f32 {
+    let stretch_t = clamp((speed_mag - 140.0) / 420.0, 0.0, 1.0);
+    return clamp(stretch_t * (speed_mag * 0.016 + eff_r * 1.4), 0.0, 140.0);
+}
+
 fn particle_bound(kind: u32, radius_px: f32, dof_blur_px: f32, vx: f32, vy: f32, aspect_y: f32) -> f32 {
     var b = radius_px + dof_blur_px + 2.0;
     switch kind {
         case 0u: { // Rain
             let speed_mag = length(vec2<f32>(vx, vy));
-            let streak_len = clamp(radius_px * 5.5 + speed_mag * 0.018, 4.0, 90.0);
-            let half_w = clamp(radius_px * 0.38 + dof_blur_px * 0.45, 0.55, 16.0);
+            let streak_len = clamp(radius_px * 6.5 + speed_mag * 0.024, 6.0, 450.0);
+            let half_w = clamp(radius_px * 0.22 + dof_blur_px * 0.42, 0.42, 24.0);
             let aa = max(1.0 + dof_blur_px * 0.45, 1.0);
             b = streak_len * 0.5 + half_w + aa * 0.5 + 1.5;
         }
         case 1u: { // Snow
-            b = max(radius_px, 0.4) + dof_blur_px * 0.75 + 1.5;
+            let eff_r = max(radius_px, 0.4) + dof_blur_px * 0.75;
+            let half_stretch = snow_half_stretch(eff_r, length(vec2<f32>(vx, vy)));
+            b = eff_r + half_stretch + 1.5;
         }
         case 2u: { // Dust
             b = (max(radius_px, 0.4) + dof_blur_px * 0.75) * 1.45 + 1.5;
@@ -570,6 +578,13 @@ fn particle_bound(kind: u32, radius_px: f32, dof_blur_px: f32, vx: f32, vy: f32,
         }
         case 4u: { // Embers
             b = (max(radius_px, 0.5) + dof_blur_px * 0.65) * 2.0 + 1.5;
+        }
+        case 5u: { // WindMist
+            let speed_mag = length(vec2<f32>(vx, vy));
+            let eff_r = max(radius_px, 0.8) + dof_blur_px * 0.85;
+            let rx_axis = clamp(eff_r * 4.5 + speed_mag * 0.045, eff_r * 2.5, 420.0);
+            let ry_axis = clamp(eff_r * 0.95, 1.2, 160.0);
+            b = max(rx_axis, ry_axis) * 1.55 + 2.0;
         }
         default: {
             b = radius_px + dof_blur_px + 2.0;
@@ -613,36 +628,51 @@ fn fs_particle(in: ParticleVOut) -> @location(0) vec4<f32> {
         case 0u: { // Rain
             let speed_mag = length(in.pos_vel.zw);
             let dir = select(vec2<f32>(0.0, 1.0), in.pos_vel.zw / max(speed_mag, 1e-4), speed_mag > 1e-3);
-            let streak_len = clamp(radius_px * 5.5 + speed_mag * 0.018, 4.0, 90.0);
+            let streak_len = clamp(radius_px * 6.5 + speed_mag * 0.024, 6.0, 450.0);
             let half_len = streak_len * 0.5;
-            let half_w = clamp(radius_px * 0.38 + dof_blur_px * 0.45, 0.55, 16.0);
-            let base_w = max(radius_px * 0.38, 0.55);
+            let base_w = max(radius_px * 0.22, 0.42);
+            let half_w = clamp(radius_px * 0.22 + dof_blur_px * 0.42, 0.42, 24.0);
             let dof_atten = clamp(pow(base_w / half_w, 0.85), 0.20, 1.0);
             let aa = max(1.0 + dof_blur_px * 0.45, 1.0);
             let along = r.x * dir.x + r.y * dir.y;
-            let perp = abs(r.x * (-dir.y) + r.y * dir.x);
-            let clamped_along = clamp(along, -half_len, half_len);
-            let dist = length(vec2<f32>(along - clamped_along, perp));
-            if (dist < half_w + aa * 0.5) {
-                let edge_cov = smoothstep01((half_w + aa * 0.5 - dist) / aa);
-                let u_taper = clamp((clamped_along + half_len) / max(streak_len, 1e-4), 0.0, 1.0);
-                let taper = 0.25 + 0.75 * u_taper;
-                cov = edge_cov * taper * alpha * dof_atten;
+            if (abs(along) < half_len) {
+                let u_taper = clamp((along + half_len) / max(streak_len, 1e-4), 0.0, 1.0);
+                let local_half_w = half_w * (0.45 + 0.55 * u_taper);
+                let perp = abs(r.x * (-dir.y) + r.y * dir.x);
+                if (perp < local_half_w + aa * 0.5) {
+                    let edge_cov = smoothstep01((local_half_w + aa * 0.5 - perp) / aa);
+                    let tip_weight = 0.35 + 0.65 * u_taper;
+                    let taper = pow(max(sin(PI * u_taper), 0.0), 0.85) * tip_weight;
+                    cov = edge_cov * taper * alpha * dof_atten;
+                }
             }
         }
         case 1u: { // Snow
             let base_r = max(radius_px, 0.4);
             let eff_r = base_r + dof_blur_px * 0.75;
-            let atten = clamp(pow(base_r / eff_r, 1.35), 0.18, 1.0);
+            let speed_mag = length(in.pos_vel.zw);
+            let half_stretch = snow_half_stretch(eff_r, speed_mag);
+            let dir = select(vec2<f32>(1.0, 0.0), in.pos_vel.zw / max(speed_mag, 1e-4), speed_mag > 1e-3);
+            let dof_atten = clamp(pow(base_r / eff_r, 1.35), 0.18, 1.0);
+            let stretch_atten = clamp(eff_r / (eff_r + half_stretch * 0.45), 0.32, 1.0);
             let outer = eff_r + 1.0;
-            let d = length(r);
+            var d = length(r);
+            var long_fade = 1.0;
+            if (half_stretch > 0.01) {
+                let along = r.x * dir.x + r.y * dir.y;
+                let perp = r.x * (-dir.y) + r.y * dir.x;
+                let clamped_along = clamp(along, -half_stretch, half_stretch);
+                d = length(vec2<f32>(along - clamped_along, perp));
+                let u_s = clamp((clamped_along + half_stretch) / (2.0 * half_stretch), 0.0, 1.0);
+                long_fade = 0.55 + 0.45 * max(sin(PI * u_s), 0.0);
+            }
             if (d < outer) {
                 let inv_r = 1.0 / max(eff_r, 0.5);
                 let soft_edge = clamp(0.35 + (dof_blur_px * inv_r) * 0.55, 0.25, 0.95);
                 let t = clamp(d * inv_r, 0.0, 1.0);
                 let shape_v = smoothstep01((1.0 - t) / soft_edge);
                 let aa = clamp(eff_r + 0.5 - d, 0.0, 1.0);
-                cov = min(shape_v, aa) * alpha * atten;
+                cov = min(shape_v, aa) * long_fade * alpha * dof_atten * stretch_atten;
             }
         }
         case 2u: { // Dust
@@ -691,6 +721,25 @@ fn fs_particle(in: ParticleVOut) -> @location(0) vec4<f32> {
                 cov = min(core + halo, 1.0) * fade * alpha * atten;
                 let heat = clamp(core * 0.55, 0.0, 0.65);
                 px_rgb = px_rgb + (vec3<f32>(1.0) - px_rgb) * heat;
+            }
+        }
+        case 5u: { // WindMist
+            let speed_mag = length(in.pos_vel.zw);
+            let dir = select(vec2<f32>(1.0, 0.0), in.pos_vel.zw / max(speed_mag, 1e-4), speed_mag > 1e-3);
+            let base_r = max(radius_px, 0.8);
+            let eff_r = base_r + dof_blur_px * 0.85;
+            let rx_axis = clamp(eff_r * 4.5 + speed_mag * 0.045, eff_r * 2.5, 420.0);
+            let ry_axis = clamp(eff_r * 0.95, 1.2, 160.0);
+            let atten = clamp(pow(base_r / eff_r, 0.85), 0.18, 1.0);
+            let along = r.x * dir.x + r.y * dir.y;
+            let perp = r.x * (-dir.y) + r.y * dir.x;
+            let nx = along / max(rx_axis, 0.5);
+            let ny = perp / max(ry_axis, 0.5);
+            let q2 = nx * nx + ny * ny;
+            if (q2 < 2.4025) {
+                let gauss = exp(-2.6 * q2);
+                let fade = smoothstep01((1.55 - sqrt(q2)) / 0.55);
+                cov = gauss * fade * 0.55 * alpha * atten;
             }
         }
         default: {

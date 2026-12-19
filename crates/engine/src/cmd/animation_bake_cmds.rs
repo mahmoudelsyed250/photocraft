@@ -640,7 +640,7 @@ fn anim_fx_disp_margin(layer: &Layer, frame: usize) -> i32 {
     let finite_clamp = |v: f32, d: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
     let max_amp = photocraft_doc::anim_fx::MAX_ANIM_FX_AMPLITUDE_PX;
     let wave_amp = if eff.wave.enabled { finite_clamp(eff.wave.amplitude_px, 10.0, 0.0, max_amp) } else { 0.0 };
-    let sway_bias = if eff.wave.enabled { finite_clamp(eff.wave.sway_bias, 0.0, -1.0, 1.0) } else { 0.0 };
+    let sway_bias = if eff.wave.enabled { finite_clamp(eff.wave.sway_bias, 0.0, -3.0, 3.0) } else { 0.0 };
     let turb = if eff.turbulence.enabled { finite_clamp(eff.turbulence.strength_px, 8.0, 0.0, max_amp) } else { 0.0 };
     (wave_amp * (1.0 + sway_bias.abs()) + turb).ceil() as i32 + 2
 }

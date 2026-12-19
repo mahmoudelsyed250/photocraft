@@ -1434,6 +1434,8 @@ mod tests {
             speed_px_s: -240.0,
             wind_px_s: 64.5,
             turbulence_px: 52.0,
+            gust_strength: 0.4,
+            swirl_strength: 0.25,
             z_min: -260.0,
             z_max: 420.0,
             color_rgb: [1.0, 0.86, 0.32],

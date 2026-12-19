@@ -131,18 +131,130 @@ fn smoothstep01(t: f32) -> f32 {
 }
 
 #[inline]
+fn snow_half_stretch(eff_r: f32, speed_mag: f32) -> f32 {
+    let stretch_t = ((speed_mag - 140.0) / 420.0).clamp(0.0, 1.0);
+    (stretch_t * (speed_mag * 0.016 + eff_r * 1.4)).clamp(0.0, 140.0)
+}
+
+#[inline]
+fn wind_mist_axes(radius_px: f32, dof_blur_px: f32, speed_mag: f32) -> (f32, f32, f32, f32) {
+    let base_r = radius_px.max(0.8);
+    let eff_r = base_r + dof_blur_px * 0.85;
+    let rx_axis = (eff_r * 4.5 + speed_mag * 0.045).clamp(eff_r * 2.5, 420.0);
+    let ry_axis = (eff_r * 0.95).clamp(1.2, 160.0);
+    (base_r, eff_r, rx_axis, ry_axis)
+}
+
+#[inline]
+fn eval_wind_gust(seed: u64, t_sec: f64, z_offset: f32, wind_px_s: f32, speed_px_s: f32, gust_strength: f32) -> (f32, f32, f32, f32) {
+    if gust_strength <= 1e-4 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let p0 = f64::from(particle_unit_f32(seed, 0, 99)) * std::f64::consts::TAU;
+    let t = t_sec - f64::from(z_offset) * 0.0004;
+    let p1 = p0;
+    let p2 = p0 * 1.7 + 1.1;
+    let p3 = p0 * 0.6 + 2.4;
+    let (w1, w2, w3) = (0.55_f64, 1.23_f64, 0.27_f64);
+
+    // Non-negative multi-frequency gust velocity envelope [0.0..=1.10] and its exact time integral.
+    let env_v = 0.55 + 0.25 * (w1 * t + p1).sin() + 0.18 * (w2 * t + p2).sin() + 0.12 * (w3 * t + p3).sin();
+    let env_d = 0.55 * t
+        - (0.25 / w1) * ((w1 * t + p1).cos() - p1.cos())
+        - (0.18 / w2) * ((w2 * t + p2).cos() - p2.cos())
+        - (0.12 / w3) * ((w3 * t + p3).cos() - p3.cos());
+
+    let tilt_v = 0.25 * (w1 * t + p1).sin() + 0.18 * (w2 * t + p2).sin();
+    let tilt_d = -(0.25 / w1) * ((w1 * t + p1).cos() - p1.cos()) - (0.18 / w2) * ((w2 * t + p2).cos() - p2.cos());
+
+    let wind_sign = if wind_px_s < 0.0 { -1.0 } else { 1.0 };
+    let speed_sign = if speed_px_s < 0.0 { -1.0 } else { 1.0 };
+    let amp_x = f64::from(gust_strength) * f64::from(wind_px_s.abs().max(220.0)) * wind_sign * 0.95;
+    let amp_y = f64::from(gust_strength) * f64::from(speed_px_s.abs().max(60.0)) * speed_sign * 0.18;
+    ((amp_x * env_d) as f32, (amp_y * tilt_d) as f32, (amp_x * env_v) as f32, (amp_y * tilt_v) as f32)
+}
+
+#[inline]
+fn eval_swirl_flow(
+    p: &photocraft_doc::CameraParticles,
+    pos: [f32; 2],
+    z: f32,
+    t_sec: f64,
+    doc_max: f32,
+) -> (f32, f32, f32, f32) {
+    if p.swirl_strength <= 1e-4 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let [bx, by] = pos;
+    let s_off = f64::from(particle_unit_f32(p.seed, 0, 107)) * std::f64::consts::TAU;
+    let k = 1.0 / f64::from((doc_max * 0.28).max(80.0));
+    let px1 = f64::from(bx) * k + t_sec * 0.45 + f64::from(z) * 0.0018 + s_off;
+    let py1 = f64::from(by) * k - t_sec * 0.31 + f64::from(z) * 0.0013 + s_off * 1.3;
+    let px2 = f64::from(bx) * (k * 2.1) - t_sec * 0.85 + f64::from(z) * 0.0031 + s_off * 2.1;
+    let py2 = f64::from(by) * (k * 2.1) + t_sec * 0.67 - f64::from(z) * 0.0024 + s_off * 0.7;
+
+    let (sx1, cx1) = px1.sin_cos();
+    let (sy1, cy1) = py1.sin_cos();
+    let (sx2, cx2) = px2.sin_cos();
+    let (sy2, cy2) = py2.sin_cos();
+
+    let curl_x = cx1 * cy1 - 0.45 * sx2 * sy2;
+    let curl_y = sx1 * sy1 - 0.45 * cx2 * cy2;
+    let d_curl_x = (-sx1 * cy1 * 0.45 + cx1 * sy1 * 0.31) - 0.45 * (-cx2 * sy2 * 0.85 + sx2 * cy2 * 0.67);
+    let d_curl_y = (cx1 * sy1 * 0.45 - sx1 * cy1 * 0.31) - 0.45 * (sx2 * cy2 * 0.85 - cx2 * sy2 * 0.67);
+
+    let amp_px = f64::from(p.swirl_strength * (doc_max * 0.085 + p.turbulence_px * 0.45).clamp(18.0, 320.0));
+    let dx = (amp_px * curl_x) as f32;
+    let dy = (amp_px * curl_y) as f32;
+    let vx = (amp_px * d_curl_x + f64::from(p.swirl_strength) * 260.0 * curl_x) as f32;
+    let vy = (amp_px * d_curl_y + f64::from(p.swirl_strength) * 260.0 * curl_y) as f32;
+    (dx, dy, vx, vy)
+}
+
+#[inline]
+fn eval_rain_sheet_mod(
+    p: &photocraft_doc::CameraParticles,
+    pos: [f32; 2],
+    z: f32,
+    z_norm: f32,
+    t_sec: f64,
+    doc_max: f32,
+) -> f32 {
+    let [wx, wy] = pos;
+    let off = f64::from(particle_unit_f32(p.seed, 0, 113)) * std::f64::consts::TAU;
+    let k_sheet = 1.0 / f64::from((doc_max * 0.22).max(64.0));
+    let s_rate = 1.8 + f64::from(p.gust_strength) * 1.4;
+    let wave = ((f64::from(wx) * k_sheet - t_sec * s_rate + f64::from(z) * 0.004 + off).sin()
+        * (f64::from(wy) * (k_sheet * 0.55) + f64::from(z) * 0.0025 - t_sec * 0.9 + off * 0.7).cos()) as f32
+        * 0.5
+        + 0.5;
+    let sheet_mod = 0.42 + 0.58 * smoothstep01(wave);
+    let depth_opacity = 1.0 - 0.38 * z_norm;
+    (sheet_mod * depth_opacity).clamp(0.18, 1.0)
+}
+
+#[inline]
 fn particle_cull_bound(kind: ParticleKind, radius_px: f32, dof_blur_px: f32, vx: f32, vy: f32) -> f32 {
     match kind {
         ParticleKind::Rain => {
             let speed_mag = vx.hypot(vy);
-            let streak_len = (radius_px * 5.5 + speed_mag * 0.018).clamp(4.0, 90.0);
-            let half_w = (radius_px * 0.38 + dof_blur_px * 0.45).clamp(0.55, 16.0);
-            streak_len * 0.5 + half_w + 1.5
+            let streak_len = (radius_px * 6.5 + speed_mag * 0.024).clamp(6.0, 450.0);
+            let half_w = (radius_px * 0.22 + dof_blur_px * 0.42).clamp(0.42, 24.0);
+            let aa = (1.0 + dof_blur_px * 0.45).max(1.0);
+            streak_len * 0.5 + half_w + aa * 0.5 + 1.5
         }
-        ParticleKind::Snow => radius_px + dof_blur_px * 0.75 + 1.5,
+        ParticleKind::Snow => {
+            let eff_r = radius_px.max(0.4) + dof_blur_px * 0.75;
+            let half_stretch = snow_half_stretch(eff_r, vx.hypot(vy));
+            eff_r + half_stretch + 1.5
+        }
         ParticleKind::Dust => (radius_px + dof_blur_px * 0.75) * 1.45 + 1.5,
         ParticleKind::Sakura => radius_px * 1.25 + dof_blur_px * 0.75 + 1.5,
         ParticleKind::Embers => (radius_px + dof_blur_px * 0.65) * 2.1 + 1.5,
+        ParticleKind::WindMist => {
+            let (_, _, rx_axis, ry_axis) = wind_mist_axes(radius_px, dof_blur_px, vx.hypot(vy));
+            rx_axis.max(ry_axis) * 1.55 + 2.0
+        }
     }
 }
 
@@ -209,7 +321,9 @@ pub fn evaluate_particles_for_camera(
         ParticleKind::Dust => 0.7,
         ParticleKind::Sakura => 1.6,
         ParticleKind::Embers => 2.2,
+        ParticleKind::WindMist => 0.85,
     };
+    let doc_max = doc_w.max(doc_h);
 
     let mut out = Vec::with_capacity(usize::from(p.count));
 
@@ -269,17 +383,25 @@ pub fn evaluate_particles_for_camera(
             continue;
         }
 
-        let speed_mul = 0.75 + 0.50 * u_speed;
+        let z_norm = if z_span > 1e-4 { ((z - p.z_min) / z_span).clamp(0.0, 1.0) } else { 0.5 };
+        let depth_speed = if p.kind == ParticleKind::Rain { 1.28 - 0.56 * z_norm } else { 1.0 };
+        let speed_mul = (0.75 + 0.50 * u_speed) * depth_speed;
         let phase = f64::from(u_phase) * std::f64::consts::TAU;
         let angle_x = t_sec * turb_freq + phase;
         let angle_y = t_sec * (turb_freq * 0.83) + phase * 1.37;
         let sway_x = angle_x.sin() as f32 * p.turbulence_px;
         let sway_y = angle_y.cos() as f32 * (p.turbulence_px * 0.35);
 
-        let raw_x = u_x * span_x + (p.wind_px_s * speed_mul) * (t_sec as f32) + sway_x;
-        let raw_y = u_y * span_y + (p.speed_px_s * speed_mul) * (t_sec as f32) + sway_y;
-        let wx = raw_x.rem_euclid(span_x) - margin;
-        let wy = raw_y.rem_euclid(span_y) - margin;
+        let (gust_dx, gust_dy, gust_vx, gust_vy) =
+            eval_wind_gust(p.seed, t_sec, z - p.z_min, p.wind_px_s, p.speed_px_s, p.gust_strength);
+        let base_raw_x = u_x * span_x + (p.wind_px_s * speed_mul) * (t_sec as f32) + gust_dx * speed_mul + sway_x;
+        let base_raw_y = u_y * span_y + (p.speed_px_s * speed_mul) * (t_sec as f32) + gust_dy * speed_mul + sway_y;
+        let bx = base_raw_x.rem_euclid(span_x) - margin;
+        let by = base_raw_y.rem_euclid(span_y) - margin;
+
+        let (swirl_dx, swirl_dy, swirl_vx, swirl_vy) = eval_swirl_flow(&p, [bx, by], z, t_sec, doc_max);
+        let wx = (bx + swirl_dx + margin).rem_euclid(span_x) - margin;
+        let wy = (by + swirl_dy + margin).rem_euclid(span_y) - margin;
 
         let dx = f64::from(wx) - (doc_cx + pan_x);
         let dy = f64::from(wy) - (doc_cy + pan_y);
@@ -289,8 +411,14 @@ pub fn evaluate_particles_for_camera(
             continue;
         }
 
-        let vx_doc = f64::from(p.wind_px_s * speed_mul + (angle_x.cos() * turb_freq) as f32 * p.turbulence_px);
-        let vy_doc = f64::from(p.speed_px_s * speed_mul - (angle_y.sin() * turb_freq * 0.83) as f32 * (p.turbulence_px * 0.35));
+        let vx_doc = f64::from(
+            (p.wind_px_s + gust_vx) * speed_mul + (angle_x.cos() * turb_freq) as f32 * p.turbulence_px + swirl_vx,
+        );
+        let vy_doc = f64::from(
+            (p.speed_px_s + gust_vy) * speed_mul
+                - (angle_y.sin() * turb_freq * 0.83) as f32 * (p.turbulence_px * 0.35)
+                + swirl_vy,
+        );
         let vx = ((vx_doc * cos_r + vy_doc * sin_r) * scale_vp) as f32;
         let vy = ((-vx_doc * sin_r + vy_doc * cos_r) * scale_vp) as f32;
         if !vx.is_finite() || !vy.is_finite() {
@@ -311,18 +439,21 @@ pub fn evaluate_particles_for_camera(
             rgb[2] = clamp01(rgb[2] * inv_hf + clamp01(hr[2]) * hf);
         }
 
-        let twinkle = match p.kind {
+        let kind_mod = match p.kind {
             ParticleKind::Dust | ParticleKind::Embers => clamp01(0.65 + 0.35 * (t_sec * 3.0 + phase).sin() as f32),
-            _ => 1.0,
+            ParticleKind::Rain => eval_rain_sheet_mod(&p, [wx, wy], z, z_norm, t_sec, doc_max),
+            ParticleKind::WindMist => clamp01(0.35 + 0.65 * smoothstep01(0.5 + 0.5 * (t_sec * 0.9 + phase).sin() as f32)),
+            ParticleKind::Snow | ParticleKind::Sakura => 1.0,
         };
         let var_alpha = 0.75 + 0.25 * u_alpha;
-        let alpha = clamp01(p.opacity * proj.near_alpha * twinkle * var_alpha);
+        let alpha = clamp01(p.opacity * proj.near_alpha * kind_mod * var_alpha);
         if alpha <= 1e-4 {
             continue;
         }
 
-        let radius_px = (p.size_px * (0.65 + 0.70 * u_size) * 0.5 * proj.scale * base_pose.zoom * res_scale).clamp(0.4, 96.0);
-        let dof_blur_px = (proj.blur_radius_px * res_scale).clamp(0.0, 48.0);
+        let radius_px = (p.size_px * (0.65 + 0.70 * u_size) * 0.5 * proj.scale * base_pose.zoom * res_scale).clamp(0.4, 256.0);
+        let far_rain_mist = if p.kind == ParticleKind::Rain { z_norm * 0.85 * res_scale } else { 0.0 };
+        let dof_blur_px = (proj.blur_radius_px * res_scale + far_rain_mist).clamp(0.0, 120.0);
         let bound = particle_cull_bound(p.kind, radius_px, dof_blur_px, vx, vy);
         if sx + bound < 0.0 || sx - bound > out_w || sy + bound < 0.0 || sy - bound > out_h {
             continue;
@@ -421,10 +552,10 @@ fn clamped_bbox(min_x: f32, max_x: f32, min_y: f32, max_y: f32, w: i32, y_clip: 
 fn rasterize_rain(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let speed_mag = p.vx.hypot(p.vy);
     let (dir_x, dir_y) = if speed_mag > 1e-3 { (p.vx / speed_mag, p.vy / speed_mag) } else { (0.0, 1.0) };
-    let length = (p.radius_px * 5.5 + speed_mag * 0.018).clamp(4.0, 90.0);
+    let length = (p.radius_px * 6.5 + speed_mag * 0.024).clamp(6.0, 450.0);
     let half_len = length * 0.5;
-    let half_w = (p.radius_px * 0.38 + p.dof_blur_px * 0.45).clamp(0.55, 16.0);
-    let base_w = (p.radius_px * 0.38).max(0.55);
+    let base_w = (p.radius_px * 0.22).max(0.42);
+    let half_w = (p.radius_px * 0.22 + p.dof_blur_px * 0.42).clamp(0.42, 24.0);
     let dof_atten = (base_w / half_w).powf(0.85).clamp(0.20, 1.0);
     let aa = (1.0 + p.dof_blur_px * 0.45).max(1.0);
     let pad = half_w + aa * 0.5 + 1.0;
@@ -443,16 +574,22 @@ fn rasterize_rain(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &Pro
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
             let along = rx * dir_x + ry * dir_y;
-            let perp = (rx * (-dir_y) + ry * dir_x).abs();
-            let clamped_along = along.clamp(-half_len, half_len);
-            let dist = (along - clamped_along).hypot(perp);
-            if dist >= half_w + aa * 0.5 {
+            if along.abs() >= half_len {
                 continue;
             }
-            let edge_cov = smoothstep01((half_w + aa * 0.5 - dist) / aa);
-            let u_taper = ((clamped_along + half_len) * inv_len).clamp(0.0, 1.0);
-            let taper = 0.25 + 0.75 * u_taper;
+            let u_taper = ((along + half_len) * inv_len).clamp(0.0, 1.0);
+            let local_half_w = half_w * (0.45 + 0.55 * u_taper);
+            let perp = (rx * (-dir_y) + ry * dir_x).abs();
+            if perp >= local_half_w + aa * 0.5 {
+                continue;
+            }
+            let edge_cov = smoothstep01((local_half_w + aa * 0.5 - perp) / aa);
+            let tip_weight = 0.35 + 0.65 * u_taper;
+            let taper = (std::f32::consts::PI * u_taper).sin().max(0.0).powf(0.85) * tip_weight;
             let cov = edge_cov * taper * alpha_scale;
+            if cov <= 1e-6 {
+                continue;
+            }
             if let Some(dst) = px.get_mut(row_off + x) {
                 blend_particle_pixel(dst, p.rgb, cov, p.additive);
             }
@@ -463,30 +600,48 @@ fn rasterize_rain(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &Pro
 fn rasterize_snow(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let base_r = p.radius_px.max(0.4);
     let eff_r = base_r + p.dof_blur_px * 0.75;
-    let atten = (base_r / eff_r).powf(1.35).clamp(0.18, 1.0);
-    let outer = eff_r + 1.0;
-    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, y_clip) else {
+    let speed_mag = p.vx.hypot(p.vy);
+    let half_stretch = snow_half_stretch(eff_r, speed_mag);
+    let (dir_x, dir_y) = if speed_mag > 1e-3 { (p.vx / speed_mag, p.vy / speed_mag) } else { (1.0, 0.0) };
+    let dof_atten = (base_r / eff_r).powf(1.35).clamp(0.18, 1.0);
+    let stretch_atten = (eff_r / (eff_r + half_stretch * 0.45)).clamp(0.32, 1.0);
+
+    let pad = eff_r + 1.0;
+    let ex = (dir_x * half_stretch).abs();
+    let ey = (dir_y * half_stretch).abs();
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - ex - pad, p.sx + ex + pad, p.sy - ey - pad, p.sy + ey + pad, w as i32, y_clip) else {
         return;
     };
 
     let inv_r = 1.0 / eff_r.max(0.5);
     let soft_edge = (0.35 + (p.dof_blur_px * inv_r) * 0.55).clamp(0.25, 0.95);
     let inv_soft = 1.0 / soft_edge;
-    let alpha_scale = p.alpha * atten;
+    let alpha_scale = p.alpha * dof_atten * stretch_atten;
+    let stretched = half_stretch > 0.01;
+    let inv_stretch_len = if stretched { 0.5 / half_stretch } else { 0.0 };
 
     for y in y0..y1 {
         let ry = (y as f32 + 0.5) - p.sy;
         let row_off = (y - y_clip.0) * w;
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
-            let d = rx.hypot(ry);
-            if d >= outer {
+            let (d, long_fade) = if stretched {
+                let along = rx * dir_x + ry * dir_y;
+                let perp = rx * (-dir_y) + ry * dir_x;
+                let clamped_along = along.clamp(-half_stretch, half_stretch);
+                let dist = (along - clamped_along).hypot(perp);
+                let u_s = ((clamped_along + half_stretch) * inv_stretch_len).clamp(0.0, 1.0);
+                (dist, 0.55 + 0.45 * (std::f32::consts::PI * u_s).sin().max(0.0))
+            } else {
+                (rx.hypot(ry), 1.0)
+            };
+            if d >= pad {
                 continue;
             }
             let t = (d * inv_r).clamp(0.0, 1.0);
             let shape = smoothstep01((1.0 - t) * inv_soft);
             let aa = (eff_r + 0.5 - d).clamp(0.0, 1.0);
-            let cov = shape.min(aa) * alpha_scale;
+            let cov = shape.min(aa) * long_fade * alpha_scale;
             if let Some(dst) = px.get_mut(row_off + x) {
                 blend_particle_pixel(dst, p.rgb, cov, p.additive);
             }
@@ -611,6 +766,50 @@ fn rasterize_embers(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &P
     }
 }
 
+fn rasterize_wind_mist(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
+    let speed_mag = p.vx.hypot(p.vy);
+    let (dir_x, dir_y) = if speed_mag > 1e-3 { (p.vx / speed_mag, p.vy / speed_mag) } else { (1.0, 0.0) };
+    let (base_r, eff_r, rx_axis, ry_axis) = wind_mist_axes(p.radius_px, p.dof_blur_px, speed_mag);
+    let atten = (base_r / eff_r).powf(0.85).clamp(0.18, 1.0);
+
+    let outer_x = (dir_x * rx_axis * 1.55).abs() + (dir_y * ry_axis * 1.55).abs() + 2.0;
+    let outer_y = (dir_y * rx_axis * 1.55).abs() + (dir_x * ry_axis * 1.55).abs() + 2.0;
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer_x, p.sx + outer_x, p.sy - outer_y, p.sy + outer_y, w as i32, y_clip) else {
+        return;
+    };
+
+    let inv_rx = 1.0 / rx_axis.max(0.5);
+    let inv_ry = 1.0 / ry_axis.max(0.5);
+    let alpha_scale = p.alpha * atten * 0.55;
+    const MAX_Q: f32 = 1.55;
+    const MAX_Q2: f32 = MAX_Q * MAX_Q;
+
+    for y in y0..y1 {
+        let ry = (y as f32 + 0.5) - p.sy;
+        let row_off = (y - y_clip.0) * w;
+        for x in x0..x1 {
+            let rx = (x as f32 + 0.5) - p.sx;
+            let along = rx * dir_x + ry * dir_y;
+            let perp = rx * (-dir_y) + ry * dir_x;
+            let nx = along * inv_rx;
+            let ny = perp * inv_ry;
+            let q2 = nx * nx + ny * ny;
+            if q2 >= MAX_Q2 {
+                continue;
+            }
+            let gauss = (-2.6 * q2).exp();
+            let fade = smoothstep01((MAX_Q - q2.sqrt()) / 0.55);
+            let cov = gauss * fade * alpha_scale;
+            if cov <= 1e-6 {
+                continue;
+            }
+            if let Some(dst) = px.get_mut(row_off + x) {
+                blend_particle_pixel(dst, p.rgb, cov, p.additive);
+            }
+        }
+    }
+}
+
 fn rasterize_particles_band(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), particles: &[ProjectedParticle]) {
     for p in particles {
         match p.kind {
@@ -619,6 +818,7 @@ fn rasterize_particles_band(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize
             ParticleKind::Dust => rasterize_dust(px, w, y_clip, p),
             ParticleKind::Sakura => rasterize_sakura(px, w, y_clip, p),
             ParticleKind::Embers => rasterize_embers(px, w, y_clip, p),
+            ParticleKind::WindMist => rasterize_wind_mist(px, w, y_clip, p),
         }
     }
 }
@@ -706,6 +906,7 @@ mod tests {
                 secondary_color_rgb: [1.0, 0.0, 0.0],
                 additive: false,
                 seed: 7,
+                ..CameraParticles::default()
             },
             ..CameraTrack::default()
         };
@@ -734,13 +935,14 @@ mod tests {
         assert_eq!(behind_red_pixels, 0, "particles behind opaque Z=0 wall must be completely occluded");
         assert!(front_red_pixels > 20, "particles in front of Z=0 wall must render visibly, got {front_red_pixels}");
 
-        // 4. All 5 ParticleKinds render finite non-NaN pixels cleanly (both alpha-over and additive).
+        // 4. All 6 ParticleKinds render finite non-NaN pixels cleanly (both alpha-over and additive).
         for (kind, additive) in [
             (ParticleKind::Rain, false),
             (ParticleKind::Snow, false),
             (ParticleKind::Dust, true),
             (ParticleKind::Sakura, false),
             (ParticleKind::Embers, true),
+            (ParticleKind::WindMist, false),
         ] {
             let cam_k = CameraTrack {
                 particles: CameraParticles {
@@ -758,6 +960,7 @@ mod tests {
                     secondary_color_rgb: [0.6, 0.85, 1.0],
                     additive,
                     seed: 19,
+                    ..CameraParticles::default()
                 },
                 ..CameraTrack::default()
             };
@@ -838,6 +1041,7 @@ mod tests {
             (ParticleKind::Dust, true),
             (ParticleKind::Sakura, false),
             (ParticleKind::Embers, true),
+            (ParticleKind::WindMist, false),
             (ParticleKind::Snow, true),
             (ParticleKind::Embers, false),
         ];
@@ -854,6 +1058,8 @@ mod tests {
                     speed_px_s: 260.0,
                     wind_px_s: -110.0,
                     turbulence_px: 24.0,
+                    gust_strength: 0.45,
+                    swirl_strength: 0.35,
                     z_min: -180.0,
                     z_max: 240.0,
                     color_rgb: [0.95, 0.45, 0.25],
@@ -886,5 +1092,119 @@ mod tests {
         assert_eq!(par_buf.px, seq_buf.px, "parallel 64-row strip rasterizer must match sequential bit-for-bit");
         let changed = par_buf.px.iter().filter(|p| (p[0] - 0.15).abs() > 1e-3 || (p[3] - 0.75).abs() > 1e-3).count();
         assert!(changed > 500, "expected substantial visible particle coverage across strips, got {changed}");
+    }
+
+    fn assert_buffer_finite_unit(buf: &Buffer, label: &str) {
+        for px in &buf.px {
+            for &ch in px {
+                assert!(ch.is_finite() && (0.0..=1.0).contains(&ch), "{label} produced invalid pixel {px:?}");
+            }
+        }
+    }
+
+    fn assert_blizzard_determinism(size: Size, shutter: &[(CameraPose, CameraDepthPose)]) {
+        let blizzard_cam = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            particles: CameraParticles {
+                enabled: true,
+                kind: ParticleKind::Snow,
+                count: 3_200,
+                size_px: 7.0,
+                opacity: 0.9,
+                speed_px_s: 360.0,
+                wind_px_s: -950.0,
+                turbulence_px: 85.0,
+                gust_strength: 0.8,
+                swirl_strength: 0.7,
+                z_min: -450.0,
+                z_max: 850.0,
+                color_rgb: [0.96, 0.98, 1.0],
+                secondary_color_rgb: [0.80, 0.90, 1.0],
+                additive: false,
+                seed: 77,
+            },
+            ..CameraTrack::default()
+        };
+        let render_at = |f: usize| {
+            let proj = evaluate_particles_for_camera(size, size, &blizzard_cam, shutter, f, 24.0, true);
+            let mut buf = Buffer::transparent(Rect::from_size(size));
+            rasterize_particles(&mut buf, &proj);
+            assert_buffer_finite_unit(&buf, "blizzard");
+            buf
+        };
+        let forward: Vec<Buffer> = [0usize, 3, 7, 12].into_iter().map(render_at).collect();
+        let mut backward: Vec<Buffer> = [12usize, 7, 3, 0].into_iter().map(render_at).collect();
+        backward.reverse();
+        for (i, (a, b)) in forward.iter().zip(backward.iter()).enumerate() {
+            assert_eq!(a.px, b.px, "blizzard frame index {i} must be bit-exact forward vs backward");
+        }
+        assert_ne!(forward[0].px, forward[3].px, "blizzard must animate visibly across frames");
+        let blizzard_vis = forward[1].px.iter().filter(|px| px[3] > 0.05).count();
+        assert!(blizzard_vis > 100, "blizzard must render substantial visible snow, got {blizzard_vis}");
+    }
+
+    fn assert_wind_mist_and_tapered_rain(size: Size, shutter: &[(CameraPose, CameraDepthPose)]) {
+        let mist_cam = CameraTrack {
+            particles: CameraParticles {
+                enabled: true,
+                kind: ParticleKind::WindMist,
+                count: 400,
+                size_px: 18.0,
+                opacity: 0.75,
+                speed_px_s: 40.0,
+                wind_px_s: -650.0,
+                turbulence_px: 40.0,
+                gust_strength: 0.6,
+                swirl_strength: 0.5,
+                z_min: -300.0,
+                z_max: 500.0,
+                color_rgb: [0.92, 0.96, 1.0],
+                secondary_color_rgb: [0.78, 0.86, 0.95],
+                additive: false,
+                seed: 88,
+            },
+            ..CameraTrack::default()
+        };
+        let mist_a = evaluate_particles_for_camera(size, size, &mist_cam, shutter, 5, 24.0, false);
+        let mist_b = evaluate_particles_for_camera(size, size, &mist_cam, shutter, 5, 24.0, false);
+        let mut mist_buf_a = Buffer::transparent(Rect::from_size(size));
+        let mut mist_buf_b = Buffer::transparent(Rect::from_size(size));
+        rasterize_particles(&mut mist_buf_a, &mist_a);
+        rasterize_particles(&mut mist_buf_b, &mist_b);
+        assert_eq!(mist_buf_a.px, mist_buf_b.px, "WindMist must render bit-exact deterministically");
+        assert_buffer_finite_unit(&mist_buf_a, "WindMist");
+        let mist_vis = mist_buf_a.px.iter().filter(|px| px[3] > 0.02).count();
+        assert!(mist_vis > 50, "WindMist must render visible wisps, got {mist_vis}");
+
+        let rain_p = ProjectedParticle {
+            z: 0.0,
+            sx: 64.0,
+            sy: 64.0,
+            vx: 0.0,
+            vy: 4_000.0,
+            radius_px: 4.0,
+            dof_blur_px: 0.0,
+            rot_rad: 0.0,
+            aspect_y: 1.0,
+            rgb: [0.85, 0.92, 1.0],
+            alpha: 1.0,
+            kind: ParticleKind::Rain,
+            additive: false,
+        };
+        let mut rain_buf = Buffer::transparent(Rect::from_size(size));
+        rasterize_particles(&mut rain_buf, &[rain_p]);
+        let mid_alpha = rain_buf.get(64, 70)[3];
+        let near_tail_alpha = rain_buf.get(64, 5)[3];
+        assert!(mid_alpha > 0.4, "rain streak body must be clearly visible, got {mid_alpha}");
+        assert!(near_tail_alpha < mid_alpha * 0.35, "rain tail must taper smoothly toward tip: tail={near_tail_alpha}, mid={mid_alpha}");
+        assert_eq!((rain_buf.get(64, 2)[3], rain_buf.get(64, 126)[3]), (0.0, 0.0), "rain must fade to 0.0 at both streak tips");
+    }
+
+    #[test]
+    fn particles_blizzard_gusts_swirl_and_wind_mist_render_deterministically() {
+        let size = Size::new(128, 128);
+        let shutter = [(CameraPose::default(), CameraDepthPose::default())];
+        assert_blizzard_determinism(size, &shutter);
+        assert_wind_mist_and_tapered_rain(size, &shutter);
     }
 }

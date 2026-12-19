@@ -258,7 +258,7 @@ impl WavePatch {
             wavelength_px: opt_f32(cmd, o, "wavelengthPx", MIN_WAVELENGTH_PX, MAX_WAVELENGTH_PX)?,
             frequency_hz: opt_f32(cmd, o, "frequencyHz", 0.0, MAX_ANIM_FX_FREQ_HZ)?,
             angle_deg: opt_f32(cmd, o, "angleDeg", -360.0, 360.0)?,
-            sway_bias: opt_f32(cmd, o, "swayBias", -1.0, 1.0)?,
+            sway_bias: opt_f32(cmd, o, "swayBias", -3.0, 3.0)?,
             anchor_mode,
             anchor_softness: opt_f32(cmd, o, "anchorSoftness", 0.0, 1.0)?,
         })
@@ -1314,7 +1314,7 @@ fn fx_mask_paint(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(m)) if m == "move" => (false, "move"),
         Some(v) => return Err(bad(cmd, format!("`mode` must be \"pin\" or \"move\", got {v}"))),
     };
-    let radius = opt_f32(cmd, obj, "radius", 1.0, 500.0)?.unwrap_or(32.0);
+    let radius = opt_f32(cmd, obj, "radius", 1.0, 1_500.0)?.unwrap_or(32.0);
     let hardness = opt_f32(cmd, obj, "hardness", 0.0, 1.0)?.unwrap_or(0.5);
     let strength = opt_f32(cmd, obj, "strength", 0.01, 1.0)?.unwrap_or(1.0);
     let id = layer_param(s, p)?;
@@ -1871,7 +1871,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..200?,"wavelengthPx":8..2000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-1..1?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..200?,"scalePx":8..2000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..120?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..120?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..60?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..24?,"scalePx":4..200?,"holdFrames":0..24?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-4000..4000?,"speedYPxS":-4000..4000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..64?}?}"##,
+            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?}?,"wave":{"enabled":bool?,"amplitudePx":0..600?,"wavelengthPx":8..6000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-3..3?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?}?,"turbulence":{"enabled":bool?,"strengthPx":0..600?,"scalePx":8..6000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..300?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..350?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..150?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..64?,"scalePx":4..200?,"holdFrames":0..24?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-16000..16000?,"speedYPxS":-16000..16000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..256?}?}"##,
             enabled: has_layer_target,
             run: fx_set,
             journal: true,
@@ -1901,7 +1901,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Paint Anim FX Motion Mask",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"points":[[x,y],...],"mode":"pin|move"="pin","radius":1..500=32,"hardness":0..1=0.5,"strength":0.01..1=1}"##,
+            params: r##"{"layer":id?,"points":[[x,y],...],"mode":"pin|move"="pin","radius":1..1500=32,"hardness":0..1=0.5,"strength":0.01..1=1}"##,
             enabled: has_layer_target,
             run: fx_mask_paint,
             journal: true,
@@ -2488,11 +2488,11 @@ mod tests {
             json!({ "celShading": { "lightAngleDeg": 500.0 } }),
             json!({ "celShading": { "lightAngleDeg": -500.0 } }),
             json!({ "celShading": { "shadowWidthPx": -1.0 } }),
-            json!({ "celShading": { "shadowWidthPx": 200.0 } }),
+            json!({ "celShading": { "shadowWidthPx": 400.0 } }),
             json!({ "celShading": { "shadowSoftness": 1.5 } }),
             json!({ "celShading": { "shadowOpacity": f32::NAN } }),
             json!({ "celShading": { "shadowColorRgb": [1.5, 0.0, 0.0] } }),
-            json!({ "celShading": { "rimWidthPx": 80.0 } }),
+            json!({ "celShading": { "rimWidthPx": 200.0 } }),
             json!({ "celShading": { "rimIntensity": 3.0 } }),
             json!({ "celShading": { "rimIntensity": f32::INFINITY } }),
             json!({ "celShading": { "rimColorRgb": [0.5, 0.5] } }),

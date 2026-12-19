@@ -13,11 +13,11 @@ use photocraft_raster::Surface;
 use serde::{Deserialize, Serialize};
 
 /// Largest wave amplitude / turbulence strength, in document pixels.
-pub const MAX_ANIM_FX_AMPLITUDE_PX: f32 = 200.0;
+pub const MAX_ANIM_FX_AMPLITUDE_PX: f32 = 600.0;
 /// Shortest wave length / turbulence scale, in document pixels.
 pub const MIN_WAVELENGTH_PX: f32 = 8.0;
 /// Longest wave length / turbulence scale, in document pixels.
-pub const MAX_WAVELENGTH_PX: f32 = 2000.0;
+pub const MAX_WAVELENGTH_PX: f32 = 6_000.0;
 /// Highest oscillation frequency, in cycles per second.
 pub const MAX_ANIM_FX_FREQ_HZ: f32 = 10.0;
 /// Highest timing speed multiplier.
@@ -35,20 +35,20 @@ pub const MAX_LIGHT_RAYS_SAMPLES: u8 = 64;
 /// Fewest radial samples the light-rays pass may take.
 pub const MIN_LIGHT_RAYS_SAMPLES: u8 = 8;
 /// Largest water ripple amplitude, in document pixels.
-pub const MAX_WATER_AMP_PX: f32 = 120.0;
+pub const MAX_WATER_AMP_PX: f32 = 300.0;
 /// Largest motion mask feather radius, in document pixels.
-pub const MAX_MASK_FEATHER_PX: f32 = 64.0;
+pub const MAX_MASK_FEATHER_PX: f32 = 256.0;
 /// Turbulence octave range.
 pub const MIN_TURBULENCE_OCTAVES: u8 = 1;
 pub const MAX_TURBULENCE_OCTAVES: u8 = 4;
 /// Largest cel-shading shadow band width, in document pixels.
-pub const MAX_CEL_SHADOW_WIDTH_PX: f32 = 120.0;
+pub const MAX_CEL_SHADOW_WIDTH_PX: f32 = 350.0;
 /// Largest anime rim-light band width, in document pixels.
-pub const MAX_CEL_RIM_WIDTH_PX: f32 = 60.0;
+pub const MAX_CEL_RIM_WIDTH_PX: f32 = 150.0;
 /// Highest anime rim-light intensity multiplier.
 pub const MAX_CEL_RIM_INTENSITY: f32 = 2.0;
 /// Largest stepped line-boil displacement amplitude, in document pixels.
-pub const MAX_LINE_BOIL_AMPLITUDE_PX: f32 = 24.0;
+pub const MAX_LINE_BOIL_AMPLITUDE_PX: f32 = 64.0;
 /// Shortest stepped line-boil noise feature scale, in document pixels.
 pub const MIN_LINE_BOIL_SCALE_PX: f32 = 4.0;
 /// Longest stepped line-boil noise feature scale, in document pixels.
@@ -58,7 +58,7 @@ pub const MAX_LINE_BOIL_HOLD_FRAMES: u8 = 24;
 /// Maximum distinct drawings in a cyclic line-boil loop (`0` = Free non-repeating).
 pub const MAX_LINE_BOIL_LOOP_STEPS: u8 = 64;
 /// Largest absolute drift / scroll speed along either axis, in document pixels per second.
-pub const MAX_DRIFT_SPEED_PX_S: f32 = 4_000.0;
+pub const MAX_DRIFT_SPEED_PX_S: f32 = 16_000.0;
 
 /// `v` when finite, else `fallback`; then clamped to `lo..=hi`.
 fn finite_clamp(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
@@ -204,7 +204,7 @@ pub struct AnimFxWave {
     pub frequency_hz: f32,
     /// Direction of travel in degrees, wrapped to `0.0..360.0`.
     pub angle_deg: f32,
-    /// One-sided lean (wind pushing one way), `-1.0..=1.0`.
+    /// One-sided lean (wind pushing one way), `-3.0..=3.0`.
     pub sway_bias: f32,
     pub anchor_mode: MotionAnchorMode,
     /// How gradually motion grows away from the anchor, `0.0..=1.0`.
@@ -236,7 +236,7 @@ impl AnimFxWave {
         if !(0.0..360.0).contains(&self.angle_deg) {
             self.angle_deg = 0.0;
         }
-        self.sway_bias = finite_clamp(self.sway_bias, 0.0, -1.0, 1.0);
+        self.sway_bias = finite_clamp(self.sway_bias, 0.0, -3.0, 3.0);
         self.anchor_softness = finite_clamp(self.anchor_softness, d.anchor_softness, 0.0, 1.0);
     }
 
@@ -622,7 +622,7 @@ pub struct AnimFxMask {
     pub surface: Surface,
     pub enabled: bool,
     pub invert: bool,
-    /// `0.0..=64.0` document pixels.
+    /// `0.0..=256.0` document pixels.
     pub feather_px: f32,
 }
 
@@ -947,7 +947,7 @@ mod tests {
                 wavelength_px: MIN_WAVELENGTH_PX,
                 frequency_hz: 0.6,
                 angle_deg: 270.0,
-                sway_bias: 1.0,
+                sway_bias: 3.0,
                 anchor_mode: MotionAnchorMode::Bottom,
                 anchor_softness: 0.65,
             }

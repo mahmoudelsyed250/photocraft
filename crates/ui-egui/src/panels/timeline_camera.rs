@@ -1385,11 +1385,20 @@ fn camera_guides_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res:
     }
 }
 
-fn paint_handheld_amp_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
-    ui.label(RichText::new("Amp").small().color(t.text_dim));
-    let id = egui::Id::unique(("cam-hh-amp", scope_id, cam_id));
+fn paint_handheld_x_amp_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new("X Amp").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-x-amp", scope_id, cam_id));
     drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
-        ui.add(egui::DragValue::new(v).speed(0.3).range(0.0..=500.0).suffix(" px"))
+        ui.add(egui::DragValue::new(v).speed(0.5).range(0.0..=2_000.0).suffix(" px"))
+    })
+    .1
+}
+
+fn paint_handheld_y_amp_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
+    ui.label(RichText::new("Y Amp").small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-y-amp", scope_id, cam_id));
+    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.5).range(0.0..=2_000.0).suffix(" px"))
     })
     .1
 }
@@ -1439,6 +1448,70 @@ fn handheld_preset_key(p: HandheldPreset) -> &'static str {
     }
 }
 
+struct HandheldFieldActions {
+    x_amp: DragAction<f32>,
+    y_amp: DragAction<f32>,
+    freq: DragAction<f32>,
+    rot: DragAction<f32>,
+    smooth: DragAction<f32>,
+    seed: DragAction<u64>,
+}
+
+fn paint_handheld_fields(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, hh: &photocraft_doc::HandheldShake) -> HandheldFieldActions {
+    if ui.available_width() < 260.0 {
+        let x_amp = ui.horizontal(|ui| paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp)).inner;
+        let y_amp = ui.horizontal(|ui| paint_handheld_y_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.y_amp)).inner;
+        let freq = ui.horizontal(|ui| paint_handheld_freq_field(ui, t, scope_id, cam_id, hh.enabled, hh.freq)).inner;
+        let rot = ui.horizontal(|ui| paint_handheld_rot_field(ui, t, scope_id, cam_id, hh.enabled, hh.rot_amp)).inner;
+        let smooth = ui.horizontal(|ui| paint_handheld_smooth_field(ui, t, scope_id, cam_id, hh.enabled, hh.smoothing)).inner;
+        let seed = ui.horizontal(|ui| paint_handheld_seed_field(ui, t, scope_id, cam_id, hh.enabled, hh.seed)).inner;
+        return HandheldFieldActions { x_amp, y_amp, freq, rot, smooth, seed };
+    }
+    ui.horizontal_wrapped(|ui| HandheldFieldActions {
+        x_amp: paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp),
+        y_amp: paint_handheld_y_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.y_amp),
+        freq: paint_handheld_freq_field(ui, t, scope_id, cam_id, hh.enabled, hh.freq),
+        rot: paint_handheld_rot_field(ui, t, scope_id, cam_id, hh.enabled, hh.rot_amp),
+        smooth: paint_handheld_smooth_field(ui, t, scope_id, cam_id, hh.enabled, hh.smoothing),
+        seed: paint_handheld_seed_field(ui, t, scope_id, cam_id, hh.enabled, hh.seed),
+    })
+    .inner
+}
+
+fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: HandheldFieldActions) -> bool {
+    let mut commit = false;
+    if let DragAction::Committed(amp) = act.x_amp {
+        hh.x_amp = amp.clamp(0.0, 2_000.0);
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(amp) = act.y_amp {
+        hh.y_amp = amp.clamp(0.0, 2_000.0);
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(freq) = act.freq {
+        hh.freq = freq;
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(rot) = act.rot {
+        hh.rot_amp = rot;
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(sm) = act.smooth {
+        hh.smoothing = sm;
+        hh.preset = HandheldPreset::Custom;
+        commit = true;
+    }
+    if let DragAction::Committed(seed) = act.seed {
+        hh.seed = seed;
+        commit = true;
+    }
+    commit
+}
+
 fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
     let mut hh = cam.handheld;
     let mut commit = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
@@ -1455,50 +1528,8 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
         }
     });
     let scope_id = ui.scope_id();
-    let narrow = ui.available_width() < 260.0;
-    let (a_amp, a_freq, a_rot, a_smooth, a_seed) = if narrow {
-        let a_amp = ui.horizontal(|ui| paint_handheld_amp_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.x_amp)).inner;
-        let a_freq = ui.horizontal(|ui| paint_handheld_freq_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.freq)).inner;
-        let a_rot = ui.horizontal(|ui| paint_handheld_rot_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.rot_amp)).inner;
-        let a_smooth = ui.horizontal(|ui| paint_handheld_smooth_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.smoothing)).inner;
-        let a_seed = ui.horizontal(|ui| paint_handheld_seed_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.seed)).inner;
-        (a_amp, a_freq, a_rot, a_smooth, a_seed)
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            let a_amp = paint_handheld_amp_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.x_amp);
-            let a_freq = paint_handheld_freq_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.freq);
-            let a_rot = paint_handheld_rot_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.rot_amp);
-            let a_smooth = paint_handheld_smooth_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.smoothing);
-            let a_seed = paint_handheld_seed_field(ui, t, scope_id, cam.id.0, hh.enabled, hh.seed);
-            (a_amp, a_freq, a_rot, a_smooth, a_seed)
-        })
-        .inner
-    };
-    if let DragAction::Committed(amp) = a_amp {
-        hh.x_amp = amp;
-        hh.y_amp = (amp * 0.85).clamp(0.0, 500.0);
-        hh.preset = HandheldPreset::Custom;
-        commit = true;
-    }
-    if let DragAction::Committed(freq) = a_freq {
-        hh.freq = freq;
-        hh.preset = HandheldPreset::Custom;
-        commit = true;
-    }
-    if let DragAction::Committed(rot) = a_rot {
-        hh.rot_amp = rot;
-        hh.preset = HandheldPreset::Custom;
-        commit = true;
-    }
-    if let DragAction::Committed(sm) = a_smooth {
-        hh.smoothing = sm;
-        hh.preset = HandheldPreset::Custom;
-        commit = true;
-    }
-    if let DragAction::Committed(seed) = a_seed {
-        hh.seed = seed;
-        commit = true;
-    }
+    let act = paint_handheld_fields(ui, t, scope_id, cam.id.0, &hh);
+    commit |= apply_handheld_field_commits(&mut hh, act);
     if commit {
         res.actions.push((
             "animation.camera.shake.setHandheld",

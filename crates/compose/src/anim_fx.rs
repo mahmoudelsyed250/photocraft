@@ -56,6 +56,12 @@ impl InteractiveDraftGuard {
         INTERACTIVE_DRAFT_DEPTH.fetch_add(1, Ordering::Release);
         Self { _private: () }
     }
+
+    /// True while at least one [`InteractiveDraftGuard`] is active.
+    #[inline]
+    pub fn is_active() -> bool {
+        is_interactive_draft()
+    }
 }
 
 impl Drop for InteractiveDraftGuard {
@@ -328,7 +334,7 @@ pub fn anim_fx_bounds_at(layer: &Layer, canvas: Rect, frame: usize) -> Rect {
         return Rect::EMPTY;
     }
     let wave_amp = if fx.wave.enabled { finite_clamp(fx.wave.amplitude_px, 10.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
-    let sway_bias = if fx.wave.enabled { finite_clamp(fx.wave.sway_bias, 0.0, -1.0, 1.0) } else { 0.0 };
+    let sway_bias = if fx.wave.enabled { finite_clamp(fx.wave.sway_bias, 0.0, -3.0, 3.0) } else { 0.0 };
     let turb_strength = if fx.turbulence.enabled { finite_clamp(fx.turbulence.strength_px, 8.0, 0.0, MAX_ANIM_FX_AMPLITUDE_PX) } else { 0.0 };
     let boil_amp = if fx.line_boil.enabled { finite_clamp(fx.line_boil.amplitude_px, 2.0, 0.0, MAX_LINE_BOIL_AMPLITUDE_PX) } else { 0.0 };
     let mut max_disp = (wave_amp * (1.0 + sway_bias.abs()) + turb_strength + boil_amp).ceil() as i32 + 2;
@@ -981,7 +987,7 @@ impl WaveEval {
             inv_wavelength: 1.0 / wavelength,
             dir: (c, s),
             perp: (-s, c),
-            sway_bias: finite_clamp(w.sway_bias, 0.0, -1.0, 1.0),
+            sway_bias: finite_clamp(w.sway_bias, 0.0, -3.0, 3.0),
             anchor_mode: w.anchor_mode,
             anchor_softness: finite_clamp(w.anchor_softness, 0.65, 0.0, 1.0),
             theta: effect_theta(timing, w.frequency_hz, frame, fps, duration),

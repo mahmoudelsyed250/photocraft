@@ -209,7 +209,7 @@ fn commit_pin_stroke(app: &mut PhotocraftApp, stroke: AnimFxPinStroke) {
         let sx = world.m[0].hypot(world.m[1]);
         let sy = world.m[2].hypot(world.m[3]);
         let avg_scale = ((sx + sy) * 0.5).clamp(0.05, 20.0);
-        radius = (f64::from(radius) / avg_scale).clamp(1.0, 500.0) as f32;
+        radius = (f64::from(radius) / avg_scale).clamp(1.0, 1_500.0) as f32;
         stroke
             .points
             .iter()

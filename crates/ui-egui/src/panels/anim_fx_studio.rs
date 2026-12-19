@@ -74,7 +74,7 @@ fn default_quick_range_to() -> u32 {
 }
 
 pub(crate) fn sanitize_pin_radius(v: f32) -> f32 {
-    if v.is_finite() { v.clamp(1.0, 500.0) } else { default_pin_radius() }
+    if v.is_finite() { v.clamp(1.0, 1_500.0) } else { default_pin_radius() }
 }
 
 pub(crate) fn sanitize_pin_hardness(v: f32) -> f32 {
@@ -900,7 +900,7 @@ fn draw_wave_sliders(
                 ch: AnimChannelId::FxWaveSwayBias,
                 stored: w.sway_bias,
                 speed: 0.02,
-                range: -1.0..=1.0,
+                range: -3.0..=3.0,
                 decimals: 2,
                 suffix: "",
             },
@@ -1451,7 +1451,7 @@ fn draw_pin_brush_controls(
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
             ui.label(RichText::new(tl!("Size")).size(10.0).color(t.text_dim));
             if ui
-                .add(egui::DragValue::new(&mut radius).speed(1.0).range(1.0..=500.0).fixed_decimals(0).suffix(" px"))
+                .add(egui::DragValue::new(&mut radius).speed(1.0).range(1.0..=1_500.0).fixed_decimals(0).suffix(" px"))
                 .changed()
             {
                 out.set_pin_brush_radius = Some(sanitize_pin_radius(radius));

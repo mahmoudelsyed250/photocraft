@@ -1239,11 +1239,22 @@ impl GpuCanvas {
 
     /// Composite an animated RGB document (`LayerPuppet`, `LayerAnimFx`, and/or `LayerMotion`)
     /// directly into its display texture tiles via [`photocraft_gpu::AnimGpuRenderer`] with zero
-    /// CPU readback.
+    /// CPU readback, forwarding the active interactive-draft state.
     pub fn composite_anim(
         &self,
         doc: &photocraft_doc::Document,
         encode_srgb: bool,
+    ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
+        self.composite_anim_with_draft(doc, encode_srgb, photocraft_compose::InteractiveDraftGuard::is_active())
+    }
+
+    /// Composite an animated RGB document via [`photocraft_gpu::AnimGpuRenderer`] with an explicit
+    /// `is_interactive_draft` flag so live Anim FX / Motion / Puppet drags skip hybrid-bake caching.
+    pub fn composite_anim_with_draft(
+        &self,
+        doc: &photocraft_doc::Document,
+        encode_srgb: bool,
+        is_interactive_draft: bool,
     ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let size = [doc.size.width, doc.size.height];
@@ -1288,7 +1299,7 @@ impl GpuCanvas {
         let bgl = &res.encode_bgl;
         let keep_hdr = i32::from(format == FORMAT_HIGH);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            anim.render(device, queue, doc, |enc, out| {
+            anim.render_with_draft(device, queue, doc, is_interactive_draft, |enc, out| {
                 encode_chunk_into_tiles(device, pipe, bgl, d, enc, out, encode_srgb, keep_hdr);
             })
         }));
@@ -1369,7 +1380,7 @@ impl GpuCanvas {
         let gpu = if key != doc.id.0 {
             Err(photocraft_gpu::Unsupported("preview texture".into()))
         } else if is_anim {
-            self.composite_anim(doc, encode_srgb)
+            self.composite_anim_with_draft(doc, encode_srgb, photocraft_compose::InteractiveDraftGuard::is_active())
         } else {
             self.composite(doc, region, encode_srgb)
         };

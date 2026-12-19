@@ -28,7 +28,7 @@ const OVERHEAD_DEFAULT_MIN_Z: f32 = -500.0;
 const OVERHEAD_DEFAULT_MAX_Z: f32 = 900.0;
 const OVERHEAD_HIT_HALF_H: f32 = 9.0;
 const OVERHEAD_CAM_HIT_R: f32 = 14.0;
-const FOCUS_BAND_UI_MAX: f32 = 10_000.0;
+const FOCUS_BAND_UI_MAX: f32 = MAX_DEPTH_Z;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1981,6 +1981,7 @@ fn draw_particles_presets_row(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSn
         for (key, label) in [
             ("rain", "Rain"),
             ("snow", "Snow"),
+            ("blizzard", "Blizzard"),
             ("sakura", "Sakura"),
             ("dust", "Dust"),
             ("embers", "Embers"),
@@ -2010,6 +2011,7 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
             (ParticleKind::Dust, "dust", "Dust"),
             (ParticleKind::Sakura, "sakura", "Sakura"),
             (ParticleKind::Embers, "embers", "Embers"),
+            (ParticleKind::WindMist, "windMist", "Wind Mist"),
         ] {
             let active = snap.effective_particles.kind == kind;
             let btn = egui::Button::new(RichText::new(tl!(label)).size(10.0).color(if active { t.accent_text } else { t.text }))
@@ -2199,6 +2201,52 @@ fn draw_particles_motion_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplan
             |v| {
                 let mut m = serde_json::Map::new();
                 m.insert("turbulencePx".into(), json!(v));
+                cam_payload(snap, m)
+            },
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.label(RichText::new(tl!("Gusts")).size(10.5).color(t.text_dim));
+        let gu = drag_f32_control_decimals(
+            ui,
+            egui::Id::unique(("mp-pt-gusts", snap.cam_id)),
+            pt.gust_strength,
+            0.01,
+            0.0..=1.0,
+            2,
+            "",
+        );
+        apply_particles_drag_result(
+            snap,
+            &gu,
+            out,
+            |p, v| p.gust_strength = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("gustStrength".into(), json!(v));
+                cam_payload(snap, m)
+            },
+        );
+
+        ui.label(RichText::new(tl!("Swirl")).size(10.5).color(t.text_dim));
+        let sr = drag_f32_control_decimals(
+            ui,
+            egui::Id::unique(("mp-pt-swirl", snap.cam_id)),
+            pt.swirl_strength,
+            0.01,
+            0.0..=1.0,
+            2,
+            "",
+        );
+        apply_particles_drag_result(
+            snap,
+            &sr,
+            out,
+            |p, v| p.swirl_strength = v,
+            |v| {
+                let mut m = serde_json::Map::new();
+                m.insert("swirlStrength".into(), json!(v));
                 cam_payload(snap, m)
             },
         );

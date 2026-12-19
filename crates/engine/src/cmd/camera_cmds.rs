@@ -3698,6 +3698,8 @@ struct ParticlesPatch {
     speed_px_s: Option<f32>,
     wind_px_s: Option<f32>,
     turbulence_px: Option<f32>,
+    gust_strength: Option<f32>,
+    swirl_strength: Option<f32>,
     z_min: Option<f32>,
     z_max: Option<f32>,
     color_rgb: Option<[f32; 3]>,
@@ -3711,14 +3713,16 @@ fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
         "rain" => Some(CameraParticles {
             enabled: true,
             kind: ParticleKind::Rain,
-            count: 280,
-            size_px: 3.0,
-            opacity: 0.55,
-            speed_px_s: 1_100.0,
-            wind_px_s: -180.0,
-            turbulence_px: 6.0,
-            z_min: -250.0,
-            z_max: 450.0,
+            count: 1_200,
+            size_px: 2.8,
+            opacity: 0.62,
+            speed_px_s: 2_600.0,
+            wind_px_s: -320.0,
+            turbulence_px: 12.0,
+            gust_strength: 0.25,
+            swirl_strength: 0.05,
+            z_min: -350.0,
+            z_max: 650.0,
             color_rgb: [0.80, 0.90, 1.0],
             secondary_color_rgb: [0.62, 0.78, 0.96],
             additive: false,
@@ -3733,12 +3737,32 @@ fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
             speed_px_s: 95.0,
             wind_px_s: 28.0,
             turbulence_px: 30.0,
+            gust_strength: 0.0,
+            swirl_strength: 0.0,
             z_min: -300.0,
             z_max: 500.0,
             color_rgb: [0.98, 0.99, 1.0],
             secondary_color_rgb: [0.84, 0.92, 1.0],
             additive: false,
             seed: 22,
+        }),
+        "blizzard" => Some(CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Snow,
+            count: 4_500,
+            size_px: 6.5,
+            opacity: 0.92,
+            speed_px_s: 360.0,
+            wind_px_s: -1_250.0,
+            turbulence_px: 95.0,
+            gust_strength: 0.75,
+            swirl_strength: 0.65,
+            z_min: -500.0,
+            z_max: 1_000.0,
+            color_rgb: [0.97, 0.99, 1.0],
+            secondary_color_rgb: [0.80, 0.89, 1.0],
+            additive: false,
+            seed: 77,
         }),
         "sakura" => Some(CameraParticles {
             enabled: true,
@@ -3749,6 +3773,8 @@ fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
             speed_px_s: 85.0,
             wind_px_s: 95.0,
             turbulence_px: 48.0,
+            gust_strength: 0.0,
+            swirl_strength: 0.0,
             z_min: -250.0,
             z_max: 450.0,
             color_rgb: [1.0, 0.76, 0.86],
@@ -3765,6 +3791,8 @@ fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
             speed_px_s: -12.0,
             wind_px_s: 14.0,
             turbulence_px: 36.0,
+            gust_strength: 0.0,
+            swirl_strength: 0.0,
             z_min: -200.0,
             z_max: 400.0,
             color_rgb: [1.0, 0.95, 0.78],
@@ -3781,6 +3809,8 @@ fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
             speed_px_s: -220.0,
             wind_px_s: 55.0,
             turbulence_px: 58.0,
+            gust_strength: 0.0,
+            swirl_strength: 0.0,
             z_min: -250.0,
             z_max: 400.0,
             color_rgb: [1.0, 0.85, 0.30],
@@ -3791,14 +3821,16 @@ fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
         "heavyStorm" => Some(CameraParticles {
             enabled: true,
             kind: ParticleKind::Rain,
-            count: 650,
-            size_px: 3.5,
-            opacity: 0.70,
-            speed_px_s: 1_650.0,
-            wind_px_s: -480.0,
-            turbulence_px: 14.0,
-            z_min: -350.0,
-            z_max: 550.0,
+            count: 3_600,
+            size_px: 3.4,
+            opacity: 0.74,
+            speed_px_s: 4_200.0,
+            wind_px_s: -1_150.0,
+            turbulence_px: 28.0,
+            gust_strength: 0.80,
+            swirl_strength: 0.35,
+            z_min: -450.0,
+            z_max: 850.0,
             color_rgb: [0.76, 0.86, 0.98],
             secondary_color_rgb: [0.55, 0.68, 0.86],
             additive: false,
@@ -3816,6 +3848,7 @@ fn parse_particle_kind(cmd: &str, v: &Value) -> Result<ParticleKind> {
         "dust" => Ok(ParticleKind::Dust),
         "sakura" => Ok(ParticleKind::Sakura),
         "embers" => Ok(ParticleKind::Embers),
+        "windMist" => Ok(ParticleKind::WindMist),
         _ => Err(bad(cmd, format!("unknown particle kind `{raw}`"))),
     }
 }
@@ -3849,6 +3882,8 @@ fn parse_particles_patch(cmd: &str, p: &Value) -> Result<ParticlesPatch> {
     let speed_px_s = opt_f32(cmd, p, "speedPxS", -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S)?;
     let wind_px_s = opt_f32(cmd, p, "windPxS", -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S)?;
     let turbulence_px = opt_f32(cmd, p, "turbulencePx", 0.0, MAX_PARTICLE_TURBULENCE_PX)?;
+    let gust_strength = opt_f32(cmd, p, "gustStrength", 0.0, 1.0)?;
+    let swirl_strength = opt_f32(cmd, p, "swirlStrength", 0.0, 1.0)?;
     let z_min = opt_f32(cmd, p, "zMin", -MAX_DEPTH_Z, MAX_DEPTH_Z)?;
     let z_max = opt_f32(cmd, p, "zMax", -MAX_DEPTH_Z, MAX_DEPTH_Z)?;
     if let (Some(lo), Some(hi)) = (z_min, z_max)
@@ -3874,6 +3909,8 @@ fn parse_particles_patch(cmd: &str, p: &Value) -> Result<ParticlesPatch> {
         speed_px_s,
         wind_px_s,
         turbulence_px,
+        gust_strength,
+        swirl_strength,
         z_min,
         z_max,
         color_rgb,
@@ -3907,6 +3944,12 @@ fn apply_particles_patch(pt: &mut CameraParticles, patch: &ParticlesPatch) {
     }
     if let Some(v) = patch.turbulence_px {
         pt.turbulence_px = v;
+    }
+    if let Some(v) = patch.gust_strength {
+        pt.gust_strength = v;
+    }
+    if let Some(v) = patch.swirl_strength {
+        pt.swirl_strength = v;
     }
     if let Some(v) = patch.z_min {
         pt.z_min = v;
@@ -4660,7 +4703,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Configure 2.5D Multiplane Camera",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, enabled?:bool, focalLengthMm?:12..200, nearClip?:1..5000, camZ?:-50000..50000, dof?:{enabled?:bool, focusZ?:f32, focusBand?:f32, aperture?:0..100, maxBlurRadius?:0..64}, haze?:{enabled?:bool, startZ?:f32, endZ?:f32, density?:0..1, colorRgb?:[f32;3]}} → {cameraId, multiplane}"#,
+            params: r#"{cameraId?:u64, enabled?:bool, focalLengthMm?:12..400, nearClip?:1..5000, camZ?:-50000..50000, dof?:{enabled?:bool, focusZ?:f32, focusBand?:f32, aperture?:0..100, maxBlurRadius?:0..180}, haze?:{enabled?:bool, startZ?:f32, endZ?:f32, density?:0..1, colorRgb?:[f32;3]}} → {cameraId, multiplane}"#,
             enabled: has_timeline,
             journal: true,
             run: set_multiplane,
@@ -4670,7 +4713,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Configure Camera Post-FX",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, enabled?:bool, reset?:bool, preset?:"clean"|"animeGlow"|"cinematic35mm"|"retroVhs"|"dramaticNoir", bloom?:{enabled?:bool, threshold?:0..1, softKnee?:0..1, intensity?:0..3, radiusPx?:1..120, tintRgb?:[f32;3]}, chromaticAberration?:{enabled?:bool, strengthPx?:0..32, radial?:bool}, vignette?:{enabled?:bool, intensity?:0..1, roundness?:0..1, feather?:0.05..1, colorRgb?:[f32;3]}, filmGrain?:{enabled?:bool, amount?:0..1, size?:1..4, colored?:bool, animated?:bool, seed?:u64}, letterbox?:{enabled?:bool, heightPct?:0..35, opacity?:0..1, colorRgb?:[f32;3]}} → {cameraId, postFx}"#,
+            params: r#"{cameraId?:u64, enabled?:bool, reset?:bool, preset?:"clean"|"animeGlow"|"cinematic35mm"|"retroVhs"|"dramaticNoir", bloom?:{enabled?:bool, threshold?:0..1, softKnee?:0..1, intensity?:0..5, radiusPx?:1..250, tintRgb?:[f32;3]}, chromaticAberration?:{enabled?:bool, strengthPx?:0..64, radial?:bool}, vignette?:{enabled?:bool, intensity?:0..1, roundness?:0..1, feather?:0.05..1, colorRgb?:[f32;3]}, filmGrain?:{enabled?:bool, amount?:0..1, size?:1..8, colored?:bool, animated?:bool, seed?:u64}, letterbox?:{enabled?:bool, heightPct?:0..35, opacity?:0..1, colorRgb?:[f32;3]}} → {cameraId, postFx}"#,
             enabled: has_timeline,
             journal: true,
             run: set_post_fx,
@@ -4680,7 +4723,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Configure 2.5D Particles",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, reset?:bool, preset?:"rain"|"snow"|"sakura"|"dust"|"embers"|"heavyStorm", enabled?:bool, kind?:"rain"|"snow"|"dust"|"sakura"|"embers", count?:0..2000, sizePx?:0.5..64, opacity?:0..1, speedPxS?:-4000..4000, windPxS?:-4000..4000, turbulencePx?:0..300, zMin?:-50000..50000, zMax?:-50000..50000, colorRgb?:[f32;3], secondaryColorRgb?:[f32;3], additive?:bool, seed?:u64} → {cameraId, particles}"#,
+            params: r#"{cameraId?:u64, reset?:bool, preset?:"rain"|"snow"|"blizzard"|"sakura"|"dust"|"embers"|"heavyStorm", enabled?:bool, kind?:"rain"|"snow"|"dust"|"sakura"|"embers"|"windMist", count?:0..15000, sizePx?:0.5..256, opacity?:0..1, speedPxS?:-12000..12000, windPxS?:-12000..12000, turbulencePx?:0..1500, gustStrength?:0..1, swirlStrength?:0..1, zMin?:-50000..50000, zMax?:-50000..50000, colorRgb?:[f32;3], secondaryColorRgb?:[f32;3], additive?:bool, seed?:u64} → {cameraId, particles}"#,
             enabled: has_timeline,
             journal: true,
             run: set_particles,
@@ -5642,7 +5685,7 @@ mod tests {
             json!({"camZ": 99999.0}),
             json!({"dof": "bad"}),
             json!({"dof": {"aperture": 150.0}}),
-            json!({"dof": {"maxBlurRadius": 99.0}}),
+            json!({"dof": {"maxBlurRadius": 200.0}}),
             json!({"dof": {"focusBand": -1.0}}),
             json!({"haze": {"density": 1.5}}),
             json!({"haze": {"colorRgb": [0.5, 0.5]}}),
@@ -6200,12 +6243,13 @@ mod tests {
         assert_eq!(s.active().unwrap().doc.active_camera().unwrap().particles, CameraParticles::default());
 
         for (preset, expected_kind, expected_count, expected_additive) in [
-            ("rain", "rain", 280, false),
+            ("rain", "rain", 1_200, false),
             ("snow", "snow", 220, false),
+            ("blizzard", "snow", 4_500, false),
             ("sakura", "sakura", 140, false),
             ("dust", "dust", 160, true),
             ("embers", "embers", 180, true),
-            ("heavyStorm", "rain", 650, false),
+            ("heavyStorm", "rain", 3_600, false),
         ] {
             let r = s.execute("animation.camera.setParticles", json!({"preset": preset})).unwrap();
             assert_eq!(r["particles"]["enabled"], true, "preset {preset} enabled");
@@ -6214,18 +6258,20 @@ mod tests {
             assert_eq!(r["particles"]["additive"], expected_additive, "preset {preset} additive");
         }
 
-        // Full patch + duplicate preserves particles identically.
+        // Full patch (including windMist, gustStrength, swirlStrength) + duplicate preserves particles identically.
         s.execute(
             "animation.camera.setParticles",
             json!({
                 "enabled": true,
-                "kind": "sakura",
-                "count": 210,
-                "sizePx": 11.5,
+                "kind": "windMist",
+                "count": 2_400,
+                "sizePx": 18.5,
                 "opacity": 0.82,
                 "speedPxS": 90.0,
-                "windPxS": 120.0,
+                "windPxS": -620.0,
                 "turbulencePx": 42.0,
+                "gustStrength": 0.75,
+                "swirlStrength": 0.65,
                 "zMin": -180.0,
                 "zMax": 360.0,
                 "colorRgb": [1.0, 0.72, 0.84],
@@ -6236,6 +6282,9 @@ mod tests {
         )
         .unwrap();
         let src_pt = s.active().unwrap().doc.active_camera().unwrap().particles;
+        assert_eq!(src_pt.kind, ParticleKind::WindMist);
+        assert!((src_pt.gust_strength - 0.75).abs() < 1e-4);
+        assert!((src_pt.swirl_strength - 0.65).abs() < 1e-4);
         let dup = s.execute("animation.camera.duplicate", json!({"name": "Dup Particles", "select": true})).unwrap();
         let dup_id = dup["cameraId"].as_u64().unwrap();
         let dup_info = s.execute("animation.camera.info", json!({"cameraId": dup_id})).unwrap();
@@ -6252,24 +6301,32 @@ mod tests {
         assert_eq!(s.active().unwrap().doc.active_camera().unwrap().particles, src_pt);
 
         // Hostile-input rejection without mutating state.
+        assert_particles_hostile_inputs_rejected(&mut s);
+    }
+
+    fn assert_particles_hostile_inputs_rejected(s: &mut Session) {
         let before_hostile = s.active().unwrap().doc.active_camera().unwrap().particles;
         for bad_params in [
             json!({"preset": "unknownPreset"}),
             json!({"preset": 123}),
             json!({"kind": "tornado"}),
             json!({"kind": 42}),
-            json!({"count": 2001}),
+            json!({"count": 15_001}),
             json!({"count": -5}),
             json!({"count": 10.5}),
             json!({"sizePx": 0.0}),
             json!({"sizePx": -1.0}),
-            json!({"sizePx": 100.0}),
+            json!({"sizePx": 300.0}),
             json!({"sizePx": "NaN"}),
             json!({"opacity": 1.5}),
-            json!({"speedPxS": 5000.0}),
-            json!({"windPxS": -5000.0}),
+            json!({"speedPxS": 15_000.0}),
+            json!({"windPxS": -15_000.0}),
             json!({"turbulencePx": -2.0}),
-            json!({"turbulencePx": 500.0}),
+            json!({"turbulencePx": 2_000.0}),
+            json!({"gustStrength": -0.1}),
+            json!({"gustStrength": 1.5}),
+            json!({"swirlStrength": -0.1}),
+            json!({"swirlStrength": 1.5}),
             json!({"zMin": 400.0, "zMax": 100.0}),
             json!({"zMin": 90000.0}),
             json!({"colorRgb": [1.0, 0.5]}),

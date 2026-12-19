@@ -326,6 +326,19 @@ impl AnimGpuRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         doc: &Document,
+        sink: impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
+    ) -> Result<Stats, Unsupported> {
+        self.render_with_draft(device, queue, doc, false, sink)
+    }
+
+    /// Composites `doc` at its current timeline frame on GPU, forwarding `is_interactive_draft` so
+    /// live slider/gizmo drags skip hybrid-bake cache writes without polluting `surface_cache`.
+    pub fn render_with_draft(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        is_interactive_draft: bool,
         mut sink: impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
     ) -> Result<Stats, Unsupported> {
         if let Some(f) = self.health.as_ref().and_then(DeviceHealth::fault) {
@@ -335,7 +348,7 @@ impl AnimGpuRenderer {
         Self::supports_with_formats(doc, max_dim, self.formats)?;
 
         let result = scoped_work(device, self.health.clone(), || {
-            self.render_inner(device, queue, doc, max_dim, &mut sink)
+            self.render_inner(device, queue, doc, max_dim, is_interactive_draft, &mut sink)
         });
         if result.is_err() {
             self.clear_caches();
@@ -448,6 +461,7 @@ impl AnimGpuRenderer {
         queue: &wgpu::Queue,
         doc: &Document,
         max_dim: u32,
+        is_interactive_draft: bool,
         sink: &mut impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
     ) -> Result<Stats, Unsupported> {
         if !self.warmed_up {
@@ -477,7 +491,7 @@ impl AnimGpuRenderer {
             duration,
             timeline_step,
             hdr: doc.depth == SampleType::F32,
-            is_interactive_draft: false,
+            is_interactive_draft,
             max_dim,
         };
 
@@ -1379,7 +1393,7 @@ impl AnimGpuRenderer {
                 ws,
                 -ws,
                 wc,
-                finite_clamp(w.sway_bias, 0.0, -1.0, 1.0),
+                finite_clamp(w.sway_bias, 0.0, -3.0, 3.0),
                 w_theta,
                 finite_clamp(w.anchor_softness, 0.65, 0.0, 1.0),
                 anchor_id,
@@ -1687,7 +1701,8 @@ impl AnimGpuRenderer {
         if !affine_is_identity(&world_affine) && world_affine.inverse().is_none() {
             return Ok(backdrop);
         }
-        let mask_binding = self.prepare_pixel_mask(rctx, encoder, Some(layer.id), layer.mask.as_ref(), stats)?;
+        let inc_layer_id = layer.video.is_none().then_some(layer.id);
+        let mask_binding = self.prepare_pixel_mask(rctx, encoder, inc_layer_id, layer.mask.as_ref(), stats)?;
         let mask_arg = mask_binding.as_ref().map(|m| AdjustMask {
             view: m.tex.as_ref().map(|t| &t.tex.view),
             origin: m.tex.as_ref().map_or([0, 0], |t| t.origin),
@@ -1984,7 +1999,8 @@ impl AnimGpuRenderer {
             let tex = self.upload_mask_surface(rctx, encoder, None, &combined, CachedTexRole::VectorCombinedMask, 0.0, stats)?;
             return Ok(Some(MaskBinding { tex, density: 1.0, default_val, linked }));
         }
-        self.prepare_pixel_mask(rctx, encoder, Some(layer.id), layer.mask.as_ref(), stats)
+        let inc_layer_id = layer.video.is_none().then_some(layer.id);
+        self.prepare_pixel_mask(rctx, encoder, inc_layer_id, layer.mask.as_ref(), stats)
     }
 
     fn bake_hybrid_effects_layer(
@@ -2163,7 +2179,8 @@ impl AnimGpuRenderer {
             }
             _ => {
                 if let Some(surf) = layer.surface() {
-                    let uploaded = self.upload_content_surface(rctx, Some(layer.id), surf, stats)?;
+                    let inc_layer_id = layer.video.is_none().then_some(layer.id);
+                    let uploaded = self.upload_content_surface(rctx, inc_layer_id, surf, stats)?;
                     if layer.has_active_anim_puppet()
                         && let Some(rest_tr) = uploaded.as_ref()
                     {
