@@ -939,6 +939,8 @@ fn camera_track_is_trivial_always(track: &photocraft_doc::CameraTrack) -> bool {
     if track.has_shake()
         || track.motion_blur.enabled
         || track.multiplane.enabled
+        || track.post_fx.is_active()
+        || track.particles.is_active()
         || track.aspect_preset != CameraAspectPreset::MatchCanvas
     {
         return false;
@@ -1412,6 +1414,8 @@ fn compose_playblast_frame(
             let is_trivial = !track.has_shake()
                 && !track.motion_blur.enabled
                 && !track.multiplane.enabled
+                && !track.post_fx.is_active()
+                && !track.particles.is_active()
                 && track.aspect_preset == CameraAspectPreset::MatchCanvas
                 && track.eval_base_at(frame, fps).is_identity();
             if is_trivial
@@ -4502,5 +4506,94 @@ mod tests {
             .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
             .fold(0.0f32, f32::max);
         assert!(max_diff > 0.25, "playblast frame 0 vs frame 8 must visibly animate static LayerPuppet, diff={max_diff}");
+    }
+
+    #[test]
+    fn playblast_preserves_static_camera_post_fx_and_particles() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::camera::{CameraParticles, CameraPostFx, CameraVignette};
+        use photocraft_doc::{CameraRig, CameraTrack, Document, Layer};
+
+        let size = Size::new(64, 64);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("cam-fx-playblast", size, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+        let mut bg = Layer::raster("Background", fmt);
+        bg.surface_mut().unwrap().fill_rect(Rect::from_size(size), &[0.85, 0.85, 0.85, 1.0]);
+        doc.layers = vec![bg];
+
+        let opts = FrameRenderOpts {
+            out_w: size.width,
+            out_h: size.height,
+            use_camera: true,
+            resample: CameraResampleQuality::Bilinear,
+            fmt: PlayblastFormat::Png,
+            quality: PlayblastQuality::Full,
+            video_preset: PlayblastVideoPreset::Balanced,
+        };
+
+        let cam_fx = CameraTrack {
+            enabled: true,
+            post_fx: CameraPostFx {
+                enabled: true,
+                vignette: CameraVignette { enabled: true, intensity: 0.9, ..CameraVignette::default() },
+                ..CameraPostFx::default()
+            },
+            ..CameraTrack::default()
+        };
+        assert!(cam_fx.post_fx.is_active());
+        assert!(!camera_track_is_trivial_always(&cam_fx), "post-fx camera must never be treated as trivial");
+        let mut fx_doc = doc.clone();
+        fx_doc.cameras = Some(CameraRig::from_single(cam_fx));
+        assert!(!is_fast_rgba8_eligible(&fx_doc, opts), "active camera post-fx must bypass flat fast RGBA8 path");
+        assert!(is_fast_rgba8_eligible(&fx_doc, FrameRenderOpts { use_camera: false, ..opts }));
+
+        let cam_pt = CameraTrack {
+            enabled: true,
+            particles: CameraParticles {
+                enabled: true,
+                count: 400,
+                size_px: 8.0,
+                opacity: 1.0,
+                speed_px_s: 220.0,
+                color_rgb: [1.0, 0.0, 0.0],
+                secondary_color_rgb: [1.0, 0.0, 0.0],
+                ..CameraParticles::default()
+            },
+            ..CameraTrack::default()
+        };
+        assert!(cam_pt.particles.is_active());
+        assert!(!camera_track_is_trivial_always(&cam_pt), "particles camera must never be treated as trivial");
+        let mut pt_doc = doc.clone();
+        pt_doc.cameras = Some(CameraRig::from_single(cam_pt));
+        assert!(!is_fast_rgba8_eligible(&pt_doc, opts), "active camera particles must bypass flat fast RGBA8 path");
+
+        let flat = compose_playblast_frame(&doc, &doc, 0, FrameRenderOpts { use_camera: false, ..opts });
+        let fx_frame = compose_playblast_frame(&fx_doc, &fx_doc, 0, opts);
+        let max_diff = flat
+            .px
+            .iter()
+            .zip(&fx_frame.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 0.05, "active camera post-fx must render in playblast instead of trivial bypass, diff={max_diff}");
+
+        let pt_f0 = compose_playblast_frame(&pt_doc, &pt_doc, 0, opts);
+        let pt_f5 = compose_playblast_frame(&pt_doc, &pt_doc, 5, opts);
+        assert_ne!(pt_doc.content_stamp(0), pt_doc.content_stamp(5), "animated particles must change content_stamp across frames");
+        let pt_diff_f0 = flat
+            .px
+            .iter()
+            .zip(&pt_f0.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(pt_diff_f0 > 0.1, "active camera particles must render visibly at frame 0, diff={pt_diff_f0}");
+        let pt_diff_anim = pt_f0
+            .px
+            .iter()
+            .zip(&pt_f5.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(pt_diff_anim > 0.1, "active camera particles must visibly animate between frame 0 and frame 5, diff={pt_diff_anim}");
     }
 }

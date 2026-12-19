@@ -18,7 +18,7 @@ use crate::PhotocraftApp;
 use crate::canvas::camera_overlay;
 use crate::panels::layer_motion_panel::{
     ChannelKeyState, LayerMotionLivePreview, MayaChannelMenuCtx, MayaChannelMenuOut, channel_field_style, channel_key_state,
-    preview_motion_with_channels, show_maya_channel_context_menu,
+    paint_key_diamond_button, preview_motion_with_channels, show_maya_channel_context_menu,
 };
 use crate::theme::Tokens;
 
@@ -202,6 +202,111 @@ struct MultiplaneCollect {
 enum DepthSliderChannel {
     CamZ,
     FocusZ,
+}
+
+fn camera_depth_key_state(snap: &MultiplaneSnapshot) -> ChannelKeyState {
+    if !snap.has_depth_keys {
+        ChannelKeyState::Static
+    } else if snap.has_depth_key_at_frame {
+        ChannelKeyState::Keyed
+    } else {
+        ChannelKeyState::InBetween
+    }
+}
+
+fn depth_diamond_tooltip(state: ChannelKeyState, frame: usize) -> String {
+    match state {
+        ChannelKeyState::Static => format!("Keyable (Static across frames) - Click to set key at F{}", frame + 1),
+        ChannelKeyState::InBetween => format!("Keyed on other frames (Interpolated at F{}) - Click to set key here", frame + 1),
+        ChannelKeyState::Keyed => format!("Keyed at F{} - Click to delete key", frame + 1),
+    }
+}
+
+fn camera_depth_diamond_tooltip(state: ChannelKeyState, frame: usize) -> String {
+    match state {
+        ChannelKeyState::Static => {
+            format!("Keyable (Static across frames) - Click to set Camera Depth key at F{}", frame + 1)
+        }
+        ChannelKeyState::InBetween => {
+            format!("Depth keyed on other frames (Interpolated at F{}) - Click to set key here", frame + 1)
+        }
+        ChannelKeyState::Keyed => {
+            format!("Depth keyed at F{} (Camera Z & Focus Z) - Click to delete depth key", frame + 1)
+        }
+    }
+}
+
+fn depth_key_payload(snap: &MultiplaneSnapshot, channel: DepthSliderChannel, value: f32) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("frame".into(), json!(snap.frame));
+    match channel {
+        DepthSliderChannel::CamZ => {
+            m.insert("camZ".into(), json!(value));
+        }
+        DepthSliderChannel::FocusZ => {
+            m.insert("focusZ".into(), json!(value));
+        }
+    }
+    cam_payload(snap, m)
+}
+
+fn depth_multiplane_payload(snap: &MultiplaneSnapshot, channel: DepthSliderChannel, value: f32) -> Value {
+    let mut m = serde_json::Map::new();
+    match channel {
+        DepthSliderChannel::CamZ => {
+            m.insert("camZ".into(), json!(value));
+        }
+        DepthSliderChannel::FocusZ => {
+            m.insert("dof".into(), json!({ "focusZ": value }));
+        }
+    }
+    cam_payload(snap, m)
+}
+
+fn apply_camera_depth_diamond_click(
+    snap: &MultiplaneSnapshot,
+    channel: DepthSliderChannel,
+    key_state: ChannelKeyState,
+    committed_value: Option<f32>,
+    out: &mut MultiplaneCollect,
+) {
+    if let Some(v) = committed_value {
+        match key_state {
+            ChannelKeyState::Static => {
+                let expected_mp = depth_multiplane_payload(snap, channel, v);
+                out.commands.retain(|(cmd, p)| !(*cmd == "animation.camera.setMultiplane" && *p == expected_mp));
+                out.set_depth_preview = Some(None);
+                out.commands.push(("animation.camera.setDepthKey", depth_key_payload(snap, channel, v)));
+            }
+            ChannelKeyState::InBetween => {
+                if !snap.auto_key {
+                    let key_payload = depth_key_payload(snap, channel, v);
+                    let already_queued = out
+                        .commands
+                        .iter()
+                        .any(|(cmd, p)| *cmd == "animation.camera.setDepthKey" && *p == key_payload);
+                    if !already_queued {
+                        out.set_depth_preview = Some(None);
+                        out.commands.push(("animation.camera.setDepthKey", key_payload));
+                    }
+                }
+            }
+            ChannelKeyState::Keyed => {}
+        }
+        return;
+    }
+    out.set_depth_preview = Some(None);
+    if key_state == ChannelKeyState::Keyed {
+        let mut m = serde_json::Map::new();
+        m.insert("frames".into(), json!([snap.frame as u32]));
+        out.commands.push(("animation.camera.deleteDepthKeys", cam_payload(snap, m)));
+        return;
+    }
+    let val = match channel {
+        DepthSliderChannel::CamZ => snap.depth_pose.cam_z,
+        DepthSliderChannel::FocusZ => snap.depth_pose.focus_z,
+    };
+    out.commands.push(("animation.camera.setDepthKey", depth_key_payload(snap, channel, val)));
 }
 
 fn commit_depth_slider_value(
@@ -538,7 +643,9 @@ fn drag_f32_control(
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
 ) -> DragF32Result {
-    drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals: 1, suffix }, None, true).0
+    let (res, resp) = drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals: 1, suffix }, None, true);
+    let _ = resp.on_hover_text(tl!("Global camera parameter (applies across all frames)"));
+    res
 }
 
 fn drag_f32_control_decimals(
@@ -550,7 +657,9 @@ fn drag_f32_control_decimals(
     decimals: usize,
     suffix: &str,
 ) -> DragF32Result {
-    drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals, suffix }, None, true).0
+    let (res, resp) = drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals, suffix }, None, true);
+    let _ = resp.on_hover_text(tl!("Global camera parameter (applies across all frames)"));
+    res
 }
 
 #[derive(Clone, Copy)]
@@ -576,7 +685,9 @@ fn drag_u64_control(
     let existing = ui.ctx().data(|d| d.get_temp::<DragU64Draft>(id));
     let baseline = existing.map_or(stored, |draft| draft.baseline);
     let mut val = existing.map_or(stored, |draft| draft.value);
-    let resp = ui.add(egui::DragValue::new(&mut val).speed(speed).range(range));
+    let resp = ui
+        .add(egui::DragValue::new(&mut val).speed(speed).range(range))
+        .on_hover_text(tl!("Global camera parameter (applies across all frames)"));
     let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
     if resp.dragged() {
         if esc {
@@ -694,6 +805,69 @@ fn apply_keyable_layer_z_drag_result(
     }
 }
 
+fn apply_layer_z_diamond_click(
+    snap: &MultiplaneSnapshot,
+    target: &LayerZTarget<'_>,
+    key_state: ChannelKeyState,
+    effective_z: f32,
+    just_committed: bool,
+    out: &mut MultiplaneCollect,
+) {
+    if target.locked {
+        return;
+    }
+    let frame_u32 = snap.frame as u32;
+    if just_committed {
+        match key_state {
+            ChannelKeyState::Static => {
+                let committed_cmd = ("layer.setDepth", json!({ "layer": target.id, "zDepth": effective_z }));
+                out.commands.retain(|(cmd, p)| !(*cmd == committed_cmd.0 && *p == committed_cmd.1));
+                out.set_mp_live_preview = Some(None);
+                out.set_motion_live_preview = Some(None);
+                out.commands.push((
+                    "animation.motion.setKey",
+                    json!({ "layer": target.id, "frame": frame_u32, "channel": AnimChannelId::DepthZ.id(), "value": effective_z }),
+                ));
+            }
+            ChannelKeyState::InBetween => {
+                if !snap.layer_auto_key {
+                    let already_queued = out.commands.iter().any(|(cmd, p)| {
+                        *cmd == "animation.motion.setKey"
+                            && p.get("layer").and_then(Value::as_u64) == Some(target.id)
+                            && p.get("frame").and_then(Value::as_u64) == Some(u64::from(frame_u32))
+                            && (p.get("channel").and_then(Value::as_str) == Some(AnimChannelId::DepthZ.id())
+                                || p.get("channels")
+                                    .and_then(Value::as_object)
+                                    .is_some_and(|m| m.contains_key(AnimChannelId::DepthZ.id())))
+                    });
+                    if !already_queued {
+                        out.set_motion_live_preview = Some(None);
+                        out.commands.push((
+                            "animation.motion.setKey",
+                            json!({ "layer": target.id, "frame": frame_u32, "channel": AnimChannelId::DepthZ.id(), "value": effective_z }),
+                        ));
+                    }
+                }
+            }
+            ChannelKeyState::Keyed => {}
+        }
+        return;
+    }
+    out.set_mp_live_preview = Some(None);
+    out.set_motion_live_preview = Some(None);
+    if key_state == ChannelKeyState::Keyed {
+        out.commands.push((
+            "animation.motion.deleteKey",
+            json!({ "layer": target.id, "frame": frame_u32, "channel": AnimChannelId::DepthZ.id() }),
+        ));
+    } else {
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({ "layer": target.id, "frame": frame_u32, "channel": AnimChannelId::DepthZ.id(), "value": effective_z }),
+        ));
+    }
+}
+
 fn apply_layer_z_quick_preset(
     snap: &MultiplaneSnapshot,
     target: &LayerZTarget<'_>,
@@ -732,6 +906,7 @@ fn keyable_layer_z_drag_control(
     t: &Tokens,
     snap: &MultiplaneSnapshot,
     id: egui::Id,
+    diamond_label: String,
     target: &LayerZTarget<'_>,
     out: &mut MultiplaneCollect,
 ) {
@@ -752,6 +927,17 @@ fn keyable_layer_z_drag_control(
         enabled,
     );
     apply_keyable_layer_z_drag_result(snap, target, &res, out);
+    let effective_z = res.committed.unwrap_or(target.display_z_depth);
+    let diamond_enabled = !target.locked;
+    let diamond_tip = if target.locked {
+        tl!("Layer locked").to_owned()
+    } else {
+        depth_diamond_tooltip(key_state, snap.frame)
+    };
+    let diamond = paint_key_diamond_button(ui, t, key_state, 16.0, diamond_enabled, diamond_label, diamond_tip);
+    if diamond_enabled && diamond.clicked() {
+        apply_layer_z_diamond_click(snap, target, key_state, effective_z, res.committed.is_some(), out);
+    }
     let reset_raw = if key_state == ChannelKeyState::Static { 0.0 } else { target.z_depth };
     let menu_ctx = MayaChannelMenuCtx {
         doc_id: snap.doc_id,
@@ -952,13 +1138,19 @@ fn draw_lens_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Camera Z")).size(10.5).color(t.text_dim));
-        let cz = drag_f32_control(
+        let depth_state = camera_depth_key_state(snap);
+        let (cz, _) = drag_f32_inner(
             ui,
-            egui::Id::unique(("mp-cam-z", snap.cam_id)),
-            snap.depth_pose.cam_z,
-            4.0,
-            -MAX_DEPTH_Z..=MAX_DEPTH_Z,
-            "",
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-cam-z", snap.cam_id)),
+                stored: snap.depth_pose.cam_z,
+                speed: 4.0,
+                range: -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+                decimals: 1,
+                suffix: "",
+            },
+            Some(channel_field_style(t, depth_state)),
+            true,
         );
         if cz.dragging {
             let preview = CameraDepthPose { cam_z: cz.value, focus_z: snap.depth_pose.focus_z };
@@ -969,16 +1161,18 @@ fn draw_lens_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
             commit_depth_slider_value(snap, DepthSliderChannel::CamZ, v, out);
         }
 
-        let key_active = snap.has_depth_key_at_frame;
-        let key_btn = egui::Button::new(RichText::new(tl!("Key Z")).size(10.0).color(if key_active { t.accent_text } else { t.text }))
-            .fill(if key_active { t.accent_soft } else { t.field })
-            .stroke(Stroke::new(1.0, if key_active { t.accent } else { t.field_border }))
-            .corner_radius(CornerRadius::from(t.radius_sm));
-        if ui.add(key_btn).on_hover_text(tl!("Set Camera Z keyframe at current frame")).clicked() {
-            let mut m = serde_json::Map::new();
-            m.insert("frame".into(), json!(snap.frame));
-            m.insert("camZ".into(), json!(snap.depth_pose.cam_z));
-            out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
+        let diamond_tip = camera_depth_diamond_tooltip(depth_state, snap.frame);
+        let diamond = paint_key_diamond_button(
+            ui,
+            t,
+            depth_state,
+            16.0,
+            true,
+            tl!("Toggle Camera Z Key").to_owned(),
+            diamond_tip,
+        );
+        if diamond.clicked() {
+            apply_camera_depth_diamond_click(snap, DepthSliderChannel::CamZ, depth_state, cz.committed, out);
         }
     });
 }
@@ -1002,7 +1196,15 @@ fn draw_active_layer_depth_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multipl
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Z Depth")).size(10.5).color(t.text_dim));
-        keyable_layer_z_drag_control(ui, t, snap, egui::Id::unique(("mp-layer-z", layer.id)), &target, out);
+        keyable_layer_z_drag_control(
+            ui,
+            t,
+            snap,
+            egui::Id::unique(("mp-layer-z", layer.id)),
+            format!("Toggle key {}", AnimChannelId::DepthZ.label()),
+            &target,
+            out,
+        );
         let mut ms = layer.maintain_size;
         if ui
             .checkbox(&mut ms, RichText::new(tl!("Maintain Size")).size(10.5))
@@ -1017,7 +1219,7 @@ fn draw_active_layer_depth_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multipl
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
         for (lbl, z_val) in [("-300 FG", -300.0_f32), ("0 Mid", 0.0_f32), ("+500 BG", 500.0_f32)] {
-            let active = (layer.display_z_depth - z_val).abs() < 0.5;
+            let active = snap.multiplane.enabled && (layer.display_z_depth - z_val).abs() < 0.5;
             let btn = egui::Button::new(RichText::new(lbl).size(10.0).color(if active { t.accent_text } else { t.text }))
                 .fill(if active { t.accent_soft } else { t.field })
                 .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
@@ -1082,9 +1284,9 @@ fn draw_distribute_z_section(
     };
     let can_dist = target_ids.len() >= 2;
     ui.horizontal_wrapped(|ui| {
-        let btn = egui::Button::new(RichText::new(tl!("Distribute Z")).size(10.5).color(if can_dist { t.primary_text } else { t.text_dim }))
-            .fill(if can_dist { t.accent } else { t.field })
-            .stroke(Stroke::new(1.0, if can_dist { t.accent } else { t.field_border }))
+        let btn = egui::Button::new(RichText::new(tl!("Distribute Z")).size(10.5).color(if can_dist { t.text } else { t.text_faint }))
+            .fill(t.field)
+            .stroke(Stroke::new(1.0, t.field_border))
             .corner_radius(CornerRadius::from(t.radius_sm));
         let tip = if can_dist {
             format!("Evenly spread {} layers from {:.0} to {:.0} (1 Undo)", target_ids.len(), state.dist_start_z, state.dist_end_z)
@@ -1134,7 +1336,15 @@ fn draw_stage_layer_row(
                 out.commands.push(("layer.select", json!({ "layer": layer.id, "mode": "replace" })));
             }
 
-            keyable_layer_z_drag_control(ui, t, snap, egui::Id::unique(("mp-stage-layer-z", layer.id)), &target, out);
+            keyable_layer_z_drag_control(
+                ui,
+                t,
+                snap,
+                egui::Id::unique(("mp-stage-layer-z", layer.id)),
+                format!("Toggle key {} ({})", AnimChannelId::DepthZ.label(), layer.id),
+                &target,
+                out,
+            );
 
             let mut ms = layer.maintain_size;
             if ui
@@ -1194,13 +1404,19 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Focus Z")).size(10.5).color(t.text_dim));
-        let fz = drag_f32_control(
+        let depth_state = camera_depth_key_state(snap);
+        let (fz, _) = drag_f32_inner(
             ui,
-            egui::Id::unique(("mp-focus-z", snap.cam_id)),
-            snap.depth_pose.focus_z,
-            4.0,
-            -MAX_DEPTH_Z..=MAX_DEPTH_Z,
-            "",
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-focus-z", snap.cam_id)),
+                stored: snap.depth_pose.focus_z,
+                speed: 4.0,
+                range: -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+                decimals: 1,
+                suffix: "",
+            },
+            Some(channel_field_style(t, depth_state)),
+            true,
         );
         if fz.dragging {
             let preview = CameraDepthPose { cam_z: snap.depth_pose.cam_z, focus_z: fz.value };
@@ -1211,16 +1427,18 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
             commit_depth_slider_value(snap, DepthSliderChannel::FocusZ, v, out);
         }
 
-        let key_active = snap.has_depth_key_at_frame;
-        let key_btn = egui::Button::new(RichText::new(tl!("Key Focus")).size(10.0).color(if key_active { t.accent_text } else { t.text }))
-            .fill(if key_active { t.accent_soft } else { t.field })
-            .stroke(Stroke::new(1.0, if key_active { t.accent } else { t.field_border }))
-            .corner_radius(CornerRadius::from(t.radius_sm));
-        if ui.add(key_btn).on_hover_text(tl!("Set Focus Z keyframe at current frame")).clicked() {
-            let mut m = serde_json::Map::new();
-            m.insert("frame".into(), json!(snap.frame));
-            m.insert("focusZ".into(), json!(snap.depth_pose.focus_z));
-            out.commands.push(("animation.camera.setDepthKey", cam_payload(snap, m)));
+        let diamond_tip = camera_depth_diamond_tooltip(depth_state, snap.frame);
+        let diamond = paint_key_diamond_button(
+            ui,
+            t,
+            depth_state,
+            16.0,
+            true,
+            tl!("Toggle Focus Z Key").to_owned(),
+            diamond_tip,
+        );
+        if diamond.clicked() {
+            apply_camera_depth_diamond_click(snap, DepthSliderChannel::FocusZ, depth_state, fz.committed, out);
         }
 
         if crate::icons::button_with_icon_size(ui, "pipette", 20.0, 12.0, false, tl!("Pick Focus"))
@@ -1941,9 +2159,9 @@ fn draw_particles_camera_hint(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSn
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
         ui.label(RichText::new(tl!("2D Camera is disabled")).size(10.0).color(t.warning));
-        let btn = egui::Button::new(RichText::new(tl!("Enable")).size(10.0).color(t.primary_text))
-            .fill(t.accent)
-            .stroke(Stroke::new(1.0, t.accent))
+        let btn = egui::Button::new(RichText::new(tl!("Enable")).size(10.0).color(t.text))
+            .fill(t.field)
+            .stroke(Stroke::new(1.0, t.warning))
             .corner_radius(CornerRadius::from(t.radius_sm));
         if ui.add(btn).clicked() {
             out.commands.push(("animation.camera.enable", json!({ "cameraId": snap.cam_id, "enabled": true })));
@@ -2013,7 +2231,7 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
             (ParticleKind::Embers, "embers", "Embers"),
             (ParticleKind::WindMist, "windMist", "Wind Mist"),
         ] {
-            let active = snap.effective_particles.kind == kind;
+            let active = snap.effective_particles.enabled && snap.effective_particles.kind == kind;
             let btn = egui::Button::new(RichText::new(tl!(label)).size(10.0).color(if active { t.accent_text } else { t.text }))
                 .fill(if active { t.accent_soft } else { t.field })
                 .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
@@ -2304,7 +2522,7 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
         for (label, lo, hi) in [("Front", -300.0_f32, 0.0_f32), ("Stage", -300.0_f32, 500.0_f32), ("Back", 100.0_f32, 600.0_f32)] {
-            let active = (pt.z_min - lo).abs() < 0.5 && (pt.z_max - hi).abs() < 0.5;
+            let active = pt.enabled && (pt.z_min - lo).abs() < 0.5 && (pt.z_max - hi).abs() < 0.5;
             let btn = egui::Button::new(RichText::new(tl!(label)).size(10.0).color(if active { t.accent_text } else { t.text }))
                 .fill(if active { t.accent_soft } else { t.field })
                 .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
@@ -2832,6 +3050,231 @@ mod tests {
             .expect("must be Some(preview)");
         assert!(!kept.dragging);
         assert_eq!(kept.motion.eval_transform_at(5, 0.0).depth_z, Some(2100.0));
+    }
+
+    fn assert_camera_depth_diamond_none_clicks() {
+        let snap_static = test_snapshot(false, false, false);
+        assert_eq!(camera_depth_key_state(&snap_static), ChannelKeyState::Static);
+        let mut out = MultiplaneCollect::default();
+        apply_camera_depth_diamond_click(&snap_static, DepthSliderChannel::CamZ, ChannelKeyState::Static, None, &mut out);
+        assert_eq!(out.set_depth_preview, Some(None));
+        assert_eq!(out.commands.len(), 1);
+        assert_eq!(out.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out.commands[0].1["cameraId"], 7);
+        assert_eq!(out.commands[0].1["frame"], 12);
+        assert_eq!(out.commands[0].1["camZ"], 100.0);
+
+        let mut out_focus = MultiplaneCollect::default();
+        apply_camera_depth_diamond_click(&snap_static, DepthSliderChannel::FocusZ, ChannelKeyState::Static, None, &mut out_focus);
+        assert_eq!(out_focus.commands.len(), 1);
+        assert_eq!(out_focus.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_focus.commands[0].1["focusZ"], 200.0);
+
+        let snap_between = test_snapshot(false, true, false);
+        assert_eq!(camera_depth_key_state(&snap_between), ChannelKeyState::InBetween);
+        let mut out_between = MultiplaneCollect::default();
+        apply_camera_depth_diamond_click(&snap_between, DepthSliderChannel::CamZ, ChannelKeyState::InBetween, None, &mut out_between);
+        assert_eq!(out_between.commands.len(), 1);
+        assert_eq!(out_between.commands[0].0, "animation.camera.setDepthKey");
+
+        let snap_keyed = test_snapshot(false, true, true);
+        assert_eq!(camera_depth_key_state(&snap_keyed), ChannelKeyState::Keyed);
+        let mut out_keyed = MultiplaneCollect::default();
+        apply_camera_depth_diamond_click(&snap_keyed, DepthSliderChannel::CamZ, ChannelKeyState::Keyed, None, &mut out_keyed);
+        assert_eq!(out_keyed.set_depth_preview, Some(None));
+        assert_eq!(out_keyed.commands.len(), 1);
+        assert_eq!(out_keyed.commands[0].0, "animation.camera.deleteDepthKeys");
+        assert_eq!(out_keyed.commands[0].1["frames"], json!([12]));
+    }
+
+    fn assert_camera_depth_diamond_same_frame_commits() {
+        let snap_static = test_snapshot(false, false, false);
+        let mut out_static_cz = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_static, DepthSliderChannel::CamZ, 250.0, &mut out_static_cz);
+        apply_camera_depth_diamond_click(&snap_static, DepthSliderChannel::CamZ, ChannelKeyState::Static, Some(250.0), &mut out_static_cz);
+        assert_eq!(out_static_cz.set_depth_preview, Some(None));
+        assert_eq!(out_static_cz.commands.len(), 1, "Static CamZ commit + diamond must replace setMultiplane");
+        assert_eq!(out_static_cz.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_static_cz.commands[0].1["frame"], 12);
+        assert_eq!(out_static_cz.commands[0].1["camZ"], 250.0);
+
+        let mut out_static_fz = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_static, DepthSliderChannel::FocusZ, 350.0, &mut out_static_fz);
+        apply_camera_depth_diamond_click(&snap_static, DepthSliderChannel::FocusZ, ChannelKeyState::Static, Some(350.0), &mut out_static_fz);
+        assert_eq!(out_static_fz.set_depth_preview, Some(None));
+        assert_eq!(out_static_fz.commands.len(), 1, "Static FocusZ commit + diamond must replace setMultiplane");
+        assert_eq!(out_static_fz.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_static_fz.commands[0].1["frame"], 12);
+        assert_eq!(out_static_fz.commands[0].1["focusZ"], 350.0);
+
+        let snap_between = test_snapshot(false, true, false);
+        let mut out_between_commit = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_between, DepthSliderChannel::CamZ, 275.0, &mut out_between_commit);
+        assert!(out_between_commit.commands.is_empty());
+        apply_camera_depth_diamond_click(
+            &snap_between,
+            DepthSliderChannel::CamZ,
+            ChannelKeyState::InBetween,
+            Some(275.0),
+            &mut out_between_commit,
+        );
+        assert_eq!(out_between_commit.set_depth_preview, Some(None));
+        assert_eq!(out_between_commit.commands.len(), 1);
+        assert_eq!(out_between_commit.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_between_commit.commands[0].1["camZ"], 275.0);
+        // Repeating with an identical setDepthKey already queued must not duplicate it.
+        apply_camera_depth_diamond_click(
+            &snap_between,
+            DepthSliderChannel::CamZ,
+            ChannelKeyState::InBetween,
+            Some(275.0),
+            &mut out_between_commit,
+        );
+        assert_eq!(out_between_commit.commands.len(), 1);
+
+        let snap_between_ak = test_snapshot(true, true, false);
+        let mut out_between_ak = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_between_ak, DepthSliderChannel::FocusZ, 410.0, &mut out_between_ak);
+        apply_camera_depth_diamond_click(
+            &snap_between_ak,
+            DepthSliderChannel::FocusZ,
+            ChannelKeyState::InBetween,
+            Some(410.0),
+            &mut out_between_ak,
+        );
+        assert_eq!(out_between_ak.commands.len(), 1);
+        assert_eq!(out_between_ak.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_between_ak.commands[0].1["focusZ"], 410.0);
+
+        let snap_keyed = test_snapshot(false, true, true);
+        let mut out_keyed_commit = MultiplaneCollect::default();
+        commit_depth_slider_value(&snap_keyed, DepthSliderChannel::FocusZ, 320.0, &mut out_keyed_commit);
+        apply_camera_depth_diamond_click(
+            &snap_keyed,
+            DepthSliderChannel::FocusZ,
+            ChannelKeyState::Keyed,
+            Some(320.0),
+            &mut out_keyed_commit,
+        );
+        assert_eq!(out_keyed_commit.commands.len(), 1);
+        assert_eq!(out_keyed_commit.commands[0].0, "animation.camera.setDepthKey");
+        assert_eq!(out_keyed_commit.commands[0].1["focusZ"], 320.0);
+    }
+
+    fn assert_layer_z_diamond_clicks() {
+        let snap_static = test_snapshot(false, false, false);
+        let motion = LayerMotion::default();
+        let target = LayerZTarget {
+            id: 5,
+            z_depth: 0.0,
+            display_z_depth: 125.0,
+            locked: false,
+            committed_motion: &motion,
+            effective_motion: &motion,
+        };
+        let mut out_z_set = MultiplaneCollect::default();
+        apply_layer_z_diamond_click(&snap_static, &target, ChannelKeyState::Static, 125.0, false, &mut out_z_set);
+        assert_eq!(out_z_set.commands.len(), 1);
+        assert_eq!(out_z_set.commands[0].0, "animation.motion.setKey");
+        assert_eq!(out_z_set.commands[0].1["channel"], "depthZ");
+        assert_eq!(out_z_set.commands[0].1["value"], 125.0);
+
+        let mut out_z_del = MultiplaneCollect::default();
+        apply_layer_z_diamond_click(&snap_static, &target, ChannelKeyState::Keyed, 125.0, false, &mut out_z_del);
+        assert_eq!(out_z_del.commands.len(), 1);
+        assert_eq!(out_z_del.commands[0].0, "animation.motion.deleteKey");
+        assert_eq!(out_z_del.commands[0].1["channel"], "depthZ");
+
+        let mut out_z_commit = MultiplaneCollect::default();
+        out_z_commit.commands.push(("layer.setDepth", json!({ "layer": 5, "zDepth": 175.0 })));
+        apply_layer_z_diamond_click(&snap_static, &target, ChannelKeyState::Static, 175.0, true, &mut out_z_commit);
+        assert_eq!(out_z_commit.commands.len(), 1, "same-frame static commit + diamond must replace duplicate layer.setDepth");
+        assert_eq!(out_z_commit.commands[0].0, "animation.motion.setKey");
+
+        let locked_target = LayerZTarget {
+            id: 5,
+            z_depth: 0.0,
+            display_z_depth: 125.0,
+            locked: true,
+            committed_motion: &motion,
+            effective_motion: &motion,
+        };
+        let mut out_locked = MultiplaneCollect::default();
+        apply_layer_z_diamond_click(&snap_static, &locked_target, ChannelKeyState::Static, 125.0, false, &mut out_locked);
+        assert!(out_locked.commands.is_empty(), "locked layer must not emit layer Z key commands");
+    }
+
+    fn assert_220px_depth_diamonds_toggle_in_harness() {
+        use egui_kittest::kittest::Queryable;
+
+        struct DiamondHarness {
+            app: PhotocraftApp,
+            tab: usize,
+        }
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 128, "height": 128 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("animation.camera.enable", json!({ "enabled": true })).expect("enable camera");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 620.0)).build_ui_state(
+            |ui, st: &mut DiamondHarness| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    multiplane_tab_body(&mut st.app, ui, st.tab);
+                }
+            },
+            DiamondHarness { app, tab: 0 },
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+
+        let stage_label = format!("Toggle key {} ({})", AnimChannelId::DepthZ.label(), lid.0);
+        let _ = h.get_by_label(&stage_label);
+
+        let assert_layer_keyed = |app: &PhotocraftApp, expected: bool| {
+            let doc = &app.session.active().expect("doc").doc;
+            let is_keyed = doc
+                .layer(lid)
+                .and_then(|l| l.anim_motion.as_deref())
+                .is_some_and(|m| channel_key_state(m, AnimChannelId::DepthZ, 0) == ChannelKeyState::Keyed);
+            assert_eq!(is_keyed, expected);
+        };
+        let assert_cam_depth_keyed = |app: &PhotocraftApp, expected: bool| {
+            let doc = &app.session.active().expect("doc").doc;
+            let cam = camera_overlay::active_camera_for_edit(doc).expect("camera");
+            assert_eq!(cam.multiplane.depth_keys.iter().any(|k| k.frame == 0), expected);
+        };
+
+        h.get_by_label("Toggle key Depth Z").click();
+        h.run_steps(2);
+        assert_layer_keyed(&h.state().app, true);
+        h.get_by_label("Toggle key Depth Z").click();
+        h.run_steps(2);
+        assert_layer_keyed(&h.state().app, false);
+
+        h.get_by_label("Toggle Camera Z Key").click();
+        h.run_steps(2);
+        assert_cam_depth_keyed(&h.state().app, true);
+        h.get_by_label("Toggle Camera Z Key").click();
+        h.run_steps(2);
+        assert_cam_depth_keyed(&h.state().app, false);
+
+        h.state_mut().tab = 1;
+        h.run_steps(3);
+        h.get_by_label("Toggle Focus Z Key").click();
+        h.run_steps(2);
+        assert_cam_depth_keyed(&h.state().app, true);
+        h.get_by_label("Toggle Focus Z Key").click();
+        h.run_steps(2);
+        assert_cam_depth_keyed(&h.state().app, false);
+    }
+
+    #[test]
+    fn depth_diamonds_toggle_camera_depth_and_layer_z_keys() {
+        assert_camera_depth_diamond_none_clicks();
+        assert_camera_depth_diamond_same_frame_commits();
+        assert_layer_z_diamond_clicks();
+        assert_220px_depth_diamonds_toggle_in_harness();
     }
 
     #[test]

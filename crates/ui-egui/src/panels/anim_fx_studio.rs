@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::PhotocraftApp;
 use crate::panels::layer_motion_panel::{
     ChannelKeyState, LayerMotionLivePreview, MayaChannelMenuCtx, MayaChannelMenuOut, channel_field_style, channel_key_state,
-    preview_motion_with_channels, show_maya_channel_context_menu,
+    paint_key_diamond_button, preview_motion_with_channels, show_maya_channel_context_menu,
 };
 use crate::theme::Tokens;
 
@@ -393,7 +393,9 @@ fn drag_f32_control(
     decimals: usize,
     suffix: &str,
 ) -> DragF32Result {
-    drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals, suffix }, None).0
+    let (res, resp) = drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals, suffix }, None);
+    let _ = resp.on_hover_text(tl!("Global layer parameter (applies across all frames)"));
+    res
 }
 
 #[derive(Clone, Copy)]
@@ -420,7 +422,9 @@ fn drag_u32_control(
     let existing = ui.ctx().data(|d| d.get_temp::<DragU32Draft>(id));
     let baseline = existing.map_or(stored, |draft| draft.baseline);
     let mut val = existing.map_or(stored, |draft| draft.value);
-    let resp = ui.add(egui::DragValue::new(&mut val).speed(speed).range(range).suffix(suffix));
+    let resp = ui
+        .add(egui::DragValue::new(&mut val).speed(speed).range(range).suffix(suffix))
+        .on_hover_text(tl!("Global layer parameter (applies across all frames)"));
     let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
     if resp.dragged() {
         if esc {
@@ -543,7 +547,8 @@ fn keyable_fx_drag_control(
     preview_fn: impl FnOnce(&mut LayerAnimFx, f32),
     commit_fn: impl Fn(f32) -> (&'static str, Value),
 ) {
-    let key_state = channel_key_state(&ctx.layer.committed_motion, spec.ch, ctx.snap.frame as u32);
+    let frame_u32 = ctx.snap.frame as u32;
+    let key_state = channel_key_state(&ctx.layer.committed_motion, spec.ch, frame_u32);
     let style = channel_field_style(ctx.t, key_state);
     let (res, resp) = drag_f32_inner(
         ui,
@@ -584,6 +589,72 @@ fn keyable_fx_drag_control(
     if menu_out.reset_static {
         out.set_live_preview = Some(None);
         out.commands.push(commit_fn(reset_raw));
+    }
+
+    let diamond_enabled = ctx.snap.has_timeline && !ctx.layer.locked;
+    let tip = if !ctx.snap.has_timeline {
+        tl!("Create a timeline to keyframe this parameter").to_owned()
+    } else if ctx.layer.locked {
+        tl!("Layer locked").to_owned()
+    } else {
+        match key_state {
+            ChannelKeyState::Static => format!("Keyable (Static across frames) - Click to set key at F{}", frame_u32 + 1),
+            ChannelKeyState::InBetween => {
+                format!("Keyed on other frames (Interpolated at F{}) - Click to set key here", frame_u32 + 1)
+            }
+            ChannelKeyState::Keyed => format!("Keyed at F{} - Click to delete key", frame_u32 + 1),
+        }
+    };
+    let acc_label = format!("Toggle key {}", spec.ch.label());
+    let diamond = paint_key_diamond_button(ui, ctx.t, key_state, 16.0, diamond_enabled, acc_label, tip);
+    if !diamond_enabled || !diamond.clicked() {
+        return;
+    }
+    let effective_raw = res.committed.unwrap_or(spec.stored);
+    if res.committed.is_some() {
+        match key_state {
+            ChannelKeyState::Static => {
+                let committed_cmd = commit_fn(effective_raw);
+                out.commands.retain(|(cmd, p)| !(*cmd == committed_cmd.0 && *p == committed_cmd.1));
+                out.set_motion_live_preview = Some(None);
+                out.commands.push((
+                    "animation.motion.setKey",
+                    json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id(), "value": effective_raw }),
+                ));
+            }
+            ChannelKeyState::InBetween => {
+                if !ctx.snap.auto_key {
+                    let already_queued = out.commands.iter().any(|(cmd, p)| {
+                        *cmd == "animation.motion.setKey"
+                            && p.get("layer").and_then(Value::as_u64) == Some(ctx.layer.id.0)
+                            && p.get("frame").and_then(Value::as_u64) == Some(u64::from(frame_u32))
+                            && (p.get("channel").and_then(Value::as_str) == Some(spec.ch.id())
+                                || p.get("channels").and_then(Value::as_object).is_some_and(|m| m.contains_key(spec.ch.id())))
+                    });
+                    if !already_queued {
+                        out.set_motion_live_preview = Some(None);
+                        out.commands.push((
+                            "animation.motion.setKey",
+                            json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id(), "value": effective_raw }),
+                        ));
+                    }
+                }
+            }
+            ChannelKeyState::Keyed => {}
+        }
+        return;
+    }
+    out.set_motion_live_preview = Some(None);
+    if key_state == ChannelKeyState::Keyed {
+        out.commands.push((
+            "animation.motion.deleteKey",
+            json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id() }),
+        ));
+    } else {
+        out.commands.push((
+            "animation.motion.setKey",
+            json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id(), "value": effective_raw }),
+        ));
     }
 }
 
@@ -783,7 +854,7 @@ fn draw_header_bar(
                 "move",
                 20.0,
                 12.0,
-                state.show_canvas_gizmos,
+                state.show_canvas_gizmos && layer.fx.is_active(),
                 tl!("Toggle Anim FX Canvas Gizmos"),
             )
             .on_hover_text(tl!("Toggle Anim FX canvas gizmos (Light Rays, Water horizon, Cel Light)"))
@@ -1178,18 +1249,19 @@ fn draw_line_boil_hold_row(
 ) {
     let lid = layer.id.0;
     let lb = layer.fx.line_boil;
+    let fx_active = layer.fx.enabled && layer.fx.line_boil.enabled;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Hold")).size(10.5).color(t.text_dim));
         let match_tip = format!("Match Timeline Step ({})", snap.timeline_step);
-        if compact_pill_button(ui, t, tl!("Match"), lb.hold_frames == 0)
+        if compact_pill_button(ui, t, tl!("Match"), fx_active && lb.hold_frames == 0)
             .on_hover_text(match_tip)
             .clicked()
         {
             out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": 0u8 } })));
         }
         for (lbl, h) in [("1s", 1u8), ("2s", 2u8), ("3s", 3u8), ("4s", 4u8)] {
-            if compact_pill_button(ui, t, lbl, lb.hold_frames == h).clicked() {
+            if compact_pill_button(ui, t, lbl, fx_active && lb.hold_frames == h).clicked() {
                 out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": h } })));
             }
         }
@@ -1216,11 +1288,12 @@ fn draw_line_boil_cycle_seed_row(
 ) {
     let lid = layer.id.0;
     let lb = layer.fx.line_boil;
+    let fx_active = layer.fx.enabled && layer.fx.line_boil.enabled;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Cycle")).size(10.5).color(t.text_dim));
         for (lbl, s) in [("Free", 0u8), ("3-Step", 3u8), ("4-Step", 4u8)] {
-            if compact_pill_button(ui, t, tl!(lbl), lb.loop_steps == s).clicked() {
+            if compact_pill_button(ui, t, tl!(lbl), fx_active && lb.loop_steps == s).clicked() {
                 out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "loopSteps": s } })));
             }
         }
@@ -1410,6 +1483,7 @@ fn draw_pin_brush_controls(
     ui: &mut egui::Ui,
     t: &Tokens,
     locked: bool,
+    has_mask: bool,
     state: &AnimFxUiState,
     out: &mut AnimFxCollect,
 ) {
@@ -1423,14 +1497,14 @@ fn draw_pin_brush_controls(
             {
                 out.set_pin_brush_active = Some(!state.pin_brush_active);
             }
-            if compact_pill_button(ui, t, tl!("Pin"), state.pin_brush_mode_pin)
+            if compact_pill_button(ui, t, tl!("Pin"), state.pin_brush_active && state.pin_brush_mode_pin)
                 .on_hover_text(tl!("Pin pixels in place (0.0 motion)"))
                 .clicked()
                 && !state.pin_brush_mode_pin
             {
                 out.set_pin_brush_mode_pin = Some(true);
             }
-            if compact_pill_button(ui, t, tl!("Move"), !state.pin_brush_mode_pin)
+            if compact_pill_button(ui, t, tl!("Move"), state.pin_brush_active && !state.pin_brush_mode_pin)
                 .on_hover_text(tl!("Allow pixels to move (1.0 motion)"))
                 .clicked()
                 && state.pin_brush_mode_pin
@@ -1438,13 +1512,16 @@ fn draw_pin_brush_controls(
                 out.set_pin_brush_mode_pin = Some(false);
             }
         });
-        let eye_icon = if state.show_mask_overlay { "eye" } else { "eye-off" };
-        if compact_icon_pill_button(ui, t, eye_icon, tl!("Show Mask"), state.show_mask_overlay)
-            .on_hover_text(tl!("Toggle translucent rubylith Motion Pin Mask overlay on canvas"))
-            .clicked()
-        {
-            out.set_show_mask_overlay = Some(!state.show_mask_overlay);
-        }
+        let mask_visible = has_mask && state.show_mask_overlay;
+        let eye_icon = if mask_visible { "eye" } else { "eye-off" };
+        ui.add_enabled_ui(has_mask, |ui| {
+            if compact_icon_pill_button(ui, t, eye_icon, tl!("Show Mask"), mask_visible)
+                .on_hover_text(tl!("Toggle translucent rubylith Motion Pin Mask overlay on canvas"))
+                .clicked()
+            {
+                out.set_show_mask_overlay = Some(!state.show_mask_overlay);
+            }
+        });
     });
     ui.add_enabled_ui(!locked, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1491,7 +1568,7 @@ fn draw_motion_mask_section(
             let mask_enabled = layer.fx.motion_mask.as_ref().is_none_or(|m| m.enabled);
             let mask_invert = layer.fx.motion_mask.as_ref().is_some_and(|m| m.invert);
             let mask_feather = layer.fx.motion_mask.as_ref().map_or(0.0, |m| m.feather_px);
-            draw_pin_brush_controls(ui, t, layer.locked, state, out);
+            draw_pin_brush_controls(ui, t, layer.locked, has_mask, state, out);
             ui.add_space(2.0);
             ui.add_enabled_ui(!layer.locked, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1540,7 +1617,7 @@ fn draw_motion_mask_section(
                         }
                     });
                     let mode_lbl = if state.pin_selection_mode { tl!("Pin Sel") } else { tl!("Move Sel") };
-                    if compact_pill_button(ui, t, mode_lbl, state.pin_selection_mode)
+                    if compact_pill_button(ui, t, mode_lbl, false)
                         .on_hover_text(tl!("Toggle whether From Sel pins or moves the selected pixels"))
                         .clicked()
                     {
@@ -1659,8 +1736,9 @@ fn draw_light_rays_origin_row(
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        let fx_active = layer.fx.enabled && layer.fx.light_rays.enabled;
         for (lbl, ox, oy) in [("Top", 0.5_f32, 0.0_f32), ("TL", 0.0, 0.0), ("TR", 1.0, 0.0), ("Center", 0.5, 0.5)] {
-            let active = (lr.source_x - ox).abs() < 0.01 && (lr.source_y - oy).abs() < 0.01;
+            let active = fx_active && (lr.source_x - ox).abs() < 0.01 && (lr.source_y - oy).abs() < 0.01;
             if compact_pill_button(ui, t, lbl, active).clicked() {
                 apply_light_rays_origin_preset(snap, layer, ox, oy, out);
             }
@@ -2250,8 +2328,9 @@ fn draw_cel_light_direction_row(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
                 let cur_ang = cs.light_angle_deg.rem_euclid(360.0);
+                let fx_active = layer.fx.enabled && layer.fx.cel_shading.enabled;
                 for (lbl, deg) in [("TL", 225.0_f32), ("Top", 270.0), ("TR", 315.0), ("L", 180.0), ("R", 0.0)] {
-                    let active = ((cur_ang - deg + 180.0).rem_euclid(360.0) - 180.0).abs() < 1.0;
+                    let active = fx_active && ((cur_ang - deg + 180.0).rem_euclid(360.0) - 180.0).abs() < 1.0;
                     if compact_pill_button(ui, t, lbl, active).clicked() {
                         apply_cel_light_angle_preset(snap, layer, deg, out);
                     }
@@ -3883,5 +3962,65 @@ mod tests {
         assert_keyable_boil_and_drift_channel_routing(app, lid, AnimChannelId::FxLineBoilAmplitude, "fxLineBoilAmplitude", (1.0, 5.0, 3.5));
         assert_keyable_boil_and_drift_channel_routing(app, lid, AnimChannelId::FxDriftSpeedX, "fxDriftSpeedX", (10.0, 90.0, 55.0));
         assert_line_boil_and_drift_rest_pose(app, lid);
+    }
+
+    #[test]
+    fn keyable_fx_diamond_toggles_set_and_delete_key_at_220px() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+        app.run(
+            "animation.fx.set",
+            json!({ "layer": lid.0, "wave": { "enabled": true, "amplitudePx": 18.0 } }),
+        )
+        .expect("enable wave");
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(220.0, 640.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    anim_fx_tab_body(app, ui, 0);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+
+        let label = "Toggle key Wave Amplitude";
+        scroll_label_into_view(&mut h, label);
+        h.get_by_label(label).click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let motion = doc.layer(lid).expect("layer").anim_motion.as_deref().expect("motion");
+            let track = motion.track(AnimChannelId::FxWaveAmplitude).expect("wave amplitude track");
+            assert!(track.key_at(0).is_some(), "clicking static diamond at F0 must set a key");
+        }
+
+        h.state_mut().run("timeline.setFrame", json!({ "frame": 5 })).expect("seek F5");
+        h.run_steps(3);
+        scroll_label_into_view(&mut h, label);
+        h.get_by_label(label).click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let motion = doc.layer(lid).expect("layer").anim_motion.as_deref().expect("motion");
+            let track = motion.track(AnimChannelId::FxWaveAmplitude).expect("wave amplitude track");
+            assert!(track.key_at(5).is_some(), "clicking in-between diamond at F5 must set a key");
+        }
+
+        scroll_label_into_view(&mut h, label);
+        h.get_by_label(label).click();
+        h.run_steps(3);
+        {
+            let doc = &h.state().session.active().expect("doc").doc;
+            let motion = doc.layer(lid).expect("layer").anim_motion.as_deref().expect("motion");
+            let track = motion.track(AnimChannelId::FxWaveAmplitude).expect("wave amplitude track");
+            assert!(track.key_at(5).is_none(), "clicking keyed diamond at F5 must delete the key");
+            assert!(track.key_at(0).is_some(), "deleting F5 key must preserve F0 key");
+        }
     }
 }

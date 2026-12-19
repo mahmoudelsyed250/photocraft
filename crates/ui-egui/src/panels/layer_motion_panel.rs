@@ -1124,6 +1124,31 @@ struct DiamondKeySpec {
     auto_key: bool,
 }
 
+pub(crate) fn paint_key_diamond_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    state: ChannelKeyState,
+    size: f32,
+    enabled: bool,
+    acc_label: String,
+    tip: String,
+) -> egui::Response {
+    let color = match state {
+        ChannelKeyState::Keyed => t.warning,
+        ChannelKeyState::InBetween => t.accent,
+        ChannelKeyState::Static => t.text_faint,
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    if resp.hovered() && enabled {
+        ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), t.hover);
+    }
+    let icon_size = if (size - 18.0).abs() < 0.01 { 11.0 } else { size * 11.0 / 18.0 };
+    crate::icons::paint(ui, rect, "diamond", icon_size, if enabled { color } else { t.text_faint });
+    let resp = resp.on_hover_text(tip);
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, acc_label.clone()));
+    resp
+}
+
 fn render_diamond_key_button(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1133,24 +1158,13 @@ fn render_diamond_key_button(
     out: &mut LayerMotionCollect,
 ) {
     let state = channel_key_state(&layer.committed, spec.ch, snap.frame as u32);
-    let color = match state {
-        ChannelKeyState::Keyed => t.warning,
-        ChannelKeyState::InBetween => t.accent,
-        ChannelKeyState::Static => t.text_faint,
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-    if resp.hovered() && !layer.locked {
-        ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), t.hover);
-    }
-    crate::icons::paint(ui, rect, "diamond", 11.0, if layer.locked { t.text_faint } else { color });
     let tip = if state == ChannelKeyState::Keyed {
         tl!("Delete keyframe at current frame")
     } else {
         tl!("Set keyframe at current frame")
     };
-    let resp = resp.on_hover_text(tip);
     let label = format!("Toggle key {}", spec.ch.label());
-    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, !layer.locked, label.clone()));
+    let resp = paint_key_diamond_button(ui, t, state, 18.0, !layer.locked, label, tip.to_owned());
     if !layer.locked && resp.clicked() {
         apply_diamond_key_click(snap, layer, spec.ch, spec.effective_raw, spec.just_committed, spec.auto_key, out);
     }
@@ -1909,7 +1923,7 @@ fn render_puppet_rig_settings(
             (AnimPuppetMode::Normal, "Normal"),
             (AnimPuppetMode::Distort, "Distort"),
         ] {
-            if compact_pill_button(ui, t, tl!(label), eff.mode == mode, false, !layer.locked, tl!("Puppet warp stiffness mode")).clicked()
+            if compact_pill_button(ui, t, tl!(label), eff.enabled && eff.mode == mode, false, !layer.locked, tl!("Puppet warp stiffness mode")).clicked()
                 && eff.mode != mode
             {
                 out.set_puppet_live_preview = Some(None);
@@ -1929,7 +1943,7 @@ fn render_puppet_rig_settings(
             (AnimPuppetDensity::Normal, "Normal"),
             (AnimPuppetDensity::More, "More"),
         ] {
-            if compact_pill_button(ui, t, tl!(label), eff.density == density, false, !layer.locked, tl!("Puppet triangle mesh density")).clicked()
+            if compact_pill_button(ui, t, tl!(label), eff.enabled && eff.density == density, false, !layer.locked, tl!("Puppet triangle mesh density")).clicked()
                 && eff.density != density
             {
                 out.set_puppet_live_preview = Some(None);
@@ -2128,24 +2142,13 @@ fn render_puppet_diamond_button(
     spec: PuppetDiamondSpec,
     out: &mut LayerMotionCollect,
 ) {
-    let color = match spec.key_state {
-        ChannelKeyState::Keyed => t.warning,
-        ChannelKeyState::InBetween => t.accent,
-        ChannelKeyState::Static => t.text_faint,
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-    if resp.hovered() && !layer.locked {
-        ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), t.hover);
-    }
-    crate::icons::paint(ui, rect, "diamond", 11.0, if layer.locked { t.text_faint } else { color });
     let tip = if spec.key_state == ChannelKeyState::Keyed {
         tl!("Delete puppet keyframe at current frame")
     } else {
         tl!("Set puppet keyframe at current frame")
     };
-    let resp = resp.on_hover_text(tip);
     let label = format!("Toggle puppet key {}", spec.ch.label());
-    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, !layer.locked, label.clone()));
+    let resp = paint_key_diamond_button(ui, t, spec.key_state, 18.0, !layer.locked, label, tip.to_owned());
     if layer.locked || !resp.clicked() {
         return;
     }

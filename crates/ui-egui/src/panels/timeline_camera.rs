@@ -11,6 +11,7 @@ use photocraft_doc::{CameraAspectPreset, CameraInterp, CameraPose, CameraTrack, 
 use photocraft_engine::CameraChannelLocks;
 use serde_json::{Value, json};
 
+use crate::panels::layer_motion_panel::{ChannelKeyState, channel_field_style};
 use crate::panels::timeline_camera_graph::CameraGraphState;
 use crate::panels::timeline_ui::TimelineSelection;
 use crate::theme::Tokens;
@@ -760,6 +761,16 @@ struct PoseChannelSpec {
     suffix: &'static str,
 }
 
+fn camera_pose_key_state(cam: &CameraTrack, cur: usize) -> ChannelKeyState {
+    if cam.key_at(cur as u32).is_some() {
+        ChannelKeyState::Keyed
+    } else if !cam.keys.is_empty() {
+        ChannelKeyState::InBetween
+    } else {
+        ChannelKeyState::Static
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_pose_channel_field(
     ui: &mut egui::Ui,
@@ -768,6 +779,7 @@ fn paint_pose_channel_field(
     cam_id: u64,
     cur: usize,
     spec: PoseChannelSpec,
+    key_state: ChannelKeyState,
     res: &mut CameraMenuResult,
 ) -> (f32, DragAction<f32>) {
     if lock_icon_button(ui, t, spec.lock_label, spec.locked) {
@@ -775,18 +787,33 @@ fn paint_pose_channel_field(
     }
     ui.label(RichText::new(spec.label).color(t.text_dim));
     let draft_id = egui::Id::unique(("cam-pose-dv", scope_id, cam_id, cur, spec.salt));
+    let style = channel_field_style(t, key_state);
     drag_value_step(
         ui,
         draft_id,
         spec.stored,
         !spec.locked,
         |a, b| (a - b).abs() > 1e-4,
-        |ui, v| ui.add(egui::DragValue::new(v).speed(spec.speed).range(spec.range).suffix(spec.suffix)),
+        |ui, v| {
+            ui.scope(|ui| {
+                let w = &mut ui.visuals_mut().widgets;
+                w.inactive.bg_fill = style.0;
+                w.inactive.weak_bg_fill = style.0;
+                w.inactive.bg_stroke = style.1;
+                w.hovered.bg_fill = style.0;
+                w.hovered.weak_bg_fill = style.0;
+                w.hovered.bg_stroke = style.1;
+                w.active.bg_stroke = style.1;
+                ui.add(egui::DragValue::new(v).speed(spec.speed).range(spec.range).suffix(spec.suffix))
+            })
+            .inner
+        },
     )
 }
 
 fn paint_pose_interp_row(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: usize, existing: Option<&photocraft_doc::CameraKey>, res: &mut CameraMenuResult) {
     let uniform = uniform_key_interp(existing);
+    let has_key = existing.is_some();
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Interp").color(t.text_dim));
         if uniform.is_none() {
@@ -806,7 +833,7 @@ fn paint_pose_interp_row(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: 
             (CameraInterp::EaseOut, "Ease Out"),
             (CameraInterp::EaseInOut, "Ease In/Out"),
         ] {
-            if ui.selectable_label(uniform == Some(val), label).clicked() {
+            if ui.selectable_label(has_key && uniform == Some(val), label).clicked() {
                 res.stop = true;
                 res.actions.push(camera_interp_set_key_action(cam.id.0, cur, val));
             }
@@ -952,7 +979,7 @@ fn camera_pose_controls(
         locked: locks.zoom,
         stored: stored_pose.zoom,
         speed: 0.02,
-        range: 0.05..=20.0,
+        range: MIN_CAMERA_ZOOM..=MAX_CAMERA_ZOOM,
         suffix: "x",
     };
     let r_spec = PoseChannelSpec {
@@ -967,24 +994,25 @@ fn camera_pose_controls(
         suffix: " deg",
     };
 
+    let key_state = camera_pose_key_state(cam, cur);
     let (x, ax, y, ay, zoom, az, rot, ar) = if narrow {
-        let (x, ax) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, res)).inner;
-        let (y, ay) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, res)).inner;
-        let (zoom, az) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, res)).inner;
-        let (rot, ar) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, res)).inner;
+        let (x, ax) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, key_state, res)).inner;
+        let (y, ay) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, key_state, res)).inner;
+        let (zoom, az) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, key_state, res)).inner;
+        let (rot, ar) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, key_state, res)).inner;
         (x, ax, y, ay, zoom, az, rot, ar)
     } else {
         let ((x, ax), (y, ay)) = ui
             .horizontal(|ui| {
-                let rx = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, res);
-                let ry = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, res);
+                let rx = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, key_state, res);
+                let ry = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, key_state, res);
                 (rx, ry)
             })
             .inner;
         let ((zoom, az), (rot, ar)) = ui
             .horizontal(|ui| {
-                let rz = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, res);
-                let rr = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, res);
+                let rz = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, key_state, res);
+                let rr = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, key_state, res);
                 (rz, rr)
             })
             .inner;
@@ -1450,6 +1478,7 @@ fn handheld_preset_key(p: HandheldPreset) -> &'static str {
 
 struct HandheldFieldActions {
     x_amp: DragAction<f32>,
+    toggle_link: bool,
     y_amp: DragAction<f32>,
     freq: DragAction<f32>,
     rot: DragAction<f32>,
@@ -1457,18 +1486,47 @@ struct HandheldFieldActions {
     seed: DragAction<u64>,
 }
 
-fn paint_handheld_fields(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, hh: &photocraft_doc::HandheldShake) -> HandheldFieldActions {
+fn paint_handheld_link_button(ui: &mut egui::Ui, enabled: bool, link_xy: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        crate::icons::button_with_icon_size(
+            ui,
+            if link_xy { "link" } else { "unlink" },
+            18.0,
+            11.0,
+            enabled && link_xy,
+            tl!("Link Handheld X and Y Amplitude"),
+        )
+    })
+    .inner
+    .clicked()
+}
+
+fn paint_handheld_fields(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    scope_id: egui::Id,
+    cam_id: u64,
+    hh: &photocraft_doc::HandheldShake,
+    link_xy: bool,
+) -> HandheldFieldActions {
     if ui.available_width() < 260.0 {
-        let x_amp = ui.horizontal(|ui| paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp)).inner;
+        let (x_amp, toggle_link) = ui
+            .horizontal(|ui| {
+                let x = paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp);
+                let link = paint_handheld_link_button(ui, hh.enabled, link_xy);
+                (x, link)
+            })
+            .inner;
         let y_amp = ui.horizontal(|ui| paint_handheld_y_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.y_amp)).inner;
         let freq = ui.horizontal(|ui| paint_handheld_freq_field(ui, t, scope_id, cam_id, hh.enabled, hh.freq)).inner;
         let rot = ui.horizontal(|ui| paint_handheld_rot_field(ui, t, scope_id, cam_id, hh.enabled, hh.rot_amp)).inner;
         let smooth = ui.horizontal(|ui| paint_handheld_smooth_field(ui, t, scope_id, cam_id, hh.enabled, hh.smoothing)).inner;
         let seed = ui.horizontal(|ui| paint_handheld_seed_field(ui, t, scope_id, cam_id, hh.enabled, hh.seed)).inner;
-        return HandheldFieldActions { x_amp, y_amp, freq, rot, smooth, seed };
+        return HandheldFieldActions { x_amp, toggle_link, y_amp, freq, rot, smooth, seed };
     }
     ui.horizontal_wrapped(|ui| HandheldFieldActions {
         x_amp: paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp),
+        toggle_link: paint_handheld_link_button(ui, hh.enabled, link_xy),
         y_amp: paint_handheld_y_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.y_amp),
         freq: paint_handheld_freq_field(ui, t, scope_id, cam_id, hh.enabled, hh.freq),
         rot: paint_handheld_rot_field(ui, t, scope_id, cam_id, hh.enabled, hh.rot_amp),
@@ -1478,17 +1536,53 @@ fn paint_handheld_fields(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_
     .inner
 }
 
-fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: HandheldFieldActions) -> bool {
+/// Links Handheld X/Y amplitudes while preserving the baseline ratio, mirroring when a baseline
+/// is near zero, and clamping both axes to the valid `0..=2_000 px` range.
+pub(crate) fn apply_handheld_xy_link(base_x: f32, base_y: f32, new_x: f32, new_y: f32, linked: bool) -> (f32, f32) {
+    const MAX_AMP: f32 = 2_000.0;
+    let clamp_amp = |v: f32| if v.is_finite() { v.clamp(0.0, MAX_AMP) } else { 0.0 };
+    let base_x = clamp_amp(base_x);
+    let base_y = clamp_amp(base_y);
+    let new_x = clamp_amp(new_x);
+    let new_y = clamp_amp(new_y);
+    if !linked {
+        return (new_x, new_y);
+    }
+    let x_delta = (new_x - base_x).abs();
+    let y_delta = (new_y - base_y).abs();
+    let (x, y) = if x_delta >= y_delta {
+        let linked_y = if base_x > 1e-4 { new_x * base_y / base_x } else { new_x };
+        (new_x, linked_y)
+    } else {
+        let linked_x = if base_y > 1e-4 { new_y * base_x / base_y } else { new_y };
+        (linked_x, new_y)
+    };
+    (clamp_amp(x), clamp_amp(y))
+}
+
+fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: HandheldFieldActions, link_xy: bool) -> bool {
     let mut commit = false;
+    let base_x = hh.x_amp;
+    let base_y = hh.y_amp;
+    let mut xy_changed = false;
+    let mut next_x = base_x;
+    let mut next_y = base_y;
     if let DragAction::Committed(amp) = act.x_amp {
-        hh.x_amp = amp.clamp(0.0, 2_000.0);
+        next_x = amp.clamp(0.0, 2_000.0);
         hh.preset = HandheldPreset::Custom;
         commit = true;
+        xy_changed = true;
     }
     if let DragAction::Committed(amp) = act.y_amp {
-        hh.y_amp = amp.clamp(0.0, 2_000.0);
+        next_y = amp.clamp(0.0, 2_000.0);
         hh.preset = HandheldPreset::Custom;
         commit = true;
+        xy_changed = true;
+    }
+    if xy_changed {
+        let (x, y) = apply_handheld_xy_link(base_x, base_y, next_x, next_y, link_xy);
+        hh.x_amp = x;
+        hh.y_amp = y;
     }
     if let DragAction::Committed(freq) = act.freq {
         hh.freq = freq;
@@ -1514,6 +1608,8 @@ fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: Han
 
 fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
     let mut hh = cam.handheld;
+    let link_id = egui::Id::unique(("cam-hh-link-xy", cam.id.0));
+    let mut link_xy = ui.ctx().data(|d| d.get_temp::<bool>(link_id)).unwrap_or(false);
     let mut commit = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
     ui.horizontal_wrapped(|ui| {
         for (preset, key, label) in [
@@ -1522,14 +1618,18 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
             (HandheldPreset::Action, "strong", "Strong"),
             (HandheldPreset::Custom, "custom", "Custom"),
         ] {
-            if ui.selectable_label(hh.preset == preset, label).clicked() {
+            if ui.selectable_label(hh.enabled && hh.preset == preset, label).clicked() {
                 res.actions.push(("animation.camera.shake.setHandheld", json!({ "cameraId": cam.id.0, "preset": key, "enabled": true })));
             }
         }
     });
     let scope_id = ui.scope_id();
-    let act = paint_handheld_fields(ui, t, scope_id, cam.id.0, &hh);
-    commit |= apply_handheld_field_commits(&mut hh, act);
+    let act = paint_handheld_fields(ui, t, scope_id, cam.id.0, &hh, link_xy);
+    if hh.enabled && act.toggle_link {
+        link_xy = !link_xy;
+        ui.ctx().data_mut(|d| d.insert_temp(link_id, link_xy));
+    }
+    commit |= apply_handheld_field_commits(&mut hh, act, link_xy);
     if commit {
         res.actions.push((
             "animation.camera.shake.setHandheld",
@@ -3672,5 +3772,44 @@ mod tests {
             bloom_params.get("bloom").and_then(|b| b.get("enabled")).and_then(Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn handheld_xy_link_math_and_clamping() {
+        // Ratio preserved when X changes.
+        let (x, y) = apply_handheld_xy_link(100.0, 50.0, 200.0, 50.0, true);
+        assert!((x - 200.0).abs() < 1e-4 && (y - 100.0).abs() < 1e-4, "got ({x}, {y})");
+
+        // Ratio preserved when Y changes.
+        let (x, y) = apply_handheld_xy_link(100.0, 50.0, 100.0, 25.0, true);
+        assert!((x - 50.0).abs() < 1e-4 && (y - 25.0).abs() < 1e-4, "got ({x}, {y})");
+
+        // Zero baseline mirrors the edited axis.
+        let (x, y) = apply_handheld_xy_link(0.0, 0.0, 30.0, 0.0, true);
+        assert!((x - 30.0).abs() < 1e-4 && (y - 30.0).abs() < 1e-4, "got ({x}, {y})");
+        let (x, y) = apply_handheld_xy_link(0.0, 0.0, 0.0, 45.0, true);
+        assert!((x - 45.0).abs() < 1e-4 && (y - 45.0).abs() < 1e-4, "got ({x}, {y})");
+
+        // Clamping edited values to 0..=2000 before applying the linked ratio keeps it exact.
+        let (x, y) = apply_handheld_xy_link(100.0, 50.0, 3_000.0, 50.0, true);
+        assert!((x - 2_000.0).abs() < 1e-4 && (y - 1_000.0).abs() < 1e-4, "got ({x}, {y})");
+        let (x, y) = apply_handheld_xy_link(100.0, 50.0, -50.0, 50.0, true);
+        assert!(x.abs() < 1e-4 && y.abs() < 1e-4, "got ({x}, {y})");
+
+        // Non-finite inputs clamp safely to 0.0 without producing NaN.
+        for (bx, by, nx, ny, linked) in [
+            (f32::NAN, 50.0, 100.0, 50.0, true),
+            (100.0, f32::INFINITY, 100.0, 50.0, true),
+            (100.0, 50.0, f32::NAN, f32::INFINITY, true),
+            (100.0, 50.0, f32::NAN, f32::INFINITY, false),
+        ] {
+            let (x, y) = apply_handheld_xy_link(bx, by, nx, ny, linked);
+            assert!(x.is_finite() && y.is_finite(), "non-finite output ({x}, {y})");
+            assert!((0.0..=2_000.0).contains(&x) && (0.0..=2_000.0).contains(&y), "out of range ({x}, {y})");
+        }
+
+        // Unlinked channels clamp independently.
+        let (x, y) = apply_handheld_xy_link(100.0, 50.0, -10.0, 3_000.0, false);
+        assert!(x.abs() < 1e-4 && (y - 2_000.0).abs() < 1e-4, "got ({x}, {y})");
     }
 }

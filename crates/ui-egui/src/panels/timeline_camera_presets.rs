@@ -2169,9 +2169,9 @@ fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUi
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         let has_sel = ui_state.selected_preset.is_some();
-        let apply_btn = egui::Button::new(RichText::new(tl!("Apply")).size(11.0).color(if has_sel { t.primary_text } else { t.text_dim }))
-            .fill(if has_sel { t.accent } else { t.field })
-            .stroke(Stroke::new(1.0, if has_sel { t.accent } else { t.field_border }))
+        let apply_btn = egui::Button::new(RichText::new(tl!("Apply")).size(11.0).color(if has_sel { t.text } else { t.text_faint }))
+            .fill(t.field)
+            .stroke(Stroke::new(1.0, t.field_border))
             .corner_radius(CornerRadius::from(t.radius_sm));
         let apply_resp = ui.add_enabled(has_sel, apply_btn);
         apply_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, has_sel, tl!("Apply Selected Camera Preset")));
@@ -2181,9 +2181,9 @@ fn draw_action_bar(ui: &mut egui::Ui, t: &Tokens, ui_state: &mut CameraPresetsUi
         if bar.any_markers_in_range {
             let can_sync = has_sel && bar.matching_markers > 0;
             let sync_lbl = format!("{} ({})", tl!("Sync Beats"), bar.matching_markers);
-            let sync_btn = egui::Button::new(RichText::new(sync_lbl).size(10.5).color(if can_sync { t.accent_text } else { t.text_dim }))
-                .fill(if can_sync { t.accent_soft } else { t.field })
-                .stroke(Stroke::new(1.0, if can_sync { t.accent } else { t.field_border }))
+            let sync_btn = egui::Button::new(RichText::new(sync_lbl).size(10.5).color(if can_sync { t.text } else { t.text_faint }))
+                .fill(t.field)
+                .stroke(Stroke::new(1.0, t.field_border))
                 .corner_radius(CornerRadius::from(t.radius_sm));
             let sync_resp = ui
                 .add_enabled(can_sync, sync_btn)
