@@ -1591,7 +1591,8 @@ impl AnimGpuRenderer {
     ) {
         let cw = rctx.canvas.width().max(1) as f32;
         let ch = rctx.canvas.height().max(1) as f32;
-        let samples = u32::from(r.samples.clamp(MIN_LIGHT_RAYS_SAMPLES, MAX_LIGHT_RAYS_SAMPLES));
+        let max_s = if rctx.is_interactive_draft { 16 } else { u32::from(MAX_LIGHT_RAYS_SAMPLES) };
+        let samples = u32::from(r.samples.clamp(MIN_LIGHT_RAYS_SAMPLES, MAX_LIGHT_RAYS_SAMPLES)).min(max_s);
         let sx = rctx.canvas.x0 as f32 + finite_clamp(r.source_x, 0.5, -1.0, 2.0) * cw;
         let sy = rctx.canvas.y0 as f32 + finite_clamp(r.source_y, 0.0, -1.0, 2.0) * ch;
         let max_len = finite_clamp(r.length, 0.65, 0.05, 2.0) * cw.hypot(ch);

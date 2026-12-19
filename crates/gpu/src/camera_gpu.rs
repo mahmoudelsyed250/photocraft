@@ -345,10 +345,11 @@ impl CameraGpuRenderer {
             self.render_2d_scene(device, queue, &mut encoder, req, max_dim, anim_gpu)?
         };
 
-        if req.track.enabled && req.track.post_fx.is_active() {
+        let post_fx = req.track.eval_post_fx_at(req.frame);
+        if req.track.enabled && post_fx.is_active() {
             let ref_h = req.track.output_size(req.doc.size).height.max(1);
             let res_scale = (req.out_h as f32 / ref_h as f32).clamp(0.05, 4.0);
-            acc = self.apply_post_fx(device, &mut encoder, acc, &req.track.post_fx, req.frame, req.out_w, req.out_h, res_scale);
+            acc = self.apply_post_fx(device, &mut encoder, acc, &post_fx, req.frame, req.out_w, req.out_h, res_scale);
         }
 
         let hud = if req.doc.has_camera_ignored_layers() {
@@ -864,7 +865,8 @@ impl CameraGpuRenderer {
             return Err(Unsupported("camera-gpu: adjustment plane not supported on current GPU formats".into()));
         }
         let out_size = Size::new(req.out_w, req.out_h);
-        let active = evaluate_plane_samples(req.doc, req.track, plane, shutter, out_size);
+        let haze = req.track.eval_haze_at(req.frame);
+        let active = evaluate_plane_samples(req.doc, req.track, plane, shutter, out_size, haze);
         if active.is_empty() {
             return Ok(acc);
         }
@@ -924,7 +926,8 @@ impl CameraGpuRenderer {
             return acc;
         }
         let out_size = Size::new(req.out_w, req.out_h);
-        let active = evaluate_plane_samples(req.doc, req.track, plane, shutter, out_size);
+        let haze = req.track.eval_haze_at(req.frame);
+        let active = evaluate_plane_samples(req.doc, req.track, plane, shutter, out_size, haze);
         if active.is_empty() {
             return acc;
         }
@@ -984,7 +987,7 @@ impl CameraGpuRenderer {
             comp_flags,
             haze_factor,
             eff_alpha,
-            req.track.multiplane.haze.color_rgb,
+            haze.color_rgb,
         );
         self.release_scratch(final_sz[0], final_sz[1], self.formats.acc, final_plane);
         self.release_acc(acc);
@@ -1036,7 +1039,7 @@ impl CameraGpuRenderer {
         self.release_scratch(req.out_w, req.out_h, self.formats.acc, resampled);
         self.release_acc(cleared);
 
-        if req.track.enabled && req.track.particles.is_active() {
+        if req.track.enabled && req.track.has_active_particles_at(req.frame) {
             let anim_fps = req.doc.timeline.as_ref().map_or(req.fps, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { req.fps });
             let projected = evaluate_particles_for_camera(req.doc.size, out_size, req.track, &shutter, req.frame, anim_fps, false);
             if !projected.is_empty() {
@@ -1235,17 +1238,15 @@ impl CameraGpuRenderer {
         if particles.is_empty() {
             return acc;
         }
-        let mut cursor = 0usize;
-        while cursor < particles.len() {
-            let additive = particles[cursor].additive();
-            let mut end = cursor + 1;
-            while particles.get(end).is_some_and(|p| p.additive() == additive) {
-                end += 1;
-            }
-            if let Some(run) = particles.get(cursor..end) {
-                acc = self.render_particle_run(device, encoder, acc, out_size, run, additive);
-            }
-            cursor = end;
+        let Some((normal, add)) = partition_particle_slab(particles) else {
+            let additive = particles[0].additive();
+            return self.render_particle_run(device, encoder, acc, out_size, particles, additive);
+        };
+        if !normal.is_empty() {
+            acc = self.render_particle_run(device, encoder, acc, out_size, &normal, false);
+        }
+        if !add.is_empty() {
+            acc = self.render_particle_run(device, encoder, acc, out_size, &add, true);
         }
         acc
     }
@@ -1701,18 +1702,38 @@ fn validate_multiplane_layers(
     Ok(())
 }
 
+/// Partitions a mixed-blend particle slab into `(normal, additive)` batches preserving Z order.
+/// Returns `None` when every particle shares the same `additive` flag (zero-allocation fast path).
+fn partition_particle_slab(particles: &[ProjectedParticle]) -> Option<(Vec<ProjectedParticle>, Vec<ProjectedParticle>)> {
+    let first = particles.first()?.additive();
+    if particles.iter().all(|p| p.additive() == first) {
+        return None;
+    }
+    let mut normal = Vec::with_capacity(particles.len());
+    let mut add = Vec::new();
+    for &p in particles {
+        if p.additive() {
+            add.push(p);
+        } else {
+            normal.push(p);
+        }
+    }
+    Some((normal, add))
+}
+
 fn evaluate_plane_samples(
     doc: &Document,
     track: &CameraTrack,
     plane: &GpuDepthPlane,
     shutter: &[(CameraPose, CameraDepthPose)],
     out_size: Size,
+    haze: photocraft_doc::CameraHaze,
 ) -> Vec<PlaneSample> {
     let doc_bounds = doc.bounds();
     let doc_w = doc.size.width.max(1) as f32;
     let mut active = Vec::with_capacity(shutter.len());
     for &(base_pose, depth_pose) in shutter {
-        let proj = track.multiplane.project_layer(doc_w, plane.z_depth, plane.maintain_size, depth_pose);
+        let proj = track.multiplane.project_layer_with_haze(doc_w, plane.z_depth, plane.maintain_size, depth_pose, haze);
         if !proj.visible || proj.near_alpha <= NEAR_ALPHA_EPSILON {
             continue;
         }
@@ -2400,6 +2421,74 @@ mod tests {
             "fs_camera_output",
         ] {
             assert!(module.entry_points.iter().any(|entry| entry.name == ep), "missing entry point {ep}");
+        }
+    }
+
+    #[test]
+    fn camera_gpu_wgsl_validates_oriented_flat_particles_and_slab_batching() {
+        let module = wgpu::naga::front::wgsl::parse_str(CAMERA_GPU_SHADER)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(CAMERA_GPU_SHADER)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+
+        let vs = module.entry_points.iter().find(|e| e.name == "vs_particle").expect("vs_particle");
+        let fs = module.entry_points.iter().find(|e| e.name == "fs_particle").expect("fs_particle");
+        let ret_ty = vs.function.result.as_ref().expect("vs_particle result").ty;
+        if let wgpu::naga::TypeInner::Struct { members, .. } = &module.types[ret_ty].inner {
+            for m in members {
+                if let Some(wgpu::naga::Binding::Location { location, interpolation, .. }) = m.binding
+                    && location <= 3
+                {
+                    assert_eq!(interpolation, Some(wgpu::naga::Interpolation::Flat), "ParticleVOut @location({location}) must be @interpolate(flat)");
+                }
+            }
+        } else {
+            panic!("expected ParticleVOut struct");
+        }
+        assert_eq!(fs.stage, wgpu::naga::ShaderStage::Fragment);
+
+        // Uniform slab returns None (single pass fast path).
+        let base_pt = photocraft_doc::CameraParticles {
+            enabled: true,
+            kind: ParticleKind::Snow,
+            count: 3,
+            opacity: 1.0,
+            z_min: 100.0,
+            z_max: 500.0,
+            additive: false,
+            seed: 1,
+            ..photocraft_doc::CameraParticles::default()
+        };
+        let uniform_cam = CameraTrack { particles: base_pt, ..CameraTrack::default() };
+        let shutter = [(CameraPose::default(), CameraDepthPose::default())];
+        let uniform = evaluate_particles_for_camera(Size::new(256, 256), Size::new(256, 256), &uniform_cam, &shutter, 0, 24.0, false);
+        assert!(partition_particle_slab(&uniform).is_none());
+
+        // Interleaved normal + additive slab partitions into at most 2 runs while preserving Z order.
+        let mixed_cam = CameraTrack {
+            particles: base_pt,
+            extra_particle_layers: vec![photocraft_doc::CameraParticles {
+                additive: true,
+                seed: 2,
+                ..base_pt
+            }],
+            ..CameraTrack::default()
+        };
+        let mixed = evaluate_particles_for_camera(Size::new(256, 256), Size::new(256, 256), &mixed_cam, &shutter, 0, 24.0, false);
+        let (normal, add) = partition_particle_slab(&mixed).expect("mixed slab must partition");
+        assert!(!normal.is_empty() && !add.is_empty());
+        assert_eq!(normal.len() + add.len(), mixed.len());
+        assert!(normal.iter().all(|p| !p.additive()));
+        assert!(add.iter().all(ProjectedParticle::additive));
+        for w in normal.windows(2) {
+            assert!(w[0].z >= w[1].z, "normal batch must preserve descending Z order");
+        }
+        for w in add.windows(2) {
+            assert!(w[0].z >= w[1].z, "additive batch must preserve descending Z order");
         }
     }
 }

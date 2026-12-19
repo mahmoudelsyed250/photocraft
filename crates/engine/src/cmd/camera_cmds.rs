@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 use photocraft_doc::LabelColor;
 use photocraft_doc::camera::{
-    CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraDepthKey, CameraDepthPose, CameraDof, CameraFilmGrain, CameraHaze, CameraId,
-    CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraParticles, CameraPose, CameraPostFx, CameraRig, CameraTrack,
-    CameraVignette, HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_CAMERAS, MAX_DEPTH_Z,
-    MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP, MAX_PARTICLE_COUNT,
-    MAX_PARTICLE_SIZE_PX, MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_TURBULENCE_PX, MAX_POST_FX_BLOOM_INTENSITY, MAX_POST_FX_BLOOM_RADIUS_PX,
-    MAX_POST_FX_CA_STRENGTH_PX, MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT, MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM, MIN_FOCAL_LENGTH_MM,
-    MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP, MIN_PARTICLE_SIZE_PX, MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE, ParticleKind,
+    CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraDepthKey, CameraDepthPose, CameraDof, CameraFilmGrain, CameraFxChannelId,
+    CameraHaze, CameraId, CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane, CameraParticles, CameraPose, CameraPostFx,
+    CameraRig, CameraTrack, CameraVignette, HandheldPreset, ImpactShake, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM,
+    MAX_CAMERAS, MAX_DEPTH_Z, MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_IMPACT_SHAKES, MAX_MOTION_BLUR_SAMPLES, MAX_NEAR_CLIP,
+    MAX_PARTICLE_COUNT, MAX_PARTICLE_LAYERS, MAX_PARTICLE_SIZE_PX, MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_TURBULENCE_PX,
+    MAX_POST_FX_BLOOM_INTENSITY, MAX_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_CA_STRENGTH_PX, MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT,
+    MAX_SHUTTER_ANGLE, MIN_CAMERA_ZOOM, MIN_FOCAL_LENGTH_MM, MIN_MOTION_BLUR_SAMPLES, MIN_NEAR_CLIP, MIN_PARTICLE_SIZE_PX,
+    MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE, ParticleKind, ParticleLayerSlot,
 };
+use photocraft_doc::motion::ScalarKey;
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -500,6 +502,8 @@ fn camera_info(s: &Session, p: &Value) -> Result<Value> {
         "multiplane": track.multiplane,
         "postFx": track.post_fx,
         "particles": track.particles,
+        "particleLayers": track.all_particle_layers(),
+        "fxTracks": &track.fx_tracks,
         "depthPose": track.multiplane.eval_depth_at(frame),
         "hasDepthKey": track.multiplane.depth_keys.iter().any(|k| k.frame == frame),
         "depthKeyCount": track.multiplane.depth_keys.len(),
@@ -602,6 +606,8 @@ fn duplicate_camera(s: &mut Session, p: &Value) -> Result<Value> {
             multiplane: src.multiplane,
             post_fx: src.post_fx,
             particles: src.particles,
+            extra_particle_layers: src.extra_particle_layers,
+            fx_tracks: src.fx_tracks,
         };
         copy.normalize();
         let key_count = copy.keys.len();
@@ -2158,7 +2164,8 @@ fn jump_camera_key(s: &mut Session, p: &Value, forward: bool) -> Result<Value> {
                 .keys
                 .iter()
                 .map(|k| (k.frame as usize).min(max_f))
-                .chain(tr.multiplane.depth_keys.iter().map(|k| k.frame.min(max_f)));
+                .chain(tr.multiplane.depth_keys.iter().map(|k| k.frame.min(max_f)))
+                .chain(tr.fx_tracks.values().flat_map(|t| t.keys.iter().map(|k| (k.frame as usize).min(max_f))));
             if forward {
                 iter.filter(|&f| f > cur).min()
             } else {
@@ -3688,6 +3695,8 @@ fn set_post_fx(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[derive(Clone, Copy, Default)]
 struct ParticlesPatch {
+    layer_index: Option<usize>,
+    blizzard_storm: bool,
     reset: bool,
     preset: Option<CameraParticles>,
     enabled: Option<bool>,
@@ -3706,6 +3715,82 @@ struct ParticlesPatch {
     secondary_color_rgb: Option<[f32; 3]>,
     additive: Option<bool>,
     seed: Option<u64>,
+}
+
+fn blizzard_storm_layers() -> (CameraParticles, Vec<CameraParticles>) {
+    let l1 = CameraParticles {
+        enabled: true,
+        kind: ParticleKind::WindMist,
+        count: 320,
+        size_px: 24.0,
+        opacity: 0.42,
+        speed_px_s: 60.0,
+        wind_px_s: -950.0,
+        turbulence_px: 48.0,
+        gust_strength: 0.80,
+        swirl_strength: 0.70,
+        z_min: 250.0,
+        z_max: 1_200.0,
+        color_rgb: [0.90, 0.95, 1.0],
+        secondary_color_rgb: [0.76, 0.85, 0.96],
+        additive: false,
+        seed: 101,
+    };
+    let l2 = CameraParticles {
+        enabled: true,
+        kind: ParticleKind::Snow,
+        count: 4_500,
+        size_px: 6.0,
+        opacity: 0.90,
+        speed_px_s: 360.0,
+        wind_px_s: -1_250.0,
+        turbulence_px: 95.0,
+        gust_strength: 0.75,
+        swirl_strength: 0.65,
+        z_min: -200.0,
+        z_max: 600.0,
+        color_rgb: [0.97, 0.99, 1.0],
+        secondary_color_rgb: [0.80, 0.89, 1.0],
+        additive: false,
+        seed: 202,
+    };
+    let l3 = CameraParticles {
+        enabled: true,
+        kind: ParticleKind::Snow,
+        count: 350,
+        size_px: 18.0,
+        opacity: 0.85,
+        speed_px_s: 480.0,
+        wind_px_s: -1_500.0,
+        turbulence_px: 60.0,
+        gust_strength: 0.80,
+        swirl_strength: 0.55,
+        z_min: -550.0,
+        z_max: -150.0,
+        color_rgb: [1.0, 1.0, 1.0],
+        secondary_color_rgb: [0.86, 0.93, 1.0],
+        additive: false,
+        seed: 303,
+    };
+    (l1, vec![l2, l3])
+}
+
+fn opt_particle_layer_index(cmd: &str, p: &Value) -> Result<Option<usize>> {
+    match p.get("layerIndex").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => {
+            let idx = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&i| i < MAX_PARTICLE_LAYERS)
+                .ok_or_else(|| bad(cmd, format!("`layerIndex` must be an integer in 0..{}, got {v}", MAX_PARTICLE_LAYERS)))?;
+            Ok(Some(idx))
+        }
+    }
+}
+
+fn req_particle_layer_index(cmd: &str, p: &Value) -> Result<usize> {
+    opt_particle_layer_index(cmd, p)?.ok_or_else(|| bad(cmd, "`layerIndex` is required"))
 }
 
 fn apply_particles_preset(name: &str) -> Option<CameraParticles> {
@@ -3855,11 +3940,18 @@ fn parse_particle_kind(cmd: &str, v: &Value) -> Result<ParticleKind> {
 
 fn parse_particles_patch(cmd: &str, p: &Value) -> Result<ParticlesPatch> {
     req_object(cmd, p)?;
+    let layer_index = opt_particle_layer_index(cmd, p)?;
     let reset = opt_bool(cmd, p, "reset")?.unwrap_or(false);
+    let mut blizzard_storm = false;
     let preset = match p.get("preset").filter(|v| !v.is_null()) {
         Some(v) => {
             let name = v.as_str().ok_or_else(|| bad(cmd, format!("`preset` must be a string, got {v}")))?;
-            Some(apply_particles_preset(name).ok_or_else(|| bad(cmd, format!("unknown particles preset `{name}`")))?)
+            if name == "blizzardStorm" {
+                blizzard_storm = true;
+                None
+            } else {
+                Some(apply_particles_preset(name).ok_or_else(|| bad(cmd, format!("unknown particles preset `{name}`")))?)
+            }
         }
         None => None,
     };
@@ -3899,6 +3991,8 @@ fn parse_particles_patch(cmd: &str, p: &Value) -> Result<ParticlesPatch> {
         None => None,
     };
     Ok(ParticlesPatch {
+        layer_index,
+        blizzard_storm,
         reset,
         preset,
         enabled,
@@ -3982,17 +4076,391 @@ fn set_particles(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Configure 2.5D Particles", move |doc, _| {
         doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
         let track = target_camera_mut(doc, cmd, cam_id)?;
-        if patch.reset {
-            track.particles = CameraParticles::default();
-        } else if let Some(preset_pt) = patch.preset {
-            track.particles = preset_pt;
+        if patch.blizzard_storm {
+            let (l1, extras) = blizzard_storm_layers();
+            track.particles = l1;
+            track.extra_particle_layers = extras;
+            track.normalize();
+            let id = track.id.0;
+            let layers = track.all_particle_layers();
+            let count = track.particle_layer_count();
+            let pt = track.particles;
+            doc.sync_legacy_timeline_camera();
+            return Ok(json!({ "cameraId": id, "layerIndex": 0, "layerCount": count, "particles": pt, "particleLayers": layers }));
         }
-        apply_particles_patch(&mut track.particles, &patch);
-        track.particles.sanitize();
+        let idx = patch.layer_index.unwrap_or(0);
+        let layer_count = track.particle_layer_count();
+        let Some(target) = track.particle_layer_mut(idx) else {
+            return Err(bad(cmd, format!("`layerIndex` {idx} out of range (count {layer_count})")));
+        };
+        if patch.reset {
+            *target = CameraParticles::default();
+        } else if let Some(preset_pt) = patch.preset {
+            *target = preset_pt;
+        }
+        apply_particles_patch(target, &patch);
+        target.sanitize();
+        let pt = *target;
         let id = track.id.0;
-        let pt = track.particles;
+        let layers = track.all_particle_layers();
         doc.sync_legacy_timeline_camera();
-        Ok(json!({ "cameraId": id, "particles": pt }))
+        Ok(json!({ "cameraId": id, "layerIndex": idx, "layerCount": layer_count, "particles": pt, "particleLayers": layers }))
+    })
+}
+
+fn add_particle_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.particles.addLayer";
+    object_param(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let preset_pt = match p.get("preset").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let name = v.as_str().ok_or_else(|| bad(cmd, format!("`preset` must be a string, got {v}")))?;
+            Some(apply_particles_preset(name).ok_or_else(|| bad(cmd, format!("unknown particles preset `{name}`")))?)
+        }
+        None => None,
+    };
+
+    s.edit("Add 2.5D Particle Layer", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        let cur_count = track.particle_layer_count();
+        if cur_count >= MAX_PARTICLE_LAYERS {
+            return Err(bad(cmd, format!("maximum {MAX_PARTICLE_LAYERS} particle layers reached")));
+        }
+        let mut layer = preset_pt.unwrap_or_else(|| CameraParticles { enabled: true, ..CameraParticles::default() });
+        layer.enabled = true;
+        layer.seed = layer.seed.wrapping_add((cur_count as u64).saturating_mul(101)).max(1);
+        layer.sanitize();
+        track.extra_particle_layers.push(layer);
+        let new_idx = cur_count;
+        let new_count = track.particle_layer_count();
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "layerIndex": new_idx, "layerCount": new_count, "particles": layer }))
+    })
+}
+
+fn duplicate_particle_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.particles.duplicateLayer";
+    object_param(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let src_idx = opt_particle_layer_index(cmd, p)?.unwrap_or(0);
+
+    s.edit("Duplicate 2.5D Particle Layer", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        let cur_count = track.particle_layer_count();
+        if cur_count >= MAX_PARTICLE_LAYERS {
+            return Err(bad(cmd, format!("maximum {MAX_PARTICLE_LAYERS} particle layers reached")));
+        }
+        let Some(mut copy) = track.particle_layer(src_idx).copied() else {
+            return Err(bad(cmd, format!("`layerIndex` {src_idx} out of range (count {cur_count})")));
+        };
+        copy.seed = copy.seed.wrapping_add(137).max(1);
+        copy.sanitize();
+        track.extra_particle_layers.push(copy);
+        let new_idx = cur_count;
+        if let (Some(src_slot), Some(dst_slot)) = (ParticleLayerSlot::from_index(src_idx), ParticleLayerSlot::from_index(new_idx)) {
+            let cloned_fx: Vec<(CameraFxChannelId, photocraft_doc::motion::ScalarTrack)> = track
+                .fx_tracks
+                .iter()
+                .filter_map(|(&ch, tr)| {
+                    if ch.particle_slot() == Some(src_slot) {
+                        ch.with_particle_slot(dst_slot).map(|dst_ch| (dst_ch, tr.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (dst_ch, tr) in cloned_fx {
+                track.fx_tracks.insert(dst_ch, tr);
+            }
+        }
+        track.normalize();
+        let new_count = track.particle_layer_count();
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "layerIndex": new_idx, "layerCount": new_count, "particles": copy }))
+    })
+}
+
+fn delete_particle_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.particles.deleteLayer";
+    req_object(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let del_idx = req_particle_layer_index(cmd, p)?;
+
+    s.edit("Delete 2.5D Particle Layer", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        let cur_count = track.particle_layer_count();
+        if cur_count <= 1 {
+            return Err(bad(cmd, "cannot delete the last remaining particle layer"));
+        }
+        if del_idx >= cur_count {
+            return Err(bad(cmd, format!("`layerIndex` {del_idx} out of range (count {cur_count})")));
+        }
+        if del_idx == 0 {
+            track.particles = track.extra_particle_layers.remove(0);
+        } else {
+            track.extra_particle_layers.remove(del_idx - 1);
+        }
+        let mut rebuilt = BTreeMap::new();
+        for (ch, tr) in std::mem::take(&mut track.fx_tracks) {
+            match ch.particle_slot() {
+                None => {
+                    rebuilt.insert(ch, tr);
+                }
+                Some(slot) if slot.index() < del_idx => {
+                    rebuilt.insert(ch, tr);
+                }
+                Some(slot) if slot.index() > del_idx => {
+                    if let Some(next_slot) = ParticleLayerSlot::from_index(slot.index() - 1)
+                        && let Some(next_ch) = ch.with_particle_slot(next_slot)
+                    {
+                        rebuilt.insert(next_ch, tr);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        track.fx_tracks = rebuilt;
+        track.normalize();
+        let new_count = track.particle_layer_count();
+        let active_idx = del_idx.min(new_count.saturating_sub(1));
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "layerCount": new_count, "activeIndex": active_idx }))
+    })
+}
+
+fn parse_fx_channel(cmd: &str, p: &Value) -> Result<CameraFxChannelId> {
+    let raw = p
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad(cmd, "`channel` must be a string"))?;
+    CameraFxChannelId::from_id(raw).ok_or_else(|| bad(cmd, format!("unknown camera FX channel `{raw}`")))
+}
+
+fn eval_current_fx_value(track: &CameraTrack, ch: CameraFxChannelId, frame: usize) -> f32 {
+    let f = frame as f64;
+    let fallback = match ch {
+        CameraFxChannelId::ParticleWind(s) => track.particle_layer(s.index()).map_or(0.0, |p| p.wind_px_s),
+        CameraFxChannelId::ParticleSpeed(s) => track.particle_layer(s.index()).map_or(0.0, |p| p.speed_px_s),
+        CameraFxChannelId::ParticleGust(s) => track.particle_layer(s.index()).map_or(0.0, |p| p.gust_strength),
+        CameraFxChannelId::ParticleSwirl(s) => track.particle_layer(s.index()).map_or(0.0, |p| p.swirl_strength),
+        CameraFxChannelId::ParticleOpacity(s) => track.particle_layer(s.index()).map_or(0.85, |p| p.opacity),
+        CameraFxChannelId::ParticleTurbulence(s) => track.particle_layer(s.index()).map_or(0.0, |p| p.turbulence_px),
+        CameraFxChannelId::ParticleCount(s) => track.particle_layer(s.index()).map_or(0.0, |p| f32::from(p.count)),
+        CameraFxChannelId::HazeDensity => track.multiplane.haze.density,
+        CameraFxChannelId::HazeStartZ => track.multiplane.haze.start_z,
+        CameraFxChannelId::HazeEndZ => track.multiplane.haze.end_z,
+        CameraFxChannelId::BloomIntensity => track.post_fx.bloom.intensity,
+        CameraFxChannelId::BloomThreshold => track.post_fx.bloom.threshold,
+        CameraFxChannelId::BloomRadius => track.post_fx.bloom.radius_px,
+        CameraFxChannelId::CaStrength => track.post_fx.chromatic_aberration.strength_px,
+        CameraFxChannelId::VignetteIntensity => track.post_fx.vignette.intensity,
+        CameraFxChannelId::GrainAmount => track.post_fx.film_grain.amount,
+        CameraFxChannelId::LetterboxHeight => track.post_fx.letterbox.height_pct,
+        CameraFxChannelId::HandheldXAmp => track.handheld.x_amp,
+        CameraFxChannelId::HandheldYAmp => track.handheld.y_amp,
+    };
+    track.eval_fx_scalar_at_f64(ch, f, fallback)
+}
+
+fn decollide_fx_frames(edited: &mut [(u32, ScalarKey)], max_frame: u32) {
+    edited.sort_by_key(|(orig, k)| (k.frame, *orig));
+    let mut prev: Option<u32> = None;
+    for (_, k) in edited.iter_mut() {
+        k.frame = match prev {
+            Some(p) => k.frame.min(max_frame).max(p.saturating_add(1)),
+            None => k.frame.min(max_frame),
+        };
+        prev = Some(k.frame);
+    }
+    if edited.last().is_some_and(|(_, k)| k.frame > max_frame) {
+        let mut limit = max_frame;
+        for (_, k) in edited.iter_mut().rev() {
+            k.frame = k.frame.min(limit);
+            limit = k.frame.saturating_sub(1);
+        }
+    }
+}
+
+fn set_fx_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.fx.setKey";
+    req_object(cmd, p)?;
+    let (duration, cur_playhead) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.current)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let ch = parse_fx_channel(cmd, p)?;
+    let (_, lo, hi) = ch.bounds();
+    let frame = frame_param(cmd, p, "frame", duration, cur_playhead)? as u32;
+    let value_opt = opt_f32(cmd, p, "value", lo, hi)?;
+    let interp_opt = opt_interp(cmd, p, "interp", true)?;
+    let breakdown_opt = opt_bool(cmd, p, "breakdown")?;
+
+    s.edit("Set Camera FX Keyframe", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let existing = track.fx_track(ch).and_then(|t| t.key_at(frame)).copied();
+        let value = value_opt.unwrap_or_else(|| existing.map_or_else(|| eval_current_fx_value(track, ch, frame as usize), |k| k.value));
+        let interp = interp_opt.unwrap_or_else(|| existing.map_or(CameraInterp::Linear, |k| k.interp));
+        let breakdown = breakdown_opt.unwrap_or_else(|| existing.is_some_and(|k| k.breakdown));
+        track.set_fx_key(ch, ScalarKey { frame, value, interp, breakdown });
+        track.normalize();
+        let key_count = track.fx_track(ch).map_or(0, photocraft_doc::motion::ScalarTrack::len);
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "channel": ch.id(), "frame": frame, "value": value, "keyCount": key_count }))
+    })
+}
+
+fn delete_fx_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.fx.deleteKey";
+    req_object(cmd, p)?;
+    let (duration, cur_playhead) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let tl = st.doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        (tl.duration.max(1), tl.current)
+    };
+    let cam_id = opt_camera_id(cmd, p)?;
+    let ch = parse_fx_channel(cmd, p)?;
+    let frame = frame_param(cmd, p, "frame", duration, cur_playhead)? as u32;
+
+    s.edit("Delete Camera FX Keyframe", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let deleted = track.delete_fx_key(ch, frame);
+        let key_count = track.fx_track(ch).map_or(0, photocraft_doc::motion::ScalarTrack::len);
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "channel": ch.id(), "frame": frame, "deleted": deleted, "keyCount": key_count }))
+    })
+}
+
+struct FxKeyEditSpec {
+    orig_frame: u32,
+    new_frame: u32,
+    value: Option<f32>,
+    interp: Option<CameraInterp>,
+    breakdown: Option<bool>,
+}
+
+fn parse_fx_key_edit_spec(cmd: &str, v: &Value, duration: usize, lo: f32, hi: f32) -> Result<FxKeyEditSpec> {
+    req_object(cmd, v)?;
+    let orig_frame = req_u32_frame(cmd, v, "origFrame", duration)?;
+    let new_frame = if v.get("newFrame").is_some_and(|n| !n.is_null()) {
+        req_u32_frame(cmd, v, "newFrame", duration)?
+    } else {
+        orig_frame
+    };
+    Ok(FxKeyEditSpec {
+        orig_frame,
+        new_frame,
+        value: opt_f32(cmd, v, "value", lo, hi)?,
+        interp: opt_interp(cmd, v, "interp", true)?,
+        breakdown: opt_bool(cmd, v, "breakdown")?,
+    })
+}
+
+fn edit_fx_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.fx.editKeys";
+    let obj = req_object(cmd, p)?;
+    let duration = s.active().and_then(|st| st.doc.timeline.as_ref()).map_or(0, |t| t.duration.max(1));
+    if duration == 0 {
+        return Err(bad(cmd, "no timeline (create one first)"));
+    }
+    let cam_id = opt_camera_id(cmd, p)?;
+    let ch = parse_fx_channel(cmd, p)?;
+    let (def, lo, hi) = ch.bounds();
+    let arr = obj.get("edits").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edits` must be a JSON array"))?;
+    if arr.is_empty() {
+        return Err(bad(cmd, "`edits` cannot be empty"));
+    }
+    if arr.len() > MAX_REPORTED_KEYS {
+        return Err(bad(cmd, format!("cannot edit more than {MAX_REPORTED_KEYS} FX keys at once")));
+    }
+    let mut specs_vec = Vec::with_capacity(arr.len());
+    for item in arr {
+        specs_vec.push(parse_fx_key_edit_spec(cmd, item, duration, lo, hi)?);
+    }
+    let max_frame = duration.saturating_sub(1) as u32;
+
+    s.edit("Edit Camera FX Keyframes", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let mut edited: Vec<(u32, ScalarKey)> = specs_vec
+            .iter()
+            .map(|sp| {
+                let mut key = track
+                    .fx_track(ch)
+                    .and_then(|t| t.key_at(sp.orig_frame))
+                    .copied()
+                    .unwrap_or_else(|| ScalarKey {
+                        frame: sp.orig_frame,
+                        value: eval_current_fx_value(track, ch, sp.orig_frame as usize),
+                        ..ScalarKey::default()
+                    });
+                key.frame = sp.new_frame;
+                if let Some(v) = sp.value {
+                    key.value = v;
+                }
+                if let Some(i) = sp.interp {
+                    key.interp = i;
+                }
+                if let Some(b) = sp.breakdown {
+                    key.breakdown = b;
+                }
+                key.sanitize_with(def, lo, hi);
+                (sp.orig_frame, key)
+            })
+            .collect();
+        decollide_fx_frames(&mut edited, max_frame);
+        let orig_set: BTreeSet<u32> = edited.iter().map(|(orig, _)| *orig).collect();
+        if let Some(tr) = track.fx_tracks.get_mut(&ch) {
+            tr.keys.retain(|k| !orig_set.contains(&k.frame));
+        }
+        let final_frames: Vec<u32> = edited.iter().map(|(_, k)| k.frame).collect();
+        for (_, k) in edited {
+            track.set_fx_key(ch, k);
+        }
+        track.normalize();
+        let key_count = track.fx_track(ch).map_or(0, photocraft_doc::motion::ScalarTrack::len);
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "channel": ch.id(), "edited": final_frames.len(), "frames": final_frames, "keyCount": key_count }))
+    })
+}
+
+fn clear_fx_channel(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.camera.fx.clearChannel";
+    req_object(cmd, p)?;
+    let cam_id = opt_camera_id(cmd, p)?;
+    let ch = parse_fx_channel(cmd, p)?;
+
+    s.edit("Clear Camera FX Channel", move |doc, _| {
+        doc.timeline.as_ref().ok_or_else(|| bad(cmd, "no timeline (create one first)"))?;
+        let track = target_camera_mut(doc, cmd, cam_id)?;
+        if track.locked {
+            return Err(bad(cmd, format!("camera `{}` is locked", track.name)));
+        }
+        let cleared = track.clear_fx_channel(ch);
+        let id = track.id.0;
+        doc.sync_legacy_timeline_camera();
+        Ok(json!({ "cameraId": id, "channel": ch.id(), "cleared": cleared }))
     })
 }
 
@@ -4723,10 +5191,80 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Configure 2.5D Particles",
             menu: &[],
             shortcut: None,
-            params: r#"{cameraId?:u64, reset?:bool, preset?:"rain"|"snow"|"blizzard"|"sakura"|"dust"|"embers"|"heavyStorm", enabled?:bool, kind?:"rain"|"snow"|"dust"|"sakura"|"embers"|"windMist", count?:0..15000, sizePx?:0.5..256, opacity?:0..1, speedPxS?:-12000..12000, windPxS?:-12000..12000, turbulencePx?:0..1500, gustStrength?:0..1, swirlStrength?:0..1, zMin?:-50000..50000, zMax?:-50000..50000, colorRgb?:[f32;3], secondaryColorRgb?:[f32;3], additive?:bool, seed?:u64} → {cameraId, particles}"#,
+            params: r#"{cameraId?:u64, layerIndex?:0..3, reset?:bool, preset?:"rain"|"snow"|"blizzard"|"blizzardStorm"|"sakura"|"dust"|"embers"|"heavyStorm", enabled?:bool, kind?:"rain"|"snow"|"dust"|"sakura"|"embers"|"windMist", count?:0..15000, sizePx?:0.5..256, opacity?:0..1, speedPxS?:-12000..12000, windPxS?:-12000..12000, turbulencePx?:0..1500, gustStrength?:0..1, swirlStrength?:0..1, zMin?:-50000..50000, zMax?:-50000..50000, colorRgb?:[f32;3], secondaryColorRgb?:[f32;3], additive?:bool, seed?:u64} → {cameraId, layerIndex, layerCount, particles, particleLayers}"#,
             enabled: has_timeline,
             journal: true,
             run: set_particles,
+        },
+        CommandSpec {
+            id: "animation.camera.particles.addLayer",
+            label: "Add 2.5D Particle Layer",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, preset?:str} → {cameraId, layerIndex, layerCount, particles}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: add_particle_layer,
+        },
+        CommandSpec {
+            id: "animation.camera.particles.duplicateLayer",
+            label: "Duplicate 2.5D Particle Layer",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, layerIndex?:0..3} → {cameraId, layerIndex, layerCount, particles}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: duplicate_particle_layer,
+        },
+        CommandSpec {
+            id: "animation.camera.particles.deleteLayer",
+            label: "Delete 2.5D Particle Layer",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, layerIndex:0..3} → {cameraId, layerCount, activeIndex}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: delete_particle_layer,
+        },
+        CommandSpec {
+            id: "animation.camera.fx.setKey",
+            label: "Set Camera FX Keyframe",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frame?:current, channel:str, value?:f32, interp?, breakdown?:bool} → {cameraId, channel, frame, value, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: set_fx_key,
+        },
+        CommandSpec {
+            id: "animation.camera.fx.deleteKey",
+            label: "Delete Camera FX Keyframe",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, frame?:current, channel:str} → {cameraId, channel, frame, deleted, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: delete_fx_key,
+        },
+        CommandSpec {
+            id: "animation.camera.fx.editKeys",
+            label: "Edit Camera FX Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, channel:str, edits:[{origFrame:u32, newFrame?:u32, value?:f32, interp?, breakdown?:bool}]} → {cameraId, channel, edited, frames, keyCount}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: edit_fx_keys,
+        },
+        CommandSpec {
+            id: "animation.camera.fx.clearChannel",
+            label: "Clear Camera FX Channel",
+            menu: &[],
+            shortcut: None,
+            params: r#"{cameraId?:u64, channel:str} → {cameraId, channel, cleared}"#,
+            enabled: has_timeline,
+            journal: true,
+            run: clear_fx_channel,
         },
         CommandSpec {
             id: "animation.camera.setDepthKey",
@@ -6347,5 +6885,76 @@ mod tests {
             before_hostile,
             "rejected hostile inputs must not mutate particles"
         );
+    }
+
+    #[test]
+    fn particle_layers_crud_blizzard_storm_preset_and_camera_fx_keys_atomic_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 128, "height": 72})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        assert!(s.execute("animation.camera.add", json!({})).is_ok());
+
+        // Reject deleting the last remaining particle layer.
+        assert!(s.execute("animation.camera.particles.deleteLayer", json!({"layerIndex": 0})).is_err());
+
+        // Blizzard Storm preset atomically populates 3 layers in 1 Undo step.
+        let bs = s.execute("animation.camera.setParticles", json!({"preset": "blizzardStorm"})).unwrap();
+        assert_eq!(bs["layerCount"], 3);
+        {
+            let cam = s.active().unwrap().doc.active_camera().unwrap();
+            assert_eq!(cam.particle_layer_count(), 3);
+            assert_eq!(cam.particle_layer(0).unwrap().kind, ParticleKind::WindMist);
+            assert_eq!(cam.particle_layer(1).unwrap().count, 4_500);
+            assert_eq!(cam.particle_layer(2).unwrap().seed, 303);
+        }
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.active_camera().unwrap().particle_layer_count(), 1);
+        assert!(s.redo());
+        assert_eq!(s.active().unwrap().doc.active_camera().unwrap().particle_layer_count(), 3);
+
+        // Keyframe FX on L2 Wind, Bloom, and Haze; duplicate L2 -> L4 clones FX keys.
+        s.execute("animation.camera.fx.setKey", json!({"channel": "p2Wind", "frame": 0, "value": -1000.0})).unwrap();
+        s.execute("animation.camera.fx.setKey", json!({"channel": "p2Wind", "frame": 10, "value": -200.0})).unwrap();
+        s.execute("animation.camera.fx.setKey", json!({"channel": "bloomIntensity", "frame": 5, "value": 2.4})).unwrap();
+        let dup = s.execute("animation.camera.particles.duplicateLayer", json!({"layerIndex": 1})).unwrap();
+        assert_eq!(dup["layerIndex"], 3);
+        assert_eq!(dup["layerCount"], 4);
+        assert!(s.execute("animation.camera.particles.addLayer", json!({})).is_err(), "cannot exceed 4 layers");
+        assert!(s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L4)).is_some());
+
+        // Delete L1 promotes L2->L1 and shifts FX slots down (L2->L1, L4->L3).
+        let del = s.execute("animation.camera.particles.deleteLayer", json!({"layerIndex": 0})).unwrap();
+        assert_eq!(del["layerCount"], 3);
+        {
+            let cam = s.active().unwrap().doc.active_camera().unwrap();
+            assert_eq!(cam.particle_layer(0).unwrap().seed, 202);
+            assert!(cam.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).is_some());
+            assert!(cam.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L3)).is_some());
+            assert!(cam.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L4)).is_none());
+        }
+
+        // Atomic editKeys, deleteKey, clearChannel + Undo/Redo.
+        s.execute(
+            "animation.camera.fx.editKeys",
+            json!({"channel": "p1Wind", "edits": [{"origFrame": 0, "newFrame": 2, "value": -800.0}, {"origFrame": 10, "newFrame": 12, "value": -100.0}]}),
+        ).unwrap();
+        assert!(s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).unwrap().key_at(2).is_some());
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).unwrap().key_at(0).is_some());
+        assert!(s.redo());
+        s.execute("animation.camera.fx.deleteKey", json!({"channel": "p1Wind", "frame": 2})).unwrap();
+        s.execute("animation.camera.fx.clearChannel", json!({"channel": "p1Wind"})).unwrap();
+        assert!(s.active().unwrap().doc.active_camera().unwrap().fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).is_none());
+
+        // Hostile inputs rejected.
+        for (cmd, bad) in [
+            ("animation.camera.setParticles", json!({"layerIndex": 4, "enabled": true})),
+            ("animation.camera.particles.deleteLayer", json!({"layerIndex": -1})),
+            ("animation.camera.fx.setKey", json!({"channel": "nope", "value": 1.0})),
+            ("animation.camera.fx.setKey", json!({"channel": "hazeDensity", "value": 5.0})),
+            ("animation.camera.fx.editKeys", json!({"channel": "bloomIntensity", "edits": []})),
+        ] {
+            assert!(s.execute(cmd, bad.clone()).is_err(), "expected {cmd} {bad} to fail");
+        }
     }
 }

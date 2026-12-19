@@ -529,9 +529,9 @@ struct ParticleInstIn {
 
 struct ParticleVOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) pos_vel: vec4<f32>,
-    @location(1) shape: vec4<f32>,
-    @location(2) color_alpha: vec4<f32>,
+    @location(0) @interpolate(flat) pos_vel: vec4<f32>,
+    @location(1) @interpolate(flat) shape: vec4<f32>,
+    @location(2) @interpolate(flat) color_alpha: vec4<f32>,
     @location(3) @interpolate(flat) flags: vec2<u32>,
 };
 
@@ -595,16 +595,48 @@ fn particle_bound(kind: u32, radius_px: f32, dof_blur_px: f32, vx: f32, vy: f32,
 
 @vertex
 fn vs_particle(@builtin(vertex_index) vi: u32, inst: ParticleInstIn) -> ParticleVOut {
-    let bound = particle_bound(
-        inst.flags.x,
-        inst.shape.x,
-        inst.shape.y,
-        inst.pos_vel.z,
-        inst.pos_vel.w,
-        inst.shape.w,
-    );
+    let kind = inst.flags.x;
+    let radius_px = inst.shape.x;
+    let dof_blur_px = inst.shape.y;
+    let vel = inst.pos_vel.zw;
+    let speed_mag = length(vel);
     let corner = particle_quad_corner(vi);
-    let px = inst.pos_vel.xy + corner * bound;
+    var px = inst.pos_vel.xy;
+    switch kind {
+        case 0u: { // Rain: tight velocity-oriented streak quad
+            let dir = select(vec2<f32>(0.0, 1.0), vel / max(speed_mag, 1e-4), speed_mag > 1e-3);
+            let perp = vec2<f32>(-dir.y, dir.x);
+            let streak_len = clamp(radius_px * 6.5 + speed_mag * 0.024, 6.0, 450.0);
+            let half_w = clamp(radius_px * 0.22 + dof_blur_px * 0.42, 0.42, 24.0);
+            let aa = max(1.0 + dof_blur_px * 0.45, 1.0);
+            let half_along = streak_len * 0.5 + 1.5;
+            let half_perp = half_w + aa * 0.5 + 1.5;
+            px = inst.pos_vel.xy + dir * (corner.x * half_along) + perp * (corner.y * half_perp);
+        }
+        case 1u: { // Snow: oriented stretched capsule quad
+            let dir = select(vec2<f32>(1.0, 0.0), vel / max(speed_mag, 1e-4), speed_mag > 1e-3);
+            let perp = vec2<f32>(-dir.y, dir.x);
+            let eff_r = max(radius_px, 0.4) + dof_blur_px * 0.75;
+            let half_stretch = snow_half_stretch(eff_r, speed_mag);
+            let half_along = half_stretch + eff_r + 1.5;
+            let half_perp = eff_r + 1.5;
+            px = inst.pos_vel.xy + dir * (corner.x * half_along) + perp * (corner.y * half_perp);
+        }
+        case 5u: { // WindMist: oriented elongated mist wisp quad
+            let dir = select(vec2<f32>(1.0, 0.0), vel / max(speed_mag, 1e-4), speed_mag > 1e-3);
+            let perp = vec2<f32>(-dir.y, dir.x);
+            let eff_r = max(radius_px, 0.8) + dof_blur_px * 0.85;
+            let rx_axis = clamp(eff_r * 4.5 + speed_mag * 0.045, eff_r * 2.5, 420.0);
+            let ry_axis = clamp(eff_r * 0.95, 1.2, 160.0);
+            let half_along = rx_axis * 1.55 + 2.0;
+            let half_perp = ry_axis * 1.55 + 2.0;
+            px = inst.pos_vel.xy + dir * (corner.x * half_along) + perp * (corner.y * half_perp);
+        }
+        default: {
+            let bound = particle_bound(kind, radius_px, dof_blur_px, vel.x, vel.y, inst.shape.w);
+            px = inst.pos_vel.xy + corner * bound;
+        }
+    }
     let out_w = max(u_particle.viewport.x, 1.0);
     let out_h = max(u_particle.viewport.y, 1.0);
     let ndc = vec2<f32>((px.x / out_w) * 2.0 - 1.0, 1.0 - (px.y / out_h) * 2.0);

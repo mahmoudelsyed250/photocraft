@@ -940,7 +940,8 @@ fn camera_track_is_trivial_always(track: &photocraft_doc::CameraTrack) -> bool {
         || track.motion_blur.enabled
         || track.multiplane.enabled
         || track.post_fx.is_active()
-        || track.particles.is_active()
+        || track.has_active_particles()
+        || track.has_any_fx_keys()
         || track.aspect_preset != CameraAspectPreset::MatchCanvas
     {
         return false;
@@ -1414,8 +1415,8 @@ fn compose_playblast_frame(
             let is_trivial = !track.has_shake()
                 && !track.motion_blur.enabled
                 && !track.multiplane.enabled
-                && !track.post_fx.is_active()
-                && !track.particles.is_active()
+                && !track.eval_post_fx_at(frame).is_active()
+                && !track.has_active_particles_at(frame)
                 && track.aspect_preset == CameraAspectPreset::MatchCanvas
                 && track.eval_base_at(frame, fps).is_identity();
             if is_trivial
@@ -1907,6 +1908,24 @@ struct BatchFramePlan<T> {
     unique_misses: Vec<(usize, u64)>,
 }
 
+fn playblast_frame_stamp(doc: &Document, frame: usize) -> u64 {
+    let base = doc.content_stamp(frame);
+    let Some(cam) = doc.active_camera_at(frame).filter(|c| c.enabled) else {
+        return base;
+    };
+    if cam.extra_particle_layers.is_empty() && !cam.has_any_fx_keys() {
+        return base;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&base, &mut h);
+    cam.hash_fx_at(frame, &mut h);
+    let pf = cam.eval_post_fx_at(frame);
+    if pf.is_active() && pf.film_grain.enabled && pf.film_grain.animated {
+        std::hash::Hash::hash(&frame, &mut h);
+    }
+    std::hash::Hasher::finish(&h)
+}
+
 fn collect_batch_stamps<T: Clone>(
     base: &Document,
     batch_start: usize,
@@ -1918,7 +1937,7 @@ fn collect_batch_stamps<T: Clone>(
     let mut unique_misses = Vec::with_capacity(count);
     let mut seen = Vec::with_capacity(count);
     for f in batch_start..=batch_end {
-        let stamp = base.content_stamp(f);
+        let stamp = playblast_frame_stamp(base, f);
         let cached = cache.get(stamp);
         if cached.is_none() && !seen.contains(&stamp) {
             seen.push(stamp);
@@ -2500,7 +2519,7 @@ fn export_playblast_sequence_inline(cfg: &PlayblastJobConfig, dir: &Path, seq_fm
     let total = cfg.to - cfg.from + 1;
     for (idx, f) in (cfg.from..=cfg.to).enumerate() {
         ctx.check()?;
-        let stamp = cfg.base.content_stamp(f);
+        let stamp = playblast_frame_stamp(&cfg.base, f);
         let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
         if let Some(prev_bytes) = cache.get(stamp) {
             crate::file_cmds::write_file(&file_path.to_string_lossy(), &prev_bytes)?;
@@ -2642,7 +2661,7 @@ fn compute_chunk_stamp(doc: &Document, chunk_from: usize, chunk_to: usize, use_c
     h = hash_u64_mix(h, chunk_from as u64);
     h = hash_u64_mix(h, chunk_to as u64);
     for f in chunk_from..=chunk_to {
-        h = hash_u64_mix(h, doc.content_stamp(f));
+        h = hash_u64_mix(h, playblast_frame_stamp(doc, f));
     }
     h
 }

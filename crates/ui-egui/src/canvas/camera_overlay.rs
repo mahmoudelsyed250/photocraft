@@ -161,7 +161,18 @@ pub(crate) struct CameraPostFxLivePreview {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CameraParticlesLivePreview {
     pub camera_id: u64,
+    pub layer_index: usize,
     pub particles: photocraft_doc::CameraParticles,
+}
+
+/// Live transient keyframed Camera FX channel drag/resting preview without Undo spam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraFxLivePreview {
+    pub camera_id: u64,
+    pub frame: usize,
+    pub channel: photocraft_doc::CameraFxChannelId,
+    pub value: f32,
+    pub dragging: bool,
 }
 
 /// Bucketed cache key `(camera_id, bucket_w, bucket_h)` for multi-viewport preview texture reuse.
@@ -347,7 +358,7 @@ pub(crate) fn camera_needs_composed_preview(doc: &Document, cam: &CameraTrack) -
     cam.multiplane.enabled
         || cam.motion_blur.enabled
         || (cam.enabled && cam.post_fx.is_active())
-        || (cam.enabled && cam.particles.is_active())
+        || (cam.enabled && cam.has_active_particles())
         || doc.has_camera_ignored_layers()
 }
 
@@ -473,7 +484,7 @@ fn pose_with_camera_shake(cam: &CameraTrack, base: CameraPose, frame: usize, fps
     let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
     let f = frame as f64;
     let t_sec = f / safe_fps;
-    let (mut dx, mut dy, mut drot) = cam.handheld.eval_offset(t_sec);
+    let (mut dx, mut dy, mut drot) = cam.eval_handheld_at_f64(f).eval_offset(t_sec);
     for imp in &cam.impact_shakes {
         let (ix, iy, ir) = imp.eval_offset(f, safe_fps);
         dx += ix;
@@ -718,6 +729,7 @@ fn live_preview_scene_fingerprint(inp: &SceneFingerprintInput<'_>) -> u64 {
     inp.cam.motion_blur.hash_into(&mut h);
     inp.cam.post_fx.hash_into(&mut h);
     inp.cam.particles.hash_into(&mut h);
+    inp.cam.hash_fx_at(inp.frame, &mut h);
     inp.cam.aspect_preset.hash(&mut h);
     inp.preview_divisor.hash(&mut h);
     inp.linked_state_hash.hash(&mut h);
@@ -877,6 +889,7 @@ fn build_preview_override_camera(
     let mp_live = app.ui.timeline.multiplane_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
     let pf_live = app.ui.timeline.post_fx_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
     let pt_live = app.ui.timeline.particles_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0);
+    let fx_live = app.ui.timeline.camera_fx_live_preview.as_ref().filter(|p| p.camera_id == cam.id.0 && p.frame == frame);
     let free_preview_base = app
         .ui
         .timeline
@@ -897,6 +910,7 @@ fn build_preview_override_camera(
         || mp_live.is_some()
         || pf_live.is_some()
         || pt_live.is_some()
+        || fx_live.is_some()
         || free_preview_base.is_some()
         || depth_override.is_some();
     if !needs_temp {
@@ -910,8 +924,20 @@ fn build_preview_override_camera(
     if let Some(pf) = pf_live {
         temp.post_fx = pf.post_fx;
     }
-    if let Some(pt) = pt_live {
-        temp.particles = pt.particles;
+    if let Some(pt) = pt_live
+        && let Some(slot) = temp.particle_layer_mut(pt.layer_index)
+    {
+        *slot = pt.particles;
+    }
+    if let Some(fx) = fx_live {
+        let interp = temp
+            .fx_track(fx.channel)
+            .and_then(|t| t.key_at(frame as u32))
+            .map_or(photocraft_doc::CameraInterp::Linear, |k| k.interp);
+        temp.set_fx_key(
+            fx.channel,
+            photocraft_doc::motion::ScalarKey { frame: frame as u32, value: fx.value, interp, breakdown: false },
+        );
     }
     if let Some(preview) = preset_preview {
         temp.enabled = true;
@@ -1065,6 +1091,7 @@ pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
         || app.ui.timeline.multiplane_live_preview.is_some()
         || app.ui.timeline.post_fx_live_preview.is_some()
         || app.ui.timeline.particles_live_preview.is_some()
+        || app.ui.timeline.camera_fx_live_preview.as_ref().is_some_and(|p| p.dragging)
         || app.ui.timeline.anim_fx_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.as_ref().is_some_and(|p| p.dragging)
@@ -1356,7 +1383,12 @@ fn paint_live_camera_frame_preview(
             .or_else(|| has_preset_preview.then_some(&default_cam))?;
         let pf_live_active = pf_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.post_fx.is_active());
         let pt_live_active = pt_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.particles.is_active());
-        let needs_composed = preset_needs_composed || pf_live_active || pt_live_active || camera_needs_composed_preview(&st.doc, cam);
+        let needs_composed = preset_needs_composed
+            || pf_live_active
+            || pt_live_active
+            || (cam.enabled && cam.eval_post_fx_at(frame).is_active())
+            || (cam.enabled && cam.has_active_particles_at(frame))
+            || camera_needs_composed_preview(&st.doc, cam);
         if has_preset_preview && !needs_composed {
             return None;
         }
@@ -1423,7 +1455,7 @@ pub(crate) fn finish_camera_view(
             && pf_live
                 .as_ref()
                 .filter(|p| p.camera_id == cam.id.0)
-                .map_or(cam.post_fx, |p| p.post_fx)
+                .map_or_else(|| cam.eval_post_fx_at(st_cam.frame), |p| p.post_fx)
                 .is_active();
         Some((guides, cam.motion_blur, post_fx_active))
     });
@@ -1675,7 +1707,13 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
         .particles_live_preview
         .as_ref()
         .is_some_and(|p| p.camera_id == inp.cam.id.0 && inp.cam.enabled && p.particles.is_active());
-    if preset_needs_composed || pf_live_active || pt_live_active || camera_needs_composed_preview(inp.doc, inp.cam) {
+    if preset_needs_composed
+        || pf_live_active
+        || pt_live_active
+        || (inp.cam.enabled && inp.cam.eval_post_fx_at(inp.frame).is_active())
+        || (inp.cam.enabled && inp.cam.has_active_particles_at(inp.frame))
+        || camera_needs_composed_preview(inp.doc, inp.cam)
+    {
         let out_spec = inp.cam.output_size(inp.doc.size);
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (req_w, req_h) = preview_target_dims(out_spec, inp.monitor_rect, ppp, app.ui.timeline.playing);
@@ -2152,6 +2190,7 @@ mod tests {
         };
         app.ui.timeline.particles_live_preview = Some(CameraParticlesLivePreview {
             camera_id: cam.id.0,
+            layer_index: 0,
             particles: preview_pt,
         });
 

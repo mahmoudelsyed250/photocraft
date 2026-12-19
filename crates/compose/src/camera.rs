@@ -503,10 +503,11 @@ pub fn render_camera_frame_with_quality(
         return Buffer::transparent(Rect::EMPTY);
     }
     let ref_h = track.output_size(doc.size).height.max(1);
+    let post_fx = track.eval_post_fx_at(frame);
     if track.enabled && track.multiplane.enabled {
         let mut out = crate::multiplane::render_multiplane_frame_with_quality(doc, track, frame, fps, out_w, out_h, quality);
-        if track.post_fx.is_active() {
-            crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
+        if post_fx.is_active() {
+            crate::camera_post_fx::apply_camera_post_fx(&mut out, &post_fx, frame, ref_h);
         }
         if doc.has_camera_ignored_layers() {
             let hud_doc = extract_hud_doc(doc);
@@ -517,7 +518,7 @@ pub fn render_camera_frame_with_quality(
     }
     let poses = collect_shutter_poses(track, frame, fps);
     let render_2d_particles = |dst: &mut Buffer| {
-        if track.enabled && track.particles.is_active() {
+        if track.enabled && track.has_active_particles_at(frame) {
             let shutter_2d: Vec<(CameraPose, photocraft_doc::CameraDepthPose)> =
                 poses.iter().copied().map(|p| (p, photocraft_doc::CameraDepthPose::default())).collect();
             let projected = crate::particles::evaluate_particles_for_camera(
@@ -535,16 +536,16 @@ pub fn render_camera_frame_with_quality(
     if !doc.has_camera_ignored_layers() {
         let mut out = render_scene_through_poses(doc, &poses, frame, out_w, out_h, quality);
         render_2d_particles(&mut out);
-        if track.enabled && track.post_fx.is_active() {
-            crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
+        if track.enabled && post_fx.is_active() {
+            crate::camera_post_fx::apply_camera_post_fx(&mut out, &post_fx, frame, ref_h);
         }
         return out;
     }
     let (scene_doc, hud_doc) = split_scene_and_hud(doc);
     let mut out = render_scene_through_poses(&scene_doc, &poses, frame, out_w, out_h, quality);
     render_2d_particles(&mut out);
-    if track.enabled && track.post_fx.is_active() {
-        crate::camera_post_fx::apply_camera_post_fx(&mut out, &track.post_fx, frame, ref_h);
+    if track.enabled && post_fx.is_active() {
+        crate::camera_post_fx::apply_camera_post_fx(&mut out, &post_fx, frame, ref_h);
     }
     let hud_buf = render_hud_screen_space(&hud_doc, frame, out_w, out_h, quality);
     composite_straight_over(&mut out, &hud_buf);

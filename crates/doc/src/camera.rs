@@ -5,12 +5,14 @@
 //! pixels, `zoom` scales magnification (`1.0` = full canvas, `2.0` = 2× zoom-in), and `rotation`
 //! turns the camera frame in degrees clockwise (unwrapped).
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use photocraft_geom::{Affine, Point, Rect, Size};
 use serde::{Deserialize, Serialize};
 
 use crate::LabelColor;
+use crate::motion::{ScalarKey, ScalarTrack};
 
 /// Upper bound on keyframes a single camera track can hold.
 pub const MAX_CAMERA_KEYS: usize = 50_000;
@@ -94,6 +96,10 @@ pub const MAX_PARTICLE_SIZE_PX: f32 = 256.0;
 pub const MAX_PARTICLE_SPEED_PX_S: f32 = 12_000.0;
 /// Maximum particle sway turbulence amplitude in pixels.
 pub const MAX_PARTICLE_TURBULENCE_PX: f32 = 1_500.0;
+/// Maximum independent 2.5D particle layers supported per camera track (`L1..=L4`).
+pub const MAX_PARTICLE_LAYERS: usize = 4;
+/// Maximum keyable FX scalar tracks stored on a single camera track.
+pub const MAX_CAMERA_FX_CHANNELS: usize = 64;
 
 /// Clamps a Z depth coordinate into `[-MAX_DEPTH_Z, MAX_DEPTH_Z]`, mapping non-finite values to `0.0`.
 pub fn clamp_depth_z(z: f32) -> f32 {
@@ -1066,11 +1072,23 @@ impl CameraMultiplane {
         (focal / FULL_FRAME_SENSOR_MM) * w
     }
 
-    /// Deterministic 2.5D projection of a layer at `layer_z` under `depth_pose`.
+    /// Deterministic 2.5D projection of a layer at `layer_z` under `depth_pose` using `self.haze`.
     ///
     /// Coordinate convention: `Z = 0.0` neutral stage, `Z < 0.0` Near/Foreground,
     /// `Z > 0.0` Far/Background, `cam_z > 0.0` Dolly Push-In.
     pub fn project_layer(&self, doc_width: f32, layer_z: f32, maintain_size: bool, depth_pose: CameraDepthPose) -> LayerDepthProjection {
+        self.project_layer_with_haze(doc_width, layer_z, maintain_size, depth_pose, self.haze)
+    }
+
+    /// Deterministic 2.5D projection of a layer at `layer_z` using an explicit evaluated `haze`.
+    pub fn project_layer_with_haze(
+        &self,
+        doc_width: f32,
+        layer_z: f32,
+        maintain_size: bool,
+        depth_pose: CameraDepthPose,
+        haze: CameraHaze,
+    ) -> LayerDepthProjection {
         let ref_d = self.reference_distance(doc_width);
         if !self.enabled {
             return LayerDepthProjection {
@@ -1104,7 +1122,7 @@ impl CameraMultiplane {
         let parallax_factor = ref_d / optical_distance;
         let scale = if maintain_size { (ref_d + lz).max(near_clip) / optical_distance } else { parallax_factor };
         let blur_radius_px = self.eval_dof_blur(ref_d, lz, clamp_depth_z(depth_pose.focus_z));
-        let haze_factor = self.eval_haze_factor(lz);
+        let haze_factor = Self::eval_haze_factor_with(haze, lz);
         LayerDepthProjection { optical_distance, scale, parallax_factor, near_alpha, blur_radius_px, haze_factor, visible: true }
     }
 
@@ -1119,13 +1137,14 @@ impl CameraMultiplane {
         ((excess / ref_d.max(1.0)) * (aperture / DEFAULT_DOF_APERTURE) * max_blur).clamp(0.0, max_blur)
     }
 
-    fn eval_haze_factor(&self, lz: f32) -> f32 {
-        let density = finite_clamp(self.haze.density, DEFAULT_HAZE_DENSITY, 0.0, 1.0);
-        if !self.haze.enabled || density <= 0.0 {
+    /// Evaluates atmospheric haze blend factor `[0..=1]` at stage depth `lz` for `haze`.
+    pub fn eval_haze_factor_with(haze: CameraHaze, lz: f32) -> f32 {
+        let density = finite_clamp(haze.density, DEFAULT_HAZE_DENSITY, 0.0, 1.0);
+        if !haze.enabled || density <= 0.0 {
             return 0.0;
         }
-        let start_z = clamp_depth_z(self.haze.start_z);
-        let end_z = clamp_depth_z(self.haze.end_z);
+        let start_z = clamp_depth_z(haze.start_z);
+        let end_z = clamp_depth_z(haze.end_z);
         let t = ((lz - start_z) / (end_z - start_z).max(1.0)).clamp(0.0, 1.0);
         let s = t * t * (3.0 - 2.0 * t);
         (s * density).clamp(0.0, 1.0)
@@ -1540,6 +1559,289 @@ impl CameraParticles {
     }
 }
 
+/// Slot identifier for one of the 4 independent 2.5D particle layers (`L1..=L4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParticleLayerSlot {
+    L1 = 0,
+    L2 = 1,
+    L3 = 2,
+    L4 = 3,
+}
+
+impl ParticleLayerSlot {
+    pub const ALL: [Self; MAX_PARTICLE_LAYERS] = [Self::L1, Self::L2, Self::L3, Self::L4];
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::L1),
+            1 => Some(Self::L2),
+            2 => Some(Self::L3),
+            3 => Some(Self::L4),
+            _ => None,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::L1 => "L1",
+            Self::L2 => "L2",
+            Self::L3 => "L3",
+            Self::L4 => "L4",
+        }
+    }
+}
+
+/// Stable identifier for a keyable camera atmosphere, particle, Post-FX, or handheld scalar channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CameraFxChannelId {
+    ParticleWind(ParticleLayerSlot),
+    ParticleSpeed(ParticleLayerSlot),
+    ParticleGust(ParticleLayerSlot),
+    ParticleSwirl(ParticleLayerSlot),
+    ParticleOpacity(ParticleLayerSlot),
+    ParticleTurbulence(ParticleLayerSlot),
+    ParticleCount(ParticleLayerSlot),
+    HazeDensity,
+    HazeStartZ,
+    HazeEndZ,
+    BloomIntensity,
+    BloomThreshold,
+    BloomRadius,
+    CaStrength,
+    VignetteIntensity,
+    GrainAmount,
+    LetterboxHeight,
+    HandheldXAmp,
+    HandheldYAmp,
+}
+
+impl CameraFxChannelId {
+    pub const ALL: &'static [Self] = &[
+        Self::ParticleWind(ParticleLayerSlot::L1),
+        Self::ParticleSpeed(ParticleLayerSlot::L1),
+        Self::ParticleGust(ParticleLayerSlot::L1),
+        Self::ParticleSwirl(ParticleLayerSlot::L1),
+        Self::ParticleOpacity(ParticleLayerSlot::L1),
+        Self::ParticleTurbulence(ParticleLayerSlot::L1),
+        Self::ParticleCount(ParticleLayerSlot::L1),
+        Self::ParticleWind(ParticleLayerSlot::L2),
+        Self::ParticleSpeed(ParticleLayerSlot::L2),
+        Self::ParticleGust(ParticleLayerSlot::L2),
+        Self::ParticleSwirl(ParticleLayerSlot::L2),
+        Self::ParticleOpacity(ParticleLayerSlot::L2),
+        Self::ParticleTurbulence(ParticleLayerSlot::L2),
+        Self::ParticleCount(ParticleLayerSlot::L2),
+        Self::ParticleWind(ParticleLayerSlot::L3),
+        Self::ParticleSpeed(ParticleLayerSlot::L3),
+        Self::ParticleGust(ParticleLayerSlot::L3),
+        Self::ParticleSwirl(ParticleLayerSlot::L3),
+        Self::ParticleOpacity(ParticleLayerSlot::L3),
+        Self::ParticleTurbulence(ParticleLayerSlot::L3),
+        Self::ParticleCount(ParticleLayerSlot::L3),
+        Self::ParticleWind(ParticleLayerSlot::L4),
+        Self::ParticleSpeed(ParticleLayerSlot::L4),
+        Self::ParticleGust(ParticleLayerSlot::L4),
+        Self::ParticleSwirl(ParticleLayerSlot::L4),
+        Self::ParticleOpacity(ParticleLayerSlot::L4),
+        Self::ParticleTurbulence(ParticleLayerSlot::L4),
+        Self::ParticleCount(ParticleLayerSlot::L4),
+        Self::HazeDensity,
+        Self::HazeStartZ,
+        Self::HazeEndZ,
+        Self::BloomIntensity,
+        Self::BloomThreshold,
+        Self::BloomRadius,
+        Self::CaStrength,
+        Self::VignetteIntensity,
+        Self::GrainAmount,
+        Self::LetterboxHeight,
+        Self::HandheldXAmp,
+        Self::HandheldYAmp,
+    ];
+
+    /// Stable camelCase string ID used for JSON map keys and engine commands.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ParticleWind(ParticleLayerSlot::L1) => "p1Wind",
+            Self::ParticleWind(ParticleLayerSlot::L2) => "p2Wind",
+            Self::ParticleWind(ParticleLayerSlot::L3) => "p3Wind",
+            Self::ParticleWind(ParticleLayerSlot::L4) => "p4Wind",
+            Self::ParticleSpeed(ParticleLayerSlot::L1) => "p1Speed",
+            Self::ParticleSpeed(ParticleLayerSlot::L2) => "p2Speed",
+            Self::ParticleSpeed(ParticleLayerSlot::L3) => "p3Speed",
+            Self::ParticleSpeed(ParticleLayerSlot::L4) => "p4Speed",
+            Self::ParticleGust(ParticleLayerSlot::L1) => "p1Gust",
+            Self::ParticleGust(ParticleLayerSlot::L2) => "p2Gust",
+            Self::ParticleGust(ParticleLayerSlot::L3) => "p3Gust",
+            Self::ParticleGust(ParticleLayerSlot::L4) => "p4Gust",
+            Self::ParticleSwirl(ParticleLayerSlot::L1) => "p1Swirl",
+            Self::ParticleSwirl(ParticleLayerSlot::L2) => "p2Swirl",
+            Self::ParticleSwirl(ParticleLayerSlot::L3) => "p3Swirl",
+            Self::ParticleSwirl(ParticleLayerSlot::L4) => "p4Swirl",
+            Self::ParticleOpacity(ParticleLayerSlot::L1) => "p1Opacity",
+            Self::ParticleOpacity(ParticleLayerSlot::L2) => "p2Opacity",
+            Self::ParticleOpacity(ParticleLayerSlot::L3) => "p3Opacity",
+            Self::ParticleOpacity(ParticleLayerSlot::L4) => "p4Opacity",
+            Self::ParticleTurbulence(ParticleLayerSlot::L1) => "p1Turbulence",
+            Self::ParticleTurbulence(ParticleLayerSlot::L2) => "p2Turbulence",
+            Self::ParticleTurbulence(ParticleLayerSlot::L3) => "p3Turbulence",
+            Self::ParticleTurbulence(ParticleLayerSlot::L4) => "p4Turbulence",
+            Self::ParticleCount(ParticleLayerSlot::L1) => "p1Count",
+            Self::ParticleCount(ParticleLayerSlot::L2) => "p2Count",
+            Self::ParticleCount(ParticleLayerSlot::L3) => "p3Count",
+            Self::ParticleCount(ParticleLayerSlot::L4) => "p4Count",
+            Self::HazeDensity => "hazeDensity",
+            Self::HazeStartZ => "hazeStartZ",
+            Self::HazeEndZ => "hazeEndZ",
+            Self::BloomIntensity => "bloomIntensity",
+            Self::BloomThreshold => "bloomThreshold",
+            Self::BloomRadius => "bloomRadius",
+            Self::CaStrength => "caStrength",
+            Self::VignetteIntensity => "vignetteIntensity",
+            Self::GrainAmount => "grainAmount",
+            Self::LetterboxHeight => "letterboxHeight",
+            Self::HandheldXAmp => "handheldXAmp",
+            Self::HandheldYAmp => "handheldYAmp",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|ch| ch.id() == raw)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ParticleWind(ParticleLayerSlot::L1) => "P1 Wind",
+            Self::ParticleWind(ParticleLayerSlot::L2) => "P2 Wind",
+            Self::ParticleWind(ParticleLayerSlot::L3) => "P3 Wind",
+            Self::ParticleWind(ParticleLayerSlot::L4) => "P4 Wind",
+            Self::ParticleSpeed(ParticleLayerSlot::L1) => "P1 Speed",
+            Self::ParticleSpeed(ParticleLayerSlot::L2) => "P2 Speed",
+            Self::ParticleSpeed(ParticleLayerSlot::L3) => "P3 Speed",
+            Self::ParticleSpeed(ParticleLayerSlot::L4) => "P4 Speed",
+            Self::ParticleGust(ParticleLayerSlot::L1) => "P1 Gusts",
+            Self::ParticleGust(ParticleLayerSlot::L2) => "P2 Gusts",
+            Self::ParticleGust(ParticleLayerSlot::L3) => "P3 Gusts",
+            Self::ParticleGust(ParticleLayerSlot::L4) => "P4 Gusts",
+            Self::ParticleSwirl(ParticleLayerSlot::L1) => "P1 Swirl",
+            Self::ParticleSwirl(ParticleLayerSlot::L2) => "P2 Swirl",
+            Self::ParticleSwirl(ParticleLayerSlot::L3) => "P3 Swirl",
+            Self::ParticleSwirl(ParticleLayerSlot::L4) => "P4 Swirl",
+            Self::ParticleOpacity(ParticleLayerSlot::L1) => "P1 Opacity",
+            Self::ParticleOpacity(ParticleLayerSlot::L2) => "P2 Opacity",
+            Self::ParticleOpacity(ParticleLayerSlot::L3) => "P3 Opacity",
+            Self::ParticleOpacity(ParticleLayerSlot::L4) => "P4 Opacity",
+            Self::ParticleTurbulence(ParticleLayerSlot::L1) => "P1 Sway",
+            Self::ParticleTurbulence(ParticleLayerSlot::L2) => "P2 Sway",
+            Self::ParticleTurbulence(ParticleLayerSlot::L3) => "P3 Sway",
+            Self::ParticleTurbulence(ParticleLayerSlot::L4) => "P4 Sway",
+            Self::ParticleCount(ParticleLayerSlot::L1) => "P1 Count",
+            Self::ParticleCount(ParticleLayerSlot::L2) => "P2 Count",
+            Self::ParticleCount(ParticleLayerSlot::L3) => "P3 Count",
+            Self::ParticleCount(ParticleLayerSlot::L4) => "P4 Count",
+            Self::HazeDensity => "Haze Density",
+            Self::HazeStartZ => "Haze Start Z",
+            Self::HazeEndZ => "Haze End Z",
+            Self::BloomIntensity => "Bloom Intensity",
+            Self::BloomThreshold => "Bloom Threshold",
+            Self::BloomRadius => "Bloom Radius",
+            Self::CaStrength => "CA Strength",
+            Self::VignetteIntensity => "Vignette Intensity",
+            Self::GrainAmount => "Grain Amount",
+            Self::LetterboxHeight => "Letterbox Height",
+            Self::HandheldXAmp => "Handheld X Amp",
+            Self::HandheldYAmp => "Handheld Y Amp",
+        }
+    }
+
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::ParticleWind(_) | Self::ParticleSpeed(_) => "px/s",
+            Self::ParticleTurbulence(_) | Self::BloomRadius | Self::CaStrength | Self::HandheldXAmp | Self::HandheldYAmp => "px",
+            Self::HazeStartZ | Self::HazeEndZ => "z",
+            Self::LetterboxHeight => "%",
+            Self::ParticleGust(_)
+            | Self::ParticleSwirl(_)
+            | Self::ParticleOpacity(_)
+            | Self::ParticleCount(_)
+            | Self::HazeDensity
+            | Self::BloomIntensity
+            | Self::BloomThreshold
+            | Self::VignetteIntensity
+            | Self::GrainAmount => "",
+        }
+    }
+
+    /// Returns `(default, min, max)` bounds for normalizing keys on this channel.
+    pub const fn bounds(self) -> (f32, f32, f32) {
+        match self {
+            Self::ParticleWind(_) => (25.0, -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S),
+            Self::ParticleSpeed(_) => (110.0, -MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_SPEED_PX_S),
+            Self::ParticleGust(_) => (0.0, 0.0, 1.0),
+            Self::ParticleSwirl(_) => (0.0, 0.0, 1.0),
+            Self::ParticleOpacity(_) => (0.85, 0.0, 1.0),
+            Self::ParticleTurbulence(_) => (24.0, 0.0, MAX_PARTICLE_TURBULENCE_PX),
+            Self::ParticleCount(_) => (180.0, 0.0, MAX_PARTICLE_COUNT as f32),
+            Self::HazeDensity => (DEFAULT_HAZE_DENSITY, 0.0, 1.0),
+            Self::HazeStartZ => (DEFAULT_HAZE_START_Z, -MAX_DEPTH_Z, MAX_DEPTH_Z),
+            Self::HazeEndZ => (DEFAULT_HAZE_END_Z, -MAX_DEPTH_Z, MAX_DEPTH_Z),
+            Self::BloomIntensity => (0.65, 0.0, MAX_POST_FX_BLOOM_INTENSITY),
+            Self::BloomThreshold => (0.72, 0.0, 1.0),
+            Self::BloomRadius => (24.0, MIN_POST_FX_BLOOM_RADIUS_PX, MAX_POST_FX_BLOOM_RADIUS_PX),
+            Self::CaStrength => (2.5, 0.0, MAX_POST_FX_CA_STRENGTH_PX),
+            Self::VignetteIntensity => (0.38, 0.0, 1.0),
+            Self::GrainAmount => (0.12, 0.0, 1.0),
+            Self::LetterboxHeight => (12.0, 0.0, MAX_POST_FX_LETTERBOX_PCT),
+            Self::HandheldXAmp => (2.5, 0.0, 2_000.0),
+            Self::HandheldYAmp => (2.0, 0.0, 2_000.0),
+        }
+    }
+
+    pub const fn particle_slot(self) -> Option<ParticleLayerSlot> {
+        match self {
+            Self::ParticleWind(s)
+            | Self::ParticleSpeed(s)
+            | Self::ParticleGust(s)
+            | Self::ParticleSwirl(s)
+            | Self::ParticleOpacity(s)
+            | Self::ParticleTurbulence(s)
+            | Self::ParticleCount(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Re-targets a particle channel to `slot`, returning `None` for non-particle channels.
+    pub const fn with_particle_slot(self, slot: ParticleLayerSlot) -> Option<Self> {
+        match self {
+            Self::ParticleWind(_) => Some(Self::ParticleWind(slot)),
+            Self::ParticleSpeed(_) => Some(Self::ParticleSpeed(slot)),
+            Self::ParticleGust(_) => Some(Self::ParticleGust(slot)),
+            Self::ParticleSwirl(_) => Some(Self::ParticleSwirl(slot)),
+            Self::ParticleOpacity(_) => Some(Self::ParticleOpacity(slot)),
+            Self::ParticleTurbulence(_) => Some(Self::ParticleTurbulence(slot)),
+            Self::ParticleCount(_) => Some(Self::ParticleCount(slot)),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for CameraFxChannelId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for CameraFxChannelId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_id(&raw).ok_or_else(|| serde::de::Error::custom(format!("unknown camera FX channel id `{raw}`")))
+    }
+}
+
 /// Optional document-level 2D animation camera track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1561,6 +1863,10 @@ pub struct CameraTrack {
     pub post_fx: CameraPostFx,
     #[serde(default, skip_serializing_if = "CameraParticles::is_default")]
     pub particles: CameraParticles,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_particle_layers: Vec<CameraParticles>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fx_tracks: BTreeMap<CameraFxChannelId, ScalarTrack>,
 }
 
 impl Default for CameraTrack {
@@ -1580,6 +1886,8 @@ impl Default for CameraTrack {
             multiplane: CameraMultiplane::default(),
             post_fx: CameraPostFx::default(),
             particles: CameraParticles::default(),
+            extra_particle_layers: Vec::new(),
+            fx_tracks: BTreeMap::new(),
         }
     }
 }
@@ -1600,6 +1908,202 @@ impl CameraTrack {
         self.handheld.enabled || !self.impact_shakes.is_empty()
     }
 
+    /// Total number of particle layers (`1..=MAX_PARTICLE_LAYERS`).
+    pub fn particle_layer_count(&self) -> usize {
+        1 + self.extra_particle_layers.len().min(MAX_PARTICLE_LAYERS - 1)
+    }
+
+    /// Borrows particle layer `idx` (`0` = `self.particles`, `1..=3` = `self.extra_particle_layers`).
+    pub fn particle_layer(&self, idx: usize) -> Option<&CameraParticles> {
+        if idx == 0 {
+            Some(&self.particles)
+        } else if idx < MAX_PARTICLE_LAYERS {
+            self.extra_particle_layers.get(idx - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Mutably borrows particle layer `idx` (`0` = `self.particles`, `1..=3` = `self.extra_particle_layers`).
+    pub fn particle_layer_mut(&mut self, idx: usize) -> Option<&mut CameraParticles> {
+        if idx == 0 {
+            Some(&mut self.particles)
+        } else if idx < MAX_PARTICLE_LAYERS {
+            self.extra_particle_layers.get_mut(idx - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Returns all particle layers (`L1..=LN`) as a snapshot vector.
+    pub fn all_particle_layers(&self) -> Vec<CameraParticles> {
+        let mut out = Vec::with_capacity(self.particle_layer_count());
+        out.push(self.particles);
+        out.extend(self.extra_particle_layers.iter().take(MAX_PARTICLE_LAYERS - 1).copied());
+        out
+    }
+
+    /// True when any particle layer is statically active or enabled with keyed count/opacity.
+    pub fn has_active_particles(&self) -> bool {
+        if self.particles.is_active() || self.extra_particle_layers.iter().take(MAX_PARTICLE_LAYERS - 1).any(CameraParticles::is_active) {
+            return true;
+        }
+        for idx in 0..self.particle_layer_count() {
+            let (Some(layer), Some(slot)) = (self.particle_layer(idx), ParticleLayerSlot::from_index(idx)) else {
+                continue;
+            };
+            if layer.enabled
+                && (self.fx_track(CameraFxChannelId::ParticleCount(slot)).is_some()
+                    || self.fx_track(CameraFxChannelId::ParticleOpacity(slot)).is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when any evaluated particle layer is active at `frame`.
+    pub fn has_active_particles_at(&self, frame: usize) -> bool {
+        (0..self.particle_layer_count()).any(|idx| self.eval_particle_layer_at(idx, frame).is_some_and(|p| p.is_active()))
+    }
+
+    /// Returns the non-empty FX scalar track for `ch`, if any.
+    pub fn fx_track(&self, ch: CameraFxChannelId) -> Option<&ScalarTrack> {
+        self.fx_tracks.get(&ch).filter(|t| !t.is_empty())
+    }
+
+    /// Inserts or replaces a keyframe on `ch`, enforcing bounds and track count caps.
+    pub fn set_fx_key(&mut self, ch: CameraFxChannelId, key: ScalarKey) {
+        if !self.fx_tracks.contains_key(&ch) && self.fx_tracks.len() >= MAX_CAMERA_FX_CHANNELS {
+            return;
+        }
+        let (def, lo, hi) = ch.bounds();
+        self.fx_tracks.entry(ch).or_default().set_key(key, def, lo, hi);
+    }
+
+    /// Deletes the keyframe at `frame` on `ch`, removing the track when it becomes empty.
+    pub fn delete_fx_key(&mut self, ch: CameraFxChannelId, frame: u32) -> bool {
+        let Some(track) = self.fx_tracks.get_mut(&ch) else {
+            return false;
+        };
+        let removed = track.delete_key(frame);
+        if track.is_empty() {
+            self.fx_tracks.remove(&ch);
+        }
+        removed
+    }
+
+    /// Removes all keyframes for `ch`, returning true when a track was cleared.
+    pub fn clear_fx_channel(&mut self, ch: CameraFxChannelId) -> bool {
+        self.fx_tracks.remove(&ch).is_some_and(|t| !t.is_empty())
+    }
+
+    /// True when at least one camera FX channel contains a keyframe.
+    pub fn has_any_fx_keys(&self) -> bool {
+        self.fx_tracks.values().any(|t| !t.is_empty())
+    }
+
+    /// Evaluates a camera FX channel at fractional `frame`, falling back to `fallback` when unkeyed.
+    pub fn eval_fx_scalar_at_f64(&self, ch: CameraFxChannelId, frame: f64, fallback: f32) -> f32 {
+        let (_, lo, hi) = ch.bounds();
+        let safe_fb = finite_clamp(fallback, ch.bounds().0, lo, hi);
+        match self.fx_track(ch) {
+            Some(track) => track.eval_at_f64(frame, safe_fb, lo, hi),
+            None => safe_fb,
+        }
+    }
+
+    /// Evaluates particle layer `idx` at integer `frame` with keyed scalar overrides applied.
+    pub fn eval_particle_layer_at(&self, idx: usize, frame: usize) -> Option<CameraParticles> {
+        let slot = ParticleLayerSlot::from_index(idx)?;
+        let mut p = *self.particle_layer(idx)?;
+        let f = frame as f64;
+        p.wind_px_s = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleWind(slot), f, p.wind_px_s);
+        p.speed_px_s = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleSpeed(slot), f, p.speed_px_s);
+        p.gust_strength = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleGust(slot), f, p.gust_strength);
+        p.swirl_strength = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleSwirl(slot), f, p.swirl_strength);
+        p.opacity = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleOpacity(slot), f, p.opacity);
+        p.turbulence_px = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleTurbulence(slot), f, p.turbulence_px);
+        if self.fx_track(CameraFxChannelId::ParticleCount(slot)).is_some() {
+            let raw_cnt = self.eval_fx_scalar_at_f64(CameraFxChannelId::ParticleCount(slot), f, f32::from(p.count));
+            p.count = raw_cnt.round().clamp(0.0, f32::from(MAX_PARTICLE_COUNT)) as u16;
+        }
+        p.sanitize();
+        Some(p)
+    }
+
+    /// Evaluates atmospheric haze at fractional `frame`.
+    pub fn eval_haze_at_f64(&self, frame: f64) -> CameraHaze {
+        let mut h = self.multiplane.haze;
+        h.density = self.eval_fx_scalar_at_f64(CameraFxChannelId::HazeDensity, frame, h.density);
+        h.start_z = self.eval_fx_scalar_at_f64(CameraFxChannelId::HazeStartZ, frame, h.start_z);
+        h.end_z = self.eval_fx_scalar_at_f64(CameraFxChannelId::HazeEndZ, frame, h.end_z);
+        h.sanitize();
+        h
+    }
+
+    /// Evaluates atmospheric haze at integer `frame`.
+    pub fn eval_haze_at(&self, frame: usize) -> CameraHaze {
+        self.eval_haze_at_f64(frame as f64)
+    }
+
+    /// Evaluates Camera Post-FX at integer `frame` with keyed scalar overrides applied.
+    pub fn eval_post_fx_at(&self, frame: usize) -> CameraPostFx {
+        let f = frame as f64;
+        let mut pf = self.post_fx;
+        pf.bloom.intensity = self.eval_fx_scalar_at_f64(CameraFxChannelId::BloomIntensity, f, pf.bloom.intensity);
+        pf.bloom.threshold = self.eval_fx_scalar_at_f64(CameraFxChannelId::BloomThreshold, f, pf.bloom.threshold);
+        pf.bloom.radius_px = self.eval_fx_scalar_at_f64(CameraFxChannelId::BloomRadius, f, pf.bloom.radius_px);
+        pf.chromatic_aberration.strength_px =
+            self.eval_fx_scalar_at_f64(CameraFxChannelId::CaStrength, f, pf.chromatic_aberration.strength_px);
+        pf.vignette.intensity = self.eval_fx_scalar_at_f64(CameraFxChannelId::VignetteIntensity, f, pf.vignette.intensity);
+        pf.film_grain.amount = self.eval_fx_scalar_at_f64(CameraFxChannelId::GrainAmount, f, pf.film_grain.amount);
+        pf.letterbox.height_pct = self.eval_fx_scalar_at_f64(CameraFxChannelId::LetterboxHeight, f, pf.letterbox.height_pct);
+        pf.sanitize();
+        pf
+    }
+
+    /// Evaluates handheld shake parameters at fractional `frame`.
+    pub fn eval_handheld_at_f64(&self, frame: f64) -> HandheldShake {
+        let mut hh = self.handheld;
+        hh.x_amp = self.eval_fx_scalar_at_f64(CameraFxChannelId::HandheldXAmp, frame, hh.x_amp);
+        hh.y_amp = self.eval_fx_scalar_at_f64(CameraFxChannelId::HandheldYAmp, frame, hh.y_amp);
+        hh.sanitize();
+        hh
+    }
+
+    /// Hashes extra particle layers, FX curves, and evaluated FX values at `frame` for cache invalidation.
+    pub fn hash_fx_at(&self, frame: usize, h: &mut impl Hasher) {
+        self.extra_particle_layers.len().hash(h);
+        for p in self.extra_particle_layers.iter().take(MAX_PARTICLE_LAYERS - 1) {
+            p.hash_into(h);
+        }
+        self.fx_tracks.len().hash(h);
+        let mut has_vel_keys = false;
+        for (&ch, tr) in &self.fx_tracks {
+            if !tr.is_empty() {
+                ch.id().hash(h);
+                tr.hash_into(h);
+                if matches!(ch, CameraFxChannelId::ParticleWind(_) | CameraFxChannelId::ParticleSpeed(_)) {
+                    has_vel_keys = true;
+                }
+            }
+        }
+        if self.has_any_fx_keys() {
+            self.eval_haze_at(frame).hash_into(h);
+            self.eval_post_fx_at(frame).hash_into(h);
+            self.eval_handheld_at_f64(frame as f64).hash_into(h);
+            for idx in 0..self.particle_layer_count() {
+                if let Some(p) = self.eval_particle_layer_at(idx, frame) {
+                    p.hash_into(h);
+                }
+            }
+        }
+        if has_vel_keys || self.has_active_particles_at(frame) {
+            frame.hash(h);
+        }
+    }
+
     /// Sanitizes values, sorts keyframes chronologically, removes duplicate frames, and caps count.
     pub fn normalize(&mut self) {
         if self.id.0 == 0 {
@@ -1614,6 +2118,19 @@ impl CameraTrack {
         self.multiplane.normalize();
         self.post_fx.sanitize();
         self.particles.sanitize();
+        self.extra_particle_layers.truncate(MAX_PARTICLE_LAYERS - 1);
+        for layer in &mut self.extra_particle_layers {
+            layer.sanitize();
+        }
+        let mut clean_fx = BTreeMap::new();
+        for (ch, mut track) in std::mem::take(&mut self.fx_tracks) {
+            let (def, lo, hi) = ch.bounds();
+            track.normalize(def, lo, hi);
+            if !track.is_empty() && clean_fx.len() < MAX_CAMERA_FX_CHANNELS {
+                clean_fx.insert(ch, track);
+            }
+        }
+        self.fx_tracks = clean_fx;
         self.impact_shakes.truncate(MAX_IMPACT_SHAKES);
         for imp in &mut self.impact_shakes {
             imp.sanitize();
@@ -1695,7 +2212,7 @@ impl CameraTrack {
         let f = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
         let t_sec = f / safe_fps;
 
-        let (mut dx, mut dy, mut drot) = self.handheld.eval_offset(t_sec);
+        let (mut dx, mut dy, mut drot) = self.eval_handheld_at_f64(f).eval_offset(t_sec);
         for imp in &self.impact_shakes {
             let (ix, iy, ir) = imp.eval_offset(f, safe_fps);
             dx += ix;
@@ -2626,5 +3143,63 @@ mod tests {
         assert_eq!(decoded, track);
 
         assert_wind_mist_and_legacy_particles_serde();
+    }
+
+    #[test]
+    fn multi_layer_particles_and_camera_fx_tracks_serde_sanitize_and_eval() {
+        // Legacy single-particles JSON deserializes with empty extra_particle_layers and fx_tracks.
+        let legacy_json = r#"{"id":1,"name":"Cam","particles":{"enabled":true,"kind":"snow","count":42}}"#;
+        let legacy: CameraTrack = serde_json::from_str(legacy_json).expect("legacy camera JSON must parse");
+        assert!(legacy.extra_particle_layers.is_empty());
+        assert!(legacy.fx_tracks.is_empty());
+        assert_eq!(legacy.particle_layer_count(), 1);
+        assert!(legacy.has_active_particles_at(0));
+
+        // Default track omits both extraParticleLayers and fxTracks.
+        let def_json = serde_json::to_string(&CameraTrack::default()).expect("serialize default track");
+        assert!(!def_json.contains("extraParticleLayers"));
+        assert!(!def_json.contains("fxTracks"));
+
+        // All 40 CameraFxChannelId variants round-trip through string-keyed BTreeMap.
+        assert_eq!(CameraFxChannelId::ALL.len(), 40);
+        let mut track = CameraTrack::default();
+        track.extra_particle_layers.push(CameraParticles { enabled: true, count: 10, seed: 2, ..CameraParticles::default() });
+        track.extra_particle_layers.push(CameraParticles { enabled: true, count: 20, seed: 3, ..CameraParticles::default() });
+        track.extra_particle_layers.push(CameraParticles { enabled: true, count: 30, seed: 4, ..CameraParticles::default() });
+        track.extra_particle_layers.push(CameraParticles { enabled: true, count: 99, seed: 5, ..CameraParticles::default() });
+        for (idx, &ch) in CameraFxChannelId::ALL.iter().enumerate() {
+            let (def, _, _) = ch.bounds();
+            track.set_fx_key(ch, ScalarKey { frame: (idx as u32) % 10, value: def, ..ScalarKey::default() });
+            assert_eq!(CameraFxChannelId::from_id(ch.id()), Some(ch));
+        }
+        track.fx_tracks.insert(
+            CameraFxChannelId::ParticleOpacity(ParticleLayerSlot::L1),
+            ScalarTrack { keys: vec![ScalarKey { frame: 0, value: f32::NAN, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 9.0, ..ScalarKey::default() }] },
+        );
+        track.fx_tracks.insert(
+            CameraFxChannelId::ParticleCount(ParticleLayerSlot::L2),
+            ScalarTrack { keys: vec![ScalarKey { frame: 0, value: -5.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 99_999.0, ..ScalarKey::default() }] },
+        );
+        track.fx_tracks.insert(CameraFxChannelId::HazeDensity, ScalarTrack { keys: vec![ScalarKey { frame: 0, value: 0.2, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 0.8, ..ScalarKey::default() }] });
+        track.fx_tracks.insert(CameraFxChannelId::BloomIntensity, ScalarTrack { keys: vec![ScalarKey { frame: 0, value: 1.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 3.0, ..ScalarKey::default() }] });
+        track.fx_tracks.insert(CameraFxChannelId::HandheldXAmp, ScalarTrack { keys: vec![ScalarKey { frame: 0, value: 4.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 20.0, ..ScalarKey::default() }] });
+        track.normalize();
+        assert_eq!(track.particle_layer_count(), MAX_PARTICLE_LAYERS);
+
+        let encoded = serde_json::to_string(&track).expect("serialize full fx track");
+        let decoded: CameraTrack = serde_json::from_str(&encoded).expect("deserialize full fx track");
+        assert_eq!(decoded.fx_tracks.len(), CameraFxChannelId::ALL.len());
+        assert_eq!(decoded.extra_particle_layers.len(), MAX_PARTICLE_LAYERS - 1);
+
+        // Eval overrides only keyed fields and clamps hostile values safely.
+        let p1 = decoded.eval_particle_layer_at(0, 5).expect("L1 eval");
+        assert!((p1.opacity - 0.925).abs() < 1e-3, "NaN sanitized to 0.85 and 9.0 clamped to 1.0 -> mid 0.925, got {}", p1.opacity);
+        let p2 = decoded.eval_particle_layer_at(1, 10).expect("L2 eval");
+        assert_eq!(p2.count, MAX_PARTICLE_COUNT);
+        assert!((decoded.eval_haze_at(5).density - 0.5).abs() < 1e-4);
+        assert!((decoded.eval_post_fx_at(5).bloom.intensity - 2.0).abs() < 1e-4);
+        assert!((decoded.eval_post_fx_at(5).vignette.intensity - CameraPostFx::default().vignette.intensity).abs() < 1e-4);
+        assert!((decoded.eval_handheld_at_f64(5.0).x_amp - 12.0).abs() < 1e-4);
+        assert!((decoded.eval_handheld_at_f64(5.0).y_amp - HandheldShake::default().y_amp).abs() < 1e-4);
     }
 }

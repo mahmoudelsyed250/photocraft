@@ -32,8 +32,8 @@ use crate::motion::{affine_is_identity, has_descendant_motion, layer_effective_z
 /// Default memory cap (512 MiB) for the global 2.5D multiplane pre-FX plane cache.
 pub const DEFAULT_MULTIPLANE_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
-/// Maximum per-plane full-resolution pixel count before falling back to `render_reduced_at_frame`.
-pub const GPU_PLANE_MAX_PIXELS: u64 = CROP_RENDER_MAX_PIXELS;
+/// Maximum per-plane full-resolution pixel count (16 MP / 4096×4096) before falling back to `render_reduced_at_frame`.
+pub const GPU_PLANE_MAX_PIXELS: u64 = 16_777_216;
 
 /// One Z-sorted depth plane extracted for GPU 2.5D Multiplane rendering.
 #[derive(Clone, Debug)]
@@ -728,12 +728,13 @@ fn evaluate_plane_samples(
     shutter: &[(CameraPose, CameraDepthPose)],
     out_size: Size,
     pad: i32,
+    haze: photocraft_doc::CameraHaze,
 ) -> Vec<PlaneSample> {
     let doc_bounds = doc.bounds();
     let doc_w = doc.size.width.max(1) as f32;
     let mut active = Vec::with_capacity(shutter.len());
     for &(base_pose, depth_pose) in shutter {
-        let proj = track.multiplane.project_layer(doc_w, plane.z_depth, plane.maintain_size, depth_pose);
+        let proj = track.multiplane.project_layer_with_haze(doc_w, plane.z_depth, plane.maintain_size, depth_pose, haze);
         if !proj.visible || proj.near_alpha <= NEAR_ALPHA_EPSILON {
             continue;
         }
@@ -1559,7 +1560,8 @@ fn apply_adjustment_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane, out: &mu
         CameraResampleQuality::Bilinear => 2,
         CameraResampleQuality::Bicubic => 3,
     };
-    let active = evaluate_plane_samples(ctx.doc, ctx.track, plane, ctx.shutter, ctx.out_size, pad);
+    let haze = ctx.track.eval_haze_at(ctx.frame);
+    let active = evaluate_plane_samples(ctx.doc, ctx.track, plane, ctx.shutter, ctx.out_size, pad, haze);
     if active.is_empty() {
         return;
     }
@@ -1591,7 +1593,8 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
         CameraResampleQuality::Bilinear => 2,
         CameraResampleQuality::Bicubic => 3,
     };
-    let active = evaluate_plane_samples(ctx.doc, ctx.track, plane, ctx.shutter, ctx.out_size, pad);
+    let haze = ctx.track.eval_haze_at(ctx.frame);
+    let active = evaluate_plane_samples(ctx.doc, ctx.track, plane, ctx.shutter, ctx.out_size, pad, haze);
     if active.is_empty() {
         return None;
     }
@@ -1627,7 +1630,7 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
         ctx.quality,
     );
     let mut finished = apply_dof_blur_premul(premul, scaled_blur_px);
-    finalize_plane_straight(&mut finished, haze_factor, ctx.track.multiplane.haze.color_rgb, near_alpha * plane.motion_opacity);
+    finalize_plane_straight(&mut finished, haze_factor, haze.color_rgb, near_alpha * plane.motion_opacity);
     Some(finished)
 }
 
@@ -1654,7 +1657,7 @@ pub fn render_multiplane_frame_with_quality(
     let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
     let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
     let planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
-    let particles_active = track.enabled && track.particles.is_active();
+    let particles_active = track.enabled && track.has_active_particles_at(frame);
     if planes.is_empty() && !particles_active {
         return out;
     }
@@ -1711,7 +1714,7 @@ pub fn build_gpu_multiplane_plan(
     let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
     let raw_planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
     let shutter = collect_shutter_samples(track, frame, fps);
-    let particles_active = track.enabled && track.particles.is_active() && !out_size.is_empty() && !doc.size.is_empty();
+    let particles_active = track.enabled && track.has_active_particles_at(frame) && !out_size.is_empty() && !doc.size.is_empty();
     let particles = if particles_active {
         crate::particles::evaluate_particles_for_camera(doc.size, out_size, track, &shutter, frame, anim_fps, true)
     } else {
@@ -2434,7 +2437,7 @@ mod tests {
         let planes = group_depth_planes(&doc, 0, 24.0, 24);
         assert_eq!(planes.len(), 1);
         let shutter = collect_shutter_samples(&cam, 0, 24.0);
-        let samples = evaluate_plane_samples(&doc, &cam, &planes[0], &shutter, size, 2);
+        let samples = evaluate_plane_samples(&doc, &cam, &planes[0], &shutter, size, 2, cam.multiplane.haze);
         let (blur_px, _, _) = average_plane_fx(&samples);
         let screen_rect = compute_plane_screen_rect(&planes[0], size, size, &samples, CameraResampleQuality::Bilinear, blur_px);
         assert!(
@@ -2588,7 +2591,7 @@ mod tests {
         let planes = group_depth_planes(&dof_doc, 0, 24.0, 24);
         assert_eq!(planes.len(), 1);
         let shutter = collect_shutter_samples(&cam_dof, 0, 24.0);
-        let samples = evaluate_plane_samples(&dof_doc, &cam_dof, &planes[0], &shutter, size, 2);
+        let samples = evaluate_plane_samples(&dof_doc, &cam_dof, &planes[0], &shutter, size, 2, cam_dof.multiplane.haze);
         let (blur_px, _, _) = average_plane_fx(&samples);
         assert!(blur_px > 42.0, "expected large DoF blur > 42px, got {blur_px}");
         let screen_rect = compute_plane_screen_rect(&planes[0], size, size, &samples, CameraResampleQuality::Bilinear, blur_px);

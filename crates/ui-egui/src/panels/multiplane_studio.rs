@@ -4,12 +4,12 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::camera::{
-    CameraDepthPose, CameraMultiplane, CameraParticles, DEFAULT_FOCAL_LENGTH_MM, DEFAULT_NEAR_CLIP, FULL_FRAME_SENSOR_MM,
-    MAX_DEPTH_Z, MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_NEAR_CLIP, MAX_PARTICLE_COUNT,
-    MAX_PARTICLE_SIZE_PX, MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_TURBULENCE_PX, MIN_FOCAL_LENGTH_MM, MIN_NEAR_CLIP,
-    MIN_PARTICLE_SIZE_PX, ParticleKind, clamp_depth_z,
+    CameraDepthPose, CameraFxChannelId, CameraMultiplane, CameraParticles, CameraTrack, DEFAULT_FOCAL_LENGTH_MM, DEFAULT_NEAR_CLIP,
+    FULL_FRAME_SENSOR_MM, MAX_DEPTH_Z, MAX_DOF_APERTURE, MAX_DOF_BLUR_RADIUS, MAX_FOCAL_LENGTH_MM, MAX_NEAR_CLIP, MAX_PARTICLE_COUNT,
+    MAX_PARTICLE_LAYERS, MAX_PARTICLE_SIZE_PX, MAX_PARTICLE_SPEED_PX_S, MAX_PARTICLE_TURBULENCE_PX, MIN_FOCAL_LENGTH_MM, MIN_NEAR_CLIP,
+    MIN_PARTICLE_SIZE_PX, ParticleKind, ParticleLayerSlot, clamp_depth_z,
 };
-use photocraft_doc::motion::{AnimChannelId, LayerMotion};
+use photocraft_doc::motion::{AnimChannelId, LayerMotion, ScalarTrack};
 use photocraft_doc::{Document, Layer, LayerId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use crate::panels::layer_motion_panel::{
     ChannelKeyState, LayerMotionLivePreview, MayaChannelMenuCtx, MayaChannelMenuOut, channel_field_style, channel_key_state,
     paint_key_diamond_button, preview_motion_with_channels, show_maya_channel_context_menu,
 };
+use crate::panels::timeline_camera::{FxChannelMenuActions, FxChannelMenuSpec, paint_camera_fx_context_menu};
 use crate::theme::Tokens;
 
 const OVERHEAD_MIN_SPAN: f32 = 200.0;
@@ -37,6 +38,8 @@ pub struct MultiplaneUiState {
     pub dist_end_z: f32,
     pub dist_selected_only: bool,
     pub dist_maintain_size: bool,
+    #[serde(default)]
+    pub active_particle_layer: usize,
     #[serde(skip)]
     pub overhead_drag_layer: Option<(u64, f32, f32)>,
     #[serde(skip)]
@@ -52,6 +55,7 @@ impl Default for MultiplaneUiState {
             dist_end_z: 800.0,
             dist_selected_only: false,
             dist_maintain_size: true,
+            active_particle_layer: 0,
             overhead_drag_layer: None,
             overhead_drag_cam: None,
             highlighted_layer_id: None,
@@ -164,13 +168,19 @@ struct MultiplaneSnapshot {
     cam_name: String,
     has_camera: bool,
     camera_enabled: bool,
+    cam_locked: bool,
     frame: usize,
     doc_size: photocraft_geom::Size,
     auto_key: bool,
     layer_auto_key: bool,
     multiplane: CameraMultiplane,
+    effective_haze: photocraft_doc::CameraHaze,
+    active_particle_layer: usize,
     particles: CameraParticles,
     effective_particles: CameraParticles,
+    particle_layers: Vec<CameraParticles>,
+    eval_particle_layers: Vec<CameraParticles>,
+    fx_tracks: std::collections::BTreeMap<CameraFxChannelId, ScalarTrack>,
     depth_pose: CameraDepthPose,
     has_depth_keys: bool,
     has_depth_key_at_frame: bool,
@@ -191,9 +201,12 @@ struct MultiplaneCollect {
     set_depth_preview: Option<Option<(u64, usize, CameraDepthPose)>>,
     set_mp_live_preview: Option<Option<camera_overlay::MultiplaneLivePreview>>,
     set_particles_live_preview: Option<Option<camera_overlay::CameraParticlesLivePreview>>,
+    set_camera_fx_preview: Option<Option<camera_overlay::CameraFxLivePreview>>,
+    set_active_particle_layer: Option<usize>,
     set_motion_live_preview: Option<Option<LayerMotionLivePreview>>,
     open_camera_monitor: bool,
     open_graph: Option<(LayerId, AnimChannelId)>,
+    open_camera_fx_graph: Option<(u64, CameraFxChannelId)>,
     enable_pick_focus: bool,
     commands: Vec<(&'static str, Value)>,
 }
@@ -421,32 +434,52 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
     let tl = st.doc.timeline.as_ref()?;
     let frame = tl.current;
     let cam_opt = camera_overlay::active_camera_for_edit(&st.doc);
-    let (cam_id, cam_name, has_camera, camera_enabled, multiplane, depth_pose, particles) = match cam_opt {
+    let def_cam = CameraTrack::default();
+    let (cam_id, cam_name, has_camera, camera_enabled, cam_locked, cam_ref) = match cam_opt {
         Some(cam) => (
             cam.id.0,
             if cam.name.trim().is_empty() { "Camera".to_owned() } else { cam.name.clone() },
             true,
             cam.enabled,
-            cam.multiplane.clone(),
-            camera_overlay::effective_depth_pose(app, cam, frame),
-            cam.particles,
+            cam.locked,
+            cam,
         ),
-        None => (
-            0,
-            "Camera".to_owned(),
-            false,
-            false,
-            CameraMultiplane::default(),
-            CameraDepthPose::default(),
-            CameraParticles::default(),
-        ),
+        None => (0, "Camera".to_owned(), false, false, false, &def_cam),
     };
-    let effective_particles = app
+    let multiplane = cam_ref.multiplane.clone();
+    let depth_pose = if has_camera { camera_overlay::effective_depth_pose(app, cam_ref, frame) } else { CameraDepthPose::default() };
+    let particle_layers = cam_ref.all_particle_layers();
+    let active_particle_layer = app
         .ui
         .timeline
-        .particles_live_preview
-        .filter(|p| p.camera_id == cam_id)
-        .map_or(particles, |p| p.particles);
+        .multiplane_ui
+        .active_particle_layer
+        .min(particle_layers.len().saturating_sub(1));
+    let fx_live = app
+        .ui
+        .timeline
+        .camera_fx_live_preview
+        .filter(|p| p.camera_id == cam_id && p.frame == frame);
+    let mut eval_cam = cam_ref.clone();
+    if let Some(fx) = fx_live {
+        let interp = eval_cam
+            .fx_track(fx.channel)
+            .and_then(|t| t.key_at(frame as u32))
+            .map_or(photocraft_doc::CameraInterp::Linear, |k| k.interp);
+        eval_cam.set_fx_key(fx.channel, photocraft_doc::motion::ScalarKey { frame: frame as u32, value: fx.value, interp, breakdown: false });
+    }
+    let effective_haze = eval_cam.eval_haze_at(frame);
+    let mut eval_particle_layers: Vec<CameraParticles> = (0..eval_cam.particle_layer_count())
+        .filter_map(|i| eval_cam.eval_particle_layer_at(i, frame))
+        .collect();
+    if let Some(pt_prev) = app.ui.timeline.particles_live_preview.filter(|p| p.camera_id == cam_id)
+        && let Some(slot) = eval_particle_layers.get_mut(pt_prev.layer_index)
+    {
+        *slot = pt_prev.particles;
+    }
+    let particles = particle_layers.get(active_particle_layer).copied().unwrap_or_default();
+    let effective_particles = eval_particle_layers.get(active_particle_layer).copied().unwrap_or(particles);
+    let fx_tracks = cam_ref.fx_tracks.clone();
     let has_depth_keys = !multiplane.depth_keys.is_empty();
     let has_depth_key_at_frame = multiplane.depth_keys.iter().any(|k| k.frame == frame);
     let motion_preview = app.ui.timeline.layer_motion_live_preview.as_ref();
@@ -484,13 +517,19 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
         cam_name,
         has_camera,
         camera_enabled,
+        cam_locked,
         frame,
         doc_size: st.doc.size,
         auto_key: app.ui.timeline.camera_auto_key,
         layer_auto_key: app.ui.timeline.layer_motion_ui.auto_key,
         multiplane,
+        effective_haze,
+        active_particle_layer,
         particles,
         effective_particles,
+        particle_layers,
+        eval_particle_layers,
+        fx_tracks,
         depth_pose,
         has_depth_keys,
         has_depth_key_at_frame,
@@ -498,6 +537,11 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<MultiplaneSnapshot> {
         visible_layers,
         selected_layer_ids,
     })
+}
+
+fn particles_layer_payload(snap: &MultiplaneSnapshot, mut map: serde_json::Map<String, Value>) -> Value {
+    map.insert("layerIndex".into(), json!(snap.active_particle_layer));
+    cam_payload(snap, map)
 }
 
 fn cam_payload(snap: &MultiplaneSnapshot, mut map: serde_json::Map<String, Value>) -> Value {
@@ -648,20 +692,6 @@ fn drag_f32_control(
     res
 }
 
-fn drag_f32_control_decimals(
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    stored: f32,
-    speed: f32,
-    range: std::ops::RangeInclusive<f32>,
-    decimals: usize,
-    suffix: &str,
-) -> DragF32Result {
-    let (res, resp) = drag_f32_inner(ui, DragF32Cfg { id, stored, speed, range, decimals, suffix }, None, true);
-    let _ = resp.on_hover_text(tl!("Global camera parameter (applies across all frames)"));
-    res
-}
-
 #[derive(Clone, Copy)]
 struct DragU64Draft {
     baseline: u64,
@@ -675,21 +705,29 @@ struct DragU64Result {
     committed: Option<u64>,
 }
 
-fn drag_u64_control(
+fn drag_u64_inner(
     ui: &mut egui::Ui,
     id: egui::Id,
     stored: u64,
     speed: f64,
     range: std::ops::RangeInclusive<u64>,
-) -> DragU64Result {
+    style: Option<(Color32, Stroke)>,
+) -> (DragU64Result, egui::Response) {
     let existing = ui.ctx().data(|d| d.get_temp::<DragU64Draft>(id));
     let baseline = existing.map_or(stored, |draft| draft.baseline);
     let mut val = existing.map_or(stored, |draft| draft.value);
     let resp = ui
-        .add(egui::DragValue::new(&mut val).speed(speed).range(range))
-        .on_hover_text(tl!("Global camera parameter (applies across all frames)"));
+        .scope(|ui| {
+            if let Some((bg, stroke)) = style {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = bg;
+                ui.visuals_mut().widgets.inactive.bg_fill = bg;
+                ui.visuals_mut().widgets.inactive.bg_stroke = stroke;
+            }
+            ui.add(egui::DragValue::new(&mut val).speed(speed).range(range))
+        })
+        .inner;
     let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-    if resp.dragged() {
+    let result = if resp.dragged() {
         if esc {
             ui.ctx().data_mut(|d| d.remove::<DragU64Draft>(id));
             DragU64Result { value: baseline, dragging: false, cancelled: true, committed: None }
@@ -712,7 +750,20 @@ fn drag_u64_control(
             ui.ctx().data_mut(|d| d.remove::<DragU64Draft>(id));
         }
         DragU64Result { value: val, dragging: false, cancelled: false, committed: None }
-    }
+    };
+    (result, resp)
+}
+
+fn drag_u64_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    stored: u64,
+    speed: f64,
+    range: std::ops::RangeInclusive<u64>,
+) -> DragU64Result {
+    let (res, resp) = drag_u64_inner(ui, id, stored, speed, range, None);
+    let _ = resp.on_hover_text(tl!("Global camera parameter (applies across all frames)"));
+    res
 }
 
 fn particles_z_bounds(stored_min: f32, stored_max: f32, editing_min: bool, value: f32) -> (f32, f32) {
@@ -731,7 +782,7 @@ fn particles_z_commit_payload(snap: &MultiplaneSnapshot, editing_min: bool, valu
     let mut m = serde_json::Map::new();
     m.insert("zMin".into(), json!(z_min));
     m.insert("zMax".into(), json!(z_max));
-    cam_payload(snap, m)
+    particles_layer_payload(snap, m)
 }
 
 fn next_particle_seed(seed: u64) -> u64 {
@@ -990,6 +1041,131 @@ fn apply_mp_drag_result(
     }
 }
 
+fn mp_fx_key_state(snap: &MultiplaneSnapshot, ch: CameraFxChannelId) -> ChannelKeyState {
+    match snap.fx_tracks.get(&ch).filter(|tr| !tr.is_empty()) {
+        None => ChannelKeyState::Static,
+        Some(tr) if tr.key_at(snap.frame as u32).is_some() => ChannelKeyState::Keyed,
+        Some(_) => ChannelKeyState::InBetween,
+    }
+}
+
+fn mp_fx_menu_spec(
+    snap: &MultiplaneSnapshot,
+    ch: CameraFxChannelId,
+    cur_value: f32,
+    reset_static: Option<(&'static str, Value)>,
+) -> FxChannelMenuSpec {
+    let f = snap.frame as u32;
+    let tr = snap.fx_tracks.get(&ch).filter(|t| !t.is_empty());
+    let key = tr.and_then(|t| t.key_at(f));
+    FxChannelMenuSpec {
+        cam_id: snap.cam_id,
+        ch,
+        frame: f,
+        cur_value,
+        has_track: tr.is_some(),
+        has_key: key.is_some(),
+        cur_interp: key.map(|k| k.interp),
+        prev_key: tr.and_then(|t| t.prev_key_frame(f)),
+        next_key: tr.and_then(|t| t.next_key_frame(f)),
+        locked: snap.cam_locked,
+        reset_static,
+        default_value: ch.bounds().0,
+    }
+}
+
+fn apply_mp_fx_menu(resp: &egui::Response, spec: &FxChannelMenuSpec, out: &mut MultiplaneCollect) {
+    let mut act = FxChannelMenuActions::default();
+    paint_camera_fx_context_menu(resp, spec, &mut act);
+    out.commands.extend(act.cmds);
+    if let Some(g) = act.open_graph {
+        out.open_camera_fx_graph = Some(g);
+    }
+}
+
+fn mp_fx_diamond_and_tooltip(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &MultiplaneSnapshot,
+    ch: CameraFxChannelId,
+    kstate: ChannelKeyState,
+) -> bool {
+    let tip = match kstate {
+        ChannelKeyState::Static => format!("{} static - Click to set key at F{}", ch.label(), snap.frame + 1),
+        ChannelKeyState::InBetween => format!("{} interpolated at F{} - Click to set key here", ch.label(), snap.frame + 1),
+        ChannelKeyState::Keyed => format!("{} keyed at F{} - Click to delete key", ch.label(), snap.frame + 1),
+    };
+    paint_key_diamond_button(ui, t, kstate, 15.0, !snap.cam_locked, format!("Key {}", ch.label()), tip).clicked()
+}
+
+fn handle_mp_fx_diamond_click(
+    snap: &MultiplaneSnapshot,
+    ch: CameraFxChannelId,
+    kstate: ChannelKeyState,
+    cur_val: f32,
+    committed: Option<f32>,
+    out: &mut MultiplaneCollect,
+) {
+    out.set_camera_fx_preview = Some(None);
+    if let Some(v) = committed {
+        let mut m = serde_json::Map::new();
+        m.insert("frame".into(), json!(snap.frame));
+        m.insert("channel".into(), json!(ch.id()));
+        m.insert("value".into(), json!(v));
+        out.commands.push(("animation.camera.fx.setKey", cam_payload(snap, m)));
+        return;
+    }
+    if kstate == ChannelKeyState::Keyed {
+        let mut m = serde_json::Map::new();
+        m.insert("frame".into(), json!(snap.frame));
+        m.insert("channel".into(), json!(ch.id()));
+        out.commands.push(("animation.camera.fx.deleteKey", cam_payload(snap, m)));
+    } else {
+        let mut m = serde_json::Map::new();
+        m.insert("frame".into(), json!(snap.frame));
+        m.insert("channel".into(), json!(ch.id()));
+        m.insert("value".into(), json!(cur_val));
+        out.commands.push(("animation.camera.fx.setKey", cam_payload(snap, m)));
+    }
+}
+
+fn handle_mp_fx_keyed_drag(
+    snap: &MultiplaneSnapshot,
+    ch: CameraFxChannelId,
+    kstate: ChannelKeyState,
+    res: &DragF32Result,
+    out: &mut MultiplaneCollect,
+) {
+    if res.dragging {
+        out.set_camera_fx_preview = Some(Some(camera_overlay::CameraFxLivePreview {
+            camera_id: snap.cam_id,
+            frame: snap.frame,
+            channel: ch,
+            value: res.value,
+            dragging: true,
+        }));
+    } else if res.cancelled {
+        out.set_camera_fx_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        if snap.auto_key || kstate == ChannelKeyState::Keyed {
+            out.set_camera_fx_preview = Some(None);
+            let mut m = serde_json::Map::new();
+            m.insert("frame".into(), json!(snap.frame));
+            m.insert("channel".into(), json!(ch.id()));
+            m.insert("value".into(), json!(v));
+            out.commands.push(("animation.camera.fx.setKey", cam_payload(snap, m)));
+        } else {
+            out.set_camera_fx_preview = Some(Some(camera_overlay::CameraFxLivePreview {
+                camera_id: snap.cam_id,
+                frame: snap.frame,
+                channel: ch,
+                value: v,
+                dragging: false,
+            }));
+        }
+    }
+}
+
 fn apply_particles_drag_result(
     snap: &MultiplaneSnapshot,
     res: &DragF32Result,
@@ -998,11 +1174,12 @@ fn apply_particles_drag_result(
     commit_fn: impl FnOnce(f32) -> Value,
 ) {
     if res.dragging {
-        let mut pt = snap.particles;
+        let mut pt = snap.effective_particles;
         preview_fn(&mut pt, res.value);
         pt.sanitize();
         out.set_particles_live_preview = Some(Some(camera_overlay::CameraParticlesLivePreview {
             camera_id: snap.cam_id,
+            layer_index: snap.active_particle_layer,
             particles: pt,
         }));
     } else if res.cancelled {
@@ -1021,11 +1198,12 @@ fn apply_particles_u64_drag_result(
     commit_fn: impl FnOnce(u64) -> Value,
 ) {
     if res.dragging {
-        let mut pt = snap.particles;
+        let mut pt = snap.effective_particles;
         preview_fn(&mut pt, res.value);
         pt.sanitize();
         out.set_particles_live_preview = Some(Some(camera_overlay::CameraParticlesLivePreview {
             camera_id: snap.cam_id,
+            layer_index: snap.active_particle_layer,
             particles: pt,
         }));
     } else if res.cancelled {
@@ -1033,6 +1211,76 @@ fn apply_particles_u64_drag_result(
     } else if let Some(v) = res.committed {
         out.set_particles_live_preview = Some(None);
         out.commands.push(("animation.camera.setParticles", commit_fn(v)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyable_particle_f32_field(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &MultiplaneSnapshot,
+    ch: CameraFxChannelId,
+    cfg: DragF32Cfg,
+    label: &str,
+    field_key: &'static str,
+    apply_pt: impl FnOnce(&mut CameraParticles, f32),
+    out: &mut MultiplaneCollect,
+) {
+    let kstate = mp_fx_key_state(snap, ch);
+    let style = channel_field_style(t, kstate);
+    let d_clicked = mp_fx_diamond_and_tooltip(ui, t, snap, ch, kstate);
+    ui.label(RichText::new(tl!(label)).size(10.5).color(t.text_dim));
+    let stored = cfg.stored;
+    let (res, resp) = drag_f32_inner(ui, cfg, Some(style), true);
+    let mut reset_m = serde_json::Map::new();
+    reset_m.insert(field_key.into(), json!(ch.bounds().0));
+    let mspec = mp_fx_menu_spec(snap, ch, stored, Some(("animation.camera.setParticles", particles_layer_payload(snap, reset_m))));
+    apply_mp_fx_menu(&resp, &mspec, out);
+    if d_clicked {
+        handle_mp_fx_diamond_click(snap, ch, kstate, stored, res.committed, out);
+    } else if kstate == ChannelKeyState::Static {
+        apply_particles_drag_result(snap, &res, out, apply_pt, |v| {
+            let mut m = serde_json::Map::new();
+            m.insert(field_key.into(), json!(v));
+            particles_layer_payload(snap, m)
+        });
+    } else {
+        handle_mp_fx_keyed_drag(snap, ch, kstate, &res, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyable_haze_f32_field(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &MultiplaneSnapshot,
+    ch: CameraFxChannelId,
+    cfg: DragF32Cfg,
+    label: &str,
+    json_key: &'static str,
+    apply_mp: impl FnOnce(&mut CameraMultiplane, f32),
+    out: &mut MultiplaneCollect,
+) {
+    let kstate = mp_fx_key_state(snap, ch);
+    let style = channel_field_style(t, kstate);
+    let d_clicked = mp_fx_diamond_and_tooltip(ui, t, snap, ch, kstate);
+    ui.label(RichText::new(tl!(label)).size(10.5).color(t.text_dim));
+    let stored = cfg.stored;
+    let (res, resp) = drag_f32_inner(ui, cfg, Some(style), true);
+    let mut reset_m = serde_json::Map::new();
+    reset_m.insert("haze".into(), json!({ json_key: ch.bounds().0 }));
+    let mspec = mp_fx_menu_spec(snap, ch, stored, Some(("animation.camera.setMultiplane", cam_payload(snap, reset_m))));
+    apply_mp_fx_menu(&resp, &mspec, out);
+    if d_clicked {
+        handle_mp_fx_diamond_click(snap, ch, kstate, stored, res.committed, out);
+    } else if kstate == ChannelKeyState::Static {
+        apply_mp_drag_result(snap, &res, out, apply_mp, |v| {
+            let mut m = serde_json::Map::new();
+            m.insert("haze".into(), json!({ json_key: v }));
+            ("animation.camera.setMultiplane", cam_payload(snap, m))
+        });
+    } else {
+        handle_mp_fx_keyed_drag(snap, ch, kstate, &res, out);
     }
 }
 
@@ -1518,7 +1766,7 @@ fn draw_dof_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, ou
 }
 
 fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
-    let haze = snap.multiplane.haze;
+    let haze = snap.effective_haze;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
         let mut enabled = haze.enabled;
@@ -1538,68 +1786,60 @@ fn draw_haze_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, o
     });
 
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-        ui.label(RichText::new(tl!("Start Z")).size(10.5).color(t.text_dim));
-        let sz = drag_f32_control(
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        keyable_haze_f32_field(
             ui,
-            egui::Id::unique(("mp-haze-start", snap.cam_id)),
-            haze.start_z,
-            4.0,
-            -MAX_DEPTH_Z..=MAX_DEPTH_Z,
-            "",
-        );
-        apply_mp_drag_result(
+            t,
             snap,
-            &sz,
-            out,
+            CameraFxChannelId::HazeStartZ,
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-haze-start", snap.cam_id)),
+                stored: haze.start_z,
+                speed: 4.0,
+                range: -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+                decimals: 1,
+                suffix: "",
+            },
+            "Start Z",
+            "startZ",
             |mp, v| mp.haze.start_z = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("haze".into(), json!({ "startZ": v }));
-                ("animation.camera.setMultiplane", cam_payload(snap, m))
-            },
-        );
-
-        ui.label(RichText::new(tl!("End Z")).size(10.5).color(t.text_dim));
-        let ez = drag_f32_control(
-            ui,
-            egui::Id::unique(("mp-haze-end", snap.cam_id)),
-            haze.end_z,
-            4.0,
-            -MAX_DEPTH_Z..=MAX_DEPTH_Z,
-            "",
-        );
-        apply_mp_drag_result(
-            snap,
-            &ez,
             out,
+        );
+        keyable_haze_f32_field(
+            ui,
+            t,
+            snap,
+            CameraFxChannelId::HazeEndZ,
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-haze-end", snap.cam_id)),
+                stored: haze.end_z,
+                speed: 4.0,
+                range: -MAX_DEPTH_Z..=MAX_DEPTH_Z,
+                decimals: 1,
+                suffix: "",
+            },
+            "End Z",
+            "endZ",
             |mp, v| mp.haze.end_z = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("haze".into(), json!({ "endZ": v }));
-                ("animation.camera.setMultiplane", cam_payload(snap, m))
-            },
-        );
-
-        ui.label(RichText::new(tl!("Density")).size(10.5).color(t.text_dim));
-        let dn = drag_f32_control(
-            ui,
-            egui::Id::unique(("mp-haze-density", snap.cam_id)),
-            haze.density,
-            0.01,
-            0.0..=1.0,
-            "",
-        );
-        apply_mp_drag_result(
-            snap,
-            &dn,
             out,
-            |mp, v| mp.haze.density = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("haze".into(), json!({ "density": v }));
-                ("animation.camera.setMultiplane", cam_payload(snap, m))
+        );
+        keyable_haze_f32_field(
+            ui,
+            t,
+            snap,
+            CameraFxChannelId::HazeDensity,
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-haze-density", snap.cam_id)),
+                stored: haze.density,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
             },
+            "Density",
+            "density",
+            |mp, v| mp.haze.density = v,
+            out,
         );
     });
 }
@@ -1621,13 +1861,15 @@ fn compute_overhead_range(snap: &MultiplaneSnapshot, state: &MultiplaneUiState) 
     samples.push(cam_lens_z);
     samples.push(near_clip_z);
     samples.push(snap.depth_pose.focus_z);
-    if snap.multiplane.haze.enabled {
-        samples.push(snap.multiplane.haze.start_z);
-        samples.push(snap.multiplane.haze.end_z);
+    if snap.effective_haze.enabled {
+        samples.push(snap.effective_haze.start_z);
+        samples.push(snap.effective_haze.end_z);
     }
-    if snap.effective_particles.enabled {
-        samples.push(snap.effective_particles.z_min);
-        samples.push(snap.effective_particles.z_max);
+    for layer in &snap.eval_particle_layers {
+        if layer.enabled {
+            samples.push(layer.z_min);
+            samples.push(layer.z_max);
+        }
     }
     for layer in &snap.visible_layers {
         let z = match state.overhead_drag_layer {
@@ -1669,6 +1911,7 @@ fn paint_overhead_particles_band(
     plot: Rect,
     range: OverheadDepthRange,
     particles: &CameraParticles,
+    label: &str,
 ) {
     if !particles.enabled {
         return;
@@ -1680,7 +1923,7 @@ fn paint_overhead_particles_band(
     let band = Rect::from_min_max(pos2(plot.left(), top), pos2(plot.right(), bottom)).intersect(plot);
     let [r, g, b] = rgb_f32_to_u8(particles.color_rgb);
     if band.is_positive() {
-        painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(r, g, b, 28));
+        painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(r, g, b, 26));
     }
     let edge_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 140));
     if plot.y_range().contains(top) {
@@ -1693,7 +1936,7 @@ fn paint_overhead_particles_band(
         painter.text(
             pos2(band.right() - 4.0, band.top() + 2.0),
             Align2::RIGHT_TOP,
-            "Particles",
+            label,
             FontId::proportional(9.0),
             Color32::from_rgba_unmultiplied(r, g, b, 210),
         );
@@ -1718,19 +1961,22 @@ fn paint_overhead_guides(
     }
 
     // Atmospheric Haze tinted band.
-    if snap.multiplane.haze.enabled {
-        let y_start = overhead_z_to_y(snap.multiplane.haze.start_z, range, plot);
-        let y_end = overhead_z_to_y(snap.multiplane.haze.end_z, range, plot);
+    if snap.effective_haze.enabled {
+        let y_start = overhead_z_to_y(snap.effective_haze.start_z, range, plot);
+        let y_end = overhead_z_to_y(snap.effective_haze.end_z, range, plot);
         let band = Rect::from_min_max(pos2(plot.left(), y_end.min(y_start)), pos2(plot.right(), y_end.max(y_start))).intersect(plot);
         if band.is_positive() {
-            let [r, g, b] = rgb_f32_to_u8(snap.multiplane.haze.color_rgb);
-            let alpha = ((snap.multiplane.haze.density * 80.0).clamp(18.0, 90.0)) as u8;
+            let [r, g, b] = rgb_f32_to_u8(snap.effective_haze.color_rgb);
+            let alpha = ((snap.effective_haze.density * 80.0).clamp(18.0, 90.0)) as u8;
             painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(r, g, b, alpha));
         }
     }
 
-    // Active 2.5D Particles depth volume band.
-    paint_overhead_particles_band(painter, plot, range, &snap.effective_particles);
+    // Active 2.5D Particles depth volume bands (L1..L4).
+    for (idx, layer) in snap.eval_particle_layers.iter().enumerate() {
+        let label = ParticleLayerSlot::from_index(idx).map_or("P", ParticleLayerSlot::label);
+        paint_overhead_particles_band(painter, plot, range, layer, label);
+    }
 
     // Focus Band and Focus Plane line when DoF is enabled.
     if snap.multiplane.dof.enabled {
@@ -2170,8 +2416,63 @@ fn draw_particles_camera_hint(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSn
     ui.add_space(2.0);
 }
 
+fn draw_particles_layer_bar(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
+    let count = snap.particle_layers.len().max(1);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        for (idx, layer) in snap.particle_layers.iter().enumerate() {
+            let slot_label = ParticleLayerSlot::from_index(idx).map_or("L1", ParticleLayerSlot::label);
+            let active = idx == snap.active_particle_layer;
+            let btn = egui::Button::new(RichText::new(slot_label).size(10.0).color(if active { t.accent_text } else { t.text }))
+                .fill(if active { t.accent_soft } else { t.field })
+                .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
+                .corner_radius(CornerRadius::from(t.radius_sm));
+            let resp = ui.add(btn);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, format!("Particle Layer {slot_label}")));
+            if resp.clicked() {
+                out.set_particles_live_preview = Some(None);
+                out.set_active_particle_layer = Some(idx);
+            }
+            let eye_icon = if layer.enabled { "eye" } else { "eye-off" };
+            if crate::icons::button_with_icon_size(ui, eye_icon, 16.0, 10.0, layer.enabled, &format!("Toggle {slot_label}")).clicked() {
+                let mut m = serde_json::Map::new();
+                m.insert("layerIndex".into(), json!(idx));
+                m.insert("enabled".into(), json!(!layer.enabled));
+                out.set_particles_live_preview = Some(None);
+                out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+            }
+        }
+        ui.add_enabled_ui(count < MAX_PARTICLE_LAYERS, |ui| {
+            if crate::icons::button_with_icon_size(ui, "plus", 16.0, 10.0, false, tl!("Add Particle Layer")).clicked() {
+                let mut m = serde_json::Map::new();
+                out.set_particles_live_preview = Some(None);
+                out.set_active_particle_layer = Some(count.min(MAX_PARTICLE_LAYERS - 1));
+                m.insert("preset".into(), json!("snow"));
+                out.commands.push(("animation.camera.particles.addLayer", cam_payload(snap, m)));
+            }
+            if crate::icons::button_with_icon_size(ui, "copy", 16.0, 10.0, false, tl!("Duplicate Particle Layer")).clicked() {
+                let mut m = serde_json::Map::new();
+                m.insert("layerIndex".into(), json!(snap.active_particle_layer));
+                out.set_particles_live_preview = Some(None);
+                out.set_active_particle_layer = Some(count.min(MAX_PARTICLE_LAYERS - 1));
+                out.commands.push(("animation.camera.particles.duplicateLayer", cam_payload(snap, m)));
+            }
+        });
+        ui.add_enabled_ui(count > 1, |ui| {
+            if crate::icons::button_with_icon_size(ui, "trash", 16.0, 10.0, false, tl!("Delete Particle Layer")).clicked() {
+                let mut m = serde_json::Map::new();
+                m.insert("layerIndex".into(), json!(snap.active_particle_layer));
+                out.set_particles_live_preview = Some(None);
+                out.set_active_particle_layer = Some(snap.active_particle_layer.min(count.saturating_sub(2)));
+                out.commands.push(("animation.camera.particles.deleteLayer", cam_payload(snap, m)));
+            }
+        });
+    });
+}
+
 fn draw_particles_header_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
     section_header(ui, t, "cloud", "2.5D Particles");
+    draw_particles_layer_bar(ui, t, snap, out);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
         let mut enabled = snap.effective_particles.enabled;
@@ -2179,7 +2480,7 @@ fn draw_particles_header_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplan
             let mut m = serde_json::Map::new();
             m.insert("enabled".into(), json!(enabled));
             out.set_particles_live_preview = Some(None);
-            out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+            out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
         let can_reset = !snap.effective_particles.is_default();
         ui.add_enabled_ui(can_reset, |ui| {
@@ -2187,7 +2488,7 @@ fn draw_particles_header_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplan
                 let mut m = serde_json::Map::new();
                 m.insert("reset".into(), json!(true));
                 out.set_particles_live_preview = Some(None);
-                out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+                out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
             }
         });
     });
@@ -2200,6 +2501,7 @@ fn draw_particles_presets_row(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSn
             ("rain", "Rain"),
             ("snow", "Snow"),
             ("blizzard", "Blizzard"),
+            ("blizzardStorm", "Blizzard Storm"),
             ("sakura", "Sakura"),
             ("dust", "Dust"),
             ("embers", "Embers"),
@@ -2213,7 +2515,12 @@ fn draw_particles_presets_row(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSn
                 let mut m = serde_json::Map::new();
                 m.insert("preset".into(), json!(key));
                 out.set_particles_live_preview = Some(None);
-                out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+                if key == "blizzardStorm" {
+                    out.set_active_particle_layer = Some(0);
+                    out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+                } else {
+                    out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
+                }
             }
         }
     });
@@ -2243,7 +2550,7 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
                 let mut m = serde_json::Map::new();
                 m.insert("kind".into(), json!(key));
                 out.set_particles_live_preview = Some(None);
-                out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+                out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
             }
         }
     });
@@ -2253,7 +2560,7 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
             let mut m = serde_json::Map::new();
             m.insert("additive".into(), json!(additive));
             out.set_particles_live_preview = Some(None);
-            out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+            out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
     });
 }
@@ -2261,69 +2568,70 @@ fn draw_particles_style_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multiplane
 fn draw_particles_appearance_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
     section_header(ui, t, "sliders-horizontal", "Appearance");
     let pt = snap.effective_particles;
+    let slot = ParticleLayerSlot::from_index(snap.active_particle_layer).unwrap_or(ParticleLayerSlot::L1);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        let ch_cnt = CameraFxChannelId::ParticleCount(slot);
+        let kstate = mp_fx_key_state(snap, ch_cnt);
+        let d_cnt = mp_fx_diamond_and_tooltip(ui, t, snap, ch_cnt, kstate);
         ui.label(RichText::new(tl!("Count")).size(10.5).color(t.text_dim));
-        let cnt = drag_u64_control(
+        let (cnt, cnt_resp) = drag_u64_inner(
             ui,
-            egui::Id::unique(("mp-pt-count", snap.cam_id)),
+            egui::Id::unique(("mp-pt-count", snap.cam_id, snap.active_particle_layer)),
             u64::from(pt.count),
             2.0,
             0..=u64::from(MAX_PARTICLE_COUNT),
+            Some(channel_field_style(t, kstate)),
         );
-        apply_particles_u64_drag_result(
-            snap,
-            &cnt,
-            out,
-            |p, v| p.count = (v as u16).min(MAX_PARTICLE_COUNT),
-            |v| {
+        let mut reset_m = serde_json::Map::new();
+        reset_m.insert("count".into(), json!(ch_cnt.bounds().0.round() as u16));
+        let mspec = mp_fx_menu_spec(snap, ch_cnt, f32::from(pt.count), Some(("animation.camera.setParticles", particles_layer_payload(snap, reset_m))));
+        apply_mp_fx_menu(&cnt_resp, &mspec, out);
+        if d_cnt {
+            handle_mp_fx_diamond_click(snap, ch_cnt, kstate, f32::from(pt.count), cnt.committed.map(|v| v as f32), out);
+        } else if kstate == ChannelKeyState::Static {
+            apply_particles_u64_drag_result(snap, &cnt, out, |p, v| p.count = (v as u16).min(MAX_PARTICLE_COUNT), |v| {
                 let mut m = serde_json::Map::new();
                 m.insert("count".into(), json!(v));
-                cam_payload(snap, m)
-            },
-        );
+                particles_layer_payload(snap, m)
+            });
+        } else {
+            let f_res = DragF32Result { value: cnt.value as f32, dragging: cnt.dragging, cancelled: cnt.cancelled, committed: cnt.committed.map(|v| v as f32) };
+            handle_mp_fx_keyed_drag(snap, ch_cnt, kstate, &f_res, out);
+        }
 
         ui.label(RichText::new(tl!("Size")).size(10.5).color(t.text_dim));
         let sz = drag_f32_control(
             ui,
-            egui::Id::unique(("mp-pt-size", snap.cam_id)),
+            egui::Id::unique(("mp-pt-size", snap.cam_id, snap.active_particle_layer)),
             pt.size_px,
             0.1,
             MIN_PARTICLE_SIZE_PX..=MAX_PARTICLE_SIZE_PX,
             " px",
         );
-        apply_particles_drag_result(
-            snap,
-            &sz,
-            out,
-            |p, v| p.size_px = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("sizePx".into(), json!(v));
-                cam_payload(snap, m)
-            },
-        );
+        apply_particles_drag_result(snap, &sz, out, |p, v| p.size_px = v, |v| {
+            let mut m = serde_json::Map::new();
+            m.insert("sizePx".into(), json!(v));
+            particles_layer_payload(snap, m)
+        });
 
-        ui.label(RichText::new(tl!("Opacity")).size(10.5).color(t.text_dim));
-        let op = drag_f32_control_decimals(
+        keyable_particle_f32_field(
             ui,
-            egui::Id::unique(("mp-pt-opacity", snap.cam_id)),
-            pt.opacity,
-            0.01,
-            0.0..=1.0,
-            2,
-            "",
-        );
-        apply_particles_drag_result(
+            t,
             snap,
-            &op,
-            out,
-            |p, v| p.opacity = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("opacity".into(), json!(v));
-                cam_payload(snap, m)
+            CameraFxChannelId::ParticleOpacity(slot),
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-pt-opacity", snap.cam_id, snap.active_particle_layer)),
+                stored: pt.opacity,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
             },
+            "Opacity",
+            "opacity",
+            |p, v| p.opacity = v,
+            out,
         );
     });
 
@@ -2335,7 +2643,7 @@ fn draw_particles_appearance_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multi
             let mut m = serde_json::Map::new();
             m.insert("colorRgb".into(), json!(rgb_u8_to_f32(primary)));
             out.set_particles_live_preview = Some(None);
-            out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+            out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
 
         ui.label(RichText::new(tl!("Secondary")).size(10.5).color(t.text_dim));
@@ -2344,129 +2652,108 @@ fn draw_particles_appearance_section(ui: &mut egui::Ui, t: &Tokens, snap: &Multi
             let mut m = serde_json::Map::new();
             m.insert("secondaryColorRgb".into(), json!(rgb_u8_to_f32(secondary)));
             out.set_particles_live_preview = Some(None);
-            out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+            out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
     });
 }
 
 fn draw_particles_motion_section(ui: &mut egui::Ui, t: &Tokens, snap: &MultiplaneSnapshot, out: &mut MultiplaneCollect) {
     let pt = snap.effective_particles;
+    let slot = ParticleLayerSlot::from_index(snap.active_particle_layer).unwrap_or(ParticleLayerSlot::L1);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-        ui.label(RichText::new(tl!("Fall / Rise")).size(10.5).color(t.text_dim))
-            .on_hover_text(tl!("Positive falls down, negative rises up"));
-        let (sp, sp_resp) = drag_f32_inner(
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        keyable_particle_f32_field(
             ui,
+            t,
+            snap,
+            CameraFxChannelId::ParticleSpeed(slot),
             DragF32Cfg {
-                id: egui::Id::unique(("mp-pt-speed", snap.cam_id)),
+                id: egui::Id::unique(("mp-pt-speed", snap.cam_id, snap.active_particle_layer)),
                 stored: pt.speed_px_s,
                 speed: 5.0,
                 range: -MAX_PARTICLE_SPEED_PX_S..=MAX_PARTICLE_SPEED_PX_S,
                 decimals: 1,
                 suffix: " px/s",
             },
-            None,
-            true,
-        );
-        sp_resp.on_hover_text(tl!("Positive falls down, negative rises up"));
-        apply_particles_drag_result(
-            snap,
-            &sp,
-            out,
+            "Fall / Rise",
+            "speedPxS",
             |p, v| p.speed_px_s = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("speedPxS".into(), json!(v));
-                cam_payload(snap, m)
-            },
-        );
-
-        ui.label(RichText::new(tl!("Wind")).size(10.5).color(t.text_dim));
-        let wd = drag_f32_control(
-            ui,
-            egui::Id::unique(("mp-pt-wind", snap.cam_id)),
-            pt.wind_px_s,
-            5.0,
-            -MAX_PARTICLE_SPEED_PX_S..=MAX_PARTICLE_SPEED_PX_S,
-            " px/s",
-        );
-        apply_particles_drag_result(
-            snap,
-            &wd,
             out,
+        );
+        keyable_particle_f32_field(
+            ui,
+            t,
+            snap,
+            CameraFxChannelId::ParticleWind(slot),
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-pt-wind", snap.cam_id, snap.active_particle_layer)),
+                stored: pt.wind_px_s,
+                speed: 5.0,
+                range: -MAX_PARTICLE_SPEED_PX_S..=MAX_PARTICLE_SPEED_PX_S,
+                decimals: 1,
+                suffix: " px/s",
+            },
+            "Wind",
+            "windPxS",
             |p, v| p.wind_px_s = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("windPxS".into(), json!(v));
-                cam_payload(snap, m)
-            },
-        );
-
-        ui.label(RichText::new(tl!("Sway")).size(10.5).color(t.text_dim));
-        let sw = drag_f32_control(
-            ui,
-            egui::Id::unique(("mp-pt-sway", snap.cam_id)),
-            pt.turbulence_px,
-            1.0,
-            0.0..=MAX_PARTICLE_TURBULENCE_PX,
-            " px",
-        );
-        apply_particles_drag_result(
-            snap,
-            &sw,
             out,
-            |p, v| p.turbulence_px = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("turbulencePx".into(), json!(v));
-                cam_payload(snap, m)
+        );
+        keyable_particle_f32_field(
+            ui,
+            t,
+            snap,
+            CameraFxChannelId::ParticleTurbulence(slot),
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-pt-sway", snap.cam_id, snap.active_particle_layer)),
+                stored: pt.turbulence_px,
+                speed: 1.0,
+                range: 0.0..=MAX_PARTICLE_TURBULENCE_PX,
+                decimals: 1,
+                suffix: " px",
             },
+            "Sway",
+            "turbulencePx",
+            |p, v| p.turbulence_px = v,
+            out,
         );
     });
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-        ui.label(RichText::new(tl!("Gusts")).size(10.5).color(t.text_dim));
-        let gu = drag_f32_control_decimals(
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        keyable_particle_f32_field(
             ui,
-            egui::Id::unique(("mp-pt-gusts", snap.cam_id)),
-            pt.gust_strength,
-            0.01,
-            0.0..=1.0,
-            2,
-            "",
-        );
-        apply_particles_drag_result(
+            t,
             snap,
-            &gu,
-            out,
+            CameraFxChannelId::ParticleGust(slot),
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-pt-gusts", snap.cam_id, snap.active_particle_layer)),
+                stored: pt.gust_strength,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
+            },
+            "Gusts",
+            "gustStrength",
             |p, v| p.gust_strength = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("gustStrength".into(), json!(v));
-                cam_payload(snap, m)
-            },
-        );
-
-        ui.label(RichText::new(tl!("Swirl")).size(10.5).color(t.text_dim));
-        let sr = drag_f32_control_decimals(
-            ui,
-            egui::Id::unique(("mp-pt-swirl", snap.cam_id)),
-            pt.swirl_strength,
-            0.01,
-            0.0..=1.0,
-            2,
-            "",
-        );
-        apply_particles_drag_result(
-            snap,
-            &sr,
             out,
-            |p, v| p.swirl_strength = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("swirlStrength".into(), json!(v));
-                cam_payload(snap, m)
+        );
+        keyable_particle_f32_field(
+            ui,
+            t,
+            snap,
+            CameraFxChannelId::ParticleSwirl(slot),
+            DragF32Cfg {
+                id: egui::Id::unique(("mp-pt-swirl", snap.cam_id, snap.active_particle_layer)),
+                stored: pt.swirl_strength,
+                speed: 0.01,
+                range: 0.0..=1.0,
+                decimals: 2,
+                suffix: "",
             },
+            "Swirl",
+            "swirlStrength",
+            |p, v| p.swirl_strength = v,
+            out,
         );
     });
 }
@@ -2479,7 +2766,7 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
         ui.label(RichText::new(tl!("Z Min")).size(10.5).color(t.text_dim));
         let zmin = drag_f32_control(
             ui,
-            egui::Id::unique(("mp-pt-zmin", snap.cam_id)),
+            egui::Id::unique(("mp-pt-zmin", snap.cam_id, snap.active_particle_layer)),
             pt.z_min,
             4.0,
             -MAX_DEPTH_Z..=MAX_DEPTH_Z,
@@ -2500,7 +2787,7 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
         ui.label(RichText::new(tl!("Z Max")).size(10.5).color(t.text_dim));
         let zmax = drag_f32_control(
             ui,
-            egui::Id::unique(("mp-pt-zmax", snap.cam_id)),
+            egui::Id::unique(("mp-pt-zmax", snap.cam_id, snap.active_particle_layer)),
             pt.z_max,
             4.0,
             -MAX_DEPTH_Z..=MAX_DEPTH_Z,
@@ -2532,7 +2819,7 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
                 m.insert("zMin".into(), json!(lo));
                 m.insert("zMax".into(), json!(hi));
                 out.set_particles_live_preview = Some(None);
-                out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+                out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
             }
         }
     });
@@ -2548,24 +2835,18 @@ fn draw_particles_depth_and_seed_section(ui: &mut egui::Ui, t: &Tokens, snap: &M
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.label(RichText::new(tl!("Seed")).size(10.5).color(t.text_dim));
-        let sd = drag_u64_control(ui, egui::Id::unique(("mp-pt-seed", snap.cam_id)), pt.seed, 1.0, 0..=999_999);
-        apply_particles_u64_drag_result(
-            snap,
-            &sd,
-            out,
-            |p, v| p.seed = v,
-            |v| {
-                let mut m = serde_json::Map::new();
-                m.insert("seed".into(), json!(v));
-                cam_payload(snap, m)
-            },
-        );
+        let sd = drag_u64_control(ui, egui::Id::unique(("mp-pt-seed", snap.cam_id, snap.active_particle_layer)), pt.seed, 1.0, 0..=999_999);
+        apply_particles_u64_drag_result(snap, &sd, out, |p, v| p.seed = v, |v| {
+            let mut m = serde_json::Map::new();
+            m.insert("seed".into(), json!(v));
+            particles_layer_payload(snap, m)
+        });
         if crate::icons::button_with_icon_size(ui, "sparkles", 18.0, 11.0, false, tl!("Randomize Seed")).clicked() {
             let next = next_particle_seed(pt.seed);
             let mut m = serde_json::Map::new();
             m.insert("seed".into(), json!(next));
             out.set_particles_live_preview = Some(None);
-            out.commands.push(("animation.camera.setParticles", cam_payload(snap, m)));
+            out.commands.push(("animation.camera.setParticles", particles_layer_payload(snap, m)));
         }
     });
 }
@@ -2599,6 +2880,9 @@ fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collec
     if let Some(v) = collect.set_dist_maintain_size {
         ui_state.dist_maintain_size = v;
     }
+    if let Some(idx) = collect.set_active_particle_layer {
+        ui_state.active_particle_layer = idx.min(MAX_PARTICLE_LAYERS - 1);
+    }
     if let Some(drag) = collect.set_overhead_drag_layer {
         ui_state.overhead_drag_layer = drag;
     }
@@ -2623,6 +2907,13 @@ fn apply_multiplane_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collec
     if let Some(pt_prev) = collect.set_particles_live_preview {
         app.ui.timeline.particles_live_preview = pt_prev;
         ctx.request_repaint();
+    }
+    if let Some(fx_prev) = collect.set_camera_fx_preview {
+        app.ui.timeline.camera_fx_live_preview = fx_prev;
+        ctx.request_repaint();
+    }
+    if let Some((cid, ch)) = collect.open_camera_fx_graph {
+        crate::panels::timeline_ui::focus_camera_fx_graph(app, ctx, cid, ch);
     }
     let has_motion_cmd = collect.commands.iter().any(|(cmd, _)| cmd.starts_with("animation.motion."));
     if has_motion_cmd && collect.set_motion_live_preview.is_none() {
@@ -2758,6 +3049,7 @@ mod tests {
             dist_end_z: 1200.0,
             dist_selected_only: true,
             dist_maintain_size: false,
+            active_particle_layer: 0,
             overhead_drag_layer: Some((9, 0.0, 150.0)),
             overhead_drag_cam: Some((0.0, 300.0)),
             highlighted_layer_id: Some(9),
@@ -2781,13 +3073,19 @@ mod tests {
             cam_name: "Camera 1".to_owned(),
             has_camera: true,
             camera_enabled: true,
+            cam_locked: false,
             frame: 12,
             doc_size: photocraft_geom::Size { width: 1920, height: 1080 },
             auto_key,
             layer_auto_key: auto_key,
             multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            effective_haze: photocraft_doc::CameraHaze::default(),
+            active_particle_layer: 0,
             particles: CameraParticles::default(),
             effective_particles: CameraParticles::default(),
+            particle_layers: vec![CameraParticles::default()],
+            eval_particle_layers: vec![CameraParticles::default()],
+            fx_tracks: std::collections::BTreeMap::new(),
             depth_pose: CameraDepthPose { cam_z: 100.0, focus_z: 200.0 },
             has_depth_keys,
             has_depth_key_at_frame,
@@ -3343,12 +3641,87 @@ mod tests {
         assert!(z_min_b <= z_max_b);
         assert!((z_min_b - (-450.0)).abs() < 1e-3 && (z_max_b - (-450.0)).abs() < 1e-3);
 
-        // compute_overhead_range expands to include active effective_particles z_min..z_max.
+        // compute_overhead_range expands to include active eval_particle_layers z_min..z_max.
         snap.effective_particles.enabled = true;
         snap.effective_particles.z_min = -1800.0;
         snap.effective_particles.z_max = 2400.0;
+        snap.eval_particle_layers = vec![snap.effective_particles];
         let range = compute_overhead_range(&snap, &MultiplaneUiState::default());
         assert!(range.min_z <= -1800.0, "expected min_z <= -1800, got {}", range.min_z);
         assert!(range.max_z >= 2400.0, "expected max_z >= 2400, got {}", range.max_z);
+    }
+
+    #[test]
+    fn multi_layer_particles_ui_diamonds_and_overhead_bands_at_220px() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 320, "height": 180 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("animation.camera.add", json!({})).expect("camera");
+        app.run("animation.camera.setMultiplane", json!({ "enabled": true, "haze": { "enabled": true, "density": 0.4 } })).expect("mp");
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(220.0, 760.0))
+            .with_step_dt(0.016)
+            .build_ui_state(
+                |ui, app: &mut PhotocraftApp| {
+                    if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                        return;
+                    }
+                    multiplane_tab_body(app, ui, 3);
+                },
+                app,
+            );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+
+        h.get_by_label("Add Particle Layer").click();
+        h.run_steps(2);
+        assert_eq!(
+            camera_overlay::active_camera_for_edit(&h.state().session.active().expect("doc").doc).expect("cam").particle_layer_count(),
+            2
+        );
+
+        h.get_by_label("Blizzard Storm").click();
+        h.run_steps(2);
+        assert_eq!(
+            camera_overlay::active_camera_for_edit(&h.state().session.active().expect("doc").doc).expect("cam").particle_layer_count(),
+            3
+        );
+
+        h.get_by_label("Key P1 Wind").click();
+        h.run_steps(2);
+        {
+            let cam = camera_overlay::active_camera_for_edit(&h.state().session.active().expect("doc").doc).expect("cam");
+            assert!(cam.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).is_some());
+        }
+
+        // Verify Haze tab diamond keys Haze Density and Overhead Map range expands across all 3 layers.
+        let mut app_haze = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app_haze.run("file.new", json!({ "width": 320, "height": 180 })).expect("new doc");
+        app_haze.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app_haze.run("animation.camera.add", json!({})).expect("camera");
+        app_haze.run("animation.camera.setMultiplane", json!({ "enabled": true, "haze": { "enabled": true, "density": 0.4 } })).expect("mp");
+        app_haze.run("animation.camera.setParticles", json!({ "preset": "blizzardStorm" })).expect("blizzard storm");
+        let mut h2 = egui_kittest::Harness::builder()
+            .with_size(vec2(220.0, 560.0))
+            .with_step_dt(0.016)
+            .build_ui_state(
+                |ui, app: &mut PhotocraftApp| {
+                    if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                        return;
+                    }
+                    multiplane_tab_body(app, ui, 1);
+                },
+                app_haze,
+            );
+        PhotocraftApp::setup_context(&h2.ctx, crate::theme::ThemeKind::ALL[0]);
+        h2.run_steps(3);
+        h2.get_by_label("Key Haze Density").click();
+        h2.run_steps(2);
+        let snap = build_snapshot(h2.state()).expect("snap");
+        assert!(snap.fx_tracks.contains_key(&CameraFxChannelId::HazeDensity));
+        let range = compute_overhead_range(&snap, &h2.state().ui.timeline.multiplane_ui);
+        assert!(range.min_z <= -550.0 && range.max_z >= 1200.0, "range={range:?}");
     }
 }

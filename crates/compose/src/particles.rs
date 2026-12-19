@@ -6,10 +6,16 @@
 //! atmospheric haze tint, and near-clip fade/culling as Multiplane layers, and sort back-to-front
 //! by stage `z` for strict Z-interleaving between depth planes.
 
-use photocraft_doc::{CameraDepthPose, CameraPose, CameraTrack, LayerDepthProjection, ParticleKind};
+use photocraft_doc::{
+    CameraDepthPose, CameraFxChannelId, CameraHaze, CameraParticles, CameraPose, CameraTrack, LayerDepthProjection, ParticleKind,
+    ParticleLayerSlot,
+};
 use photocraft_geom::Size;
 
 use crate::Buffer;
+
+/// Global upper bound on total evaluated particles across all `L1..=L4` layers on one frame.
+pub const MAX_TOTAL_EVALUATED_PARTICLES: usize = 24_000;
 
 /// One screen-space projected particle ready for Z-interleaved rasterization.
 #[derive(Clone, Copy, Debug)]
@@ -258,63 +264,73 @@ fn particle_cull_bound(kind: ParticleKind, radius_px: f32, dof_blur_px: f32, vx:
     }
 }
 
-/// Evaluates active camera particles analytically at `(frame, fps)` and returns them sorted
-/// back-to-front by descending stage `z` (matching `multiplane.rs`).
-pub fn evaluate_particles_for_camera(
-    doc_size: Size,
-    out_size: Size,
+fn integrate_velocity_displacement(
     track: &CameraTrack,
-    shutter: &[(CameraPose, CameraDepthPose)],
+    ch: CameraFxChannelId,
     frame: usize,
-    fps: f32,
-    multiplane_active: bool,
-) -> Vec<ProjectedParticle> {
-    if !track.enabled || !track.particles.is_active() || out_size.is_empty() || doc_size.is_empty() {
-        return Vec::new();
-    }
-    let mut p = track.particles;
-    p.sanitize();
-    if !p.is_active() {
-        return Vec::new();
-    }
-
-    let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
-    let t_sec = (frame as f64) / safe_fps;
-    let (base_pose, depth_pose) = shutter
-        .get(shutter.len() / 2)
-        .copied()
-        .unwrap_or((CameraPose::default(), CameraDepthPose::default()));
-
-    let doc_w = doc_size.width.max(1) as f32;
-    let doc_h = doc_size.height.max(1) as f32;
-    let out_w = out_size.width as f32;
-    let out_h = out_size.height as f32;
-    let res_scale = (out_w / doc_w).min(out_h / doc_h).clamp(0.05, 4.0);
-
-    let dw_f64 = f64::from(doc_size.width.max(1));
-    let dh_f64 = f64::from(doc_size.height.max(1));
-    let ow_f64 = f64::from(out_size.width.max(1));
-    let oh_f64 = f64::from(out_size.height.max(1));
-    let doc_cx = dw_f64 * 0.5;
-    let doc_cy = dh_f64 * 0.5;
-    let out_cx = ow_f64 * 0.5;
-    let out_cy = oh_f64 * 0.5;
-    let base_iso = 1.0 / (dw_f64 / ow_f64).min(dh_f64 / oh_f64);
-    let rot_deg = if base_pose.rotation.is_finite() {
-        base_pose
-            .rotation
-            .clamp(-photocraft_doc::camera::MAX_CAMERA_ROTATION, photocraft_doc::camera::MAX_CAMERA_ROTATION)
-    } else {
-        0.0
+    safe_fps: f64,
+    fallback_v: f32,
+) -> f32 {
+    let Some(scalar_track) = track.fx_track(ch) else {
+        return fallback_v * ((frame as f64) / safe_fps) as f32;
     };
-    let (sin_r, cos_r) = f64::from(rot_deg).to_radians().sin_cos();
+    let last_key_frame = scalar_track.keys.last().map_or(0usize, |k| k.frame as usize);
+    let step_limit = frame.min(last_key_frame).min(100_000);
+    let (_, lo, hi) = ch.bounds();
+    let mut disp = 0.0_f64;
+    if step_limit > 0 {
+        let mut prev_v = f64::from(scalar_track.eval_at_f64(0.0, fallback_v, lo, hi));
+        for k in 0..step_limit {
+            let next_v = f64::from(scalar_track.eval_at_f64((k + 1) as f64, fallback_v, lo, hi));
+            disp += 0.5 * (prev_v + next_v) / safe_fps;
+            prev_v = next_v;
+        }
+    }
+    if frame > step_limit {
+        let tail_v = f64::from(scalar_track.eval_at_f64(step_limit as f64, fallback_v, lo, hi));
+        disp += tail_v * ((frame - step_limit) as f64 / safe_fps);
+    }
+    disp as f32
+}
 
-    let margin = 0.45 * doc_w.max(doc_h);
-    let span_x = (doc_w + 2.0 * margin).max(1.0);
-    let span_y = (doc_h + 2.0 * margin).max(1.0);
+struct ParticleLayerEvalCtx<'a> {
+    track: &'a CameraTrack,
+    p: CameraParticles,
+    haze: CameraHaze,
+    base_pose: CameraPose,
+    depth_pose: CameraDepthPose,
+    frame: usize,
+    safe_fps: f64,
+    t_sec: f64,
+    doc_w: f32,
+    doc_h: f32,
+    out_w: f32,
+    out_h: f32,
+    res_scale: f32,
+    doc_cx: f64,
+    doc_cy: f64,
+    out_cx: f64,
+    out_cy: f64,
+    base_iso: f64,
+    sin_r: f64,
+    cos_r: f64,
+    ref_d: f32,
+    multiplane_active: bool,
+    disp_x: f32,
+    disp_y: f32,
+    max_emit: usize,
+}
+
+fn eval_single_particle_layer(ctx: &ParticleLayerEvalCtx<'_>, out: &mut Vec<ProjectedParticle>) {
+    let p = &ctx.p;
+    let emit_count = usize::from(p.count).min(ctx.max_emit);
+    if emit_count == 0 {
+        return;
+    }
+    let margin = 0.45 * ctx.doc_w.max(ctx.doc_h);
+    let span_x = (ctx.doc_w + 2.0 * margin).max(1.0);
+    let span_y = (ctx.doc_h + 2.0 * margin).max(1.0);
     let z_span = p.z_max - p.z_min;
-    let ref_d = track.multiplane.reference_distance(doc_w);
-
     let turb_freq: f64 = match p.kind {
         ParticleKind::Rain => 0.4,
         ParticleKind::Snow => 1.1,
@@ -323,11 +339,10 @@ pub fn evaluate_particles_for_camera(
         ParticleKind::Embers => 2.2,
         ParticleKind::WindMist => 0.85,
     };
-    let doc_max = doc_w.max(doc_h);
+    let doc_max = ctx.doc_w.max(ctx.doc_h);
+    let _ = ctx.frame;
 
-    let mut out = Vec::with_capacity(usize::from(p.count));
-
-    for i in 0..u32::from(p.count) {
+    for i in 0..emit_count as u32 {
         let u_x = particle_unit_f32(p.seed, i, 1);
         let u_y = particle_unit_f32(p.seed, i, 2);
         let u_z = particle_unit_f32(p.seed, i, 3);
@@ -339,15 +354,15 @@ pub fn evaluate_particles_for_camera(
         let u_alpha = particle_unit_f32(p.seed, i, 9);
 
         let z = p.z_min + z_span * u_z;
-        let proj = if multiplane_active {
-            let pr = track.multiplane.project_layer(doc_w, z, false, depth_pose);
+        let proj = if ctx.multiplane_active {
+            let pr = ctx.track.multiplane.project_layer_with_haze(ctx.doc_w, z, false, ctx.depth_pose, ctx.haze);
             if !pr.visible || pr.near_alpha <= 1e-5 {
                 continue;
             }
             pr
         } else {
-            let opt_d = (ref_d + z).max(ref_d * 0.2);
-            let scale = (ref_d / opt_d).clamp(0.25, 3.0);
+            let opt_d = (ctx.ref_d + z).max(ctx.ref_d * 0.2);
+            let scale = (ctx.ref_d / opt_d).clamp(0.25, 3.0);
             LayerDepthProjection {
                 optical_distance: opt_d,
                 scale,
@@ -359,15 +374,15 @@ pub fn evaluate_particles_for_camera(
             }
         };
 
-        let eff_zoom_raw = (base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
+        let eff_zoom_raw = (ctx.base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
         let eff_zoom = if eff_zoom_raw.is_finite() {
             f64::from(eff_zoom_raw.clamp(photocraft_doc::camera::MIN_CAMERA_ZOOM, photocraft_doc::camera::MAX_CAMERA_ZOOM))
         } else {
             1.0
         };
         let pan_ratio = proj.parallax_factor / proj.scale.max(1e-4);
-        let pan_x_raw = base_pose.x * pan_ratio;
-        let pan_y_raw = base_pose.y * pan_ratio;
+        let pan_x_raw = ctx.base_pose.x * pan_ratio;
+        let pan_y_raw = ctx.base_pose.y * pan_ratio;
         let pan_x = if pan_x_raw.is_finite() {
             f64::from(pan_x_raw.clamp(-photocraft_doc::camera::MAX_CAMERA_OFFSET, photocraft_doc::camera::MAX_CAMERA_OFFSET))
         } else {
@@ -378,7 +393,7 @@ pub fn evaluate_particles_for_camera(
         } else {
             0.0
         };
-        let scale_vp = eff_zoom * base_iso;
+        let scale_vp = eff_zoom * ctx.base_iso;
         if !scale_vp.is_finite() || scale_vp <= 0.0 {
             continue;
         }
@@ -387,26 +402,26 @@ pub fn evaluate_particles_for_camera(
         let depth_speed = if p.kind == ParticleKind::Rain { 1.28 - 0.56 * z_norm } else { 1.0 };
         let speed_mul = (0.75 + 0.50 * u_speed) * depth_speed;
         let phase = f64::from(u_phase) * std::f64::consts::TAU;
-        let angle_x = t_sec * turb_freq + phase;
-        let angle_y = t_sec * (turb_freq * 0.83) + phase * 1.37;
+        let angle_x = ctx.t_sec * turb_freq + phase;
+        let angle_y = ctx.t_sec * (turb_freq * 0.83) + phase * 1.37;
         let sway_x = angle_x.sin() as f32 * p.turbulence_px;
         let sway_y = angle_y.cos() as f32 * (p.turbulence_px * 0.35);
 
         let (gust_dx, gust_dy, gust_vx, gust_vy) =
-            eval_wind_gust(p.seed, t_sec, z - p.z_min, p.wind_px_s, p.speed_px_s, p.gust_strength);
-        let base_raw_x = u_x * span_x + (p.wind_px_s * speed_mul) * (t_sec as f32) + gust_dx * speed_mul + sway_x;
-        let base_raw_y = u_y * span_y + (p.speed_px_s * speed_mul) * (t_sec as f32) + gust_dy * speed_mul + sway_y;
+            eval_wind_gust(p.seed, ctx.t_sec, z - p.z_min, p.wind_px_s, p.speed_px_s, p.gust_strength);
+        let base_raw_x = u_x * span_x + ctx.disp_x * speed_mul + gust_dx * speed_mul + sway_x;
+        let base_raw_y = u_y * span_y + ctx.disp_y * speed_mul + gust_dy * speed_mul + sway_y;
         let bx = base_raw_x.rem_euclid(span_x) - margin;
         let by = base_raw_y.rem_euclid(span_y) - margin;
 
-        let (swirl_dx, swirl_dy, swirl_vx, swirl_vy) = eval_swirl_flow(&p, [bx, by], z, t_sec, doc_max);
+        let (swirl_dx, swirl_dy, swirl_vx, swirl_vy) = eval_swirl_flow(p, [bx, by], z, ctx.t_sec, doc_max);
         let wx = (bx + swirl_dx + margin).rem_euclid(span_x) - margin;
         let wy = (by + swirl_dy + margin).rem_euclid(span_y) - margin;
 
-        let dx = f64::from(wx) - (doc_cx + pan_x);
-        let dy = f64::from(wy) - (doc_cy + pan_y);
-        let sx = (out_cx + (dx * cos_r + dy * sin_r) * scale_vp) as f32;
-        let sy = (out_cy + (-dx * sin_r + dy * cos_r) * scale_vp) as f32;
+        let dx = f64::from(wx) - (ctx.doc_cx + pan_x);
+        let dy = f64::from(wy) - (ctx.doc_cy + pan_y);
+        let sx = (ctx.out_cx + (dx * ctx.cos_r + dy * ctx.sin_r) * scale_vp) as f32;
+        let sy = (ctx.out_cy + (-dx * ctx.sin_r + dy * ctx.cos_r) * scale_vp) as f32;
         if !sx.is_finite() || !sy.is_finite() {
             continue;
         }
@@ -419,8 +434,8 @@ pub fn evaluate_particles_for_camera(
                 - (angle_y.sin() * turb_freq * 0.83) as f32 * (p.turbulence_px * 0.35)
                 + swirl_vy,
         );
-        let vx = ((vx_doc * cos_r + vy_doc * sin_r) * scale_vp) as f32;
-        let vy = ((-vx_doc * sin_r + vy_doc * cos_r) * scale_vp) as f32;
+        let vx = ((vx_doc * ctx.cos_r + vy_doc * ctx.sin_r) * scale_vp) as f32;
+        let vy = ((-vx_doc * ctx.sin_r + vy_doc * ctx.cos_r) * scale_vp) as f32;
         if !vx.is_finite() || !vy.is_finite() {
             continue;
         }
@@ -430,19 +445,19 @@ pub fn evaluate_particles_for_camera(
             clamp01(p.color_rgb[1] + (p.secondary_color_rgb[1] - p.color_rgb[1]) * u_col),
             clamp01(p.color_rgb[2] + (p.secondary_color_rgb[2] - p.color_rgb[2]) * u_col),
         ];
-        if multiplane_active && proj.haze_factor > 1e-6 {
+        if ctx.multiplane_active && proj.haze_factor > 1e-6 {
             let hf = clamp01(proj.haze_factor);
             let inv_hf = 1.0 - hf;
-            let hr = track.multiplane.haze.color_rgb;
+            let hr = ctx.haze.color_rgb;
             rgb[0] = clamp01(rgb[0] * inv_hf + clamp01(hr[0]) * hf);
             rgb[1] = clamp01(rgb[1] * inv_hf + clamp01(hr[1]) * hf);
             rgb[2] = clamp01(rgb[2] * inv_hf + clamp01(hr[2]) * hf);
         }
 
         let kind_mod = match p.kind {
-            ParticleKind::Dust | ParticleKind::Embers => clamp01(0.65 + 0.35 * (t_sec * 3.0 + phase).sin() as f32),
-            ParticleKind::Rain => eval_rain_sheet_mod(&p, [wx, wy], z, z_norm, t_sec, doc_max),
-            ParticleKind::WindMist => clamp01(0.35 + 0.65 * smoothstep01(0.5 + 0.5 * (t_sec * 0.9 + phase).sin() as f32)),
+            ParticleKind::Dust | ParticleKind::Embers => clamp01(0.65 + 0.35 * (ctx.t_sec * 3.0 + phase).sin() as f32),
+            ParticleKind::Rain => eval_rain_sheet_mod(p, [wx, wy], z, z_norm, ctx.t_sec, doc_max),
+            ParticleKind::WindMist => clamp01(0.35 + 0.65 * smoothstep01(0.5 + 0.5 * (ctx.t_sec * 0.9 + phase).sin() as f32)),
             ParticleKind::Snow | ParticleKind::Sakura => 1.0,
         };
         let var_alpha = 0.75 + 0.25 * u_alpha;
@@ -451,18 +466,19 @@ pub fn evaluate_particles_for_camera(
             continue;
         }
 
-        let radius_px = (p.size_px * (0.65 + 0.70 * u_size) * 0.5 * proj.scale * base_pose.zoom * res_scale).clamp(0.4, 256.0);
-        let far_rain_mist = if p.kind == ParticleKind::Rain { z_norm * 0.85 * res_scale } else { 0.0 };
-        let dof_blur_px = (proj.blur_radius_px * res_scale + far_rain_mist).clamp(0.0, 120.0);
+        let radius_px = (p.size_px * (0.65 + 0.70 * u_size) * 0.5 * proj.scale * ctx.base_pose.zoom * ctx.res_scale).clamp(0.4, 256.0);
+        let far_rain_mist = if p.kind == ParticleKind::Rain { z_norm * 0.85 * ctx.res_scale } else { 0.0 };
+        let dof_blur_px = (proj.blur_radius_px * ctx.res_scale + far_rain_mist).clamp(0.0, 120.0);
         let bound = particle_cull_bound(p.kind, radius_px, dof_blur_px, vx, vy);
-        if sx + bound < 0.0 || sx - bound > out_w || sy + bound < 0.0 || sy - bound > out_h {
+        if sx + bound < 0.0 || sx - bound > ctx.out_w || sy + bound < 0.0 || sy - bound > ctx.out_h {
             continue;
         }
 
         let spin_rate = (u_spin - 0.5) * 4.5;
-        let rot_rad = (phase as f32) + (t_sec as f32) * spin_rate - base_pose.rotation.to_radians();
-        let tumble = ((t_sec * (1.8 + f64::from(u_spin) * 1.6) + phase * 1.13).sin() as f32) * 0.5 + 0.5;
+        let rot_rad = (phase as f32) + (ctx.t_sec as f32) * spin_rate - ctx.base_pose.rotation.to_radians();
+        let tumble = ((ctx.t_sec * (1.8 + f64::from(u_spin) * 1.6) + phase * 1.13).sin() as f32) * 0.5 + 0.5;
         let aspect_y = (0.28 + (0.85 - 0.28) * tumble).clamp(0.28, 0.85);
+        let _ = ctx.safe_fps;
 
         out.push(ProjectedParticle {
             z,
@@ -479,6 +495,95 @@ pub fn evaluate_particles_for_camera(
             kind: p.kind,
             additive: p.additive,
         });
+    }
+}
+
+/// Evaluates all active camera particle layers (`L1..=L4`) analytically at `(frame, fps)` and
+/// returns them sorted back-to-front by descending stage `z` (matching `multiplane.rs`).
+pub fn evaluate_particles_for_camera(
+    doc_size: Size,
+    out_size: Size,
+    track: &CameraTrack,
+    shutter: &[(CameraPose, CameraDepthPose)],
+    frame: usize,
+    fps: f32,
+    multiplane_active: bool,
+) -> Vec<ProjectedParticle> {
+    if !track.enabled || !track.has_active_particles_at(frame) || out_size.is_empty() || doc_size.is_empty() {
+        return Vec::new();
+    }
+
+    let safe_fps = if fps.is_finite() && fps > 0.0 { f64::from(fps) } else { 24.0 };
+    let t_sec = (frame as f64) / safe_fps;
+    let haze = track.eval_haze_at(frame);
+    let (base_pose, depth_pose) = shutter
+        .get(shutter.len() / 2)
+        .copied()
+        .unwrap_or((CameraPose::default(), CameraDepthPose::default()));
+
+    let doc_w = doc_size.width.max(1) as f32;
+    let doc_h = doc_size.height.max(1) as f32;
+    let out_w = out_size.width as f32;
+    let out_h = out_size.height as f32;
+    let res_scale = (out_w / doc_w).min(out_h / doc_h).clamp(0.05, 4.0);
+
+    let dw_f64 = f64::from(doc_size.width.max(1));
+    let dh_f64 = f64::from(doc_size.height.max(1));
+    let ow_f64 = f64::from(out_size.width.max(1));
+    let oh_f64 = f64::from(out_size.height.max(1));
+    let base_iso = 1.0 / (dw_f64 / ow_f64).min(dh_f64 / oh_f64);
+    let rot_deg = if base_pose.rotation.is_finite() {
+        base_pose
+            .rotation
+            .clamp(-photocraft_doc::camera::MAX_CAMERA_ROTATION, photocraft_doc::camera::MAX_CAMERA_ROTATION)
+    } else {
+        0.0
+    };
+    let (sin_r, cos_r) = f64::from(rot_deg).to_radians().sin_cos();
+    let ref_d = track.multiplane.reference_distance(doc_w);
+
+    let mut out = Vec::new();
+    for layer_idx in 0..track.particle_layer_count() {
+        let remaining = MAX_TOTAL_EVALUATED_PARTICLES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let (Some(slot), Some(p)) = (ParticleLayerSlot::from_index(layer_idx), track.eval_particle_layer_at(layer_idx, frame)) else {
+            continue;
+        };
+        if !p.is_active() {
+            continue;
+        }
+        let disp_x = integrate_velocity_displacement(track, CameraFxChannelId::ParticleWind(slot), frame, safe_fps, p.wind_px_s);
+        let disp_y = integrate_velocity_displacement(track, CameraFxChannelId::ParticleSpeed(slot), frame, safe_fps, p.speed_px_s);
+        let ctx = ParticleLayerEvalCtx {
+            track,
+            p,
+            haze,
+            base_pose,
+            depth_pose,
+            frame,
+            safe_fps,
+            t_sec,
+            doc_w,
+            doc_h,
+            out_w,
+            out_h,
+            res_scale,
+            doc_cx: dw_f64 * 0.5,
+            doc_cy: dh_f64 * 0.5,
+            out_cx: ow_f64 * 0.5,
+            out_cy: oh_f64 * 0.5,
+            base_iso,
+            sin_r,
+            cos_r,
+            ref_d,
+            multiplane_active,
+            disp_x,
+            disp_y,
+            max_emit: remaining,
+        };
+        eval_single_particle_layer(&ctx, &mut out);
     }
 
     out.sort_by(|a, b| b.z.total_cmp(&a.z));
@@ -1206,5 +1311,118 @@ mod tests {
         let shutter = [(CameraPose::default(), CameraDepthPose::default())];
         assert_blizzard_determinism(size, &shutter);
         assert_wind_mist_and_tapered_rain(size, &shutter);
+    }
+
+    #[test]
+    fn multi_layer_z_interleaving_and_keyframed_wind_integral_never_reverses() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{CameraMultiplane, Document, Layer, LayerContent, ScalarKey};
+        use photocraft_raster::Surface;
+
+        let size = Size::new(128, 128);
+        let mut doc = Document::new("multi-pt", size, ColorMode::Rgb, SampleType::U8);
+        let mut wall_s = Surface::new(PixelFormat::RGBA8);
+        wall_s.fill_rect(Rect::from_xywh(0, 0, 128, 128), &[0.0, 0.0, 0.0, 1.0]);
+        let mut wall = Layer::new("Wall", LayerContent::Raster(wall_s));
+        wall.z_depth = 0.0;
+        doc.layers.push(wall);
+
+        let mut cam = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            particles: CameraParticles {
+                enabled: true,
+                kind: ParticleKind::Snow,
+                count: 600,
+                size_px: 8.0,
+                opacity: 1.0,
+                speed_px_s: 0.0,
+                wind_px_s: 0.0,
+                turbulence_px: 0.0,
+                z_min: 200.0,
+                z_max: 400.0,
+                color_rgb: [1.0, 0.0, 0.0],
+                secondary_color_rgb: [1.0, 0.0, 0.0],
+                additive: false,
+                seed: 1,
+                ..CameraParticles::default()
+            },
+            extra_particle_layers: vec![
+                CameraParticles {
+                    enabled: true,
+                    kind: ParticleKind::Snow,
+                    count: 600,
+                    size_px: 8.0,
+                    opacity: 1.0,
+                    speed_px_s: 0.0,
+                    wind_px_s: 0.0,
+                    turbulence_px: 0.0,
+                    z_min: -300.0,
+                    z_max: -100.0,
+                    color_rgb: [0.0, 1.0, 0.0],
+                    secondary_color_rgb: [0.0, 1.0, 0.0],
+                    additive: false,
+                    seed: 2,
+                    ..CameraParticles::default()
+                },
+                CameraParticles {
+                    enabled: true,
+                    kind: ParticleKind::Snow,
+                    count: 400,
+                    size_px: 10.0,
+                    opacity: 0.9,
+                    speed_px_s: 0.0,
+                    wind_px_s: 0.0,
+                    turbulence_px: 0.0,
+                    z_min: -450.0,
+                    z_max: -320.0,
+                    color_rgb: [0.0, 0.0, 1.0],
+                    secondary_color_rgb: [0.0, 0.0, 1.0],
+                    additive: true,
+                    seed: 3,
+                    ..CameraParticles::default()
+                },
+            ],
+            ..CameraTrack::default()
+        };
+        let rendered = crate::multiplane::render_multiplane_frame_with_quality(
+            &doc,
+            &cam,
+            0,
+            24.0,
+            size.width,
+            size.height,
+            crate::camera::CameraResampleQuality::Bilinear,
+        );
+        let red_vis = rendered.px.iter().filter(|px| px[0] > 0.2).count();
+        let green_vis = rendered.px.iter().filter(|px| px[1] > 0.2).count();
+        let blue_vis = rendered.px.iter().filter(|px| px[2] > 0.2).count();
+        assert_eq!(red_vis, 0, "BG red layer behind opaque Z=0 wall must be occluded");
+        assert!(green_vis > 20 && blue_vis > 20, "FG green & blue layers must render in front of Z=0 wall: g={green_vis} b={blue_vis}");
+
+        // Decelerating keyframed wind (-1200 -> -200) must advance monotonically in -X (never reverse).
+        cam.particles.z_min = 0.0;
+        cam.particles.z_max = 0.0;
+        cam.particles.count = 1;
+        cam.extra_particle_layers.clear();
+        cam.multiplane.enabled = false;
+        cam.set_fx_key(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1), ScalarKey { frame: 0, value: -1_200.0, ..ScalarKey::default() });
+        cam.set_fx_key(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1), ScalarKey { frame: 20, value: -200.0, ..ScalarKey::default() });
+
+        let shutter = [(CameraPose::default(), CameraDepthPose::default())];
+        let mut prev_x: Option<f32> = None;
+        for f in 0..=10 {
+            let pts = evaluate_particles_for_camera(Size::new(2000, 2000), Size::new(2000, 2000), &cam, &shutter, f, 24.0, false);
+            assert_eq!(pts.len(), 1);
+            if let Some(px) = prev_x {
+                assert!(pts[0].sx() < px, "frame {f}: particle must move left under decelerating negative wind ({} < {px})", pts[0].sx());
+            }
+            prev_x = Some(pts[0].sx());
+        }
+        // Forward/backward scrub parity.
+        let fwd = evaluate_particles_for_camera(Size::new(2000, 2000), Size::new(2000, 2000), &cam, &shutter, 6, 24.0, false);
+        let _ = evaluate_particles_for_camera(Size::new(2000, 2000), Size::new(2000, 2000), &cam, &shutter, 18, 24.0, false);
+        let bwd = evaluate_particles_for_camera(Size::new(2000, 2000), Size::new(2000, 2000), &cam, &shutter, 6, 24.0, false);
+        assert_eq!(fwd[0].sx().to_bits(), bwd[0].sx().to_bits());
+        assert_eq!(fwd[0].sy().to_bits(), bwd[0].sy().to_bits());
     }
 }

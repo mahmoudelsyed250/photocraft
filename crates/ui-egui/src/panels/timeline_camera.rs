@@ -85,6 +85,8 @@ pub(crate) struct CameraMenuResult {
     pub set_layer_auto_key: Option<bool>,
     pub set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
     pub set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
+    pub set_camera_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraFxLivePreview>>,
+    pub open_camera_fx_graph: Option<(u64, photocraft_doc::CameraFxChannelId)>,
 }
 
 pub(crate) struct CameraDropdownState<'a> {
@@ -105,6 +107,7 @@ pub(crate) struct CameraDropdownState<'a> {
     pub pip_monitor: bool,
     pub stretch_factor: f32,
     pub post_fx_live_preview: Option<&'a crate::canvas::camera_overlay::CameraPostFxLivePreview>,
+    pub camera_fx_live_preview: Option<&'a crate::canvas::camera_overlay::CameraFxLivePreview>,
 }
 
 fn layer_content_bounds_rec(layer: &Layer, depth: usize) -> Option<photocraft_geom::Rect> {
@@ -1413,24 +1416,6 @@ fn camera_guides_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res:
     }
 }
 
-fn paint_handheld_x_amp_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
-    ui.label(RichText::new("X Amp").small().color(t.text_dim));
-    let id = egui::Id::unique(("cam-hh-x-amp", scope_id, cam_id));
-    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
-        ui.add(egui::DragValue::new(v).speed(0.5).range(0.0..=2_000.0).suffix(" px"))
-    })
-    .1
-}
-
-fn paint_handheld_y_amp_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
-    ui.label(RichText::new("Y Amp").small().color(t.text_dim));
-    let id = egui::Id::unique(("cam-hh-y-amp", scope_id, cam_id));
-    drag_value_step(ui, id, stored, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
-        ui.add(egui::DragValue::new(v).speed(0.5).range(0.0..=2_000.0).suffix(" px"))
-    })
-    .1
-}
-
 fn paint_handheld_freq_field(ui: &mut egui::Ui, t: &Tokens, scope_id: egui::Id, cam_id: u64, enabled: bool, stored: f32) -> DragAction<f32> {
     ui.label(RichText::new("Freq").small().color(t.text_dim));
     let id = egui::Id::unique(("cam-hh-freq", scope_id, cam_id));
@@ -1501,23 +1486,151 @@ fn paint_handheld_link_button(ui: &mut egui::Ui, enabled: bool, link_xy: bool) -
     .clicked()
 }
 
+struct HandheldKeyableUi<'a> {
+    cam: &'a CameraTrack,
+    fx_ctx: FxUiCtx,
+    link_xy: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_handheld_keyable_axis(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    scope_id: egui::Id,
+    hk: &HandheldKeyableUi<'_>,
+    ch: photocraft_doc::CameraFxChannelId,
+    label: &str,
+    stored: f32,
+    enabled: bool,
+    res: &mut CameraMenuResult,
+) -> DragAction<f32> {
+    use crate::panels::layer_motion_panel::ChannelKeyState;
+    let cam = hk.cam;
+    let fx_ctx = hk.fx_ctx;
+    let kstate = camera_fx_key_state(cam, ch, fx_ctx.cur as u32);
+    let (bg, stroke) = crate::panels::layer_motion_panel::channel_field_style(t, kstate);
+    let cur_val = fx_ctx.override_val(cam.id.0, ch, stored);
+    let d_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
+        ui,
+        t,
+        kstate,
+        16.0,
+        enabled && !cam.locked,
+        format!("Key {}", ch.label()),
+        fx_diamond_tooltip(ch, kstate, fx_ctx.cur),
+    )
+    .clicked();
+    ui.label(RichText::new(label).small().color(t.text_dim));
+    let id = egui::Id::unique(("cam-hh-amp", scope_id, cam.id.0, ch.id()));
+    let mut w_resp: Option<egui::Response> = None;
+    let (_, action) = ui
+        .scope(|ui| {
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = bg;
+            ui.visuals_mut().widgets.inactive.bg_fill = bg;
+            ui.visuals_mut().widgets.inactive.bg_stroke = stroke;
+            drag_value_step(ui, id, cur_val, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+                let r = ui.add(egui::DragValue::new(v).speed(0.5).range(0.0..=2_000.0).suffix(" px"));
+                w_resp = Some(r.clone());
+                r
+            })
+        })
+        .inner;
+    let field_key = if ch == photocraft_doc::CameraFxChannelId::HandheldXAmp { "xAmp" } else { "yAmp" };
+    let mspec = build_fx_menu_spec(
+        cam,
+        ch,
+        fx_ctx.cur,
+        cur_val,
+        ch.bounds().0,
+        Some(("animation.camera.shake.setHandheld", json!({ "cameraId": cam.id.0, field_key: ch.bounds().0 }))),
+    );
+    let mut mact = FxChannelMenuActions::default();
+    if let Some(resp) = &w_resp {
+        paint_camera_fx_context_menu(resp, &mspec, &mut mact);
+    }
+    res.actions.extend(mact.cmds);
+    if let Some(g) = mact.open_graph {
+        res.open_camera_fx_graph = Some(g);
+    }
+    if d_clicked {
+        res.set_camera_fx_preview = Some(None);
+        if let DragAction::Committed(v) = action {
+            res.actions.push((
+                "animation.camera.fx.setKey",
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
+            ));
+            return DragAction::Idle;
+        }
+        if kstate == ChannelKeyState::Keyed {
+            res.actions.push((
+                "animation.camera.fx.deleteKey",
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id() }),
+            ));
+        } else {
+            res.actions.push((
+                "animation.camera.fx.setKey",
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": cur_val }),
+            ));
+        }
+        return DragAction::Idle;
+    }
+    if kstate == ChannelKeyState::Static {
+        return action;
+    }
+    match action {
+        DragAction::Idle => {}
+        DragAction::Drafting(v) => {
+            res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+                camera_id: cam.id.0,
+                frame: fx_ctx.cur,
+                channel: ch,
+                value: v,
+                dragging: true,
+            }));
+        }
+        DragAction::Cancelled => res.set_camera_fx_preview = Some(None),
+        DragAction::Committed(v) => {
+            if fx_ctx.auto_key || kstate == ChannelKeyState::Keyed {
+                res.set_camera_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.fx.setKey",
+                    json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
+                ));
+            } else {
+                res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+                    camera_id: cam.id.0,
+                    frame: fx_ctx.cur,
+                    channel: ch,
+                    value: v,
+                    dragging: false,
+                }));
+            }
+        }
+    }
+    DragAction::Idle
+}
+
 fn paint_handheld_fields(
     ui: &mut egui::Ui,
     t: &Tokens,
     scope_id: egui::Id,
-    cam_id: u64,
+    hk: &HandheldKeyableUi<'_>,
     hh: &photocraft_doc::HandheldShake,
-    link_xy: bool,
+    res: &mut CameraMenuResult,
 ) -> HandheldFieldActions {
+    let cam_id = hk.cam.id.0;
+    let link_xy = hk.link_xy;
+    let xch = photocraft_doc::CameraFxChannelId::HandheldXAmp;
+    let ych = photocraft_doc::CameraFxChannelId::HandheldYAmp;
     if ui.available_width() < 260.0 {
         let (x_amp, toggle_link) = ui
             .horizontal(|ui| {
-                let x = paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp);
+                let x = apply_handheld_keyable_axis(ui, t, scope_id, hk, xch, "X Amp", hh.x_amp, hh.enabled, res);
                 let link = paint_handheld_link_button(ui, hh.enabled, link_xy);
                 (x, link)
             })
             .inner;
-        let y_amp = ui.horizontal(|ui| paint_handheld_y_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.y_amp)).inner;
+        let y_amp = ui.horizontal(|ui| apply_handheld_keyable_axis(ui, t, scope_id, hk, ych, "Y Amp", hh.y_amp, hh.enabled, res)).inner;
         let freq = ui.horizontal(|ui| paint_handheld_freq_field(ui, t, scope_id, cam_id, hh.enabled, hh.freq)).inner;
         let rot = ui.horizontal(|ui| paint_handheld_rot_field(ui, t, scope_id, cam_id, hh.enabled, hh.rot_amp)).inner;
         let smooth = ui.horizontal(|ui| paint_handheld_smooth_field(ui, t, scope_id, cam_id, hh.enabled, hh.smoothing)).inner;
@@ -1525,9 +1638,9 @@ fn paint_handheld_fields(
         return HandheldFieldActions { x_amp, toggle_link, y_amp, freq, rot, smooth, seed };
     }
     ui.horizontal_wrapped(|ui| HandheldFieldActions {
-        x_amp: paint_handheld_x_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.x_amp),
+        x_amp: apply_handheld_keyable_axis(ui, t, scope_id, hk, xch, "X Amp", hh.x_amp, hh.enabled, res),
         toggle_link: paint_handheld_link_button(ui, hh.enabled, link_xy),
-        y_amp: paint_handheld_y_amp_field(ui, t, scope_id, cam_id, hh.enabled, hh.y_amp),
+        y_amp: apply_handheld_keyable_axis(ui, t, scope_id, hk, ych, "Y Amp", hh.y_amp, hh.enabled, res),
         freq: paint_handheld_freq_field(ui, t, scope_id, cam_id, hh.enabled, hh.freq),
         rot: paint_handheld_rot_field(ui, t, scope_id, cam_id, hh.enabled, hh.rot_amp),
         smooth: paint_handheld_smooth_field(ui, t, scope_id, cam_id, hh.enabled, hh.smoothing),
@@ -1606,8 +1719,8 @@ fn apply_handheld_field_commits(hh: &mut photocraft_doc::HandheldShake, act: Han
     commit
 }
 
-fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, res: &mut CameraMenuResult) {
-    let mut hh = cam.handheld;
+fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, fx_ctx: FxUiCtx, res: &mut CameraMenuResult) {
+    let mut hh = cam.eval_handheld_at_f64(fx_ctx.cur as f64);
     let link_id = egui::Id::unique(("cam-hh-link-xy", cam.id.0));
     let mut link_xy = ui.ctx().data(|d| d.get_temp::<bool>(link_id)).unwrap_or(false);
     let mut commit = ui.checkbox(&mut hh.enabled, tl!("Handheld Shake")).changed();
@@ -1624,7 +1737,8 @@ fn camera_handheld_shake_controls(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTra
         }
     });
     let scope_id = ui.scope_id();
-    let act = paint_handheld_fields(ui, t, scope_id, cam.id.0, &hh, link_xy);
+    let hk = HandheldKeyableUi { cam, fx_ctx, link_xy };
+    let act = paint_handheld_fields(ui, t, scope_id, &hk, &hh, res);
     if hh.enabled && act.toggle_link {
         link_xy = !link_xy;
         ui.ctx().data_mut(|d| d.insert_temp(link_id, link_xy));
@@ -1941,6 +2055,336 @@ struct PostFxF32Spec {
     suffix: &'static str,
 }
 
+pub(crate) fn camera_fx_key_state(
+    cam: &CameraTrack,
+    ch: photocraft_doc::CameraFxChannelId,
+    frame: u32,
+) -> crate::panels::layer_motion_panel::ChannelKeyState {
+    use crate::panels::layer_motion_panel::ChannelKeyState;
+    match cam.fx_track(ch) {
+        None => ChannelKeyState::Static,
+        Some(tr) if tr.key_at(frame).is_some() => ChannelKeyState::Keyed,
+        Some(_) => ChannelKeyState::InBetween,
+    }
+}
+
+pub(crate) struct FxChannelMenuSpec {
+    pub cam_id: u64,
+    pub ch: photocraft_doc::CameraFxChannelId,
+    pub frame: u32,
+    pub cur_value: f32,
+    pub has_track: bool,
+    pub has_key: bool,
+    pub cur_interp: Option<CameraInterp>,
+    pub prev_key: Option<u32>,
+    pub next_key: Option<u32>,
+    pub locked: bool,
+    pub reset_static: Option<(&'static str, Value)>,
+    pub default_value: f32,
+}
+
+#[derive(Default)]
+pub(crate) struct FxChannelMenuActions {
+    pub cmds: Vec<(&'static str, Value)>,
+    pub open_graph: Option<(u64, photocraft_doc::CameraFxChannelId)>,
+}
+
+pub(crate) fn build_fx_menu_spec(
+    cam: &CameraTrack,
+    ch: photocraft_doc::CameraFxChannelId,
+    frame: usize,
+    cur_value: f32,
+    default_value: f32,
+    reset_static: Option<(&'static str, Value)>,
+) -> FxChannelMenuSpec {
+    let f = frame as u32;
+    let tr = cam.fx_track(ch);
+    let key = tr.and_then(|t| t.key_at(f));
+    FxChannelMenuSpec {
+        cam_id: cam.id.0,
+        ch,
+        frame: f,
+        cur_value,
+        has_track: tr.is_some(),
+        has_key: key.is_some(),
+        cur_interp: key.map(|k| k.interp),
+        prev_key: tr.and_then(|t| t.prev_key_frame(f)),
+        next_key: tr.and_then(|t| t.next_key_frame(f)),
+        locked: cam.locked,
+        reset_static,
+        default_value,
+    }
+}
+
+pub(crate) fn paint_camera_fx_context_menu(
+    resp: &egui::Response,
+    spec: &FxChannelMenuSpec,
+    out: &mut FxChannelMenuActions,
+) {
+    resp.context_menu(|ui| {
+        ui.label(RichText::new(spec.ch.label()).small().strong());
+        ui.separator();
+        if ui.add_enabled(!spec.locked, egui::Button::new(tl!("Set Key"))).clicked() {
+            out.cmds.push((
+                "animation.camera.fx.setKey",
+                json!({ "cameraId": spec.cam_id, "frame": spec.frame, "channel": spec.ch.id(), "value": spec.cur_value }),
+            ));
+            ui.close();
+        }
+        if ui.add_enabled(!spec.locked && spec.has_key, egui::Button::new(tl!("Delete Key"))).clicked() {
+            out.cmds.push((
+                "animation.camera.fx.deleteKey",
+                json!({ "cameraId": spec.cam_id, "frame": spec.frame, "channel": spec.ch.id() }),
+            ));
+            ui.close();
+        }
+        ui.add_enabled_ui(!spec.locked && spec.has_key, |ui| {
+            ui.menu_button(tl!("Interpolation"), |ui| {
+                for (interp, key, label) in [
+                    (CameraInterp::Hold, "hold", "Hold"),
+                    (CameraInterp::Linear, "linear", "Linear"),
+                    (CameraInterp::EaseIn, "easeIn", "Ease In"),
+                    (CameraInterp::EaseOut, "easeOut", "Ease Out"),
+                    (CameraInterp::EaseInOut, "easeInOut", "Ease In-Out"),
+                ] {
+                    let selected = spec.cur_interp == Some(interp);
+                    if ui.selectable_label(selected, label).clicked() {
+                        out.cmds.push((
+                            "animation.camera.fx.setKey",
+                            json!({ "cameraId": spec.cam_id, "frame": spec.frame, "channel": spec.ch.id(), "interp": key }),
+                        ));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        ui.separator();
+        if ui.add_enabled(spec.prev_key.is_some(), egui::Button::new(tl!("Prev Key"))).clicked()
+            && let Some(pf) = spec.prev_key
+        {
+            out.cmds.push(("timeline.setFrame", json!({ "frame": pf })));
+            ui.close();
+        }
+        if ui.add_enabled(spec.next_key.is_some(), egui::Button::new(tl!("Next Key"))).clicked()
+            && let Some(nf) = spec.next_key
+        {
+            out.cmds.push(("timeline.setFrame", json!({ "frame": nf })));
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(!spec.locked && spec.has_track, egui::Button::new(tl!("Clear Channel"))).clicked() {
+            out.cmds.push((
+                "animation.camera.fx.clearChannel",
+                json!({ "cameraId": spec.cam_id, "channel": spec.ch.id() }),
+            ));
+            ui.close();
+        }
+        if ui.add_enabled(spec.has_track, egui::Button::new(tl!("Open in Graph Editor"))).clicked() {
+            out.open_graph = Some((spec.cam_id, spec.ch));
+            ui.close();
+        }
+        if ui.add_enabled(!spec.locked, egui::Button::new(tl!("Reset Value"))).clicked() {
+            if spec.has_track {
+                out.cmds.push((
+                    "animation.camera.fx.setKey",
+                    json!({ "cameraId": spec.cam_id, "frame": spec.frame, "channel": spec.ch.id(), "value": spec.default_value }),
+                ));
+            } else if let Some((cmd, payload)) = &spec.reset_static {
+                out.cmds.push((*cmd, payload.clone()));
+            }
+            ui.close();
+        }
+    });
+}
+
+fn fx_diamond_tooltip(
+    ch: photocraft_doc::CameraFxChannelId,
+    state: crate::panels::layer_motion_panel::ChannelKeyState,
+    frame: usize,
+) -> String {
+    use crate::panels::layer_motion_panel::ChannelKeyState;
+    match state {
+        ChannelKeyState::Static => format!("{} static - Click to set key at F{}", ch.label(), frame + 1),
+        ChannelKeyState::InBetween => format!("{} interpolated at F{} - Click to set key here", ch.label(), frame + 1),
+        ChannelKeyState::Keyed => format!("{} keyed at F{} - Click to delete key", ch.label(), frame + 1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_fx_diamond_and_action(
+    cam: &CameraTrack,
+    fx_ctx: FxUiCtx,
+    ch: photocraft_doc::CameraFxChannelId,
+    cur_val: f32,
+    action: DragAction<f32>,
+    diamond_clicked: bool,
+    apply_static: impl FnOnce(&mut CameraPostFx, f32),
+    static_commit: impl FnOnce(f32) -> Value,
+    res: &mut CameraMenuResult,
+) {
+    use crate::panels::layer_motion_panel::ChannelKeyState;
+    let key_state = camera_fx_key_state(cam, ch, fx_ctx.cur as u32);
+    if diamond_clicked {
+        if let DragAction::Committed(v) = action {
+            res.set_camera_fx_preview = Some(None);
+            res.set_post_fx_preview = Some(None);
+            res.actions.push((
+                "animation.camera.fx.setKey",
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
+            ));
+            return;
+        }
+        res.set_camera_fx_preview = Some(None);
+        if key_state == ChannelKeyState::Keyed {
+            res.actions.push((
+                "animation.camera.fx.deleteKey",
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id() }),
+            ));
+        } else {
+            res.actions.push((
+                "animation.camera.fx.setKey",
+                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": cur_val }),
+            ));
+        }
+        return;
+    }
+    if key_state == ChannelKeyState::Static {
+        push_post_fx_live_or_commit(cam, action, apply_static, static_commit, res);
+        return;
+    }
+    match action {
+        DragAction::Idle => {}
+        DragAction::Drafting(v) => {
+            res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+                camera_id: cam.id.0,
+                frame: fx_ctx.cur,
+                channel: ch,
+                value: v,
+                dragging: true,
+            }));
+        }
+        DragAction::Cancelled => {
+            res.set_camera_fx_preview = Some(None);
+        }
+        DragAction::Committed(v) => {
+            if fx_ctx.auto_key || key_state == ChannelKeyState::Keyed {
+                res.set_camera_fx_preview = Some(None);
+                res.actions.push((
+                    "animation.camera.fx.setKey",
+                    json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
+                ));
+            } else {
+                res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
+                    camera_id: cam.id.0,
+                    frame: fx_ctx.cur,
+                    channel: ch,
+                    value: v,
+                    dragging: false,
+                }));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FxUiCtx {
+    cur: usize,
+    auto_key: bool,
+    fx_live: Option<crate::canvas::camera_overlay::CameraFxLivePreview>,
+}
+
+impl FxUiCtx {
+    fn from_state(state: &CameraDropdownState<'_>, cur: usize) -> Self {
+        Self {
+            cur,
+            auto_key: state.camera_auto_key,
+            fx_live: state.camera_fx_live_preview.copied(),
+        }
+    }
+
+    fn override_val(self, cam_id: u64, ch: photocraft_doc::CameraFxChannelId, fallback: f32) -> f32 {
+        self.fx_live
+            .filter(|p| p.camera_id == cam_id && p.frame == self.cur && p.channel == ch)
+            .map_or(fallback, |p| p.value)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeyableFieldUi {
+    scope_id: egui::Id,
+    fx_ctx: FxUiCtx,
+    enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_fx_keyable_f32_field(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    cam: &CameraTrack,
+    fui: KeyableFieldUi,
+    ch: photocraft_doc::CameraFxChannelId,
+    spec: PostFxF32Spec,
+    static_reset: Value,
+    res: &mut CameraMenuResult,
+) -> (DragAction<f32>, bool) {
+    let fx_ctx = fui.fx_ctx;
+    let enabled = fui.enabled;
+    let scope_id = fui.scope_id;
+    let kstate = camera_fx_key_state(cam, ch, fx_ctx.cur as u32);
+    let (bg, stroke) = crate::panels::layer_motion_panel::channel_field_style(t, kstate);
+    let cur_val = fx_ctx.override_val(cam.id.0, ch, spec.stored);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let diamond_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
+            ui,
+            t,
+            kstate,
+            16.0,
+            enabled && !cam.locked,
+            format!("Key {}", ch.label()),
+            fx_diamond_tooltip(ch, kstate, fx_ctx.cur),
+        )
+        .clicked();
+        ui.label(RichText::new(spec.label).small().color(t.text_dim));
+        let id = egui::Id::unique(("cam-pfx-dv", scope_id, cam.id.0, spec.salt));
+        let mut w_resp: Option<egui::Response> = None;
+        let (_, action) = ui
+            .scope(|ui| {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = bg;
+                ui.visuals_mut().widgets.inactive.bg_fill = bg;
+                ui.visuals_mut().widgets.inactive.bg_stroke = stroke;
+                drag_value_step(ui, id, cur_val, enabled, |a, b| (a - b).abs() > 1e-4, |ui, v| {
+                    let mut dv = egui::DragValue::new(v).speed(spec.speed).range(spec.range);
+                    if !spec.suffix.is_empty() {
+                        dv = dv.suffix(spec.suffix);
+                    }
+                    let r = ui.add(dv);
+                    w_resp = Some(r.clone());
+                    r
+                })
+            })
+            .inner;
+        let mspec = build_fx_menu_spec(
+            cam,
+            ch,
+            fx_ctx.cur,
+            cur_val,
+            ch.bounds().0,
+            Some(("animation.camera.setPostFx", static_reset)),
+        );
+        let mut mact = FxChannelMenuActions::default();
+        if let Some(resp) = &w_resp {
+            paint_camera_fx_context_menu(resp, &mspec, &mut mact);
+        }
+        res.actions.extend(mact.cmds);
+        if let Some(g) = mact.open_graph {
+            res.open_camera_fx_graph = Some(g);
+        }
+        (action, diamond_clicked)
+    })
+    .inner
+}
+
 fn post_fx_f32_field(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -2023,6 +2467,7 @@ fn paint_post_fx_bloom_section(
     t: &Tokens,
     cam: &CameraTrack,
     eff_pf: CameraPostFx,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     let scope_id = ui.scope_id();
@@ -2039,15 +2484,17 @@ fn paint_post_fx_bloom_section(
                 ));
             }
             let cid = cam.id.0;
-            let a_thr = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+            let fui = KeyableFieldUi { scope_id, fx_ctx, enabled: eff_pf.bloom.enabled };
+            let ch_thr = photocraft_doc::CameraFxChannelId::BloomThreshold;
+            let (a_thr, d_thr) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_thr, PostFxF32Spec {
                 salt: "bloom-thr",
                 label: "Threshold",
-                stored: cam.post_fx.bloom.threshold,
+                stored: eff_pf.bloom.threshold,
                 speed: 0.01,
                 range: 0.0..=1.0,
                 suffix: "",
-            });
-            push_post_fx_live_or_commit(cam, a_thr, |pf, v| pf.bloom.threshold = v, |v| json!({ "cameraId": cid, "bloom": { "threshold": v } }), res);
+            }, json!({ "cameraId": cid, "bloom": { "threshold": ch_thr.bounds().0 } }), res);
+            apply_fx_diamond_and_action(cam, fx_ctx, ch_thr, eff_pf.bloom.threshold, a_thr, d_thr, |pf, v| pf.bloom.threshold = v, |v| json!({ "cameraId": cid, "bloom": { "threshold": v } }), res);
 
             let a_knee = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
                 salt: "bloom-knee",
@@ -2059,25 +2506,27 @@ fn paint_post_fx_bloom_section(
             });
             push_post_fx_live_or_commit(cam, a_knee, |pf, v| pf.bloom.soft_knee = v, |v| json!({ "cameraId": cid, "bloom": { "softKnee": v } }), res);
 
-            let a_int = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+            let ch_int = photocraft_doc::CameraFxChannelId::BloomIntensity;
+            let (a_int, d_int) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_int, PostFxF32Spec {
                 salt: "bloom-int",
                 label: "Intensity",
-                stored: cam.post_fx.bloom.intensity,
+                stored: eff_pf.bloom.intensity,
                 speed: 0.02,
                 range: 0.0..=MAX_POST_FX_BLOOM_INTENSITY,
                 suffix: "",
-            });
-            push_post_fx_live_or_commit(cam, a_int, |pf, v| pf.bloom.intensity = v, |v| json!({ "cameraId": cid, "bloom": { "intensity": v } }), res);
+            }, json!({ "cameraId": cid, "bloom": { "intensity": ch_int.bounds().0 } }), res);
+            apply_fx_diamond_and_action(cam, fx_ctx, ch_int, eff_pf.bloom.intensity, a_int, d_int, |pf, v| pf.bloom.intensity = v, |v| json!({ "cameraId": cid, "bloom": { "intensity": v } }), res);
 
-            let a_rad = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.bloom.enabled, PostFxF32Spec {
+            let ch_rad = photocraft_doc::CameraFxChannelId::BloomRadius;
+            let (a_rad, d_rad) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_rad, PostFxF32Spec {
                 salt: "bloom-rad",
                 label: "Radius",
-                stored: cam.post_fx.bloom.radius_px,
+                stored: eff_pf.bloom.radius_px,
                 speed: 0.5,
                 range: MIN_POST_FX_BLOOM_RADIUS_PX..=MAX_POST_FX_BLOOM_RADIUS_PX,
                 suffix: " px",
-            });
-            push_post_fx_live_or_commit(cam, a_rad, |pf, v| pf.bloom.radius_px = v, |v| json!({ "cameraId": cid, "bloom": { "radiusPx": v } }), res);
+            }, json!({ "cameraId": cid, "bloom": { "radiusPx": ch_rad.bounds().0 } }), res);
+            apply_fx_diamond_and_action(cam, fx_ctx, ch_rad, eff_pf.bloom.radius_px, a_rad, d_rad, |pf, v| pf.bloom.radius_px = v, |v| json!({ "cameraId": cid, "bloom": { "radiusPx": v } }), res);
 
             let mut tint = eff_pf.bloom.tint_rgb;
             if ui.add_enabled_ui(eff_pf.bloom.enabled, |ui| post_fx_rgb_button(ui, "Tint", &mut tint)).inner {
@@ -2092,6 +2541,7 @@ fn paint_post_fx_ca_section(
     t: &Tokens,
     cam: &CameraTrack,
     eff_pf: CameraPostFx,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     let scope_id = ui.scope_id();
@@ -2108,17 +2558,23 @@ fn paint_post_fx_ca_section(
                 ));
             }
             let cid = cam.id.0;
-            let a_str = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.chromatic_aberration.enabled, PostFxF32Spec {
+            let fui = KeyableFieldUi { scope_id, fx_ctx, enabled: eff_pf.chromatic_aberration.enabled };
+            let ch_ca = photocraft_doc::CameraFxChannelId::CaStrength;
+            let (a_str, d_str) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_ca, PostFxF32Spec {
                 salt: "ca-str",
                 label: "Strength",
-                stored: cam.post_fx.chromatic_aberration.strength_px,
+                stored: eff_pf.chromatic_aberration.strength_px,
                 speed: 0.1,
                 range: 0.0..=MAX_POST_FX_CA_STRENGTH_PX,
                 suffix: " px",
-            });
-            push_post_fx_live_or_commit(
+            }, json!({ "cameraId": cid, "chromaticAberration": { "strengthPx": ch_ca.bounds().0 } }), res);
+            apply_fx_diamond_and_action(
                 cam,
+                fx_ctx,
+                ch_ca,
+                eff_pf.chromatic_aberration.strength_px,
                 a_str,
+                d_str,
                 |pf, v| pf.chromatic_aberration.strength_px = v,
                 |v| json!({ "cameraId": cid, "chromaticAberration": { "strengthPx": v } }),
                 res,
@@ -2143,6 +2599,7 @@ fn paint_post_fx_vignette_section(
     t: &Tokens,
     cam: &CameraTrack,
     eff_pf: CameraPostFx,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     let scope_id = ui.scope_id();
@@ -2159,15 +2616,17 @@ fn paint_post_fx_vignette_section(
                 ));
             }
             let cid = cam.id.0;
-            let a_int = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.vignette.enabled, PostFxF32Spec {
+            let fui = KeyableFieldUi { scope_id, fx_ctx, enabled: eff_pf.vignette.enabled };
+            let ch_vi = photocraft_doc::CameraFxChannelId::VignetteIntensity;
+            let (a_int, d_int) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_vi, PostFxF32Spec {
                 salt: "vig-int",
                 label: "Intensity",
-                stored: cam.post_fx.vignette.intensity,
+                stored: eff_pf.vignette.intensity,
                 speed: 0.01,
                 range: 0.0..=1.0,
                 suffix: "",
-            });
-            push_post_fx_live_or_commit(cam, a_int, |pf, v| pf.vignette.intensity = v, |v| json!({ "cameraId": cid, "vignette": { "intensity": v } }), res);
+            }, json!({ "cameraId": cid, "vignette": { "intensity": ch_vi.bounds().0 } }), res);
+            apply_fx_diamond_and_action(cam, fx_ctx, ch_vi, eff_pf.vignette.intensity, a_int, d_int, |pf, v| pf.vignette.intensity = v, |v| json!({ "cameraId": cid, "vignette": { "intensity": v } }), res);
 
             let a_rnd = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.vignette.enabled, PostFxF32Spec {
                 salt: "vig-rnd",
@@ -2202,6 +2661,7 @@ fn paint_post_fx_grain_section(
     t: &Tokens,
     cam: &CameraTrack,
     eff_pf: CameraPostFx,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     let scope_id = ui.scope_id();
@@ -2218,15 +2678,17 @@ fn paint_post_fx_grain_section(
                 ));
             }
             let cid = cam.id.0;
-            let a_amt = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.film_grain.enabled, PostFxF32Spec {
+            let fui = KeyableFieldUi { scope_id, fx_ctx, enabled: eff_pf.film_grain.enabled };
+            let ch_gr = photocraft_doc::CameraFxChannelId::GrainAmount;
+            let (a_amt, d_amt) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_gr, PostFxF32Spec {
                 salt: "grain-amt",
                 label: "Amount",
-                stored: cam.post_fx.film_grain.amount,
+                stored: eff_pf.film_grain.amount,
                 speed: 0.01,
                 range: 0.0..=1.0,
                 suffix: "",
-            });
-            push_post_fx_live_or_commit(cam, a_amt, |pf, v| pf.film_grain.amount = v, |v| json!({ "cameraId": cid, "filmGrain": { "amount": v } }), res);
+            }, json!({ "cameraId": cid, "filmGrain": { "amount": ch_gr.bounds().0 } }), res);
+            apply_fx_diamond_and_action(cam, fx_ctx, ch_gr, eff_pf.film_grain.amount, a_amt, d_amt, |pf, v| pf.film_grain.amount = v, |v| json!({ "cameraId": cid, "filmGrain": { "amount": v } }), res);
 
             let a_sz = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.film_grain.enabled, PostFxF32Spec {
                 salt: "grain-sz",
@@ -2269,6 +2731,7 @@ fn paint_post_fx_letterbox_section(
     t: &Tokens,
     cam: &CameraTrack,
     eff_pf: CameraPostFx,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     let scope_id = ui.scope_id();
@@ -2285,15 +2748,17 @@ fn paint_post_fx_letterbox_section(
                 ));
             }
             let cid = cam.id.0;
-            let a_h = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.letterbox.enabled, PostFxF32Spec {
+            let fui = KeyableFieldUi { scope_id, fx_ctx, enabled: eff_pf.letterbox.enabled };
+            let ch_lb = photocraft_doc::CameraFxChannelId::LetterboxHeight;
+            let (a_h, d_h) = post_fx_keyable_f32_field(ui, t, cam, fui, ch_lb, PostFxF32Spec {
                 salt: "lb-h",
                 label: "Height",
-                stored: cam.post_fx.letterbox.height_pct,
+                stored: eff_pf.letterbox.height_pct,
                 speed: 0.2,
                 range: 0.0..=MAX_POST_FX_LETTERBOX_PCT,
                 suffix: "%",
-            });
-            push_post_fx_live_or_commit(cam, a_h, |pf, v| pf.letterbox.height_pct = v, |v| json!({ "cameraId": cid, "letterbox": { "heightPct": v } }), res);
+            }, json!({ "cameraId": cid, "letterbox": { "heightPct": ch_lb.bounds().0 } }), res);
+            apply_fx_diamond_and_action(cam, fx_ctx, ch_lb, eff_pf.letterbox.height_pct, a_h, d_h, |pf, v| pf.letterbox.height_pct = v, |v| json!({ "cameraId": cid, "letterbox": { "heightPct": v } }), res);
 
             let a_op = post_fx_f32_field(ui, t, scope_id, cid, eff_pf.letterbox.enabled, PostFxF32Spec {
                 salt: "lb-op",
@@ -2318,18 +2783,19 @@ fn paint_camera_post_fx_controls(
     t: &Tokens,
     cam: &CameraTrack,
     live_preview: Option<&crate::canvas::camera_overlay::CameraPostFxLivePreview>,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     let eff_pf = live_preview
         .filter(|p| p.camera_id == cam.id.0)
-        .map_or(cam.post_fx, |p| p.post_fx);
+        .map_or_else(|| cam.eval_post_fx_at(fx_ctx.cur), |p| p.post_fx);
     paint_post_fx_master_and_presets(ui, t, cam.id.0, eff_pf, res);
     ui.add_space(4.0);
-    paint_post_fx_bloom_section(ui, t, cam, eff_pf, res);
-    paint_post_fx_ca_section(ui, t, cam, eff_pf, res);
-    paint_post_fx_vignette_section(ui, t, cam, eff_pf, res);
-    paint_post_fx_grain_section(ui, t, cam, eff_pf, res);
-    paint_post_fx_letterbox_section(ui, t, cam, eff_pf, res);
+    paint_post_fx_bloom_section(ui, t, cam, eff_pf, fx_ctx, res);
+    paint_post_fx_ca_section(ui, t, cam, eff_pf, fx_ctx, res);
+    paint_post_fx_vignette_section(ui, t, cam, eff_pf, fx_ctx, res);
+    paint_post_fx_grain_section(ui, t, cam, eff_pf, fx_ctx, res);
+    paint_post_fx_letterbox_section(ui, t, cam, eff_pf, fx_ctx, res);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2340,6 +2806,7 @@ fn paint_camera_framing_and_shake_col(
     cam: &CameraTrack,
     cur: usize,
     post_fx_live_preview: Option<&crate::canvas::camera_overlay::CameraPostFxLivePreview>,
+    fx_ctx: FxUiCtx,
     res: &mut CameraMenuResult,
 ) {
     camera_aspect_controls(ui, t, doc, cam, res);
@@ -2353,7 +2820,7 @@ fn paint_camera_framing_and_shake_col(
     egui::CollapsingHeader::new("Shake (Handheld & Impact)")
         .id_salt(egui::Id::unique("cam-quick-shake-collapse"))
         .show(ui, |ui| {
-            camera_handheld_shake_controls(ui, t, cam, res);
+            camera_handheld_shake_controls(ui, t, cam, fx_ctx, res);
             ui.separator();
             camera_impact_shake_controls(ui, t, cam, cur, res);
         });
@@ -2362,7 +2829,7 @@ fn paint_camera_framing_and_shake_col(
         .id_salt(egui::Id::unique(("cam-quick-post-fx-collapse", ui.scope_id())))
         .default_open(false)
         .show(ui, |ui| {
-            paint_camera_post_fx_controls(ui, t, cam, post_fx_live_preview, res);
+            paint_camera_post_fx_controls(ui, t, cam, post_fx_live_preview, fx_ctx, res);
         });
 }
 
@@ -2390,6 +2857,7 @@ pub(crate) fn paint_camera_full_settings(
             paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
             ui.separator();
 
+            let fx_ctx = FxUiCtx::from_state(state, cur);
             let avail_w = ui.available_width();
             if avail_w >= 740.0 {
                 ui.columns(3, |cols| {
@@ -2397,7 +2865,7 @@ pub(crate) fn paint_camera_full_settings(
                     cols[0].add_space(4.0);
                     paint_camera_remove_button(&mut cols[0], cam, res);
                     camera_pose_controls(&mut cols[1], t, cam, cur, state, res);
-                    paint_camera_framing_and_shake_col(&mut cols[2], t, state.doc, cam, cur, state.post_fx_live_preview, res);
+                    paint_camera_framing_and_shake_col(&mut cols[2], t, state.doc, cam, cur, state.post_fx_live_preview, fx_ctx, res);
                 });
             } else if avail_w >= 500.0 {
                 ui.columns(2, |cols| {
@@ -2406,7 +2874,7 @@ pub(crate) fn paint_camera_full_settings(
                     paint_camera_remove_button(&mut cols[0], cam, res);
                     cols[0].separator();
                     camera_pose_controls(&mut cols[0], t, cam, cur, state, res);
-                    paint_camera_framing_and_shake_col(&mut cols[1], t, state.doc, cam, cur, state.post_fx_live_preview, res);
+                    paint_camera_framing_and_shake_col(&mut cols[1], t, state.doc, cam, cur, state.post_fx_live_preview, fx_ctx, res);
                 });
             } else {
                 camera_mode_toggles(ui, cam, state, res);
@@ -2415,7 +2883,7 @@ pub(crate) fn paint_camera_full_settings(
                 ui.separator();
                 camera_pose_controls(ui, t, cam, cur, state, res);
                 ui.separator();
-                paint_camera_framing_and_shake_col(ui, t, state.doc, cam, cur, state.post_fx_live_preview, res);
+                paint_camera_framing_and_shake_col(ui, t, state.doc, cam, cur, state.post_fx_live_preview, fx_ctx, res);
             }
         });
     });
@@ -2474,7 +2942,7 @@ pub(crate) fn paint_camera_shake_tab(
     paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
     paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
     ui.separator();
-    camera_handheld_shake_controls(ui, t, cam, res);
+    camera_handheld_shake_controls(ui, t, cam, FxUiCtx::from_state(state, cur), res);
     ui.separator();
     camera_impact_shake_controls(ui, t, cam, cur, res);
 }
@@ -2491,7 +2959,7 @@ pub(crate) fn paint_camera_post_fx_tab(
     paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
     paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
     ui.separator();
-    paint_camera_post_fx_controls(ui, t, cam, state.post_fx_live_preview, res);
+    paint_camera_post_fx_controls(ui, t, cam, state.post_fx_live_preview, FxUiCtx::from_state(state, cur), res);
 }
 
 /// Paints the pinned `"CAM"` label cell in the Multi-Track Stack left header column.
@@ -3572,6 +4040,7 @@ mod tests {
                         pip_monitor: false,
                         stretch_factor: 1.5,
                         post_fx_live_preview: None,
+                        camera_fx_live_preview: None,
                     };
                     let mut res = CameraMenuResult::default();
                     paint_camera_transform_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
@@ -3738,6 +4207,7 @@ mod tests {
                         pip_monitor: false,
                         stretch_factor: 1.5,
                         post_fx_live_preview: None,
+                        camera_fx_live_preview: None,
                     };
                     let mut res = CameraMenuResult::default();
                     paint_camera_post_fx_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
