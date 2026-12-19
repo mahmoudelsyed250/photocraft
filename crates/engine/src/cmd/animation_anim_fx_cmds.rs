@@ -1601,8 +1601,15 @@ fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let fx = layer.anim_fx.get_or_insert_with(|| Box::new(LayerAnimFx::default()));
         match op {
-            Some(MaskEditOp::PinAll) => fx.motion_mask = Some(AnimFxMask::pinned_all()),
-            Some(MaskEditOp::MoveAll) => fx.motion_mask = Some(AnimFxMask::full_motion()),
+            // Repaint only the surface so `matte_layer`, `matte_pins_motion`, `feather_px`, `invert` and `enabled` survive.
+            Some(MaskEditOp::PinAll) => {
+                let surface = AnimFxMask::pinned_all().surface;
+                fx.motion_mask.get_or_insert_with(AnimFxMask::pinned_all).surface = surface;
+            }
+            Some(MaskEditOp::MoveAll) => {
+                let surface = AnimFxMask::full_motion().surface;
+                fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion).surface = surface;
+            }
             Some(MaskEditOp::Clear) => fx.motion_mask = None,
             Some(MaskEditOp::Invert) => {
                 let mask = fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion);
@@ -1611,7 +1618,7 @@ fn fx_mask_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(MaskEditOp::FromSelection) => {
                 if let Some(surface) = built_selection {
-                    fx.motion_mask = Some(AnimFxMask { surface, ..AnimFxMask::full_motion() });
+                    fx.motion_mask.get_or_insert_with(AnimFxMask::full_motion).surface = surface;
                 }
             }
             None => {
@@ -2849,5 +2856,49 @@ mod tests {
             assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} must reject {params}");
         }
         assert_eq!(s.active().unwrap().revision, rev_safe, "rejected calls must not bump revision");
+    }
+
+    #[test]
+    fn mask_edit_pin_all_move_all_and_from_selection_preserve_matte_and_metadata() {
+        let mut s = new_doc_session(64, 64);
+        let matte_id = s
+            .edit("Add Matte Layer", |doc, active| {
+                let l = Layer::raster("Matte", doc.pixel_format());
+                let lid = l.id;
+                doc.layers.push(l);
+                *active = Some(lid);
+                Ok(lid)
+            })
+            .unwrap();
+        let hero_id = s
+            .edit("Add Hero Layer", |doc, active| {
+                let l = Layer::raster("Hero", doc.pixel_format());
+                let lid = l.id;
+                doc.layers.push(l);
+                *active = Some(lid);
+                Ok(lid)
+            })
+            .unwrap();
+        s.execute(
+            "animation.fx.mask.edit",
+            json!({ "layer": hero_id.0, "matteLayer": matte_id.0, "mattePinsMotion": false, "featherPx": 8.0, "invertFlag": true }),
+        )
+        .unwrap();
+        s.execute("select.rect", json!({ "x": 8, "y": 8, "width": 16, "height": 16 })).unwrap();
+
+        let assert_meta = |s: &Session| {
+            let doc = &s.active().unwrap().doc;
+            let m = doc.layer(hero_id).unwrap().anim_fx.as_deref().unwrap().motion_mask.as_ref().unwrap();
+            assert_eq!((m.enabled, m.invert, m.feather_px, m.matte_layer, m.matte_pins_motion), (true, true, 8.0, Some(matte_id), false));
+        };
+        for (op, probe, expect_pinned) in [("pinAll", (40, 40), true), ("moveAll", (40, 40), false), ("fromSelection", (12, 12), true)] {
+            s.execute("animation.fx.mask.edit", json!({ "layer": hero_id.0, "op": op, "pinSelection": true })).unwrap();
+            assert_meta(&s);
+            let v = mask_sample(&s, hero_id, probe.0, probe.1);
+            assert_eq!(v < 0.05, expect_pinned, "{op} must update the painted surface (sample={v})");
+        }
+
+        let cleared = s.execute("animation.fx.mask.edit", json!({ "layer": hero_id.0, "op": "clear" })).unwrap();
+        assert_eq!(cleared["hasMotionMask"], false);
     }
 }

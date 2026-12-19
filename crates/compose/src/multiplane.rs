@@ -298,13 +298,43 @@ fn hash_ref_layer_identity_and_motion(
     ref_id.0.hash(h);
     crate::fx_cache::layer_identity(ref_layer, h, &mut |_| {});
     let aff = crate::motion::layer_world_affine(doc, ref_id, frame);
-    for c in aff.m {
+    let self_aff = crate::motion::layer_world_affine(doc, self_id, frame);
+    for c in aff.m.into_iter().chain(self_aff.m) {
         (if c.is_nan() || c == 0.0 { 0.0f64.to_bits() } else { c.to_bits() }).hash(h);
     }
 }
 
+/// True when `layer` (or any visible descendant) has active Anim FX that sample another layer
+/// (`matte_layer` / `occluder_layer`) and therefore needs its own world affine intact.
+fn layer_uses_anim_fx_ref_layer(layer: &Layer, frame: usize, depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    if let Some(fx) = crate::anim_fx::effective_anim_fx(layer, frame).filter(|fx| fx.is_active()) {
+        let matte = (fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled)
+            && fx.motion_mask.as_ref().filter(|m| m.enabled).and_then(|m| m.matte_layer).is_some_and(|id| id != layer.id);
+        let occluder = fx.light_rays.enabled
+            && fx.light_rays.occluder_strength > 1e-6
+            && fx.light_rays.occluder_layer.is_some_and(|id| id != layer.id);
+        if matte || occluder {
+            return true;
+        }
+    }
+    layer.children().is_some_and(|c| c.iter().any(|ch| ch.visible && layer_uses_anim_fx_ref_layer(ch, frame, depth + 1)))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn hash_anim_fx_time(doc: &Document, layer: &Layer, frame: usize, fps: f32, scene_duration: usize, tl_step: u32, depth: usize, h: &mut DefaultHasher) {
+fn hash_anim_fx_time(
+    doc: &Document,
+    track: &CameraTrack,
+    layer: &Layer,
+    frame: usize,
+    fps: f32,
+    scene_duration: usize,
+    tl_step: u32,
+    depth: usize,
+    h: &mut DefaultHasher,
+) {
     if depth > MAX_GROUP_DEPTH {
         return;
     }
@@ -312,12 +342,12 @@ fn hash_anim_fx_time(doc: &Document, layer: &Layer, frame: usize, fps: f32, scen
         && fx.is_active()
     {
         let (phase, env) = fx.timing.eval_time_and_envelope_stepped(frame, fps, scene_duration, tl_step);
-        let q_frame = fx.timing.quantized_frame(frame, tl_step);
+        let q_frame = fx.timing.effective_step_frame(frame, tl_step);
         let phase_bits = if fx.uses_continuous_phase() { canon_f32_bits(phase) } else { 0 };
         (true, phase_bits, canon_f32_bits(env)).hash(h);
         if fx.wave.enabled && fx.wave.sync_camera_wind {
             let z = crate::motion::layer_effective_z(layer, frame);
-            photocraft_doc::anim_fx::eval_camera_wind_at(doc, z, q_frame, fps)
+            photocraft_doc::anim_fx::eval_camera_wind_from_track(track, z, q_frame, fps)
                 .map(|w| canon_f32_bits(w.total_wind_x))
                 .hash(h);
         }
@@ -343,7 +373,7 @@ fn hash_anim_fx_time(doc: &Document, layer: &Layer, frame: usize, fps: f32, scen
     if let Some(children) = layer.children() {
         for c in children {
             if c.visible {
-                hash_anim_fx_time(doc, c, frame, fps, scene_duration, tl_step, depth + 1, h);
+                hash_anim_fx_time(doc, track, c, frame, fps, scene_duration, tl_step, depth + 1, h);
             }
         }
     }
@@ -387,7 +417,7 @@ fn hash_anim_puppet_at(layer: &Layer, frame: usize, depth: usize, h: &mut Defaul
     }
 }
 
-fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, fps: f32, scene_duration: usize) -> u64 {
+fn compute_plane_fingerprint(doc: &Document, track: &CameraTrack, plane: &DepthPlane, frame: usize, fps: f32, scene_duration: usize) -> u64 {
     let mut h = DefaultHasher::new();
     doc.id.0.hash(&mut h);
     (doc.size.width, doc.size.height).hash(&mut h);
@@ -418,7 +448,7 @@ fn compute_plane_fingerprint(doc: &Document, plane: &DepthPlane, frame: usize, f
             .hash(&mut h);
         format!("{:?}", layer.blend).hash(&mut h);
         crate::fx_cache::layer_identity(layer, &mut h, &mut |_| {});
-        hash_anim_fx_time(doc, layer, frame, fps, scene_duration, tl_step, 0, &mut h);
+        hash_anim_fx_time(doc, track, layer, frame, fps, scene_duration, tl_step, 0, &mut h);
         hash_anim_motion_at(layer, frame, 0, &mut h);
         hash_anim_puppet_at(layer, frame, 0, &mut h);
     }
@@ -547,8 +577,12 @@ fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer],
     false
 }
 
-fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize, frame: usize) -> Option<&[Layer]> {
+fn can_split_passthrough_group(base: &Layer, has_clipped: bool, depth: usize, frame: usize, doc_bounds: Rect) -> Option<&[Layer]> {
     if depth >= MAX_GROUP_DEPTH || has_clipped || base.blend != BlendMode::PassThrough {
+        return None;
+    }
+    // A child that samples a reference layer needs its ancestor's motion kept intact.
+    if !affine_is_identity(&layer_local_affine(base, doc_bounds, frame)) && layer_uses_anim_fx_ref_layer(base, frame, 0) {
         return None;
     }
     let LayerContent::Group(g) = &base.content else {
@@ -655,7 +689,10 @@ fn build_depth_plane(
 
     let has_motion = slice.iter().any(|l| l.has_active_anim_motion() || has_descendant_motion(l, 0))
         || !affine_is_identity(&unit_world_affine);
-    let fast_eligible = slice.len() == 1 && !crate::effects::has_effects(base) && !has_descendant_motion(base, 0);
+    let fast_eligible = slice.len() == 1
+        && !crate::effects::has_effects(base)
+        && !has_descendant_motion(base, 0)
+        && !(layer_uses_anim_fx_ref_layer(base, frame, 0) && !affine_is_identity(&unit_world_affine));
     if fast_eligible {
         let motion_opacity = (ancestor_opacity * base_pose.opacity).clamp(0.0, 1.0);
         if let Some(plane) = try_build_fast_path_plane(base, z_depth, unit_world_affine, motion_opacity, has_motion, frame, doc_bounds) {
@@ -743,7 +780,7 @@ fn collect_depth_planes(
             i = end;
             continue;
         }
-        if let Some(children) = can_split_passthrough_group(base, end > i + 1, depth, frame) {
+        if let Some(children) = can_split_passthrough_group(base, end > i + 1, depth, frame, doc_bounds) {
             let base_pose = layer_local_pose(base, frame);
             let child_affine = layer_local_affine(base, doc_bounds, frame).then(&ancestor_affine);
             let next_opacity = (ancestor_opacity * base.opacity * base_pose.opacity * base.fill_opacity).clamp(0.0, 1.0);
@@ -760,12 +797,12 @@ fn collect_depth_planes(
     }
 }
 
-fn group_depth_planes(doc: &Document, frame: usize, fps: f32, scene_duration: usize) -> Vec<DepthPlane> {
+fn group_depth_planes(doc: &Document, track: &CameraTrack, frame: usize, fps: f32, scene_duration: usize) -> Vec<DepthPlane> {
     let mut planes: Vec<DepthPlane> = Vec::new();
     collect_depth_planes(&doc.layers, 0, 1.0, Affine::IDENTITY, frame, doc.bounds(), &mut planes);
     planes.sort_by(|a, b| b.z_depth.total_cmp(&a.z_depth));
     for plane in &mut planes {
-        plane.fingerprint = compute_plane_fingerprint(doc, plane, frame, fps, scene_duration);
+        plane.fingerprint = compute_plane_fingerprint(doc, track, plane, frame, fps, scene_duration);
     }
     planes
 }
@@ -905,7 +942,7 @@ fn clone_hidden_ref_with_ancestor_motion(doc: &Document, ref_id: photocraft_doc:
     Some(wrapped)
 }
 
-fn build_plane_document(doc: &Document, plane: &DepthPlane, strip_ignored: bool) -> Document {
+fn build_plane_document(doc: &Document, track: &CameraTrack, plane: &DepthPlane, strip_ignored: bool) -> Document {
     let mut sub = Document::new("__multiplane_batch", doc.size, doc.mode, doc.depth);
     sub.id = doc.id;
     sub.resolution_dpi = doc.resolution_dpi;
@@ -915,7 +952,7 @@ fn build_plane_document(doc: &Document, plane: &DepthPlane, strip_ignored: bool)
     sub.color_table = doc.color_table.clone();
     sub.duotone = doc.duotone.clone();
     sub.timeline = doc.timeline.clone();
-    sub.cameras = doc.cameras.clone();
+    sub.cameras = Some(photocraft_doc::CameraRig::from_single(track.clone()));
     sub.layers = plane.layers.clone();
     if plane.blend != BlendMode::Normal
         && let Some(first) = sub.layers.first_mut()
@@ -1072,6 +1109,7 @@ fn reduced_source_mapping(doc_size: Size, src: &Buffer) -> SourceMapping {
 
 fn fetch_or_render_oversized_plane(
     doc: &Document,
+    track: &CameraTrack,
     plane: &DepthPlane,
     out_size: Size,
     frame: usize,
@@ -1096,7 +1134,7 @@ fn fetch_or_render_oversized_plane(
     }
 
     let generation = photocraft_raster::spill::read_error_generation();
-    let sub = build_plane_document(doc, plane, strip_ignored);
+    let sub = build_plane_document(doc, track, plane, strip_ignored);
     let mut src = crate::render_reduced_at_frame(&sub, reduced_w, reduced_h, frame);
     premultiply_buffer_in_place(&mut src);
     let map = reduced_source_mapping(doc.size, &src);
@@ -1115,6 +1153,7 @@ fn fetch_or_render_oversized_plane(
 
 fn fetch_or_render_plane(
     doc: &Document,
+    track: &CameraTrack,
     plane: &DepthPlane,
     out_size: Size,
     mip_level: u8,
@@ -1125,7 +1164,7 @@ fn fetch_or_render_plane(
     let content_pixels = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
     let strip_ignored = doc.has_camera_ignored_layers();
     if content_pixels > CROP_RENDER_MAX_PIXELS {
-        return fetch_or_render_oversized_plane(doc, plane, out_size, frame, frame_tag, strip_ignored);
+        return fetch_or_render_oversized_plane(doc, track, plane, out_size, frame, frame_tag, strip_ignored);
     }
 
     let skip_cache = crate::anim_fx::is_interactive_draft()
@@ -1168,7 +1207,7 @@ fn fetch_or_render_plane(
     }
 
     let generation = photocraft_raster::spill::read_error_generation();
-    let sub = build_plane_document(doc, plane, strip_ignored);
+    let sub = build_plane_document(doc, track, plane, strip_ignored);
     let mut rendered = crate::render_at_frame(&sub, bounds, frame);
     premultiply_buffer_in_place(&mut rendered);
     let spill_ok = !skip_cache && photocraft_raster::spill::check_since(generation).is_ok();
@@ -1747,7 +1786,7 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
     }
 
     let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, plane.rest_content_bounds, plane.world_affine);
-    let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, ctx.out_size, mip_level, ctx.frame, ctx.frame_tag);
+    let (src_buf, map) = fetch_or_render_plane(ctx.doc, ctx.track, plane, ctx.out_size, mip_level, ctx.frame, ctx.frame_tag);
     let premul = resample_plane_premul(
         &src_buf,
         map,
@@ -1786,7 +1825,7 @@ pub fn render_multiplane_frame_with_quality(
     let mut out = Buffer::transparent(Rect::from_size(out_size));
     let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
     let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
-    let planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
+    let planes = group_depth_planes(doc, track, frame, anim_fps, anim_duration);
     let particles_active = track.enabled && track.has_active_particles_at(frame);
     if planes.is_empty() && !particles_active {
         return out;
@@ -1842,7 +1881,7 @@ pub fn build_gpu_multiplane_plan(
 ) -> GpuMultiplanePlan {
     let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
     let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
-    let raw_planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
+    let raw_planes = group_depth_planes(doc, track, frame, anim_fps, anim_duration);
     let shutter = collect_shutter_samples(track, frame, fps);
     let particles_active = track.enabled && track.has_active_particles_at(frame) && !out_size.is_empty() && !doc.size.is_empty();
     let particles = if particles_active {
@@ -1858,7 +1897,7 @@ pub fn build_gpu_multiplane_plan(
             has_adjustment_plane = true;
         }
         let has_anim_fx_or_puppet = plane_has_anim_fx(&plane.layers, 0) || plane_has_anim_puppet(&plane.layers, 0);
-        let sub_doc = build_plane_document(doc, &plane, strip_ignored);
+        let sub_doc = build_plane_document(doc, track, &plane, strip_ignored);
         planes.push(GpuDepthPlane {
             z_depth: plane.z_depth,
             maintain_size: plane.maintain_size,
@@ -2564,7 +2603,7 @@ mod tests {
             ..CameraTrack::default()
         };
 
-        let planes = group_depth_planes(&doc, 0, 24.0, 24);
+        let planes = group_depth_planes(&doc, &cam, 0, 24.0, 24);
         assert_eq!(planes.len(), 1);
         let shutter = collect_shutter_samples(&cam, 0, 24.0);
         let samples = evaluate_plane_samples(&doc, &cam, &planes[0], &shutter, size, 2, cam.multiplane.haze);
@@ -2718,7 +2757,7 @@ mod tests {
             ..CameraTrack::default()
         };
 
-        let planes = group_depth_planes(&dof_doc, 0, 24.0, 24);
+        let planes = group_depth_planes(&dof_doc, &cam_dof, 0, 24.0, 24);
         assert_eq!(planes.len(), 1);
         let shutter = collect_shutter_samples(&cam_dof, 0, 24.0);
         let samples = evaluate_plane_samples(&dof_doc, &cam_dof, &planes[0], &shutter, size, 2, cam_dof.multiplane.haze);
@@ -2895,6 +2934,96 @@ mod tests {
             .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
             .fold(0.0f32, f32::max);
         assert!(max_diff > 0.15, "multiplane cache must invalidate and reflect synced camera wind, diff={max_diff}");
+        purge_multiplane_cache();
+    }
+
+    #[test]
+    fn multiplane_uses_passed_track_for_camera_wind_and_aligns_transformed_layer_occluder() {
+        use photocraft_doc::{
+            AnimChannelId, AnimFxLightRays, AnimFxWave, CameraInterp, CameraRig, LayerAnimFx, LayerMotion, ScalarKey,
+        };
+
+        purge_multiplane_cache();
+        // 1) Wind comes from the passed track, not from `doc.cameras`.
+        let mut wdoc = Document::new("mp-track-wind", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        wdoc.timeline = Some(photocraft_doc::Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut flag = make_rect_layer("Flag", Rect::new(28, 8, 36, 56), [1.0, 0.2, 0.1, 1.0], 0.0, true);
+        flag.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 5.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                sync_camera_wind: true,
+                camera_wind_response: 1.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        wdoc.layers.push(flag);
+        let mut calm = CameraTrack {
+            enabled: true,
+            multiplane: photocraft_doc::CameraMultiplane { enabled: true, ..Default::default() },
+            particles: photocraft_doc::CameraParticles { enabled: true, wind_px_s: 0.0, gust_strength: 0.0, ..Default::default() },
+            ..Default::default()
+        };
+        wdoc.cameras = Some(CameraRig::from_single(calm.clone()));
+        let out_calm = render_multiplane_frame_with_quality(&wdoc, &calm, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        calm.particles.wind_px_s = 600.0;
+        let out_live = render_multiplane_frame_with_quality(&wdoc, &calm, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let wind_diff = out_calm
+            .px
+            .iter()
+            .zip(&out_live.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(wind_diff > 0.1, "passed track wind must drive synced Anim FX, diff={wind_diff}");
+
+        // 2) A LayerMotion-translated light-ray plane aligns with a static hidden occluder in world space.
+        let mut doc = Document::new("mp-moved-occ", Size::new(96, 64), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let mut occ_surf = Surface::new(PixelFormat::RGBA8);
+        occ_surf.fill_rect(Rect::new(46, 0, 58, 24), &[0.0, 0.0, 0.0, 1.0]);
+        let mut occ = Layer::new("TrunkPlane", LayerContent::Raster(occ_surf));
+        occ.z_depth = -100.0;
+        occ.visible = false;
+        let occ_id = occ.id;
+        let mut sun_surf = Surface::new(PixelFormat::RGBA8);
+        sun_surf.fill_rect(Rect::new(16, 4, 48, 16), &[1.0, 1.0, 1.0, 1.0]);
+        let mut sun = Layer::new("SunPlane", LayerContent::Raster(sun_surf));
+        sun.z_depth = 100.0;
+        sun.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            light_rays: AnimFxLightRays {
+                enabled: true,
+                source_x: 32.0 / 96.0,
+                source_y: 0.1,
+                intensity: 1.6,
+                length: 0.9,
+                threshold: 0.4,
+                samples: 24,
+                occluder_layer: Some(occ_id),
+                occluder_strength: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 20.0, interp: CameraInterp::Hold, breakdown: false });
+        sun.anim_motion = Some(Box::new(motion));
+        doc.layers = vec![sun, occ];
+        let cam = CameraTrack {
+            enabled: true,
+            multiplane: photocraft_doc::CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        doc.cameras = Some(CameraRig::from_single(cam.clone()));
+        let out = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 96, 64, CameraResampleQuality::Bilinear);
+        let behind = out.get(52, 34)[3];
+        let side = out.get(40, 34)[3];
+        assert!(side > behind + 0.05, "translated plane must align with world-space occluder: side={side}, center={behind}");
         purge_multiplane_cache();
     }
 }

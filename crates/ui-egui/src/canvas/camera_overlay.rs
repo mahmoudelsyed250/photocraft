@@ -968,10 +968,21 @@ struct LivePreviewOverrides<'a> {
     anim_fx: Option<&'a crate::panels::anim_fx_studio::AnimFxLivePreview>,
     motion: Option<&'a crate::panels::layer_motion_panel::LayerMotionLivePreview>,
     puppet: Option<&'a crate::panels::layer_motion_panel::PuppetLivePreview>,
+    /// Camera whose track must drive synced Anim FX wind (live wind drag or a pinned non-active camera).
+    camera_override: Option<&'a CameraTrack>,
     live_hash: u64,
 }
 
-fn compute_extra_override_hash(doc: &Document, ov: &LivePreviewOverrides<'_>, revision: u64) -> u64 {
+fn camera_override_hash(cam: &CameraTrack, frame: usize) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cam.id.0.hash(&mut h);
+    cam.enabled.hash(&mut h);
+    cam.particles.hash_into(&mut h);
+    cam.hash_fx_at(frame, &mut h);
+    h.finish()
+}
+
+fn compute_extra_override_hash(doc: &Document, ov: &LivePreviewOverrides<'_>, revision: u64, frame: usize) -> u64 {
     let z_hash = if let Some((lid, z)) = ov.layer_z {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         lid.hash(&mut h);
@@ -992,7 +1003,8 @@ fn compute_extra_override_hash(doc: &Document, ov: &LivePreviewOverrides<'_>, re
         .puppet
         .filter(|p| doc.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
         .map_or(0, |p| p.preview_hash(revision));
-    z_hash ^ anim_fx_hash ^ motion_hash ^ puppet_hash ^ ov.live_hash
+    let camera_hash = ov.camera_override.map_or(0, |cam| camera_override_hash(cam, frame));
+    z_hash ^ anim_fx_hash ^ motion_hash ^ puppet_hash ^ camera_hash ^ ov.live_hash
 }
 
 fn apply_live_layer_z_override<'a>(
@@ -1081,7 +1093,17 @@ fn apply_live_overrides<'a>(
     let frame_doc = apply_live_layer_z_override(frame_doc, ov.layer_z);
     let frame_doc = apply_live_anim_fx_override(frame_doc, ov.anim_fx, frame);
     let frame_doc = apply_live_layer_motion_override(frame_doc, ov.motion);
-    apply_live_puppet_override(frame_doc, ov.puppet)
+    let frame_doc = apply_live_puppet_override(frame_doc, ov.puppet);
+    apply_live_camera_override(frame_doc, ov.camera_override)
+}
+
+fn apply_live_camera_override<'a>(frame_doc: photocraft_doc::FrameAt<'a>, camera: Option<&CameraTrack>) -> photocraft_doc::FrameAt<'a> {
+    let Some(cam) = camera else {
+        return frame_doc;
+    };
+    let mut owned = frame_doc.into_owned();
+    owned.cameras = Some(photocraft_doc::CameraRig::from_single(cam.clone()));
+    photocraft_doc::FrameAt::Owned(Box::new(owned))
 }
 
 pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
@@ -1197,6 +1219,12 @@ fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) 
     gpu.render_camera_preview(slot_key, gpu_scene_fp, &gpu_req).ok()
 }
 
+fn wind_camera_override<'a>(doc: &Document, has_temp: bool, render_cam: &'a CameraTrack, frame: usize) -> Option<&'a CameraTrack> {
+    (photocraft_doc::anim_fx::doc_has_camera_wind_sync(doc)
+        && (has_temp || doc.active_camera_at(frame).map(|c| c.id) != Some(render_cam.id)))
+    .then_some(render_cam)
+}
+
 /// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.
 pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &CameraPreviewRequest<'_>) -> Option<egui::TextureId> {
     let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
@@ -1245,6 +1273,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
             .puppet_live_preview
             .as_ref()
             .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame),
+        camera_override: wind_camera_override(doc, temp_cam.is_some(), render_cam, req.frame),
         live_hash,
     };
 
@@ -1255,7 +1284,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         (None, 0)
     };
     let fp_doc: &Document = pre_resolved.as_ref().map_or(doc.as_ref(), |fd| fd.doc());
-    let extra_override_hash = compute_extra_override_hash(fp_doc, &overrides, st.revision);
+    let extra_override_hash = compute_extra_override_hash(fp_doc, &overrides, st.revision, req.frame);
     let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
         doc: fp_doc,
         content_stamp,

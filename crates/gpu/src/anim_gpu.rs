@@ -1169,13 +1169,14 @@ impl AnimGpuRenderer {
         base_solid: Option<[f32; 4]>,
         base_tex: Option<&TexRect>,
         linked_mask: Option<&MaskBinding>,
+        self_world_affine: &Affine,
         stats: &mut Stats,
     ) -> Result<Option<(TexRect, ScratchEntry)>, Unsupported> {
         let work_rect = anim_fx_bounds_for_doc_at(Some(rctx.doc), layer, rctx.canvas, rctx.frame, rctx.fps);
         if work_rect.is_empty() {
             return Ok(None);
         }
-        let q_frame = fx.timing.quantized_frame(rctx.frame, rctx.timeline_step);
+        let q_frame = fx.timing.effective_step_frame(rctx.frame, rctx.timeline_step);
         let (ww, wh) = (work_rect.width(), work_rect.height());
         if ww > rctx.max_dim || wh > rctx.max_dim {
             return Err(Unsupported(format!("anim-gpu: Anim FX working rect {ww}x{wh} exceeds max texture side {}", rctx.max_dim)));
@@ -1215,7 +1216,7 @@ impl AnimGpuRenderer {
         // Stage 2: Wave + Swirl Turbulence + Stepped Line Boil
         if fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled {
             let (mask_mode, mask_default_or_uniform, mask_invert, mask_tex, mask_returns) =
-                self.prepare_motion_mask(rctx, encoder, layer.id, fx.motion_mask.as_ref(), work_rect, stats)?;
+                self.prepare_motion_mask(rctx, encoder, layer.id, self_world_affine, fx.motion_mask.as_ref(), work_rect, stats)?;
             if mask_mode != 1 || mask_default_or_uniform > 1e-6 {
                 let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
                 self.dispatch_motion_pass(
@@ -1268,7 +1269,7 @@ impl AnimGpuRenderer {
             let threshold = finite_clamp(fx.light_rays.threshold, 0.35, 0.0, 1.0);
             if intensity > 1e-6 && threshold < 1.0 {
                 let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
-                self.dispatch_rays_pass(rctx, encoder, layer.id, &fx.light_rays, &fx.timing, env, q_frame, work_rect, &cur.view, &next.view, stats)?;
+                self.dispatch_rays_pass(rctx, encoder, layer.id, self_world_affine, &fx.light_rays, &fx.timing, env, q_frame, work_rect, &cur.view, &next.view, stats)?;
                 self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
@@ -1283,11 +1284,13 @@ impl AnimGpuRenderer {
         Ok(Some((tr, (ww, wh, self.formats.acc, cur))))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_ref_layer_tex(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         self_id: LayerId,
+        self_world_affine: &Affine,
         ref_id: LayerId,
         work_rect: Rect,
         stats: &mut Stats,
@@ -1301,8 +1304,18 @@ impl AnimGpuRenderer {
         if matches!(ref_layer.content, LayerContent::Adjustment(_)) {
             return Ok(None);
         }
-        let world_affine = layer_world_affine(rctx.doc, ref_id, rctx.frame);
-        if !affine_is_identity(&world_affine) && world_affine.inverse().is_none() {
+        let ref_world = layer_world_affine(rctx.doc, ref_id, rctx.frame);
+        // Map the reference layer into the target layer's rest-pose space (the target's own world
+        // affine is applied after the Anim FX chain).
+        let rel_affine = if affine_is_identity(self_world_affine) {
+            ref_world
+        } else {
+            let Some(inv_self) = self_world_affine.inverse() else {
+                return Ok(None);
+            };
+            ref_world.then(&inv_self)
+        };
+        if !affine_is_identity(&rel_affine) && rel_affine.inverse().is_none() {
             return Ok(None);
         }
         let mut cloned = ref_layer.clone();
@@ -1313,7 +1326,7 @@ impl AnimGpuRenderer {
         strip_anim_fx_recursive(&mut cloned, 0);
 
         let ref_rctx = RenderFrameCtx { allow_ref_layers: false, ..*rctx };
-        let src = self.prepare_layer_source(&ref_rctx, encoder, &cloned, work_rect, &world_affine, stats)?;
+        let src = self.prepare_layer_source(&ref_rctx, encoder, &cloned, work_rect, &rel_affine, stats)?;
         let (ww, wh) = (work_rect.width(), work_rect.height());
         let dst = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
         let eff_fill = if src.baked_fill_opacity { 1.0 } else { cloned.fill_opacity };
@@ -1326,7 +1339,7 @@ impl AnimGpuRenderer {
             src.solid,
             src.tex.as_ref(),
             src.mask.as_ref(),
-            world_affine,
+            rel_affine,
             BlendMode::Normal,
             1.0,
             eff_fill,
@@ -1339,11 +1352,13 @@ impl AnimGpuRenderer {
         Ok(Some((dst.clone(), (ww, wh, self.formats.acc, dst))))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_motion_mask(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         layer_id: LayerId,
+        self_world_affine: &Affine,
         mask: Option<&AnimFxMask>,
         work_rect: Rect,
         stats: &mut Stats,
@@ -1356,7 +1371,7 @@ impl AnimGpuRenderer {
         let has_painted = mask.surface.tile_count() > 0 && mask.surface.has_tiles_in(work_rect);
 
         if let Some(ref_id) = mask.matte_layer
-            && let Some((matte_tex, matte_ret)) = self.render_ref_layer_tex(rctx, encoder, layer_id, ref_id, work_rect, stats)?
+            && let Some((matte_tex, matte_ret)) = self.render_ref_layer_tex(rctx, encoder, layer_id, self_world_affine, ref_id, work_rect, stats)?
         {
             let painted_opt = if has_painted {
                 self.upload_mask_surface(rctx, encoder, Some(layer_id), &mask.surface, CachedTexRole::MotionMask, 0.0, stats)?
@@ -1723,6 +1738,7 @@ impl AnimGpuRenderer {
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         self_id: LayerId,
+        self_world_affine: &Affine,
         r: &AnimFxLightRays,
         timing: &photocraft_doc::AnimFxTiming,
         env: f32,
@@ -1750,7 +1766,7 @@ impl AnimGpuRenderer {
         let occ_out = if occ_strength > 1e-6
             && let Some(ref_id) = r.occluder_layer
         {
-            self.render_ref_layer_tex(rctx, encoder, self_id, ref_id, work_rect, stats)?
+            self.render_ref_layer_tex(rctx, encoder, self_id, self_world_affine, ref_id, work_rect, stats)?
         } else {
             None
         };
@@ -2379,7 +2395,7 @@ impl AnimGpuRenderer {
                     other => (None, other),
                 };
                 if let Some((fx_tr, ret)) =
-                    self.run_anim_fx_chain(rctx, encoder, layer, &fx, env, solid, tex.as_ref(), linked_m.as_ref(), stats)?
+                    self.run_anim_fx_chain(rctx, encoder, layer, &fx, env, solid, tex.as_ref(), linked_m.as_ref(), world_affine, stats)?
                 {
                     scratch_returns.push(ret);
                     return Ok(LayerSource { solid: None, tex: Some(fx_tr), mask: remaining_m, baked_fill_opacity: false, scratch_returns });
@@ -2521,7 +2537,78 @@ fn validate_document(
     if require_active_anim && !(doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet()) {
         return Err(Unsupported("anim-gpu: no active animation features".into()));
     }
-    validate_layers(&doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)
+    validate_layers(&doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)?;
+    validate_anim_fx_ref_layers(doc, frame, max_dim, supports_r32f_lut, true)
+}
+
+/// Collects unique non-self `matte_layer` / `occluder_layer` ids used by active Anim FX on visible
+/// layers; rejects transformed hybrid-effects layers that use a reference layer.
+fn collect_active_ref_layers_in_tree(doc: &Document, layers: &[Layer], frame: usize, depth: usize, refs: &mut Vec<LayerId>) -> Result<(), Unsupported> {
+    if depth > MAX_GROUP_DEPTH {
+        return Ok(());
+    }
+    for l in layers.iter().filter(|l| l.visible) {
+        if let Some(fx) = effective_anim_fx(l, frame).filter(|f| f.is_active()) {
+            let matte = (fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled)
+                .then(|| fx.motion_mask.as_ref().filter(|m| m.enabled).and_then(|m| m.matte_layer))
+                .flatten();
+            let occluder = (fx.light_rays.enabled && fx.light_rays.occluder_strength > 1e-6).then_some(fx.light_rays.occluder_layer).flatten();
+            let ids: Vec<LayerId> = [matte, occluder].into_iter().flatten().filter(|id| *id != l.id).collect();
+            if !ids.is_empty() {
+                let hybrid = !matches!(l.content, LayerContent::Group(_) | LayerContent::Adjustment(_))
+                    && (photocraft_compose::effects::has_effects(l) || l.frame.is_some());
+                if hybrid && !affine_is_identity(&layer_world_affine(doc, l.id, frame)) {
+                    return Err(Unsupported("anim-gpu: transformed hybrid layer with Anim FX reference layer".into()));
+                }
+                for id in ids {
+                    if !refs.contains(&id) {
+                        refs.push(id);
+                    }
+                }
+            }
+        }
+        if let LayerContent::Group(g) = &l.content {
+            collect_active_ref_layers_in_tree(doc, &g.children, frame, depth + 1, refs)?;
+        }
+    }
+    Ok(())
+}
+
+fn layer_tree_has_high_bit_surface(layer: &Layer, depth: usize) -> bool {
+    layers_have_high_bit_surface(std::slice::from_ref(layer), depth)
+}
+
+/// Validates hidden reference layers up front so an unsupported matte/occluder never fails mid-render
+/// (which would wipe the GPU caches every frame).
+fn validate_anim_fx_ref_layers(
+    doc: &Document,
+    frame: usize,
+    max_dim: u32,
+    supports_r32f_lut: bool,
+    supports_rgba16f_sample: bool,
+) -> Result<(), Unsupported> {
+    let mut refs = Vec::new();
+    collect_active_ref_layers_in_tree(doc, &doc.layers, frame, 0, &mut refs)?;
+    for ref_id in refs {
+        let Some(ref_layer) = doc.layer(ref_id) else {
+            continue;
+        };
+        if matches!(ref_layer.content, LayerContent::Adjustment(_)) {
+            continue;
+        }
+        let mut cloned = ref_layer.clone();
+        cloned.visible = true;
+        cloned.opacity = 1.0;
+        cloned.blend = BlendMode::Normal;
+        cloned.clipped = false;
+        strip_anim_fx_recursive(&mut cloned, 0);
+        let iso_depth = usize::from(matches!(cloned.content, LayerContent::Group(_)));
+        validate_layer(&cloned, false, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
+        if !supports_rgba16f_sample && layer_tree_has_high_bit_surface(&cloned, 0) {
+            return Err(Unsupported("anim-gpu: U16/F32 Anim FX reference layer requires Rgba16Float sampling".into()));
+        }
+    }
+    Ok(())
 }
 
 fn validate_document_with_formats(
@@ -2541,7 +2628,7 @@ fn validate_document_with_formats(
     if !formats.supports_rgba16f_sample && layers_have_high_bit_surface(&doc.layers, 0) {
         return Err(Unsupported("anim-gpu: U16/F32 layer surface requires Rgba16Float sampling".into()));
     }
-    Ok(())
+    validate_anim_fx_ref_layers(doc, frame, max_dim, formats.supports_r32f_lut, formats.supports_rgba16f_sample)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3238,7 +3325,7 @@ fn hash_hybrid_ref_layer(
     };
     ref_id.0.hash(h);
     hash_and_pin_ref_layer_tree(ref_layer, 0, h, pins, readable);
-    for c in layer_world_affine(doc, ref_id, frame).m {
+    for c in layer_world_affine(doc, ref_id, frame).m.into_iter().chain(layer_world_affine(doc, self_id, frame).m) {
         (if c.is_nan() || c == 0.0 { 0.0f64.to_bits() } else { c.to_bits() }).hash(h);
     }
 }
@@ -3278,7 +3365,7 @@ fn hybrid_effects_fingerprint_and_pins(rctx: &RenderFrameCtx<'_>, layer: &Layer)
     }
     if let Some(fx) = effective_anim_fx(layer, rctx.frame).filter(|f| f.is_active()) {
         let (phase, env) = fx.timing.eval_time_and_envelope_stepped(rctx.frame, rctx.fps, rctx.duration, rctx.timeline_step);
-        let q_frame = fx.timing.quantized_frame(rctx.frame, rctx.timeline_step);
+        let q_frame = fx.timing.effective_step_frame(rctx.frame, rctx.timeline_step);
         let phase_bits = if fx.uses_continuous_phase() { phase.to_bits() } else { 0 };
         (true, phase_bits, env.to_bits()).hash(&mut h);
         fx.hash_scalars_into(&mut h);
@@ -3806,6 +3893,80 @@ mod tests {
 
         // 7. Rejects oversized document dimensions.
         assert!(matches!(AnimGpuRenderer::supports(&doc, 64), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn anim_gpu_supports_rejects_unsupported_hidden_matte_and_occluder_layers() {
+        use photocraft_doc::{AnimFxLightRays, AnimFxMask};
+
+        let modern = AnimGpuFormats {
+            acc: wgpu::TextureFormat::Rgba16Float,
+            map: wgpu::TextureFormat::R16Float,
+            supports_rgba16f_sample: true,
+            supports_r32f_lut: true,
+        };
+        let legacy = AnimGpuFormats { acc: wgpu::TextureFormat::Rgba8Unorm, supports_rgba16f_sample: false, ..modern };
+
+        // Visible waving target referencing a hidden matte (`use_occluder = false`) or occluder.
+        let build = |hidden: Layer, use_occluder: bool| {
+            let mut doc = Document::new("anim-gpu-ref", Size::new(128, 128), ColorMode::Rgb, SampleType::U8);
+            let mut hidden = hidden;
+            hidden.visible = false;
+            let hid = hidden.id;
+            let mut target = Layer::raster("Target", PixelFormat::RGBA8);
+            let mut fx = LayerAnimFx { enabled: true, ..Default::default() };
+            if use_occluder {
+                fx.light_rays = AnimFxLightRays { enabled: true, occluder_layer: Some(hid), occluder_strength: 1.0, ..Default::default() };
+            } else {
+                let mut mask = AnimFxMask::full_motion();
+                mask.matte_layer = Some(hid);
+                fx.wave = AnimFxWave { enabled: true, ..Default::default() };
+                fx.motion_mask = Some(mask);
+            }
+            target.anim_fx = Some(Box::new(fx));
+            doc.layers.push(hidden);
+            doc.layers.push(target);
+            doc
+        };
+
+        for use_occluder in [false, true] {
+            let ok = build(Layer::raster("Ref", PixelFormat::RGBA8), use_occluder);
+            assert!(AnimGpuRenderer::supports(&ok, 4096).is_ok());
+            assert!(AnimGpuRenderer::supports_with_formats(&ok, 4096, modern).is_ok());
+
+            let mut blend_if = Layer::raster("RefBlendIf", PixelFormat::RGBA8);
+            blend_if.blend_if.ranges = vec![[BlendRange { black: [10, 20], white: [255, 255] }, BlendRange::FULL]];
+            let doc = build(blend_if, use_occluder);
+            assert!(matches!(AnimGpuRenderer::supports(&doc, 4096), Err(Unsupported(_))));
+
+            let mut group = Layer::group("RefGroup", vec![Layer::raster("Child", PixelFormat::RGBA8)]);
+            group.effects.enabled = true;
+            group.effects.items.push(Effect::default_drop_shadow());
+            let doc = build(group, use_occluder);
+            assert!(matches!(AnimGpuRenderer::supports_with_formats(&doc, 4096, modern), Err(Unsupported(_))));
+
+            let mut wide_surf = photocraft_raster::Surface::new(PixelFormat::RGBA8);
+            wide_surf.fill_rect(photocraft_geom::Rect::new(0, 0, 300, 8), &[1.0, 1.0, 1.0, 1.0]);
+            let doc = build(Layer::new("RefWide", LayerContent::Raster(wide_surf)), use_occluder);
+            assert!(matches!(AnimGpuRenderer::supports(&doc, 128), Err(Unsupported(_))));
+
+            let mut hi_surf = photocraft_raster::Surface::new(PixelFormat::RGBA16);
+            hi_surf.fill_rect(photocraft_geom::Rect::new(0, 0, 8, 8), &[1.0, 1.0, 1.0, 1.0]);
+            let doc = build(Layer::new("RefU16", LayerContent::Raster(hi_surf)), use_occluder);
+            assert!(AnimGpuRenderer::supports_with_formats(&doc, 4096, modern).is_ok());
+            assert!(matches!(AnimGpuRenderer::supports_with_formats(&doc, 4096, legacy), Err(Unsupported(_))));
+
+            // Transformed hybrid-effects target referencing a layer is rejected up front.
+            let mut doc = build(Layer::raster("Ref", PixelFormat::RGBA8), use_occluder);
+            if let Some(target) = doc.layers.get_mut(1) {
+                target.effects.enabled = true;
+                target.effects.items.push(Effect::default_drop_shadow());
+                let mut motion = LayerMotion { enabled: true, ..Default::default() };
+                motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 12.0, interp: CameraInterp::Hold, breakdown: false });
+                target.anim_motion = Some(Box::new(motion));
+            }
+            assert!(matches!(AnimGpuRenderer::supports(&doc, 4096), Err(Unsupported(_))));
+        }
     }
 
     #[test]

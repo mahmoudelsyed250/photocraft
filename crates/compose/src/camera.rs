@@ -489,6 +489,17 @@ pub fn render_camera_frame(doc: &Document, track: &CameraTrack, frame: usize, fp
     render_camera_frame_with_quality(doc, track, frame, fps, out_w, out_h, CameraResampleQuality::Bilinear)
 }
 
+/// Clones `doc` with `track` as its only camera when any layer syncs Anim FX wave to camera wind, so
+/// live drag previews and pinned non-active cameras drive the wind (borrows otherwise).
+fn doc_with_wind_track<'a>(doc: &'a Document, track: &CameraTrack) -> std::borrow::Cow<'a, Document> {
+    if !photocraft_doc::anim_fx::doc_has_camera_wind_sync(doc) {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut owned = doc.clone();
+    owned.cameras = Some(photocraft_doc::CameraRig::from_single(track.clone()));
+    std::borrow::Cow::Owned(owned)
+}
+
 /// Renders a frame-resolved [`Document`] through `track` with the requested [`CameraResampleQuality`].
 pub fn render_camera_frame_with_quality(
     doc: &Document,
@@ -516,6 +527,8 @@ pub fn render_camera_frame_with_quality(
         }
         return out;
     }
+    let wind_doc = doc_with_wind_track(doc, track);
+    let doc = &*wind_doc;
     let poses = collect_shutter_poses(track, frame, fps);
     let render_2d_particles = |dst: &mut Buffer| {
         if track.enabled && track.has_active_particles_at(frame) {
@@ -694,5 +707,49 @@ mod tests {
                 assert!((a[c] - b[c]).abs() < 1e-4, "bicubic must stay on exact crop-first: {a:?} vs {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn camera_2d_render_uses_passed_track_for_synced_camera_wind() {
+        use photocraft_doc::{AnimFxWave, CameraParticles, CameraRig, LayerAnimFx};
+
+        let mut doc = Document::new("cam2d-wind", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::from_xywh(28, 8, 8, 48), &[1.0, 0.2, 0.1, 1.0]);
+        let mut layer = Layer::new("Flag", LayerContent::Raster(surf));
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave {
+                enabled: true,
+                amplitude_px: 5.0,
+                wavelength_px: 32.0,
+                frequency_hz: 1.0,
+                angle_deg: 90.0,
+                sync_camera_wind: true,
+                camera_wind_response: 1.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+        let calm = CameraTrack {
+            enabled: true,
+            particles: CameraParticles { enabled: true, wind_px_s: 0.0, gust_strength: 0.0, ..Default::default() },
+            ..Default::default()
+        };
+        doc.cameras = Some(CameraRig::from_single(calm.clone()));
+        assert!(!calm.multiplane.enabled);
+
+        let mut windy = calm.clone();
+        windy.particles.wind_px_s = 600.0;
+        let out_calm = render_camera_frame(&doc, &calm, 5, 24.0, 64, 64);
+        let out_windy = render_camera_frame(&doc, &windy, 5, 24.0, 64, 64);
+        let diff = out_calm
+            .px
+            .iter()
+            .zip(&out_windy.px)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(diff > 0.1, "2D camera render must take synced wind from the passed track, diff={diff}");
     }
 }

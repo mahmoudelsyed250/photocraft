@@ -340,7 +340,7 @@ pub fn anim_fx_bounds_for_doc_at(doc: Option<&Document>, layer: &Layer, canvas: 
             match doc {
                 Some(d) => {
                     let tl_step = d.timeline.as_ref().map_or(1, |t| t.step.max(1));
-                    let q_frame = fx.timing.quantized_frame(frame, tl_step);
+                    let q_frame = fx.timing.effective_step_frame(frame, tl_step);
                     let wind = eval_camera_wind_at(d, crate::motion::layer_effective_z(layer, frame), q_frame, fps);
                     effective_wave_wind_params(&fx.wave, wind)
                 }
@@ -752,7 +752,16 @@ fn render_ref_layer_alpha(
     if matches!(ref_layer.content, LayerContent::Adjustment(_)) {
         return None;
     }
-    let world_affine = crate::motion::layer_world_affine(doc, ref_id, cx.anim_frame);
+    let self_world = crate::motion::layer_world_affine(doc, self_id, cx.anim_frame);
+    let ref_world = crate::motion::layer_world_affine(doc, ref_id, cx.anim_frame);
+    // Map the reference layer into the target layer's rest-pose space (the target's own world
+    // affine is applied after Anim FX, so the reference must be pre-compensated).
+    let world_affine = if crate::motion::affine_is_identity(&self_world) {
+        ref_world
+    } else {
+        let inv_self = self_world.inverse()?;
+        ref_world.then(&inv_self)
+    };
     let mut cloned = ref_layer.clone();
     cloned.visible = true;
     cloned.opacity = 1.0;
@@ -2164,7 +2173,8 @@ fn hash_ref_layer_for_cache(
         pins.push(Arc::downgrade(t));
     });
     let aff = crate::motion::layer_world_affine(doc, ref_id, frame);
-    for c in aff.m {
+    let self_aff = crate::motion::layer_world_affine(doc, self_id, frame);
+    for c in aff.m.into_iter().chain(self_aff.m) {
         (if c.is_nan() || c == 0.0 { 0.0f64.to_bits() } else { c.to_bits() }).hash(h);
     }
 }
@@ -2234,7 +2244,7 @@ pub(crate) fn evaluate_layer_anim_fx(layer: &Layer, cx: &Ctx) -> Option<Arc<Prep
     if env <= 1e-6 {
         return None;
     }
-    let q_frame = fx.timing.quantized_frame(cx.anim_frame, tl_step);
+    let q_frame = fx.timing.effective_step_frame(cx.anim_frame, tl_step);
     let wind = if fx.wave.enabled && fx.wave.sync_camera_wind {
         cx.doc.and_then(|d| eval_camera_wind_at(d, crate::motion::layer_effective_z(layer, cx.anim_frame), q_frame, cx.anim_fps))
     } else {
@@ -3591,6 +3601,113 @@ mod tests {
         cdoc.layers.push(a);
         cdoc.layers.push(b);
         let _ = render_at_frame(&cdoc, cdoc.bounds(), 3);
+
+        super::purge_anim_fx_cache();
+    }
+
+    fn pos_x_motion(x_at_start: f32, x_later: f32) -> LayerMotion {
+        use photocraft_doc::CameraInterp;
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: x_at_start, interp: CameraInterp::Hold, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 4, value: x_later, interp: CameraInterp::Hold, breakdown: false });
+        motion
+    }
+
+    fn region_diff(a: &crate::Buffer, b: &crate::Buffer, xs: std::ops::Range<i32>, ys: std::ops::Range<i32>) -> f32 {
+        let mut d = 0.0f32;
+        for y in ys {
+            for x in xs.clone() {
+                let (pa, pb) = (a.get(x, y), b.get(x, y));
+                d = d.max((0..4).map(|c| (pa[c] - pb[c]).abs()).fold(0.0, f32::max));
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn dynamic_matte_and_occluder_align_with_transformed_target_layer_and_invalidate_cache() {
+        let _guard = super::anim_fx_test_guard();
+        super::purge_anim_fx_cache();
+
+        // 1) Waving stripe translated by PosX (+20 at frame 4+) over a static hidden matte on the right.
+        let build = |wave: bool| {
+            let mut doc = make_doc_with_timeline(96, 64, 48);
+            let mut stripe_surf = Surface::new(PixelFormat::RGBA8);
+            stripe_surf.fill_rect(Rect::new(28, 8, 36, 56), &[1.0, 0.2, 0.1, 1.0]);
+            let mut matte_surf = Surface::new(PixelFormat::RGBA8);
+            matte_surf.fill_rect(Rect::new(40, 0, 96, 64), &[1.0, 1.0, 1.0, 1.0]);
+            let mut matte_layer = Layer::new("HiddenMatte", LayerContent::Raster(matte_surf));
+            matte_layer.visible = false;
+            let mut stripe = Layer::new("Stripe", LayerContent::Raster(stripe_surf));
+            let mut mask = AnimFxMask::full_motion();
+            mask.matte_layer = Some(matte_layer.id);
+            mask.matte_pins_motion = true;
+            stripe.anim_fx = Some(Box::new(LayerAnimFx {
+                enabled: true,
+                timing: AnimFxTiming { seamless_loop: true, loop_frames: 24, ..Default::default() },
+                wave: AnimFxWave {
+                    enabled: wave,
+                    amplitude_px: 8.0,
+                    wavelength_px: 32.0,
+                    frequency_hz: 1.0,
+                    angle_deg: 90.0,
+                    ..Default::default()
+                },
+                motion_mask: Some(mask),
+                ..Default::default()
+            }));
+            stripe.anim_motion = Some(Box::new(pos_x_motion(0.0, 20.0)));
+            doc.layers.push(matte_layer);
+            doc.layers.push(stripe);
+            doc
+        };
+        let waving = build(true);
+        let still = build(false);
+        // Frame 6: stripe sits at world x 48..56 inside the matte -> fully pinned (== no wave).
+        let w6 = render_at_frame(&waving, waving.bounds(), 6);
+        let s6 = render_at_frame(&still, still.bounds(), 6);
+        assert!(region_diff(&w6, &s6, 40..72, 8..56) < 1e-3, "translated target must be pinned by the world-space matte");
+        // Frame 2: stripe at rest (28..36) outside the matte -> waves.
+        let w2 = render_at_frame(&waving, waving.bounds(), 2);
+        let s2 = render_at_frame(&still, still.bounds(), 2);
+        assert!(region_diff(&w2, &s2, 16..48, 8..56) > 0.1, "untranslated stripe outside the matte must still wave");
+
+        // 2) Light Rays translated by PosX behind a static hidden occluder in world space.
+        let mut rdoc = make_doc_with_timeline(96, 64, 24);
+        let mut sun_surf = Surface::new(PixelFormat::RGBA8);
+        sun_surf.fill_rect(Rect::new(16, 4, 48, 16), &[1.0, 1.0, 1.0, 1.0]);
+        let mut occ_surf = Surface::new(PixelFormat::RGBA8);
+        occ_surf.fill_rect(Rect::new(46, 0, 58, 24), &[0.0, 0.0, 0.0, 1.0]);
+        let mut occ_layer = Layer::new("Trunk", LayerContent::Raster(occ_surf));
+        occ_layer.visible = false;
+        let occ_id = occ_layer.id;
+        let mut sun = Layer::new("Sun", LayerContent::Raster(sun_surf));
+        sun.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            light_rays: AnimFxLightRays {
+                enabled: true,
+                source_x: 32.0 / 96.0,
+                source_y: 0.1,
+                intensity: 1.6,
+                length: 0.9,
+                threshold: 0.4,
+                samples: 24,
+                occluder_layer: Some(occ_id),
+                occluder_strength: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        sun.anim_motion = Some(Box::new(pos_x_motion(0.0, 20.0)));
+        rdoc.layers.push(occ_layer);
+        rdoc.layers.push(sun);
+        let r = render_at_frame(&rdoc, rdoc.bounds(), 6);
+        let behind_trunk = r.get(52, 34)[3];
+        let side_gap = r.get(40, 34)[3];
+        assert!(side_gap > behind_trunk + 0.05, "translated rays must be blocked by the world-space occluder: side={side_gap}, center={behind_trunk}");
+        // Cache invalidation: moving the target back changes the output instead of reusing frame 6.
+        let r2 = render_at_frame(&rdoc, rdoc.bounds(), 2);
+        assert!(region_diff(&r, &r2, 0..96, 0..64) > 0.05, "PosX change must invalidate the Anim FX cache");
 
         super::purge_anim_fx_cache();
     }

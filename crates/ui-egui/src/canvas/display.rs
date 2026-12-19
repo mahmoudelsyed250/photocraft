@@ -334,6 +334,86 @@ fn disable_motion_and_warp_for_rest_pose(doc: &mut Document, layer_id: photocraf
     }
 }
 
+/// Builds the camera track used to drive synced Anim FX wind while Camera Wind / Gusts are being
+/// dragged live (`particles_live_preview` / `camera_fx_live_preview`), plus its cache hash.
+fn build_live_wind_camera_override(app: &PhotocraftApp, snapshot: &Document, cur_frame: usize) -> Option<(photocraft_doc::CameraTrack, u64)> {
+    use std::hash::{Hash, Hasher};
+
+    if !photocraft_doc::anim_fx::doc_has_camera_wind_sync(snapshot) {
+        return None;
+    }
+    let cam = snapshot.active_camera_at(cur_frame).filter(|c| c.enabled)?;
+    let pt_live = app.ui.timeline.particles_live_preview.filter(|p| p.camera_id == cam.id.0);
+    let fx_live = app.ui.timeline.camera_fx_live_preview.filter(|p| p.camera_id == cam.id.0 && p.frame == cur_frame);
+    if pt_live.is_none() && fx_live.is_none() {
+        return None;
+    }
+    let mut temp = cam.clone();
+    if let Some(pt) = pt_live
+        && let Some(slot) = temp.particle_layer_mut(pt.layer_index)
+    {
+        *slot = pt.particles;
+    }
+    if let Some(fx) = fx_live {
+        let interp = temp
+            .fx_track(fx.channel)
+            .and_then(|t| t.key_at(cur_frame as u32))
+            .map_or(photocraft_doc::CameraInterp::Linear, |k| k.interp);
+        temp.set_fx_key(
+            fx.channel,
+            photocraft_doc::motion::ScalarKey { frame: cur_frame as u32, value: fx.value, interp, breakdown: false },
+        );
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (temp.id.0, cur_frame).hash(&mut h);
+    temp.particles.hash_into(&mut h);
+    temp.hash_fx_at(cur_frame, &mut h);
+    Some((temp, h.finish()))
+}
+
+type LivePreviewDocInputs = (
+    Option<crate::panels::anim_fx_studio::AnimFxLivePreview>,
+    Option<photocraft_doc::LayerId>,
+    Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>,
+    Option<crate::panels::layer_motion_panel::PuppetLivePreview>,
+    Option<photocraft_doc::CameraTrack>,
+);
+
+fn build_live_preview_doc(snapshot: &Document, inputs: LivePreviewDocInputs) -> Document {
+    let (fx_preview, rest_target, motion_preview, puppet_preview, wind_cam) = inputs;
+    let mut doc = if has_video_overrides(&snapshot.layers, 0) { snapshot.frame_resolved().into_owned() } else { snapshot.clone() };
+    let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    if let Some(preview) = fx_preview
+        && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+    {
+        let mut fx = preview.fx;
+        if let Some(v) = &lm.video
+            && !v.is_empty()
+            && let Some(ov_en) = v.overrides.at(cur_frame.min(v.len().saturating_sub(1))).and_then(|o| o.fx_enabled)
+        {
+            fx.enabled = ov_en;
+        }
+        lm.anim_fx = Some(Box::new(fx));
+    }
+    if let Some(aid) = rest_target {
+        disable_motion_and_warp_for_rest_pose(&mut doc, aid);
+    }
+    if let Some(preview) = motion_preview
+        && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+    {
+        lm.anim_motion = Some(Box::new(preview.motion));
+    }
+    if let Some(preview) = puppet_preview
+        && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
+    {
+        lm.anim_puppet = Some(Box::new(preview.puppet));
+    }
+    if let Some(cam) = wind_cam {
+        doc.cameras = Some(photocraft_doc::CameraRig::from_single(cam));
+    }
+    doc
+}
+
 fn apply_timeline_live_previews(
     app: &mut PhotocraftApp,
     idx: usize,
@@ -371,12 +451,17 @@ fn apply_timeline_live_previews(
             && puppet_preview.as_ref().is_none_or(|p| p.layer_id != aid.0)
             && layer_or_ancestor_has_active_motion_or_warp(snapshot, aid)
     });
-    if fx_preview.is_none() && motion_preview.is_none() && puppet_preview.is_none() && rest_target.is_none() {
+    let wind_cam = build_live_wind_camera_override(app, snapshot, cur_frame);
+    if fx_preview.is_none() && motion_preview.is_none() && puppet_preview.is_none() && rest_target.is_none() && wind_cam.is_none() {
         return None;
     }
 
     let mut hash = 0u64;
     let mut tag = 0u64;
+    if let Some((_, wind_hash)) = &wind_cam {
+        hash ^= wind_hash.rotate_left(37);
+        tag |= REST_POSE_KEY_BIT;
+    }
     if let Some(p) = &fx_preview {
         hash ^= p.preview_hash(revision);
         tag |= 1u64 << 43;
@@ -395,40 +480,9 @@ fn apply_timeline_live_previews(
     }
     let key = (hash & !(1u64 << 63)) | tag;
 
-    let doc = memo_display(app, snapshot, key, || {
-        let mut doc = if has_video_overrides(&snapshot.layers, 0) {
-            snapshot.frame_resolved().into_owned()
-        } else {
-            (**snapshot).clone()
-        };
-        let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-        if let Some(preview) = fx_preview
-            && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
-        {
-            let mut fx = preview.fx;
-            if let Some(v) = &lm.video
-                && !v.is_empty()
-                && let Some(ov_en) = v.overrides.at(cur_frame.min(v.len().saturating_sub(1))).and_then(|o| o.fx_enabled)
-            {
-                fx.enabled = ov_en;
-            }
-            lm.anim_fx = Some(Box::new(fx));
-        }
-        if let Some(aid) = rest_target {
-            disable_motion_and_warp_for_rest_pose(&mut doc, aid);
-        }
-        if let Some(preview) = motion_preview
-            && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
-        {
-            lm.anim_motion = Some(Box::new(preview.motion));
-        }
-        if let Some(preview) = puppet_preview
-            && let Some(lm) = doc.layer_mut(photocraft_doc::LayerId(preview.layer_id))
-        {
-            lm.anim_puppet = Some(Box::new(preview.puppet));
-        }
-        Some(doc)
-    })?;
+    let wind_track = wind_cam.map(|(cam, _)| cam);
+    let inputs = (fx_preview, rest_target, motion_preview, puppet_preview, wind_track);
+    let doc = memo_display(app, snapshot, key, || Some(build_live_preview_doc(snapshot, inputs)))?;
     Some((doc, key))
 }
 

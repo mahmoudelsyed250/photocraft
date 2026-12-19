@@ -190,7 +190,7 @@ impl Document {
                 }
                 canon_f32_bits(env).hash(h);
                 if eff_fx.wave.enabled && eff_fx.wave.sync_camera_wind {
-                    let q_frame = eff_fx.timing.quantized_frame(frame, timeline_step);
+                    let q_frame = eff_fx.timing.effective_step_frame(frame, timeline_step);
                     let layer_z = l
                         .anim_motion
                         .as_deref()

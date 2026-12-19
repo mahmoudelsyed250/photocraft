@@ -168,6 +168,16 @@ impl AnimFxTiming {
         if step <= 1 { frame } else { (frame / step) * step }
     }
 
+    /// [`Self::quantized_frame`] clamped into `start_frame..=end_frame` (unless the range is
+    /// inverted), so the stepped time, envelope and camera-wind sampling agree on one frame.
+    pub fn effective_step_frame(&self, frame: usize, timeline_step: u32) -> usize {
+        let q_raw = self.quantized_frame(frame, timeline_step);
+        if self.end_frame.is_some_and(|e| e < self.start_frame) {
+            return q_raw;
+        }
+        q_raw.clamp(self.start_frame as usize, self.end_frame.map_or(usize::MAX, |e| e as usize))
+    }
+
     /// Activity envelope in `0.0..=1.0` at `frame`: `0` outside `start_frame..=end_frame`, ramped
     /// (smoothstep) over the fades.
     fn envelope(&self, frame: usize) -> f32 {
@@ -202,14 +212,8 @@ impl AnimFxTiming {
         let f_u64 = u64::try_from(frame).unwrap_or(u64::MAX);
         let start_u64 = u64::from(self.start_frame);
         let end_u64 = self.end_frame.map(u64::from);
-        let inverted_range = end_u64.is_some_and(|e| e < start_u64);
         let out_of_range = f_u64 < start_u64 || end_u64.is_some_and(|e| f_u64 > e || e < start_u64);
-        let q_raw = self.quantized_frame(frame, timeline_step);
-        let q = if inverted_range {
-            q_raw
-        } else {
-            q_raw.clamp(self.start_frame as usize, self.end_frame.map_or(usize::MAX, |e| e as usize))
-        };
+        let q = self.effective_step_frame(frame, timeline_step);
         let env = if out_of_range { 0.0 } else { self.envelope(q) };
         let phase = if self.seamless_loop {
             let cycle_len = if self.loop_frames > 0 { self.loop_frames.min(MAX_ANIM_FX_LOOP_FRAMES) as usize } else { scene_duration.max(1) };
@@ -330,7 +334,32 @@ fn wind_unit_f32(seed: u64, particle_idx: u32, stream: u64) -> f32 {
 /// Evaluates the active enabled camera's particle wind and gust velocity at `(layer_z, frame, fps)`.
 /// Matches the analytical gust envelope in `photocraft-compose::particles::eval_wind_gust`.
 pub fn eval_camera_wind_at(doc: &crate::Document, layer_z: f32, frame: usize, fps: f32) -> Option<CameraWindSample> {
-    let cam = doc.active_camera_at(frame).filter(|c| c.enabled)?;
+    doc.active_camera_at(frame).and_then(|c| eval_camera_wind_from_track(c, layer_z, frame, fps))
+}
+
+/// Returns `true` when any layer (including nested group children) has an enabled Anim FX wave
+/// synced to camera wind.
+pub fn doc_has_camera_wind_sync(doc: &crate::Document) -> bool {
+    let mut stack: Vec<(&crate::Layer, usize)> = doc.layers.iter().map(|l| (l, 0usize)).collect();
+    while let Some((l, depth)) = stack.pop() {
+        if l.anim_fx.as_deref().is_some_and(|fx| fx.enabled && fx.wave.enabled && fx.wave.sync_camera_wind) {
+            return true;
+        }
+        if depth < crate::MAX_GROUP_DEPTH
+            && let crate::LayerContent::Group(g) = &l.content
+        {
+            stack.extend(g.children.iter().map(|c| (c, depth + 1)));
+        }
+    }
+    false
+}
+
+/// Same as [`eval_camera_wind_at`] but for an explicit camera track (live drag previews, pinned
+/// non-active cameras).
+pub fn eval_camera_wind_from_track(cam: &crate::CameraTrack, layer_z: f32, frame: usize, fps: f32) -> Option<CameraWindSample> {
+    if !cam.enabled {
+        return None;
+    }
     let mut chosen = None;
     for idx in 0..cam.particle_layer_count() {
         if let Some(p) = cam.eval_particle_layer_at(idx, frame).filter(|p| p.is_active()) {
@@ -1441,5 +1470,42 @@ mod tests {
         let (amp_neg, bias_neg) = effective_wave_wind_params(&wave_on, Some(neg_w));
         assert!(amp_neg > 12.0, "negative wind boosts amplitude, got {amp_neg}");
         assert!(bias_neg > 0.1, "negative wind flips sway bias sign, got {bias_neg}");
+    }
+
+    #[test]
+    fn effective_step_frame_clamps_non_multiple_start_frame_and_wind_from_track_matches_doc() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_geom::Size;
+
+        let timing = AnimFxTiming { start_frame: 1, step_frames: 2, ..Default::default() };
+        assert_eq!(timing.quantized_frame(1, 1), 0);
+        assert_eq!(timing.effective_step_frame(1, 1), 1);
+        assert_eq!(timing.effective_step_frame(3, 1), 2);
+        let (phase_eff, _) = timing.eval_time_and_envelope_stepped(1, 24.0, 48, 1);
+        assert_eq!(phase_eff, (timing.effective_step_frame(1, 1) as f32 / 24.0) * timing.speed + timing.phase_offset);
+        let inverted = AnimFxTiming { start_frame: 10, end_frame: Some(4), step_frames: 4, ..Default::default() };
+        assert_eq!(inverted.effective_step_frame(9, 1), inverted.quantized_frame(9, 1));
+
+        let mut cam = crate::CameraTrack {
+            enabled: false,
+            particles: crate::CameraParticles { enabled: true, wind_px_s: 200.0, gust_strength: 0.5, seed: 7, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(eval_camera_wind_from_track(&cam, 0.0, 5, 24.0), None);
+        cam.enabled = true;
+        let mut doc = crate::Document::new("wind-track", Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+        doc.cameras = Some(crate::CameraRig::from_single(cam.clone()));
+        let from_track = eval_camera_wind_from_track(&cam, 0.0, 5, 24.0);
+        assert!(from_track.is_some());
+        assert_eq!(from_track, eval_camera_wind_at(&doc, 0.0, 5, 24.0));
+
+        assert!(!doc_has_camera_wind_sync(&doc));
+        let mut inner = crate::Layer::raster("inner", PixelFormat::RGBA8);
+        inner.anim_fx = Some(Box::new(LayerAnimFx {
+            wave: AnimFxWave { enabled: true, sync_camera_wind: true, ..Default::default() },
+            ..Default::default()
+        }));
+        doc.layers.push(crate::Layer::group("g", vec![inner]));
+        assert!(doc_has_camera_wind_sync(&doc));
     }
 }

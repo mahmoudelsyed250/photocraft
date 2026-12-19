@@ -1033,6 +1033,7 @@ fn fs_compose(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     // Blit-only mode (initializes Anim FX working buffer in rest-pose space with linked mask applied).
     if ((flags & CF_BLIT_MASKED) != 0u) {
+        s.a = clamp(s.a * clamp(u_compose.params.y, 0.0, 1.0), 0.0, 1.0);
         return s;
     }
 
