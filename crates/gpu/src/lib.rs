@@ -43,6 +43,7 @@
 
 pub mod anim_gpu;
 pub mod bounds;
+pub mod camera_gpu;
 mod camera_raw;
 mod camera_raw_tone;
 mod fx;
@@ -61,7 +62,8 @@ use photocraft_doc::{DocId, Document, LayerContent, LayerId, Pattern};
 use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile};
 
-pub use anim_gpu::{ANIM_GPU_SHADER, AnimGpuRenderer};
+pub use anim_gpu::{ANIM_GPU_SHADER, AnimGpuFormats, AnimGpuRenderer};
+pub use camera_gpu::{CAMERA_GPU_SHADER, CameraGpuFormats, CameraGpuRenderer, CameraGpuRequest};
 pub use camera_raw::{CAMERA_RAW_SHADER, CameraRawDevelop};
 pub use camera_raw_tone::{CAMERA_RAW_FILTERS_SHADER, CAMERA_RAW_TONE_SHADER};
 pub use health::{DeviceHealth, Fault};

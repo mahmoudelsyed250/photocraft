@@ -32,6 +32,34 @@ use crate::motion::{affine_is_identity, has_descendant_motion, layer_effective_z
 /// Default memory cap (512 MiB) for the global 2.5D multiplane pre-FX plane cache.
 pub const DEFAULT_MULTIPLANE_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
+/// Maximum per-plane full-resolution pixel count before falling back to `render_reduced_at_frame`.
+pub const GPU_PLANE_MAX_PIXELS: u64 = CROP_RENDER_MAX_PIXELS;
+
+/// One Z-sorted depth plane extracted for GPU 2.5D Multiplane rendering.
+#[derive(Clone, Debug)]
+pub struct GpuDepthPlane {
+    pub z_depth: f32,
+    pub maintain_size: bool,
+    pub blend: BlendMode,
+    pub world_affine: Affine,
+    pub motion_opacity: f32,
+    pub rest_content_bounds: Rect,
+    pub content_bounds: Rect,
+    pub fingerprint: u64,
+    pub is_static: bool,
+    pub has_anim_fx_or_puppet: bool,
+    pub sub_doc: Document,
+}
+
+/// Complete Z-sorted plan for GPU 2.5D Multiplane rendering (planes, shutter samples, particles).
+#[derive(Clone, Debug)]
+pub struct GpuMultiplanePlan {
+    pub planes: Vec<GpuDepthPlane>,
+    pub shutter: Vec<(CameraPose, CameraDepthPose)>,
+    pub particles: Vec<crate::particles::ProjectedParticle>,
+    pub has_adjustment_plane: bool,
+}
+
 const DOF_ACTIVE_EPSILON: f32 = 0.25;
 const DOF_DOWNSAMPLE_2X_THRESHOLD: f32 = 6.0;
 const DOF_DOWNSAMPLE_4X_THRESHOLD: f32 = 20.0;
@@ -662,7 +690,8 @@ fn group_depth_planes(doc: &Document, frame: usize, fps: f32, scene_duration: us
     planes
 }
 
-fn collect_shutter_samples(track: &CameraTrack, frame: usize, fps: f32) -> Vec<(CameraPose, CameraDepthPose)> {
+/// Evaluates shutter samples `(CameraPose, CameraDepthPose)` for `track` at `(frame, fps)`.
+pub fn collect_shutter_samples(track: &CameraTrack, frame: usize, fps: f32) -> Vec<(CameraPose, CameraDepthPose)> {
     if !track.enabled {
         return vec![(CameraPose::default(), CameraDepthPose::default())];
     }
@@ -1668,6 +1697,52 @@ pub fn render_multiplane_frame_with_quality(
     out
 }
 
+/// Builds a [`GpuMultiplanePlan`] reusing the exact CPU multiplane grouping, shutter sampling,
+/// sub-document extraction, and analytical 2.5D particle evaluation.
+pub fn build_gpu_multiplane_plan(
+    doc: &Document,
+    track: &CameraTrack,
+    frame: usize,
+    fps: f32,
+    out_size: Size,
+) -> GpuMultiplanePlan {
+    let anim_fps = doc.timeline.as_ref().map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
+    let anim_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+    let raw_planes = group_depth_planes(doc, frame, anim_fps, anim_duration);
+    let shutter = collect_shutter_samples(track, frame, fps);
+    let particles_active = track.enabled && track.particles.is_active() && !out_size.is_empty() && !doc.size.is_empty();
+    let particles = if particles_active {
+        crate::particles::evaluate_particles_for_camera(doc.size, out_size, track, &shutter, frame, anim_fps, true)
+    } else {
+        Vec::new()
+    };
+    let strip_ignored = doc.has_camera_ignored_layers();
+    let mut has_adjustment_plane = false;
+    let mut planes = Vec::with_capacity(raw_planes.len());
+    for plane in raw_planes {
+        if plane.is_adjustment {
+            has_adjustment_plane = true;
+            continue;
+        }
+        let has_anim_fx_or_puppet = plane_has_anim_fx(&plane.layers, 0) || plane_has_anim_puppet(&plane.layers, 0);
+        let sub_doc = build_plane_document(doc, &plane, strip_ignored);
+        planes.push(GpuDepthPlane {
+            z_depth: plane.z_depth,
+            maintain_size: plane.maintain_size,
+            blend: plane.blend,
+            world_affine: plane.world_affine,
+            motion_opacity: plane.motion_opacity,
+            rest_content_bounds: plane.rest_content_bounds,
+            content_bounds: plane.content_bounds,
+            fingerprint: plane.fingerprint,
+            is_static: plane.is_static,
+            has_anim_fx_or_puppet,
+            sub_doc,
+        });
+    }
+    GpuMultiplanePlan { planes, shutter, particles, has_adjustment_plane }
+}
+
 #[cfg(test)]
 mod tests {
     use photocraft_color::{ColorMode, PixelFormat, SampleType};
@@ -2545,5 +2620,57 @@ mod tests {
         }
 
         purge_multiplane_cache();
+    }
+
+    #[test]
+    fn build_gpu_multiplane_plan_preserves_z_order_shutter_and_adjustment_flag() {
+        use photocraft_doc::{Adjustment, CameraMotionBlur, CameraParticles, ParticleKind};
+
+        let size = Size::new(128, 128);
+        let mut doc = Document::new("gpu-mp-plan", size, ColorMode::Rgb, SampleType::U8);
+        let near = make_rect_layer("Near", Rect::from_xywh(16, 16, 32, 32), [1.0, 0.2, 0.2, 1.0], -150.0, false);
+        let mid = make_rect_layer("Mid", Rect::from_xywh(32, 32, 32, 32), [0.2, 1.0, 0.2, 1.0], 0.0, true);
+        let far = make_rect_layer("Far", Rect::from_xywh(48, 48, 32, 32), [0.2, 0.2, 1.0, 1.0], 300.0, false);
+        doc.layers.push(near);
+        doc.layers.push(far);
+        doc.layers.push(mid);
+
+        let mut cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            motion_blur: CameraMotionBlur { enabled: true, shutter_angle: 180.0, samples: 6 },
+            particles: CameraParticles {
+                enabled: true,
+                kind: ParticleKind::Snow,
+                count: 80,
+                size_px: 8.0,
+                opacity: 0.9,
+                z_min: -100.0,
+                z_max: 200.0,
+                seed: 13,
+                ..CameraParticles::default()
+            },
+            ..CameraTrack::default()
+        };
+        cam.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+        cam.set_key(CameraKey { frame: 10, x: 60.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..CameraKey::default() });
+
+        let plan = build_gpu_multiplane_plan(&doc, &cam, 5, 24.0, size);
+        assert!(!plan.has_adjustment_plane);
+        assert_eq!(plan.planes.len(), 3);
+        // Back-to-front ordering: largest Z first (300 -> 0 -> -150).
+        assert!(plan.planes[0].z_depth > plan.planes[1].z_depth);
+        assert!(plan.planes[1].z_depth > plan.planes[2].z_depth);
+        assert_eq!(plan.planes[0].z_depth, 300.0);
+        assert_eq!(plan.planes[1].z_depth, 0.0);
+        assert_eq!(plan.planes[2].z_depth, -150.0);
+        assert_eq!(plan.shutter.len(), 6, "motion blur must populate 6 shutter samples");
+        assert!(!plan.particles.is_empty(), "active particles must be projected into plan");
+
+        // Adding an unclipped Adjustment layer sets has_adjustment_plane = true.
+        let mut adj_doc = doc.clone();
+        adj_doc.layers.push(Layer::new("InvertAdj", LayerContent::Adjustment(Adjustment::Invert)));
+        let adj_plan = build_gpu_multiplane_plan(&adj_doc, &cam, 5, 24.0, size);
+        assert!(adj_plan.has_adjustment_plane);
     }
 }

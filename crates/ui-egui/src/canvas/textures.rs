@@ -892,7 +892,7 @@ fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Op
         return None;
     }
     let (doc, raw_key) = display_doc(app, idx);
-    if gpu.supports_anim_gpu(&doc) {
+    if gpu.supports_anim_gpu(&doc) && gpu.is_anim_gpu_ready() {
         return None;
     }
     let k = interactive_proxy_factor(&committed_doc)?;
@@ -1003,7 +1003,7 @@ fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_
 }
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
-    if req.gpu.supports_anim_gpu(req.doc) {
+    if req.gpu.supports_anim_gpu(req.doc) && req.gpu.is_anim_gpu_ready() {
         let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
         let (_, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
         return app.ui.timeline.playing && !linked_ready && req.present;

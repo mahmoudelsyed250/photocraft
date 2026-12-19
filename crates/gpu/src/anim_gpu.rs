@@ -127,6 +127,38 @@ struct RenderFrameCtx<'a> {
     max_dim: u32,
 }
 
+/// Supported render-target and sampling formats probed from an adapter for [`AnimGpuRenderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimGpuFormats {
+    /// Accumulator format (`Rgba32Float`, `Rgba16Float`, or `Rgba8Unorm`).
+    pub acc: wgpu::TextureFormat,
+    /// Single-channel effect/blur map format (`R16Float` or `R8Unorm`).
+    pub map: wgpu::TextureFormat,
+    /// Whether `Rgba16Float` can be bound as a sampled texture (required for U16/F32 layers).
+    pub supports_rgba16f_sample: bool,
+}
+
+impl AnimGpuFormats {
+    /// Pure capability selection helper used by [`AnimGpuRenderer::preferred_formats`] and unit tests.
+    fn choose(
+        acc_ok: impl Fn(wgpu::TextureFormat) -> bool,
+        map_ok: impl Fn(wgpu::TextureFormat) -> bool,
+        supports_rgba16f_sample: bool,
+    ) -> Option<Self> {
+        let acc = [
+            wgpu::TextureFormat::Rgba32Float,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]
+        .into_iter()
+        .find(|&f| acc_ok(f))?;
+        let map = [wgpu::TextureFormat::R16Float, wgpu::TextureFormat::R8Unorm]
+            .into_iter()
+            .find(|&f| map_ok(f))?;
+        Some(Self { acc, map, supports_rgba16f_sample })
+    }
+}
+
 struct Pipelines {
     puppet_bgl: wgpu::BindGroupLayout,
     blur_bgl: wgpu::BindGroupLayout,
@@ -139,10 +171,10 @@ struct Pipelines {
     compose_bgl: wgpu::BindGroupLayout,
     puppet_rgba: wgpu::RenderPipeline,
     puppet_mask_r8: wgpu::RenderPipeline,
-    puppet_mask_r16f: wgpu::RenderPipeline,
+    puppet_mask_r16f: Option<wgpu::RenderPipeline>,
     blur_r8: wgpu::RenderPipeline,
-    blur_r16f: wgpu::RenderPipeline,
-    blur_alpha_r16f: wgpu::RenderPipeline,
+    blur_r16f: Option<wgpu::RenderPipeline>,
+    blur_alpha: wgpu::RenderPipeline,
     anim_drift: wgpu::RenderPipeline,
     anim_motion: wgpu::RenderPipeline,
     anim_cel: wgpu::RenderPipeline,
@@ -155,7 +187,7 @@ struct Pipelines {
 /// Self-contained wgpu animation compositor for LayerPuppet, LayerAnimFx, and LayerMotion.
 pub struct AnimGpuRenderer {
     pipes: Pipelines,
-    acc_format: wgpu::TextureFormat,
+    formats: AnimGpuFormats,
     dummy_rgba: Tex,
     dummy_r: Tex,
     surface_cache: HashMap<SurfaceCacheKey, CachedSurface>,
@@ -165,10 +197,32 @@ pub struct AnimGpuRenderer {
     acc_size: [u32; 2],
     acc_pool: Vec<Tex>,
     scratch_pool: Vec<ScratchEntry>,
+    warmed_up: bool,
     health: Option<DeviceHealth>,
 }
 
 impl AnimGpuRenderer {
+    /// Probes `adapter` for the highest-precision render-target and map formats supported by
+    /// [`AnimGpuRenderer`]. Returns `None` if even `Rgba8Unorm` + `R8Unorm` are unavailable.
+    pub fn preferred_formats(adapter: &wgpu::Adapter) -> Option<AnimGpuFormats> {
+        let acc_req = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let map_req = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST;
+        let supports_rgba16f_sample = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING);
+        AnimGpuFormats::choose(
+            |f| adapter.get_texture_format_features(f).allowed_usages.contains(acc_req),
+            |f| adapter.get_texture_format_features(f).allowed_usages.contains(map_req),
+            supports_rgba16f_sample,
+        )
+    }
+
     /// Checks whether `doc` can be composited on GPU by [`AnimGpuRenderer`] on a device whose
     /// maximum 2D texture side is `max_dim`.
     pub fn supports(doc: &Document, max_dim: u32) -> Result<(), Unsupported> {
@@ -188,14 +242,37 @@ impl AnimGpuRenderer {
         validate_layers(&doc.layers, doc.bounds(), frame, max_dim, 0, 0)
     }
 
-    /// Creates a new [`AnimGpuRenderer`] for `device` targeting `acc_format` (`Rgba32Float` or
-    /// `Rgba16Float`). Wrapped in `first_error` so shader/pipeline failures return `Err`.
-    pub fn new(device: &wgpu::Device, acc_format: wgpu::TextureFormat) -> Result<Self, Unsupported> {
-        let (renderer, error) = first_error(device, || Self::build(device, acc_format));
+    /// Checks whether `doc` is supported on a renderer configured with `formats`.
+    pub fn supports_with_formats(doc: &Document, max_dim: u32, formats: AnimGpuFormats) -> Result<(), Unsupported> {
+        Self::supports(doc, max_dim)?;
+        if formats.acc == wgpu::TextureFormat::Rgba8Unorm && doc.depth == SampleType::F32 {
+            return Err(Unsupported("anim-gpu: F32 document requires float accumulator".into()));
+        }
+        if !formats.supports_rgba16f_sample && matches!(doc.depth, SampleType::U16 | SampleType::F32) {
+            return Err(Unsupported("anim-gpu: U16/F32 document requires Rgba16Float sampling".into()));
+        }
+        if !formats.supports_rgba16f_sample && layers_have_high_bit_surface(&doc.layers, 0) {
+            return Err(Unsupported("anim-gpu: U16/F32 layer surface requires Rgba16Float sampling".into()));
+        }
+        Ok(())
+    }
+
+    /// Creates a new [`AnimGpuRenderer`] for `device` using probed `formats`.
+    /// Wrapped in `first_error` so shader/pipeline failures return `Err`.
+    pub fn new(device: &wgpu::Device, formats: AnimGpuFormats) -> Result<Self, Unsupported> {
+        let (renderer, error) = first_error(device, || Self::build(device, formats));
         match error {
             Some(e) => Err(Unsupported(format!("couldn't build anim-gpu pipelines: {e}"))),
             None => Ok(renderer),
         }
+    }
+
+    /// Sets the VRAM budget (in bytes, clamped to at least 64 MiB) for cached surfaces and
+    /// immediately evicts excess entries.
+    pub fn set_cache_budget(&mut self, bytes: u64) {
+        self.cache_budget = bytes.max(64 << 20);
+        self.tick = self.tick.saturating_add(1);
+        self.evict_cache_for(0);
     }
 
     /// Attaches a shared [`DeviceHealth`] watcher so device loss/errors abort cleanly.
@@ -236,7 +313,7 @@ impl AnimGpuRenderer {
             return Err(Unsupported(f.to_string()));
         }
         let max_dim = device.limits().max_texture_dimension_2d;
-        Self::supports(doc, max_dim)?;
+        Self::supports_with_formats(doc, max_dim, self.formats)?;
 
         let result = scoped_work(device, self.health.clone(), || {
             self.render_inner(device, queue, doc, max_dim, &mut sink)
@@ -247,12 +324,12 @@ impl AnimGpuRenderer {
         result
     }
 
-    fn build(device: &wgpu::Device, acc_format: wgpu::TextureFormat) -> Self {
+    fn build(device: &wgpu::Device, formats: AnimGpuFormats) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pc_anim_gpu"),
             source: wgpu::ShaderSource::Wgsl(ANIM_GPU_SHADER.into()),
         });
-        let pipes = build_pipelines(device, &module, acc_format);
+        let pipes = build_pipelines(device, &module, formats);
         let dummy_rgba = Tex::new(
             device,
             "pc_anim_dummy_rgba",
@@ -271,7 +348,7 @@ impl AnimGpuRenderer {
         );
         Self {
             pipes,
-            acc_format,
+            formats,
             dummy_rgba,
             dummy_r,
             surface_cache: HashMap::new(),
@@ -281,6 +358,7 @@ impl AnimGpuRenderer {
             acc_size: [0, 0],
             acc_pool: Vec::new(),
             scratch_pool: Vec::new(),
+            warmed_up: false,
             health: None,
         }
     }
@@ -293,6 +371,12 @@ impl AnimGpuRenderer {
         max_dim: u32,
         sink: &mut impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
     ) -> Result<Stats, Unsupported> {
+        if !self.warmed_up {
+            // Land the first submission after device creation on an empty command buffer so
+            // Linux AMD RADV does not drop the first rendered frame.
+            queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+            self.warmed_up = true;
+        }
         self.tick = self.tick.saturating_add(1);
         let doc_size = [doc.size.width, doc.size.height];
         if self.acc_size != doc_size {
@@ -343,7 +427,7 @@ impl AnimGpuRenderer {
             "pc_anim_acc",
             size[0],
             size[1],
-            self.acc_format,
+            self.formats.acc,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         )
     }
@@ -459,7 +543,7 @@ impl AnimGpuRenderer {
             return Ok(Some(hit));
         }
 
-        let (format, bytes, default_pixel, bpp) = encode_content_surface(surf, bounds)?;
+        let (format, bytes, default_pixel, bpp) = encode_content_surface(surf, bounds, self.formats.supports_rgba16f_sample)?;
         let tex = upload_2d_texture(rctx.device, rctx.queue, "pc_anim_layer", [bounds.width(), bounds.height()], format, &bytes, bpp);
         let tex_bytes = u64::from(bounds.width()) * u64::from(bounds.height()) * u64::from(bpp);
         stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(surf.tile_count().max(1));
@@ -502,14 +586,15 @@ impl AnimGpuRenderer {
             return Ok(Some(hit));
         }
 
-        let (format, bytes, default_val, bpp) = encode_mask_surface(surf, bounds)?;
+        let allow_r16f = self.formats.map == wgpu::TextureFormat::R16Float;
+        let (format, bytes, default_val, bpp) = encode_mask_surface(surf, bounds, allow_r16f)?;
         let uploaded = upload_2d_texture(rctx.device, rctx.queue, "pc_anim_mask", [bounds.width(), bounds.height()], format, &bytes, bpp);
         let tex_bytes = u64::from(bounds.width()) * u64::from(bounds.height()) * u64::from(bpp);
         stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(surf.tile_count().max(1));
         stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(tex_bytes as usize);
 
         let final_tex = if do_blur {
-            self.run_blur_gpu(rctx.device, encoder, &uploaded.view, bounds.width(), bounds.height(), format, false, feather_radius, stats)
+            self.run_blur_gpu(rctx.device, encoder, &uploaded.view, bounds.width(), bounds.height(), format, false, feather_radius, false, stats)
         } else {
             uploaded
         };
@@ -538,6 +623,7 @@ impl AnimGpuRenderer {
         out_format: wgpu::TextureFormat,
         src_is_alpha: bool,
         radius: f32,
+        use_scratch: bool,
         stats: &mut Stats,
     ) -> Tex {
         if radius > 8.0 && w >= 256 && h >= 256 {
@@ -546,21 +632,25 @@ impl AnimGpuRenderer {
             let dh = h.div_ceil(factor).max(1);
             let down = self.acquire_scratch(device, dw, dh, out_format);
             self.dispatch_blur_pass(device, encoder, src_view, &down.view, (w, h), (dw, dh), (0, 0), factor as i32, 1, &[], out_format, src_is_alpha, stats);
-            let blurred_small = self.run_blur_full_res(device, encoder, &down.view, dw, dh, out_format, false, radius / factor as f32, stats);
+            let blurred_small = self.run_blur_full_res(device, encoder, &down.view, dw, dh, out_format, false, radius / factor as f32, true, stats);
             self.release_scratch(dw, dh, out_format, down);
-            let up = Tex::new(
-                device,
-                "pc_anim_blur_up",
-                w,
-                h,
-                out_format,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            );
+            let up = if use_scratch {
+                self.acquire_scratch(device, w, h, out_format)
+            } else {
+                Tex::new(
+                    device,
+                    "pc_anim_blur_up",
+                    w,
+                    h,
+                    out_format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                )
+            };
             self.dispatch_blur_pass(device, encoder, &blurred_small.view, &up.view, (dw, dh), (w, h), (0, 0), 0, 2, &[], out_format, false, stats);
             self.release_scratch(dw, dh, out_format, blurred_small);
             return up;
         }
-        self.run_blur_full_res(device, encoder, src_view, w, h, out_format, src_is_alpha, radius, stats)
+        self.run_blur_full_res(device, encoder, src_view, w, h, out_format, src_is_alpha, radius, use_scratch, stats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -574,20 +664,25 @@ impl AnimGpuRenderer {
         out_format: wgpu::TextureFormat,
         src_is_alpha: bool,
         radius: f32,
+        use_scratch: bool,
         stats: &mut Stats,
     ) -> Tex {
         let weights = build_gaussian_half_kernel(radius);
         let rad = (weights.len().saturating_sub(1)).min(64) as i32;
         let tmp = self.acquire_scratch(device, w, h, out_format);
         self.dispatch_blur_pass(device, encoder, src_view, &tmp.view, (w, h), (w, h), (1, 0), rad, 0, &weights, out_format, src_is_alpha, stats);
-        let dst = Tex::new(
-            device,
-            "pc_anim_blur_out",
-            w,
-            h,
-            out_format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        );
+        let dst = if use_scratch {
+            self.acquire_scratch(device, w, h, out_format)
+        } else {
+            Tex::new(
+                device,
+                "pc_anim_blur_out",
+                w,
+                h,
+                out_format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            )
+        };
         self.dispatch_blur_pass(device, encoder, &tmp.view, &dst.view, (w, h), (w, h), (0, 1), rad, 0, &weights, out_format, false, stats);
         self.release_scratch(w, h, out_format, tmp);
         dst
@@ -627,11 +722,11 @@ impl AnimGpuRenderer {
             ],
         });
         let pipe = if src_is_alpha {
-            &self.pipes.blur_alpha_r16f
+            &self.pipes.blur_alpha
         } else if out_format == wgpu::TextureFormat::R8Unorm {
             &self.pipes.blur_r8
         } else {
-            &self.pipes.blur_r16f
+            self.pipes.blur_r16f.as_ref().unwrap_or(&self.pipes.blur_r8)
         };
         draw_fullscreen(encoder, dst_view, pipe, &bg, "pc_anim_blur");
         stats.passes += 1;
@@ -689,7 +784,7 @@ impl AnimGpuRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: ubuf.as_entire_binding() },
             ],
         });
-        let dst_tex = self.acquire_scratch(rctx.device, dw, dh, self.acc_format);
+        let dst_tex = self.acquire_scratch(rctx.device, dw, dh, self.formats.acc);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pc_anim_puppet"),
@@ -711,7 +806,7 @@ impl AnimGpuRenderer {
         }
         stats.passes += 1;
 
-        let mut returns = vec![(dw, dh, self.acc_format, dst_tex.clone())];
+        let mut returns = vec![(dw, dh, self.formats.acc, dst_tex.clone())];
         let deformed_tr = TexRect {
             tex: dst_tex,
             origin: [dst_rect.x0, dst_rect.y0],
@@ -744,7 +839,7 @@ impl AnimGpuRenderer {
         let (dw, dh) = (dst_rect.width(), dst_rect.height());
         let def_v = m.surface.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
         let src_mask = self.upload_mask_surface(rctx, encoder, &m.surface, CachedTexRole::PixelMask, 0.0, stats)?;
-        let m_fmt = if m.surface.format().sample == SampleType::U8 {
+        let m_fmt = if m.surface.format().sample == SampleType::U8 || self.formats.map != wgpu::TextureFormat::R16Float {
             wgpu::TextureFormat::R8Unorm
         } else {
             wgpu::TextureFormat::R16Float
@@ -776,7 +871,10 @@ impl AnimGpuRenderer {
         let m_pipe = if m_fmt == wgpu::TextureFormat::R8Unorm {
             &self.pipes.puppet_mask_r8
         } else {
-            &self.pipes.puppet_mask_r16f
+            self.pipes
+                .puppet_mask_r16f
+                .as_ref()
+                .ok_or_else(|| Unsupported("anim-gpu: R16Float puppet mask pipeline unavailable".into()))?
         };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -803,7 +901,7 @@ impl AnimGpuRenderer {
         stats.passes += 1;
         let feather_sigma = photocraft_compose::masks::feather_sigma(m.feather);
         let final_m = if feather_sigma > 0.0 {
-            let blurred = self.run_blur_gpu(rctx.device, encoder, &dst_m.view, dw, dh, m_fmt, false, feather_sigma * 2.0, stats);
+            let blurred = self.run_blur_gpu(rctx.device, encoder, &dst_m.view, dw, dh, m_fmt, false, feather_sigma * 2.0, true, stats);
             self.release_scratch(dw, dh, m_fmt, dst_m);
             blurred
         } else {
@@ -848,7 +946,7 @@ impl AnimGpuRenderer {
         }
 
         // Blit rest-pose base content + linked mask into ping-pong A covering `work_rect`.
-        let mut cur = self.acquire_scratch(rctx.device, ww, wh, self.acc_format);
+        let mut cur = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
         self.dispatch_compose_pass(
             rctx,
             encoder,
@@ -871,9 +969,9 @@ impl AnimGpuRenderer {
             let ox = eval_drift_axis_offset(fx.drift.speed_x_px_s, fx.drift.wrap_x, ww as f32, &fx.timing, rctx.frame, rctx.fps, rctx.duration) * env;
             let oy = eval_drift_axis_offset(fx.drift.speed_y_px_s, fx.drift.wrap_y, wh as f32, &fx.timing, rctx.frame, rctx.fps, rctx.duration) * env;
             if ox.abs() > 1e-6 || oy.abs() > 1e-6 {
-                let next = self.acquire_scratch(rctx.device, ww, wh, self.acc_format);
+                let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
                 self.dispatch_drift_pass(rctx.device, encoder, &cur.view, &next.view, ww, wh, ox, oy, fx.drift.wrap_x, fx.drift.wrap_y, stats);
-                self.release_scratch(ww, wh, self.acc_format, cur);
+                self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
         }
@@ -882,7 +980,7 @@ impl AnimGpuRenderer {
         if fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled {
             let (mask_mode, mask_default_or_uniform, mask_invert, mask_tex) = self.prepare_motion_mask(rctx, encoder, fx.motion_mask.as_ref(), work_rect, stats)?;
             if mask_mode != 1 || mask_default_or_uniform > 1e-6 {
-                let next = self.acquire_scratch(rctx.device, ww, wh, self.acc_format);
+                let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
                 self.dispatch_motion_pass(
                     rctx,
                     encoder,
@@ -898,7 +996,7 @@ impl AnimGpuRenderer {
                     mask_tex.as_ref(),
                     stats,
                 );
-                self.release_scratch(ww, wh, self.acc_format, cur);
+                self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
         }
@@ -907,7 +1005,7 @@ impl AnimGpuRenderer {
         if fx.cel_shading.enabled {
             let next_opt = self.run_cel_pass(rctx, encoder, &fx.cel_shading, env, ww, wh, &cur.view, stats);
             if let Some(next) = next_opt {
-                self.release_scratch(ww, wh, self.acc_format, cur);
+                self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
         }
@@ -916,9 +1014,9 @@ impl AnimGpuRenderer {
         if fx.water.enabled {
             let refl_op = finite_clamp(fx.water.reflection_opacity, 0.85, 0.0, 1.0) * env;
             if refl_op > 1e-6 {
-                let next = self.acquire_scratch(rctx.device, ww, wh, self.acc_format);
+                let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
                 self.dispatch_water_pass(rctx, encoder, &fx.water, &fx.timing, env, work_rect, &cur.view, &next.view, stats);
-                self.release_scratch(ww, wh, self.acc_format, cur);
+                self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
         }
@@ -928,9 +1026,9 @@ impl AnimGpuRenderer {
             let intensity = finite_clamp(fx.light_rays.intensity, 0.65, 0.0, 3.0) * env;
             let threshold = finite_clamp(fx.light_rays.threshold, 0.35, 0.0, 1.0);
             if intensity > 1e-6 && threshold < 1.0 {
-                let next = self.acquire_scratch(rctx.device, ww, wh, self.acc_format);
+                let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
                 self.dispatch_rays_pass(rctx, encoder, &fx.light_rays, &fx.timing, env, work_rect, &cur.view, &next.view, stats);
-                self.release_scratch(ww, wh, self.acc_format, cur);
+                self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
         }
@@ -941,7 +1039,7 @@ impl AnimGpuRenderer {
             size: [ww, wh],
             default_pixel: [0.0; 4],
         };
-        Ok(Some((tr, (ww, wh, self.acc_format, cur))))
+        Ok(Some((tr, (ww, wh, self.formats.acc, cur))))
     }
 
     fn prepare_motion_mask(
@@ -1131,13 +1229,15 @@ impl AnimGpuRenderer {
 
         let sh_rad = 0.8 + sh_soft * sh_w * 0.35;
         let rim_rad = 0.8 + rim_soft * rim_w * 0.35;
-        let map_fmt = wgpu::TextureFormat::R16Float;
-        let sh_tex = do_shadow.then(|| self.run_blur_gpu(rctx.device, encoder, src_view, ww, wh, map_fmt, true, sh_rad, stats));
+        let map_fmt = self.formats.map;
+        let sh_tex = do_shadow.then(|| self.run_blur_gpu(rctx.device, encoder, src_view, ww, wh, map_fmt, true, sh_rad, true, stats));
+        let mut rim_shared = false;
         let rim_tex = if do_rim {
             if let Some(st) = sh_tex.as_ref().filter(|_| (sh_rad - rim_rad).abs() <= 1e-4) {
+                rim_shared = true;
                 Some(st.clone())
             } else {
-                Some(self.run_blur_gpu(rctx.device, encoder, src_view, ww, wh, map_fmt, true, rim_rad, stats))
+                Some(self.run_blur_gpu(rctx.device, encoder, src_view, ww, wh, map_fmt, true, rim_rad, true, stats))
             }
         } else {
             None
@@ -1175,9 +1275,15 @@ impl AnimGpuRenderer {
                 wgpu::BindGroupEntry { binding: 7, resource: ubuf.as_entire_binding() },
             ],
         });
-        let dst = self.acquire_scratch(rctx.device, ww, wh, self.acc_format);
+        let dst = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
         draw_fullscreen(encoder, &dst.view, &self.pipes.anim_cel, &bg, "pc_anim_cel");
         stats.passes += 1;
+        if let Some(t) = sh_tex {
+            self.release_scratch(ww, wh, map_fmt, t);
+        }
+        if !rim_shared && let Some(t) = rim_tex {
+            self.release_scratch(ww, wh, map_fmt, t);
+        }
         Some(dst)
     }
 
@@ -1293,7 +1399,8 @@ impl AnimGpuRenderer {
         let ubuf = make_uniform_buf(rctx.device, "pc_anim_rays_u", &bytes);
 
         let (ww, wh) = (work_rect.width(), work_rect.height());
-        let emit_tex = self.acquire_scratch(rctx.device, ww, wh, wgpu::TextureFormat::R16Float);
+        let map_fmt = self.formats.map;
+        let emit_tex = self.acquire_scratch(rctx.device, ww, wh, map_fmt);
         let emit_bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_emit_bg"),
             layout: &self.pipes.emit_bgl,
@@ -1316,7 +1423,7 @@ impl AnimGpuRenderer {
         });
         draw_fullscreen(encoder, dst_view, &self.pipes.anim_rays, &rays_bg, "pc_anim_rays");
         stats.passes += 1;
-        self.release_scratch(ww, wh, wgpu::TextureFormat::R16Float, emit_tex);
+        self.release_scratch(ww, wh, map_fmt, emit_tex);
     }
 
     // ---- Pass 4: Layer Tree, Groups, Clipping, Compose -------------------------------------
@@ -1380,7 +1487,7 @@ impl AnimGpuRenderer {
             return Ok(backdrop);
         }
 
-        let source = self.prepare_layer_source(rctx, encoder, layer, dst_rect, stats)?;
+        let source = self.prepare_layer_source(rctx, encoder, layer, dst_rect, &world_affine, stats)?;
         let out = if has_clipped {
             self.render_clipping_unit(rctx, encoder, layer, &source, clipped, backdrop, dst_rect, world_affine, ancestor_affine, eff_opacity, stats)?
         } else {
@@ -1510,7 +1617,7 @@ impl AnimGpuRenderer {
             if !affine_is_identity(&sib_world) && sib_world.inverse().is_none() {
                 continue;
             }
-            let sib_src = self.prepare_layer_source(rctx, encoder, sib, dst_rect, stats)?;
+            let sib_src = self.prepare_layer_source(rctx, encoder, sib, dst_rect, &sib_world, stats)?;
             let next = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
             self.dispatch_compose_pass(
                 rctx,
@@ -1586,6 +1693,7 @@ impl AnimGpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
         parent_dst_rect: Rect,
+        world_affine: &Affine,
         stats: &mut Stats,
     ) -> Result<LayerSource, Unsupported> {
         let mut scratch_returns = Vec::new();
@@ -1595,7 +1703,7 @@ impl AnimGpuRenderer {
 
         match &layer.content {
             LayerContent::Group(g) => {
-                let child_rect = isolated_group_rect(layer, rctx.canvas, parent_dst_rect, rctx.max_dim);
+                let child_rect = isolated_group_rect(layer, world_affine, rctx.canvas, parent_dst_rect, rctx.max_dim);
                 let child_acc = self.acquire_cleared_acc(rctx.device, encoder, [child_rect.width(), child_rect.height()]);
                 let done = self.render_stack(rctx, encoder, &g.children, child_acc, child_rect, Affine::IDENTITY, stats)?;
                 let tr = TexRect {
@@ -1604,7 +1712,7 @@ impl AnimGpuRenderer {
                     size: [child_rect.width(), child_rect.height()],
                     default_pixel: [0.0; 4],
                 };
-                scratch_returns.push((child_rect.width(), child_rect.height(), self.acc_format, done));
+                scratch_returns.push((child_rect.width(), child_rect.height(), self.formats.acc, done));
                 tex = Some(tr);
             }
             LayerContent::Fill(Fill::Solid(c)) => {
@@ -1905,8 +2013,28 @@ fn affine_is_identity(aff: &Affine) -> bool {
     aff.m.iter().zip(Affine::IDENTITY.m).all(|(&a, b)| a.is_finite() && (a - b).abs() < 1e-5)
 }
 
-fn isolated_group_rect(layer: &Layer, canvas: Rect, fallback: Rect, max_dim: u32) -> Rect {
-    if !layer.has_active_anim_motion() {
+fn layers_have_high_bit_surface(layers: &[Layer], depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    for l in layers {
+        if !l.visible {
+            continue;
+        }
+        if l.surface().is_some_and(|s| matches!(s.format().sample, SampleType::U16 | SampleType::F32)) {
+            return true;
+        }
+        if let LayerContent::Group(g) = &l.content
+            && layers_have_high_bit_surface(&g.children, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn isolated_group_rect(layer: &Layer, world_affine: &Affine, canvas: Rect, fallback: Rect, max_dim: u32) -> Rect {
+    if !layer.has_active_anim_motion() && affine_is_identity(world_affine) {
         return fallback;
     }
     let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
@@ -1949,7 +2077,11 @@ fn surface_default_rgba(s: &Surface) -> [f32; 4] {
     photocraft_raster::to_rgba(&s.format(), &s.default_pixel())
 }
 
-fn encode_content_surface(s: &Surface, bounds: Rect) -> Result<(wgpu::TextureFormat, Vec<u8>, [f32; 4], u32), Unsupported> {
+fn encode_content_surface(
+    s: &Surface,
+    bounds: Rect,
+    supports_rgba16f_sample: bool,
+) -> Result<(wgpu::TextureFormat, Vec<u8>, [f32; 4], u32), Unsupported> {
     let fmt = s.format();
     let default_px = surface_default_rgba(s);
     let w = bounds.width() as usize;
@@ -1980,6 +2112,9 @@ fn encode_content_surface(s: &Surface, bounds: Rect) -> Result<(wgpu::TextureFor
         }
         Ok((wgpu::TextureFormat::Rgba8Unorm, out, default_px, 4))
     } else {
+        if !supports_rgba16f_sample {
+            return Err(Unsupported("anim-gpu: adapter cannot sample Rgba16Float layer surface".into()));
+        }
         let mut out = Vec::with_capacity(n * 8);
         for px in raw.chunks_exact(ch) {
             let rgba = photocraft_raster::to_rgba(&fmt, px);
@@ -1991,7 +2126,11 @@ fn encode_content_surface(s: &Surface, bounds: Rect) -> Result<(wgpu::TextureFor
     }
 }
 
-fn encode_mask_surface(s: &Surface, bounds: Rect) -> Result<(wgpu::TextureFormat, Vec<u8>, f32, u32), Unsupported> {
+fn encode_mask_surface(
+    s: &Surface,
+    bounds: Rect,
+    allow_r16f: bool,
+) -> Result<(wgpu::TextureFormat, Vec<u8>, f32, u32), Unsupported> {
     let fmt = s.format();
     let default_v = s.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
     let w = bounds.width() as usize;
@@ -2007,7 +2146,7 @@ fn encode_mask_surface(s: &Surface, bounds: Rect) -> Result<(wgpu::TextureFormat
 
     let raw = s.try_read_region(bounds).map_err(|_| Unsupported("anim-gpu: unreadable mask tile".into()))?;
     let ch = fmt.channels().max(1);
-    if fmt.sample == SampleType::U8 {
+    if fmt.sample == SampleType::U8 || !allow_r16f {
         let mut out = Vec::with_capacity(n);
         for px in raw.chunks_exact(ch) {
             let v = px.first().copied().unwrap_or(default_v).clamp(0.0, 1.0);
@@ -2345,7 +2484,10 @@ fn make_puppet_pipeline(
     })
 }
 
-fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, acc_format: wgpu::TextureFormat) -> Pipelines {
+fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, formats: AnimGpuFormats) -> Pipelines {
+    let acc_format = formats.acc;
+    let map_format = formats.map;
+    let has_r16f = map_format == wgpu::TextureFormat::R16Float;
     let frag = wgpu::ShaderStages::FRAGMENT;
     let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
 
@@ -2389,15 +2531,19 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, acc_forma
     Pipelines {
         puppet_rgba: make_puppet_pipeline(device, module, &puppet_bgl, "fs_puppet", acc_format, "pc_anim_puppet"),
         puppet_mask_r8: make_puppet_pipeline(device, module, &puppet_bgl, "fs_puppet_mask", wgpu::TextureFormat::R8Unorm, "pc_anim_puppet_mask_r8"),
-        puppet_mask_r16f: make_puppet_pipeline(device, module, &puppet_bgl, "fs_puppet_mask", wgpu::TextureFormat::R16Float, "pc_anim_puppet_mask_r16f"),
+        puppet_mask_r16f: has_r16f.then(|| {
+            make_puppet_pipeline(device, module, &puppet_bgl, "fs_puppet_mask", wgpu::TextureFormat::R16Float, "pc_anim_puppet_mask_r16f")
+        }),
         blur_r8: make_fullscreen_pipeline(device, module, &blur_bgl, "fs_blur_r", wgpu::TextureFormat::R8Unorm, "pc_anim_blur_r8"),
-        blur_r16f: make_fullscreen_pipeline(device, module, &blur_bgl, "fs_blur_r", wgpu::TextureFormat::R16Float, "pc_anim_blur_r16f"),
-        blur_alpha_r16f: make_fullscreen_pipeline(device, module, &blur_bgl, "fs_blur_alpha", wgpu::TextureFormat::R16Float, "pc_anim_blur_alpha"),
+        blur_r16f: has_r16f.then(|| {
+            make_fullscreen_pipeline(device, module, &blur_bgl, "fs_blur_r", wgpu::TextureFormat::R16Float, "pc_anim_blur_r16f")
+        }),
+        blur_alpha: make_fullscreen_pipeline(device, module, &blur_bgl, "fs_blur_alpha", map_format, "pc_anim_blur_alpha"),
         anim_drift: make_fullscreen_pipeline(device, module, &drift_bgl, "fs_anim_drift", acc_format, "pc_anim_drift"),
         anim_motion: make_fullscreen_pipeline(device, module, &motion_bgl, "fs_anim_motion", acc_format, "pc_anim_motion"),
         anim_cel: make_fullscreen_pipeline(device, module, &cel_bgl, "fs_anim_cel", acc_format, "pc_anim_cel"),
         anim_water: make_fullscreen_pipeline(device, module, &water_bgl, "fs_anim_water", acc_format, "pc_anim_water"),
-        anim_emit: make_fullscreen_pipeline(device, module, &emit_bgl, "fs_anim_emit", wgpu::TextureFormat::R16Float, "pc_anim_emit"),
+        anim_emit: make_fullscreen_pipeline(device, module, &emit_bgl, "fs_anim_emit", map_format, "pc_anim_emit"),
         anim_rays: make_fullscreen_pipeline(device, module, &rays_bgl, "fs_anim_rays", acc_format, "pc_anim_rays"),
         compose: make_fullscreen_pipeline(device, module, &compose_bgl, "fs_compose", acc_format, "pc_anim_compose"),
         puppet_bgl,
@@ -2527,5 +2673,55 @@ mod tests {
         ] {
             assert!(module.entry_points.iter().any(|entry| entry.name == ep), "missing entry point {ep}");
         }
+    }
+
+    #[test]
+    fn anim_gpu_formats_degrade_cleanly_for_legacy_adapters() {
+        // Legacy OpenGL-class adapter lacking float render targets and Rgba16Float sampling.
+        let legacy = AnimGpuFormats::choose(
+            |f| f == wgpu::TextureFormat::Rgba8Unorm,
+            |f| f == wgpu::TextureFormat::R8Unorm,
+            false,
+        )
+        .expect("Rgba8Unorm + R8Unorm fallback must succeed");
+        assert_eq!(legacy.acc, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(legacy.map, wgpu::TextureFormat::R8Unorm);
+        assert!(!legacy.supports_rgba16f_sample);
+
+        // Mid-tier adapter: Rgba16Float acc, R8Unorm map (no R16Float render target), Rgba16Float sampling.
+        let mid = AnimGpuFormats::choose(
+            |f| matches!(f, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba8Unorm),
+            |f| f == wgpu::TextureFormat::R8Unorm,
+            true,
+        )
+        .expect("Rgba16Float + R8Unorm fallback must succeed");
+        assert_eq!(mid.acc, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(mid.map, wgpu::TextureFormat::R8Unorm);
+        assert!(mid.supports_rgba16f_sample);
+
+        // Adapter supporting nothing returns None.
+        assert!(AnimGpuFormats::choose(|_| false, |_| true, false).is_none());
+        assert!(AnimGpuFormats::choose(|_| true, |_| false, false).is_none());
+
+        // U8 RGB doc remains eligible on legacy formats, whereas HDR F32 and U16 docs are rejected.
+        let u8_doc = animated_rgb_doc();
+        assert!(AnimGpuRenderer::supports_with_formats(&u8_doc, 4096, legacy).is_ok());
+
+        let mut f32_doc = animated_rgb_doc();
+        f32_doc.depth = SampleType::F32;
+        assert!(matches!(AnimGpuRenderer::supports_with_formats(&f32_doc, 4096, legacy), Err(Unsupported(_))));
+
+        // Even with supports_rgba16f_sample = true, Rgba8Unorm acc rejects HDR F32 docs.
+        let legacy_with_f16_sample = AnimGpuFormats { supports_rgba16f_sample: true, ..legacy };
+        assert!(matches!(
+            AnimGpuRenderer::supports_with_formats(&f32_doc, 4096, legacy_with_f16_sample),
+            Err(Unsupported(_))
+        ));
+        assert!(AnimGpuRenderer::supports_with_formats(&u8_doc, 4096, legacy_with_f16_sample).is_ok());
+
+        let mut u16_doc = animated_rgb_doc();
+        u16_doc.depth = SampleType::U16;
+        assert!(matches!(AnimGpuRenderer::supports_with_formats(&u16_doc, 4096, legacy), Err(Unsupported(_))));
+        assert!(AnimGpuRenderer::supports_with_formats(&u16_doc, 4096, mid).is_ok());
     }
 }

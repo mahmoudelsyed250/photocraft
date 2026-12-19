@@ -154,6 +154,49 @@ enum HighPolicy {
 }
 
 type AnimGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<std::sync::Mutex<photocraft_gpu::AnimGpuRenderer>>>>>;
+type CameraGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<std::sync::Mutex<photocraft_gpu::CameraGpuRenderer>>>>>;
+
+const MAX_CAMERA_GPU_PREVIEW_SLOTS: usize = 4;
+
+struct CameraPreviewGpuSlot {
+    key: (u64, u32, u32, bool),
+    doc_id: u64,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: [u32; 2],
+    tex_id: egui::TextureId,
+    scene_fp: u64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CameraPreviewGpuPool {
+    slots: Vec<CameraPreviewGpuSlot>,
+    tick: u64,
+}
+
+fn anim_gpu_budget_from_bytes(bytes: u64) -> u64 {
+    (bytes / 2).clamp(64 << 20, photocraft_gpu::anim_gpu::DEFAULT_ANIM_GPU_CACHE_BYTES)
+}
+
+fn camera_gpu_budget_from_bytes(bytes: u64) -> u64 {
+    (bytes / 4).clamp(64 << 20, photocraft_gpu::camera_gpu::DEFAULT_CAMERA_GPU_CACHE_BYTES)
+}
+
+fn make_camera_preview_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pc_camera_preview_rgba8"),
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
 
 /// Uploads documents to the GPU and paints them. Cheap to clone.
 ///
@@ -179,6 +222,11 @@ pub struct GpuCanvas {
     /// Self-contained GPU animation compositor, lazily built on a background thread when first needed.
     anim_gpu: AnimGpuSlot,
     anim_gpu_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Self-contained GPU 2D/2.5D camera, multiplane, particles & Post-FX preview renderer.
+    camera_gpu: CameraGpuSlot,
+    camera_gpu_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Bounded 4-slot LRU pool of native `Rgba8Unorm` camera preview textures registered with `egui_wgpu`.
+    camera_preview_pool: std::sync::Arc<std::sync::Mutex<CameraPreviewGpuPool>>,
 }
 
 /// Whether `regenerate_mips` builds each level in a scratch texture and copies it back: on
@@ -249,6 +297,9 @@ impl GpuCanvas {
             compositor_completion: Default::default(),
             anim_gpu: Default::default(),
             anim_gpu_started: Default::default(),
+            camera_gpu: Default::default(),
+            camera_gpu_started: Default::default(),
+            camera_preview_pool: Default::default(),
         }
     }
 
@@ -262,7 +313,15 @@ impl GpuCanvas {
         {
             return false;
         }
-        photocraft_gpu::AnimGpuRenderer::supports(doc, self.max_texture_side() as u32).is_ok()
+        let Some(formats) = photocraft_gpu::AnimGpuRenderer::preferred_formats(&self.rs.adapter) else {
+            return false;
+        };
+        photocraft_gpu::AnimGpuRenderer::supports_with_formats(doc, self.max_texture_side() as u32, formats).is_ok()
+    }
+
+    /// Whether [`photocraft_gpu::AnimGpuRenderer`] has finished compiling its pipelines.
+    pub fn is_anim_gpu_ready(&self) -> bool {
+        matches!(self.anim_gpu.get(), Some(Some(_)))
     }
 
     /// Starts building [`photocraft_gpu::AnimGpuRenderer`] once on a background thread and
@@ -279,18 +338,26 @@ impl GpuCanvas {
             if self.anim_gpu_started.swap(true, Ordering::AcqRel) {
                 return;
             }
+            let Some(formats) = photocraft_gpu::AnimGpuRenderer::preferred_formats(&self.rs.adapter) else {
+                log::warn!("anim-gpu: adapter lacks required texture formats; staying on CPU");
+                let _ = self.anim_gpu.set(None);
+                return;
+            };
             let device = self.rs.device.clone();
-            let acc_format = photocraft_gpu::Compositor::preferred_acc_format(&self.rs.adapter);
             let health = self.health.clone();
+            let initial_budget = self.memory_budget().or(self.vram).map(anim_gpu_budget_from_bytes);
             let slot = self.anim_gpu.clone();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("anim-gpu-pipeline".into()).spawn(move || {
                 let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    photocraft_gpu::AnimGpuRenderer::new(&device, acc_format)
+                    photocraft_gpu::AnimGpuRenderer::new(&device, formats)
                 }));
                 let ready = match built {
                     Ok(Ok(mut renderer)) => {
                         renderer.set_health(health);
+                        if let Some(budget) = initial_budget {
+                            renderer.set_cache_budget(budget);
+                        }
                         Some(std::sync::Arc::new(std::sync::Mutex::new(renderer)))
                     }
                     Ok(Err(e)) => {
@@ -312,6 +379,228 @@ impl GpuCanvas {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
+    }
+
+    /// Whether `(doc, track, out_w, out_h)` can be previewed on GPU by [`photocraft_gpu::CameraGpuRenderer`].
+    pub fn supports_camera_gpu(
+        &self,
+        doc: &photocraft_doc::Document,
+        track: &photocraft_doc::CameraTrack,
+        out_w: u32,
+        out_h: u32,
+    ) -> bool {
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+            || self.fault().is_some()
+            || cfg!(target_arch = "wasm32")
+            || self.rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+            || matches!(self.camera_gpu.get(), Some(None))
+            || photocraft_gpu::CameraGpuRenderer::preferred_formats(&self.rs.adapter).is_none()
+        {
+            return false;
+        }
+        photocraft_gpu::CameraGpuRenderer::supports(doc, track, out_w, out_h, self.max_texture_side() as u32).is_ok()
+    }
+
+    /// Whether [`photocraft_gpu::CameraGpuRenderer`] has finished compiling its pipelines.
+    pub fn is_camera_gpu_ready(&self) -> bool {
+        matches!(self.camera_gpu.get(), Some(Some(_)))
+    }
+
+    /// Starts building [`photocraft_gpu::CameraGpuRenderer`] once on a background thread and
+    /// requests a repaint when ready.
+    pub fn start_camera_gpu(&self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                || std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+                || self.fault().is_some()
+            {
+                return;
+            }
+            if self.camera_gpu_started.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let Some(formats) = photocraft_gpu::CameraGpuRenderer::preferred_formats(&self.rs.adapter) else {
+                log::warn!("camera-gpu: adapter lacks required preview formats; staying on CPU");
+                let _ = self.camera_gpu.set(None);
+                return;
+            };
+            let device = self.rs.device.clone();
+            let health = self.health.clone();
+            let initial_budget = self.memory_budget().or(self.vram).map(camera_gpu_budget_from_bytes);
+            let slot = self.camera_gpu.clone();
+            let ctx = ctx.clone();
+            let spawned = std::thread::Builder::new().name("camera-gpu-pipeline".into()).spawn(move || {
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    photocraft_gpu::CameraGpuRenderer::new(&device, formats)
+                }));
+                let ready = match built {
+                    Ok(Ok(mut renderer)) => {
+                        renderer.set_health(health);
+                        if let Some(budget) = initial_budget {
+                            renderer.set_cache_budget(budget);
+                        }
+                        Some(std::sync::Arc::new(std::sync::Mutex::new(renderer)))
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("camera-gpu pipeline build failed: {e}");
+                        None
+                    }
+                    Err(_) => {
+                        log::warn!("camera-gpu pipeline build panicked");
+                        None
+                    }
+                };
+                let _ = slot.set(ready);
+                ctx.request_repaint();
+            });
+            if let Err(e) = spawned {
+                log::warn!("failed to spawn camera-gpu-pipeline build thread: {e}");
+                let _ = self.camera_gpu.set(None);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
+    /// Renders a composed 2D/2.5D camera preview directly into a pooled native `Rgba8Unorm` wgpu
+    /// texture registered with `egui_wgpu::Renderer` (zero CPU readback). Returns the cached
+    /// [`egui::TextureId`] immediately on `(slot_key, scene_fp, out_w, out_h)` hit.
+    pub fn render_camera_preview(
+        &self,
+        slot_key: (u64, u32, u32, bool),
+        scene_fp: u64,
+        req: &photocraft_gpu::CameraGpuRequest<'_>,
+    ) -> Result<egui::TextureId, photocraft_gpu::Unsupported> {
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() {
+            return Err(photocraft_gpu::Unsupported("disabled by PHOTOCRAFT_CPU_COMPOSE".into()));
+        }
+        if let Some(f) = self.fault() {
+            return Err(photocraft_gpu::Unsupported(f.to_string()));
+        }
+        let target_size = [req.out_w, req.out_h];
+        if target_size[0] == 0 || target_size[1] == 0 {
+            return Err(photocraft_gpu::Unsupported("camera-gpu: empty output size".into()));
+        }
+        {
+            let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.tick = pool.tick.saturating_add(1);
+            let now_tick = pool.tick;
+            if let Some(slot) = pool
+                .slots
+                .iter_mut()
+                .find(|s| s.key == slot_key && s.scene_fp == scene_fp && s.size == target_size)
+            {
+                slot.last_used = now_tick;
+                return Ok(slot.tex_id);
+            }
+        }
+
+        let cam_arc = match self.camera_gpu.get() {
+            None => return Err(photocraft_gpu::Unsupported(COMPOSITOR_BUILDING.into())),
+            Some(None) => return Err(photocraft_gpu::Unsupported("camera GPU pipeline build failed".into())),
+            Some(Some(c)) => c.clone(),
+        };
+
+        let (tex_id, target_view) = self.acquire_camera_preview_slot(slot_key, req.doc.id.0, target_size, scene_fp);
+
+        let mut cam = cam_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cam.set_health(self.health.clone());
+        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cam.render_into(&self.rs.device, &self.rs.queue, req, &target_view)
+        }));
+        let Ok(result) = rendered else {
+            self.health.mark(photocraft_gpu::Fault::Lost("the camera GPU preview renderer stopped (internal error)".into()));
+            return Err(photocraft_gpu::Unsupported("GPU device lost".into()));
+        };
+        if let Some(f) = self.fault() {
+            return Err(photocraft_gpu::Unsupported(f.to_string()));
+        }
+        result?;
+
+        let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.tick = pool.tick.saturating_add(1);
+        let now_tick = pool.tick;
+        if let Some(slot) = pool.slots.iter_mut().find(|s| s.key == slot_key && s.tex_id == tex_id) {
+            slot.scene_fp = scene_fp;
+            slot.doc_id = req.doc.id.0;
+            slot.last_used = now_tick;
+        }
+        Ok(tex_id)
+    }
+
+    fn acquire_camera_preview_slot(
+        &self,
+        slot_key: (u64, u32, u32, bool),
+        doc_id: u64,
+        target_size: [u32; 2],
+        scene_fp: u64,
+    ) -> (egui::TextureId, wgpu::TextureView) {
+        let invalid_fp = scene_fp.wrapping_add(1);
+        let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.tick = pool.tick.saturating_add(1);
+        let now_tick = pool.tick;
+
+        if let Some(slot) = pool.slots.iter_mut().find(|s| s.key == slot_key) {
+            if slot.size != target_size {
+                let (texture, view) = make_camera_preview_target(&self.rs.device, target_size[0], target_size[1]);
+                self.rs.renderer.write().update_egui_texture_from_wgpu_texture(
+                    &self.rs.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                    slot.tex_id,
+                );
+                slot._texture = texture;
+                slot.view = view;
+                slot.size = target_size;
+            }
+            slot.doc_id = doc_id;
+            slot.scene_fp = invalid_fp;
+            slot.last_used = now_tick;
+            return (slot.tex_id, slot.view.clone());
+        }
+
+        if pool.slots.len() >= MAX_CAMERA_GPU_PREVIEW_SLOTS
+            && let Some((evict_idx, _)) = pool.slots.iter().enumerate().min_by_key(|(_, s)| s.last_used)
+        {
+            let slot = &mut pool.slots[evict_idx];
+            if slot.size != target_size {
+                let (texture, view) = make_camera_preview_target(&self.rs.device, target_size[0], target_size[1]);
+                self.rs.renderer.write().update_egui_texture_from_wgpu_texture(
+                    &self.rs.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                    slot.tex_id,
+                );
+                slot._texture = texture;
+                slot.view = view;
+                slot.size = target_size;
+            }
+            slot.key = slot_key;
+            slot.doc_id = doc_id;
+            slot.scene_fp = invalid_fp;
+            slot.last_used = now_tick;
+            return (slot.tex_id, slot.view.clone());
+        }
+
+        let (texture, view) = make_camera_preview_target(&self.rs.device, target_size[0], target_size[1]);
+        let tex_id = self
+            .rs
+            .renderer
+            .write()
+            .register_native_texture(&self.rs.device, &view, wgpu::FilterMode::Linear);
+        let view_clone = view.clone();
+        pool.slots.push(CameraPreviewGpuSlot {
+            key: slot_key,
+            doc_id,
+            _texture: texture,
+            view,
+            size: target_size,
+            tex_id,
+            scene_fp: invalid_fp,
+            last_used: now_tick,
+        });
+        (tex_id, view_clone)
     }
 
     /// Start compositor compilation off the UI thread on native hardware.
@@ -409,7 +698,17 @@ impl GpuCanvas {
         if let Some(Some(anim)) = self.anim_gpu.get() {
             anim.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_caches();
         }
+        if let Some(Some(cam)) = self.camera_gpu.get() {
+            cam.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_caches();
+        }
+        let freed_preview_ids: Vec<egui::TextureId> = {
+            let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.slots.drain(..).map(|s| s.tex_id).collect()
+        };
         let mut r = self.rs.renderer.write();
+        for tex_id in freed_preview_ids {
+            r.free_texture(&tex_id);
+        }
         if let Some(res) = r.callback_resources.get_mut::<Resources>() {
             res.compositor = None;
             res.compositor_failed = Some(photocraft_gpu::Unsupported(self.fault().map_or_else(|| "GPU canvas released".into(), |f| f.to_string())));
@@ -469,6 +768,16 @@ impl GpuCanvas {
     /// Set the GPU memory the wgpu compositor may hold for layer pages and caches (see
     /// [`memory_budget`]); pages beyond it are evicted least recently used first.
     pub fn set_memory_budget(&self, bytes: u64) {
+        if let Some(Some(anim)) = self.anim_gpu.get() {
+            anim.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_cache_budget(anim_gpu_budget_from_bytes(bytes));
+        }
+        if let Some(Some(cam)) = self.camera_gpu.get() {
+            cam.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_cache_budget(camera_gpu_budget_from_bytes(bytes));
+        }
         let mut r = self.rs.renderer.write();
         if let Some(res) = r.callback_resources.get_mut::<Resources>() {
             res.compositor_budget = Some(bytes);
@@ -1149,7 +1458,28 @@ impl GpuCanvas {
 
     /// Free textures, display LUTs and their signatures for documents not in `live`.
     pub fn retain(&self, live: &[u64]) {
+        if let Some(Some(anim)) = self.anim_gpu.get() {
+            anim.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(|d| live.contains(&d.0));
+        }
+        if let Some(Some(cam)) = self.camera_gpu.get() {
+            cam.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(|d| live.contains(&d.0));
+        }
+        let evicted_preview_ids: Vec<egui::TextureId> = {
+            let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut freed = Vec::new();
+            pool.slots.retain(|slot| {
+                let keep = live.contains(&slot.doc_id);
+                if !keep {
+                    freed.push(slot.tex_id);
+                }
+                keep
+            });
+            freed
+        };
         let mut renderer = self.rs.renderer.write();
+        for tex_id in evicted_preview_ids {
+            renderer.free_texture(&tex_id);
+        }
         let Some(res) = renderer.callback_resources.get_mut::<Resources>() else { return };
         if res.docs.keys().any(|k| !live.contains(k)) {
             res.docs.retain(|k, _| live.contains(k));
@@ -1159,9 +1489,6 @@ impl GpuCanvas {
         // their pages and effect maps resident after closing (#4529).
         if let Some(c) = res.compositor.as_mut() {
             c.retain_docs(|d| live.contains(&d.0));
-        }
-        if let Some(Some(anim)) = self.anim_gpu.get() {
-            anim.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(|d| live.contains(&d.0));
         }
         // LUTs and identity-transform signatures can outlive document textures. Prune both,
         // or a preserved-ID reopen can skip rebuilding a missing LUT.

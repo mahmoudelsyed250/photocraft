@@ -1109,6 +1109,61 @@ fn camera_preview_throttle_remaining(
     })
 }
 
+struct GpuCameraPreviewInput<'a> {
+    ctx: &'a egui::Context,
+    doc: &'a Document,
+    pre_resolved: Option<&'a photocraft_doc::FrameAt<'a>>,
+    fp_doc: &'a Document,
+    overrides: &'a LivePreviewOverrides<'a>,
+    render_cam: &'a CameraTrack,
+    frame: usize,
+    fps: f32,
+    req_w: u32,
+    req_h: u32,
+    value_check: bool,
+    interactive_drag: bool,
+    pool_key: PreviewCacheKey,
+    scene_fp: u64,
+    scene_stamp: u64,
+}
+
+fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) -> Option<egui::TextureId> {
+    let gpu_allowed = app.session.prefs().performance.effective_rendering_mode() != photocraft_engine::prefs::RenderingMode::Cpu;
+    if !gpu_allowed {
+        return None;
+    }
+    let gpu = app.gpu.clone()?;
+    if !gpu.supports_camera_gpu(inp.fp_doc, inp.render_cam, inp.req_w, inp.req_h) {
+        return None;
+    }
+    gpu.start_camera_gpu(inp.ctx);
+    if !gpu.is_camera_gpu_ready() {
+        return None;
+    }
+    let owned_doc;
+    let resolved_doc = match inp.pre_resolved {
+        Some(fd) => fd.doc(),
+        None => {
+            owned_doc = apply_live_overrides(inp.doc.frame_at(inp.frame), inp.overrides, inp.frame);
+            owned_doc.doc()
+        }
+    };
+    let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
+    let gpu_req = photocraft_gpu::CameraGpuRequest {
+        doc: resolved_doc,
+        track: inp.render_cam,
+        frame: inp.frame,
+        fps: inp.fps,
+        out_w: inp.req_w,
+        out_h: inp.req_h,
+        value_check: inp.value_check,
+        encode_srgb: false,
+        is_interactive_draft: inp.interactive_drag,
+        scene_stamp: inp.scene_stamp,
+    };
+    gpu.render_camera_preview(slot_key, inp.scene_fp, &gpu_req).ok()
+}
+
 /// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.
 pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &CameraPreviewRequest<'_>) -> Option<egui::TextureId> {
     let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
@@ -1180,13 +1235,37 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         extra_override_hash,
     });
 
-    let half_res = stroke_active || interactive_drag;
     let req_w = req.req_w.max(16);
     let req_h = req.req_h.max(16);
+    let pool_key = PreviewCacheKey::from_req(cam.id.0, req_w, req_h);
+
+    if let Some(tex_id) = try_gpu_camera_preview(
+        app,
+        &GpuCameraPreviewInput {
+            ctx: req.ctx,
+            doc,
+            pre_resolved: pre_resolved.as_ref(),
+            fp_doc,
+            overrides: &overrides,
+            render_cam,
+            frame: req.frame,
+            fps: tl.fps,
+            req_w,
+            req_h,
+            value_check: req.value_check,
+            interactive_drag,
+            pool_key,
+            scene_fp,
+            scene_stamp: content_stamp ^ linked_state_hash ^ extra_override_hash,
+        },
+    ) {
+        return Some(tex_id);
+    }
+
+    let half_res = stroke_active || interactive_drag;
     let target_w = if half_res { (req_w / 2).max(16) } else { req_w };
     let target_h = if half_res { (req_h / 2).max(16) } else { req_h };
     let now = req.ctx.input(|i| i.time);
-    let pool_key = PreviewCacheKey::from_req(cam.id.0, req_w, req_h);
 
     let cache_hit = app
         .ui

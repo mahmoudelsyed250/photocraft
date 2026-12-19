@@ -30,6 +30,80 @@ pub struct ProjectedParticle {
     additive: bool,
 }
 
+impl ProjectedParticle {
+    /// Screen-space X center coordinate in pixels.
+    #[inline]
+    pub const fn sx(&self) -> f32 {
+        self.sx
+    }
+
+    /// Screen-space Y center coordinate in pixels.
+    #[inline]
+    pub const fn sy(&self) -> f32 {
+        self.sy
+    }
+
+    /// Screen-space X velocity in pixels per second.
+    #[inline]
+    pub const fn vx(&self) -> f32 {
+        self.vx
+    }
+
+    /// Screen-space Y velocity in pixels per second.
+    #[inline]
+    pub const fn vy(&self) -> f32 {
+        self.vy
+    }
+
+    /// Projected screen-space particle radius in pixels.
+    #[inline]
+    pub const fn radius_px(&self) -> f32 {
+        self.radius_px
+    }
+
+    /// Analytical Depth-of-Field blur radius in screen pixels.
+    #[inline]
+    pub const fn dof_blur_px(&self) -> f32 {
+        self.dof_blur_px
+    }
+
+    /// Rotation angle in radians.
+    #[inline]
+    pub const fn rot_rad(&self) -> f32 {
+        self.rot_rad
+    }
+
+    /// Y-axis aspect ratio for tumbling particles (e.g. Sakura petals).
+    #[inline]
+    pub const fn aspect_y(&self) -> f32 {
+        self.aspect_y
+    }
+
+    /// Straight RGB color (already haze-tinted when Multiplane is active).
+    #[inline]
+    pub const fn rgb(&self) -> [f32; 3] {
+        self.rgb
+    }
+
+    /// Effective opacity including near-clip fade and twinkle.
+    #[inline]
+    pub const fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// Particle visual shape preset.
+    #[inline]
+    pub const fn kind(&self) -> ParticleKind {
+        self.kind
+    }
+
+    /// Whether this particle composites additively instead of straight alpha-over.
+    #[inline]
+    pub const fn additive(&self) -> bool {
+        self.additive
+    }
+}
+
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
