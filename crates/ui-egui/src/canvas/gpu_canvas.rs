@@ -394,11 +394,13 @@ impl GpuCanvas {
             || cfg!(target_arch = "wasm32")
             || self.rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu
             || matches!(self.camera_gpu.get(), Some(None))
-            || photocraft_gpu::CameraGpuRenderer::preferred_formats(&self.rs.adapter).is_none()
         {
             return false;
         }
-        photocraft_gpu::CameraGpuRenderer::supports(doc, track, out_w, out_h, self.max_texture_side() as u32).is_ok()
+        let Some(formats) = photocraft_gpu::CameraGpuRenderer::preferred_formats(&self.rs.adapter) else {
+            return false;
+        };
+        photocraft_gpu::CameraGpuRenderer::supports_with_formats(doc, track, out_w, out_h, self.max_texture_side() as u32, formats).is_ok()
     }
 
     /// Whether [`photocraft_gpu::CameraGpuRenderer`] has finished compiling its pipelines.
@@ -504,10 +506,20 @@ impl GpuCanvas {
 
         let (tex_id, target_view) = self.acquire_camera_preview_slot(slot_key, req.doc.id.0, target_size, scene_fp);
 
+        // Strict fixed lock order: camera_gpu -> anim_gpu (deadlock-free across all callers).
+        let anim_arc = match self.anim_gpu.get() {
+            Some(Some(a)) => Some(a.clone()),
+            _ => None,
+        };
         let mut cam = cam_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cam.set_health(self.health.clone());
+        let mut anim_guard = anim_arc.as_ref().map(|a| {
+            let mut g = a.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.set_health(self.health.clone());
+            g
+        });
         let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cam.render_into(&self.rs.device, &self.rs.queue, req, &target_view)
+            cam.render_into(&self.rs.device, &self.rs.queue, req, &target_view, anim_guard.as_deref_mut())
         }));
         let Ok(result) = rendered else {
             self.health.mark(photocraft_gpu::Fault::Lost("the camera GPU preview renderer stopped (internal error)".into()));
@@ -1244,7 +1256,10 @@ impl GpuCanvas {
         if let Some(f) = self.fault() {
             return Err(photocraft_gpu::Unsupported(f.to_string()));
         }
-        photocraft_gpu::AnimGpuRenderer::supports(doc, self.max_texture_side() as u32)?;
+        let Some(formats) = photocraft_gpu::AnimGpuRenderer::preferred_formats(&self.rs.adapter) else {
+            return Err(photocraft_gpu::Unsupported("anim-gpu: adapter lacks required texture formats".into()));
+        };
+        photocraft_gpu::AnimGpuRenderer::supports_with_formats(doc, self.max_texture_side() as u32, formats)?;
         let anim_arc = match self.anim_gpu.get() {
             None => return Err(photocraft_gpu::Unsupported(COMPOSITOR_BUILDING.into())),
             Some(None) => return Err(photocraft_gpu::Unsupported("animation GPU pipeline build failed".into())),

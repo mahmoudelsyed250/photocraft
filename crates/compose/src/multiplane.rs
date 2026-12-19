@@ -41,6 +41,7 @@ pub struct GpuDepthPlane {
     pub z_depth: f32,
     pub maintain_size: bool,
     pub blend: BlendMode,
+    pub is_adjustment: bool,
     pub world_affine: Affine,
     pub motion_opacity: f32,
     pub rest_content_bounds: Rect,
@@ -1722,7 +1723,6 @@ pub fn build_gpu_multiplane_plan(
     for plane in raw_planes {
         if plane.is_adjustment {
             has_adjustment_plane = true;
-            continue;
         }
         let has_anim_fx_or_puppet = plane_has_anim_fx(&plane.layers, 0) || plane_has_anim_puppet(&plane.layers, 0);
         let sub_doc = build_plane_document(doc, &plane, strip_ignored);
@@ -1730,6 +1730,7 @@ pub fn build_gpu_multiplane_plan(
             z_depth: plane.z_depth,
             maintain_size: plane.maintain_size,
             blend: plane.blend,
+            is_adjustment: plane.is_adjustment,
             world_affine: plane.world_affine,
             motion_opacity: plane.motion_opacity,
             rest_content_bounds: plane.rest_content_bounds,
@@ -2667,10 +2668,21 @@ mod tests {
         assert_eq!(plan.shutter.len(), 6, "motion blur must populate 6 shutter samples");
         assert!(!plan.particles.is_empty(), "active particles must be projected into plan");
 
-        // Adding an unclipped Adjustment layer sets has_adjustment_plane = true.
+        // Adding an unclipped Adjustment layer sets has_adjustment_plane = true and retains it in exact Z-sorted order.
         let mut adj_doc = doc.clone();
-        adj_doc.layers.push(Layer::new("InvertAdj", LayerContent::Adjustment(Adjustment::Invert)));
+        let mut invert = Layer::new("InvertAdj", LayerContent::Adjustment(Adjustment::Invert));
+        invert.z_depth = 100.0;
+        adj_doc.layers.push(invert);
         let adj_plan = build_gpu_multiplane_plan(&adj_doc, &cam, 5, 24.0, size);
         assert!(adj_plan.has_adjustment_plane);
+        assert_eq!(adj_plan.planes.len(), 4);
+        assert_eq!(adj_plan.planes[0].z_depth, 300.0);
+        assert!(!adj_plan.planes[0].is_adjustment);
+        assert_eq!(adj_plan.planes[1].z_depth, 100.0);
+        assert!(adj_plan.planes[1].is_adjustment);
+        assert_eq!(adj_plan.planes[2].z_depth, 0.0);
+        assert!(!adj_plan.planes[2].is_adjustment);
+        assert_eq!(adj_plan.planes[3].z_depth, -150.0);
+        assert!(!adj_plan.planes[3].is_adjustment);
     }
 }

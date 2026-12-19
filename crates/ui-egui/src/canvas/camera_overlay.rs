@@ -1137,6 +1137,9 @@ fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) 
         return None;
     }
     gpu.start_camera_gpu(inp.ctx);
+    if inp.fp_doc.has_active_anim_fx() || inp.fp_doc.has_active_anim_motion() || inp.fp_doc.has_active_anim_puppet() {
+        gpu.start_anim_gpu(inp.ctx);
+    }
     if !gpu.is_camera_gpu_ready() {
         return None;
     }
@@ -1148,6 +1151,8 @@ fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) 
             owned_doc.doc()
         }
     };
+    let (display, _) = super::display::canvas_display(app, inp.fp_doc, None);
+    let encode_srgb = display.is_some_and(|d| d.encode_srgb);
     let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
     let gpu_req = photocraft_gpu::CameraGpuRequest {
         doc: resolved_doc,
@@ -1157,11 +1162,12 @@ fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) 
         out_w: inp.req_w,
         out_h: inp.req_h,
         value_check: inp.value_check,
-        encode_srgb: false,
+        encode_srgb,
         is_interactive_draft: inp.interactive_drag,
         scene_stamp: inp.scene_stamp,
     };
-    gpu.render_camera_preview(slot_key, inp.scene_fp, &gpu_req).ok()
+    let gpu_scene_fp = inp.scene_fp ^ if encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
+    gpu.render_camera_preview(slot_key, gpu_scene_fp, &gpu_req).ok()
 }
 
 /// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.

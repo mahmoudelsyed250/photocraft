@@ -20,6 +20,7 @@ use photocraft_doc::{
 };
 use photocraft_geom::{Affine, Point, Rect, Size};
 
+use crate::adjust_gpu::{AdjustDispatch, AdjustGpuPass, adjustment_supported, probe_r32f_lut};
 use crate::health::DeviceHealth;
 use crate::paging::{first_error, scoped_work};
 use crate::plan::{Unsupported, mode_index};
@@ -56,17 +57,24 @@ pub struct CameraGpuFormats {
     pub acc: wgpu::TextureFormat,
     /// Whether `Rgba16Float` can be bound as a sampled texture.
     pub supports_rgba16f_sample: bool,
+    /// Whether 4096-wide `R32Float` LUT textures can be bound (required for LUT-backed adjustments).
+    pub supports_r32f_lut: bool,
 }
 
 impl CameraGpuFormats {
-    fn choose(acc_ok: impl Fn(wgpu::TextureFormat) -> bool, out_ok: bool, supports_rgba16f_sample: bool) -> Option<Self> {
+    fn choose(
+        acc_ok: impl Fn(wgpu::TextureFormat) -> bool,
+        out_ok: bool,
+        supports_rgba16f_sample: bool,
+        supports_r32f_lut: bool,
+    ) -> Option<Self> {
         if !out_ok {
             return None;
         }
         let acc = [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba8Unorm]
             .into_iter()
             .find(|&f| acc_ok(f))?;
-        Some(Self { acc, supports_rgba16f_sample })
+        Some(Self { acc, supports_rgba16f_sample, supports_r32f_lut })
     }
 }
 
@@ -117,6 +125,7 @@ struct CachedPlaneTex {
 type ScratchEntry = (u32, u32, wgpu::TextureFormat, Tex);
 
 struct Pipelines {
+    straight_to_premul_bgl: wgpu::BindGroupLayout,
     resample_bgl: wgpu::BindGroupLayout,
     blur_bgl: wgpu::BindGroupLayout,
     comp_bgl: wgpu::BindGroupLayout,
@@ -126,6 +135,7 @@ struct Pipelines {
     bloom_comp_bgl: wgpu::BindGroupLayout,
     vgl_bgl: wgpu::BindGroupLayout,
     out_bgl: wgpu::BindGroupLayout,
+    straight_to_premul: wgpu::RenderPipeline,
     plane_resample: wgpu::RenderPipeline,
     downsample_2x: wgpu::RenderPipeline,
     blur_h: wgpu::RenderPipeline,
@@ -150,6 +160,7 @@ struct PlaneSample {
 /// Self-contained wgpu 2D/2.5D Camera, Multiplane, Particles & Post-FX renderer.
 pub struct CameraGpuRenderer {
     pipes: Pipelines,
+    adjust_pass: AdjustGpuPass,
     formats: CameraGpuFormats,
     dummy_rgba: Tex,
     plane_cache: HashMap<PlaneTexCacheKey, CachedPlaneTex>,
@@ -179,29 +190,31 @@ impl CameraGpuRenderer {
             .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
             .allowed_usages
             .contains(wgpu::TextureUsages::TEXTURE_BINDING);
+        let max_dim = adapter.limits().max_texture_dimension_2d;
+        let supports_r32f_lut = probe_r32f_lut(adapter, max_dim);
         CameraGpuFormats::choose(
             |f| adapter.get_texture_format_features(f).allowed_usages.contains(acc_req),
             out_ok,
             supports_rgba16f_sample,
+            supports_r32f_lut,
         )
     }
 
     /// Checks whether `(doc, track, out_w, out_h)` can be rendered by [`CameraGpuRenderer`].
     pub fn supports(doc: &Document, track: &CameraTrack, out_w: u32, out_h: u32, max_dim: u32) -> Result<(), Unsupported> {
-        if doc.mode != ColorMode::Rgb {
-            return Err(Unsupported(format!("camera-gpu requires RGB document (got {:?})", doc.mode)));
-        }
-        if doc.size.width == 0 || doc.size.height == 0 {
-            return Err(Unsupported("camera-gpu: empty document".into()));
-        }
-        if out_w == 0 || out_h == 0 || out_w > max_dim || out_h > max_dim {
-            return Err(Unsupported(format!("camera-gpu: output {out_w}x{out_h} exceeds max texture side {max_dim}")));
-        }
-        if track.enabled && track.multiplane.enabled {
-            let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-            validate_multiplane_layers(&doc.layers, frame, 0)?;
-        }
-        Ok(())
+        validate_camera_scene(doc, track, out_w, out_h, max_dim, max_dim >= 4096)
+    }
+
+    /// Checks whether `(doc, track, out_w, out_h)` is supported with probed `formats`.
+    pub fn supports_with_formats(
+        doc: &Document,
+        track: &CameraTrack,
+        out_w: u32,
+        out_h: u32,
+        max_dim: u32,
+        formats: CameraGpuFormats,
+    ) -> Result<(), Unsupported> {
+        validate_camera_scene(doc, track, out_w, out_h, max_dim, formats.supports_r32f_lut)
     }
 
     /// Creates a new [`CameraGpuRenderer`] for `device` using probed `formats`.
@@ -239,6 +252,7 @@ impl CameraGpuRenderer {
     /// Releases all cached plane textures, accumulator slots, and scratch textures immediately.
     pub fn clear_caches(&mut self) {
         self.plane_cache.clear();
+        self.adjust_pass.clear_caches();
         self.cache_bytes = 0;
         self.acc_pool.clear();
         self.acc_size = [0, 0];
@@ -246,21 +260,24 @@ impl CameraGpuRenderer {
     }
 
     /// Renders `req` directly into caller-provided `Rgba8Unorm` `dst_view` with zero CPU readback.
+    /// When `anim_gpu` is provided on the same device, animated Multiplane planes and 2D Camera
+    /// scenes execute GPU-to-GPU on the same `wgpu::CommandEncoder` with zero CPU rasterization.
     pub fn render_into(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         req: &CameraGpuRequest<'_>,
         dst_view: &wgpu::TextureView,
+        anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
     ) -> Result<(), Unsupported> {
         if let Some(f) = self.health.as_ref().and_then(DeviceHealth::fault) {
             return Err(Unsupported(f.to_string()));
         }
         let max_dim = device.limits().max_texture_dimension_2d;
-        Self::supports(req.doc, req.track, req.out_w, req.out_h, max_dim)?;
+        Self::supports_with_formats(req.doc, req.track, req.out_w, req.out_h, max_dim, self.formats)?;
 
         let result = scoped_work(device, self.health.clone(), || {
-            self.render_inner(device, queue, req, max_dim, dst_view)
+            self.render_inner(device, queue, req, max_dim, dst_view, anim_gpu)
         });
         if result.is_err() {
             self.clear_caches();
@@ -274,6 +291,7 @@ impl CameraGpuRenderer {
             source: wgpu::ShaderSource::Wgsl(CAMERA_GPU_SHADER.into()),
         });
         let pipes = build_pipelines(device, &module, formats.acc);
+        let adjust_pass = AdjustGpuPass::new(device, formats.acc, formats.supports_r32f_lut);
         let dummy_rgba = Tex::new(
             device,
             "pc_camera_dummy_rgba",
@@ -284,6 +302,7 @@ impl CameraGpuRenderer {
         );
         Self {
             pipes,
+            adjust_pass,
             formats,
             dummy_rgba,
             plane_cache: HashMap::new(),
@@ -305,6 +324,7 @@ impl CameraGpuRenderer {
         req: &CameraGpuRequest<'_>,
         max_dim: u32,
         dst_view: &wgpu::TextureView,
+        anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
     ) -> Result<(), Unsupported> {
         if !self.warmed_up {
             // Land the first submission on an empty buffer for Linux AMD RADV warmup.
@@ -320,9 +340,9 @@ impl CameraGpuRenderer {
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_camera_gpu") });
         let mut acc = if req.track.enabled && req.track.multiplane.enabled {
-            self.render_multiplane_scene(device, queue, &mut encoder, req, max_dim)?
+            self.render_multiplane_scene(device, queue, &mut encoder, req, max_dim, anim_gpu)?
         } else {
-            self.render_2d_scene(device, queue, &mut encoder, req, max_dim)?
+            self.render_2d_scene(device, queue, &mut encoder, req, max_dim, anim_gpu)?
         };
 
         if req.track.enabled && req.track.post_fx.is_active() {
@@ -448,9 +468,10 @@ impl CameraGpuRenderer {
         let use_f16 = high_bit && self.formats.supports_rgba16f_sample;
         let (format, bpp, bytes) = if use_f16 {
             let mut out = Vec::with_capacity(buf.px.len().saturating_mul(8));
+            let c_safe = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
             for p in &buf.px {
                 let a = clamp01(p[3]);
-                for c in [clamp01(p[0]) * a, clamp01(p[1]) * a, clamp01(p[2]) * a, a] {
+                for c in [c_safe(p[0]) * a, c_safe(p[1]) * a, c_safe(p[2]) * a, a] {
                     out.extend_from_slice(&crate::f32_to_f16(c).to_le_bytes());
                 }
             }
@@ -477,14 +498,65 @@ impl CameraGpuRenderer {
         (tex, total_bytes)
     }
 
+    fn dispatch_straight_to_premul(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+    ) {
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pc_cam_s2p_bg"),
+            layout: &self.pipes.straight_to_premul_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) }],
+        });
+        draw_fullscreen(encoder, dst_view, &self.pipes.straight_to_premul, &bg, "pc_cam_s2p");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handoff_straight_to_premul(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        size: [u32; 2],
+        skip_cache: bool,
+        cache_key: PlaneTexCacheKey,
+        label: &str,
+    ) -> (Tex, bool) {
+        let [w, h] = [size[0].max(1), size[1].max(1)];
+        let dst = if skip_cache {
+            self.acquire_scratch(device, w, h, self.formats.acc)
+        } else {
+            Tex::new(
+                device,
+                label,
+                w,
+                h,
+                self.formats.acc,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            )
+        };
+        self.dispatch_straight_to_premul(device, encoder, src_view, &dst.view);
+        if !skip_cache {
+            let bpp = if self.formats.acc == wgpu::TextureFormat::Rgba16Float { 8u64 } else { 4u64 };
+            let bytes = u64::from(w) * u64::from(h) * bpp;
+            self.cache_insert(cache_key, dst.clone(), bytes);
+        }
+        (dst, skip_cache)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fetch_or_upload_plane(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         req: &CameraGpuRequest<'_>,
         plane: &GpuDepthPlane,
         max_dim: u32,
-    ) -> (Tex, [u32; 2], SourceMapping) {
+        anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
+    ) -> (Tex, [u32; 2], SourceMapping, bool) {
         let bounds = plane.rest_content_bounds;
         let full_pixels = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
         let oversized = full_pixels > GPU_PLANE_MAX_PIXELS || bounds.width() > max_dim || bounds.height() > max_dim;
@@ -518,7 +590,27 @@ impl CameraGpuRenderer {
         if !skip_cache
             && let Some(hit) = self.cache_lookup(key)
         {
-            return (hit, [tex_w, tex_h], map);
+            return (hit, [tex_w, tex_h], map, false);
+        }
+
+        // GPU-to-GPU animated plane handoff on the same CommandEncoder (zero CPU raster/readback/upload).
+        if !oversized
+            && (plane.has_anim_fx_or_puppet || plane.sub_doc.has_active_anim_motion())
+            && let Some(anim) = anim_gpu
+            && let Ok(straight_tex) =
+                anim.render_region_into_encoder(device, queue, encoder, &plane.sub_doc, req.frame, bounds, req.is_interactive_draft)
+        {
+            let (premul, is_scratch) = self.handoff_straight_to_premul(
+                device,
+                encoder,
+                &straight_tex.view,
+                [tex_w, tex_h],
+                skip_cache,
+                key,
+                "pc_cam_plane_gpu",
+            );
+            anim.release_handoff_tex(straight_tex);
+            return (premul, [tex_w, tex_h], map, is_scratch);
         }
 
         let _draft = req.is_interactive_draft.then(photocraft_compose::InteractiveDraftGuard::enter);
@@ -547,16 +639,19 @@ impl CameraGpuRenderer {
             let store_key = PlaneTexCacheKey { width: actual_w, height: actual_h, ..key };
             self.cache_insert(store_key, tex.clone(), bytes);
         }
-        (tex, [actual_w, actual_h], actual_map)
+        (tex, [actual_w, actual_h], actual_map, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_or_upload_2d_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         req: &CameraGpuRequest<'_>,
         max_dim: u32,
-    ) -> (Tex, [u32; 2], SourceMapping) {
+        anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
+    ) -> (Tex, [u32; 2], SourceMapping, bool) {
         let doc_size = req.doc.size;
         let oversized = doc_size.area() > GPU_PLANE_MAX_PIXELS || doc_size.width > max_dim || doc_size.height > max_dim;
         let (tex_w, tex_h) = if oversized {
@@ -570,6 +665,7 @@ impl CameraGpuRenderer {
             scale_x: f64::from(tex_w) / f64::from(doc_size.width.max(1)),
             scale_y: f64::from(tex_h) / f64::from(doc_size.height.max(1)),
         };
+        let skip_cache = req.is_interactive_draft && (req.doc.has_active_anim_fx() || req.doc.has_active_anim_puppet());
         let key = PlaneTexCacheKey {
             doc_id: req.doc.id,
             fingerprint: req.scene_stamp,
@@ -577,11 +673,12 @@ impl CameraGpuRenderer {
             height: tex_h,
             role: CameraCacheRole::Scene2d,
         };
-        if let Some(hit) = self.cache_lookup(key) {
-            return (hit, [tex_w, tex_h], map);
+        if !skip_cache
+            && let Some(hit) = self.cache_lookup(key)
+        {
+            return (hit, [tex_w, tex_h], map, false);
         }
 
-        let _draft = req.is_interactive_draft.then(photocraft_compose::InteractiveDraftGuard::enter);
         let stripped;
         let scene_doc = if req.doc.has_camera_ignored_layers() {
             stripped = clone_without_ignored_layers(req.doc);
@@ -589,6 +686,28 @@ impl CameraGpuRenderer {
         } else {
             req.doc
         };
+
+        // GPU-to-GPU animated 2D scene handoff on the same CommandEncoder.
+        if !oversized
+            && (scene_doc.has_active_anim_fx() || scene_doc.has_active_anim_motion() || scene_doc.has_active_anim_puppet())
+            && let Some(anim) = anim_gpu
+            && let Ok(straight_tex) =
+                anim.render_region_into_encoder(device, queue, encoder, scene_doc, req.frame, scene_doc.bounds(), req.is_interactive_draft)
+        {
+            let (premul, is_scratch) = self.handoff_straight_to_premul(
+                device,
+                encoder,
+                &straight_tex.view,
+                [tex_w, tex_h],
+                skip_cache,
+                key,
+                "pc_cam_scene2d_gpu",
+            );
+            anim.release_handoff_tex(straight_tex);
+            return (premul, [tex_w, tex_h], map, is_scratch);
+        }
+
+        let _draft = req.is_interactive_draft.then(photocraft_compose::InteractiveDraftGuard::enter);
         let buf = if oversized {
             photocraft_compose::render_reduced_at_frame(scene_doc, tex_w, tex_h, req.frame)
         } else {
@@ -605,8 +724,10 @@ impl CameraGpuRenderer {
             scale_y: f64::from(actual_h) / f64::from(doc_size.height.max(1)),
         };
         let (tex, bytes) = self.upload_premul_buffer(device, queue, "pc_cam_scene2d", &buf, req.doc.depth != SampleType::U8);
-        self.cache_insert(PlaneTexCacheKey { width: actual_w, height: actual_h, ..key }, tex.clone(), bytes);
-        (tex, [actual_w, actual_h], actual_map)
+        if !skip_cache {
+            self.cache_insert(PlaneTexCacheKey { width: actual_w, height: actual_h, ..key }, tex.clone(), bytes);
+        }
+        (tex, [actual_w, actual_h], actual_map, false)
     }
 
     fn fetch_or_upload_hud(
@@ -661,6 +782,7 @@ impl CameraGpuRenderer {
 
     // ---- 2D & 2.5D Scene Renderers ---------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn render_multiplane_scene(
         &mut self,
         device: &wgpu::Device,
@@ -668,12 +790,10 @@ impl CameraGpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         req: &CameraGpuRequest<'_>,
         max_dim: u32,
+        mut anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
     ) -> Result<Tex, Unsupported> {
         let out_size = Size::new(req.out_w, req.out_h);
         let plan = build_gpu_multiplane_plan(req.doc, req.track, req.frame, req.fps, out_size);
-        if plan.has_adjustment_plane {
-            return Err(Unsupported("camera-gpu: adjustment plane inside Multiplane not supported".into()));
-        }
         let mut acc = self.acquire_cleared_acc(device, encoder, [req.out_w, req.out_h]);
         let mut p_cursor = 0usize;
         let hdr = req.doc.depth == SampleType::F32;
@@ -695,7 +815,22 @@ impl CameraGpuRenderer {
                     p_cursor = end;
                 }
             }
-            acc = self.render_single_multiplane(device, queue, encoder, req, plane, &plan.shutter, acc, max_dim, hdr);
+            if plane.is_adjustment {
+                acc = self.apply_adjustment_plane_gpu(device, queue, encoder, req, plane, &plan.shutter, acc, hdr)?;
+            } else {
+                acc = self.render_single_multiplane(
+                    device,
+                    queue,
+                    encoder,
+                    req,
+                    plane,
+                    &plan.shutter,
+                    acc,
+                    max_dim,
+                    hdr,
+                    anim_gpu.as_deref_mut(),
+                );
+            }
         }
 
         if p_cursor < plan.particles.len()
@@ -704,6 +839,71 @@ impl CameraGpuRenderer {
             acc = self.render_particle_slice(device, encoder, acc, out_size, slice);
         }
         Ok(acc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_adjustment_plane_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        req: &CameraGpuRequest<'_>,
+        plane: &GpuDepthPlane,
+        shutter: &[(CameraPose, CameraDepthPose)],
+        acc: Tex,
+        hdr: bool,
+    ) -> Result<Tex, Unsupported> {
+        let Some(layer) = plane.sub_doc.layers.first() else {
+            return Ok(acc);
+        };
+        let LayerContent::Adjustment(adj) = &layer.content else {
+            return Ok(acc);
+        };
+        if !adjustment_supported(adj, req.doc.mode, req.doc.depth, self.formats.supports_r32f_lut) {
+            self.release_acc(acc);
+            return Err(Unsupported("camera-gpu: adjustment plane not supported on current GPU formats".into()));
+        }
+        let out_size = Size::new(req.out_w, req.out_h);
+        let active = evaluate_plane_samples(req.doc, req.track, plane, shutter, out_size);
+        if active.is_empty() {
+            return Ok(acc);
+        }
+        let (_, _, near_alpha) = average_plane_fx(&active);
+        let eff_alpha = (near_alpha * plane.motion_opacity).clamp(0.0, 1.0);
+        if eff_alpha <= NEAR_ALPHA_EPSILON {
+            return Ok(acc);
+        }
+        let mode = plane.blend;
+        let (k, fill) = if layer.fill_opacity < 1.0 && photocraft_compose::psblend::fill_is_special(mode) {
+            ((layer.opacity * eff_alpha).clamp(0.0, 1.0), layer.fill_opacity)
+        } else {
+            ((layer.opacity * layer.fill_opacity * eff_alpha).clamp(0.0, 1.0), 1.0)
+        };
+        if k <= 0.0 {
+            return Ok(acc);
+        }
+        let next = self.acquire_acc(device, [req.out_w, req.out_h]);
+        self.adjust_pass.dispatch(
+            device,
+            queue,
+            encoder,
+            AdjustDispatch {
+                adj,
+                mode: req.doc.mode,
+                depth: req.doc.depth,
+                backdrop_view: &acc.view,
+                dst_view: &next.view,
+                dst_rect: Rect::from_size(out_size),
+                mask: None,
+                world_affine: Affine::IDENTITY,
+                blend: mode,
+                opacity: k,
+                fill_opacity: fill,
+                hdr,
+            },
+        );
+        self.release_acc(acc);
+        Ok(next)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -718,6 +918,7 @@ impl CameraGpuRenderer {
         acc: Tex,
         max_dim: u32,
         hdr: bool,
+        anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
     ) -> Tex {
         if plane.content_bounds.is_empty() || plane.rest_content_bounds.is_empty() || plane.motion_opacity <= NEAR_ALPHA_EPSILON {
             return acc;
@@ -749,7 +950,7 @@ impl CameraGpuRenderer {
             return acc;
         }
 
-        let (src_tex, src_sz, map) = self.fetch_or_upload_plane(device, queue, req, plane, max_dim);
+        let (src_tex, src_sz, map, src_is_scratch) = self.fetch_or_upload_plane(device, queue, encoder, req, plane, max_dim, anim_gpu);
         let inv_world = if affine_is_identity(&plane.world_affine) {
             Affine::IDENTITY
         } else {
@@ -764,6 +965,9 @@ impl CameraGpuRenderer {
         let (rw, rh) = (screen_rect.width().max(1), screen_rect.height().max(1));
         let resampled = self.acquire_scratch(device, rw, rh, self.formats.acc);
         self.dispatch_plane_resample(device, encoder, &src_tex.view, &resampled.view, screen_rect, src_sz, &affines, shutter.len());
+        if src_is_scratch {
+            self.release_scratch(src_sz[0], src_sz[1], self.formats.acc, src_tex);
+        }
 
         let (final_plane, final_sz) = self.apply_dof_blur_gpu(device, encoder, resampled, [rw, rh], scaled_blur_px);
         let next = self.acquire_acc(device, [req.out_w, req.out_h]);
@@ -794,10 +998,11 @@ impl CameraGpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         req: &CameraGpuRequest<'_>,
         max_dim: u32,
+        anim_gpu: Option<&mut crate::anim_gpu::AnimGpuRenderer>,
     ) -> Result<Tex, Unsupported> {
         let out_size = Size::new(req.out_w, req.out_h);
         let shutter = collect_shutter_samples(req.track, req.frame, req.fps);
-        let (src_tex, src_sz, map) = self.fetch_or_upload_2d_scene(device, queue, req, max_dim);
+        let (src_tex, src_sz, map, src_is_scratch) = self.fetch_or_upload_2d_scene(device, queue, encoder, req, max_dim, anim_gpu);
         let affines: Vec<Affine> = shutter
             .iter()
             .take(MAX_SHUTTER_SAMPLES)
@@ -807,6 +1012,9 @@ impl CameraGpuRenderer {
         let full_rect = Rect::from_size(out_size);
         let resampled = self.acquire_scratch(device, req.out_w, req.out_h, self.formats.acc);
         self.dispatch_plane_resample(device, encoder, &src_tex.view, &resampled.view, full_rect, src_sz, &affines, shutter.len());
+        if src_is_scratch {
+            self.release_scratch(src_sz[0], src_sz[1], self.formats.acc, src_tex);
+        }
 
         let cleared = self.acquire_cleared_acc(device, encoder, [req.out_w, req.out_h]);
         let mut acc = self.acquire_acc(device, [req.out_w, req.out_h]);
@@ -1430,7 +1638,37 @@ fn can_split_passthrough(base: &Layer, has_clipped: bool, depth: usize, frame: u
     group_has_varied_depth(gz_bits, base.maintain_size, &g.children, depth + 1, frame).then_some(g.children.as_slice())
 }
 
-fn validate_multiplane_layers(layers: &[Layer], frame: usize, depth: usize) -> Result<(), Unsupported> {
+fn validate_camera_scene(
+    doc: &Document,
+    track: &CameraTrack,
+    out_w: u32,
+    out_h: u32,
+    max_dim: u32,
+    supports_r32f_lut: bool,
+) -> Result<(), Unsupported> {
+    if doc.mode != ColorMode::Rgb {
+        return Err(Unsupported(format!("camera-gpu requires RGB document (got {:?})", doc.mode)));
+    }
+    if doc.size.width == 0 || doc.size.height == 0 {
+        return Err(Unsupported("camera-gpu: empty document".into()));
+    }
+    if out_w == 0 || out_h == 0 || out_w > max_dim || out_h > max_dim {
+        return Err(Unsupported(format!("camera-gpu: output {out_w}x{out_h} exceeds max texture side {max_dim}")));
+    }
+    if track.enabled && track.multiplane.enabled {
+        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        validate_multiplane_layers(&doc.layers, doc.depth, frame, supports_r32f_lut, 0)?;
+    }
+    Ok(())
+}
+
+fn validate_multiplane_layers(
+    layers: &[Layer],
+    doc_depth: SampleType,
+    frame: usize,
+    supports_r32f_lut: bool,
+    depth: usize,
+) -> Result<(), Unsupported> {
     if depth > MAX_GROUP_DEPTH {
         return Ok(());
     }
@@ -1445,13 +1683,15 @@ fn validate_multiplane_layers(layers: &[Layer], frame: usize, depth: usize) -> R
             && !base.ignore_camera
         {
             if let Some(children) = can_split_passthrough(base, end > i + 1, depth, frame) {
-                validate_multiplane_layers(children, frame, depth + 1)?;
+                validate_multiplane_layers(children, doc_depth, frame, supports_r32f_lut, depth + 1)?;
             } else {
-                if matches!(base.content, LayerContent::Adjustment(_)) {
-                    return Err(Unsupported("camera-gpu: adjustment plane inside Multiplane not supported".into()));
-                }
                 if base.blend == BlendMode::Dissolve {
                     return Err(Unsupported("camera-gpu: Dissolve blend mode inside Multiplane not supported".into()));
+                }
+                if let LayerContent::Adjustment(adj) = &base.content
+                    && !adjustment_supported(adj, ColorMode::Rgb, doc_depth, supports_r32f_lut)
+                {
+                    return Err(Unsupported("camera-gpu: adjustment plane not supported on current GPU formats".into()));
                 }
             }
         }
@@ -1903,6 +2143,10 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, acc_forma
     let frag = wgpu::ShaderStages::FRAGMENT;
     let vert = wgpu::ShaderStages::VERTEX;
 
+    let straight_to_premul_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("pc_cam_s2p_bgl"),
+        entries: &[tex_bgl_entry(0)],
+    });
     let resample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("pc_cam_resample_bgl"),
         entries: &[tex_bgl_entry(0), uniform_bgl_entry(2, 288, frag)],
@@ -1966,6 +2210,7 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, acc_forma
     };
 
     Pipelines {
+        straight_to_premul: make_fullscreen_pipeline(device, module, &straight_to_premul_bgl, "fs_straight_to_premul", acc_format, "pc_cam_s2p"),
         plane_resample: make_fullscreen_pipeline(device, module, &resample_bgl, "fs_plane_resample", acc_format, "pc_cam_resample"),
         downsample_2x: make_fullscreen_pipeline(device, module, &blur_bgl, "fs_downsample_2x", acc_format, "pc_cam_ds2"),
         blur_h: make_fullscreen_pipeline(device, module, &blur_bgl, "fs_blur_rgba_h", acc_format, "pc_cam_blur_h"),
@@ -1978,6 +2223,7 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, acc_forma
         post_bloom_composite: make_fullscreen_pipeline(device, module, &bloom_comp_bgl, "fs_post_bloom_composite", acc_format, "pc_cam_bloom_comp"),
         post_vgl: make_fullscreen_pipeline(device, module, &vgl_bgl, "fs_post_vig_grain_lb", acc_format, "pc_cam_vgl"),
         camera_output: make_fullscreen_pipeline(device, module, &out_bgl, "fs_camera_output", wgpu::TextureFormat::Rgba8Unorm, "pc_cam_output"),
+        straight_to_premul_bgl,
         resample_bgl,
         blur_bgl,
         comp_bgl,
@@ -2048,17 +2294,81 @@ mod tests {
         assert!(matches!(CameraGpuRenderer::supports(&doc, &mp_track, 4097, 512, 4096), Err(Unsupported(_))));
         assert!(matches!(CameraGpuRenderer::supports(&doc, &mp_track, 0, 512, 4096), Err(Unsupported(_))));
 
-        // 5. Rejects Adjustment plane inside Multiplane.
+        // 5. Accepts RGB Adjustment plane inside Multiplane, rejects CMYK-space adjustment plane.
         let mut with_adj = doc.clone();
         with_adj.layers.push(Layer::new("Invert", LayerContent::Adjustment(Adjustment::Invert)));
-        assert!(matches!(CameraGpuRenderer::supports(&with_adj, &mp_track, 512, 512, 4096), Err(Unsupported(_))));
+        assert!(CameraGpuRenderer::supports(&with_adj, &mp_track, 512, 512, 4096).is_ok());
+
+        let mut with_cmyk_adj = doc.clone();
+        with_cmyk_adj.layers.push(Layer::new(
+            "CmykCurves",
+            LayerContent::Adjustment(Adjustment::Curves {
+                master: Vec::new(),
+                per_channel: [Vec::new(), Vec::new(), Vec::new()],
+                space: photocraft_doc::adjust::ToneSpace::Cmyk,
+                black: Vec::new(),
+                pencil: false,
+            }),
+        ));
+        assert!(matches!(CameraGpuRenderer::supports(&with_cmyk_adj, &mp_track, 512, 512, 4096), Err(Unsupported(_))));
 
         // 6. Format capability fallback degrades cleanly from Rgba16Float -> Rgba8Unorm.
-        let legacy = CameraGpuFormats::choose(|f| f == wgpu::TextureFormat::Rgba8Unorm, true, false)
+        let legacy = CameraGpuFormats::choose(|f| f == wgpu::TextureFormat::Rgba8Unorm, true, false, false)
             .expect("Rgba8Unorm fallback must succeed");
         assert_eq!(legacy.acc, wgpu::TextureFormat::Rgba8Unorm);
         assert!(!legacy.supports_rgba16f_sample);
-        assert!(CameraGpuFormats::choose(|_| true, false, true).is_none());
+        assert!(!legacy.supports_r32f_lut);
+        assert!(CameraGpuFormats::choose(|_| true, false, true, true).is_none());
+    }
+
+    #[test]
+    fn camera_gpu_accepts_rgb_adjustment_plane_and_validates_premul_shader() {
+        use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+
+        let (doc, mp_track) = multiplane_rgb_scene();
+        let modern = CameraGpuFormats {
+            acc: wgpu::TextureFormat::Rgba16Float,
+            supports_rgba16f_sample: true,
+            supports_r32f_lut: true,
+        };
+        let legacy_no_lut = CameraGpuFormats { supports_r32f_lut: false, ..modern };
+
+        let mut with_invert = doc.clone();
+        with_invert.layers.push(Layer::new("Invert", LayerContent::Adjustment(Adjustment::Invert)));
+        assert!(CameraGpuRenderer::supports_with_formats(&with_invert, &mp_track, 512, 512, 4096, modern).is_ok());
+        assert!(CameraGpuRenderer::supports_with_formats(&with_invert, &mp_track, 512, 512, 4096, legacy_no_lut).is_ok());
+
+        let mut with_curves = doc.clone();
+        with_curves.layers.push(Layer::new(
+            "Curves",
+            LayerContent::Adjustment(Adjustment::Curves {
+                master: vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }],
+                per_channel: [Vec::new(), Vec::new(), Vec::new()],
+                space: ToneSpace::Rgb,
+                black: Vec::new(),
+                pencil: false,
+            }),
+        ));
+        assert!(CameraGpuRenderer::supports_with_formats(&with_curves, &mp_track, 512, 512, 4096, modern).is_ok());
+        assert!(matches!(
+            CameraGpuRenderer::supports_with_formats(&with_curves, &mp_track, 512, 512, 4096, legacy_no_lut),
+            Err(Unsupported(_))
+        ));
+
+        let mut cmyk = with_invert.clone();
+        cmyk.mode = ColorMode::Cmyk;
+        assert!(matches!(CameraGpuRenderer::supports_with_formats(&cmyk, &mp_track, 512, 512, 4096, modern), Err(Unsupported(_))));
+
+        let mut dissolve = with_invert.clone();
+        dissolve.layers[0].blend = BlendMode::Dissolve;
+        assert!(matches!(CameraGpuRenderer::supports_with_formats(&dissolve, &mp_track, 512, 512, 4096, modern), Err(Unsupported(_))));
+
+        let module = wgpu::naga::front::wgsl::parse_str(CAMERA_GPU_SHADER)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(CAMERA_GPU_SHADER)));
+        assert!(
+            module.entry_points.iter().any(|entry| entry.name == "fs_straight_to_premul"),
+            "missing entry point fs_straight_to_premul"
+        );
     }
 
     #[test]
@@ -2074,6 +2384,7 @@ mod tests {
 
         for ep in [
             "vs_fullscreen",
+            "fs_straight_to_premul",
             "fs_plane_resample",
             "fs_downsample_2x",
             "fs_blur_rgba_h",

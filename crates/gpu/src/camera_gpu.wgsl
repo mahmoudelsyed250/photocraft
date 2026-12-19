@@ -191,6 +191,20 @@ fn composite_over_straight(base: vec4<f32>, over: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, out_a);
 }
 
+// ---- Pass 0: Straight-Alpha to Premultiplied Handoff ---------------------------------------
+
+@fragment
+fn fs_straight_to_premul(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let lp = vec2<i32>(floor(pos.xy));
+    let c = textureLoad(tex_a, lp, 0);
+    let a = select(0.0, clamp(c.a, 0.0, 1.0), c.a > 0.0);
+    // Preserve HDR highlights (> 1.0) for Rgba16Float while zeroing negative or NaN RGB.
+    let r = select(0.0, c.r, c.r > 0.0);
+    let g = select(0.0, c.g, c.g > 0.0);
+    let b = select(0.0, c.b, c.b > 0.0);
+    return vec4<f32>(r * a, g * a, b * a, a);
+}
+
 // ---- Pass 1: Plane Resample & Motion Blur --------------------------------------------------
 
 @fragment

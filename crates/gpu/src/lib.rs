@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod adjust_gpu;
 pub mod anim_gpu;
 pub mod bounds;
 pub mod camera_gpu;
@@ -62,6 +63,7 @@ use photocraft_doc::{DocId, Document, LayerContent, LayerId, Pattern};
 use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile};
 
+pub use adjust_gpu::ADJUST_GPU_SHADER;
 pub use anim_gpu::{ANIM_GPU_SHADER, AnimGpuFormats, AnimGpuRenderer};
 pub use camera_gpu::{CAMERA_GPU_SHADER, CameraGpuFormats, CameraGpuRenderer, CameraGpuRequest};
 pub use camera_raw::{CAMERA_RAW_SHADER, CameraRawDevelop};

@@ -24,15 +24,16 @@ use photocraft_doc::anim_fx::{
     MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX,
 };
 use photocraft_doc::{
-    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxWater, DocId, Document, Fill, Layer, LayerAnimFx,
-    LayerContent, LayerMask, MAX_GROUP_DEPTH, MotionAnchorMode,
+    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxWater, BevelStyle, DocId, Document, Effect, Fill, Layer, LayerAnimFx,
+    LayerContent, LayerId, LayerMask, MAX_GROUP_DEPTH, MotionAnchorMode,
 };
-use photocraft_geom::{Affine, Rect, TILE_SIZE};
+use photocraft_geom::{Affine, Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile};
 
+use crate::adjust_gpu::{AdjustDispatch, AdjustGpuPass, AdjustMask, adjustment_supported, probe_r32f_lut};
 use crate::health::DeviceHealth;
 use crate::paging::{first_error, scoped_work};
-use crate::plan::{Unsupported, mode_index};
+use crate::plan::{Unsupported, mode_index, stroke_widths};
 use crate::textures::{ChunkOut, Stats, Tex};
 
 /// WGSL source for the GPU animation compositor passes.
@@ -65,6 +66,8 @@ enum CachedTexRole {
     PixelMask,
     MotionMask,
     FeatheredMask(u32),
+    VectorCombinedMask,
+    HybridBake(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -80,6 +83,23 @@ struct CachedSurface {
     bytes: u64,
     last_used: u64,
     pins: Vec<Weak<Tile>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct IncrementalTexKey {
+    doc_id: DocId,
+    layer_id: LayerId,
+    role: CachedTexRole,
+}
+
+struct IncrementalTexEntry {
+    tex: TexRect,
+    format: PixelFormat,
+    bounds: Rect,
+    default_bits: Vec<u32>,
+    bytes: u64,
+    last_used: u64,
+    tiles: HashMap<TileCoord, (usize, Weak<Tile>)>,
 }
 
 type ScratchEntry = (u32, u32, wgpu::TextureFormat, Tex);
@@ -110,6 +130,8 @@ struct LayerSource {
     solid: Option<[f32; 4]>,
     tex: Option<TexRect>,
     mask: Option<MaskBinding>,
+    /// True when `layer.fill_opacity` was already baked into `tex` (hybrid LayerEffects bake).
+    baked_fill_opacity: bool,
     /// Owned scratch textures that should be returned to the scratch pool after compositing.
     scratch_returns: Vec<ScratchEntry>,
 }
@@ -124,6 +146,7 @@ struct RenderFrameCtx<'a> {
     duration: usize,
     timeline_step: u32,
     hdr: bool,
+    is_interactive_draft: bool,
     max_dim: u32,
 }
 
@@ -136,6 +159,8 @@ pub struct AnimGpuFormats {
     pub map: wgpu::TextureFormat,
     /// Whether `Rgba16Float` can be bound as a sampled texture (required for U16/F32 layers).
     pub supports_rgba16f_sample: bool,
+    /// Whether 4096-wide `R32Float` LUT textures can be bound (required for LUT-backed adjustments).
+    pub supports_r32f_lut: bool,
 }
 
 impl AnimGpuFormats {
@@ -144,6 +169,7 @@ impl AnimGpuFormats {
         acc_ok: impl Fn(wgpu::TextureFormat) -> bool,
         map_ok: impl Fn(wgpu::TextureFormat) -> bool,
         supports_rgba16f_sample: bool,
+        supports_r32f_lut: bool,
     ) -> Option<Self> {
         let acc = [
             wgpu::TextureFormat::Rgba32Float,
@@ -155,7 +181,7 @@ impl AnimGpuFormats {
         let map = [wgpu::TextureFormat::R16Float, wgpu::TextureFormat::R8Unorm]
             .into_iter()
             .find(|&f| map_ok(f))?;
-        Some(Self { acc, map, supports_rgba16f_sample })
+        Some(Self { acc, map, supports_rgba16f_sample, supports_r32f_lut })
     }
 }
 
@@ -187,10 +213,12 @@ struct Pipelines {
 /// Self-contained wgpu animation compositor for LayerPuppet, LayerAnimFx, and LayerMotion.
 pub struct AnimGpuRenderer {
     pipes: Pipelines,
+    adjust_pass: AdjustGpuPass,
     formats: AnimGpuFormats,
     dummy_rgba: Tex,
     dummy_r: Tex,
     surface_cache: HashMap<SurfaceCacheKey, CachedSurface>,
+    incremental_cache: HashMap<IncrementalTexKey, IncrementalTexEntry>,
     cache_bytes: u64,
     cache_budget: u64,
     tick: u64,
@@ -216,45 +244,33 @@ impl AnimGpuRenderer {
             .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
             .allowed_usages
             .contains(wgpu::TextureUsages::TEXTURE_BINDING);
+        let max_dim = adapter.limits().max_texture_dimension_2d;
+        let supports_r32f_lut = probe_r32f_lut(adapter, max_dim);
         AnimGpuFormats::choose(
             |f| adapter.get_texture_format_features(f).allowed_usages.contains(acc_req),
             |f| adapter.get_texture_format_features(f).allowed_usages.contains(map_req),
             supports_rgba16f_sample,
+            supports_r32f_lut,
         )
+    }
+
+    /// Returns the probed format bundle this renderer was created with.
+    #[allow(dead_code)]
+    pub(crate) fn formats(&self) -> AnimGpuFormats {
+        self.formats
     }
 
     /// Checks whether `doc` can be composited on GPU by [`AnimGpuRenderer`] on a device whose
     /// maximum 2D texture side is `max_dim`.
     pub fn supports(doc: &Document, max_dim: u32) -> Result<(), Unsupported> {
-        if doc.mode != ColorMode::Rgb {
-            return Err(Unsupported(format!("anim-gpu requires RGB document (got {:?})", doc.mode)));
-        }
-        if doc.size.width == 0 || doc.size.height == 0 {
-            return Err(Unsupported("anim-gpu: empty document".into()));
-        }
-        if doc.size.width > max_dim || doc.size.height > max_dim {
-            return Err(Unsupported(format!("anim-gpu: document {}x{} exceeds max texture side {max_dim}", doc.size.width, doc.size.height)));
-        }
-        if !(doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet()) {
-            return Err(Unsupported("anim-gpu: no active animation features".into()));
-        }
         let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-        validate_layers(&doc.layers, doc.bounds(), frame, max_dim, 0, 0)
+        validate_document(doc, frame, max_dim, max_dim >= 4096, true)
     }
 
     /// Checks whether `doc` is supported on a renderer configured with `formats`.
     pub fn supports_with_formats(doc: &Document, max_dim: u32, formats: AnimGpuFormats) -> Result<(), Unsupported> {
-        Self::supports(doc, max_dim)?;
-        if formats.acc == wgpu::TextureFormat::Rgba8Unorm && doc.depth == SampleType::F32 {
-            return Err(Unsupported("anim-gpu: F32 document requires float accumulator".into()));
-        }
-        if !formats.supports_rgba16f_sample && matches!(doc.depth, SampleType::U16 | SampleType::F32) {
-            return Err(Unsupported("anim-gpu: U16/F32 document requires Rgba16Float sampling".into()));
-        }
-        if !formats.supports_rgba16f_sample && layers_have_high_bit_surface(&doc.layers, 0) {
-            return Err(Unsupported("anim-gpu: U16/F32 layer surface requires Rgba16Float sampling".into()));
-        }
-        Ok(())
+        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        validate_document_with_formats(doc, frame, max_dim, formats, true)
     }
 
     /// Creates a new [`AnimGpuRenderer`] for `device` using probed `formats`.
@@ -288,12 +304,15 @@ impl AnimGpuRenderer {
     /// Retains only cached VRAM surfaces for documents where `keep(doc_id)` returns `true`.
     pub fn retain_docs(&mut self, keep: impl Fn(DocId) -> bool) {
         self.surface_cache.retain(|k, _| keep(k.doc_id));
-        self.cache_bytes = self.surface_cache.values().map(|e| e.bytes).sum();
+        self.incremental_cache.retain(|k, _| keep(k.doc_id));
+        self.recompute_cache_bytes();
     }
 
     /// Releases all cached surfaces, accumulator slots, and scratch textures immediately.
     pub fn clear_caches(&mut self) {
         self.surface_cache.clear();
+        self.incremental_cache.clear();
+        self.adjust_pass.clear_caches();
         self.cache_bytes = 0;
         self.acc_pool.clear();
         self.acc_size = [0, 0];
@@ -324,12 +343,70 @@ impl AnimGpuRenderer {
         result
     }
 
+    /// GPU-to-GPU handoff: composites `doc` at `frame` over `dst_rect` directly onto the caller's
+    /// `encoder` (zero `queue.submit`, zero CPU readback, zero PCIe upload) and returns the
+    /// straight-alpha `acc_format` texture. Caller must recycle it via [`Self::release_handoff_tex`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_region_into_encoder(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        doc: &Document,
+        frame: usize,
+        dst_rect: Rect,
+        is_interactive_draft: bool,
+    ) -> Result<Tex, Unsupported> {
+        if let Some(f) = self.health.as_ref().and_then(DeviceHealth::fault) {
+            return Err(Unsupported(f.to_string()));
+        }
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if dst_rect.is_empty() || dst_rect.width() > max_dim || dst_rect.height() > max_dim {
+            return Err(Unsupported(format!(
+                "anim-gpu handoff: invalid dst_rect {}x{} (max {max_dim})",
+                dst_rect.width(),
+                dst_rect.height()
+            )));
+        }
+        validate_document_with_formats(doc, frame, max_dim, self.formats, false)?;
+
+        self.tick = self.tick.saturating_add(1);
+        let tl = doc.timeline.as_ref();
+        let fps = tl.map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
+        let duration = tl.map_or(24, |t| t.duration.max(1));
+        let timeline_step = tl.map_or(1, |t| t.step.max(1));
+        let rctx = RenderFrameCtx {
+            device,
+            queue,
+            doc,
+            canvas: doc.bounds(),
+            frame,
+            fps,
+            duration,
+            timeline_step,
+            hdr: doc.depth == SampleType::F32,
+            is_interactive_draft,
+            max_dim,
+        };
+        let mut stats = Stats { chunks: 1, ..Stats::default() };
+        let root_acc = self.acquire_cleared_acc(device, encoder, [dst_rect.width(), dst_rect.height()]);
+        let finished = self.render_stack(&rctx, encoder, &doc.layers, root_acc, dst_rect, Affine::IDENTITY, &mut stats)?;
+        self.trim_scratch_pool();
+        Ok(finished)
+    }
+
+    /// Recycles a texture returned by [`Self::render_region_into_encoder`] into the internal pool.
+    pub(crate) fn release_handoff_tex(&mut self, tex: Tex) {
+        self.release_acc(tex);
+    }
+
     fn build(device: &wgpu::Device, formats: AnimGpuFormats) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pc_anim_gpu"),
             source: wgpu::ShaderSource::Wgsl(ANIM_GPU_SHADER.into()),
         });
         let pipes = build_pipelines(device, &module, formats);
+        let adjust_pass = AdjustGpuPass::new(device, formats.acc, formats.supports_r32f_lut);
         let dummy_rgba = Tex::new(
             device,
             "pc_anim_dummy_rgba",
@@ -348,10 +425,12 @@ impl AnimGpuRenderer {
         );
         Self {
             pipes,
+            adjust_pass,
             formats,
             dummy_rgba,
             dummy_r,
             surface_cache: HashMap::new(),
+            incremental_cache: HashMap::new(),
             cache_bytes: 0,
             cache_budget: DEFAULT_ANIM_GPU_CACHE_BYTES,
             tick: 0,
@@ -398,6 +477,7 @@ impl AnimGpuRenderer {
             duration,
             timeline_step,
             hdr: doc.depth == SampleType::F32,
+            is_interactive_draft: false,
             max_dim,
         };
 
@@ -417,10 +497,14 @@ impl AnimGpuRenderer {
     // ---- Pool & Cache Management -----------------------------------------------------------
 
     fn acquire_acc(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Tex {
+        let size = [size[0].max(1), size[1].max(1)];
         if size == self.acc_size
             && let Some(t) = self.acc_pool.pop()
         {
             return t;
+        }
+        if size != self.acc_size {
+            return self.acquire_scratch(device, size[0], size[1], self.formats.acc);
         }
         Tex::new(
             device,
@@ -442,6 +526,8 @@ impl AnimGpuRenderer {
         let sz = tex.texture.size();
         if [sz.width, sz.height] == self.acc_size && self.acc_pool.len() < 16 {
             self.acc_pool.push(tex);
+        } else {
+            self.release_scratch(sz.width, sz.height, self.formats.acc, tex);
         }
     }
 
@@ -472,20 +558,48 @@ impl AnimGpuRenderer {
         }
     }
 
+    fn recompute_cache_bytes(&mut self) {
+        let s_bytes: u64 = self.surface_cache.values().map(|e| e.bytes).sum();
+        let i_bytes: u64 = self.incremental_cache.values().map(|e| e.bytes).sum();
+        self.cache_bytes = s_bytes.saturating_add(i_bytes);
+    }
+
     fn evict_cache_for(&mut self, incoming: u64) {
         let now_tick = self.tick;
         while self.cache_bytes.saturating_add(incoming) > self.cache_budget {
-            let victim = self
+            let s_victim = self
                 .surface_cache
                 .iter()
                 .filter(|(_, e)| e.last_used < now_tick)
                 .min_by_key(|(_, e)| e.last_used)
-                .map(|(&k, _)| k);
-            let Some(k) = victim else {
-                break;
-            };
-            if let Some(removed) = self.surface_cache.remove(&k) {
-                self.cache_bytes = self.cache_bytes.saturating_sub(removed.bytes);
+                .map(|(&k, e)| (k, e.last_used));
+            let i_victim = self
+                .incremental_cache
+                .iter()
+                .filter(|(_, e)| e.last_used < now_tick)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&k, e)| (k, e.last_used));
+            match (s_victim, i_victim) {
+                (Some((sk, st)), Some((ik, it))) => {
+                    if st <= it {
+                        if let Some(removed) = self.surface_cache.remove(&sk) {
+                            self.cache_bytes = self.cache_bytes.saturating_sub(removed.bytes);
+                        }
+                    } else if let Some(removed) = self.incremental_cache.remove(&ik) {
+                        self.cache_bytes = self.cache_bytes.saturating_sub(removed.bytes);
+                    }
+                }
+                (Some((sk, _)), None) => {
+                    if let Some(removed) = self.surface_cache.remove(&sk) {
+                        self.cache_bytes = self.cache_bytes.saturating_sub(removed.bytes);
+                    }
+                }
+                (None, Some((ik, _))) => {
+                    if let Some(removed) = self.incremental_cache.remove(&ik) {
+                        self.cache_bytes = self.cache_bytes.saturating_sub(removed.bytes);
+                    }
+                }
+                (None, None) => break,
             }
         }
     }
@@ -519,9 +633,89 @@ impl AnimGpuRenderer {
         }
     }
 
+    /// Incrementally patches only changed/added/removed 256×256 COW tiles for RGBA8 content
+    /// or unfeathered GRAY8 mask surfaces, eliminating full-layer re-uploads during brush strokes.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_incremental_u8_surface(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        layer_id: LayerId,
+        role: CachedTexRole,
+        surf: &Surface,
+        bounds: Rect,
+        stats: &mut Stats,
+    ) -> Result<TexRect, Unsupported> {
+        let fmt = surf.format();
+        let is_rgba8 = fmt == PixelFormat::RGBA8;
+        let bpp = if is_rgba8 { 4u32 } else { 1u32 };
+        let default_bits: Vec<u32> = surf.default_pixel().iter().map(|v| v.to_bits()).collect();
+        let inc_key = IncrementalTexKey { doc_id: rctx.doc.id, layer_id, role };
+
+        let slot_matches = self
+            .incremental_cache
+            .get(&inc_key)
+            .is_some_and(|e| e.bounds == bounds && e.format == fmt && e.default_bits == default_bits);
+
+        if slot_matches && let Some(entry) = self.incremental_cache.get_mut(&inc_key) {
+            entry.last_used = self.tick;
+            let def_rgba = if is_rgba8 {
+                surface_default_rgba(surf).map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            } else {
+                let d = (surf.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                [d, 0, 0, 0]
+            };
+            patch_dirty_u8_tiles(rctx.queue, surf, bounds, bpp, def_rgba, &entry.tex.tex.texture, &mut entry.tiles, stats);
+            return Ok(entry.tex.clone());
+        }
+
+        let (tex_fmt, bytes, default_pixel) = if is_rgba8 {
+            let (f, b, dp, _) = encode_content_surface(surf, bounds, self.formats.supports_rgba16f_sample)?;
+            (f, b, dp)
+        } else {
+            let (f, b, dv, _) = encode_mask_surface(surf, bounds, false)?;
+            (f, b, [dv, 0.0, 0.0, 1.0])
+        };
+        let label = if is_rgba8 { "pc_anim_layer_inc" } else { "pc_anim_mask_inc" };
+        let tex = upload_2d_texture(rctx.device, rctx.queue, label, [bounds.width(), bounds.height()], tex_fmt, &bytes, bpp);
+        let tex_bytes = u64::from(bounds.width()) * u64::from(bounds.height()) * u64::from(bpp);
+        stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(surf.tile_count().max(1));
+        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(tex_bytes as usize);
+
+        let tr = TexRect { tex, origin: [bounds.x0, bounds.y0], size: [bounds.width(), bounds.height()], default_pixel };
+        let mut tiles = HashMap::new();
+        for coord in bounds.tiles() {
+            if let Some(t) = surf.tile(coord) {
+                tiles.insert(coord, (Arc::as_ptr(t) as usize, Arc::downgrade(t)));
+            }
+        }
+        if let Some(prev) = self.incremental_cache.remove(&inc_key) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(prev.bytes);
+        }
+        if tex_bytes <= self.cache_budget {
+            self.evict_cache_for(tex_bytes);
+            if self.cache_bytes.saturating_add(tex_bytes) <= self.cache_budget {
+                self.cache_bytes = self.cache_bytes.saturating_add(tex_bytes);
+                self.incremental_cache.insert(
+                    inc_key,
+                    IncrementalTexEntry {
+                        tex: tr.clone(),
+                        format: fmt,
+                        bounds,
+                        default_bits,
+                        bytes: tex_bytes,
+                        last_used: self.tick,
+                        tiles,
+                    },
+                );
+            }
+        }
+        Ok(tr)
+    }
+
     fn upload_content_surface(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
+        layer_id: Option<LayerId>,
         surf: &Surface,
         stats: &mut Stats,
     ) -> Result<Option<TexRect>, Unsupported> {
@@ -532,6 +726,14 @@ impl AnimGpuRenderer {
         if bounds.width() > rctx.max_dim || bounds.height() > rctx.max_dim {
             return Err(Unsupported(format!("anim-gpu: layer surface {}x{} exceeds max texture side {}", bounds.width(), bounds.height(), rctx.max_dim)));
         }
+        if let Some(lid) = layer_id
+            && surf.format() == PixelFormat::RGBA8
+            && surf.tiles().all(|(_, t)| t.scratch_health().is_ok())
+        {
+            let tr = self.upload_incremental_u8_surface(rctx, lid, CachedTexRole::Content, surf, bounds, stats)?;
+            return Ok(Some(tr));
+        }
+
         let (surface_fp, pins, readable) = surface_fingerprint_and_pins(surf);
         let key = SurfaceCacheKey {
             doc_id: rctx.doc.id,
@@ -555,10 +757,12 @@ impl AnimGpuRenderer {
         Ok(Some(tr))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upload_mask_surface(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        layer_id: Option<LayerId>,
         surf: &Surface,
         role: CachedTexRole,
         feather_radius: f32,
@@ -574,6 +778,15 @@ impl AnimGpuRenderer {
         if bounds.width() > rctx.max_dim || bounds.height() > rctx.max_dim {
             return Err(Unsupported(format!("anim-gpu: mask surface {}x{} exceeds max texture side {}", bounds.width(), bounds.height(), rctx.max_dim)));
         }
+        if !do_blur
+            && let Some(lid) = layer_id
+            && surf.format() == PixelFormat::GRAY8
+            && surf.tiles().all(|(_, t)| t.scratch_health().is_ok())
+        {
+            let tr = self.upload_incremental_u8_surface(rctx, lid, role, surf, bounds, stats)?;
+            return Ok(Some(tr));
+        }
+
         let (surface_fp, pins, readable) = surface_fingerprint_and_pins(surf);
         let eff_role = if do_blur { CachedTexRole::FeatheredMask(feather_radius.to_bits()) } else { role };
         let key = SurfaceCacheKey {
@@ -586,7 +799,7 @@ impl AnimGpuRenderer {
             return Ok(Some(hit));
         }
 
-        let allow_r16f = self.formats.map == wgpu::TextureFormat::R16Float;
+        let allow_r16f = self.formats.map == wgpu::TextureFormat::R16Float && role != CachedTexRole::VectorCombinedMask;
         let (format, bytes, default_val, bpp) = encode_mask_surface(surf, bounds, allow_r16f)?;
         let uploaded = upload_2d_texture(rctx.device, rctx.queue, "pc_anim_mask", [bounds.width(), bounds.height()], format, &bytes, bpp);
         let tex_bytes = u64::from(bounds.width()) * u64::from(bounds.height()) * u64::from(bpp);
@@ -815,7 +1028,7 @@ impl AnimGpuRenderer {
         };
         let warped_mask = match linked_mask {
             Some(m) => {
-                let (mb, m_ret) = self.run_puppet_mask_pass(rctx, encoder, &solved, dst_rect, &vbuf, vert_count, m, stats)?;
+                let (mb, m_ret) = self.run_puppet_mask_pass(rctx, encoder, layer.id, &solved, dst_rect, &vbuf, vert_count, m, stats)?;
                 returns.push(m_ret);
                 Some(mb)
             }
@@ -829,6 +1042,7 @@ impl AnimGpuRenderer {
         &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        layer_id: LayerId,
         solved: &photocraft_compose::puppet::SolvedPuppetMesh,
         dst_rect: Rect,
         fallback_vbuf: &wgpu::Buffer,
@@ -838,7 +1052,7 @@ impl AnimGpuRenderer {
     ) -> Result<(MaskBinding, ScratchEntry), Unsupported> {
         let (dw, dh) = (dst_rect.width(), dst_rect.height());
         let def_v = m.surface.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
-        let src_mask = self.upload_mask_surface(rctx, encoder, &m.surface, CachedTexRole::PixelMask, 0.0, stats)?;
+        let src_mask = self.upload_mask_surface(rctx, encoder, Some(layer_id), &m.surface, CachedTexRole::PixelMask, 0.0, stats)?;
         let m_fmt = if m.surface.format().sample == SampleType::U8 || self.formats.map != wgpu::TextureFormat::R16Float {
             wgpu::TextureFormat::R8Unorm
         } else {
@@ -978,7 +1192,8 @@ impl AnimGpuRenderer {
 
         // Stage 2: Wave + Swirl Turbulence + Stepped Line Boil
         if fx.wave.enabled || fx.turbulence.enabled || fx.line_boil.enabled {
-            let (mask_mode, mask_default_or_uniform, mask_invert, mask_tex) = self.prepare_motion_mask(rctx, encoder, fx.motion_mask.as_ref(), work_rect, stats)?;
+            let (mask_mode, mask_default_or_uniform, mask_invert, mask_tex) =
+                self.prepare_motion_mask(rctx, encoder, layer.id, fx.motion_mask.as_ref(), work_rect, stats)?;
             if mask_mode != 1 || mask_default_or_uniform > 1e-6 {
                 let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
                 self.dispatch_motion_pass(
@@ -1046,6 +1261,7 @@ impl AnimGpuRenderer {
         &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        layer_id: LayerId,
         mask: Option<&AnimFxMask>,
         work_rect: Rect,
         stats: &mut Stats,
@@ -1063,7 +1279,7 @@ impl AnimGpuRenderer {
             };
         }
         let feather_px = finite_clamp(mask.feather_px, 0.0, 0.0, MAX_MASK_FEATHER_PX);
-        let tex = self.upload_mask_surface(rctx, encoder, &mask.surface, CachedTexRole::MotionMask, feather_px, stats)?;
+        let tex = self.upload_mask_surface(rctx, encoder, Some(layer_id), &mask.surface, CachedTexRole::MotionMask, feather_px, stats)?;
         Ok((2, default_v, u32::from(mask.invert), tex))
     }
 
@@ -1456,6 +1672,56 @@ impl AnimGpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn apply_adjustment_layer(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        adj: &photocraft_doc::Adjustment,
+        backdrop: Tex,
+        dst_rect: Rect,
+        world_affine: Affine,
+        eff_opacity: f32,
+        stats: &mut Stats,
+    ) -> Result<Tex, Unsupported> {
+        if !affine_is_identity(&world_affine) && world_affine.inverse().is_none() {
+            return Ok(backdrop);
+        }
+        let mask_binding = self.prepare_pixel_mask(rctx, encoder, Some(layer.id), layer.mask.as_ref(), stats)?;
+        let mask_arg = mask_binding.as_ref().map(|m| AdjustMask {
+            view: m.tex.as_ref().map(|t| &t.tex.view),
+            origin: m.tex.as_ref().map_or([0, 0], |t| t.origin),
+            size: m.tex.as_ref().map_or([0, 0], |t| t.size),
+            density: m.density,
+            default_val: m.default_val,
+            linked: m.linked,
+        });
+        let next = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
+        self.adjust_pass.dispatch(
+            rctx.device,
+            rctx.queue,
+            encoder,
+            AdjustDispatch {
+                adj,
+                mode: rctx.doc.mode,
+                depth: rctx.doc.depth,
+                backdrop_view: &backdrop.view,
+                dst_view: &next.view,
+                dst_rect,
+                mask: mask_arg,
+                world_affine,
+                blend: effective_blend(layer),
+                opacity: eff_opacity,
+                fill_opacity: layer.fill_opacity,
+                hdr: rctx.hdr,
+            },
+        );
+        stats.passes += 1;
+        self.release_acc(backdrop);
+        Ok(next)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_layer_unit(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
@@ -1476,6 +1742,10 @@ impl AnimGpuRenderer {
         let world_affine = local_affine.then(&ancestor_affine);
         let has_clipped = clipped.iter().any(|c| c.visible);
 
+        if let LayerContent::Adjustment(adj) = &layer.content {
+            return self.apply_adjustment_layer(rctx, encoder, layer, adj, backdrop, dst_rect, world_affine, eff_opacity, stats);
+        }
+
         // PassThrough group (pushes local affine onto ancestor stack without isolating children).
         if let LayerContent::Group(g) = &layer.content
             && !is_isolated_group(layer, has_clipped, &world_affine, rctx.frame)
@@ -1492,6 +1762,7 @@ impl AnimGpuRenderer {
             self.render_clipping_unit(rctx, encoder, layer, &source, clipped, backdrop, dst_rect, world_affine, ancestor_affine, eff_opacity, stats)?
         } else {
             let next = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
+            let eff_fill = if source.baked_fill_opacity { 1.0 } else { layer.fill_opacity };
             self.dispatch_compose_pass(
                 rctx,
                 encoder,
@@ -1504,7 +1775,7 @@ impl AnimGpuRenderer {
                 world_affine,
                 effective_blend(layer),
                 eff_opacity,
-                layer.fill_opacity,
+                eff_fill,
                 0,
                 stats,
             );
@@ -1530,7 +1801,7 @@ impl AnimGpuRenderer {
         eff_opacity: f32,
         stats: &mut Stats,
     ) -> Result<Tex, Unsupported> {
-        let has_mask = layer.mask.as_ref().is_some_and(|m| m.enabled);
+        let has_mask = layer.mask.as_ref().is_some_and(|m| m.enabled) || layer.vector_mask.as_ref().is_some_and(|v| v.enabled);
         let needs_mix = eff_opacity < 1.0 || has_mask;
         if !needs_mix {
             return self.render_stack(rctx, encoder, children, backdrop, dst_rect, world_affine, stats);
@@ -1542,7 +1813,7 @@ impl AnimGpuRenderer {
             wgpu::Extent3d { width: dst_rect.width(), height: dst_rect.height(), depth_or_array_layers: 1 },
         );
         let after = self.render_stack(rctx, encoder, children, backdrop, dst_rect, world_affine, stats)?;
-        let mask_binding = self.prepare_pixel_mask(rctx, encoder, layer.mask.as_ref(), stats)?;
+        let mask_binding = self.prepare_layer_mask(rctx, encoder, layer, stats)?;
         let mixed = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
         let after_tr = TexRect {
             tex: after.clone(),
@@ -1617,8 +1888,13 @@ impl AnimGpuRenderer {
             if !affine_is_identity(&sib_world) && sib_world.inverse().is_none() {
                 continue;
             }
+            if let LayerContent::Adjustment(adj) = &sib.content {
+                combined = self.apply_adjustment_layer(rctx, encoder, sib, adj, combined, dst_rect, sib_world, sib_op, stats)?;
+                continue;
+            }
             let sib_src = self.prepare_layer_source(rctx, encoder, sib, dst_rect, &sib_world, stats)?;
             let next = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
+            let sib_fill = if sib_src.baked_fill_opacity { 1.0 } else { sib.fill_opacity };
             self.dispatch_compose_pass(
                 rctx,
                 encoder,
@@ -1631,7 +1907,7 @@ impl AnimGpuRenderer {
                 sib_world,
                 effective_blend(sib),
                 sib_op,
-                sib.fill_opacity,
+                sib_fill,
                 CF_ATOP,
                 stats,
             );
@@ -1649,6 +1925,7 @@ impl AnimGpuRenderer {
             size: [dst_rect.width(), dst_rect.height()],
             default_pixel: [0.0; 4],
         };
+        let base_fill = if base_source.baked_fill_opacity { 1.0 } else { base.fill_opacity };
         self.dispatch_compose_pass(
             rctx,
             encoder,
@@ -1661,7 +1938,7 @@ impl AnimGpuRenderer {
             Affine::IDENTITY,
             effective_blend(base),
             base_opacity,
-            base.fill_opacity,
+            base_fill,
             0,
             stats,
         );
@@ -1674,6 +1951,7 @@ impl AnimGpuRenderer {
         &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        layer_id: Option<LayerId>,
         mask: Option<&LayerMask>,
         stats: &mut Stats,
     ) -> Result<Option<MaskBinding>, Unsupported> {
@@ -1683,8 +1961,149 @@ impl AnimGpuRenderer {
         let default_val = m.surface.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
         let feather_sigma = photocraft_compose::masks::feather_sigma(m.feather);
         let feather_rad = if feather_sigma > 0.0 { feather_sigma * 2.0 } else { 0.0 };
-        let tex = self.upload_mask_surface(rctx, encoder, &m.surface, CachedTexRole::PixelMask, feather_rad, stats)?;
+        let tex = self.upload_mask_surface(rctx, encoder, layer_id, &m.surface, CachedTexRole::PixelMask, feather_rad, stats)?;
         Ok(Some(MaskBinding { tex, density: m.density, default_val, linked: m.linked }))
+    }
+
+    fn prepare_layer_mask(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        stats: &mut Stats,
+    ) -> Result<Option<MaskBinding>, Unsupported> {
+        if layer.vector_mask.as_ref().is_some_and(|v| v.enabled)
+            && let Some(combined) = photocraft_compose::masks::combined_mask(layer, rctx.canvas)
+        {
+            let default_val = combined.default_pixel().first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            let linked = layer
+                .mask
+                .as_ref()
+                .filter(|m| m.enabled)
+                .map_or_else(|| layer.vector_mask.as_ref().is_none_or(|v| v.linked), |m| m.linked);
+            let tex = self.upload_mask_surface(rctx, encoder, None, &combined, CachedTexRole::VectorCombinedMask, 0.0, stats)?;
+            return Ok(Some(MaskBinding { tex, density: 1.0, default_val, linked }));
+        }
+        self.prepare_pixel_mask(rctx, encoder, Some(layer.id), layer.mask.as_ref(), stats)
+    }
+
+    fn bake_hybrid_effects_layer(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        layer: &Layer,
+        stats: &mut Stats,
+    ) -> Result<LayerSource, Unsupported> {
+        let has_fx = photocraft_compose::effects::has_effects(layer);
+        let region = if has_fx {
+            crate::bounds::effect_region(layer, rctx.canvas).intersect(&rctx.canvas)
+        } else {
+            rctx.canvas
+        };
+        if region.is_empty() {
+            return Ok(LayerSource { solid: None, tex: None, mask: None, baked_fill_opacity: true, scratch_returns: Vec::new() });
+        }
+        if region.width() > rctx.max_dim || region.height() > rctx.max_dim {
+            return Err(Unsupported(format!(
+                "anim-gpu: hybrid effect region {}x{} exceeds max texture side {}",
+                region.width(),
+                region.height(),
+                rctx.max_dim
+            )));
+        }
+        let skip_cache = rctx.is_interactive_draft
+            && (layer.has_active_anim_fx() || layer.has_active_anim_puppet());
+        let (bake_fp, pins, readable) = hybrid_effects_fingerprint_and_pins(rctx, layer);
+        let key = SurfaceCacheKey {
+            doc_id: rctx.doc.id,
+            surface_fp: bake_fp,
+            bounds: [region.x0, region.y0, region.x1, region.y1],
+            role: CachedTexRole::HybridBake(layer.id.0),
+        };
+        if !skip_cache && readable && let Some(hit) = self.cache_lookup(key) {
+            return Ok(LayerSource { solid: None, tex: Some(hit), mask: None, baked_fill_opacity: true, scratch_returns: Vec::new() });
+        }
+
+        let mut baked_layer = layer.clone();
+        baked_layer.opacity = 1.0;
+        baked_layer.blend = BlendMode::Normal;
+        baked_layer.clipped = false;
+        baked_layer.visible = true;
+        strip_transform_motion(&mut baked_layer);
+        let sub = build_hybrid_sub_doc(rctx.doc, baked_layer);
+        let buf = photocraft_compose::render_at_frame(&sub, region, rctx.frame);
+        let (tr, tex_bytes) = upload_straight_buffer(
+            rctx.device,
+            rctx.queue,
+            "pc_anim_hybrid_fx",
+            &buf,
+            rctx.doc.depth != SampleType::U8,
+            self.formats.supports_rgba16f_sample,
+        )?;
+        stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(1);
+        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(tex_bytes as usize);
+        if !skip_cache && readable {
+            self.cache_insert(key, tr.clone(), tex_bytes, pins);
+        }
+        Ok(LayerSource { solid: None, tex: Some(tr), mask: None, baked_fill_opacity: true, scratch_returns: Vec::new() })
+    }
+
+    fn bake_hybrid_fill_layer(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        layer: &Layer,
+        stats: &mut Stats,
+    ) -> Result<Option<TexRect>, Unsupported> {
+        let region = rctx.canvas;
+        if region.is_empty() {
+            return Ok(None);
+        }
+        if region.width() > rctx.max_dim || region.height() > rctx.max_dim {
+            return Err(Unsupported(format!(
+                "anim-gpu: hybrid fill region {}x{} exceeds max texture side {}",
+                region.width(),
+                region.height(),
+                rctx.max_dim
+            )));
+        }
+        let (bake_fp, pins, readable) = hybrid_fill_fingerprint_and_pins(rctx.doc, layer);
+        let key = SurfaceCacheKey {
+            doc_id: rctx.doc.id,
+            surface_fp: bake_fp,
+            bounds: [region.x0, region.y0, region.x1, region.y1],
+            role: CachedTexRole::HybridBake(layer.id.0),
+        };
+        if readable && let Some(hit) = self.cache_lookup(key) {
+            return Ok(Some(hit));
+        }
+
+        let mut rest_layer = layer.clone();
+        rest_layer.opacity = 1.0;
+        rest_layer.fill_opacity = 1.0;
+        rest_layer.blend = BlendMode::Normal;
+        rest_layer.clipped = false;
+        rest_layer.visible = true;
+        rest_layer.mask = None;
+        rest_layer.vector_mask = None;
+        rest_layer.effects = Default::default();
+        rest_layer.anim_motion = None;
+        rest_layer.anim_fx = None;
+        rest_layer.anim_puppet = None;
+        let sub = build_hybrid_sub_doc(rctx.doc, rest_layer);
+        let buf = photocraft_compose::render_at_frame(&sub, region, rctx.frame);
+        let (tr, tex_bytes) = upload_straight_buffer(
+            rctx.device,
+            rctx.queue,
+            "pc_anim_hybrid_fill",
+            &buf,
+            rctx.doc.depth != SampleType::U8,
+            self.formats.supports_rgba16f_sample,
+        )?;
+        stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(1);
+        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(tex_bytes as usize);
+        if readable {
+            self.cache_insert(key, tr.clone(), tex_bytes, pins);
+        }
+        Ok(Some(tr))
     }
 
     fn prepare_layer_source(
@@ -1696,6 +2115,12 @@ impl AnimGpuRenderer {
         world_affine: &Affine,
         stats: &mut Stats,
     ) -> Result<LayerSource, Unsupported> {
+        if !matches!(layer.content, LayerContent::Group(_) | LayerContent::Adjustment(_))
+            && (photocraft_compose::effects::has_effects(layer) || layer.frame.is_some())
+        {
+            return self.bake_hybrid_effects_layer(rctx, layer, stats);
+        }
+
         let mut scratch_returns = Vec::new();
         let mut solid: Option<[f32; 4]> = None;
         let mut tex: Option<TexRect> = None;
@@ -1719,13 +2144,30 @@ impl AnimGpuRenderer {
                 let rgb = c.to_rgb();
                 solid = Some([rgb[0], rgb[1], rgb[2], c.alpha]);
             }
+            LayerContent::Fill(Fill::Gradient { .. } | Fill::Pattern { .. }) => {
+                let baked = self.bake_hybrid_fill_layer(rctx, layer, stats)?;
+                if layer.has_active_anim_puppet()
+                    && let Some(rest_tr) = baked.as_ref()
+                {
+                    let linked_mask = layer.mask.as_ref().filter(|m| m.enabled && m.linked && !layer.vector_mask.as_ref().is_some_and(|v| v.enabled));
+                    if let Some(mut p_out) = self.run_puppet_pass(rctx, encoder, layer, rest_tr, linked_mask, stats)? {
+                        scratch_returns.append(&mut p_out.returns);
+                        tex = Some(p_out.deformed);
+                        mask_override = p_out.mask;
+                    } else {
+                        tex = baked;
+                    }
+                } else {
+                    tex = baked;
+                }
+            }
             _ => {
                 if let Some(surf) = layer.surface() {
-                    let uploaded = self.upload_content_surface(rctx, surf, stats)?;
+                    let uploaded = self.upload_content_surface(rctx, Some(layer.id), surf, stats)?;
                     if layer.has_active_anim_puppet()
                         && let Some(rest_tr) = uploaded.as_ref()
                     {
-                        let linked_mask = layer.mask.as_ref().filter(|m| m.enabled && m.linked);
+                        let linked_mask = layer.mask.as_ref().filter(|m| m.enabled && m.linked && !layer.vector_mask.as_ref().is_some_and(|v| v.enabled));
                         if let Some(mut p_out) = self.run_puppet_pass(rctx, encoder, layer, rest_tr, linked_mask, stats)? {
                             scratch_returns.append(&mut p_out.returns);
                             tex = Some(p_out.deformed);
@@ -1748,7 +2190,7 @@ impl AnimGpuRenderer {
 
         let mask = match mask_override {
             Some(m) => Some(m),
-            None => self.prepare_pixel_mask(rctx, encoder, layer.mask.as_ref(), stats)?,
+            None => self.prepare_layer_mask(rctx, encoder, layer, stats)?,
         };
 
         // Run procedural Anim FX chain in rest-pose space if active with non-zero envelope.
@@ -1763,13 +2205,13 @@ impl AnimGpuRenderer {
                     self.run_anim_fx_chain(rctx, encoder, layer, &fx, env, solid, tex.as_ref(), linked_m.as_ref(), stats)?
                 {
                     scratch_returns.push(ret);
-                    return Ok(LayerSource { solid: None, tex: Some(fx_tr), mask: remaining_m, scratch_returns });
+                    return Ok(LayerSource { solid: None, tex: Some(fx_tr), mask: remaining_m, baked_fill_opacity: false, scratch_returns });
                 }
-                return Ok(LayerSource { solid, tex, mask: linked_m.or(remaining_m), scratch_returns });
+                return Ok(LayerSource { solid, tex, mask: linked_m.or(remaining_m), baked_fill_opacity: false, scratch_returns });
             }
         }
 
-        Ok(LayerSource { solid, tex, mask, scratch_returns })
+        Ok(LayerSource { solid, tex, mask, baked_fill_opacity: false, scratch_returns })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1883,11 +2325,56 @@ impl AnimGpuRenderer {
 
 // ---- Validation Helpers --------------------------------------------------------------------
 
+fn validate_document(
+    doc: &Document,
+    frame: usize,
+    max_dim: u32,
+    supports_r32f_lut: bool,
+    require_active_anim: bool,
+) -> Result<(), Unsupported> {
+    if doc.mode != ColorMode::Rgb {
+        return Err(Unsupported(format!("anim-gpu requires RGB document (got {:?})", doc.mode)));
+    }
+    if doc.size.width == 0 || doc.size.height == 0 {
+        return Err(Unsupported("anim-gpu: empty document".into()));
+    }
+    if doc.size.width > max_dim || doc.size.height > max_dim {
+        return Err(Unsupported(format!("anim-gpu: document {}x{} exceeds max texture side {max_dim}", doc.size.width, doc.size.height)));
+    }
+    if require_active_anim && !(doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet()) {
+        return Err(Unsupported("anim-gpu: no active animation features".into()));
+    }
+    validate_layers(&doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)
+}
+
+fn validate_document_with_formats(
+    doc: &Document,
+    frame: usize,
+    max_dim: u32,
+    formats: AnimGpuFormats,
+    require_active_anim: bool,
+) -> Result<(), Unsupported> {
+    validate_document(doc, frame, max_dim, formats.supports_r32f_lut, require_active_anim)?;
+    if formats.acc == wgpu::TextureFormat::Rgba8Unorm && doc.depth == SampleType::F32 {
+        return Err(Unsupported("anim-gpu: F32 document requires float accumulator".into()));
+    }
+    if !formats.supports_rgba16f_sample && matches!(doc.depth, SampleType::U16 | SampleType::F32) {
+        return Err(Unsupported("anim-gpu: U16/F32 document requires Rgba16Float sampling".into()));
+    }
+    if !formats.supports_rgba16f_sample && layers_have_high_bit_surface(&doc.layers, 0) {
+        return Err(Unsupported("anim-gpu: U16/F32 layer surface requires Rgba16Float sampling".into()));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_layers(
     layers: &[Layer],
     canvas: Rect,
+    depth: SampleType,
     frame: usize,
     max_dim: u32,
+    supports_r32f_lut: bool,
     group_depth: usize,
     iso_depth: usize,
 ) -> Result<(), Unsupported> {
@@ -1904,10 +2391,10 @@ fn validate_layers(
         let clipped = &layers[i + 1..j];
         if base.visible {
             let has_clipped = clipped.iter().any(|c| c.visible);
-            validate_layer(base, has_clipped, canvas, frame, max_dim, group_depth, iso_depth)?;
+            validate_layer(base, has_clipped, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth, iso_depth)?;
             for sib in clipped {
                 if sib.visible {
-                    validate_layer(sib, false, canvas, frame, max_dim, group_depth, iso_depth)?;
+                    validate_layer(sib, false, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth, iso_depth)?;
                 }
             }
         }
@@ -1916,39 +2403,124 @@ fn validate_layers(
     Ok(())
 }
 
+fn is_black_rgb(c: &photocraft_color::Color) -> bool {
+    let rgb = c.to_rgb();
+    rgb[0] <= 0.01 && rgb[1] <= 0.01 && rgb[2] <= 0.01
+}
+
+fn exterior_effect_compatible(e: &Effect, layer_blend: BlendMode, has_outside_stroke: bool) -> bool {
+    let ok_blend = |b: BlendMode| b == BlendMode::Normal || b == layer_blend;
+    match e {
+        Effect::DropShadow(s) => ok_blend(s.common.blend) || (s.common.blend == BlendMode::Multiply && is_black_rgb(&s.color)),
+        Effect::OuterGlow(g) => ok_blend(g.common.blend),
+        Effect::Stroke(st) => stroke_widths(st).1 <= 0.0 || ok_blend(st.common.blend),
+        Effect::BevelEmboss(b) => {
+            let exterior = match b.style {
+                BevelStyle::InnerBevel => false,
+                BevelStyle::StrokeEmboss => has_outside_stroke,
+                BevelStyle::OuterBevel | BevelStyle::Emboss | BevelStyle::PillowEmboss => true,
+            };
+            !exterior
+                || (ok_blend(b.highlight.blend)
+                    && (ok_blend(b.shadow.blend) || (b.shadow.blend == BlendMode::Multiply && is_black_rgb(&b.shadow_color))))
+        }
+        Effect::InnerShadow(_)
+        | Effect::InnerGlow(_)
+        | Effect::ColorOverlay { .. }
+        | Effect::GradientOverlay { .. }
+        | Effect::PatternOverlay { .. }
+        | Effect::Satin(_) => true,
+    }
+}
+
+fn effects_are_hybrid_compatible(l: &Layer) -> bool {
+    let layer_blend = effective_blend(l);
+    let has_outside_stroke = l
+        .effects
+        .items
+        .iter()
+        .filter(|e| e.enabled())
+        .any(|e| matches!(e, Effect::Stroke(st) if stroke_widths(st).1 > 0.0));
+    l.effects
+        .items
+        .iter()
+        .filter(|e| e.enabled())
+        .all(|e| exterior_effect_compatible(e, layer_blend, has_outside_stroke))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_layer(
     l: &Layer,
     has_clipped: bool,
     canvas: Rect,
+    depth: SampleType,
     frame: usize,
     max_dim: u32,
+    supports_r32f_lut: bool,
     group_depth: usize,
     iso_depth: usize,
 ) -> Result<(), Unsupported> {
-    if photocraft_compose::effects::has_effects(l) {
-        return Err(Unsupported("anim-gpu: layer effects not supported".into()));
-    }
-    if matches!(l.content, LayerContent::Adjustment(_)) {
-        return Err(Unsupported("anim-gpu: adjustment layers not supported".into()));
-    }
-    if l.vector_mask.is_some() {
-        return Err(Unsupported("anim-gpu: vector masks not supported".into()));
-    }
     if !l.blend_if.is_default() {
         return Err(Unsupported("anim-gpu: Blend If not supported".into()));
     }
     if l.excluded_channels != 0 {
         return Err(Unsupported("anim-gpu: channel restrictions not supported".into()));
     }
-    if l.frame.is_some() || l.artboard().is_some() {
-        return Err(Unsupported("anim-gpu: frames/artboards not supported".into()));
-    }
-    if matches!(l.content, LayerContent::Fill(Fill::Gradient { .. } | Fill::Pattern { .. })) {
-        return Err(Unsupported("anim-gpu: gradient/pattern fills not supported".into()));
+    if l.artboard().is_some() {
+        return Err(Unsupported("anim-gpu: artboards not supported".into()));
     }
     if l.blend == BlendMode::Dissolve {
         return Err(Unsupported("anim-gpu: Dissolve blend mode not supported".into()));
     }
+
+    let is_group = matches!(l.content, LayerContent::Group(_));
+    let has_fx = photocraft_compose::effects::has_effects(l);
+
+    if let LayerContent::Adjustment(adj) = &l.content {
+        if has_fx || l.vector_mask.is_some() || l.frame.is_some() || has_clipped {
+            return Err(Unsupported("anim-gpu: adjustment layer with effects/vector mask/frame/clipped children not supported".into()));
+        }
+        if !adjustment_supported(adj, ColorMode::Rgb, depth, supports_r32f_lut) {
+            return Err(Unsupported("anim-gpu: adjustment not supported on current GPU formats".into()));
+        }
+        if let Some(m) = l.mask.as_ref().filter(|m| m.enabled) {
+            let pad = (photocraft_compose::masks::feather_sigma(m.feather) * 3.0).ceil().clamp(0.0, 96.0) as i32;
+            check_surface_bounds_padded(&m.surface, pad, max_dim, "layer mask")?;
+        }
+        return Ok(());
+    }
+
+    if has_fx {
+        if is_group {
+            return Err(Unsupported("anim-gpu: group layer effects not supported".into()));
+        }
+        if !effects_are_hybrid_compatible(l) {
+            return Err(Unsupported("anim-gpu: incompatible exterior layer effect blend mode".into()));
+        }
+        let region = crate::bounds::effect_region(l, canvas).intersect(&canvas);
+        if region.width() > max_dim || region.height() > max_dim {
+            return Err(Unsupported(format!("anim-gpu: effect region {}x{} exceeds max texture side {max_dim}", region.width(), region.height())));
+        }
+    }
+    if l.frame.is_some() && is_group {
+        return Err(Unsupported("anim-gpu: group frames not supported".into()));
+    }
+
+    validate_layer_surfaces_and_anim(l, has_fx, frame, max_dim)?;
+
+    if let LayerContent::Group(g) = &l.content {
+        let local_aff = layer_local_affine(l, canvas, frame);
+        let iso = is_isolated_group(l, has_clipped, &local_aff, frame);
+        let next_iso = iso_depth + usize::from(iso);
+        if next_iso > MAX_ISOLATED_GROUP_DEPTH {
+            return Err(Unsupported(format!("anim-gpu: isolated group nesting depth exceeds {MAX_ISOLATED_GROUP_DEPTH}")));
+        }
+        validate_layers(&g.children, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth + 1, next_iso)?;
+    }
+    Ok(())
+}
+
+fn validate_layer_surfaces_and_anim(l: &Layer, has_fx: bool, frame: usize, max_dim: u32) -> Result<(), Unsupported> {
     if let Some(s) = l.surface() {
         check_surface_bounds(s, max_dim, "layer content")?;
     }
@@ -1963,21 +2535,16 @@ fn validate_layer(
         check_surface_bounds_padded(&mm.surface, pad, max_dim, "motion pin mask")?;
     }
     if l.has_active_anim_puppet() {
-        if l.surface().is_none() {
+        let has_puppet_src = l.surface().is_some()
+            || matches!(l.content, LayerContent::Fill(Fill::Gradient { .. } | Fill::Pattern { .. }))
+            || has_fx
+            || l.frame.is_some();
+        if !has_puppet_src {
             return Err(Unsupported("anim-gpu: active LayerPuppet requires a raster/cached surface".into()));
         }
         if l.mask.as_ref().is_some_and(|m| m.enabled && m.linked && m.surface.format().channels() != 1) {
             return Err(Unsupported("anim-gpu: unsupported puppet linked mask format".into()));
         }
-    }
-    if let LayerContent::Group(g) = &l.content {
-        let local_aff = layer_local_affine(l, canvas, frame);
-        let iso = is_isolated_group(l, has_clipped, &local_aff, frame);
-        let next_iso = iso_depth + usize::from(iso);
-        if next_iso > MAX_ISOLATED_GROUP_DEPTH {
-            return Err(Unsupported(format!("anim-gpu: isolated group nesting depth exceeds {MAX_ISOLATED_GROUP_DEPTH}")));
-        }
-        validate_layers(&g.children, canvas, frame, max_dim, group_depth + 1, next_iso)?;
     }
     Ok(())
 }
@@ -1999,7 +2566,7 @@ fn check_surface_bounds_padded(s: &Surface, pad: i32, max_dim: u32, label: &str)
 }
 
 fn is_isolated_group(layer: &Layer, has_clipped: bool, world_affine: &Affine, frame: usize) -> bool {
-    let has_mask = layer.mask.as_ref().is_some_and(|m| m.enabled);
+    let has_mask = layer.mask.as_ref().is_some_and(|m| m.enabled) || layer.vector_mask.as_ref().is_some_and(|v| v.enabled);
     let has_fx = effective_anim_fx(layer, frame).is_some_and(|f| f.is_active());
     let has_spatial = !affine_is_identity(world_affine);
     layer.blend != BlendMode::PassThrough || layer.fill_opacity < 1.0 || has_fx || has_clipped || (has_spatial && has_mask)
@@ -2209,6 +2776,247 @@ fn upload_2d_texture(
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     tex
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_dirty_u8_tiles(
+    queue: &wgpu::Queue,
+    surf: &Surface,
+    bounds: Rect,
+    bpp: u32,
+    default_rgba: [u8; 4],
+    texture: &wgpu::Texture,
+    stored: &mut HashMap<TileCoord, (usize, Weak<Tile>)>,
+    stats: &mut Stats,
+) {
+    let bpp_usize = bpp as usize;
+    let tile_stride = TILE_SIZE as usize * bpp_usize;
+    let mut scratch: Vec<u8> = Vec::new();
+    for coord in bounds.tiles() {
+        let tr = coord.rect();
+        let inter = tr.intersect(&bounds);
+        if inter.is_empty() {
+            continue;
+        }
+        let iw = inter.width();
+        let ih = inter.height();
+        let row_bytes = iw as usize * bpp_usize;
+        let origin = wgpu::Origin3d {
+            x: (inter.x0 - bounds.x0) as u32,
+            y: (inter.y0 - bounds.y0) as u32,
+            z: 0,
+        };
+        let extent = wgpu::Extent3d { width: iw, height: ih, depth_or_array_layers: 1 };
+        match surf.tile(coord) {
+            Some(tile) => {
+                let ptr = Arc::as_ptr(tile) as usize;
+                let unchanged = stored
+                    .get(&coord)
+                    .is_some_and(|(old_ptr, old_weak)| *old_ptr == ptr && old_weak.strong_count() > 0);
+                if unchanged {
+                    continue;
+                }
+                let tbytes = tile.bytes();
+                let sx0 = (inter.x0 - tr.x0) as usize * bpp_usize;
+                scratch.clear();
+                scratch.reserve(row_bytes * ih as usize);
+                for y in inter.y0..inter.y1 {
+                    let sy = (y - tr.y0) as usize;
+                    let off = sy * tile_stride + sx0;
+                    if let Some(row) = tbytes.get(off..off + row_bytes) {
+                        scratch.extend_from_slice(row);
+                    }
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    &scratch,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(iw * bpp), rows_per_image: Some(ih) },
+                    extent,
+                );
+                stored.insert(coord, (ptr, Arc::downgrade(tile)));
+                stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(1);
+                stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(scratch.len());
+            }
+            None => {
+                if stored.remove(&coord).is_none() {
+                    continue;
+                }
+                let n = iw as usize * ih as usize;
+                scratch.clear();
+                if bpp == 4 {
+                    scratch.resize(n * 4, 0);
+                    if default_rgba != [0, 0, 0, 0] {
+                        for px in scratch.as_chunks_mut::<4>().0 {
+                            *px = default_rgba;
+                        }
+                    }
+                } else {
+                    scratch.resize(n, default_rgba[0]);
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    &scratch,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(iw * bpp), rows_per_image: Some(ih) },
+                    extent,
+                );
+                stats.tiles_uploaded = stats.tiles_uploaded.saturating_add(1);
+                stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(scratch.len());
+            }
+        }
+    }
+}
+
+fn strip_transform_motion(layer: &mut Layer) {
+    if let Some(m) = layer.anim_motion.as_deref_mut() {
+        if m.enabled && m.has_fx_keys() {
+            m.pivot = None;
+            m.tracks.retain(|ch, t| ch.is_fx() && !t.is_empty());
+        } else {
+            layer.anim_motion = None;
+        }
+    }
+}
+
+fn build_hybrid_sub_doc(doc: &Document, layer: Layer) -> Document {
+    let mut sub = Document::new("__anim_gpu_hybrid", doc.size, doc.mode, doc.depth);
+    sub.id = doc.id;
+    sub.resolution_dpi = doc.resolution_dpi;
+    sub.icc_profile = doc.icc_profile.clone();
+    sub.global_light = doc.global_light;
+    sub.patterns = doc.patterns.clone();
+    sub.color_table = doc.color_table.clone();
+    sub.duotone = doc.duotone.clone();
+    sub.timeline = doc.timeline.clone();
+    sub.layers = vec![layer];
+    sub
+}
+
+fn hash_doc_pattern_state(doc: &Document, h: &mut DefaultHasher, pins: &mut Vec<Weak<Tile>>, readable: &mut bool) {
+    doc.patterns.len().hash(h);
+    for p in &doc.patterns {
+        (p.id.as_str(), p.name.as_str(), p.width, p.height).hash(h);
+        let (fp, tp, ok) = surface_fingerprint_and_pins(&p.surface);
+        fp.hash(h);
+        pins.extend(tp);
+        *readable &= ok;
+    }
+}
+
+fn hybrid_fill_fingerprint_and_pins(doc: &Document, layer: &Layer) -> (u64, Vec<Weak<Tile>>, bool) {
+    let mut h = DefaultHasher::new();
+    let mut pins = Vec::new();
+    let mut readable = true;
+    (doc.size.width, doc.size.height, doc.depth, layer.id.0).hash(&mut h);
+    format!("{:?}", layer.content).hash(&mut h);
+    hash_doc_pattern_state(doc, &mut h, &mut pins, &mut readable);
+    if let LayerContent::Fill(f) = &layer.content
+        && let Some(c) = &layer.fill_cache
+        && c.fill == *f
+    {
+        let (fp, p, r) = surface_fingerprint_and_pins(&c.surface);
+        fp.hash(&mut h);
+        pins.extend(p);
+        readable &= r;
+    }
+    (h.finish(), pins, readable)
+}
+
+fn hybrid_effects_fingerprint_and_pins(rctx: &RenderFrameCtx<'_>, layer: &Layer) -> (u64, Vec<Weak<Tile>>, bool) {
+    let mut h = DefaultHasher::new();
+    let mut pins = Vec::new();
+    let mut readable = true;
+    (
+        rctx.doc.size.width,
+        rctx.doc.size.height,
+        rctx.doc.depth,
+        rctx.doc.global_light.angle.to_bits(),
+        rctx.doc.global_light.altitude.to_bits(),
+        layer.id.0,
+        layer.fill_opacity.to_bits(),
+    )
+        .hash(&mut h);
+    format!("{:?}", layer.effects).hash(&mut h);
+    format!("{:?}", layer.frame).hash(&mut h);
+    format!("{:?}", layer.vector_mask).hash(&mut h);
+    hash_doc_pattern_state(rctx.doc, &mut h, &mut pins, &mut readable);
+    if let Some(s) = layer.surface() {
+        let (fp, p, r) = surface_fingerprint_and_pins(s);
+        fp.hash(&mut h);
+        pins.extend(p);
+        readable &= r;
+    } else {
+        format!("{:?}", layer.content).hash(&mut h);
+    }
+    if let Some(m) = &layer.mask {
+        (m.enabled, m.linked, m.density.to_bits(), m.feather.to_bits()).hash(&mut h);
+        let (fp, p, r) = surface_fingerprint_and_pins(&m.surface);
+        fp.hash(&mut h);
+        pins.extend(p);
+        readable &= r;
+    }
+    if let Some(fx) = effective_anim_fx(layer, rctx.frame).filter(|f| f.is_active()) {
+        let (phase, env) = fx.timing.eval_time_and_envelope(rctx.frame, rctx.fps, rctx.duration);
+        let phase_bits = if fx.uses_continuous_phase() { phase.to_bits() } else { 0 };
+        (true, phase_bits, env.to_bits()).hash(&mut h);
+        fx.hash_scalars_into(&mut h);
+        if fx.line_boil.enabled {
+            fx.line_boil.eval_step_seed(rctx.frame, rctx.timeline_step).hash(&mut h);
+        }
+        if let Some(mm) = &fx.motion_mask {
+            (mm.enabled, mm.invert, mm.feather_px.to_bits()).hash(&mut h);
+            let (fp, p, r) = surface_fingerprint_and_pins(&mm.surface);
+            fp.hash(&mut h);
+            pins.extend(p);
+            readable &= r;
+        }
+    }
+    if let Some(p) = layer.anim_puppet.as_deref().filter(|p| p.is_active()) {
+        true.hash(&mut h);
+        p.hash_at(rctx.frame, &mut h);
+    }
+    (h.finish(), pins, readable)
+}
+
+fn upload_straight_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    buf: &photocraft_compose::Buffer,
+    high_bit: bool,
+    supports_rgba16f_sample: bool,
+) -> Result<(TexRect, u64), Unsupported> {
+    let w = buf.rect.width().max(1);
+    let h = buf.rect.height().max(1);
+    let use_f16 = high_bit && supports_rgba16f_sample;
+    let (format, bpp, bytes) = if use_f16 {
+        let mut out = Vec::with_capacity(buf.px.len().saturating_mul(8));
+        for p in &buf.px {
+            let a = if p[3].is_finite() { p[3].clamp(0.0, 1.0) } else { 0.0 };
+            let c_safe = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+            for c in [c_safe(p[0]), c_safe(p[1]), c_safe(p[2]), a] {
+                out.extend_from_slice(&crate::f32_to_f16(c).to_le_bytes());
+            }
+        }
+        (wgpu::TextureFormat::Rgba16Float, 8u32, out)
+    } else {
+        let mut out = Vec::with_capacity(buf.px.len().saturating_mul(4));
+        for p in &buf.px {
+            for c in *p {
+                let v = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+                out.push((v * 255.0 + 0.5) as u8);
+            }
+        }
+        (wgpu::TextureFormat::Rgba8Unorm, 4u32, out)
+    };
+    let tex = upload_2d_texture(device, queue, label, [w, h], format, &bytes, bpp);
+    let total_bytes = u64::from(w) * u64::from(h) * u64::from(bpp);
+    let tr = TexRect {
+        tex,
+        origin: [buf.rect.x0, buf.rect.y0],
+        size: [w, h],
+        default_pixel: [0.0; 4],
+    };
+    Ok((tr, total_bytes))
 }
 
 // ---- Math & Geometry Helpers ---------------------------------------------------------------
@@ -2608,12 +3416,12 @@ mod tests {
         cmyk.mode = ColorMode::Cmyk;
         assert!(matches!(AnimGpuRenderer::supports(&cmyk, 4096), Err(Unsupported(_))));
 
-        // 3. Rejects LayerEffects.
-        let mut with_fx = animated_rgb_doc();
-        with_fx.layers[0].effects.enabled = true;
-        with_fx.layers[0].effects.items.push(Effect::DropShadow(Shadow {
-            common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 1.0 },
-            color: Color::BLACK,
+        // 3. Rejects incompatible exterior LayerEffects (e.g. ColorDodge DropShadow on Normal layer).
+        let mut with_incompat_fx = animated_rgb_doc();
+        with_incompat_fx.layers[0].effects.enabled = true;
+        with_incompat_fx.layers[0].effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon { enabled: true, blend: BlendMode::ColorDodge, opacity: 1.0 },
+            color: Color::rgb(0.8, 0.2, 0.2),
             angle: 135.0,
             use_global_light: false,
             distance: 4.0,
@@ -2624,12 +3432,21 @@ mod tests {
             noise: 0.0,
             knocks_out: true,
         }));
-        assert!(matches!(AnimGpuRenderer::supports(&with_fx, 4096), Err(Unsupported(_))));
+        assert!(matches!(AnimGpuRenderer::supports(&with_incompat_fx, 4096), Err(Unsupported(_))));
 
-        // 4. Rejects Adjustment layer.
-        let mut with_adj = animated_rgb_doc();
-        with_adj.layers.push(Layer::new("Invert", LayerContent::Adjustment(Adjustment::Invert)));
-        assert!(matches!(AnimGpuRenderer::supports(&with_adj, 4096), Err(Unsupported(_))));
+        // 4. Rejects Adjustment layer with CMYK-channel tone space.
+        let mut with_cmyk_adj = animated_rgb_doc();
+        with_cmyk_adj.layers.push(Layer::new(
+            "CmykCurves",
+            LayerContent::Adjustment(Adjustment::Curves {
+                master: Vec::new(),
+                per_channel: [Vec::new(), Vec::new(), Vec::new()],
+                space: photocraft_doc::adjust::ToneSpace::Cmyk,
+                black: Vec::new(),
+                pencil: false,
+            }),
+        ));
+        assert!(matches!(AnimGpuRenderer::supports(&with_cmyk_adj, 4096), Err(Unsupported(_))));
 
         // 5. Rejects Dissolve blend mode.
         let mut with_dissolve = animated_rgb_doc();
@@ -2643,6 +3460,92 @@ mod tests {
 
         // 7. Rejects oversized document dimensions.
         assert!(matches!(AnimGpuRenderer::supports(&doc, 64), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn anim_gpu_accepts_adjustments_gradients_vector_masks_and_compatible_effects() {
+        use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+        use photocraft_doc::{GradientStyle, VectorMask};
+
+        let modern = AnimGpuFormats {
+            acc: wgpu::TextureFormat::Rgba16Float,
+            map: wgpu::TextureFormat::R16Float,
+            supports_rgba16f_sample: true,
+            supports_r32f_lut: true,
+        };
+        let legacy_no_lut = AnimGpuFormats { supports_r32f_lut: false, ..modern };
+
+        let mut doc = animated_rgb_doc();
+        // Compatible DropShadow (Normal) on animated layer.
+        doc.layers[0].effects.enabled = true;
+        doc.layers[0].effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 0.75 },
+            color: Color::rgb(0.2, 0.1, 0.3),
+            angle: 120.0,
+            use_global_light: false,
+            distance: 4.0,
+            spread: 0.0,
+            size: 3.0,
+            contour: Default::default(),
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        // Compatible black Multiply DropShadow on another layer with a VectorMask.
+        let mut styled = Layer::raster("StyledMasked", PixelFormat::RGBA8);
+        styled.vector_mask = Some(VectorMask {
+            path: Default::default(),
+            enabled: true,
+            linked: true,
+            density: 1.0,
+            feather: 0.0,
+        });
+        styled.effects.enabled = true;
+        styled.effects.items.push(Effect::default_drop_shadow());
+        doc.layers.push(styled);
+
+        // Fill::Gradient layer.
+        let grad = Layer::new(
+            "GradFill",
+            LayerContent::Fill(Fill::gradient(
+                vec![(0.0, Color::BLACK), (1.0, Color::WHITE)],
+                90.0,
+                1.0,
+                GradientStyle::Linear,
+                false,
+            )),
+        );
+        doc.layers.push(grad);
+
+        // Analytic Adjustment::Invert layer (works even when supports_r32f_lut == false).
+        doc.layers.push(Layer::new("Invert", LayerContent::Adjustment(Adjustment::Invert)));
+        assert!(AnimGpuRenderer::supports_with_formats(&doc, 4096, modern).is_ok());
+        assert!(AnimGpuRenderer::supports_with_formats(&doc, 4096, legacy_no_lut).is_ok());
+
+        // LUT-backed Adjustment::Curves layer (works with supports_r32f_lut == true, rejected when false).
+        let curves = Adjustment::Curves {
+            master: vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }],
+            per_channel: [Vec::new(), Vec::new(), Vec::new()],
+            space: ToneSpace::Rgb,
+            black: Vec::new(),
+            pencil: false,
+        };
+        doc.layers.push(Layer::new("Curves", LayerContent::Adjustment(curves)));
+        assert!(AnimGpuRenderer::supports_with_formats(&doc, 4096, modern).is_ok());
+        assert!(matches!(AnimGpuRenderer::supports_with_formats(&doc, 4096, legacy_no_lut), Err(Unsupported(_))));
+
+        // Still rejects CMYK, Dissolve, and BlendIf.
+        let mut cmyk = doc.clone();
+        cmyk.mode = ColorMode::Cmyk;
+        assert!(matches!(AnimGpuRenderer::supports_with_formats(&cmyk, 4096, modern), Err(Unsupported(_))));
+
+        let mut dissolve = doc.clone();
+        dissolve.layers[0].blend = BlendMode::Dissolve;
+        assert!(matches!(AnimGpuRenderer::supports_with_formats(&dissolve, 4096, modern), Err(Unsupported(_))));
+
+        let mut blend_if = doc.clone();
+        blend_if.layers[0].blend_if.ranges = vec![[BlendRange { black: [10, 20], white: [255, 255] }, BlendRange::FULL]];
+        assert!(matches!(AnimGpuRenderer::supports_with_formats(&blend_if, 4096, modern), Err(Unsupported(_))));
     }
 
     #[test]
@@ -2682,26 +3585,30 @@ mod tests {
             |f| f == wgpu::TextureFormat::Rgba8Unorm,
             |f| f == wgpu::TextureFormat::R8Unorm,
             false,
+            false,
         )
         .expect("Rgba8Unorm + R8Unorm fallback must succeed");
         assert_eq!(legacy.acc, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(legacy.map, wgpu::TextureFormat::R8Unorm);
         assert!(!legacy.supports_rgba16f_sample);
+        assert!(!legacy.supports_r32f_lut);
 
         // Mid-tier adapter: Rgba16Float acc, R8Unorm map (no R16Float render target), Rgba16Float sampling.
         let mid = AnimGpuFormats::choose(
             |f| matches!(f, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba8Unorm),
             |f| f == wgpu::TextureFormat::R8Unorm,
             true,
+            true,
         )
         .expect("Rgba16Float + R8Unorm fallback must succeed");
         assert_eq!(mid.acc, wgpu::TextureFormat::Rgba16Float);
         assert_eq!(mid.map, wgpu::TextureFormat::R8Unorm);
         assert!(mid.supports_rgba16f_sample);
+        assert!(mid.supports_r32f_lut);
 
         // Adapter supporting nothing returns None.
-        assert!(AnimGpuFormats::choose(|_| false, |_| true, false).is_none());
-        assert!(AnimGpuFormats::choose(|_| true, |_| false, false).is_none());
+        assert!(AnimGpuFormats::choose(|_| false, |_| true, false, false).is_none());
+        assert!(AnimGpuFormats::choose(|_| true, |_| false, false, false).is_none());
 
         // U8 RGB doc remains eligible on legacy formats, whereas HDR F32 and U16 docs are rejected.
         let u8_doc = animated_rgb_doc();
