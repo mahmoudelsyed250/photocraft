@@ -8,7 +8,7 @@ use photocraft_doc::{Document, Layer, LayerContent, LayerId, LayerTransformPose}
 use photocraft_geom::{Affine, Point, Rect};
 
 use crate::Buffer;
-use crate::camera::{PremulGrid, precompute_premul, px_to_premul, sample_bilinear_premul_grid, unpremultiply};
+use crate::camera::{PremulGrid, px_to_premul, sample_bilinear_premul_grid, unpremultiply};
 use crate::ctx::Ctx;
 
 /// Maximum pixels in a single transformed-layer working buffer (4 MP) so hostile scales (e.g.
@@ -185,12 +185,92 @@ fn work_grid_dims(src_rect: Rect) -> (u32, u32, bool) {
     (gw, gh, true)
 }
 
-fn precompute_premul_adaptive(px: &[[f32; 4]]) -> Vec<[f32; 4]> {
-    if (px.len() as u64) <= SMALL_TILE_PIXELS {
-        px.iter().copied().map(px_to_premul).collect()
-    } else {
-        precompute_premul(px)
+fn fill_premul_adaptive(src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if (src.len() as u64) > SMALL_TILE_PIXELS {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(16 * 1024)
+            .zip(src.par_chunks(16 * 1024))
+            .for_each(|(d_chunk, s_chunk)| {
+                for (d, &s) in d_chunk.iter_mut().zip(s_chunk) {
+                    *d = px_to_premul(s);
+                }
+            });
+        return;
     }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = px_to_premul(s);
+    }
+}
+
+fn precompute_premul_scratch(px: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let mut out = photocraft_raster::scratch::take(px.len(), [0.0f32; 4]);
+    fill_premul_adaptive(px, &mut out);
+    out
+}
+
+fn pure_integer_translation(world_affine: &Affine) -> Option<(i32, i32)> {
+    let [a, b, c, d, tx, ty] = world_affine.m;
+    if (a - 1.0).abs() > 1e-6
+        || b.abs() > 1e-6
+        || c.abs() > 1e-6
+        || (d - 1.0).abs() > 1e-6
+        || !tx.is_finite()
+        || !ty.is_finite()
+    {
+        return None;
+    }
+    let lo = f64::from(i32::MIN / 4);
+    let hi = f64::from(i32::MAX / 4);
+    let itx = tx.round().clamp(lo, hi) as i32;
+    let ity = ty.round().clamp(lo, hi) as i32;
+    if (tx - f64::from(itx)).abs() <= 1e-4 && (ty - f64::from(ity)).abs() <= 1e-4 {
+        Some((itx, ity))
+    } else {
+        None
+    }
+}
+
+fn render_integer_translated_content(layer: &Layer, rect: Rect, itx: i32, ity: i32, cx: &Ctx) -> Option<Buffer> {
+    let src_rect = Rect::new(
+        rect.x0.saturating_sub(itx),
+        rect.y0.saturating_sub(ity),
+        rect.x1.saturating_sub(itx),
+        rect.y1.saturating_sub(ity),
+    );
+    if src_rect.is_empty() {
+        return Some(Buffer::transparent(rect));
+    }
+    let clipped = match rest_source_bounds(layer, cx) {
+        Some(bounds) => src_rect.intersect(&bounds),
+        None => src_rect,
+    };
+    if clipped.is_empty() {
+        return Some(Buffer::transparent(rect));
+    }
+    if clipped == src_rect && src_rect.width() == rect.width() && src_rect.height() == rect.height() {
+        let mut buf = crate::content::render_content_untransformed(layer, src_rect, cx)?;
+        buf.rect = rect;
+        return Some(buf);
+    }
+    let src = crate::content::render_content_untransformed(layer, clipped, cx)?;
+    let mut out = Buffer::transparent(rect);
+    let dst_w = rect.width() as usize;
+    let src_w = clipped.width() as usize;
+    let rows = clipped.height() as usize;
+    let dx0 = (clipped.x0 + itx - rect.x0) as usize;
+    let dy0 = (clipped.y0 + ity - rect.y0) as usize;
+    for row in 0..rows {
+        let src_start = row * src_w;
+        let dst_start = (dy0 + row) * dst_w + dx0;
+        if let (Some(s_slice), Some(d_slice)) = (
+            src.px.get(src_start..src_start + src_w),
+            out.px.get_mut(dst_start..dst_start + src_w),
+        ) {
+            d_slice.copy_from_slice(s_slice);
+        }
+    }
+    Some(out)
 }
 
 #[derive(Clone, Copy)]
@@ -250,7 +330,7 @@ fn fill_downsampled_band(
         }
         let strip_rect = Rect::new(sx0, sy0, sx1, sy1);
         let strip = crate::content::render_content_untransformed(layer, strip_rect, cx)?;
-        let premul = precompute_premul_adaptive(&strip.px);
+        let premul = precompute_premul_scratch(&strip.px);
         let pgrid = PremulGrid { rect: strip_rect, stride: strip_rect.width() as usize, px: &premul };
         for y in gy_start..gy_end {
             let dy = grid.doc_y(y);
@@ -262,6 +342,7 @@ fn fill_downsampled_band(
                 }
             }
         }
+        photocraft_raster::scratch::give(premul);
         gx = gx_end;
     }
     Some(())
@@ -303,6 +384,9 @@ pub(crate) fn render_transformed_content(layer: &Layer, rect: Rect, world_affine
     if rect.is_empty() {
         return Some(Buffer::transparent(rect));
     }
+    if let Some((itx, ity)) = pure_integer_translation(&world_affine) {
+        return render_integer_translated_content(layer, rect, itx, ity, cx);
+    }
     let inv = world_affine.inverse()?;
     let mapped = transform_rect_bounds(rect, &inv);
     if mapped.is_empty() {
@@ -320,14 +404,13 @@ pub(crate) fn render_transformed_content(layer: &Layer, rect: Rect, world_affine
     }
 
     let (gw, gh, downscaled) = work_grid_dims(src_rect);
-    let premul = if downscaled {
-        render_downscaled_premul(layer, src_rect, gw, gh, cx)?
+    let (premul, from_scratch) = if downscaled {
+        (render_downscaled_premul(layer, src_rect, gw, gh, cx)?, false)
     } else {
         let src = crate::content::render_content_untransformed(layer, src_rect, cx)?;
-        precompute_premul_adaptive(&src.px)
+        (precompute_premul_scratch(&src.px), true)
     };
     let grid_rect = if downscaled { Rect::from_xywh(0, 0, gw, gh) } else { src_rect };
-    let pgrid = PremulGrid { rect: grid_rect, stride: grid_rect.width() as usize, px: &premul };
     let scale_x = f64::from(gw) / f64::from(src_rect.width().max(1));
     let scale_y = f64::from(gh) / f64::from(src_rect.height().max(1));
     let src_x0 = f64::from(src_rect.x0);
@@ -339,36 +422,50 @@ pub(crate) fn render_transformed_content(layer: &Layer, rect: Rect, world_affine
 
     let mut out = Buffer::transparent(rect);
     let ow = rect.width() as usize;
-    let eval_row = |ry: usize, row: &mut [[f32; 4]]| {
-        let y = f64::from(rect.y0 + ry as i32) + 0.5;
-        for (rx, dst) in row.iter_mut().enumerate() {
-            let x = f64::from(rect.x0 + rx as i32) + 0.5;
-            let sp = inv.apply(Point::new(x, y));
-            let (sx, sy) = if downscaled {
-                let mut sx = (sp.x - src_x0) * scale_x - 0.5;
-                let mut sy = (sp.y - src_y0) * scale_y - 0.5;
-                if (src_x0..=src_x1).contains(&sp.x) && (src_y0..=src_y1).contains(&sp.y) {
-                    sx = sx.clamp(0.0, max_sx);
-                    sy = sy.clamp(0.0, max_sy);
-                }
-                (sx, sy)
-            } else {
-                (sp.x - 0.5, sp.y - 0.5)
-            };
-            *dst = unpremultiply(sample_bilinear_premul_grid(pgrid, sx, sy));
-        }
-    };
+    {
+        let pgrid = PremulGrid { rect: grid_rect, stride: grid_rect.width() as usize, px: &premul };
+        let eval_row = |ry: usize, row: &mut [[f32; 4]]| {
+            let y = f64::from(rect.y0 + ry as i32) + 0.5;
+            for (rx, dst) in row.iter_mut().enumerate() {
+                let x = f64::from(rect.x0 + rx as i32) + 0.5;
+                let sp = inv.apply(Point::new(x, y));
+                let (sx, sy) = if downscaled {
+                    let mut sx = (sp.x - src_x0) * scale_x - 0.5;
+                    let mut sy = (sp.y - src_y0) * scale_y - 0.5;
+                    if (src_x0..=src_x1).contains(&sp.x) && (src_y0..=src_y1).contains(&sp.y) {
+                        sx = sx.clamp(0.0, max_sx);
+                        sy = sy.clamp(0.0, max_sy);
+                    }
+                    (sx, sy)
+                } else {
+                    (sp.x - 0.5, sp.y - 0.5)
+                };
+                *dst = unpremultiply(sample_bilinear_premul_grid(pgrid, sx, sy));
+            }
+        };
 
-    let out_area = u64::from(rect.width()).saturating_mul(u64::from(rect.height()));
-    #[cfg(not(target_arch = "wasm32"))]
-    if out_area > SMALL_TILE_PIXELS {
-        use rayon::prelude::*;
-        out.px.par_chunks_mut(ow).enumerate().for_each(|(ry, row)| eval_row(ry, row));
-        return Some(out);
+        let out_area = u64::from(rect.width()).saturating_mul(u64::from(rect.height()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let ran_par = if out_area > SMALL_TILE_PIXELS {
+            use rayon::prelude::*;
+            out.px.par_chunks_mut(ow).enumerate().for_each(|(ry, row)| eval_row(ry, row));
+            true
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let ran_par = {
+            let _ = out_area;
+            false
+        };
+        if !ran_par {
+            for (ry, row) in out.px.chunks_mut(ow).enumerate() {
+                eval_row(ry, row);
+            }
+        }
     }
-    let _ = out_area;
-    for (ry, row) in out.px.chunks_mut(ow).enumerate() {
-        eval_row(ry, row);
+    if from_scratch {
+        photocraft_raster::scratch::give(premul);
     }
     Some(out)
 }
@@ -694,5 +791,89 @@ mod tests {
             .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
             .fold(0.0f32, f32::max);
         assert!(max_diff > 0.3, "off-canvas art slid onto canvas must retain visible Wave displacement, max_diff={max_diff}");
+    }
+
+    #[test]
+    fn integer_translation_fast_path_matches_general_resample_and_handles_partial_overlap() {
+        let mut doc = make_doc(64, 64, 24);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        // Interior multi-color patch with opaque and semi-transparent quadrants.
+        surf.fill_rect(Rect::new(10, 20, 20, 30), &[0.9, 0.1, 0.2, 1.0]);
+        surf.fill_rect(Rect::new(20, 20, 30, 30), &[0.1, 0.8, 0.3, 0.5]);
+        surf.fill_rect(Rect::new(10, 30, 20, 40), &[0.2, 0.3, 0.95, 1.0]);
+        surf.fill_rect(Rect::new(20, 30, 30, 40), &[0.95, 0.85, 0.1, 0.75]);
+        // Partially off-canvas patch after (+17, -9): moves to x=57..77, y=-5..15 (clips right & top).
+        surf.fill_rect(Rect::new(40, 4, 60, 24), &[0.75, 0.2, 0.85, 1.0]);
+        surf.fill_rect(Rect::new(42, 12, 50, 20), &[0.15, 0.65, 0.9, 0.6]);
+
+        let rest_layer = Layer::new("MultiColor", LayerContent::Raster(surf));
+        doc.layers.push(rest_layer);
+        let rest_rendered = render_at_frame(&doc, doc.bounds(), 0);
+
+        // Integer translation (+17, -9) triggers pure integer-translation fast path.
+        let mut int_motion = LayerMotion { enabled: true, ..Default::default() };
+        int_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 17.0, interp: CameraInterp::Hold, breakdown: false });
+        int_motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: -9.0, interp: CameraInterp::Hold, breakdown: false });
+        doc.layers[0].anim_motion = Some(Box::new(int_motion));
+
+        let fast_full = render_at_frame(&doc, doc.bounds(), 0);
+        let fast_tiled = render_tiled_at_frame(&doc, doc.bounds(), 16, 0);
+        assert_eq!(fast_full.px, fast_tiled.px, "integer fast path must be tile-independent across full and clipped tiles");
+
+        // Subpixel-perturbed translation (+17.001, -9.0) bypasses fast path and exercises general resample + scratch.
+        let mut sub_motion = LayerMotion { enabled: true, ..Default::default() };
+        sub_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 17.001, interp: CameraInterp::Hold, breakdown: false });
+        sub_motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: -9.0, interp: CameraInterp::Hold, breakdown: false });
+        doc.layers[0].anim_motion = Some(Box::new(sub_motion));
+        let general_full = render_at_frame(&doc, doc.bounds(), 0);
+
+        // Every pixel must match the general path within 1e-2 in premultiplied space (and straight space where covered).
+        for y in 0..64 {
+            for x in 0..64 {
+                let f = fast_full.get(x, y);
+                let g = general_full.get(x, y);
+                let fp = px_to_premul(f);
+                let gp = px_to_premul(g);
+                for c in 0..4 {
+                    assert!(
+                        (fp[c] - gp[c]).abs() < 1e-2,
+                        "premul mismatch at ({x}, {y}) ch={c}: fast={f:?}, general={g:?}"
+                    );
+                }
+                if f[3] > 0.01 {
+                    for c in 0..4 {
+                        assert!(
+                            (f[c] - g[c]).abs() < 1e-2,
+                            "straight mismatch at covered ({x}, {y}) ch={c}: fast={f:?}, general={g:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact interior & clipped-overlap pixels match the untransformed source patch bit-for-bit.
+        for y in 20..40 {
+            for x in 10..30 {
+                assert_eq!(
+                    fast_full.get(x + 17, y - 9),
+                    rest_rendered.get(x, y),
+                    "interior pixel ({x}, {y}) -> ({}, {}) must match source bit-for-bit",
+                    x + 17,
+                    y - 9
+                );
+            }
+        }
+        for y in 9..24 {
+            for x in 40..47 {
+                assert_eq!(
+                    fast_full.get(x + 17, y - 9),
+                    rest_rendered.get(x, y),
+                    "partially-clipped overlap pixel ({x}, {y}) -> ({}, {}) must match source bit-for-bit",
+                    x + 17,
+                    y - 9
+                );
+            }
+        }
+        assert_eq!(fast_full.get(15, 25), [0.0; 4], "vacated rest-pose region must be transparent");
     }
 }

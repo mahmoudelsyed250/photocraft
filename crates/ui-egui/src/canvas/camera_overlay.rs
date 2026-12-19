@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, pos2, vec2};
 use photocraft_doc::{CameraPose, CameraTrack, Document};
@@ -49,7 +49,7 @@ const MAX_CAMERA_FRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
 type CameraFrameCacheKey = (u64, u32, u32);
 
 struct CameraFrameCacheEntry {
-    rgba_bytes: Vec<u8>,
+    pixels: Arc<[Color32]>,
     tick: u64,
 }
 
@@ -76,7 +76,7 @@ impl CameraFrameCache {
         }
     }
 
-    fn get(&mut self, key: CameraFrameCacheKey) -> Option<Vec<u8>> {
+    fn get(&mut self, key: CameraFrameCacheKey) -> Option<Arc<[Color32]>> {
         self.tick = self.tick.saturating_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.tick = self.tick;
@@ -84,7 +84,7 @@ impl CameraFrameCache {
             {
                 self.hits = self.hits.saturating_add(1);
             }
-            return Some(entry.rgba_bytes.clone());
+            return Some(Arc::clone(&entry.pixels));
         }
         #[cfg(test)]
         {
@@ -93,25 +93,27 @@ impl CameraFrameCache {
         None
     }
 
-    fn insert(&mut self, key: CameraFrameCacheKey, rgba_bytes: Vec<u8>) {
-        let bytes = rgba_bytes.len();
+    fn insert(&mut self, key: CameraFrameCacheKey, pixels: Arc<[Color32]>) {
+        let bytes = pixels.len().saturating_mul(std::mem::size_of::<Color32>());
         if bytes == 0 || bytes > MAX_CAMERA_FRAME_CACHE_BYTES {
             return;
         }
         if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.rgba_bytes.len());
+            let prev_bytes = prev.pixels.len().saturating_mul(std::mem::size_of::<Color32>());
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
         }
         while self.total_bytes.saturating_add(bytes) > MAX_CAMERA_FRAME_CACHE_BYTES {
             let Some(victim) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(&k, _)| k) else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.rgba_bytes.len());
+                let evicted_bytes = evicted.pixels.len().saturating_mul(std::mem::size_of::<Color32>());
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
             }
         }
         self.tick = self.tick.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(key, CameraFrameCacheEntry { rgba_bytes, tick: self.tick });
+        self.entries.insert(key, CameraFrameCacheEntry { pixels, tick: self.tick });
     }
 
     #[cfg(test)]
@@ -187,7 +189,7 @@ pub(crate) struct CameraPreviewTexCache {
     scene_fingerprint: u64,
     out_w: u32,
     out_h: u32,
-    rgba_bytes: Vec<u8>,
+    pixels: Arc<[Color32]>,
     texture: egui::TextureHandle,
     grayscale_fingerprint: u64,
     grayscale_texture: Option<egui::TextureHandle>,
@@ -245,7 +247,7 @@ impl CameraPreviewCachePool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn upsert_rgba_bytes(
+    pub(crate) fn upsert_color32(
         &mut self,
         key: PreviewCacheKey,
         ctx: &egui::Context,
@@ -253,11 +255,11 @@ impl CameraPreviewCachePool {
         now: f64,
         w: u32,
         h: u32,
-        rgba_bytes: Vec<u8>,
+        pixels: Arc<[Color32]>,
     ) {
         let w = w.max(1);
         let h = h.max(1);
-        let img = rgba_bytes_to_color_image(&rgba_bytes, w as usize, h as usize);
+        let img = egui::ColorImage::new([w as usize, h as usize], pixels.to_vec());
         let invalid_gray_fp = scene_fp.wrapping_add(1);
         let used = self.next_tick();
 
@@ -265,7 +267,7 @@ impl CameraPreviewCachePool {
             entry.cache.scene_fingerprint = scene_fp;
             entry.cache.out_w = w;
             entry.cache.out_h = h;
-            entry.cache.rgba_bytes = rgba_bytes;
+            entry.cache.pixels = pixels;
             entry.cache.texture.set(img, egui::TextureOptions::LINEAR);
             entry.cache.grayscale_fingerprint = invalid_gray_fp;
             entry.cache.last_render_time = now;
@@ -281,7 +283,7 @@ impl CameraPreviewCachePool {
             entry.cache.scene_fingerprint = scene_fp;
             entry.cache.out_w = w;
             entry.cache.out_h = h;
-            entry.cache.rgba_bytes = rgba_bytes;
+            entry.cache.pixels = pixels;
             entry.cache.texture.set(img, egui::TextureOptions::LINEAR);
             entry.cache.grayscale_fingerprint = invalid_gray_fp;
             entry.cache.last_render_time = now;
@@ -297,7 +299,7 @@ impl CameraPreviewCachePool {
                 scene_fingerprint: scene_fp,
                 out_w: w,
                 out_h: h,
-                rgba_bytes,
+                pixels,
                 texture,
                 grayscale_fingerprint: invalid_gray_fp,
                 grayscale_texture: None,
@@ -318,8 +320,8 @@ impl CameraPreviewCachePool {
     ) {
         let w = buf.rect.width().max(1);
         let h = buf.rect.height().max(1);
-        let rgba_bytes = buffer_to_rgba_bytes(buf);
-        self.upsert_rgba_bytes(key, ctx, scene_fp, now, w, h, rgba_bytes);
+        let pixels = buffer_to_color32(buf);
+        self.upsert_color32(key, ctx, scene_fp, now, w, h, pixels);
     }
 
     #[cfg(test)]
@@ -784,68 +786,48 @@ fn resolve_preview_document(doc: &Document, frame: usize, cur_frame: usize, div:
     (photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish())
 }
 
-fn buffer_to_rgba_bytes(buf: &photocraft_compose::Buffer) -> Vec<u8> {
+fn buffer_to_color32(buf: &photocraft_compose::Buffer) -> Arc<[Color32]> {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    let mut bytes = vec![0u8; buf.px.len() * 4];
-    let convert = |out: &mut [u8], src: &[[f32; 4]]| {
-        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-            *o = [q(p[0]), q(p[1]), q(p[2]), q(p[3])];
+    let mut pixels = vec![Color32::TRANSPARENT; buf.px.len()];
+    let convert = |out: &mut [Color32], src: &[[f32; 4]]| {
+        for (o, p) in out.iter_mut().zip(src) {
+            *o = Color32::from_rgba_unmultiplied(q(p[0]), q(p[1]), q(p[2]), q(p[3]));
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        bytes
-            .par_chunks_mut(16 * 1024 * 4)
+        pixels
+            .par_chunks_mut(16 * 1024)
             .zip(buf.px.par_chunks(16 * 1024))
             .for_each(|(o, s)| convert(o, s));
     }
     #[cfg(target_arch = "wasm32")]
-    convert(&mut bytes, &buf.px);
-    bytes
+    convert(&mut pixels, &buf.px);
+    Arc::from(pixels)
 }
 
-fn rgba_bytes_to_color_image(rgba: &[u8], w: usize, h: usize) -> egui::ColorImage {
-    let src = rgba.as_chunks::<4>().0;
-    let mut pixels = vec![Color32::TRANSPARENT; src.len()];
-    let convert = |out: &mut [Color32], src: &[[u8; 4]]| {
-        for (o, &[r, g, b, a]) in out.iter_mut().zip(src) {
-            *o = Color32::from_rgba_unmultiplied(r, g, b, a);
+fn color32_to_grayscale_image(pixels: &[Color32], w: usize, h: usize) -> egui::ColorImage {
+    let mut out = vec![Color32::TRANSPARENT; pixels.len()];
+    let convert = |dst: &mut [Color32], src: &[Color32]| {
+        for (o, &c) in dst.iter_mut().zip(src) {
+            let [r, g, b, a] = c.to_array();
+            let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))
+                .round()
+                .clamp(0.0, f32::from(a)) as u8;
+            *o = Color32::from_rgba_premultiplied(luma, luma, luma, a);
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        pixels
-            .par_chunks_mut(16 * 1024)
-            .zip(src.par_chunks(16 * 1024))
+        out.par_chunks_mut(16 * 1024)
+            .zip(pixels.par_chunks(16 * 1024))
             .for_each(|(o, s)| convert(o, s));
     }
     #[cfg(target_arch = "wasm32")]
-    convert(&mut pixels, src);
-    egui::ColorImage::new([w, h], pixels)
-}
-
-fn rgba_bytes_to_grayscale_image(rgba: &[u8], w: usize, h: usize) -> egui::ColorImage {
-    let src = rgba.as_chunks::<4>().0;
-    let mut pixels = vec![Color32::TRANSPARENT; src.len()];
-    let convert = |out: &mut [Color32], src: &[[u8; 4]]| {
-        for (o, &[r, g, b, a]) in out.iter_mut().zip(src) {
-            let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round().clamp(0.0, 255.0) as u8;
-            *o = Color32::from_rgba_unmultiplied(luma, luma, luma, a);
-        }
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use rayon::prelude::*;
-        pixels
-            .par_chunks_mut(16 * 1024)
-            .zip(src.par_chunks(16 * 1024))
-            .for_each(|(o, s)| convert(o, s));
-    }
-    #[cfg(target_arch = "wasm32")]
-    convert(&mut pixels, src);
-    egui::ColorImage::new([w, h], pixels)
+    convert(&mut out, pixels);
+    egui::ColorImage::new([w, h], out)
 }
 
 fn preview_target_dims(out_spec: photocraft_geom::Size, rect: Rect, ppp: f32, playing: bool) -> (u32, u32) {
@@ -874,7 +856,7 @@ fn resolve_preview_texture_id(
         return Some(cache.texture.id());
     }
     if cache.grayscale_texture.is_none() || cache.grayscale_fingerprint != cache.scene_fingerprint {
-        let gray_img = rgba_bytes_to_grayscale_image(&cache.rgba_bytes, cache.out_w as usize, cache.out_h as usize);
+        let gray_img = color32_to_grayscale_image(&cache.pixels, cache.out_w as usize, cache.out_h as usize);
         if let Some(gtex) = &mut cache.grayscale_texture {
             gtex.set(gray_img, egui::TextureOptions::LINEAR);
         } else {
@@ -1217,11 +1199,11 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         let ram_hit = (!interactive_drag && !stroke_active)
             .then(|| camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).get((scene_fp, target_w, target_h)))
             .flatten();
-        if let Some(rgba_bytes) = ram_hit {
+        if let Some(pixels) = ram_hit {
             app.ui
                 .timeline
                 .camera_preview_cache
-                .upsert_rgba_bytes(pool_key, req.ctx, scene_fp, now, target_w, target_h, rgba_bytes);
+                .upsert_color32(pool_key, req.ctx, scene_fp, now, target_w, target_h, pixels);
         } else if let Some(rem_sec) =
             camera_preview_throttle_remaining(&app.ui.timeline.camera_preview_cache, pool_key, now, stroke_active, interactive_drag)
         {
@@ -1241,17 +1223,17 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
             drop(_draft);
             let w = buf.rect.width().max(1);
             let h = buf.rect.height().max(1);
-            let rgba_bytes = buffer_to_rgba_bytes(&buf);
+            let pixels = buffer_to_color32(&buf);
             if !interactive_drag && !stroke_active {
                 camera_frame_cache()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert((scene_fp, w, h), rgba_bytes.clone());
+                    .insert((scene_fp, w, h), Arc::clone(&pixels));
             }
             app.ui
                 .timeline
                 .camera_preview_cache
-                .upsert_rgba_bytes(pool_key, req.ctx, scene_fp, now, w, h, rgba_bytes);
+                .upsert_color32(pool_key, req.ctx, scene_fp, now, w, h, pixels);
         }
     }
 
@@ -2256,5 +2238,53 @@ mod tests {
         );
 
         purge_camera_frame_cache();
+    }
+
+    #[test]
+    fn camera_frame_cache_single_pass_color32_and_premul_grayscale_preserve_alpha() {
+        let samples: [[f32; 4]; 8] = [
+            [1.0, 0.0, 0.0, 1.0],   // opaque red
+            [0.0, 1.0, 0.0, 1.0],   // opaque green
+            [0.0, 0.0, 1.0, 1.0],   // opaque blue
+            [1.0, 1.0, 1.0, 1.0],   // opaque white
+            [0.9, 0.2, 0.1, 0.5],   // semi-transparent warm
+            [0.1, 0.8, 0.4, 0.25],  // semi-transparent cool
+            [0.6, 0.5, 0.9, 0.75],  // semi-transparent violet
+            [0.8, 0.4, 0.2, 0.0],   // fully transparent
+        ];
+        let mut buf = photocraft_compose::Buffer::transparent(photocraft_geom::Rect::from_xywh(0, 0, 4, 2));
+        buf.px.copy_from_slice(&samples);
+
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let pixels = buffer_to_color32(&buf);
+        assert_eq!(pixels.len(), samples.len());
+        for (idx, (&actual, &src)) in pixels.iter().zip(&samples).enumerate() {
+            let expected = Color32::from_rgba_unmultiplied(q(src[0]), q(src[1]), q(src[2]), q(src[3]));
+            assert_eq!(actual, expected, "buffer_to_color32 mismatch at pixel {idx}: src={src:?}");
+        }
+
+        // CameraFrameCache accounts bytes accurately and returns cheap Arc clones on hit.
+        let mut cache = CameraFrameCache::new();
+        cache.insert((77, 4, 2), Arc::clone(&pixels));
+        assert_eq!(cache.total_bytes, samples.len() * std::mem::size_of::<Color32>());
+        let hit = cache.get((77, 4, 2)).expect("expected cache hit");
+        assert!(Arc::ptr_eq(&pixels, &hit), "CameraFrameCache::get must share Arc allocation on hit");
+
+        // Premultiplied grayscale preserves alpha exactly, stays neutral (r == g == b <= a), and has zero color cast.
+        let gray = color32_to_grayscale_image(&pixels, 4, 2);
+        assert_eq!(gray.size, [4, 2]);
+        for (idx, (&gpx, &orig)) in gray.pixels.iter().zip(pixels.iter()).enumerate() {
+            let [r, g, b, a] = gpx.to_array();
+            let [or, og, ob, oa] = orig.to_array();
+            assert_eq!(a, oa, "grayscale must preserve exact alpha at pixel {idx}");
+            assert!(r == g && g == b, "grayscale must have zero color cast at pixel {idx}: {gpx:?}");
+            assert!(r <= a, "premultiplied grayscale luma ({r}) must not exceed alpha ({a}) at pixel {idx}");
+            let expected_luma = (0.2126 * f32::from(or) + 0.7152 * f32::from(og) + 0.0722 * f32::from(ob))
+                .round()
+                .clamp(0.0, f32::from(oa)) as u8;
+            assert_eq!(r, expected_luma, "unexpected premultiplied luma at pixel {idx}");
+        }
+        assert_eq!(gray.pixels[3], Color32::WHITE);
+        assert_eq!(gray.pixels[7], Color32::TRANSPARENT);
     }
 }

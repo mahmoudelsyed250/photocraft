@@ -960,8 +960,9 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
         Some((k, proxy_key, proxy_size))
     } else if linked_ready {
         let full = photocraft_compose::render_reduced(&doc, pw, ph);
-        let premul = crate::gpu_canvas::premultiply_rgba8(&full.px);
-        let opaque = full.px.iter().all(|p| p[3] >= 0.999);
+        let encoded = texture_buffer(display.as_deref(), &full);
+        let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
+        let opaque = encoded.px.iter().all(|p| p[3] >= 0.999);
         gpu.upload_full(proxy_key, proxy_size, &premul);
         app.playback_cache.insert(pb_key, premul, opaque);
         Some((k, proxy_key, proxy_size))
@@ -977,6 +978,7 @@ struct GpuPlaybackCacheReq<'a> {
     id: photocraft_doc::DocId,
     doc: &'a Document,
     committed_doc: &'a Document,
+    display: Option<&'a photocraft_engine::display_color::CanvasDisplay>,
     revision: u64,
     preview_key: u64,
     display_key: u64,
@@ -1019,8 +1021,9 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
         req.gpu.upload_full(req.id.0, req.size, premul);
     } else if should_populate_gpu_playback_miss(playing, &req, linked_ready) {
         let full = photocraft_compose::render_reduced_at_frame(req.doc, req.size[0], req.size[1], cur_frame);
-        let premul = crate::gpu_canvas::premultiply_rgba8(&full.px);
-        let opaque = full.px.iter().all(|p| p[3] >= 0.999);
+        let encoded = texture_buffer(req.display, &full);
+        let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
+        let opaque = encoded.px.iter().all(|p| p[3] >= 0.999);
         req.gpu.upload_full(req.id.0, req.size, &premul);
         app.playback_cache.insert(pb_key, premul, opaque);
     } else if playing && req.present {
@@ -1186,6 +1189,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
                 id,
                 doc: &doc,
                 committed_doc: &committed_doc,
+                display: display.as_deref(),
                 revision,
                 preview_key,
                 display_key,

@@ -239,6 +239,15 @@ fn plane_has_anim_fx(layers: &[Layer], depth: usize) -> bool {
     })
 }
 
+fn plane_has_anim_puppet(layers: &[Layer], depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    layers.iter().any(|l| {
+        l.has_active_anim_puppet() || l.children().is_some_and(|children| plane_has_anim_puppet(children, depth + 1))
+    })
+}
+
 #[inline]
 fn canon_f32_bits(v: f32) -> u32 {
     if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
@@ -908,7 +917,8 @@ fn fetch_or_render_oversized_plane(
     frame_tag: u64,
     strip_ignored: bool,
 ) -> (Arc<Buffer>, SourceMapping) {
-    let skip_cache = crate::anim_fx::is_interactive_draft() && plane_has_anim_fx(&plane.layers, 0);
+    let skip_cache = crate::anim_fx::is_interactive_draft()
+        && (plane_has_anim_fx(&plane.layers, 0) || plane_has_anim_puppet(&plane.layers, 0));
     let (reduced_w, reduced_h) = quantized_reduced_dims(doc.size, out_size);
     let key = PlaneCacheKey {
         doc_id: doc.id.0,
@@ -957,7 +967,8 @@ fn fetch_or_render_plane(
         return fetch_or_render_oversized_plane(doc, plane, out_size, frame, frame_tag, strip_ignored);
     }
 
-    let skip_cache = crate::anim_fx::is_interactive_draft() && plane_has_anim_fx(&plane.layers, 0);
+    let skip_cache = crate::anim_fx::is_interactive_draft()
+        && (plane_has_anim_fx(&plane.layers, 0) || plane_has_anim_puppet(&plane.layers, 0));
     let mip_scale = 1.0 / f64::from(1u32 << mip_level.min(2));
     let map = SourceMapping {
         origin_x: f64::from(bounds.x0),
@@ -1069,7 +1080,7 @@ fn compute_plane_screen_rect(
         CameraResampleQuality::Bicubic => 3,
     };
     let dof_pad = if scaled_blur_px > DOF_ACTIVE_EPSILON {
-        ((scaled_blur_px * 0.5).max(0.35) * 3.0).ceil().clamp(1.0, 64.0) as i32 + 4
+        ((scaled_blur_px * 0.5).max(0.35) * 3.0).ceil().clamp(1.0, 100.0) as i32 + 4
     } else {
         0
     };
@@ -2406,6 +2417,132 @@ mod tests {
         let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
         let (h4, m4) = multiplane_cache_stats();
         assert_eq!((h4, m4), (4, 2), "repeat non-draft render must hit both static and Anim FX planes");
+
+        purge_multiplane_cache();
+    }
+
+    #[test]
+    fn multiplane_draft_bypasses_puppet_cache_and_large_dof_pad_preserves_outer_halo() {
+        use photocraft_doc::puppet::MAX_PUPPET_COORD_PX;
+        use photocraft_doc::{CameraInterp, LayerPuppet, ScalarKey, Timeline};
+
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+
+        // 1. InteractiveDraftGuard bypasses MultiplaneCache for animated Puppet planes while caching static planes.
+        let mut draft_doc = Document::new("mp-draft-puppet", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        draft_doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let static_bg = make_rect_layer("StaticBG", Rect::from_xywh(8, 8, 24, 24), [0.2, 0.5, 0.8, 1.0], 300.0, true);
+        let mut puppet_fg = make_rect_layer("PuppetFG", Rect::from_xywh(24, 24, 32, 32), [0.9, 0.3, 0.1, 1.0], -100.0, true);
+        let mut rig = LayerPuppet::default();
+        let _anchor = rig.add_pin([30.0, 40.0], Some("Anchor".into())).expect("anchor");
+        let tip = rig.add_pin([50.0, 40.0], Some("Tip".into())).expect("tip");
+        if let Some(pin) = rig.pin_mut(tip) {
+            pin.dy.set_key(
+                ScalarKey { frame: 0, value: -6.0, interp: CameraInterp::Hold, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+        }
+        puppet_fg.anim_puppet = Some(Box::new(rig));
+        assert!(puppet_fg.has_active_anim_puppet(), "puppet rig must be active");
+        draft_doc.layers.push(static_bg);
+        draft_doc.layers.push(puppet_fg);
+
+        let cam_idle = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+
+        let (h0, m0) = multiplane_cache_stats();
+        {
+            let _draft = crate::anim_fx::InteractiveDraftGuard::enter();
+            let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+            let (h1, m1) = multiplane_cache_stats();
+            assert_eq!(
+                (h1 - h0, m1 - m0),
+                (0, 1),
+                "draft render must cache only static plane and skip Puppet plane cache"
+            );
+
+            let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+            let (h2, m2) = multiplane_cache_stats();
+            assert_eq!(
+                (h2 - h0, m2 - m0),
+                (1, 1),
+                "repeat draft render must hit static plane while skipping Puppet cache"
+            );
+        }
+
+        // Outside InteractiveDraftGuard, Puppet plane populates cache cleanly and hits on repeat.
+        let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (h3, m3) = multiplane_cache_stats();
+        assert_eq!(
+            (h3 - h0, m3 - m0),
+            (2, 2),
+            "non-draft render must hit static plane and populate Puppet plane cache"
+        );
+
+        let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (h4, m4) = multiplane_cache_stats();
+        assert_eq!(
+            (h4 - h0, m4 - m0),
+            (4, 2),
+            "repeat non-draft render must hit both static and Puppet planes"
+        );
+
+        // 2. Large DoF blur radius (60px) expands screen ROI beyond 68px and preserves smooth outer halo.
+        purge_multiplane_cache();
+        let size = Size::new(256, 256);
+        let mut dof_doc = Document::new("mp-large-dof", size, ColorMode::Rgb, SampleType::U8);
+        let patch_rect = Rect::from_xywh(104, 104, 32, 32);
+        let patch = make_rect_layer("OffCenterLargeDof", patch_rect, [1.0, 0.25, 0.1, 1.0], 600.0, true);
+        dof_doc.layers.push(patch);
+
+        let cam_dof = CameraTrack {
+            multiplane: CameraMultiplane {
+                enabled: true,
+                dof: CameraDof { enabled: true, focus_z: 0.0, focus_band: 0.0, aperture: 120.0, max_blur_radius: 60.0 },
+                ..CameraMultiplane::default()
+            },
+            ..CameraTrack::default()
+        };
+
+        let planes = group_depth_planes(&dof_doc, 0, 24.0, 24);
+        assert_eq!(planes.len(), 1);
+        let shutter = collect_shutter_samples(&cam_dof, 0, 24.0);
+        let samples = evaluate_plane_samples(&dof_doc, &cam_dof, &planes[0], &shutter, size, 2);
+        let (blur_px, _, _) = average_plane_fx(&samples);
+        assert!(blur_px > 42.0, "expected large DoF blur > 42px, got {blur_px}");
+        let screen_rect = compute_plane_screen_rect(&planes[0], size, size, &samples, CameraResampleQuality::Bilinear, blur_px);
+        let left_expand = patch_rect.x0 - screen_rect.x0;
+        let right_expand = screen_rect.x1 - patch_rect.x1;
+        let top_expand = patch_rect.y0 - screen_rect.y0;
+        let bottom_expand = screen_rect.y1 - patch_rect.y1;
+        assert!(
+            left_expand > 68 && right_expand > 68 && top_expand > 68 && bottom_expand > 68,
+            "large DoF screen_rect must expand > 68px around patch: {screen_rect:?} (expands: L={left_expand}, R={right_expand}, T={top_expand}, B={bottom_expand})"
+        );
+
+        let out = render_multiplane_frame_with_quality(&dof_doc, &cam_dof, 0, 24.0, 256, 256, CameraResampleQuality::Bilinear);
+        for p in &out.px {
+            assert!(p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)), "invalid pixel {p:?}");
+        }
+        // Beyond the old 68px clamp (74px from left/right patch edges), outer DoF halo must remain non-zero and smooth.
+        let y_mid = 120;
+        let outer_left = out.get(patch_rect.x0 - 74, y_mid)[3];
+        let outer_right = out.get(patch_rect.x1 + 73, y_mid)[3];
+        assert!(outer_left > 1e-4, "left outer DoF halo past 68px must not be clipped, got {outer_left}");
+        assert!(outer_right > 1e-4, "right outer DoF halo past 68px must not be clipped, got {outer_right}");
+        for x in (patch_rect.x0 - 76)..(patch_rect.x0 - 60) {
+            let a0 = out.get(x, y_mid)[3];
+            let a1 = out.get(x + 1, y_mid)[3];
+            assert!(
+                (a1 - a0).abs() < 0.01 && a1 + 1e-5 >= a0,
+                "outer DoF falloff around 68px boundary must be smooth at x={x}: a0={a0}, a1={a1}"
+            );
+        }
 
         purge_multiplane_cache();
     }

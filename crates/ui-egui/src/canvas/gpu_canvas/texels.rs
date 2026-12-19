@@ -51,14 +51,12 @@ pub(super) fn texels_into(format: wgpu::TextureFormat, px: &[[f32; 4]], out: &mu
     out.clear();
     out.resize(px.len() * bpp, 0);
     #[cfg(not(target_arch = "wasm32"))]
-    if px.len() > 1 << 18 {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-        let chunk = px.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            for (src, dst) in px.chunks(chunk).zip(out.chunks_mut(chunk * bpp)) {
-                s.spawn(move || convert(src, dst));
-            }
-        });
+    if px.len() > 1 << 16 {
+        const CHUNK_PX: usize = 16 * 1024;
+        use rayon::prelude::*;
+        out.par_chunks_mut(CHUNK_PX * bpp)
+            .zip(px.par_chunks(CHUNK_PX))
+            .for_each(|(dst, src)| convert(src, dst));
         return;
     }
     convert(px, out);
