@@ -7,7 +7,7 @@
 //! by stage `z` for strict Z-interleaving between depth planes.
 
 use photocraft_doc::{CameraDepthPose, CameraPose, CameraTrack, LayerDepthProjection, ParticleKind};
-use photocraft_geom::{Point, Size};
+use photocraft_geom::Size;
 
 use crate::Buffer;
 
@@ -105,6 +105,24 @@ pub fn evaluate_particles_for_camera(
     let out_h = out_size.height as f32;
     let res_scale = (out_w / doc_w).min(out_h / doc_h).clamp(0.05, 4.0);
 
+    let dw_f64 = f64::from(doc_size.width.max(1));
+    let dh_f64 = f64::from(doc_size.height.max(1));
+    let ow_f64 = f64::from(out_size.width.max(1));
+    let oh_f64 = f64::from(out_size.height.max(1));
+    let doc_cx = dw_f64 * 0.5;
+    let doc_cy = dh_f64 * 0.5;
+    let out_cx = ow_f64 * 0.5;
+    let out_cy = oh_f64 * 0.5;
+    let base_iso = 1.0 / (dw_f64 / ow_f64).min(dh_f64 / oh_f64);
+    let rot_deg = if base_pose.rotation.is_finite() {
+        base_pose
+            .rotation
+            .clamp(-photocraft_doc::camera::MAX_CAMERA_ROTATION, photocraft_doc::camera::MAX_CAMERA_ROTATION)
+    } else {
+        0.0
+    };
+    let (sin_r, cos_r) = f64::from(rot_deg).to_radians().sin_cos();
+
     let margin = 0.45 * doc_w.max(doc_h);
     let span_x = (doc_w + 2.0 * margin).max(1.0);
     let span_y = (doc_h + 2.0 * margin).max(1.0);
@@ -153,17 +171,29 @@ pub fn evaluate_particles_for_camera(
             }
         };
 
-        let eff_zoom = (base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
+        let eff_zoom_raw = (base_pose.zoom * proj.scale).clamp(1e-4, 200.0);
+        let eff_zoom = if eff_zoom_raw.is_finite() {
+            f64::from(eff_zoom_raw.clamp(photocraft_doc::camera::MIN_CAMERA_ZOOM, photocraft_doc::camera::MAX_CAMERA_ZOOM))
+        } else {
+            1.0
+        };
         let pan_ratio = proj.parallax_factor / proj.scale.max(1e-4);
-        let eff_pose = CameraPose {
-            x: base_pose.x * pan_ratio,
-            y: base_pose.y * pan_ratio,
-            zoom: eff_zoom,
-            rotation: base_pose.rotation,
+        let pan_x_raw = base_pose.x * pan_ratio;
+        let pan_y_raw = base_pose.y * pan_ratio;
+        let pan_x = if pan_x_raw.is_finite() {
+            f64::from(pan_x_raw.clamp(-photocraft_doc::camera::MAX_CAMERA_OFFSET, photocraft_doc::camera::MAX_CAMERA_OFFSET))
+        } else {
+            0.0
         };
-        let Some(vp_from_doc) = eff_pose.doc_from_viewport_affine(doc_size, out_size).inverse() else {
+        let pan_y = if pan_y_raw.is_finite() {
+            f64::from(pan_y_raw.clamp(-photocraft_doc::camera::MAX_CAMERA_OFFSET, photocraft_doc::camera::MAX_CAMERA_OFFSET))
+        } else {
+            0.0
+        };
+        let scale_vp = eff_zoom * base_iso;
+        if !scale_vp.is_finite() || scale_vp <= 0.0 {
             continue;
-        };
+        }
 
         let speed_mul = 0.75 + 0.50 * u_speed;
         let phase = f64::from(u_phase) * std::f64::consts::TAU;
@@ -177,19 +207,18 @@ pub fn evaluate_particles_for_camera(
         let wx = raw_x.rem_euclid(span_x) - margin;
         let wy = raw_y.rem_euclid(span_y) - margin;
 
-        let pt = vp_from_doc.apply(Point::new(f64::from(wx), f64::from(wy)));
-        let sx = pt.x as f32;
-        let sy = pt.y as f32;
+        let dx = f64::from(wx) - (doc_cx + pan_x);
+        let dy = f64::from(wy) - (doc_cy + pan_y);
+        let sx = (out_cx + (dx * cos_r + dy * sin_r) * scale_vp) as f32;
+        let sy = (out_cy + (-dx * sin_r + dy * cos_r) * scale_vp) as f32;
         if !sx.is_finite() || !sy.is_finite() {
             continue;
         }
 
-        let vx_doc = p.wind_px_s * speed_mul + (angle_x.cos() * turb_freq) as f32 * p.turbulence_px;
-        let vy_doc = p.speed_px_s * speed_mul - (angle_y.sin() * turb_freq * 0.83) as f32 * (p.turbulence_px * 0.35);
-        let vp_origin = vp_from_doc.apply(Point::new(0.0, 0.0));
-        let vp_vel = vp_from_doc.apply(Point::new(f64::from(vx_doc), f64::from(vy_doc)));
-        let vx = (vp_vel.x - vp_origin.x) as f32;
-        let vy = (vp_vel.y - vp_origin.y) as f32;
+        let vx_doc = f64::from(p.wind_px_s * speed_mul + (angle_x.cos() * turb_freq) as f32 * p.turbulence_px);
+        let vy_doc = f64::from(p.speed_px_s * speed_mul - (angle_y.sin() * turb_freq * 0.83) as f32 * (p.turbulence_px * 0.35));
+        let vx = ((vx_doc * cos_r + vy_doc * sin_r) * scale_vp) as f32;
+        let vy = ((-vx_doc * sin_r + vy_doc * cos_r) * scale_vp) as f32;
         if !vx.is_finite() || !vy.is_finite() {
             continue;
         }
@@ -226,7 +255,7 @@ pub fn evaluate_particles_for_camera(
         }
 
         let spin_rate = (u_spin - 0.5) * 4.5;
-        let rot_rad = (phase as f32) + (t_sec as f32) * spin_rate - eff_pose.rotation.to_radians();
+        let rot_rad = (phase as f32) + (t_sec as f32) * spin_rate - base_pose.rotation.to_radians();
         let tumble = ((t_sec * (1.8 + f64::from(u_spin) * 1.6) + phase * 1.13).sin() as f32) * 0.5 + 0.5;
         let aspect_y = (0.28 + (0.85 - 0.28) * tumble).clamp(0.28, 0.85);
 
@@ -303,11 +332,11 @@ fn blend_particle_pixel(dst: &mut [f32; 4], rgb: [f32; 3], cov: f32, additive: b
 }
 
 #[inline]
-fn clamped_bbox(min_x: f32, max_x: f32, min_y: f32, max_y: f32, w: i32, h: i32) -> Option<(usize, usize, usize, usize)> {
+fn clamped_bbox(min_x: f32, max_x: f32, min_y: f32, max_y: f32, w: i32, y_clip: (usize, usize)) -> Option<(usize, usize, usize, usize)> {
     let x0 = (min_x.floor() as i32).clamp(0, w);
     let x1 = (max_x.ceil() as i32).clamp(0, w);
-    let y0 = (min_y.floor() as i32).clamp(0, h);
-    let y1 = (max_y.ceil() as i32).clamp(0, h);
+    let y0 = (min_y.floor() as i32).clamp(y_clip.0 as i32, y_clip.1 as i32);
+    let y1 = (max_y.ceil() as i32).clamp(y_clip.0 as i32, y_clip.1 as i32);
     if x0 >= x1 || y0 >= y1 {
         None
     } else {
@@ -315,7 +344,7 @@ fn clamped_bbox(min_x: f32, max_x: f32, min_y: f32, max_y: f32, w: i32, h: i32) 
     }
 }
 
-fn rasterize_rain(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle) {
+fn rasterize_rain(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let speed_mag = p.vx.hypot(p.vy);
     let (dir_x, dir_y) = if speed_mag > 1e-3 { (p.vx / speed_mag, p.vy / speed_mag) } else { (0.0, 1.0) };
     let length = (p.radius_px * 5.5 + speed_mag * 0.018).clamp(4.0, 90.0);
@@ -328,7 +357,7 @@ fn rasterize_rain(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
 
     let ex = (dir_x * half_len).abs();
     let ey = (dir_y * half_len).abs();
-    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - ex - pad, p.sx + ex + pad, p.sy - ey - pad, p.sy + ey + pad, w as i32, h as i32) else {
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - ex - pad, p.sx + ex + pad, p.sy - ey - pad, p.sy + ey + pad, w as i32, y_clip) else {
         return;
     };
 
@@ -336,7 +365,7 @@ fn rasterize_rain(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
     let alpha_scale = p.alpha * dof_atten;
     for y in y0..y1 {
         let ry = (y as f32 + 0.5) - p.sy;
-        let row_off = y * w;
+        let row_off = (y - y_clip.0) * w;
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
             let along = rx * dir_x + ry * dir_y;
@@ -357,12 +386,12 @@ fn rasterize_rain(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
     }
 }
 
-fn rasterize_snow(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle) {
+fn rasterize_snow(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let base_r = p.radius_px.max(0.4);
     let eff_r = base_r + p.dof_blur_px * 0.75;
     let atten = (base_r / eff_r).powf(1.35).clamp(0.18, 1.0);
     let outer = eff_r + 1.0;
-    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, h as i32) else {
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, y_clip) else {
         return;
     };
 
@@ -373,7 +402,7 @@ fn rasterize_snow(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
 
     for y in y0..y1 {
         let ry = (y as f32 + 0.5) - p.sy;
-        let row_off = y * w;
+        let row_off = (y - y_clip.0) * w;
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
             let d = rx.hypot(ry);
@@ -391,12 +420,12 @@ fn rasterize_snow(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
     }
 }
 
-fn rasterize_dust(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle) {
+fn rasterize_dust(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let base_r = p.radius_px.max(0.4);
     let eff_r = base_r + p.dof_blur_px * 0.75;
     let atten = (base_r / eff_r).powf(1.2).clamp(0.20, 1.0);
     let outer = eff_r * 1.45 + 1.0;
-    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, h as i32) else {
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, y_clip) else {
         return;
     };
 
@@ -407,7 +436,7 @@ fn rasterize_dust(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
     for y in y0..y1 {
         let ry = (y as f32 + 0.5) - p.sy;
         let ry2 = ry * ry;
-        let row_off = y * w;
+        let row_off = (y - y_clip.0) * w;
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
             let d2 = rx * rx + ry2;
@@ -424,7 +453,7 @@ fn rasterize_dust(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle
     }
 }
 
-fn rasterize_sakura(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle) {
+fn rasterize_sakura(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let aspect = p.aspect_y.clamp(0.28, 0.85);
     let rx_axis = (p.radius_px * 1.15 + p.dof_blur_px * 0.55).max(0.5);
     let ry_axis = (p.radius_px * aspect + p.dof_blur_px * 0.55).max(0.4);
@@ -433,7 +462,7 @@ fn rasterize_sakura(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedPartic
     let atten = (base_area / eff_area).powf(0.7).clamp(0.20, 1.0);
 
     let outer = rx_axis.max(ry_axis) + 1.5;
-    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, h as i32) else {
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, y_clip) else {
         return;
     };
 
@@ -446,7 +475,7 @@ fn rasterize_sakura(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedPartic
 
     for y in y0..y1 {
         let ry = (y as f32 + 0.5) - p.sy;
-        let row_off = y * w;
+        let row_off = (y - y_clip.0) * w;
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
             let lx = rx * cos_r + ry * sin_r;
@@ -465,13 +494,13 @@ fn rasterize_sakura(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedPartic
     }
 }
 
-fn rasterize_embers(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedParticle) {
+fn rasterize_embers(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), p: &ProjectedParticle) {
     let base_r = p.radius_px.max(0.5);
     let eff_r = base_r + p.dof_blur_px * 0.65;
     let halo_r = eff_r * 2.0;
     let atten = (base_r / eff_r).powf(1.15).clamp(0.22, 1.0);
     let outer = halo_r + 1.0;
-    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, h as i32) else {
+    let Some((x0, x1, y0, y1)) = clamped_bbox(p.sx - outer, p.sx + outer, p.sy - outer, p.sy + outer, w as i32, y_clip) else {
         return;
     };
 
@@ -484,7 +513,7 @@ fn rasterize_embers(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedPartic
     for y in y0..y1 {
         let ry = (y as f32 + 0.5) - p.sy;
         let ry2 = ry * ry;
-        let row_off = y * w;
+        let row_off = (y - y_clip.0) * w;
         for x in x0..x1 {
             let rx = (x as f32 + 0.5) - p.sx;
             let d2 = rx * rx + ry2;
@@ -508,6 +537,18 @@ fn rasterize_embers(px: &mut [[f32; 4]], w: usize, h: usize, p: &ProjectedPartic
     }
 }
 
+fn rasterize_particles_band(px: &mut [[f32; 4]], w: usize, y_clip: (usize, usize), particles: &[ProjectedParticle]) {
+    for p in particles {
+        match p.kind {
+            ParticleKind::Rain => rasterize_rain(px, w, y_clip, p),
+            ParticleKind::Snow => rasterize_snow(px, w, y_clip, p),
+            ParticleKind::Dust => rasterize_dust(px, w, y_clip, p),
+            ParticleKind::Sakura => rasterize_sakura(px, w, y_clip, p),
+            ParticleKind::Embers => rasterize_embers(px, w, y_clip, p),
+        }
+    }
+}
+
 /// Rasterizes projected particles directly onto a straight-alpha RGBA float [`Buffer`].
 pub fn rasterize_particles(dst: &mut Buffer, particles: &[ProjectedParticle]) {
     let w = dst.rect.width() as usize;
@@ -515,15 +556,18 @@ pub fn rasterize_particles(dst: &mut Buffer, particles: &[ProjectedParticle]) {
     if w == 0 || h == 0 || particles.is_empty() {
         return;
     }
-    for p in particles {
-        match p.kind {
-            ParticleKind::Rain => rasterize_rain(&mut dst.px, w, h, p),
-            ParticleKind::Snow => rasterize_snow(&mut dst.px, w, h, p),
-            ParticleKind::Dust => rasterize_dust(&mut dst.px, w, h, p),
-            ParticleKind::Sakura => rasterize_sakura(&mut dst.px, w, h, p),
-            ParticleKind::Embers => rasterize_embers(&mut dst.px, w, h, p),
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    if h >= 64 && particles.len() >= 16 {
+        use rayon::prelude::*;
+        const BAND_ROWS: usize = 64;
+        dst.px.par_chunks_mut(BAND_ROWS * w).enumerate().for_each(|(band_idx, band_px)| {
+            let band_y0 = band_idx * BAND_ROWS;
+            let band_y1 = (band_y0 + band_px.len() / w).min(h);
+            rasterize_particles_band(band_px, w, (band_y0, band_y1), particles);
+        });
+        return;
     }
+    rasterize_particles_band(&mut dst.px, w, (0, h), particles);
 }
 
 #[cfg(test)]
@@ -709,5 +753,64 @@ mod tests {
             }
         }
         assert!(right_red > 20, "2D camera particles must render visibly outside HUD region, got {right_red}");
+    }
+
+    #[test]
+    fn parallel_strip_rasterizer_matches_sequential_bit_exact() {
+        let size = Size::new(192, 192);
+        let kinds = [
+            (ParticleKind::Rain, false),
+            (ParticleKind::Snow, false),
+            (ParticleKind::Dust, true),
+            (ParticleKind::Sakura, false),
+            (ParticleKind::Embers, true),
+            (ParticleKind::Snow, true),
+            (ParticleKind::Embers, false),
+        ];
+        let mut all_particles = Vec::new();
+        for (idx, &(kind, additive)) in kinds.iter().enumerate() {
+            let cam = CameraTrack {
+                multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+                particles: CameraParticles {
+                    enabled: true,
+                    kind,
+                    count: 60,
+                    size_px: 14.0,
+                    opacity: 0.85,
+                    speed_px_s: 260.0,
+                    wind_px_s: -110.0,
+                    turbulence_px: 24.0,
+                    z_min: -180.0,
+                    z_max: 240.0,
+                    color_rgb: [0.95, 0.45, 0.25],
+                    secondary_color_rgb: [0.25, 0.75, 1.0],
+                    additive,
+                    seed: 100 + idx as u64,
+                },
+                ..CameraTrack::default()
+            };
+            let pose = CameraPose { x: 12.0, y: -8.0, zoom: 1.15, rotation: 18.0 };
+            let eval = evaluate_particles_for_camera(
+                size,
+                size,
+                &cam,
+                &[(pose, CameraDepthPose::default())],
+                5,
+                24.0,
+                true,
+            );
+            all_particles.extend(eval);
+        }
+        all_particles.sort_by(|a, b| b.z.total_cmp(&a.z));
+        assert!(all_particles.len() >= 200, "expected >= 200 particles across all 5 kinds, got {}", all_particles.len());
+
+        let mut par_buf = Buffer::filled(Rect::from_size(size), [0.15, 0.2, 0.3, 0.75]);
+        let mut seq_buf = par_buf.clone();
+        rasterize_particles(&mut par_buf, &all_particles);
+        rasterize_particles_band(&mut seq_buf.px, size.width as usize, (0, size.height as usize), &all_particles);
+
+        assert_eq!(par_buf.px, seq_buf.px, "parallel 64-row strip rasterizer must match sequential bit-for-bit");
+        let changed = par_buf.px.iter().filter(|p| (p[0] - 0.15).abs() > 1e-3 || (p[3] - 0.75).abs() > 1e-3).count();
+        assert!(changed > 500, "expected substantial visible particle coverage across strips, got {changed}");
     }
 }

@@ -955,12 +955,44 @@ fn build_preview_override_camera(
     (Some(temp), pose, depth_pose)
 }
 
+struct LivePreviewOverrides<'a> {
+    layer_z: Option<(u64, f32)>,
+    anim_fx: Option<&'a crate::panels::anim_fx_studio::AnimFxLivePreview>,
+    motion: Option<&'a crate::panels::layer_motion_panel::LayerMotionLivePreview>,
+    puppet: Option<&'a crate::panels::layer_motion_panel::PuppetLivePreview>,
+    live_hash: u64,
+}
+
+fn compute_extra_override_hash(doc: &Document, ov: &LivePreviewOverrides<'_>, revision: u64) -> u64 {
+    let z_hash = if let Some((lid, z)) = ov.layer_z {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lid.hash(&mut h);
+        z.to_bits().hash(&mut h);
+        h.finish()
+    } else {
+        0
+    };
+    let anim_fx_hash = ov
+        .anim_fx
+        .filter(|p| doc.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .map_or(0, |p| p.preview_hash(revision));
+    let motion_hash = ov
+        .motion
+        .filter(|p| doc.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .map_or(0, |p| p.preview_hash(revision));
+    let puppet_hash = ov
+        .puppet
+        .filter(|p| doc.layer(photocraft_doc::LayerId(p.layer_id)).is_some())
+        .map_or(0, |p| p.preview_hash(revision));
+    z_hash ^ anim_fx_hash ^ motion_hash ^ puppet_hash ^ ov.live_hash
+}
+
 fn apply_live_layer_z_override<'a>(
     frame_doc: photocraft_doc::FrameAt<'a>,
     layer_z_override: Option<(u64, f32)>,
-) -> (photocraft_doc::FrameAt<'a>, u64) {
+) -> photocraft_doc::FrameAt<'a> {
     let Some((lid, z)) = layer_z_override else {
-        return (frame_doc, 0);
+        return frame_doc;
     };
     let mut owned = frame_doc.into_owned();
     if let Some(path) = owned.path_of(photocraft_doc::LayerId(lid))
@@ -968,24 +1000,20 @@ fn apply_live_layer_z_override<'a>(
     {
         layer.z_depth = photocraft_doc::camera::clamp_depth_z(z);
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    lid.hash(&mut h);
-    z.to_bits().hash(&mut h);
-    (photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish())
+    photocraft_doc::FrameAt::Owned(Box::new(owned))
 }
 
 fn apply_live_anim_fx_override<'a>(
     frame_doc: photocraft_doc::FrameAt<'a>,
     anim_fx_preview: Option<&crate::panels::anim_fx_studio::AnimFxLivePreview>,
     frame: usize,
-    revision: u64,
-) -> (photocraft_doc::FrameAt<'a>, u64) {
+) -> photocraft_doc::FrameAt<'a> {
     let Some(preview) = anim_fx_preview else {
-        return (frame_doc, 0);
+        return frame_doc;
     };
     let layer_id = photocraft_doc::LayerId(preview.layer_id);
     if frame_doc.doc().layer(layer_id).is_none() {
-        return (frame_doc, 0);
+        return frame_doc;
     }
     let mut owned = frame_doc.into_owned();
     if let Some(layer) = owned.layer_mut(layer_id) {
@@ -998,45 +1026,54 @@ fn apply_live_anim_fx_override<'a>(
         }
         layer.anim_fx = Some(Box::new(fx));
     }
-    (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
+    photocraft_doc::FrameAt::Owned(Box::new(owned))
 }
 
 fn apply_live_layer_motion_override<'a>(
     frame_doc: photocraft_doc::FrameAt<'a>,
     motion_preview: Option<&crate::panels::layer_motion_panel::LayerMotionLivePreview>,
-    revision: u64,
-) -> (photocraft_doc::FrameAt<'a>, u64) {
+) -> photocraft_doc::FrameAt<'a> {
     let Some(preview) = motion_preview else {
-        return (frame_doc, 0);
+        return frame_doc;
     };
     let layer_id = photocraft_doc::LayerId(preview.layer_id);
     if frame_doc.doc().layer(layer_id).is_none() {
-        return (frame_doc, 0);
+        return frame_doc;
     }
     let mut owned = frame_doc.into_owned();
     if let Some(layer) = owned.layer_mut(layer_id) {
         layer.anim_motion = Some(Box::new(preview.motion.clone()));
     }
-    (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
+    photocraft_doc::FrameAt::Owned(Box::new(owned))
 }
 
 fn apply_live_puppet_override<'a>(
     frame_doc: photocraft_doc::FrameAt<'a>,
     puppet_preview: Option<&crate::panels::layer_motion_panel::PuppetLivePreview>,
-    revision: u64,
-) -> (photocraft_doc::FrameAt<'a>, u64) {
+) -> photocraft_doc::FrameAt<'a> {
     let Some(preview) = puppet_preview else {
-        return (frame_doc, 0);
+        return frame_doc;
     };
     let layer_id = photocraft_doc::LayerId(preview.layer_id);
     if frame_doc.doc().layer(layer_id).is_none() {
-        return (frame_doc, 0);
+        return frame_doc;
     }
     let mut owned = frame_doc.into_owned();
     if let Some(layer) = owned.layer_mut(layer_id) {
         layer.anim_puppet = Some(Box::new(preview.puppet.clone()));
     }
-    (photocraft_doc::FrameAt::Owned(Box::new(owned)), preview.preview_hash(revision))
+    photocraft_doc::FrameAt::Owned(Box::new(owned))
+}
+
+fn apply_live_overrides<'a>(
+    frame_doc: photocraft_doc::FrameAt<'a>,
+    ov: &LivePreviewOverrides<'_>,
+    frame: usize,
+) -> photocraft_doc::FrameAt<'a> {
+    let frame_doc = apply_live_layer_z_override(frame_doc, ov.layer_z);
+    let frame_doc = apply_live_anim_fx_override(frame_doc, ov.anim_fx, frame);
+    let frame_doc = apply_live_layer_motion_override(frame_doc, ov.motion);
+    apply_live_puppet_override(frame_doc, ov.puppet)
 }
 
 pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
@@ -1109,43 +1146,48 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
         .or_else(|| app.ui.timeline.camera_preset_preview.as_ref().map(|_| &default_cam))?;
 
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let (frame_doc, linked_state_hash) = resolve_preview_document(doc, req.frame, tl.current, div);
-    let layer_z_override = app
-        .ui
-        .timeline
-        .multiplane_live_preview
-        .as_ref()
-        .filter(|p| p.camera_id == cam.id.0)
-        .and_then(|p| p.layer_z_override);
-    let (frame_doc, extra_override_hash) = apply_live_layer_z_override(frame_doc, layer_z_override);
-    let anim_fx_preview = app
-        .ui
-        .timeline
-        .anim_fx_live_preview
-        .as_ref()
-        .filter(|p| p.doc_id == doc.id.0);
-    let (frame_doc, anim_fx_hash) = apply_live_anim_fx_override(frame_doc, anim_fx_preview, req.frame, st.revision);
-    let motion_preview = app
-        .ui
-        .timeline
-        .layer_motion_live_preview
-        .as_ref()
-        .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame);
-    let (frame_doc, motion_hash) = apply_live_layer_motion_override(frame_doc, motion_preview, st.revision);
-    let puppet_preview = app
-        .ui
-        .timeline
-        .puppet_live_preview
-        .as_ref()
-        .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame);
-    let (frame_doc, puppet_hash) = apply_live_puppet_override(frame_doc, puppet_preview, st.revision);
-    let extra_override_hash = extra_override_hash ^ anim_fx_hash ^ motion_hash ^ puppet_hash ^ live_hash;
-    let resolved = frame_doc.doc();
-
     let (temp_cam, pose, depth_pose) = build_preview_override_camera_with_drag(app, cam, req.frame, tl.fps, interactive_drag);
     let render_cam = temp_cam.as_ref().unwrap_or(cam);
+
+    let overrides = LivePreviewOverrides {
+        layer_z: app
+            .ui
+            .timeline
+            .multiplane_live_preview
+            .as_ref()
+            .filter(|p| p.camera_id == cam.id.0)
+            .and_then(|p| p.layer_z_override),
+        anim_fx: app
+            .ui
+            .timeline
+            .anim_fx_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc.id.0),
+        motion: app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame),
+        puppet: app
+            .ui
+            .timeline
+            .puppet_live_preview
+            .as_ref()
+            .filter(|p| p.doc_id == doc.id.0 && p.frame == req.frame),
+        live_hash,
+    };
+
+    let (pre_resolved, linked_state_hash) = if photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+        let (frame_doc, lhash) = resolve_preview_document(doc, req.frame, tl.current, div);
+        (Some(apply_live_overrides(frame_doc, &overrides, req.frame)), lhash)
+    } else {
+        (None, 0)
+    };
+    let fp_doc: &Document = pre_resolved.as_ref().map_or(doc.as_ref(), |fd| fd.doc());
+    let extra_override_hash = compute_extra_override_hash(fp_doc, &overrides, st.revision);
     let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
-        doc: resolved,
+        doc: fp_doc,
         content_stamp,
         frame: req.frame,
         cam: render_cam,
@@ -1186,8 +1228,16 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
             let wait_ms = ((rem_sec * 1000.0).ceil() as u64).clamp(1, 100);
             req.ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms));
         } else {
+            let miss_doc;
+            let resolved_doc = match pre_resolved.as_ref() {
+                Some(fd) => fd.doc(),
+                None => {
+                    miss_doc = apply_live_overrides(doc.frame_at(req.frame), &overrides, req.frame);
+                    miss_doc.doc()
+                }
+            };
             let _draft = if interactive_drag { Some(photocraft_compose::InteractiveDraftGuard::enter()) } else { None };
-            let buf = photocraft_compose::camera::render_camera_frame(resolved, render_cam, req.frame, tl.fps, target_w, target_h);
+            let buf = photocraft_compose::camera::render_camera_frame(resolved_doc, render_cam, req.frame, tl.fps, target_w, target_h);
             drop(_draft);
             let w = buf.rect.width().max(1);
             let h = buf.rect.height().max(1);

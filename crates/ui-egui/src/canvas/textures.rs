@@ -908,6 +908,7 @@ fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Op
     if last_uploaded_key == Some(upload_tag) && gpu.has(proxy_key, proxy_size) {
         return Some((k, proxy_key, proxy_size));
     }
+    crate::background_redraw::cancel(app, committed_doc.id);
     let patched = patch_interactive_proxy_doc(app, &proxy_doc, committed_doc.id.0, cur_frame, k);
     let full = {
         let _draft = photocraft_compose::InteractiveDraftGuard::enter();
@@ -1036,6 +1037,33 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
         cache.texture = None;
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deferred_playback_cache_key(
+    gpu: &crate::gpu_canvas::GpuCanvas,
+    doc: &Document,
+    committed_doc: &Document,
+    id: photocraft_doc::DocId,
+    raw_key: u64,
+    display_key: u64,
+    size: [u32; 2],
+    partial: bool,
+) -> Option<super::playback_cache::PlaybackCacheKey> {
+    if partial
+        || !is_plain_doc_key(raw_key)
+        || !super::playback_cache::doc_uses_playback_cache(doc)
+        || gpu.format_for(doc.depth, size) != eframe::wgpu::TextureFormat::Rgba8Unorm
+        || u64::from(size[0]).saturating_mul(u64::from(size[1])) > 9_000_000
+    {
+        return None;
+    }
+    let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let (linked_mix, linked_ready) = linked_playback_cache_state(doc, cur_frame);
+    if !linked_ready {
+        return None;
+    }
+    Some((id, committed_doc.content_stamp(cur_frame), (display_key ^ (1u64 << 63)) ^ linked_mix, size[0], size[1]))
 }
 
 /// GPU path: make sure document `idx` is current in the GPU canvas. Edits draw their damage;
@@ -1189,7 +1217,19 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if r.kind == crate::gpu_canvas::REFRESH_DEFERRED {
         // Composited off the UI thread, the visible part first (#4024).
         let region = if partial { damage.unwrap_or(doc.bounds()) } else { doc.bounds() };
-        crate::background_redraw::start(app, ctx, &gpu, doc.clone(), display.clone(), visible, region, r.fallback.clone(), r.gpu_attempt_ms);
+        let pb_key = deferred_playback_cache_key(&gpu, &doc, &committed_doc, id, raw_key, display_key, size, partial);
+        crate::background_redraw::start_with_playback_key(
+            app,
+            ctx,
+            &gpu,
+            doc.clone(),
+            display.clone(),
+            visible,
+            region,
+            r.fallback.clone(),
+            r.gpu_attempt_ms,
+            pb_key,
+        );
     } else if partial {
         // The edit drew its damage; blocks of a running redraw still to come follow the edit.
         crate::background_redraw::restart(app, ctx, &gpu, doc.clone(), display.clone(), visible);

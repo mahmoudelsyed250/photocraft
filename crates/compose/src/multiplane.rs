@@ -24,7 +24,7 @@ use photocraft_raster::Tile;
 
 use crate::Buffer;
 use crate::camera::{
-    CROP_RENDER_MAX_PIXELS, CameraResampleQuality, PremulGrid, clamp_px, composite_straight_over, hide_ignored_layers, px_to_premul,
+    CROP_RENDER_MAX_PIXELS, CameraResampleQuality, PremulGrid, clamp_px, composite_straight_over_slice, hide_ignored_layers, px_to_premul,
     sample_bicubic_premul_grid, sample_bilinear_premul_grid, unpremultiply,
 };
 use crate::motion::{affine_is_identity, has_descendant_motion, layer_effective_z, layer_local_affine, layer_local_pose, transform_rect_bounds};
@@ -228,6 +228,15 @@ fn layer_is_time_varying(layer: &Layer, depth: usize) -> bool {
     layer
         .children()
         .is_some_and(|children| children.iter().any(|c| layer_is_time_varying(c, depth + 1)))
+}
+
+fn plane_has_anim_fx(layers: &[Layer], depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    layers.iter().any(|l| {
+        l.has_active_anim_fx() || l.children().is_some_and(|children| plane_has_anim_fx(children, depth + 1))
+    })
 }
 
 #[inline]
@@ -840,6 +849,15 @@ fn build_mip_from_base(base: Buffer, mip_level: u8) -> Buffer {
     }
 }
 
+fn build_mip_from_base_ref(base: &Buffer, mip_level: u8) -> Buffer {
+    if mip_level == 1 {
+        downsample_2x_buffer(base, false)
+    } else {
+        let m1 = downsample_2x_buffer(base, false);
+        downsample_2x_buffer(&m1, false)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SourceMapping {
     origin_x: f64,
@@ -890,6 +908,7 @@ fn fetch_or_render_oversized_plane(
     frame_tag: u64,
     strip_ignored: bool,
 ) -> (Arc<Buffer>, SourceMapping) {
+    let skip_cache = crate::anim_fx::is_interactive_draft() && plane_has_anim_fx(&plane.layers, 0);
     let (reduced_w, reduced_h) = quantized_reduced_dims(doc.size, out_size);
     let key = PlaneCacheKey {
         doc_id: doc.id.0,
@@ -898,7 +917,9 @@ fn fetch_or_render_oversized_plane(
         reduced_w,
         reduced_h,
     };
-    if let Some(hit) = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key, frame_tag) {
+    if !skip_cache
+        && let Some(hit) = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key, frame_tag)
+    {
         let map = reduced_source_mapping(doc.size, &hit);
         return (hit, map);
     }
@@ -909,12 +930,14 @@ fn fetch_or_render_oversized_plane(
     premultiply_buffer_in_place(&mut src);
     let map = reduced_source_mapping(doc.size, &src);
     let arc = Arc::new(src);
-    let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
-    if readable && photocraft_raster::spill::check_since(generation).is_ok() {
-        multiplane_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
+    if !skip_cache && photocraft_raster::spill::check_since(generation).is_ok() {
+        let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
+        if readable {
+            multiplane_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
+        }
     }
     (arc, map)
 }
@@ -934,6 +957,7 @@ fn fetch_or_render_plane(
         return fetch_or_render_oversized_plane(doc, plane, out_size, frame, frame_tag, strip_ignored);
     }
 
+    let skip_cache = crate::anim_fx::is_interactive_draft() && plane_has_anim_fx(&plane.layers, 0);
     let mip_scale = 1.0 / f64::from(1u32 << mip_level.min(2));
     let map = SourceMapping {
         origin_x: f64::from(bounds.x0),
@@ -949,30 +973,25 @@ fn fetch_or_render_plane(
         reduced_h: 0,
     };
 
-    if let Some(hit) = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key, frame_tag) {
-        return (hit, map);
-    }
-
-    // If a full-resolution mip 0 is already cached for this plane, downsample from it without re-rendering.
-    if mip_level > 0 {
-        let mip0_key = PlaneCacheKey { mip_level: 0, ..key };
-        let base_hit = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(mip0_key, frame_tag);
-        if let Some(base_buf) = base_hit {
-            let derived = if mip_level == 1 {
-                downsample_2x_buffer(&base_buf, false)
-            } else {
-                let m1 = downsample_2x_buffer(&base_buf, false);
-                downsample_2x_buffer(&m1, false)
-            };
-            let arc = Arc::new(derived);
-            let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
-            if readable {
-                multiplane_cache()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
+    if !skip_cache {
+        if let Some(hit) = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(key, frame_tag) {
+            return (hit, map);
+        }
+        // If a full-resolution mip 0 is already cached for this plane, downsample from it without re-rendering.
+        if mip_level > 0 {
+            let mip0_key = PlaneCacheKey { mip_level: 0, ..key };
+            let base_hit = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner).get(mip0_key, frame_tag);
+            if let Some(base_buf) = base_hit {
+                let arc = Arc::new(build_mip_from_base_ref(&base_buf, mip_level));
+                let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
+                if readable {
+                    multiplane_cache()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
+                }
+                return (arc, map);
             }
-            return (arc, map);
         }
     }
 
@@ -980,16 +999,86 @@ fn fetch_or_render_plane(
     let sub = build_plane_document(doc, plane, strip_ignored);
     let mut rendered = crate::render_at_frame(&sub, bounds, frame);
     premultiply_buffer_in_place(&mut rendered);
-    let final_buf = build_mip_from_base(rendered, mip_level);
-    let arc = Arc::new(final_buf);
-    let (pins, readable) = collect_plane_tile_pins(doc, &plane.layers);
-    if readable && photocraft_raster::spill::check_since(generation).is_ok() {
-        multiplane_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
-    }
+    let spill_ok = !skip_cache && photocraft_raster::spill::check_since(generation).is_ok();
+    let (pins, readable) = if spill_ok { collect_plane_tile_pins(doc, &plane.layers) } else { (Vec::new(), false) };
+    let can_cache = spill_ok && readable;
+    let arc = if can_cache && mip_level > 0 && plane.is_static {
+        let base_arc = Arc::new(rendered);
+        let arc = Arc::new(build_mip_from_base_ref(&base_arc, mip_level));
+        let mip0_key = PlaneCacheKey { mip_level: 0, ..key };
+        let mut cache = multiplane_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        cache.insert(mip0_key, base_arc, frame_tag, true, pins.clone());
+        cache.insert(key, Arc::clone(&arc), frame_tag, true, pins);
+        arc
+    } else {
+        let arc = Arc::new(build_mip_from_base(rendered, mip_level));
+        if can_cache {
+            multiplane_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, Arc::clone(&arc), frame_tag, plane.is_static, pins);
+        }
+        arc
+    };
     (arc, map)
+}
+
+fn compute_plane_screen_rect(
+    plane: &DepthPlane,
+    doc_size: Size,
+    out_size: Size,
+    samples: &[PlaneSample],
+    quality: CameraResampleQuality,
+    scaled_blur_px: f32,
+) -> Rect {
+    let out_bounds = Rect::from_size(out_size);
+    if out_bounds.is_empty() || samples.is_empty() || plane.rest_content_bounds.is_empty() {
+        return Rect::EMPTY;
+    }
+    let rb = plane.rest_content_bounds;
+    let world_corners = [
+        plane.world_affine.apply(Point::new(f64::from(rb.x0), f64::from(rb.y0))),
+        plane.world_affine.apply(Point::new(f64::from(rb.x1), f64::from(rb.y0))),
+        plane.world_affine.apply(Point::new(f64::from(rb.x1), f64::from(rb.y1))),
+        plane.world_affine.apply(Point::new(f64::from(rb.x0), f64::from(rb.y1))),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for s in samples {
+        let Some(vp_from_doc) = s.effective_pose.doc_from_viewport_affine(doc_size, out_size).inverse() else {
+            return out_bounds;
+        };
+        for c in world_corners {
+            let vp = vp_from_doc.apply(c);
+            if !vp.x.is_finite() || !vp.y.is_finite() {
+                return out_bounds;
+            }
+            min_x = min_x.min(vp.x);
+            min_y = min_y.min(vp.y);
+            max_x = max_x.max(vp.x);
+            max_y = max_y.max(vp.y);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return out_bounds;
+    }
+    let resample_pad = match quality {
+        CameraResampleQuality::Bilinear => 2,
+        CameraResampleQuality::Bicubic => 3,
+    };
+    let dof_pad = if scaled_blur_px > DOF_ACTIVE_EPSILON {
+        ((scaled_blur_px * 0.5).max(0.35) * 3.0).ceil().clamp(1.0, 64.0) as i32 + 4
+    } else {
+        0
+    };
+    let pad = i64::from(resample_pad + dof_pad);
+    let x0 = (min_x.floor() as i64).saturating_sub(pad).clamp(0, i64::from(out_size.width)) as i32;
+    let y0 = (min_y.floor() as i64).saturating_sub(pad).clamp(0, i64::from(out_size.height)) as i32;
+    let x1 = (max_x.ceil() as i64).saturating_add(pad).clamp(0, i64::from(out_size.width)) as i32;
+    let y1 = (max_y.ceil() as i64).saturating_add(pad).clamp(0, i64::from(out_size.height)) as i32;
+    Rect::new(x0, y0, x1, y1).intersect(&out_bounds)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,12 +1090,13 @@ fn resample_plane_premul(
     samples: &[PlaneSample],
     total_shutter_samples: usize,
     out_size: Size,
+    screen_rect: Rect,
     quality: CameraResampleQuality,
 ) -> Buffer {
-    let ow = out_size.width as usize;
-    let oh = out_size.height as usize;
-    if ow == 0 || oh == 0 || src.rect.is_empty() || samples.is_empty() {
-        return Buffer::transparent(Rect::from_size(out_size));
+    let rw = screen_rect.width() as usize;
+    let rh = screen_rect.height() as usize;
+    if rw == 0 || rh == 0 || src.rect.is_empty() || samples.is_empty() {
+        return Buffer::transparent(screen_rect);
     }
     let inv_world = if affine_is_identity(&world_affine) {
         Affine::IDENTITY
@@ -1023,12 +1113,14 @@ fn resample_plane_premul(
         stride: src.rect.width() as usize,
         px: &src.px,
     };
-    let mut out = Buffer::transparent(Rect::from_size(out_size));
+    let mut out = Buffer::transparent(screen_rect);
+    let rx0 = f64::from(screen_rect.x0);
+    let ry0 = f64::from(screen_rect.y0);
 
-    let render_row = |oy: usize, row: &mut [[f32; 4]]| {
-        let py = oy as f64 + 0.5;
-        for (ox, dst) in row.iter_mut().enumerate() {
-            let vp_pt = Point::new(ox as f64 + 0.5, py);
+    let render_row = |local_y: usize, row: &mut [[f32; 4]]| {
+        let py = ry0 + local_y as f64 + 0.5;
+        for (local_x, dst) in row.iter_mut().enumerate() {
+            let vp_pt = Point::new(rx0 + local_x as f64 + 0.5, py);
             let mut acc = [0.0f32; 4];
             for aff in &affines {
                 let doc_pt = aff.apply(vp_pt);
@@ -1050,12 +1142,12 @@ fn resample_plane_premul(
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        out.px.par_chunks_mut(ow).enumerate().for_each(|(oy, row)| render_row(oy, row));
+        out.px.par_chunks_mut(rw).enumerate().for_each(|(local_y, row)| render_row(local_y, row));
     }
     #[cfg(target_arch = "wasm32")]
     {
-        for (oy, row) in out.px.chunks_mut(ow).enumerate() {
-            render_row(oy, row);
+        for (local_y, row) in out.px.chunks_mut(rw).enumerate() {
+            render_row(local_y, row);
         }
     }
     out
@@ -1197,15 +1289,15 @@ fn upsample_bilinear_row(src: &[[f32; 4]], sw: usize, sh: usize, oy: usize, ow: 
     }
 }
 
-fn upsample_bilinear_premul(src: &Buffer, out_size: Size) -> Buffer {
+fn upsample_bilinear_premul(src: &Buffer, out_rect: Rect) -> Buffer {
     let sw = src.rect.width() as usize;
     let sh = src.rect.height() as usize;
-    let ow = out_size.width as usize;
-    let oh = out_size.height as usize;
+    let ow = out_rect.width() as usize;
+    let oh = out_rect.height() as usize;
     if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
-        return Buffer::transparent(Rect::from_size(out_size));
+        return Buffer::transparent(out_rect);
     }
-    let mut dst = Buffer::transparent(Rect::from_size(out_size));
+    let mut dst = Buffer::transparent(out_rect);
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
@@ -1223,22 +1315,25 @@ fn upsample_bilinear_premul(src: &Buffer, out_size: Size) -> Buffer {
     dst
 }
 
-fn apply_dof_blur_premul(premul: Buffer, radius: f32, out_size: Size) -> Buffer {
+fn apply_dof_blur_premul(premul: Buffer, radius: f32) -> Buffer {
     if !radius.is_finite() || radius <= DOF_ACTIVE_EPSILON {
         return premul;
     }
-    if radius <= DOF_DOWNSAMPLE_2X_THRESHOLD || out_size.width < 4 || out_size.height < 4 {
+    let out_rect = premul.rect;
+    let rw = out_rect.width();
+    let rh = out_rect.height();
+    if radius <= DOF_DOWNSAMPLE_2X_THRESHOLD || rw < 4 || rh < 4 {
         return separable_gaussian_premul(&premul, radius);
     }
-    if radius > DOF_DOWNSAMPLE_4X_THRESHOLD && out_size.width >= 8 && out_size.height >= 8 {
+    if radius > DOF_DOWNSAMPLE_4X_THRESHOLD && rw >= 8 && rh >= 8 {
         let ds2 = downsample_2x_buffer(&premul, false);
         let ds4 = downsample_2x_buffer(&ds2, false);
         let blurred = separable_gaussian_premul(&ds4, radius * 0.25);
-        return upsample_bilinear_premul(&blurred, out_size);
+        return upsample_bilinear_premul(&blurred, out_rect);
     }
     let ds2 = downsample_2x_buffer(&premul, false);
     let blurred = separable_gaussian_premul(&ds2, radius * 0.5);
-    upsample_bilinear_premul(&blurred, out_size)
+    upsample_bilinear_premul(&blurred, out_rect)
 }
 
 fn finalize_plane_slice(px: &mut [[f32; 4]], haze_factor: f32, haze_rgb: [f32; 3], near_alpha: f32) {
@@ -1307,19 +1402,73 @@ fn composite_blend_slice(dst: &mut [[f32; 4]], src: &[[f32; 4]], mode: BlendMode
     }
 }
 
-fn composite_blend_over(dst: &mut Buffer, src: &Buffer, mode: BlendMode) {
-    let len = dst.px.len().min(src.px.len());
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use rayon::prelude::*;
-        dst.px[..len]
-            .par_chunks_mut(16 * 1024)
-            .zip(src.px[..len].par_chunks(16 * 1024))
-            .for_each(|(d, s)| composite_blend_slice(d, s, mode));
+fn composite_straight_over_at(dst: &mut Buffer, src: &Buffer) {
+    let inter = dst.rect.intersect(&src.rect);
+    if inter.is_empty() {
+        return;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        composite_blend_slice(&mut dst.px[..len], &src.px[..len], mode);
+    let iw = inter.width() as usize;
+    let ih = inter.height() as usize;
+    let dst_w = dst.rect.width() as usize;
+    let src_w = src.rect.width() as usize;
+    let dx0 = (inter.x0 - dst.rect.x0) as usize;
+    let dy0 = (inter.y0 - dst.rect.y0) as usize;
+    let sx0 = (inter.x0 - src.rect.x0) as usize;
+    let sy0 = (inter.y0 - src.rect.y0) as usize;
+    let Some(dst_rows) = dst.px.get_mut(dy0 * dst_w..(dy0 + ih) * dst_w) else {
+        return;
+    };
+    let Some(src_rows) = src.px.get(sy0 * src_w..(sy0 + ih) * src_w) else {
+        return;
+    };
+    let blend_row = |(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+        if let (Some(ds), Some(ss)) = (d_row.get_mut(dx0..dx0 + iw), s_row.get(sx0..sx0 + iw)) {
+            composite_straight_over_slice(ds, ss);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if iw.saturating_mul(ih) >= 4096 {
+        use rayon::prelude::*;
+        dst_rows.par_chunks_mut(dst_w).zip(src_rows.par_chunks(src_w)).for_each(blend_row);
+        return;
+    }
+    for pair in dst_rows.chunks_mut(dst_w).zip(src_rows.chunks(src_w)) {
+        blend_row(pair);
+    }
+}
+
+fn composite_blend_over_at(dst: &mut Buffer, src: &Buffer, mode: BlendMode) {
+    let inter = dst.rect.intersect(&src.rect);
+    if inter.is_empty() {
+        return;
+    }
+    let iw = inter.width() as usize;
+    let ih = inter.height() as usize;
+    let dst_w = dst.rect.width() as usize;
+    let src_w = src.rect.width() as usize;
+    let dx0 = (inter.x0 - dst.rect.x0) as usize;
+    let dy0 = (inter.y0 - dst.rect.y0) as usize;
+    let sx0 = (inter.x0 - src.rect.x0) as usize;
+    let sy0 = (inter.y0 - src.rect.y0) as usize;
+    let Some(dst_rows) = dst.px.get_mut(dy0 * dst_w..(dy0 + ih) * dst_w) else {
+        return;
+    };
+    let Some(src_rows) = src.px.get(sy0 * src_w..(sy0 + ih) * src_w) else {
+        return;
+    };
+    let blend_row = |(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+        if let (Some(ds), Some(ss)) = (d_row.get_mut(dx0..dx0 + iw), s_row.get(sx0..sx0 + iw)) {
+            composite_blend_slice(ds, ss, mode);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if iw.saturating_mul(ih) >= 4096 {
+        use rayon::prelude::*;
+        dst_rows.par_chunks_mut(dst_w).zip(src_rows.par_chunks(src_w)).for_each(blend_row);
+        return;
+    }
+    for pair in dst_rows.chunks_mut(dst_w).zip(src_rows.chunks(src_w)) {
+        blend_row(pair);
     }
 }
 
@@ -1414,6 +1563,15 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
         return None;
     }
 
+    let (blur_px, haze_factor, near_alpha) = average_plane_fx(&active);
+    let preview_scale = (ctx.out_size.width.max(1) as f32 / ctx.doc.size.width.max(1) as f32)
+        .min(ctx.out_size.height.max(1) as f32 / ctx.doc.size.height.max(1) as f32);
+    let scaled_blur_px = blur_px * preview_scale;
+    let screen_rect = compute_plane_screen_rect(plane, ctx.doc.size, ctx.out_size, &active, ctx.quality, scaled_blur_px);
+    if screen_rect.is_empty() {
+        return None;
+    }
+
     let mip_level = select_mip_level(ctx.doc.size, ctx.out_size, &active, plane.rest_content_bounds, plane.world_affine);
     let (src_buf, map) = fetch_or_render_plane(ctx.doc, plane, ctx.out_size, mip_level, ctx.frame, ctx.frame_tag);
     let premul = resample_plane_premul(
@@ -1424,13 +1582,10 @@ fn render_single_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane) -> Option<B
         &active,
         ctx.shutter.len(),
         ctx.out_size,
+        screen_rect,
         ctx.quality,
     );
-    let (blur_px, haze_factor, near_alpha) = average_plane_fx(&active);
-    let preview_scale = (ctx.out_size.width.max(1) as f32 / ctx.doc.size.width.max(1) as f32)
-        .min(ctx.out_size.height.max(1) as f32 / ctx.doc.size.height.max(1) as f32);
-    let scaled_blur_px = blur_px * preview_scale;
-    let mut finished = apply_dof_blur_premul(premul, scaled_blur_px, ctx.out_size);
+    let mut finished = apply_dof_blur_premul(premul, scaled_blur_px);
     finalize_plane_straight(&mut finished, haze_factor, ctx.track.multiplane.haze.color_rgb, near_alpha * plane.motion_opacity);
     Some(finished)
 }
@@ -1488,9 +1643,9 @@ pub fn render_multiplane_frame_with_quality(
             apply_adjustment_plane(&ctx, plane, &mut out);
         } else if let Some(plane_buf) = render_single_plane(&ctx, plane) {
             if plane.blend == BlendMode::Normal {
-                composite_straight_over(&mut out, &plane_buf);
+                composite_straight_over_at(&mut out, &plane_buf);
             } else {
-                composite_blend_over(&mut out, &plane_buf, plane.blend);
+                composite_blend_over_at(&mut out, &plane_buf, plane.blend);
             }
         }
     }
@@ -2163,6 +2318,95 @@ mod tests {
             .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
             .fold(0.0f32, f32::max);
         assert!(diff > 0.1, "crossing line-boil hold step must produce visibly different pixels, diff={diff}");
+        purge_multiplane_cache();
+    }
+
+    #[test]
+    fn multiplane_tight_screen_roi_matches_full_frame_and_skips_draft_anim_fx_cache() {
+        use photocraft_doc::{AnimFxTiming, AnimFxWave, LayerAnimFx, Timeline};
+
+        let _g = test_cache_guard();
+        purge_multiplane_cache();
+
+        // 1. Small off-center layer with DoF blur + Haze renders cleanly without clipping DoF halo.
+        let size = Size::new(128, 128);
+        let mut doc = Document::new("mp-tight-roi", size, ColorMode::Rgb, SampleType::U8);
+        let patch = make_rect_layer("OffCenter", Rect::from_xywh(88, 76, 16, 16), [1.0, 0.0, 0.0, 1.0], 600.0, true);
+        doc.layers.push(patch);
+
+        let cam = CameraTrack {
+            multiplane: CameraMultiplane {
+                enabled: true,
+                dof: CameraDof { enabled: true, focus_z: 0.0, focus_band: 20.0, aperture: 35.0, max_blur_radius: 14.0 },
+                haze: CameraHaze { enabled: true, start_z: 100.0, end_z: 1000.0, density: 0.5, color_rgb: [0.0, 0.5, 1.0] },
+                ..CameraMultiplane::default()
+            },
+            ..CameraTrack::default()
+        };
+
+        let planes = group_depth_planes(&doc, 0, 24.0, 24);
+        assert_eq!(planes.len(), 1);
+        let shutter = collect_shutter_samples(&cam, 0, 24.0);
+        let samples = evaluate_plane_samples(&doc, &cam, &planes[0], &shutter, size, 2);
+        let (blur_px, _, _) = average_plane_fx(&samples);
+        let screen_rect = compute_plane_screen_rect(&planes[0], size, size, &samples, CameraResampleQuality::Bilinear, blur_px);
+        assert!(
+            screen_rect.width() < size.width && screen_rect.height() < size.height,
+            "tight screen ROI must be strictly smaller than full frame, got {screen_rect:?}"
+        );
+
+        let out = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, 128, 128, CameraResampleQuality::Bilinear);
+        for p in &out.px {
+            assert!(p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)), "invalid pixel {p:?}");
+        }
+        let center = out.get(96, 84);
+        assert!(center[3] > 0.7 && center[2] > 0.15, "center should show hazed red patch, got {center:?}");
+        let left_halo = out.get(83, 84);
+        let right_halo = out.get(108, 84);
+        assert!(left_halo[3] > 0.03 && left_halo[3] < 0.9, "left DoF halo must not be clipped, got {left_halo:?}");
+        assert!(right_halo[3] > 0.03 && right_halo[3] < 0.9, "right DoF halo must not be clipped, got {right_halo:?}");
+        assert_eq!(out.get(4, 4), [0.0; 4], "far outside tight ROI must remain transparent");
+
+        // 2. InteractiveDraftGuard bypasses MultiplaneCache for Anim FX planes while caching static planes.
+        purge_multiplane_cache();
+        let mut draft_doc = Document::new("mp-draft-cache", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        draft_doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 0, work_start: 0, work_end: 24, ..Default::default() });
+        let static_bg = make_rect_layer("StaticBG", Rect::from_xywh(8, 8, 24, 24), [0.2, 0.5, 0.8, 1.0], 300.0, true);
+        let mut fx_fg = make_rect_layer("AnimFxFG", Rect::from_xywh(32, 32, 24, 24), [0.9, 0.3, 0.1, 1.0], -100.0, true);
+        fx_fg.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { speed: 1.0, phase_offset: 0.25, seamless_loop: false, ..Default::default() },
+            wave: AnimFxWave { enabled: true, amplitude_px: 4.0, wavelength_px: 24.0, frequency_hz: 1.0, ..Default::default() },
+            ..Default::default()
+        }));
+        draft_doc.layers.push(static_bg);
+        draft_doc.layers.push(fx_fg);
+
+        let cam_idle = CameraTrack {
+            multiplane: CameraMultiplane { enabled: true, ..CameraMultiplane::default() },
+            ..CameraTrack::default()
+        };
+
+        {
+            let _draft = crate::anim_fx::InteractiveDraftGuard::enter();
+            let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+            let (h1, m1) = multiplane_cache_stats();
+            assert_eq!((h1, m1), (0, 1), "draft render must cache only static plane and skip Anim FX plane cache");
+
+            let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+            let (h2, m2) = multiplane_cache_stats();
+            assert_eq!((h2, m2), (1, 1), "repeat draft render must hit static plane while skipping Anim FX cache");
+        }
+
+        // Outside InteractiveDraftGuard, Anim FX plane populates cache cleanly and hits on repeat.
+        let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (h3, m3) = multiplane_cache_stats();
+        assert_eq!((h3, m3), (2, 2), "non-draft render must hit static plane and miss+insert full-res Anim FX plane");
+
+        let _ = render_multiplane_frame_with_quality(&draft_doc, &cam_idle, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let (h4, m4) = multiplane_cache_stats();
+        assert_eq!((h4, m4), (4, 2), "repeat non-draft render must hit both static and Anim FX planes");
+
         purge_multiplane_cache();
     }
 }

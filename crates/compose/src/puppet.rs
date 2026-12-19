@@ -316,6 +316,7 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
     puppet.hash_at(frame, &mut eval_hasher);
     let evaluated_pins_hash = eval_hasher.finish();
 
+    let draft = crate::anim_fx::is_interactive_draft();
     let rest_bounds_arr = [rest_bounds.x0, rest_bounds.y0, rest_bounds.x1, rest_bounds.y1];
     let result_key = PuppetResultKey {
         surface_fp,
@@ -324,7 +325,9 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
         rest_hash,
         evaluated_pins_hash,
     };
-    if let Some(cached) = result_cache().lock().unwrap_or_else(PoisonError::into_inner).get(result_key) {
+    if !draft
+        && let Some(cached) = result_cache().lock().unwrap_or_else(PoisonError::into_inner).get(result_key)
+    {
         return Some(cached);
     }
 
@@ -389,7 +392,7 @@ pub(crate) fn evaluate_layer_puppet(layer: &Layer, frame: usize) -> Option<Arc<P
         .map(|m| render_mask(&m.surface, &solver.mesh, &deformed, &order, Interp::Bilinear));
     let bounds = surface.content_bounds();
     let prepared = Arc::new(PreparedPuppet { surface, mask, bounds });
-    if result_readable && photocraft_raster::spill::check_since(result_generation).is_ok() {
+    if !draft && result_readable && photocraft_raster::spill::check_since(result_generation).is_ok() {
         let bytes = prepared_puppet_bytes(&prepared);
         if bytes <= DEFAULT_PUPPET_RESULT_CACHE_BYTES {
             result_cache()
@@ -685,6 +688,41 @@ mod tests {
         assert_eq!(misses_after, misses + 1, "moving a pin key must cause a new PuppetResultCache miss");
         assert_eq!(hits_after, hits);
         assert_ne!(f4_first.px, f4_edited.px, "moving a pin key must produce different deformed pixels");
+
+        purge_puppet_cache();
+    }
+
+    #[test]
+    fn puppet_result_cache_skips_interactive_draft_while_keeping_solver_cache() {
+        let _guard = puppet_test_guard();
+        purge_puppet_cache();
+
+        let mut doc = bar_doc();
+        let mut rig = LayerPuppet::default();
+        let _root = rig.add_pin([28.0, 64.0], Some("Anchor".into())).expect("anchor");
+        let tip = rig.add_pin([100.0, 64.0], Some("Tip".into())).expect("tip");
+        if let Some(t) = rig.pin_mut(tip) {
+            t.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 8, value: -24.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        doc.layers[0].anim_puppet = Some(Box::new(rig));
+
+        {
+            let _draft = crate::anim_fx::InteractiveDraftGuard::enter();
+            let _ = render_at_frame(&doc, doc.bounds(), 4);
+            assert_eq!(puppet_result_cache_stats(), (0, 0), "interactive draft must bypass PuppetResultCache reads/inserts");
+            assert_eq!(puppet_cache_stats(), (0, 1), "interactive draft must still build and cache PuppetSolver");
+
+            let _ = render_at_frame(&doc, doc.bounds(), 8);
+            assert_eq!(puppet_result_cache_stats(), (0, 0), "second draft frame must still bypass PuppetResultCache");
+            assert_eq!(puppet_cache_stats(), (1, 1), "second draft frame must hit cached PuppetSolver");
+        }
+
+        // After leaving InteractiveDraftGuard, PuppetResultCache resumes normal miss -> hit behavior.
+        let _ = render_at_frame(&doc, doc.bounds(), 4);
+        assert_eq!(puppet_result_cache_stats(), (0, 1));
+        let _ = render_at_frame(&doc, doc.bounds(), 4);
+        assert_eq!(puppet_result_cache_stats(), (1, 1));
 
         purge_puppet_cache();
     }

@@ -124,6 +124,8 @@ pub(crate) struct Redraw {
     collected_bytes: u64,
     /// Bytes the kept composites may hold: what Memory Usage leaves beside the document.
     cap: u64,
+    /// Optional `PlaybackCache` key to populate once all RGBA8 blocks complete.
+    pb_cache_key: Option<super::playback_cache::PlaybackCacheKey>,
     /// Set when this worker first reaches the test [`HOLD`], and this worker's generation.
     #[cfg(test)]
     reached_hold: Arc<AtomicBool>,
@@ -139,6 +141,7 @@ impl Redraw {
         if self.text_gamma != gamma {
             self.collected = Vec::new();
             self.collected_bytes = 0;
+            self.pb_cache_key = None;
         }
     }
 
@@ -291,7 +294,29 @@ pub(crate) fn start(
     fallback: Option<crate::render_path::CpuReason>,
     gpu_attempt_ms: f64,
 ) {
-    let all = blocks(doc.bounds());
+    start_with_playback_key(app, ctx, gpu, doc, display, visible, region, fallback, gpu_attempt_ms, None);
+}
+
+/// [`start`], additionally recording an optional `PlaybackCache` key populated once all RGBA8
+/// blocks of a full-document redraw finish.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_playback_key(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    gpu: &GpuCanvas,
+    doc: Arc<Document>,
+    display: Option<Arc<CanvasDisplay>>,
+    visible: Rect,
+    region: Rect,
+    fallback: Option<crate::render_path::CpuReason>,
+    gpu_attempt_ms: f64,
+    mut pb_cache_key: Option<super::playback_cache::PlaybackCacheKey>,
+) {
+    let bounds = doc.bounds();
+    if region != bounds {
+        pb_cache_key = None;
+    }
+    let all = blocks(bounds);
     // What the texture stores, like `texture_key`: a Multichannel document's inks follow the Spot
     // dot gain, so blocks drawn with another gain aren't this state's.
     let display_key = display.as_deref().map_or(0, |d| d.texture_key) ^ super::display::ink_preview_key(&doc);
@@ -339,8 +364,13 @@ pub(crate) fn start(
             return;
         }
         keep = (vec![None; all.len()], 0, keep.2);
+        pb_cache_key = None;
     }
-    spawn(app, ctx, Spawn { doc, display, display_key, text_gamma: gamma, format, visible, blocks: all, pending, since, fallback, gpu_attempt_ms, keep });
+    spawn(
+        app,
+        ctx,
+        Spawn { doc, display, display_key, text_gamma: gamma, format, visible, blocks: all, pending, since, fallback, gpu_attempt_ms, keep, pb_cache_key },
+    );
 }
 
 /// After an edit drew its own damage: continue document `doc.id`'s redraw, if one is running, on
@@ -379,7 +409,13 @@ pub(crate) fn poll(app: &mut PhotocraftApp, gpu: &GpuCanvas, doc: DocId) {
         return;
     }
     if r.collected.len() == r.blocks.len() && r.collected.iter().all(Option::is_some) {
-        let texels = std::mem::take(&mut r.collected).into_iter().flatten().collect();
+        let texels: Vec<Vec<u8>> = std::mem::take(&mut r.collected).into_iter().flatten().collect();
+        if r.format == eframe::wgpu::TextureFormat::Rgba8Unorm
+            && let Some(pb_key) = r.pb_cache_key
+            && let Some((stitched, opaque)) = stitch_rgba8_blocks([r.doc.size.width, r.doc.size.height], &r.blocks, &texels)
+        {
+            app.playback_cache.insert(pb_key, stitched, opaque);
+        }
         let k = Kept {
             doc: Arc::downgrade(&r.doc),
             id: r.doc.id,
@@ -400,6 +436,47 @@ pub(crate) fn poll(app: &mut PhotocraftApp, gpu: &GpuCanvas, doc: DocId) {
     crate::notices::slow_cpu_refresh(app, doc.0, ms, r.fallback.as_ref());
 }
 
+/// Stitches finished premultiplied RGBA8 block slices into one contiguous row-major `w * h * 4`
+/// buffer and reports whether every pixel is opaque (`alpha == 255`).
+fn stitch_rgba8_blocks(size: [u32; 2], blocks: &[Rect], slices: &[Vec<u8>]) -> Option<(Vec<u8>, bool)> {
+    let w = usize::try_from(size[0]).ok()?;
+    let h = usize::try_from(size[1]).ok()?;
+    if w == 0 || h == 0 || blocks.len() != slices.len() {
+        return None;
+    }
+    let total_px = w.checked_mul(h)?;
+    let row_stride = w.checked_mul(4)?;
+    let total_bytes = total_px.checked_mul(4)?;
+    let mut out = vec![0u8; total_bytes];
+    let mut opaque = true;
+    let mut covered_px = 0usize;
+    for (b, src) in blocks.iter().zip(slices) {
+        if b.is_empty() || b.x0 < 0 || b.y0 < 0 {
+            return None;
+        }
+        let bx0 = b.x0 as usize;
+        let by0 = b.y0 as usize;
+        let bw = b.width() as usize;
+        let bh = b.height() as usize;
+        if bx0.checked_add(bw)? > w || by0.checked_add(bh)? > h {
+            return None;
+        }
+        let b_row_bytes = bw.checked_mul(4)?;
+        if src.len() != bh.checked_mul(b_row_bytes)? {
+            return None;
+        }
+        opaque &= src.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+        for row in 0..bh {
+            let src_off = row * b_row_bytes;
+            let dst_off = (by0 + row) * row_stride + bx0 * 4;
+            out.get_mut(dst_off..dst_off + b_row_bytes)?
+                .copy_from_slice(src.get(src_off..src_off + b_row_bytes)?);
+        }
+        covered_px = covered_px.checked_add(bw.checked_mul(bh)?)?;
+    }
+    (covered_px == total_px).then_some((out, opaque))
+}
+
 /// Keep uploaded block `p` for [`Kept`], unless the composite would pass the cap.
 fn collect(r: &mut Redraw, p: Piece) {
     let len = p.texels.len() as u64;
@@ -409,6 +486,7 @@ fn collect(r: &mut Redraw, p: Piece) {
     if bytes > r.cap {
         r.collected = Vec::new();
         r.collected_bytes = 0;
+        r.pb_cache_key = None;
         return;
     }
     *slot = Some(p.texels);
@@ -471,6 +549,7 @@ struct Spawn {
     gpu_attempt_ms: f64,
     /// Blocks collected for [`Kept`], their bytes, and the cap.
     keep: (Vec<Option<Vec<u8>>>, u64, u64),
+    pb_cache_key: Option<super::playback_cache::PlaybackCacheKey>,
 }
 
 fn spawn(app: &mut PhotocraftApp, ctx: &egui::Context, s: Spawn) {
@@ -487,6 +566,7 @@ fn spawn(app: &mut PhotocraftApp, ctx: &egui::Context, s: Spawn) {
         fallback,
         gpu_attempt_ms,
         keep: (collected, collected_bytes, cap),
+        pb_cache_key,
     } = s;
     let id = doc.id;
     let kept_doc = doc.clone();
@@ -535,6 +615,7 @@ fn spawn(app: &mut PhotocraftApp, ctx: &egui::Context, s: Spawn) {
             collected,
             collected_bytes,
             cap,
+            pb_cache_key,
             #[cfg(test)]
             reached_hold,
             #[cfg(test)]
@@ -591,3 +672,68 @@ fn draw(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod playback_stitch_tests {
+    use super::{blocks, stitch_rgba8_blocks};
+    use photocraft_doc::DocId;
+    use photocraft_geom::Rect;
+
+    fn slice_from_contiguous(src: &[u8], w: usize, rects: &[Rect]) -> Vec<Vec<u8>> {
+        rects
+            .iter()
+            .map(|b| {
+                let bw = b.width() as usize;
+                let bh = b.height() as usize;
+                let bx0 = b.x0 as usize;
+                let by0 = b.y0 as usize;
+                let mut buf = Vec::with_capacity(bw * bh * 4);
+                for row in 0..bh {
+                    let off = ((by0 + row) * w + bx0) * 4;
+                    buf.extend_from_slice(&src[off..off + bw * 4]);
+                }
+                buf
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stitch_blocks_into_playback_cache_matches_contiguous_rgba8() {
+        let (w, h) = (1040u32, 1030u32);
+        let rects = blocks(Rect::new(0, 0, w as i32, h as i32));
+        assert_eq!(rects.len(), 4, "1040x1030 should split into 2x2 non-aligned blocks");
+
+        // 1. Fully opaque multi-block image stitches bit-for-bit and reports opaque = true.
+        let mut expected_opaque = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..(h as usize) {
+            for x in 0..(w as usize) {
+                let off = (y * (w as usize) + x) * 4;
+                expected_opaque[off] = (x % 251) as u8;
+                expected_opaque[off + 1] = (y % 241) as u8;
+                expected_opaque[off + 2] = ((x ^ y) & 0xFF) as u8;
+                expected_opaque[off + 3] = 255;
+            }
+        }
+        let opaque_slices = slice_from_contiguous(&expected_opaque, w as usize, &rects);
+        let (stitched_opaque, is_opaque) = stitch_rgba8_blocks([w, h], &rects, &opaque_slices).expect("stitch opaque");
+        assert!(is_opaque, "all alpha=255 blocks must report opaque=true");
+        assert_eq!(stitched_opaque, expected_opaque, "stitched RGBA8 buffer must match contiguous row-major layout");
+
+        // 2. Semi-transparent pixel in bottom-right corner block flips opaque = false and inserts cleanly into PlaybackCache.
+        let mut expected_alpha = expected_opaque;
+        let corner_off = (((h - 1) as usize) * (w as usize) + ((w - 1) as usize)) * 4;
+        expected_alpha[corner_off] = 64;
+        expected_alpha[corner_off + 3] = 128;
+        let alpha_slices = slice_from_contiguous(&expected_alpha, w as usize, &rects);
+        let (stitched_alpha, is_alpha_opaque) = stitch_rgba8_blocks([w, h], &rects, &alpha_slices).expect("stitch alpha");
+        assert!(!is_alpha_opaque, "semi-transparent block pixel must report opaque=false");
+        assert_eq!(stitched_alpha, expected_alpha);
+
+        let mut cache = super::super::playback_cache::PlaybackCache::default();
+        let key = (DocId(7), 1234, 5678, w, h);
+        cache.insert(key, stitched_alpha, is_alpha_opaque);
+        let (cached_bytes, cached_opaque) = cache.get(key).expect("playback cache hit");
+        assert!(!cached_opaque);
+        assert_eq!(cached_bytes, expected_alpha.as_slice());
+    }
+}

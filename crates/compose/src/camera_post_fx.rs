@@ -38,7 +38,7 @@ fn tri_noise(h: u64) -> f32 {
 }
 
 #[inline]
-fn sample_bilinear_clamped(src: &[[f32; 4]], w: usize, h: usize, sx: f32, sy: f32) -> [f32; 4] {
+fn sample_bilinear_channel_alpha(src: &[[f32; 4]], w: usize, h: usize, sx: f32, sy: f32, ch: usize) -> (f32, f32) {
     let max_x = w.saturating_sub(1) as f32;
     let max_y = h.saturating_sub(1) as f32;
     let cx = if sx.is_finite() { sx.clamp(0.0, max_x) } else { 0.0 };
@@ -66,13 +66,14 @@ fn sample_bilinear_clamped(src: &[[f32; 4]], w: usize, h: usize, sx: f32, sy: f3
     let a11 = clamp01(p11[3]);
     let a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
     if a <= 1e-6 {
-        return [0.0; 4];
+        return (0.0, 0.0);
     }
-    let inv_a = 1.0 / a;
-    let r = (clamp01(p00[0]) * a00 * w00 + clamp01(p10[0]) * a10 * w10 + clamp01(p01[0]) * a01 * w01 + clamp01(p11[0]) * a11 * w11) * inv_a;
-    let g = (clamp01(p00[1]) * a00 * w00 + clamp01(p10[1]) * a10 * w10 + clamp01(p01[1]) * a01 * w01 + clamp01(p11[1]) * a11 * w11) * inv_a;
-    let b = (clamp01(p00[2]) * a00 * w00 + clamp01(p10[2]) * a10 * w10 + clamp01(p01[2]) * a01 * w01 + clamp01(p11[2]) * a11 * w11) * inv_a;
-    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a.clamp(0.0, 1.0)]
+    let val = (clamp01(p00[ch]) * a00 * w00
+        + clamp01(p10[ch]) * a10 * w10
+        + clamp01(p01[ch]) * a01 * w01
+        + clamp01(p11[ch]) * a11 * w11)
+        / a;
+    (val.clamp(0.0, 1.0), a.clamp(0.0, 1.0))
 }
 
 fn apply_chromatic_aberration(px: &mut [[f32; 4]], w: usize, h: usize, ca: &CameraChromaticAberration, res_scale: f32) {
@@ -84,7 +85,8 @@ fn apply_chromatic_aberration(px: &mut [[f32; 4]], w: usize, h: usize, ca: &Came
     if shift <= 1e-4 {
         return;
     }
-    let src = px.to_vec();
+    let mut src = photocraft_raster::scratch::take(px.len(), [0.0f32; 4]);
+    src.copy_from_slice(px);
     let radial = ca.radial;
     let inv_w = 1.0 / w as f32;
     let inv_h = 1.0 / h as f32;
@@ -100,13 +102,13 @@ fn apply_chromatic_aberration(px: &mut [[f32; 4]], w: usize, h: usize, ca: &Came
             }
             let nx = ((x as f32 + 0.5) * inv_w) * 2.0 - 1.0;
             let (ox, oy) = if radial { (nx * shift, ny * shift) } else { (shift, 0.0) };
-            let r_s = sample_bilinear_clamped(&src, w, h, x as f32 + ox, y as f32 + oy);
-            let b_s = sample_bilinear_clamped(&src, w, h, x as f32 - ox, y as f32 - oy);
+            let (r_v, r_a) = sample_bilinear_channel_alpha(&src, w, h, x as f32 + ox, y as f32 + oy, 0);
+            let (b_v, b_a) = sample_bilinear_channel_alpha(&src, w, h, x as f32 - ox, y as f32 - oy, 2);
             let c0 = clamp01(center[0]);
             let c1 = clamp01(center[1]);
             let c2 = clamp01(center[2]);
-            let r = (c0 + (r_s[0] - c0) * r_s[3]).clamp(0.0, 1.0);
-            let b = (c2 + (b_s[2] - c2) * b_s[3]).clamp(0.0, 1.0);
+            let r = (c0 + (r_v - c0) * r_a).clamp(0.0, 1.0);
+            let b = (c2 + (b_v - c2) * b_a).clamp(0.0, 1.0);
             *dst = [r, c1, b, ca_a];
         }
     };
@@ -122,6 +124,7 @@ fn apply_chromatic_aberration(px: &mut [[f32; 4]], w: usize, h: usize, ca: &Came
             process_row(y, row);
         }
     }
+    photocraft_raster::scratch::give(src);
 }
 
 #[inline]
@@ -146,88 +149,148 @@ fn bright_pass_pixel(p: [f32; 4], threshold: f32, knee: f32, tint: [f32; 3]) -> 
     [pr * scale * tint[0], pg * scale * tint[1], pb * scale * tint[2]]
 }
 
-fn gaussian_kernel_1d(radius: f32) -> (usize, Vec<f32>) {
+fn gaussian_half_kernel_1d(radius: f32) -> Vec<f32> {
     let r = (radius.ceil() as usize).clamp(1, 64);
     let sigma = (radius / 2.5).max(0.35);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let mut k = Vec::with_capacity(r * 2 + 1);
-    let mut sum = 0.0f32;
-    for i in 0..=(r * 2) {
-        let d = i as f32 - r as f32;
-        let w = (-d * d * inv_2s2).exp();
-        k.push(w);
-        sum += w;
+    let mut weights = Vec::with_capacity(r + 1);
+    weights.push(1.0f32);
+    let mut sum = 1.0f32;
+    for d in 1..=r {
+        let df = d as f32;
+        let w = (-df * df * inv_2s2).exp();
+        weights.push(w);
+        sum += 2.0 * w;
     }
-    if sum > 0.0 {
-        let inv = 1.0 / sum;
-        for w in &mut k {
-            *w *= inv;
+    let inv = 1.0 / sum.max(1e-6);
+    for w in &mut weights {
+        *w *= inv;
+    }
+    weights
+}
+
+fn blur_rgb_horiz_row(src_row: &[[f32; 3]], dst_row: &mut [[f32; 3]], weights: &[f32]) {
+    let w = src_row.len();
+    if w == 0 {
+        return;
+    }
+    let max_x = w - 1;
+    let w0 = weights.first().copied().unwrap_or(1.0);
+    for (x, dst) in dst_row.iter_mut().enumerate() {
+        let c = src_row.get(x).copied().unwrap_or([0.0; 3]);
+        let mut acc = [c[0] * w0, c[1] * w0, c[2] * w0];
+        for (d, &wt) in weights.iter().enumerate().skip(1) {
+            let lx = x.saturating_sub(d);
+            let rx = x.saturating_add(d).min(max_x);
+            let lp = src_row.get(lx).copied().unwrap_or([0.0; 3]);
+            let rp = src_row.get(rx).copied().unwrap_or([0.0; 3]);
+            acc[0] += (lp[0] + rp[0]) * wt;
+            acc[1] += (lp[1] + rp[1]) * wt;
+            acc[2] += (lp[2] + rp[2]) * wt;
+        }
+        *dst = acc;
+    }
+}
+
+fn blur_rgb_vert_row(src: &[[f32; 3]], w: usize, h: usize, y: usize, dst_row: &mut [[f32; 3]], weights: &[f32]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let max_y = h - 1;
+    let w0 = weights.first().copied().unwrap_or(1.0);
+    if let Some(center) = src.get(y * w..(y + 1) * w) {
+        for (dst, &c) in dst_row.iter_mut().zip(center) {
+            *dst = [c[0] * w0, c[1] * w0, c[2] * w0];
         }
     }
-    (r, k)
+    for (d, &wt) in weights.iter().enumerate().skip(1) {
+        let uy = y.saturating_sub(d);
+        let dy = y.saturating_add(d).min(max_y);
+        let (Some(up), Some(dn)) = (src.get(uy * w..(uy + 1) * w), src.get(dy * w..(dy + 1) * w)) else {
+            continue;
+        };
+        for ((dst, &u), &b) in dst_row.iter_mut().zip(up).zip(dn) {
+            dst[0] += (u[0] + b[0]) * wt;
+            dst[1] += (u[1] + b[1]) * wt;
+            dst[2] += (u[2] + b[2]) * wt;
+        }
+    }
 }
 
 fn blur_rgb_separable(src: &[[f32; 3]], w: usize, h: usize, radius: f32) -> Vec<[f32; 3]> {
-    let (r, kernel) = gaussian_kernel_1d(radius);
+    let weights = gaussian_half_kernel_1d(radius);
     let mut tmp = vec![[0.0f32; 3]; w * h];
-    let max_x = w.saturating_sub(1);
-    let max_y = h.saturating_sub(1);
-
-    let h_pass = |y: usize, row: &mut [[f32; 3]]| {
-        let row_off = y * w;
-        for (x, dst) in row.iter_mut().enumerate() {
-            let mut acc = [0.0f32; 3];
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sx = (x + ki).saturating_sub(r).min(max_x);
-                let s = src.get(row_off + sx).copied().unwrap_or([0.0; 3]);
-                acc[0] += s[0] * kw;
-                acc[1] += s[1] * kw;
-                acc[2] += s[2] * kw;
-            }
-            *dst = acc;
-        }
-    };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| h_pass(y, row));
+        tmp.par_chunks_mut(w)
+            .zip(src.par_chunks(w))
+            .for_each(|(dst_row, src_row)| blur_rgb_horiz_row(src_row, dst_row, &weights));
     }
     #[cfg(target_arch = "wasm32")]
     {
-        for (y, row) in tmp.chunks_mut(w).enumerate() {
-            h_pass(y, row);
+        for (dst_row, src_row) in tmp.chunks_mut(w).zip(src.chunks(w)) {
+            blur_rgb_horiz_row(src_row, dst_row, &weights);
         }
     }
 
     let mut out = vec![[0.0f32; 3]; w * h];
-    let v_pass = |y: usize, row: &mut [[f32; 3]]| {
-        for (x, dst) in row.iter_mut().enumerate() {
-            let mut acc = [0.0f32; 3];
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sy = (y + ki).saturating_sub(r).min(max_y);
-                let s = tmp.get(sy * w + x).copied().unwrap_or([0.0; 3]);
-                acc[0] += s[0] * kw;
-                acc[1] += s[1] * kw;
-                acc[2] += s[2] * kw;
-            }
-            *dst = acc;
-        }
-    };
-
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| v_pass(y, row));
+        out.par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| blur_rgb_vert_row(&tmp, w, h, y, row, &weights));
     }
     #[cfg(target_arch = "wasm32")]
     {
         for (y, row) in out.chunks_mut(w).enumerate() {
-            v_pass(y, row);
+            blur_rgb_vert_row(&tmp, w, h, y, row, &weights);
         }
     }
 
     out
+}
+
+fn downsample_rgb_2x(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<[f32; 3]> {
+    let mut dst = vec![[0.0f32; 3]; dw * dh];
+    let ds_row = |qy: usize, row: &mut [[f32; 3]]| {
+        let sy0 = qy * sh / dh;
+        let sy1 = ((qy + 1) * sh / dh).max(sy0 + 1).min(sh);
+        for (qx, out_px) in row.iter_mut().enumerate() {
+            let sx0 = qx * sw / dw;
+            let sx1 = ((qx + 1) * sw / dw).max(sx0 + 1).min(sw);
+            let mut acc = [0.0f32; 3];
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row_off = sy * sw;
+                for sx in sx0..sx1 {
+                    let s = src.get(row_off + sx).copied().unwrap_or([0.0; 3]);
+                    acc[0] += s[0];
+                    acc[1] += s[1];
+                    acc[2] += s[2];
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let inv = 1.0 / count as f32;
+                *out_px = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(dw).enumerate().for_each(|(qy, row)| ds_row(qy, row));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (qy, row) in dst.chunks_mut(dw).enumerate() {
+            ds_row(qy, row);
+        }
+    }
+    dst
 }
 
 #[inline]
@@ -323,17 +386,28 @@ fn apply_bloom(px: &mut [[f32; 4]], w: usize, h: usize, bloom: &CameraBloom, res
         }
     }
 
-    let blur_r = (radius_px * res_scale * (bw as f32 / w as f32)).clamp(0.5, 64.0);
-    let blurred = blur_rgb_separable(&bright, bw, bh, blur_r);
+    if !bright.iter().any(|b| b[0] > 1e-6 || b[1] > 1e-6 || b[2] > 1e-6) {
+        return;
+    }
 
-    let sx_scale = bw as f32 / w as f32;
-    let sy_scale = bh as f32 / h as f32;
+    let blur_r = (radius_px * res_scale * (bw as f32 / w as f32)).clamp(0.5, 64.0);
+    let (blurred, gw, gh) = if blur_r > 12.0 && bw >= 128 && bh >= 128 {
+        let qw = (bw / 2).max(1);
+        let qh = (bh / 2).max(1);
+        let q = downsample_rgb_2x(&bright, bw, bh, qw, qh);
+        (blur_rgb_separable(&q, qw, qh, blur_r * 0.5), qw, qh)
+    } else {
+        (blur_rgb_separable(&bright, bw, bh, blur_r), bw, bh)
+    };
+
+    let sx_scale = gw as f32 / w as f32;
+    let sy_scale = gh as f32 / h as f32;
 
     let composite_row = |y: usize, row: &mut [[f32; 4]]| {
         let by_f = (y as f32 + 0.5) * sy_scale - 0.5;
         for (x, p) in row.iter_mut().enumerate() {
             let bx_f = (x as f32 + 0.5) * sx_scale - 0.5;
-            let glow = sample_bilinear_rgb(&blurred, bw, bh, bx_f, by_f);
+            let glow = sample_bilinear_rgb(&blurred, gw, gh, bx_f, by_f);
             let g = [glow[0] * intensity, glow[1] * intensity, glow[2] * intensity];
             if g[0] <= 1e-6 && g[1] <= 1e-6 && g[2] <= 1e-6 {
                 continue;
@@ -680,5 +754,57 @@ mod tests {
         // HUD pixel inside the top bar (x=5, y=3) stays pure green, untouched by vignette or letterbox!
         let hud_px = rendered.get(5, 3);
         assert!(hud_px[0] < 0.01 && hud_px[1] > 0.99 && hud_px[2] < 0.01 && hud_px[3] > 0.99, "HUD must stay crisp over Post-FX/Letterbox, got {hud_px:?}");
+    }
+
+    #[test]
+    fn bloom_empty_bright_pass_noops_and_large_radius_quarter_res_glows_cleanly() {
+        // 1. Empty bright-pass (dark 0.1 buffer with high 0.95 threshold) is a bit-exact no-op.
+        let mut dark = Buffer::filled(Rect::from_xywh(0, 0, 64, 64), [0.1, 0.1, 0.1, 1.0]);
+        let before = dark.px.clone();
+        let high_thresh = CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.95,
+                soft_knee: 0.1,
+                intensity: 2.0,
+                radius_px: 32.0,
+                tint_rgb: [1.0, 0.95, 0.9],
+            },
+            ..CameraPostFx::default()
+        };
+        apply_camera_post_fx(&mut dark, &high_thresh, 0, 64);
+        assert_eq!(dark.px, before, "empty bright-pass bloom must be a bit-exact no-op");
+
+        // 2. Large-radius bloom (radius_px = 48.0 on 256x256 -> quarter-res fast path) radiates a smooth symmetric halo.
+        let mut big = Buffer::filled(Rect::from_xywh(0, 0, 256, 256), [0.05, 0.05, 0.05, 1.0]);
+        for y in 120..136 {
+            for x in 120..136 {
+                big.px[y * 256 + x] = [1.0, 1.0, 1.0, 1.0];
+            }
+        }
+        let large_bloom = CameraPostFx {
+            enabled: true,
+            bloom: CameraBloom {
+                enabled: true,
+                threshold: 0.7,
+                soft_knee: 0.25,
+                intensity: 1.5,
+                radius_px: 48.0,
+                tint_rgb: [1.0, 0.92, 0.8],
+            },
+            ..CameraPostFx::default()
+        };
+        apply_camera_post_fx(&mut big, &large_bloom, 0, 256);
+        for p in &big.px {
+            assert!(p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)), "quarter-res bloom produced invalid pixel: {p:?}");
+        }
+        let left = big.get(104, 128);
+        let right = big.get(151, 128);
+        let top = big.get(128, 104);
+        let bottom = big.get(128, 151);
+        assert!(left[0] > 0.08 && left[0] > left[2], "expected warm halo on left, got {left:?}");
+        assert!((left[0] - right[0]).abs() < 0.02, "expected horizontal symmetry: {left:?} vs {right:?}");
+        assert!((top[0] - bottom[0]).abs() < 0.02, "expected vertical symmetry: {top:?} vs {bottom:?}");
     }
 }

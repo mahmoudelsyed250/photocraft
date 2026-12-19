@@ -365,7 +365,7 @@ fn split_scene_and_hud(doc: &Document) -> (Document, Document) {
     (scene, hud)
 }
 
-fn composite_straight_over_slice(dst: &mut [[f32; 4]], over: &[[f32; 4]]) {
+pub(crate) fn composite_straight_over_slice(dst: &mut [[f32; 4]], over: &[[f32; 4]]) {
     for (d, s) in dst.iter_mut().zip(over.iter()) {
         let sa = clamp_px(s[3]);
         if sa <= 1e-6 {
@@ -440,6 +440,19 @@ fn render_scene_through_poses(scene_doc: &Document, poses: &[CameraPose], frame:
     }
     let crop_pixels = u64::from(crop_rect.width()).saturating_mul(u64::from(crop_rect.height()));
     if crop_pixels <= CROP_RENDER_MAX_PIXELS {
+        if quality == CameraResampleQuality::Bilinear {
+            let min_ratio = (f64::from(crop_rect.width()) / f64::from(out_w.max(1)))
+                .min(f64::from(crop_rect.height()) / f64::from(out_h.max(1)));
+            if min_ratio >= 2.0 {
+                let reduce = (min_ratio / 1.5).max(1.0);
+                let src_w = ((f64::from(scene_doc.size.width) / reduce).ceil() as u32).clamp(1, scene_doc.size.width.max(1));
+                let src_h = ((f64::from(scene_doc.size.height) / reduce).ceil() as u32).clamp(1, scene_doc.size.height.max(1));
+                if u64::from(src_w).saturating_mul(u64::from(src_h)).saturating_mul(2) <= crop_pixels {
+                    let src = crate::render_reduced_at_frame(scene_doc, src_w, src_h, frame);
+                    return resample_poses(&src, scene_doc.size, poses, out_w, out_h, false, quality);
+                }
+            }
+        }
         let src = crate::render_at_frame(scene_doc, crop_rect, frame);
         resample_poses(&src, scene_doc.size, poses, out_w, out_h, true, quality)
     } else {
@@ -454,7 +467,14 @@ fn render_hud_screen_space(hud_doc: &Document, frame: usize, out_w: u32, out_h: 
     if out_w == hud_doc.size.width && out_h == hud_doc.size.height && hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
         return crate::render_at_frame(hud_doc, hud_doc.bounds(), frame);
     }
-    let hud_src = if hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
+    let hud_src = if quality == CameraResampleQuality::Bilinear
+        && hud_doc.size.width >= out_w.saturating_mul(2)
+        && hud_doc.size.height >= out_h.saturating_mul(2)
+    {
+        let sw = out_w.saturating_mul(2).clamp(1, hud_doc.size.width.max(1));
+        let sh = out_h.saturating_mul(2).clamp(1, hud_doc.size.height.max(1));
+        crate::render_reduced_at_frame(hud_doc, sw, sh, frame)
+    } else if hud_doc.size.area() <= CROP_RENDER_MAX_PIXELS {
         crate::render_at_frame(hud_doc, hud_doc.bounds(), frame)
     } else {
         let sw = out_w.clamp(1, hud_doc.size.width.max(1));
@@ -630,6 +650,47 @@ mod tests {
             for c in 0..4 {
                 assert!(a[c].is_finite() && (0.0..=1.0).contains(&a[c]), "bicubic channel out of range: {a:?}");
                 assert!((a[c] - b[c]).abs() < 1e-4, "bicubic crop-first diverged: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_small_preview_downscales_cleanly_while_bicubic_stays_exact() {
+        let mut doc = Document::new("preview-downscale", Size::new(256, 256), ColorMode::Rgb, SampleType::U8);
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::from_xywh(128, 96, 64, 64), &[0.9, 0.2, 0.1, 1.0]);
+        doc.layers.push(Layer::new("Art", LayerContent::Raster(surf)));
+
+        let mut cam = CameraTrack::default();
+        // Pan +32 px right in doc space -> box [128..192, 96..160] moves to doc [96..160, 96..160] -> 64x64 out [24..40, 24..40].
+        cam.set_key(CameraKey { frame: 0, x: 32.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..Default::default() });
+
+        let bilinear = render_camera_frame_with_quality(&doc, &cam, 0, 24.0, 64, 64, CameraResampleQuality::Bilinear);
+        let bicubic = render_camera_frame_with_quality(&doc, &cam, 0, 24.0, 64, 64, CameraResampleQuality::Bicubic);
+        let full_src = crate::render(&doc, doc.bounds());
+        let bicubic_ref = apply_camera_to_buffer_with_quality(
+            &full_src,
+            doc.size,
+            cam.eval_final_at(0, 24.0),
+            64,
+            64,
+            CameraResampleQuality::Bicubic,
+        );
+
+        for p in &bilinear.px {
+            assert!(p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)), "bilinear pixel out of range: {p:?}");
+        }
+        let shifted = bilinear.get(32, 32);
+        assert!(
+            shifted[0] > 0.85 && shifted[1] < 0.25 && shifted[3] > 0.95,
+            "expected shifted red square at (32, 32) in 64x64 bilinear preview, got {shifted:?}"
+        );
+        assert!(bilinear.get(50, 32)[3] < 0.05, "unshifted location should be empty in bilinear preview");
+
+        for (a, b) in bicubic.px.iter().zip(bicubic_ref.px.iter()) {
+            for c in 0..4 {
+                assert!(a[c].is_finite() && (0.0..=1.0).contains(&a[c]), "bicubic pixel out of range: {a:?}");
+                assert!((a[c] - b[c]).abs() < 1e-4, "bicubic must stay on exact crop-first: {a:?} vs {b:?}");
             }
         }
     }
