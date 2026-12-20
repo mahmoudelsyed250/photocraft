@@ -239,6 +239,7 @@ struct CanvasPaintInput<'a> {
     render_zoom: f32,
     target_xf: ViewXform,
     pixel_grid: bool,
+    skip_base_refresh: bool,
 }
 
 struct SelectionPaintInput<'a> {
@@ -360,6 +361,58 @@ fn paint_selection_outline(app: &mut PhotocraftApp, input: SelectionPaintInput<'
     ants
 }
 
+/// Paints the already-resident base canvas texture during Look Through Camera playback or drags
+/// without triggering base-canvas recompositing. Returns whether it painted on the GPU.
+fn paint_cached_base_for_camera_view(
+    app: &mut PhotocraftApp,
+    view: &View,
+    xf: &ViewXform,
+    input: &CanvasPaintInput<'_>,
+    gpu_ok: bool,
+    pattern: &[[i32; 2]],
+    drop_shadow: bool,
+) -> bool {
+    if app.gpu.as_ref().is_some_and(|g| gpu_ok && g.has(input.doc.id.0, input.size)) {
+        app.perf.gpu = true;
+        let params = crate::gpu_canvas::ViewParams {
+            doc: input.doc.id.0,
+            doc_size: [input.doc.size.width, input.doc.size.height],
+            zoom: view.zoom / input.ppp,
+            center: xf.center,
+            rotation: if view.rotation.is_finite() { view.rotation.to_radians() } else { 0.0 },
+            shadow: {
+                let t = crate::theme::Tokens::get(input.ctx);
+                !t.bevel && !t.pro && drop_shadow
+            },
+            pixel_grid: input.pixel_grid,
+            view_key: egui::Id::unique(("pc-canvas", input.ctx.viewport_id(), input.idx)).value(),
+            display: sync_display_lut(app, input.doc, input.doc.id.0, input.output),
+            output: input.output.unwrap_or(0),
+            hdr: hdr_preview(app, input.doc),
+            offset: [0.0, 0.0],
+        };
+        paint_gpu_view(input.painter, input.rect, params, pattern);
+        return true;
+    }
+    if let Some((tex_id, opaque)) = app
+        .canvases
+        .get(&cache_key(input.doc.id, input.output))
+        .and_then(|c| c.texture.as_ref().map(|t| (t.id(), c.texture_opaque)))
+    {
+        let area = input.doc.bounds();
+        if !crate::theme::Tokens::get(input.ctx).bevel && drop_shadow {
+            let shadow_rect = xf.doc_rect(area);
+            input
+                .painter
+                .add(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(150) }.as_shape(shadow_rect, 0));
+        }
+        let rotated = view.rotation.abs() > 0.05;
+        let checkerboard = app.session.prefs().transparency_and_gamut.square().map(|square| (checker(app, input.ctx), square));
+        paint_cpu_document(input.painter, xf, area, rotated, checkerboard, Some(tex_id), !app.ui.view.pattern_preview && opaque);
+    }
+    false
+}
+
 /// Paints the document, and returns whether the pixels past the canvas show, the Layer Edges slot,
 /// the canvas edge on screen, and the selection's ants still to be painted ([`paint_selection_outline`]).
 fn paint_canvas(
@@ -418,7 +471,9 @@ fn paint_canvas(
             crate::render_path::view_cpu(app, doc.id.0);
         }
     }
-    if app.gpu.is_some()
+    if input.skip_base_refresh {
+        on_gpu = paint_cached_base_for_camera_view(app, view, &xf, input, gpu_ok, &pattern, drop_shadow);
+    } else if app.gpu.is_some()
         && gpu_ok
         && let Some((k, key, preview_size)) = ensure_adjust_proxy(app, idx, render_zoom)
             .or_else(|| ensure_filter_preview(app, idx, ctx))
@@ -2572,6 +2627,9 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let crop_camera = primary && crate::crop_mode::moves_image(app);
     let paint_after_input =
         camera_aperture.is_none() && (crop_camera || (primary && app.ui.dialogs.is_empty() && strokes_live(app.ui.tool)));
+    let skip_base_refresh = camera_aperture
+        .as_ref()
+        .is_some_and(|st_cam| crate::canvas::camera_overlay::camera_view_skips_base_canvas_refresh(app, &doc, st_cam));
     let paint_input = CanvasPaintInput {
         ctx: &ctx,
         rect,
@@ -2588,6 +2646,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         render_zoom,
         target_xf,
         pixel_grid,
+        skip_base_refresh,
     };
     let painted = if paint_after_input { None } else { Some(paint_canvas(app, ui, &display_view, xf, &paint_input)) };
     let img_rect = xf.doc_rect(doc.bounds());

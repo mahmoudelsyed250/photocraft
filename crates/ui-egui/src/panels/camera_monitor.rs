@@ -506,11 +506,12 @@ fn paint_monitor_transport(
     ui: &mut egui::Ui,
     t: &Tokens,
     snap: &MonitorSnapshot,
+    preview_src: Option<camera_overlay::CameraPreviewSource>,
     out: &mut CameraMonitorCollect,
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if crate::icons::button(ui, "chevron-left", 20.0, false, tl!("Monitor previous frame")).clicked() {
                 out.prev_frame = true;
             }
@@ -539,6 +540,14 @@ fn paint_monitor_transport(
                         .monospace()
                         .color(t.text_dim),
                 );
+            }
+            if let Some(src) = preview_src {
+                let (label, color) = match src {
+                    camera_overlay::CameraPreviewSource::GpuCached => ("GPU CACHE", t.accent_text),
+                    camera_overlay::CameraPreviewSource::GpuLive => ("GPU", t.accent_text),
+                    camera_overlay::CameraPreviewSource::Cpu => ("CPU", t.warning),
+                };
+                ui.label(RichText::new(label).size(9.5).monospace().color(color));
             }
         });
     });
@@ -740,7 +749,7 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     handle_viewport_interactions(app, ui, &resp, &layout, &snap, &state, &mut collect);
 
     let (req_w, req_h) = compute_monitor_render_size(snap.out_spec, layout.display_rect, ppp, state.res_mode, snap.playing);
-    let tex_id = camera_overlay::ensure_camera_preview_texture(
+    let preview = camera_overlay::ensure_camera_preview_texture_with_source(
         app,
         &CameraPreviewRequest {
             ctx: &ctx,
@@ -753,6 +762,10 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             throttle_stroke: true,
         },
     );
+    let (tex_id, preview_src) = match preview {
+        Some((id, src)) => (Some(id), Some(src)),
+        None => (None, None),
+    };
 
     let painter = ui.painter_at(viewport_rect);
     painter.rect_filled(viewport_rect, CornerRadius::from(3.0), t.canvas);
@@ -773,7 +786,7 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     painter.rect_stroke(viewport_rect, CornerRadius::from(3.0), Stroke::new(1.0, frame_border), StrokeKind::Inside);
 
     ui.add_space(2.0);
-    paint_monitor_transport(ui, &t, &snap, &mut collect);
+    paint_monitor_transport(ui, &t, &snap, preview_src, &mut collect);
 
     apply_monitor_collect(app, &ctx, collect, snap.cam_id.0, layout.zoom_factor);
 }

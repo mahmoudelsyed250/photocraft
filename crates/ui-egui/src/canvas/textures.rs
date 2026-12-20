@@ -988,6 +988,7 @@ struct GpuPlaybackCacheReq<'a> {
     size: [u32; 2],
     present: bool,
     partial: bool,
+    anim_gpu_active: bool,
 }
 
 fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_>, linked_ready: bool) -> bool {
@@ -1003,7 +1004,7 @@ fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_
 }
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
-    if req.gpu.supports_anim_gpu(req.doc) && req.gpu.is_anim_gpu_ready() {
+    if req.anim_gpu_active {
         let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
         let (_, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
         return app.ui.timeline.playing && !linked_ready && req.present;
@@ -1195,7 +1196,11 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         return false;
     }
     let partial = present && damage.is_some();
-    maybe_start_anim_gpu(&gpu, ctx, &doc);
+    let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
+    if is_anim && !gpu.is_anim_gpu_ready() {
+        maybe_start_anim_gpu(&gpu, ctx, &doc);
+    }
+    let anim_gpu_active = is_anim && gpu.is_anim_gpu_ready() && gpu.supports_anim_gpu(&doc);
     if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
             app,
@@ -1211,6 +1216,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
                 size,
                 present,
                 partial,
+                anim_gpu_active,
             },
         )
     {
@@ -1285,7 +1291,7 @@ fn gpu_budget(app: &mut PhotocraftApp, gpu: &crate::gpu_canvas::GpuCanvas, idx: 
     gpu.set_focus(Some(visible));
     let allowance = budget_allowance(app);
     let changed = app.perf.gpu_budget_allowance != allowance;
-    if partial && !changed && gpu.memory_budget().is_some() {
+    if (partial || app.ui.timeline.playing) && !changed && gpu.memory_budget().is_some() {
         return;
     }
     let Some(st) = app.session.documents().get(idx) else { return };

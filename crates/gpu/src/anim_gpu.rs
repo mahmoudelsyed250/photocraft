@@ -156,7 +156,7 @@ struct RenderFrameCtx<'a> {
 /// Supported render-target and sampling formats probed from an adapter for [`AnimGpuRenderer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnimGpuFormats {
-    /// Accumulator format (`Rgba32Float`, `Rgba16Float`, or `Rgba8Unorm`).
+    /// Accumulator format (`Rgba16Float`, `Rgba32Float`, or `Rgba8Unorm`).
     pub acc: wgpu::TextureFormat,
     /// Single-channel effect/blur map format (`R16Float` or `R8Unorm`).
     pub map: wgpu::TextureFormat,
@@ -175,8 +175,8 @@ impl AnimGpuFormats {
         supports_r32f_lut: bool,
     ) -> Option<Self> {
         let acc = [
-            wgpu::TextureFormat::Rgba32Float,
             wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba32Float,
             wgpu::TextureFormat::Rgba8Unorm,
         ]
         .into_iter()
@@ -2518,11 +2518,12 @@ impl AnimGpuRenderer {
 
 // ---- Validation Helpers --------------------------------------------------------------------
 
-fn validate_document(
+fn validate_document_inner(
     doc: &Document,
     frame: usize,
     max_dim: u32,
     supports_r32f_lut: bool,
+    supports_rgba16f_sample: bool,
     require_active_anim: bool,
 ) -> Result<(), Unsupported> {
     if doc.mode != ColorMode::Rgb {
@@ -2538,7 +2539,17 @@ fn validate_document(
         return Err(Unsupported("anim-gpu: no active animation features".into()));
     }
     validate_layers(&doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)?;
-    validate_anim_fx_ref_layers(doc, frame, max_dim, supports_r32f_lut, true)
+    validate_anim_fx_ref_layers(doc, frame, max_dim, supports_r32f_lut, supports_rgba16f_sample)
+}
+
+fn validate_document(
+    doc: &Document,
+    frame: usize,
+    max_dim: u32,
+    supports_r32f_lut: bool,
+    require_active_anim: bool,
+) -> Result<(), Unsupported> {
+    validate_document_inner(doc, frame, max_dim, supports_r32f_lut, true, require_active_anim)
 }
 
 /// Collects unique non-self `matte_layer` / `occluder_layer` ids used by active Anim FX on visible
@@ -2618,7 +2629,7 @@ fn validate_document_with_formats(
     formats: AnimGpuFormats,
     require_active_anim: bool,
 ) -> Result<(), Unsupported> {
-    validate_document(doc, frame, max_dim, formats.supports_r32f_lut, require_active_anim)?;
+    validate_document_inner(doc, frame, max_dim, formats.supports_r32f_lut, formats.supports_rgba16f_sample, require_active_anim)?;
     if formats.acc == wgpu::TextureFormat::Rgba8Unorm && doc.depth == SampleType::F32 {
         return Err(Unsupported("anim-gpu: F32 document requires float accumulator".into()));
     }
@@ -2628,7 +2639,7 @@ fn validate_document_with_formats(
     if !formats.supports_rgba16f_sample && layers_have_high_bit_surface(&doc.layers, 0) {
         return Err(Unsupported("anim-gpu: U16/F32 layer surface requires Rgba16Float sampling".into()));
     }
-    validate_anim_fx_ref_layers(doc, frame, max_dim, formats.supports_r32f_lut, formats.supports_rgba16f_sample)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4138,5 +4149,34 @@ mod tests {
         u16_doc.depth = SampleType::U16;
         assert!(matches!(AnimGpuRenderer::supports_with_formats(&u16_doc, 4096, legacy), Err(Unsupported(_))));
         assert!(AnimGpuRenderer::supports_with_formats(&u16_doc, 4096, mid).is_ok());
+    }
+
+    #[test]
+    fn anim_gpu_formats_prefer_rgba16f_over_rgba32f_and_preserve_hdr() {
+        // When both Rgba32Float and Rgba16Float are available, prefer Rgba16Float (8 B/px vs 16 B/px).
+        let preferred = AnimGpuFormats::choose(
+            |f| matches!(f, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba8Unorm),
+            |f| matches!(f, wgpu::TextureFormat::R16Float | wgpu::TextureFormat::R8Unorm),
+            true,
+            true,
+        )
+        .expect("preferred formats must succeed");
+        assert_eq!(preferred.acc, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(preferred.map, wgpu::TextureFormat::R16Float);
+
+        // Fall back to Rgba32Float when Rgba16Float is unavailable.
+        let fallback_f32 = AnimGpuFormats::choose(
+            |f| matches!(f, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba8Unorm),
+            |f| matches!(f, wgpu::TextureFormat::R16Float | wgpu::TextureFormat::R8Unorm),
+            true,
+            true,
+        )
+        .expect("Rgba32Float fallback must succeed");
+        assert_eq!(fallback_f32.acc, wgpu::TextureFormat::Rgba32Float);
+
+        // HDR F32 documents remain accepted with the Rgba16Float accumulator.
+        let mut f32_doc = animated_rgb_doc();
+        f32_doc.depth = SampleType::F32;
+        assert!(AnimGpuRenderer::supports_with_formats(&f32_doc, 4096, preferred).is_ok());
     }
 }

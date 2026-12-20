@@ -89,6 +89,7 @@ pub struct CameraGpuRequest<'a> {
     pub value_check: bool,
     pub encode_srgb: bool,
     pub is_interactive_draft: bool,
+    pub is_playing: bool,
     pub scene_stamp: u64,
 }
 
@@ -120,6 +121,14 @@ struct CachedPlaneTex {
     tex: Tex,
     bytes: u64,
     last_used: u64,
+    is_static: bool,
+}
+
+fn select_plane_eviction_victim<K: Copy>(entries: impl Iterator<Item = (K, bool, u64)>, now_tick: u64) -> Option<K> {
+    entries
+        .filter(|&(_, _, last_used)| last_used < now_tick)
+        .min_by_key(|&(_, is_static, last_used)| (is_static, last_used))
+        .map(|(k, _, _)| k)
 }
 
 type ScratchEntry = (u32, u32, wgpu::TextureFormat, Tex);
@@ -426,12 +435,10 @@ impl CameraGpuRenderer {
     fn evict_cache_for(&mut self, incoming: u64) {
         let now_tick = self.tick;
         while self.cache_bytes.saturating_add(incoming) > self.cache_budget {
-            let victim = self
-                .plane_cache
-                .iter()
-                .filter(|(_, e)| e.last_used < now_tick)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(&k, _)| k);
+            let victim = select_plane_eviction_victim(
+                self.plane_cache.iter().map(|(&k, e)| (k, e.is_static, e.last_used)),
+                now_tick,
+            );
             let Some(k) = victim else {
                 break;
             };
@@ -447,7 +454,7 @@ impl CameraGpuRenderer {
         Some(entry.tex.clone())
     }
 
-    fn cache_insert(&mut self, key: PlaneTexCacheKey, tex: Tex, bytes: u64) {
+    fn cache_insert(&mut self, key: PlaneTexCacheKey, tex: Tex, bytes: u64, is_static: bool) {
         if bytes > self.cache_budget {
             return;
         }
@@ -457,7 +464,7 @@ impl CameraGpuRenderer {
         self.evict_cache_for(bytes);
         if self.cache_bytes.saturating_add(bytes) <= self.cache_budget {
             self.cache_bytes = self.cache_bytes.saturating_add(bytes);
-            self.plane_cache.insert(key, CachedPlaneTex { tex, bytes, last_used: self.tick });
+            self.plane_cache.insert(key, CachedPlaneTex { tex, bytes, last_used: self.tick, is_static });
         }
     }
 
@@ -522,6 +529,7 @@ impl CameraGpuRenderer {
         src_view: &wgpu::TextureView,
         size: [u32; 2],
         skip_cache: bool,
+        is_static: bool,
         cache_key: PlaneTexCacheKey,
         label: &str,
     ) -> (Tex, bool) {
@@ -542,7 +550,7 @@ impl CameraGpuRenderer {
         if !skip_cache {
             let bpp = if self.formats.acc == wgpu::TextureFormat::Rgba16Float { 8u64 } else { 4u64 };
             let bytes = u64::from(w) * u64::from(h) * bpp;
-            self.cache_insert(cache_key, dst.clone(), bytes);
+            self.cache_insert(cache_key, dst.clone(), bytes, is_static);
         }
         (dst, skip_cache)
     }
@@ -580,7 +588,7 @@ impl CameraGpuRenderer {
             (bounds.width().max(1), bounds.height().max(1), m)
         };
 
-        let skip_cache = req.is_interactive_draft && plane.has_anim_fx_or_puppet;
+        let skip_cache = !plane.is_static && (req.is_interactive_draft || req.is_playing);
         let key = PlaneTexCacheKey {
             doc_id: req.doc.id,
             fingerprint: plane.fingerprint,
@@ -594,9 +602,8 @@ impl CameraGpuRenderer {
             return (hit, [tex_w, tex_h], map, false);
         }
 
-        // GPU-to-GPU animated plane handoff on the same CommandEncoder (zero CPU raster/readback/upload).
+        // GPU-to-GPU plane handoff on the same CommandEncoder (zero CPU raster/readback/upload).
         if !oversized
-            && (plane.has_anim_fx_or_puppet || plane.sub_doc.has_active_anim_motion())
             && let Some(anim) = anim_gpu
             && let Ok(straight_tex) =
                 anim.render_region_into_encoder(device, queue, encoder, &plane.sub_doc, req.frame, bounds, req.is_interactive_draft)
@@ -607,6 +614,7 @@ impl CameraGpuRenderer {
                 &straight_tex.view,
                 [tex_w, tex_h],
                 skip_cache,
+                plane.is_static,
                 key,
                 "pc_cam_plane_gpu",
             );
@@ -638,7 +646,7 @@ impl CameraGpuRenderer {
         let (tex, bytes) = self.upload_premul_buffer(device, queue, "pc_cam_plane", &buf, high_bit);
         if !skip_cache {
             let store_key = PlaneTexCacheKey { width: actual_w, height: actual_h, ..key };
-            self.cache_insert(store_key, tex.clone(), bytes);
+            self.cache_insert(store_key, tex.clone(), bytes, plane.is_static);
         }
         (tex, [actual_w, actual_h], actual_map, false)
     }
@@ -666,7 +674,11 @@ impl CameraGpuRenderer {
             scale_x: f64::from(tex_w) / f64::from(doc_size.width.max(1)),
             scale_y: f64::from(tex_h) / f64::from(doc_size.height.max(1)),
         };
-        let skip_cache = req.is_interactive_draft && (req.doc.has_active_anim_fx() || req.doc.has_active_anim_puppet());
+        let is_dynamic = req.doc.has_active_anim_fx()
+            || req.doc.has_active_anim_motion()
+            || req.doc.has_active_anim_puppet()
+            || req.doc.has_video_layers();
+        let skip_cache = is_dynamic && (req.is_interactive_draft || req.is_playing);
         let key = PlaneTexCacheKey {
             doc_id: req.doc.id,
             fingerprint: req.scene_stamp,
@@ -688,9 +700,8 @@ impl CameraGpuRenderer {
             req.doc
         };
 
-        // GPU-to-GPU animated 2D scene handoff on the same CommandEncoder.
+        // GPU-to-GPU 2D scene handoff on the same CommandEncoder.
         if !oversized
-            && (scene_doc.has_active_anim_fx() || scene_doc.has_active_anim_motion() || scene_doc.has_active_anim_puppet())
             && let Some(anim) = anim_gpu
             && let Ok(straight_tex) =
                 anim.render_region_into_encoder(device, queue, encoder, scene_doc, req.frame, scene_doc.bounds(), req.is_interactive_draft)
@@ -701,6 +712,7 @@ impl CameraGpuRenderer {
                 &straight_tex.view,
                 [tex_w, tex_h],
                 skip_cache,
+                !is_dynamic,
                 key,
                 "pc_cam_scene2d_gpu",
             );
@@ -726,7 +738,7 @@ impl CameraGpuRenderer {
         };
         let (tex, bytes) = self.upload_premul_buffer(device, queue, "pc_cam_scene2d", &buf, req.doc.depth != SampleType::U8);
         if !skip_cache {
-            self.cache_insert(PlaneTexCacheKey { width: actual_w, height: actual_h, ..key }, tex.clone(), bytes);
+            self.cache_insert(PlaneTexCacheKey { width: actual_w, height: actual_h, ..key }, tex.clone(), bytes, !is_dynamic);
         }
         (tex, [actual_w, actual_h], actual_map, false)
     }
@@ -777,7 +789,7 @@ impl CameraGpuRenderer {
             scale_y: f64::from(actual_h) / f64::from(doc_size.height.max(1)),
         };
         let (tex, bytes) = self.upload_premul_buffer(device, queue, "pc_cam_hud", &buf, req.doc.depth != SampleType::U8);
-        self.cache_insert(PlaneTexCacheKey { width: actual_w, height: actual_h, ..key }, tex.clone(), bytes);
+        self.cache_insert(PlaneTexCacheKey { width: actual_w, height: actual_h, ..key }, tex.clone(), bytes, !req.doc.has_video_layers());
         (tex, [actual_w, actual_h], actual_map)
     }
 
@@ -2490,5 +2502,31 @@ mod tests {
         for w in add.windows(2) {
             assert!(w[0].z >= w[1].z, "additive batch must preserve descending Z order");
         }
+    }
+
+    #[test]
+    fn camera_gpu_plane_cache_evicts_dynamic_before_static() {
+        // Static entries are much older (tick 1, 2) than dynamic entries (tick 5, 7).
+        let entries = [
+            ("static-oldest", true, 1u64),
+            ("static-newer", true, 2u64),
+            ("dyn-oldest", false, 5u64),
+            ("dyn-newer", false, 7u64),
+            ("dyn-current-tick", false, 10u64),
+        ];
+        // Must pick oldest dynamic entry strictly before now_tick, protecting older static planes.
+        assert_eq!(select_plane_eviction_victim(entries.into_iter(), 10), Some("dyn-oldest"));
+
+        // Once no dynamic entry with last_used < now_tick remains, evict oldest static entry.
+        let static_only = [
+            ("static-oldest", true, 1u64),
+            ("static-newer", true, 2u64),
+            ("dyn-current-tick", false, 10u64),
+        ];
+        assert_eq!(select_plane_eviction_victim(static_only.into_iter(), 10), Some("static-oldest"));
+
+        // Entries stamped at now_tick must never be evicted mid-frame.
+        let current_only = [("dyn-now", false, 10u64), ("static-now", true, 10u64)];
+        assert_eq!(select_plane_eviction_victim(current_only.into_iter(), 10), None);
     }
 }

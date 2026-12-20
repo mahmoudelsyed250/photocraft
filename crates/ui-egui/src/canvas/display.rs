@@ -339,6 +339,9 @@ fn disable_motion_and_warp_for_rest_pose(doc: &mut Document, layer_id: photocraf
 fn build_live_wind_camera_override(app: &PhotocraftApp, snapshot: &Document, cur_frame: usize) -> Option<(photocraft_doc::CameraTrack, u64)> {
     use std::hash::{Hash, Hasher};
 
+    if app.ui.timeline.particles_live_preview.is_none() && app.ui.timeline.camera_fx_live_preview.is_none() {
+        return None;
+    }
     if !photocraft_doc::anim_fx::doc_has_camera_wind_sync(snapshot) {
         return None;
     }

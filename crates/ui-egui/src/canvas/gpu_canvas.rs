@@ -157,11 +157,14 @@ type AnimGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<std:
 type CameraGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<std::sync::Mutex<photocraft_gpu::CameraGpuRenderer>>>>>;
 
 const MAX_CAMERA_GPU_PREVIEW_SLOTS: usize = 4;
+const MAX_CAMERA_FRAME_RECYCLE: usize = 4;
+
+type CameraFrameCacheKey = (u64, u64, [u32; 2], bool);
 
 struct CameraPreviewGpuSlot {
     key: (u64, u32, u32, bool),
     doc_id: u64,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     size: [u32; 2],
     tex_id: egui::TextureId,
@@ -175,12 +178,122 @@ struct CameraPreviewGpuPool {
     tick: u64,
 }
 
+struct CachedCameraFrameEntry<T> {
+    value: T,
+    size: [u32; 2],
+    bytes: u64,
+    last_used: u64,
+}
+
+/// Bounded LRU frame ring with same-size handle recycling (zero allocation churn on steady playback).
+struct CameraFrameRing<T> {
+    entries: HashMap<CameraFrameCacheKey, CachedCameraFrameEntry<T>>,
+    recycle: Vec<([u32; 2], T)>,
+    bytes: u64,
+    budget: u64,
+    tick: u64,
+}
+
+impl<T> CameraFrameRing<T> {
+    fn new(budget: u64) -> Self {
+        Self { entries: HashMap::new(), recycle: Vec::new(), bytes: 0, budget, tick: 0 }
+    }
+
+    fn set_budget(&mut self, budget: u64) {
+        self.budget = budget;
+        self.evict_for(0);
+    }
+
+    fn get_mut_touch(&mut self, key: CameraFrameCacheKey) -> Option<&mut T> {
+        self.tick = self.tick.saturating_add(1);
+        let now_tick = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = now_tick;
+        Some(&mut entry.value)
+    }
+
+    fn push_recycle(&mut self, size: [u32; 2], value: T) {
+        if self.recycle.len() >= MAX_CAMERA_FRAME_RECYCLE {
+            self.recycle.remove(0);
+        }
+        self.recycle.push((size, value));
+    }
+
+    fn take_recycled(&mut self, size: [u32; 2]) -> Option<T> {
+        let pos = self.recycle.iter().position(|(s, _)| *s == size)?;
+        Some(self.recycle.remove(pos).1)
+    }
+
+    fn evict_for(&mut self, incoming: u64) {
+        while self.bytes.saturating_add(incoming) > self.budget {
+            let victim = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(&k, _)| k);
+            let Some(k) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+                self.push_recycle(removed.size, removed.value);
+            }
+        }
+    }
+
+    /// Reserves room for `key` (evicting LRU entries into the recycle list as needed).
+    /// Returns `None` if `bytes > budget`, `Some(Some(handle))` when a same-size handle is reused,
+    /// or `Some(None)` when the caller should allocate a fresh handle.
+    fn prepare_insert(&mut self, key: CameraFrameCacheKey, size: [u32; 2], bytes: u64) -> Option<Option<T>> {
+        if bytes > self.budget {
+            return None;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.bytes);
+            self.push_recycle(prev.size, prev.value);
+        }
+        self.evict_for(bytes);
+        Some(self.take_recycled(size))
+    }
+
+    fn commit_insert(&mut self, key: CameraFrameCacheKey, value: T, size: [u32; 2], bytes: u64) {
+        if bytes > self.budget {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.bytes);
+        }
+        self.evict_for(bytes);
+        if self.bytes.saturating_add(bytes) <= self.budget {
+            self.tick = self.tick.saturating_add(1);
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.entries.insert(key, CachedCameraFrameEntry { value, size, bytes, last_used: self.tick });
+        }
+    }
+
+    fn retain_docs(&mut self, keep: impl Fn(u64) -> bool) {
+        self.entries.retain(|k, _| keep(k.0));
+        self.bytes = self.entries.values().map(|e| e.bytes).sum();
+        if self.entries.is_empty() {
+            self.recycle.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.recycle.clear();
+        self.bytes = 0;
+    }
+}
+
+type CameraFrameGpuCache = CameraFrameRing<wgpu::Texture>;
+
 fn anim_gpu_budget_from_bytes(bytes: u64) -> u64 {
     (bytes / 2).clamp(64 << 20, photocraft_gpu::anim_gpu::DEFAULT_ANIM_GPU_CACHE_BYTES)
 }
 
 fn camera_gpu_budget_from_bytes(bytes: u64) -> u64 {
     (bytes / 4).clamp(64 << 20, photocraft_gpu::camera_gpu::DEFAULT_CAMERA_GPU_CACHE_BYTES)
+}
+
+fn camera_frame_cache_budget_from_bytes(bytes: u64) -> u64 {
+    (bytes / 6).clamp(32 << 20, 128 << 20)
 }
 
 fn make_camera_preview_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -191,7 +304,10 @@ fn make_camera_preview_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::T
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -222,11 +338,17 @@ pub struct GpuCanvas {
     /// Self-contained GPU animation compositor, lazily built on a background thread when first needed.
     anim_gpu: AnimGpuSlot,
     anim_gpu_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Probed once at initialization to avoid per-frame adapter format queries.
+    anim_gpu_formats: Option<photocraft_gpu::AnimGpuFormats>,
     /// Self-contained GPU 2D/2.5D camera, multiplane, particles & Post-FX preview renderer.
     camera_gpu: CameraGpuSlot,
     camera_gpu_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Probed once at initialization to avoid per-frame adapter format queries.
+    camera_gpu_formats: Option<photocraft_gpu::CameraGpuFormats>,
     /// Bounded 4-slot LRU pool of native `Rgba8Unorm` camera preview textures registered with `egui_wgpu`.
     camera_preview_pool: std::sync::Arc<std::sync::Mutex<CameraPreviewGpuPool>>,
+    /// Bounded zero-copy VRAM ring cache of rendered camera preview frames (`COPY_SRC | COPY_DST`).
+    camera_frame_cache: std::sync::Arc<std::sync::Mutex<CameraFrameGpuCache>>,
 }
 
 /// Whether `regenerate_mips` builds each level in a scratch texture and copies it back: on
@@ -284,6 +406,9 @@ impl GpuCanvas {
             rs.target_format,
             vram.map_or_else(|| "unknown".to_owned(), |b| format!("{} MB", b >> 20))
         );
+        let anim_gpu_formats = photocraft_gpu::AnimGpuRenderer::preferred_formats(&rs.adapter);
+        let camera_gpu_formats = photocraft_gpu::CameraGpuRenderer::preferred_formats(&rs.adapter);
+        let frame_cache_budget = vram.map_or(64 << 20, camera_frame_cache_budget_from_bytes);
         Self {
             rs: rs.clone(),
             tile,
@@ -297,9 +422,12 @@ impl GpuCanvas {
             compositor_completion: Default::default(),
             anim_gpu: Default::default(),
             anim_gpu_started: Default::default(),
+            anim_gpu_formats,
             camera_gpu: Default::default(),
             camera_gpu_started: Default::default(),
+            camera_gpu_formats,
             camera_preview_pool: Default::default(),
+            camera_frame_cache: std::sync::Arc::new(std::sync::Mutex::new(CameraFrameGpuCache::new(frame_cache_budget))),
         }
     }
 
@@ -313,7 +441,7 @@ impl GpuCanvas {
         {
             return false;
         }
-        let Some(formats) = photocraft_gpu::AnimGpuRenderer::preferred_formats(&self.rs.adapter) else {
+        let Some(formats) = self.anim_gpu_formats else {
             return false;
         };
         photocraft_gpu::AnimGpuRenderer::supports_with_formats(doc, self.max_texture_side() as u32, formats).is_ok()
@@ -338,7 +466,7 @@ impl GpuCanvas {
             if self.anim_gpu_started.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let Some(formats) = photocraft_gpu::AnimGpuRenderer::preferred_formats(&self.rs.adapter) else {
+            let Some(formats) = self.anim_gpu_formats else {
                 log::warn!("anim-gpu: adapter lacks required texture formats; staying on CPU");
                 let _ = self.anim_gpu.set(None);
                 return;
@@ -397,7 +525,7 @@ impl GpuCanvas {
         {
             return false;
         }
-        let Some(formats) = photocraft_gpu::CameraGpuRenderer::preferred_formats(&self.rs.adapter) else {
+        let Some(formats) = self.camera_gpu_formats else {
             return false;
         };
         photocraft_gpu::CameraGpuRenderer::supports_with_formats(doc, track, out_w, out_h, self.max_texture_side() as u32, formats).is_ok()
@@ -422,7 +550,7 @@ impl GpuCanvas {
             if self.camera_gpu_started.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let Some(formats) = photocraft_gpu::CameraGpuRenderer::preferred_formats(&self.rs.adapter) else {
+            let Some(formats) = self.camera_gpu_formats else {
                 log::warn!("camera-gpu: adapter lacks required preview formats; staying on CPU");
                 let _ = self.camera_gpu.set(None);
                 return;
@@ -465,6 +593,99 @@ impl GpuCanvas {
         let _ = ctx;
     }
 
+    /// Looks up `(slot_key, scene_fp, target_size)` in the active `egui_wgpu` slot pool, then
+    /// in the bounded zero-copy VRAM frame ring cache (blitting GPU-to-GPU on ring hit without
+    /// touching CPU compositing or document cloning).
+    ///
+    /// Lock ordering: never hold `camera_frame_cache` and `camera_preview_pool` simultaneously.
+    pub fn try_cached_camera_preview(
+        &self,
+        slot_key: (u64, u32, u32, bool),
+        doc_id: u64,
+        scene_fp: u64,
+        target_size: [u32; 2],
+        value_check: bool,
+    ) -> Option<egui::TextureId> {
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+            || self.fault().is_some()
+            || target_size[0] == 0
+            || target_size[1] == 0
+        {
+            return None;
+        }
+        {
+            let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.tick = pool.tick.saturating_add(1);
+            let now_tick = pool.tick;
+            if let Some(slot) = pool
+                .slots
+                .iter_mut()
+                .find(|s| s.key == slot_key && s.scene_fp == scene_fp && s.size == target_size)
+            {
+                slot.last_used = now_tick;
+                return Some(slot.tex_id);
+            }
+        }
+        let cached_tex = {
+            let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fc.get_mut_touch((doc_id, scene_fp, target_size, value_check)).cloned()
+        }?;
+        let (tex_id, _view, slot_tex) = self.acquire_camera_preview_slot(slot_key, doc_id, target_size, scene_fp);
+        let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pc_camera_frame_cache_blit"),
+        });
+        encoder.copy_texture_to_texture(
+            cached_tex.as_image_copy(),
+            slot_tex.as_image_copy(),
+            wgpu::Extent3d { width: target_size[0], height: target_size[1], depth_or_array_layers: 1 },
+        );
+        self.rs.queue.submit([encoder.finish()]);
+        let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.tick = pool.tick.saturating_add(1);
+        let now_tick = pool.tick;
+        if let Some(slot) = pool.slots.iter_mut().find(|s| s.key == slot_key && s.tex_id == tex_id) {
+            slot.scene_fp = scene_fp;
+            slot.doc_id = doc_id;
+            slot.last_used = now_tick;
+        }
+        Some(tex_id)
+    }
+
+    fn store_camera_frame_cache(&self, doc_id: u64, scene_fp: u64, target_size: [u32; 2], value_check: bool, target_tex: &wgpu::Texture) {
+        let frame_bytes = u64::from(target_size[0]) * u64::from(target_size[1]) * 4;
+        let cache_key = (doc_id, scene_fp, target_size, value_check);
+        let recycled = {
+            let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fc.prepare_insert(cache_key, target_size, frame_bytes)
+        };
+        let Some(maybe_tex) = recycled else {
+            return;
+        };
+        let cache_tex = maybe_tex.unwrap_or_else(|| {
+            self.rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pc_camera_frame_cache_rgba8"),
+                size: wgpu::Extent3d { width: target_size[0], height: target_size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        });
+        let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pc_camera_frame_cache_store"),
+        });
+        encoder.copy_texture_to_texture(
+            target_tex.as_image_copy(),
+            cache_tex.as_image_copy(),
+            wgpu::Extent3d { width: target_size[0], height: target_size[1], depth_or_array_layers: 1 },
+        );
+        self.rs.queue.submit([encoder.finish()]);
+        let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fc.commit_insert(cache_key, cache_tex, target_size, frame_bytes);
+    }
+
     /// Renders a composed 2D/2.5D camera preview directly into a pooled native `Rgba8Unorm` wgpu
     /// texture registered with `egui_wgpu::Renderer` (zero CPU readback). Returns the cached
     /// [`egui::TextureId`] immediately on `(slot_key, scene_fp, out_w, out_h)` hit.
@@ -504,7 +725,7 @@ impl GpuCanvas {
             Some(Some(c)) => c.clone(),
         };
 
-        let (tex_id, target_view) = self.acquire_camera_preview_slot(slot_key, req.doc.id.0, target_size, scene_fp);
+        let (tex_id, target_view, target_tex) = self.acquire_camera_preview_slot(slot_key, req.doc.id.0, target_size, scene_fp);
 
         // Strict fixed lock order: camera_gpu -> anim_gpu (deadlock-free across all callers).
         let anim_arc = match self.anim_gpu.get() {
@@ -521,6 +742,8 @@ impl GpuCanvas {
         let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cam.render_into(&self.rs.device, &self.rs.queue, req, &target_view, anim_guard.as_deref_mut())
         }));
+        drop(anim_guard);
+        drop(cam);
         let Ok(result) = rendered else {
             self.health.mark(photocraft_gpu::Fault::Lost("the camera GPU preview renderer stopped (internal error)".into()));
             return Err(photocraft_gpu::Unsupported("GPU device lost".into()));
@@ -529,6 +752,10 @@ impl GpuCanvas {
             return Err(photocraft_gpu::Unsupported(f.to_string()));
         }
         result?;
+
+        if !req.is_interactive_draft {
+            self.store_camera_frame_cache(req.doc.id.0, scene_fp, target_size, req.value_check, &target_tex);
+        }
 
         let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         pool.tick = pool.tick.saturating_add(1);
@@ -547,7 +774,7 @@ impl GpuCanvas {
         doc_id: u64,
         target_size: [u32; 2],
         scene_fp: u64,
-    ) -> (egui::TextureId, wgpu::TextureView) {
+    ) -> (egui::TextureId, wgpu::TextureView, wgpu::Texture) {
         let invalid_fp = scene_fp.wrapping_add(1);
         let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         pool.tick = pool.tick.saturating_add(1);
@@ -562,14 +789,14 @@ impl GpuCanvas {
                     wgpu::FilterMode::Linear,
                     slot.tex_id,
                 );
-                slot._texture = texture;
+                slot.texture = texture;
                 slot.view = view;
                 slot.size = target_size;
             }
             slot.doc_id = doc_id;
             slot.scene_fp = invalid_fp;
             slot.last_used = now_tick;
-            return (slot.tex_id, slot.view.clone());
+            return (slot.tex_id, slot.view.clone(), slot.texture.clone());
         }
 
         if pool.slots.len() >= MAX_CAMERA_GPU_PREVIEW_SLOTS
@@ -584,7 +811,7 @@ impl GpuCanvas {
                     wgpu::FilterMode::Linear,
                     slot.tex_id,
                 );
-                slot._texture = texture;
+                slot.texture = texture;
                 slot.view = view;
                 slot.size = target_size;
             }
@@ -592,7 +819,7 @@ impl GpuCanvas {
             slot.doc_id = doc_id;
             slot.scene_fp = invalid_fp;
             slot.last_used = now_tick;
-            return (slot.tex_id, slot.view.clone());
+            return (slot.tex_id, slot.view.clone(), slot.texture.clone());
         }
 
         let (texture, view) = make_camera_preview_target(&self.rs.device, target_size[0], target_size[1]);
@@ -602,17 +829,18 @@ impl GpuCanvas {
             .write()
             .register_native_texture(&self.rs.device, &view, wgpu::FilterMode::Linear);
         let view_clone = view.clone();
+        let tex_clone = texture.clone();
         pool.slots.push(CameraPreviewGpuSlot {
             key: slot_key,
             doc_id,
-            _texture: texture,
+            texture,
             view,
             size: target_size,
             tex_id,
             scene_fp: invalid_fp,
             last_used: now_tick,
         });
-        (tex_id, view_clone)
+        (tex_id, view_clone, tex_clone)
     }
 
     /// Start compositor compilation off the UI thread on native hardware.
@@ -713,6 +941,7 @@ impl GpuCanvas {
         if let Some(Some(cam)) = self.camera_gpu.get() {
             cam.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_caches();
         }
+        self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let freed_preview_ids: Vec<egui::TextureId> = {
             let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             pool.slots.drain(..).map(|s| s.tex_id).collect()
@@ -790,6 +1019,10 @@ impl GpuCanvas {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .set_cache_budget(camera_gpu_budget_from_bytes(bytes));
         }
+        self.camera_frame_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_budget(camera_frame_cache_budget_from_bytes(bytes));
         let mut r = self.rs.renderer.write();
         if let Some(res) = r.callback_resources.get_mut::<Resources>() {
             res.compositor_budget = Some(bytes);
@@ -1267,10 +1500,21 @@ impl GpuCanvas {
         if let Some(f) = self.fault() {
             return Err(photocraft_gpu::Unsupported(f.to_string()));
         }
-        let Some(formats) = photocraft_gpu::AnimGpuRenderer::preferred_formats(&self.rs.adapter) else {
-            return Err(photocraft_gpu::Unsupported("anim-gpu: adapter lacks required texture formats".into()));
+        let key = doc.id.0;
+        let format = self.format_for(doc.depth, size);
+        let needs_validate = {
+            let renderer = self.rs.renderer.read();
+            renderer
+                .callback_resources
+                .get::<Resources>()
+                .is_some_and(|res| res.docs.get(&key).is_none_or(|d| d.size != size || d.format != format))
         };
-        photocraft_gpu::AnimGpuRenderer::supports_with_formats(doc, self.max_texture_side() as u32, formats)?;
+        if needs_validate {
+            let Some(formats) = self.anim_gpu_formats else {
+                return Err(photocraft_gpu::Unsupported("anim-gpu: adapter lacks required texture formats".into()));
+            };
+            photocraft_gpu::AnimGpuRenderer::supports_with_formats(doc, self.max_texture_side() as u32, formats)?;
+        }
         let anim_arc = match self.anim_gpu.get() {
             None => return Err(photocraft_gpu::Unsupported(COMPOSITOR_BUILDING.into())),
             Some(None) => return Err(photocraft_gpu::Unsupported("animation GPU pipeline build failed".into())),
@@ -1283,8 +1527,6 @@ impl GpuCanvas {
         let Some(res) = renderer.callback_resources.get_mut::<Resources>() else {
             return Err(photocraft_gpu::Unsupported("no GPU canvas".into()));
         };
-        let key = doc.id.0;
-        let format = self.format_for(doc.depth, size);
         let fresh = res.docs.get(&key).is_none_or(|d| d.size != size || d.format != format);
         if fresh {
             let Some(tex) = DocTextures::new_for(device, res, key, size, self.tile, format) else {
@@ -1490,6 +1732,10 @@ impl GpuCanvas {
         if let Some(Some(cam)) = self.camera_gpu.get() {
             cam.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(|d| live.contains(&d.0));
         }
+        self.camera_frame_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_docs(|d| live.contains(&d));
         let evicted_preview_ids: Vec<egui::TextureId> = {
             let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut freed = Vec::new();
@@ -1692,3 +1938,59 @@ mod sharp_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod camera_frame_cache_tests {
+    use super::*;
+
+    #[test]
+    fn camera_frame_ring_cache_evicts_lru_recycles_same_size_and_retains_live_docs() {
+        // Budget clamping: [32 MiB, 128 MiB] at 1/6 of passed VRAM/budget bytes.
+        assert_eq!(camera_frame_cache_budget_from_bytes(60 << 20), 32 << 20);
+        assert_eq!(camera_frame_cache_budget_from_bytes(360 << 20), 60 << 20);
+        assert_eq!(camera_frame_cache_budget_from_bytes(2 << 30), 128 << 20);
+
+        let mut ring: CameraFrameRing<u32> = CameraFrameRing::new(300);
+        let sz = [10, 10];
+        let k1 = (1, 101, sz, false);
+        let k2 = (1, 102, sz, false);
+        let k3 = (2, 201, sz, false);
+        let k4 = (1, 103, sz, false);
+
+        // Oversized entry is rejected cleanly.
+        assert_eq!(ring.prepare_insert((9, 9, [99, 99], false), [99, 99], 301), None);
+
+        // First 3 entries allocate fresh handles (no recycled handle available).
+        assert_eq!(ring.prepare_insert(k1, sz, 100), Some(None));
+        ring.commit_insert(k1, 11, sz, 100);
+        assert_eq!(ring.prepare_insert(k2, sz, 100), Some(None));
+        ring.commit_insert(k2, 22, sz, 100);
+        assert_eq!(ring.prepare_insert(k3, sz, 100), Some(None));
+        ring.commit_insert(k3, 33, sz, 100);
+        assert_eq!(ring.bytes, 300);
+
+        // Touch k1 so k2 becomes the LRU victim.
+        assert_eq!(ring.get_mut_touch(k1).copied(), Some(11));
+
+        // Inserting k4 at the same size must evict k2 and recycle its handle (22) without allocating.
+        assert_eq!(ring.prepare_insert(k4, sz, 100), Some(Some(22)));
+        ring.commit_insert(k4, 22, sz, 100);
+        assert_eq!(ring.bytes, 300);
+        assert!(ring.get_mut_touch(k2).is_none());
+        assert_eq!(ring.get_mut_touch(k1).copied(), Some(11));
+        assert_eq!(ring.get_mut_touch(k3).copied(), Some(33));
+        assert_eq!(ring.get_mut_touch(k4).copied(), Some(22));
+
+        // retain_docs drops closed doc 2 and keeps doc 1 entries with accurate byte accounting.
+        ring.retain_docs(|doc_id| doc_id == 1);
+        assert_eq!(ring.bytes, 200);
+        assert!(ring.get_mut_touch(k3).is_none());
+        assert_eq!(ring.get_mut_touch(k1).copied(), Some(11));
+        assert_eq!(ring.get_mut_touch(k4).copied(), Some(22));
+
+        // Dropping all docs clears entries and recycle list.
+        ring.retain_docs(|_| false);
+        assert_eq!(ring.bytes, 0);
+        assert!(ring.recycle.is_empty());
+    }
+}

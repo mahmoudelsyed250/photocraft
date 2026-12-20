@@ -1176,12 +1176,27 @@ struct GpuCameraPreviewInput<'a> {
     scene_stamp: u64,
 }
 
-fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) -> Option<egui::TextureId> {
+/// Which backend supplied the current camera preview texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CameraPreviewSource {
+    GpuCached,
+    GpuLive,
+    Cpu,
+}
+
+fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) -> Option<(egui::TextureId, CameraPreviewSource)> {
     let gpu_allowed = app.session.prefs().performance.effective_rendering_mode() != photocraft_engine::prefs::RenderingMode::Cpu;
     if !gpu_allowed {
         return None;
     }
     let gpu = app.gpu.clone()?;
+    let (display, _) = super::display::canvas_display(app, inp.fp_doc, None);
+    let encode_srgb = display.is_some_and(|d| d.encode_srgb);
+    let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
+    let gpu_scene_fp = inp.scene_fp ^ if encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
+    if let Some(tex_id) = gpu.try_cached_camera_preview(slot_key, inp.doc.id.0, gpu_scene_fp, [inp.req_w, inp.req_h], inp.value_check) {
+        return Some((tex_id, CameraPreviewSource::GpuCached));
+    }
     if !gpu.supports_camera_gpu(inp.fp_doc, inp.render_cam, inp.req_w, inp.req_h) {
         return None;
     }
@@ -1200,9 +1215,6 @@ fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) 
             owned_doc.doc()
         }
     };
-    let (display, _) = super::display::canvas_display(app, inp.fp_doc, None);
-    let encode_srgb = display.is_some_and(|d| d.encode_srgb);
-    let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
     let gpu_req = photocraft_gpu::CameraGpuRequest {
         doc: resolved_doc,
         track: inp.render_cam,
@@ -1213,10 +1225,12 @@ fn try_gpu_camera_preview(app: &PhotocraftApp, inp: &GpuCameraPreviewInput<'_>) 
         value_check: inp.value_check,
         encode_srgb,
         is_interactive_draft: inp.interactive_drag,
+        is_playing: app.ui.timeline.playing,
         scene_stamp: inp.scene_stamp,
     };
-    let gpu_scene_fp = inp.scene_fp ^ if encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
-    gpu.render_camera_preview(slot_key, gpu_scene_fp, &gpu_req).ok()
+    gpu.render_camera_preview(slot_key, gpu_scene_fp, &gpu_req)
+        .ok()
+        .map(|tex_id| (tex_id, CameraPreviewSource::GpuLive))
 }
 
 fn wind_camera_override<'a>(doc: &Document, has_temp: bool, render_cam: &'a CameraTrack, frame: usize) -> Option<&'a CameraTrack> {
@@ -1227,6 +1241,14 @@ fn wind_camera_override<'a>(doc: &Document, has_temp: bool, render_cam: &'a Came
 
 /// Shared live camera preview texture provider for Look Through Camera, PiP, and Camera Monitor.
 pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &CameraPreviewRequest<'_>) -> Option<egui::TextureId> {
+    ensure_camera_preview_texture_with_source(app, req).map(|(id, _)| id)
+}
+
+/// Like [`ensure_camera_preview_texture`], also returning which backend produced the preview texture.
+pub(crate) fn ensure_camera_preview_texture_with_source(
+    app: &mut PhotocraftApp,
+    req: &CameraPreviewRequest<'_>,
+) -> Option<(egui::TextureId, CameraPreviewSource)> {
     let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
     let interactive_drag = is_preview_interactive_drag(app);
     let live = super::strokes::live_stroke(app, req.idx);
@@ -1301,7 +1323,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
     let req_h = req.req_h.max(16);
     let pool_key = PreviewCacheKey::from_req(cam.id.0, req_w, req_h);
 
-    if let Some(tex_id) = try_gpu_camera_preview(
+    if let Some((tex_id, src)) = try_gpu_camera_preview(
         app,
         &GpuCameraPreviewInput {
             ctx: req.ctx,
@@ -1321,7 +1343,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
             scene_stamp: content_stamp ^ linked_state_hash ^ extra_override_hash,
         },
     ) {
-        return Some(tex_id);
+        return Some((tex_id, src));
     }
 
     let half_res = stroke_active || interactive_drag;
@@ -1379,7 +1401,7 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
     }
 
     let cache = app.ui.timeline.camera_preview_cache.get_mut_touch(pool_key)?;
-    resolve_preview_texture_id(cache, req.ctx, req.value_check)
+    resolve_preview_texture_id(cache, req.ctx, req.value_check).map(|id| (id, CameraPreviewSource::Cpu))
 }
 
 pub(crate) fn camera_has_composed_fx_live(
@@ -1405,14 +1427,11 @@ pub(crate) fn camera_has_composed_fx_live(
     (temp.eval_post_fx_at(frame).is_active(), temp.has_active_particles_at(frame))
 }
 
-fn paint_live_camera_frame_preview(
-    app: &mut PhotocraftApp,
-    painter: &egui::Painter,
-    ctx: &egui::Context,
-    rect: Rect,
-    idx: usize,
+fn camera_view_needs_composed_preview(
+    app: &PhotocraftApp,
+    doc: &Document,
     st_cam: &CameraViewFrameState,
-) {
+) -> Option<(photocraft_doc::CameraId, photocraft_geom::Size)> {
     let has_preset_preview = app.ui.timeline.camera_preset_preview.is_some();
     let preset_needs_composed = app
         .ui
@@ -1423,37 +1442,61 @@ fn paint_live_camera_frame_preview(
     let pf_live = app.ui.timeline.post_fx_live_preview;
     let pt_live = app.ui.timeline.particles_live_preview;
     let fx_live = app.ui.timeline.camera_fx_live_preview;
+    let default_cam = CameraTrack::default();
+    let cam = doc
+        .cameras
+        .as_ref()
+        .and_then(|r| r.camera(st_cam.camera_id))
+        .or_else(|| active_camera_for_preview(doc, st_cam.frame))
+        .or_else(|| has_preset_preview.then_some(&default_cam))?;
+    let pf_live_active = pf_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.post_fx.is_active());
+    let pt_live_active = pt_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.particles.is_active());
+    let (fx_post_active, fx_pt_active) = camera_has_composed_fx_live(cam, fx_live, st_cam.frame);
+    let needs_composed = preset_needs_composed
+        || pf_live_active
+        || pt_live_active
+        || fx_post_active
+        || fx_pt_active
+        || camera_needs_composed_preview(doc, cam);
+    if has_preset_preview && !needs_composed {
+        return None;
+    }
+    needs_composed.then(|| (cam.id, cam.output_size(doc.size)))
+}
+
+/// Whether Look Through Camera can skip recompositing the base canvas this frame because the
+/// composed camera preview immediately paints over the entire aperture.
+pub(crate) fn camera_view_skips_base_canvas_refresh(app: &PhotocraftApp, doc: &Document, st_cam: &CameraViewFrameState) -> bool {
+    (app.ui.timeline.playing || is_preview_interactive_drag(app))
+        && app.live_stroke.is_none()
+        && app.ui.dialogs.is_empty()
+        && app.ui.transform.is_none()
+        && !app.ui.view.pattern_preview
+        && !doc.has_artboards()
+        && !app.ui.timeline.onion.enabled
+        && app.filter_preview.is_none()
+        && app.live_adjust.is_none()
+        && camera_view_needs_composed_preview(app, doc, st_cam).is_some()
+}
+
+fn paint_live_camera_frame_preview(
+    app: &mut PhotocraftApp,
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    rect: Rect,
+    idx: usize,
+    st_cam: &CameraViewFrameState,
+) -> Option<CameraPreviewSource> {
     let aperture = st_cam.aperture;
     let frame = st_cam.frame;
-    let Some((cam_id, out_spec)) = app.session.documents().get(idx).and_then(|st| {
-        let default_cam = CameraTrack::default();
-        let cam = st
-            .doc
-            .cameras
-            .as_ref()
-            .and_then(|r| r.camera(st_cam.camera_id))
-            .or_else(|| active_camera_for_preview(&st.doc, frame))
-            .or_else(|| has_preset_preview.then_some(&default_cam))?;
-        let pf_live_active = pf_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.post_fx.is_active());
-        let pt_live_active = pt_live.as_ref().is_some_and(|p| p.camera_id == cam.id.0 && cam.enabled && p.particles.is_active());
-        let (fx_post_active, fx_pt_active) = camera_has_composed_fx_live(cam, fx_live, frame);
-        let needs_composed = preset_needs_composed
-            || pf_live_active
-            || pt_live_active
-            || fx_post_active
-            || fx_pt_active
-            || camera_needs_composed_preview(&st.doc, cam);
-        if has_preset_preview && !needs_composed {
-            return None;
-        }
-        needs_composed.then(|| (cam.id, cam.output_size(st.doc.size)))
-    }) else {
-        return;
+    let (cam_id, out_spec) = {
+        let st = app.session.documents().get(idx)?;
+        camera_view_needs_composed_preview(app, &st.doc, st_cam)?
     };
 
     let ppp = ctx.pixels_per_point().max(1.0);
     let (req_w, req_h) = preview_target_dims(out_spec, aperture, ppp, app.ui.timeline.playing);
-    let Some(tex_id) = ensure_camera_preview_texture(
+    let (tex_id, src) = ensure_camera_preview_texture_with_source(
         app,
         &CameraPreviewRequest {
             ctx,
@@ -1465,9 +1508,7 @@ fn paint_live_camera_frame_preview(
             value_check: false,
             throttle_stroke: true,
         },
-    ) else {
-        return;
-    };
+    )?;
 
     let ap_clip = aperture.intersect(rect);
     if ap_clip.is_positive() {
@@ -1476,6 +1517,7 @@ fn paint_live_camera_frame_preview(
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         p.image(tex_id, aperture, uv, Color32::WHITE);
     }
+    Some(src)
 }
 
 /// Paints live preview (if MB/HUD active), studio matte + safe guides, and restores user workspace view.
@@ -1499,7 +1541,7 @@ pub(crate) fn finish_camera_view(
     if primary {
         update_camera_view_workspace_nav(app, ctx, rect, ppp, aspect, &st_cam, &view);
     }
-    paint_live_camera_frame_preview(app, painter, ctx, rect, idx, &st_cam);
+    let preview_source = paint_live_camera_frame_preview(app, painter, ctx, rect, idx, &st_cam);
     let pf_live = app.ui.timeline.post_fx_live_preview;
     let fx_live = app.ui.timeline.camera_fx_live_preview;
     let cam_meta = app.session.documents().get(idx).and_then(|st| {
@@ -1514,7 +1556,7 @@ pub(crate) fn finish_camera_view(
         Some((guides, cam.motion_blur, post_fx_active))
     });
     let preset_preview = app.ui.timeline.camera_preset_preview.is_some();
-    paint_camera_aperture_matte(painter, rect, st_cam.aperture, cam_meta, preset_preview, &Tokens::get(ctx));
+    paint_camera_aperture_matte_with_source(painter, rect, st_cam.aperture, cam_meta, preset_preview, preview_source, &Tokens::get(ctx));
     if primary && let Some(slot) = app.ui.views.get_mut(idx) {
         *slot = saved.clone();
     }
@@ -1548,12 +1590,25 @@ pub(crate) fn paint_axis_aligned_safe_guides(painter: &egui::Painter, ap: Rect, 
 }
 
 /// Paints the dark studio matte surrounding the Camera View aperture and active safe guides.
+#[allow(dead_code)]
 pub(crate) fn paint_camera_aperture_matte(
     painter: &egui::Painter,
     canvas_rect: Rect,
     aperture: Rect,
     cam_meta: Option<(photocraft_doc::CameraSafeGuides, photocraft_doc::CameraMotionBlur, bool)>,
     preset_preview: bool,
+    t: &Tokens,
+) {
+    paint_camera_aperture_matte_with_source(painter, canvas_rect, aperture, cam_meta, preset_preview, None, t);
+}
+
+fn paint_camera_aperture_matte_with_source(
+    painter: &egui::Painter,
+    canvas_rect: Rect,
+    aperture: Rect,
+    cam_meta: Option<(photocraft_doc::CameraSafeGuides, photocraft_doc::CameraMotionBlur, bool)>,
+    preset_preview: bool,
+    preview_source: Option<CameraPreviewSource>,
     t: &Tokens,
 ) {
     let ap = aperture.intersect(canvas_rect);
@@ -1609,6 +1664,19 @@ pub(crate) fn paint_camera_aperture_matte(
         clipped.rect_filled(fx_rect, CornerRadius::from(3.0), t.card);
         clipped.rect_stroke(fx_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
         clipped.text(fx_rect.center(), egui::Align2::CENTER_CENTER, "FX", egui::FontId::monospace(9.0), t.warning);
+        next_x = fx_rect.right() + 4.0;
+    }
+
+    if let Some(src) = preview_source {
+        let (label, width, stroke_color, text_color) = match src {
+            CameraPreviewSource::GpuCached => ("GPU CACHE", 60.0, t.accent, t.accent_text),
+            CameraPreviewSource::GpuLive => ("GPU", 30.0, t.accent, t.accent_text),
+            CameraPreviewSource::Cpu => ("CPU", 30.0, t.warning, t.warning),
+        };
+        let src_rect = Rect::from_min_size(pos2(next_x, tag_rect.top()), vec2(width, 16.0));
+        clipped.rect_filled(src_rect, CornerRadius::from(3.0), t.card);
+        clipped.rect_stroke(src_rect, CornerRadius::from(3.0), Stroke::new(1.0, stroke_color), egui::StrokeKind::Inside);
+        clipped.text(src_rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(9.0), text_color);
     }
 }
 
@@ -2499,5 +2567,72 @@ mod tests {
         };
         assert!(camera_has_composed_fx_live(&pt_cam, Some(pt_prev), 0).1, "ParticleCount live preview from 0 to 200 must enable composed particles");
         assert!(!camera_has_composed_fx_live(&pt_cam, Some(pt_prev), 2).1, "mismatched frame must ignore live FX preview");
+    }
+
+    #[test]
+    fn camera_view_skips_base_canvas_refresh_only_during_composed_playback_or_drag() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 64, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", serde_json::json!({ "duration": 12, "fps": 24.0 })).unwrap();
+        app.run("animation.camera.enable", serde_json::json!({ "enabled": true })).unwrap();
+
+        let cam_id = {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = std::sync::Arc::make_mut(&mut st.doc);
+            let cam = doc.cameras.as_mut().and_then(|r| r.active_camera_mut()).expect("active camera");
+            cam.id
+        };
+        let st_cam = CameraViewFrameState {
+            aperture: Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0)),
+            pre_view: View::default(),
+            camera_center_doc: [32.0, 32.0],
+            base_fit_zoom: 1.0,
+            pose_zoom: 1.0,
+            camera_id: cam_id,
+            frame: 0,
+        };
+
+        // Plain camera with no multiplane / Post-FX / particles must not skip base refresh.
+        app.ui.timeline.playing = true;
+        let doc = app.session.active().expect("doc").doc.clone();
+        assert!(!camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+
+        // Enable Post-FX so composed preview covers the aperture.
+        {
+            let st = app.session.active_mut().expect("active doc");
+            let d = std::sync::Arc::make_mut(&mut st.doc);
+            let cam = d.cameras.as_mut().and_then(|r| r.active_camera_mut()).expect("active camera");
+            cam.post_fx.enabled = true;
+            cam.post_fx.vignette.enabled = true;
+            cam.post_fx.vignette.intensity = 0.5;
+        }
+        let doc = app.session.active().expect("doc").doc.clone();
+        assert!(camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+
+        // Paused without drag must resume base refresh.
+        app.ui.timeline.playing = false;
+        assert!(!camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+
+        // Onion Skin enabled must keep base refresh active even while playing.
+        app.ui.timeline.playing = true;
+        app.ui.timeline.onion.enabled = true;
+        assert!(!camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+        app.ui.timeline.onion.enabled = false;
+
+        // Live stroke active must keep base refresh active even while playing.
+        app.ui.tool = crate::Tool::Brush;
+        app.drag = Some(crate::canvas::Drag::new(
+            crate::Tool::Brush,
+            [16.0, 16.0],
+            vec![[16.0, 16.0, 1.0]],
+            egui::Modifiers::NONE,
+            false,
+        ));
+        app.live_stroke = crate::canvas::strokes::begin_live_stroke(&app);
+        assert!(app.live_stroke.is_some(), "expected live stroke to start on brush drag");
+        assert!(!camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+        app.live_stroke = None;
+        app.drag = None;
+        assert!(camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
     }
 }
