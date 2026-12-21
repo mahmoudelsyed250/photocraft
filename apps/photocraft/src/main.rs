@@ -73,6 +73,7 @@ mod startup_report;
 // Tablet support (macOS AppKit monitor, Linux X11/Wayland, Windows barrel button).
 mod tablet;
 mod ui_state;
+#[allow(dead_code)]
 mod updates;
 mod window_frame;
 

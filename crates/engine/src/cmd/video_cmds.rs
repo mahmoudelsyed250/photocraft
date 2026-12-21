@@ -693,6 +693,36 @@ fn has_ready_linked_update(layers: &[Layer], cur: usize, doc_size: photocraft_ge
     false
 }
 
+fn scratch_placeholder_doc() -> std::sync::Arc<Document> {
+    static PLACEHOLDER: std::sync::OnceLock<std::sync::Arc<Document>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(PLACEHOLDER.get_or_init(|| {
+        std::sync::Arc::new(Document::new(
+            "",
+            photocraft_geom::Size::new(1, 1),
+            photocraft_color::ColorMode::Rgb,
+            photocraft_color::SampleType::U8,
+        ))
+    }))
+}
+
+/// Takes ownership of a uniquely-held `Arc<Document>` without cloning `Document` (or its
+/// `VideoData` vectors), swapping a shared 1x1 placeholder into `slot` temporarily.
+/// Succeeds even when `Weak<Document>` observers exist, dropping their strong count to 0 so
+/// re-wrapping in `Arc::new(doc)` cannot alias stale weak caches.
+pub(crate) fn take_unique_doc(slot: &mut std::sync::Arc<Document>) -> Option<Document> {
+    if std::sync::Arc::strong_count(slot) != 1 {
+        return None;
+    }
+    let owned = std::mem::replace(slot, scratch_placeholder_doc());
+    match std::sync::Arc::try_unwrap(owned) {
+        Ok(doc) => Some(doc),
+        Err(arc) => {
+            *slot = arc;
+            None
+        }
+    }
+}
+
 /// Refreshes displayed content for linked layers whose async decoded frame is now cached, without adding a history step.
 pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
     let div = crate::linked_seq_cache::preview_divisor();
@@ -706,6 +736,13 @@ pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
     let Some(st) = s.active_mut() else {
         return false;
     };
+    if let Some(mut doc) = take_unique_doc(&mut st.doc) {
+        sync(&mut doc);
+        st.doc = std::sync::Arc::new(doc);
+        st.revision += 1;
+        st.last_damage = None;
+        return true;
+    }
     let before = st.doc.clone();
     let mut doc = (*before).clone();
     sync(&mut doc);
@@ -1953,5 +1990,89 @@ mod linked_sync_tests {
         // Syncing updates layer.content to frame 1's cached surface.
         sync(&mut doc);
         assert!(all_visible_linked_layers_synced(&doc, 1));
+    }
+
+    #[test]
+    fn take_unique_doc_unwraps_unique_arc_and_invalidates_weak_refs() {
+        let mut slot = std::sync::Arc::new(Document::new("unique_test", Size::new(8, 8), ColorMode::Rgb, SampleType::U8));
+        let extra = std::sync::Arc::clone(&slot);
+        assert!(take_unique_doc(&mut slot).is_none());
+        assert!(std::sync::Arc::ptr_eq(&slot, &extra));
+
+        drop(extra);
+        let weak = std::sync::Arc::downgrade(&slot);
+        let doc = take_unique_doc(&mut slot).expect("unique Arc must unwrap even with Weak observers");
+        assert_eq!(weak.strong_count(), 0);
+
+        let new_arc = std::sync::Arc::new(doc);
+        assert!(!weak.ptr_eq(&std::sync::Arc::downgrade(&new_arc)));
+    }
+
+    #[test]
+    fn refresh_ready_linked_frames_reuses_unique_doc_without_cloning_cels() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+        let size = Size::new(32, 32);
+        let fmt = PixelFormat::RGBA8;
+        let div = crate::linked_seq_cache::preview_divisor();
+
+        let seq = LinkedSequence {
+            base_dir: format!("__test_linked_refresh_unique_{}", std::process::id()),
+            files: vec!["f0.png".into(), "f1.png".into()],
+            ..Default::default()
+        };
+
+        let mut s0 = Surface::new(fmt);
+        s0.fill_rect(Rect::new(0, 0, 8, 8), &[1.0, 0.0, 0.0, 1.0]);
+        let mut s1 = Surface::new(fmt);
+        s1.fill_rect(Rect::new(0, 0, 8, 8), &[0.0, 1.0, 0.0, 1.0]);
+
+        let k0 = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 0, size, fmt, div);
+        let k1 = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 1, size, fmt, div);
+        crate::linked_seq_cache::insert_cached(k0, s0.clone());
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(fmt)], vec![VideoData::EMPTY; 2], 24.0);
+        let mut c0 = Cel::blank(fmt);
+        c0.linked_index = Some(0);
+        let id0 = v.push_cel(c0);
+        let mut c1 = Cel::blank(fmt);
+        c1.linked_index = Some(1);
+        let id1 = v.push_cel(c1);
+        v.exposure[0] = id0;
+        v.exposure[1] = id1;
+        v.linked = Some(std::sync::Arc::new(seq));
+
+        let mut layer = Layer::raster("LinkedSeq", fmt);
+        layer.video = Some(v);
+        if let LayerContent::Raster(shown) = &mut layer.content {
+            *shown = s0;
+        }
+        let lid = layer.id;
+
+        {
+            let st = s.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            doc.timeline = Some(Timeline::new(2, 24.0));
+            doc.layers.push(layer);
+            st.doc = std::sync::Arc::new(doc);
+        }
+
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        let (cels_ptr, weak) = {
+            let st = s.active().unwrap();
+            assert_eq!(std::sync::Arc::strong_count(&st.doc), 1);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            (v.cels.as_ptr(), std::sync::Arc::downgrade(&st.doc))
+        };
+
+        crate::linked_seq_cache::insert_cached(k1, s1);
+
+        assert!(refresh_ready_linked_frames(&mut s));
+        let st = s.active().unwrap();
+        assert!(all_visible_linked_layers_synced(&st.doc, 1));
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.cels.as_ptr(), cels_ptr);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(st.last_damage.is_none());
     }
 }

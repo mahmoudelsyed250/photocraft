@@ -86,22 +86,83 @@ fn delete(s: &mut Session) -> Result<Value> {
     with_timeline(s, |t| *t = None)
 }
 
+#[derive(Clone, Copy)]
+enum PlayheadMove {
+    Set(usize),
+    Step(i64),
+}
+
+impl PlayheadMove {
+    fn target_frame(self, t: &Timeline) -> usize {
+        let max_frame = t.duration.max(1) - 1;
+        match self {
+            Self::Set(frame) => frame.min(max_frame),
+            Self::Step(delta) => {
+                let n = usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX);
+                let moved = if delta < 0 { t.current.saturating_sub(n) } else { t.current.saturating_add(n) };
+                moved.min(max_frame)
+            }
+        }
+    }
+
+    fn apply(self, t: &mut Timeline) {
+        match self {
+            Self::Set(frame) => t.current = frame,
+            Self::Step(delta) => t.step(delta),
+        }
+    }
+}
+
+/// Move the playhead without cloning `Document` (or its `VideoData` vectors) when `st.doc` is
+/// uniquely owned and the target frame changes; falls back to [`with_timeline`] otherwise.
+fn navigate_playhead(s: &mut Session, mv: PlayheadMove) -> Result<Value> {
+    let take_fast_path = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        st.doc.timeline.as_ref().is_some_and(|t| mv.target_frame(t) != t.current && Arc::strong_count(&st.doc) == 1)
+    };
+    if !take_fast_path {
+        return with_timeline(s, |t| {
+            if let Some(t) = t {
+                mv.apply(t);
+            }
+        });
+    }
+    let st = s.active_mut().ok_or(EngineError::NoDocument)?;
+    st.doc.scratch_health().map_err(EngineError::Other)?;
+    let has_frame_dependent = st.doc.has_video_layers()
+        || st.doc.has_active_anim_fx()
+        || st.doc.has_active_anim_motion()
+        || st.doc.has_active_anim_puppet();
+    let generation = photocraft_raster::spill::read_error_generation();
+    let Some(mut doc) = crate::video_cmds::take_unique_doc(&mut st.doc) else {
+        return with_timeline(s, |t| {
+            if let Some(t) = t {
+                mv.apply(t);
+            }
+        });
+    };
+    crate::video_cmds::store(&mut doc);
+    if let Some(t) = &mut doc.timeline {
+        mv.apply(t);
+        t.clamp();
+    }
+    crate::video_cmds::sync(&mut doc);
+    let health = photocraft_raster::spill::check_since(generation).and_then(|()| doc.scratch_health());
+    st.doc = Arc::new(doc);
+    health.map_err(EngineError::Other)?;
+    st.revision += 1;
+    st.last_damage = if has_frame_dependent { None } else { Some(photocraft_geom::Rect::EMPTY) };
+    info(s)
+}
+
 fn set_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let f =
         p.get("frame").and_then(Value::as_u64).ok_or_else(|| EngineError::BadParams { cmd: "timeline.setFrame".into(), msg: "need `frame`".into() })? as usize;
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.current = f;
-        }
-    })
+    navigate_playhead(s, PlayheadMove::Set(f))
 }
 
 fn step(s: &mut Session, delta: i64) -> Result<Value> {
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.step(delta);
-        }
-    })
+    navigate_playhead(s, PlayheadMove::Step(delta))
 }
 
 fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
@@ -521,5 +582,50 @@ mod tests {
         let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
         assert!(!v.cel_at(8).unwrap().is_empty());
         assert!(v.cel_at(4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn playhead_navigation_avoids_video_clone_and_preserves_damage_and_weak_invalidation() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 12, "fps": 24.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let lid = s.active().unwrap().active_layer.unwrap();
+
+        // Detach from history snapshot so Arc::strong_count == 1.
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        let (cels_ptr, weak) = {
+            let st = s.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            (v.cels.as_ptr(), Arc::downgrade(&st.doc))
+        };
+
+        s.execute("timeline.setFrame", json!({"frame": 2})).unwrap();
+        s.execute("timeline.nextFrame", json!({})).unwrap();
+        {
+            let st = s.active().unwrap();
+            assert_eq!(st.doc.timeline.as_ref().unwrap().current, 3);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            assert_eq!(v.cels.as_ptr(), cels_ptr);
+            assert_eq!(weak.strong_count(), 0);
+            assert!(st.last_damage.is_none());
+        }
+
+        // Static document (timeline, no video/anim layers) stepping 1 -> 2 reports empty damage.
+        let mut static_s = Session::new();
+        static_s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        static_s.execute("timeline.create", json!({"duration": 12, "fps": 24.0})).unwrap();
+        static_s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        let static_weak = {
+            let st = static_s.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
+            Arc::downgrade(&st.doc)
+        };
+        static_s.execute("timeline.setFrame", json!({"frame": 2})).unwrap();
+        let st = static_s.active().unwrap();
+        assert_eq!(st.doc.timeline.as_ref().unwrap().current, 2);
+        assert_eq!(static_weak.strong_count(), 0);
+        assert_eq!(st.last_damage, Some(photocraft_geom::Rect::EMPTY));
     }
 }

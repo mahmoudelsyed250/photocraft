@@ -1228,6 +1228,34 @@ impl GpuCanvas {
         }
     }
 
+    /// Whether the standard wgpu compositor is ready to composite `doc` directly within GPU
+    /// memory budgets (not disabled, faulted, building, failed, or over layer budget).
+    pub fn is_compositor_ready_for(&self, doc: &photocraft_doc::Document) -> bool {
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+            || self.fault().is_some()
+            || doc.size.width == 0
+            || doc.size.height == 0
+        {
+            return false;
+        }
+        {
+            let r = self.rs.renderer.read();
+            let Some(res) = r.callback_resources.get::<Resources>() else { return false };
+            if res.compositor_failed.is_some() || res.layer_fit.is_some_and(|f| f.doc == doc.id.0 && !f.fits()) {
+                return false;
+            }
+            if let Some(c) = &res.compositor {
+                return c.supports(doc).is_ok();
+            }
+        }
+        let state = self.compositor_build.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            compositor_build::BuildState::Building | compositor_build::BuildState::Failed(_) => false,
+            compositor_build::BuildState::Ready(c) => c.supports(doc).is_ok(),
+            compositor_build::BuildState::NotStarted | compositor_build::BuildState::Adopted => photocraft_gpu::plan(doc).is_ok(),
+        }
+    }
+
     /// Replace the whole document image with an `Rgba8Unorm` texture. `rgba` is premultiplied
     /// RGBA8, `size[0] * size[1] * 4` bytes (anything else is ignored).
     pub fn upload_full(&self, doc: u64, size: [u32; 2], rgba: &[u8]) {

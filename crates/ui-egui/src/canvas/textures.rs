@@ -988,7 +988,14 @@ struct GpuPlaybackCacheReq<'a> {
     size: [u32; 2],
     present: bool,
     partial: bool,
-    anim_gpu_active: bool,
+    gpu_compositor_active: bool,
+}
+
+fn gpu_playback_cache_bypass_result(gpu_compositor_active: bool, playing: bool, linked_ready: bool, present: bool) -> Option<bool> {
+    if !gpu_compositor_active {
+        return None;
+    }
+    Some(playing && !linked_ready && present)
 }
 
 fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_>, linked_ready: bool) -> bool {
@@ -1004,10 +1011,17 @@ fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_
 }
 
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
-    if req.anim_gpu_active {
-        let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
-        let (_, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
-        return app.ui.timeline.playing && !linked_ready && req.present;
+    let playing = app.ui.timeline.playing;
+    if req.gpu_compositor_active {
+        let linked_ready = if playing && req.present {
+            let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
+            linked_playback_cache_state(req.doc, cur_frame).1
+        } else {
+            true
+        };
+        if let Some(handled) = gpu_playback_cache_bypass_result(req.gpu_compositor_active, playing, linked_ready, req.present) {
+            return handled;
+        }
     }
     let pixels = u64::from(req.size[0]) * u64::from(req.size[1]);
     if !super::playback_cache::doc_uses_playback_cache(req.doc)
@@ -1025,16 +1039,19 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
         req.size[0],
         req.size[1],
     );
-    let playing = app.ui.timeline.playing;
+    let t0 = crate::gpu_canvas::now_ms();
     if let Some((premul, _)) = app.playback_cache.get(pb_key) {
         req.gpu.upload_full(req.id.0, req.size, premul);
+        app.perf.record("cache", pixels, 0.0, crate::gpu_canvas::now_ms() - t0);
     } else if should_populate_gpu_playback_miss(playing, &req, linked_ready) {
         let full = photocraft_compose::render_reduced_at_frame(req.doc, req.size[0], req.size[1], cur_frame);
         let encoded = texture_buffer(req.display, &full);
         let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
         let opaque = encoded.px.iter().all(|p| p[3] >= 0.999);
+        let t1 = crate::gpu_canvas::now_ms();
         req.gpu.upload_full(req.id.0, req.size, &premul);
         app.playback_cache.insert(pb_key, premul, opaque);
+        app.perf.record("full", pixels, t1 - t0, crate::gpu_canvas::now_ms() - t1);
     } else if playing && req.present {
         // GPU already displays a valid texture while the current linked frame decodes async;
         // leave cache.revision/preview_key stale so ensure_gpu renders as soon as sync completes.
@@ -1201,6 +1218,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         maybe_start_anim_gpu(&gpu, ctx, &doc);
     }
     let anim_gpu_active = is_anim && gpu.is_anim_gpu_ready() && gpu.supports_anim_gpu(&doc);
+    let gpu_compositor_active = if is_anim { anim_gpu_active } else { gpu.is_compositor_ready_for(&doc) };
     if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
             app,
@@ -1216,7 +1234,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
                 size,
                 present,
                 partial,
-                anim_gpu_active,
+                gpu_compositor_active,
             },
         )
     {
@@ -1533,5 +1551,15 @@ mod playback_proxy_tests {
         let dmg_rest = super::project_stroke_damage_with(committed, Some(wave_layer_id), local_dab, true);
         assert_eq!(dmg_rest, local_dab, "Rest Pose ON on Wave-only layer must keep local dab damage");
         assert_ne!(dmg_rest, committed.bounds(), "Rest Pose ON must not force full-canvas recomposite");
+    }
+
+    #[test]
+    fn gpu_playback_cache_bypass_skips_cpu_cache_when_gpu_compositor_active_and_holds_unready_linked() {
+        assert_eq!(super::gpu_playback_cache_bypass_result(true, true, true, true), Some(false));
+        assert_eq!(super::gpu_playback_cache_bypass_result(true, false, false, true), Some(false));
+        assert_eq!(super::gpu_playback_cache_bypass_result(true, true, false, true), Some(true));
+        assert_eq!(super::gpu_playback_cache_bypass_result(true, true, false, false), Some(false));
+        assert_eq!(super::gpu_playback_cache_bypass_result(false, true, true, true), None);
+        assert_eq!(super::gpu_playback_cache_bypass_result(false, false, true, true), None);
     }
 }
