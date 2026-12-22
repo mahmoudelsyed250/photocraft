@@ -1388,6 +1388,7 @@ fn paint_studio_corner(ui: &mut egui::Ui, t: &Tokens, corner_rect: Rect, track_c
 pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let frame_nr = ui.ctx().cumulative_frame_nr();
     app.ui.timeline.last_audio_studio_rect = Some(ui.clip_rect());
+    app.ui.timeline.last_audio_studio_layer = Some(ui.layer_id());
     app.ui.timeline.last_audio_studio_frame = frame_nr;
     let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
         app.ui.timeline.audio_studio_lane_rect = None;

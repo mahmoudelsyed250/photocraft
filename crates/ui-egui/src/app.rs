@@ -267,6 +267,7 @@ impl eframe::App for PhotocraftApp {
     /// Drain the platform's optional WinTab queue before the frame's input is processed.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let frame_start = gpu_canvas::now_ms();
+        file_open::cap_raw_hovered_files(&mut self.ui.timeline.hover_files_count, &mut raw_input.hovered_files);
         if let Some(tablet_poll) = self.services.tablet_poll.as_mut() {
             tablet_poll(raw_input.focused);
         }

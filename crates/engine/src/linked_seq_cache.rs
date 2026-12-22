@@ -81,6 +81,7 @@ pub fn async_decode_suppressed() -> bool {
     SUPPRESS_ASYNC_DECODE.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
 fn cap_lookahead(mut indices: Vec<u32>, playing: bool) -> Vec<u32> {
     let limit = if playing { MAX_LOOKAHEAD_PLAYING } else { MAX_LOOKAHEAD_IDLE };
     indices.truncate(limit);
@@ -231,8 +232,54 @@ impl LinkedFrameKey {
     }
 }
 
+/// Compact reduced-resolution RGBA8 linked frame (`1/2` or `1/4`) stored without full-canvas
+/// block expansion so the 384 MiB LRU cache holds 4x-16x more frames and GPU playback uploads
+/// 4x-16x fewer bytes.
+#[derive(Clone, Debug)]
+pub struct ReducedLinkedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub ox: i32,
+    pub oy: i32,
+    pub full_w: u32,
+    pub full_h: u32,
+    pub div: u8,
+    pub has_alpha: bool,
+    pub rgba8: Arc<Vec<u8>>,
+}
+
+impl ReducedLinkedFrame {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn expand_to_surface(&self) -> Surface {
+        let mut surface = expand_rgba8_blocks_to_surface(BlockExpandSpec {
+            small: &self.rgba8,
+            pw: self.width,
+            ph: self.height,
+            fw: self.full_w,
+            fh: self.full_h,
+            div: self.div,
+            ox: self.ox,
+            oy: self.oy,
+        });
+        if self.has_alpha {
+            surface.prune();
+        }
+        surface
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn expand_to_surface(&self) -> Surface {
+        Surface::new(PixelFormat::RGBA8)
+    }
+}
+
+enum CachedFrameData {
+    FullSurface(Surface),
+    Reduced(ReducedLinkedFrame),
+}
+
 struct CacheEntry {
-    surface: Surface,
+    data: CachedFrameData,
     bytes: usize,
     last_used: u64,
 }
@@ -298,7 +345,10 @@ impl LinkedFrameCache {
     /// with `shown`, without mutating LRU tick/order or cloning `Surface`.
     pub fn contains_matching(&self, key: &LinkedFrameKey, shown: &Surface) -> bool {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.entries.get(key).is_some_and(|e| same_surface_tiles(&e.surface, shown))
+        inner.entries.get(key).is_some_and(|e| match &e.data {
+            CachedFrameData::FullSurface(s) => same_surface_tiles(s, shown),
+            CachedFrameData::Reduced(_) => false,
+        })
     }
 
     pub fn get(&self, key: &LinkedFrameKey) -> Option<Surface> {
@@ -307,7 +357,25 @@ impl LinkedFrameCache {
         let entry = inner.entries.get_mut(key)?;
         let old_tick = entry.last_used;
         entry.last_used = new_tick;
-        let out = entry.surface.clone();
+        let out = match &entry.data {
+            CachedFrameData::FullSurface(s) => s.clone(),
+            CachedFrameData::Reduced(r) => r.expand_to_surface(),
+        };
+        inner.order.remove(&old_tick);
+        inner.order.insert(new_tick, *key);
+        Some(out)
+    }
+
+    pub fn get_reduced(&self, key: &LinkedFrameKey) -> Option<ReducedLinkedFrame> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_tick = inner.next_tick();
+        let entry = inner.entries.get_mut(key)?;
+        let CachedFrameData::Reduced(ref r) = entry.data else {
+            return None;
+        };
+        let old_tick = entry.last_used;
+        entry.last_used = new_tick;
+        let out = r.clone();
         inner.order.remove(&old_tick);
         inner.order.insert(new_tick, *key);
         Some(out)
@@ -315,6 +383,15 @@ impl LinkedFrameCache {
 
     pub fn insert(&self, key: LinkedFrameKey, surface: Surface) {
         let bytes = Self::surface_bytes(&surface);
+        self.insert_data(key, CachedFrameData::FullSurface(surface), bytes);
+    }
+
+    pub fn insert_reduced(&self, key: LinkedFrameKey, frame: ReducedLinkedFrame) {
+        let bytes = frame.rgba8.len().max(256);
+        self.insert_data(key, CachedFrameData::Reduced(frame), bytes);
+    }
+
+    fn insert_data(&self, key: LinkedFrameKey, data: CachedFrameData, bytes: usize) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let tick = inner.next_tick();
         if let Some(old) = inner.entries.remove(&key) {
@@ -322,7 +399,7 @@ impl LinkedFrameCache {
             inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes);
         }
         inner.total_bytes = inner.total_bytes.saturating_add(bytes);
-        inner.entries.insert(key, CacheEntry { surface, bytes, last_used: tick });
+        inner.entries.insert(key, CacheEntry { data, bytes, last_used: tick });
         inner.order.insert(tick, key);
         inner.evict_to_budget();
     }
@@ -392,6 +469,22 @@ pub fn lookup_cached(
 ) -> Option<Surface> {
     let key = LinkedFrameKey::from_seq(seq, file_index, doc_size, target_fmt, preview_divisor);
     global_cache().get(&key)
+}
+
+/// Immediate O(1) non-blocking lookup of a compact reduced-resolution (`1/2` or `1/4`) linked frame.
+pub fn lookup_cached_reduced(
+    seq: &LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+) -> Option<ReducedLinkedFrame> {
+    let div = normalize_divisor(preview_divisor);
+    if div <= 1 {
+        return None;
+    }
+    let key = LinkedFrameKey::from_seq(seq, file_index, doc_size, target_fmt, div);
+    global_cache().get_reduced(&key)
 }
 
 /// Inserts a decoded surface into the global bounded LRU cache.
@@ -1123,6 +1216,273 @@ fn decode_linked_bytes(
     Ok(surface)
 }
 
+/// Decodes and downscales a pure-translation linked frame directly into a compact
+/// [`ReducedLinkedFrame`] without allocating or tiling a full-resolution `Surface`.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_linked_reduced_rgba8(
+    bytes: &[u8],
+    path: &Path,
+    seq: &LinkedSequence,
+    spec: FastDecodeSpec,
+) -> Result<Option<ReducedLinkedFrame>> {
+    if spec.div <= 1 || spec.high_quality || spec.target_fmt != PixelFormat::RGBA8 || has_skipped_fast_ext(path) {
+        return Ok(None);
+    }
+    let Some((tx, ty)) = is_pure_translation(seq.transform) else {
+        return Ok(None);
+    };
+    let Ok(img) = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()) else {
+        return Ok(None);
+    };
+    if img.icc.is_some() {
+        return Ok(None);
+    }
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > photocraft_compose::MAX_RENDER_PIXELS {
+        return Ok(None);
+    }
+    let has_alpha = matches!(img.layout(), photocraft_codecs::ChannelLayout::Rgba | photocraft_codecs::ChannelLayout::GrayA);
+    let Some(rgba) = crate::animation_sequence_cmds::img_to_rgba8(&img) else {
+        return Ok(None);
+    };
+    let scale = if seq.scale.is_finite() { seq.scale.clamp(0.05, 1.0) } else { 1.0 };
+    let owned_scaled;
+    let (fw, fh, base_px): (u32, u32, &[u8]) = if scale < 0.999 {
+        let (dw, dh, s) = crate::animation_sequence_cmds::downscale_rgba8(w, h, &rgba, scale);
+        owned_scaled = s;
+        (dw, dh, &owned_scaled)
+    } else {
+        (w, h, &rgba)
+    };
+    let (dx, dy) = crate::animation_sequence_cmds::center_offset(fw, fh, spec.doc_size, seq.center_align);
+    let (pw, ph, small) = downscale_rgba8_fast_div(fw, fh, base_px, spec.div);
+    Ok(Some(ReducedLinkedFrame {
+        width: pw,
+        height: ph,
+        ox: dx.saturating_add(tx),
+        oy: dy.saturating_add(ty),
+        full_w: fw,
+        full_h: fh,
+        div: spec.div,
+        has_alpha,
+        rgba8: Arc::new(small),
+    }))
+}
+
+/// Decodes one linked frame into the global bounded LRU cache, storing a compact
+/// [`ReducedLinkedFrame`] (4x-16x smaller, zero block expansion) when `div > 1` on a pure
+/// translation RGBA8 layer, or a full `Surface` otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_and_cache_linked(
+    seq: &LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+) -> Result<()> {
+    let div = normalize_divisor(preview_divisor);
+    let key = LinkedFrameKey::from_seq(seq, file_index, doc_size, target_fmt, div);
+    if global_cache().contains(&key) {
+        return Ok(());
+    }
+    let rel = seq
+        .files
+        .get(file_index as usize)
+        .ok_or_else(|| EngineError::Other(format!("linked frame index {file_index} out of bounds")))?;
+    let path = resolve_linked_path(&seq.base_dir, rel);
+    let bytes = crate::allocation::read_file_within(&path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
+        .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
+    let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality: false };
+    if let Some(reduced) = decode_linked_reduced_rgba8(&bytes, &path, seq, spec)? {
+        global_cache().insert_reduced(key, reduced);
+        return Ok(());
+    }
+    let surface = decode_linked_bytes(&bytes, &path, seq, spec)?;
+    global_cache().insert(key, surface);
+    Ok(())
+}
+
+/// Returns `true` when `doc` can composite directly at reduced `1/2` or `1/4` resolution from
+/// compact [`ReducedLinkedFrame`] entries during playback without full-resolution CPU expansion.
+pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
+    use photocraft_doc::{AdvancedBlending, BlendIf, BlendMode, ColorMode, LayerContent, SampleType};
+
+    if doc.mode != ColorMode::Rgb
+        || doc.depth != SampleType::U8
+        || doc.has_active_anim_fx()
+        || doc.has_active_anim_motion()
+        || doc.has_active_anim_puppet()
+    {
+        return false;
+    }
+    let mut saw_linked = false;
+    for l in &doc.layers {
+        if !l.visible {
+            continue;
+        }
+        let plain_style = l.blend == BlendMode::Normal
+            && !l.clipped
+            && l.mask.is_none()
+            && l.vector_mask.is_none()
+            && l.effects.items.is_empty()
+            && l.excluded_channels == 0
+            && l.blend_if == BlendIf::default()
+            && l.advanced == AdvancedBlending::default()
+            && l.fill_opacity >= 0.999;
+        if !plain_style {
+            return false;
+        }
+        if let Some(v) = &l.video {
+            let Some(seq) = &v.linked else { return false };
+            if v.is_empty() || is_pure_translation(seq.transform).is_none() || (!v.show_altered && v.original_frames.is_some()) {
+                return false;
+            }
+            saw_linked = true;
+            continue;
+        }
+        match &l.content {
+            LayerContent::Raster(s) if doc.is_background(l.id) && s.tile_count() == 0 => {}
+            _ => return false,
+        }
+    }
+    saw_linked
+}
+
+fn fill_premul_bg(buf: &mut [u8], default_bytes: &[u8], opacity: f32) -> bool {
+    let (r, g, b, a) = match default_bytes {
+        [r, g, b, a, ..] => (*r, *g, *b, *a),
+        _ => (0, 0, 0, 0),
+    };
+    let eff_a = ((f32::from(a) * opacity.clamp(0.0, 1.0)).round() as u32).min(255);
+    if eff_a == 0 {
+        return false;
+    }
+    let pr = ((u32::from(r) * eff_a + 127) / 255) as u8;
+    let pg = ((u32::from(g) * eff_a + 127) / 255) as u8;
+    let pb = ((u32::from(b) * eff_a + 127) / 255) as u8;
+    let pa = eff_a as u8;
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[pr, pg, pb, pa]);
+    }
+    pa == 255
+}
+
+fn composite_reduced_over(dst: &mut [u8], pw: usize, ph: usize, frame: &ReducedLinkedFrame, opacity: f32) {
+    let div = i32::from(frame.div.max(1));
+    let ox = frame.ox.div_euclid(div);
+    let oy = frame.oy.div_euclid(div);
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    let op_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if op_u8 == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let y0 = oy.max(0) as usize;
+    let y1 = oy.saturating_add(sh as i32).clamp(0, ph as i32) as usize;
+    let x0 = ox.max(0) as usize;
+    let x1 = ox.saturating_add(sw as i32).clamp(0, pw as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let src = &frame.rgba8;
+    for dy in y0..y1 {
+        let sy = (dy as i32 - oy) as usize;
+        let dst_row = dy * pw * 4;
+        let src_row = sy * sw * 4;
+        for dx in x0..x1 {
+            let sx = (dx as i32 - ox) as usize;
+            let soff = src_row + sx * 4;
+            let doff = dst_row + dx * 4;
+            let Some(&[sr, sg, sb, sa]) = src.get(soff..soff + 4) else { continue };
+            let eff_a = (u32::from(sa) * op_u8 + 127) / 255;
+            if eff_a == 0 {
+                continue;
+            }
+            if eff_a == 255 {
+                if let Some(d) = dst.get_mut(doff..doff + 4) {
+                    d.copy_from_slice(&[sr, sg, sb, 255]);
+                }
+                continue;
+            }
+            let pr = (u32::from(sr) * eff_a + 127) / 255;
+            let pg = (u32::from(sg) * eff_a + 127) / 255;
+            let pb = (u32::from(sb) * eff_a + 127) / 255;
+            let inv = 255 - eff_a;
+            if let Some(d) = dst.get_mut(doff..doff + 4) {
+                d[0] = (pr + (u32::from(d[0]) * inv + 127) / 255).min(255) as u8;
+                d[1] = (pg + (u32::from(d[1]) * inv + 127) / 255).min(255) as u8;
+                d[2] = (pb + (u32::from(d[2]) * inv + 127) / 255).min(255) as u8;
+                d[3] = (eff_a + (u32::from(d[3]) * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Composites `doc` at `frame` directly into a compact premultiplied RGBA8 buffer of size
+/// `(doc_w / div, doc_h / div)` from cached [`ReducedLinkedFrame`] entries. Returns `None` if
+/// any visible linked layer's frame at `frame` is not yet cached at `div`.
+pub fn compose_direct_reduced_playback_rgba8(
+    doc: &photocraft_doc::Document,
+    frame: usize,
+    div: u8,
+) -> Option<(u32, u32, Vec<u8>, bool)> {
+    let div = normalize_divisor(div);
+    if div <= 1 || !can_use_direct_reduced_playback(doc) {
+        return None;
+    }
+    let pw = doc.size.width.div_ceil(u32::from(div)).max(1);
+    let ph = doc.size.height.div_ceil(u32::from(div)).max(1);
+    let total_bytes = (pw as usize).checked_mul(ph as usize)?.checked_mul(4)?;
+    let target_fmt = PixelFormat::RGBA8;
+
+    enum ReducedLayerSource<'a> {
+        Linked(ReducedLinkedFrame),
+        Bg(&'a [u8]),
+    }
+
+    let mut resolved_layers: Vec<(ReducedLayerSource<'_>, f32)> = Vec::with_capacity(doc.layers.len());
+    for l in &doc.layers {
+        let props = doc.props_at(l, frame);
+        if !props.visible || props.opacity <= 0.0 {
+            continue;
+        }
+        if let Some(v) = &l.video
+            && let Some(seq) = &v.linked
+        {
+            let at = frame.min(v.len().saturating_sub(1));
+            let Some(cid) = v.cel_at(at) else { continue };
+            let Some(cel) = v.cel(cid) else { continue };
+            if let Some(idx) = cel.linked_index {
+                let reduced = lookup_cached_reduced(seq, idx, doc.size, target_fmt, div)?;
+                resolved_layers.push((ReducedLayerSource::Linked(reduced), props.opacity));
+            }
+        } else if let photocraft_doc::LayerContent::Raster(s) = &l.content {
+            resolved_layers.push((ReducedLayerSource::Bg(s.default_bytes()), props.opacity));
+        }
+    }
+
+    let mut out = vec![0u8; total_bytes];
+    let mut opaque = false;
+    for (src, opacity) in resolved_layers {
+        match src {
+            ReducedLayerSource::Bg(bg) => {
+                opaque |= fill_premul_bg(&mut out, bg, opacity);
+            }
+            ReducedLayerSource::Linked(rf) => {
+                let covers_all = !rf.has_alpha
+                    && opacity >= 0.999
+                    && rf.ox <= 0
+                    && rf.oy <= 0
+                    && rf.width >= pw
+                    && rf.height >= ph;
+                composite_reduced_over(&mut out, pw as usize, ph as usize, &rf, opacity);
+                opaque |= covers_all;
+            }
+        }
+    }
+    Some((pw, ph, out, opaque))
+}
+
 /// Decodes, scales, aligns, and non-destructively transforms one linked frame into true canvas
 /// coordinates, caching the result in the global LRU cache.
 pub fn resolve_linked_surface(
@@ -1247,35 +1607,50 @@ pub fn resolve_linked_surface_for_export(
 
 // ---------- Async Latest-Wins Background Streamer ----------
 
+/// One visible linked-sequence layer's prefetch target for multi-layer interleaved streaming.
+#[derive(Clone)]
+pub struct LinkedPrefetchTarget {
+    pub seq: Arc<LinkedSequence>,
+    pub primary_index: Option<u32>,
+    pub lookahead_indices: Vec<u32>,
+    pub doc_size: Size,
+    pub target_fmt: PixelFormat,
+    pub preview_divisor: u8,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone)]
+struct DecodeWorkItem {
+    key: LinkedFrameKey,
+    seq: Arc<LinkedSequence>,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct StreamJob {
     generation: u64,
-    seq_key: LinkedFrameKey,
-    seq: Arc<LinkedSequence>,
-    raw_primary: Option<u32>,
-    primary_index: Option<u32>,
-    lookahead_indices: Vec<u32>,
-    doc_size: Size,
-    target_fmt: PixelFormat,
-    preview_divisor: u8,
+    primary_keys: Vec<LinkedFrameKey>,
+    primary_count: usize,
+    work: Vec<DecodeWorkItem>,
     playing: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, PartialEq, Eq)]
 struct DispatchedTag {
-    primary: Option<LinkedFrameKey>,
-    lookahead: Vec<u32>,
-    seq_key: LinkedFrameKey,
+    keys: Vec<LinkedFrameKey>,
     playing: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ActiveJobInfo {
-    seq_key: LinkedFrameKey,
-    raw_primary: Option<u32>,
+    primary_keys: Vec<LinkedFrameKey>,
+    playing: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1286,18 +1661,7 @@ struct StreamerState {
     last_dispatched: Option<DispatchedTag>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct EnqueueArgs {
-    seq: Arc<LinkedSequence>,
-    primary_index: Option<u32>,
-    lookahead_indices: Vec<u32>,
-    doc_size: Size,
-    target_fmt: PixelFormat,
-    div: u8,
-    playing: bool,
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(test)]
 fn collect_uncached_work_indices(
     primary_index: Option<u32>,
     lookahead_indices: &[u32],
@@ -1316,6 +1680,68 @@ fn collect_uncached_work_indices(
         }
     }
     out
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn interleave_prefetch_targets(
+    targets: &[LinkedPrefetchTarget],
+    playing: bool,
+    mut is_cached_fn: impl FnMut(&LinkedFrameKey) -> bool,
+) -> (Vec<DecodeWorkItem>, usize, Vec<LinkedFrameKey>) {
+    let per_layer_cap = if playing { MAX_LOOKAHEAD_PLAYING } else { MAX_LOOKAHEAD_IDLE };
+    let total_lookahead_cap = per_layer_cap.saturating_mul(targets.len().clamp(1, 4));
+    let mut out = Vec::new();
+    let mut seen: Vec<LinkedFrameKey> = Vec::new();
+    let mut primary_keys = Vec::new();
+
+    for t in targets {
+        let div = normalize_divisor(t.preview_divisor);
+        if let Some(idx) = t.primary_index {
+            let key = LinkedFrameKey::from_seq(&t.seq, idx, t.doc_size, t.target_fmt, div);
+            if !primary_keys.contains(&key) {
+                primary_keys.push(key);
+            }
+            if !seen.contains(&key) && !is_cached_fn(&key) {
+                seen.push(key);
+                out.push(DecodeWorkItem {
+                    key,
+                    seq: Arc::clone(&t.seq),
+                    file_index: idx,
+                    doc_size: t.doc_size,
+                    target_fmt: t.target_fmt,
+                    preview_divisor: div,
+                });
+            }
+        }
+    }
+    let primary_count = out.len();
+
+    let max_steps = targets.iter().map(|t| t.lookahead_indices.len().min(per_layer_cap)).max().unwrap_or(0);
+    let mut lookahead_added = 0usize;
+    'outer: for step in 0..max_steps {
+        for t in targets {
+            let Some(&idx) = t.lookahead_indices.get(step) else { continue };
+            let div = normalize_divisor(t.preview_divisor);
+            let key = LinkedFrameKey::from_seq(&t.seq, idx, t.doc_size, t.target_fmt, div);
+            if seen.contains(&key) || is_cached_fn(&key) {
+                continue;
+            }
+            seen.push(key);
+            out.push(DecodeWorkItem {
+                key,
+                seq: Arc::clone(&t.seq),
+                file_index: idx,
+                doc_size: t.doc_size,
+                target_fmt: t.target_fmt,
+                preview_divisor: div,
+            });
+            lookahead_added += 1;
+            if lookahead_added >= total_lookahead_cap {
+                break 'outer;
+            }
+        }
+    }
+    (out, primary_count, primary_keys)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1341,7 +1767,8 @@ fn playback_batch_size(playing: bool) -> usize {
     }
 }
 
-/// Asynchronous background decoder implementing Latest-Wins cancellation + lookahead prefetching.
+/// Asynchronous background decoder implementing multi-layer interleaved lookahead prefetching
+/// and Latest-Wins cancellation while scrubbing.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LinkedSeqStreamer {
     generation: AtomicU64,
@@ -1377,7 +1804,10 @@ impl LinkedSeqStreamer {
                 }
                 let taken = guard.pending.take();
                 if let Some(ref j) = taken {
-                    guard.active = Some(ActiveJobInfo { seq_key: j.seq_key, raw_primary: j.raw_primary });
+                    guard.active = Some(ActiveJobInfo {
+                        primary_keys: j.primary_keys.clone(),
+                        playing: j.playing,
+                    });
                 }
                 taken
             };
@@ -1402,33 +1832,29 @@ impl LinkedSeqStreamer {
         notify_repaint();
     }
 
-    fn decode_if_uncached(&self, job: &StreamJob, idx: u32) -> bool {
-        if self.is_stale(job.generation) {
+    fn decode_item_if_uncached(&self, job_gen: u64, item: &DecodeWorkItem) -> bool {
+        if self.is_stale(job_gen) || global_cache().contains(&item.key) {
             return false;
         }
-        let key = LinkedFrameKey::from_seq(&job.seq, idx, job.doc_size, job.target_fmt, job.preview_divisor);
-        if global_cache().contains(&key) {
-            return false;
-        }
-        if resolve_linked_surface(&job.seq, idx, job.doc_size, job.target_fmt, job.preview_divisor).is_ok() {
+        if resolve_and_cache_linked(&item.seq, item.file_index, item.doc_size, item.target_fmt, item.preview_divisor).is_ok() {
             self.mark_frame_ready();
             return true;
         }
         false
     }
 
-    fn decode_chunk(&self, job: &StreamJob, chunk: &[u32]) {
+    fn decode_chunk(&self, job_gen: u64, chunk: &[DecodeWorkItem]) {
         use rayon::prelude::*;
 
         if let Some(pool) = decode_pool() {
             pool.install(|| {
-                chunk.par_iter().for_each(|&idx| {
-                    let _ = self.decode_if_uncached(job, idx);
+                chunk.par_iter().for_each(|item| {
+                    let _ = self.decode_item_if_uncached(job_gen, item);
                 });
             });
         } else {
-            for &idx in chunk {
-                let _ = self.decode_if_uncached(job, idx);
+            for item in chunk {
+                let _ = self.decode_item_if_uncached(job_gen, item);
             }
         }
     }
@@ -1437,123 +1863,106 @@ impl LinkedSeqStreamer {
         if self.is_stale(job.generation) {
             return;
         }
+        let batch = playback_batch_size(job.playing);
         if job.playing {
-            let work = collect_uncached_work_indices(job.primary_index, &job.lookahead_indices, |idx| {
-                is_cached(&job.seq, idx, job.doc_size, job.target_fmt, job.preview_divisor)
-            });
-            let batch = playback_batch_size(true);
-            for (chunk_idx, chunk) in work.chunks(batch).enumerate() {
+            for (chunk_idx, chunk) in job.work.chunks(batch).enumerate() {
                 if self.is_stale(job.generation) {
                     return;
                 }
                 if chunk_idx > 0 && self.has_pending() {
                     return;
                 }
-                self.decode_chunk(&job, chunk);
+                self.decode_chunk(job.generation, chunk);
             }
             return;
         }
-        if let Some(primary) = job.primary_index {
-            let _ = self.decode_if_uncached(&job, primary);
+        let (primaries, lookahead) = job.work.split_at(job.primary_count.min(job.work.len()));
+        if !primaries.is_empty() {
+            self.decode_chunk(job.generation, primaries);
         }
-        let lookahead = collect_uncached_work_indices(None, &job.lookahead_indices, |idx| {
-            job.primary_index == Some(idx) || is_cached(&job.seq, idx, job.doc_size, job.target_fmt, job.preview_divisor)
-        });
-        for chunk in lookahead.chunks(playback_batch_size(false)) {
+        for chunk in lookahead.chunks(batch) {
             if self.is_stale(job.generation) {
                 return;
             }
-            self.decode_chunk(&job, chunk);
+            self.decode_chunk(job.generation, chunk);
         }
     }
 
-    fn enqueue(&self, args: EnqueueArgs) {
-        let div = normalize_divisor(args.div);
-        let playing = args.playing || is_playback_active();
-        let uncached_primary = args
-            .primary_index
-            .filter(|&idx| !is_cached(&args.seq, idx, args.doc_size, args.target_fmt, div));
-        let uncached_lookahead: Vec<u32> = cap_lookahead(
-            args.lookahead_indices
-                .into_iter()
-                .filter(|&idx| !is_cached(&args.seq, idx, args.doc_size, args.target_fmt, div))
-                .collect(),
-            playing,
-        );
-        if uncached_primary.is_none() && uncached_lookahead.is_empty() {
+    fn enqueue_single_urgent(&self, target: LinkedPrefetchTarget) {
+        let playing = is_playback_active();
+        let div = normalize_divisor(target.preview_divisor);
+        let Some(idx) = target.primary_index else { return };
+        let key = LinkedFrameKey::from_seq(&target.seq, idx, target.doc_size, target.target_fmt, div);
+        if global_cache().contains(&key) {
             return;
         }
-        let seq_key = LinkedFrameKey::from_seq(&args.seq, 0, args.doc_size, args.target_fmt, div);
-        let tag = DispatchedTag {
-            primary: uncached_primary.map(|idx| LinkedFrameKey::from_seq(&args.seq, idx, args.doc_size, args.target_fmt, div)),
-            lookahead: uncached_lookahead.clone(),
-            seq_key,
-            playing,
+        let item = DecodeWorkItem {
+            key,
+            seq: target.seq,
+            file_index: idx,
+            doc_size: target.doc_size,
+            target_fmt: target.target_fmt,
+            preview_divisor: div,
         };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let same_active = state.active.is_some_and(|a| a.seq_key == seq_key);
-        if state.last_dispatched.as_ref() == Some(&tag) && (state.pending.is_some() || same_active) {
-            return;
-        }
-        state.last_dispatched = Some(tag);
-
-        if playing {
-            let same_pending = state.pending.as_ref().is_some_and(|p| p.seq_key == seq_key);
-            let job_gen = if same_active || same_pending {
-                self.generation.load(Ordering::Acquire)
-            } else {
-                self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
-            };
-            let keep_lookahead = if uncached_lookahead.is_empty() && same_pending {
-                state.pending.as_ref().map_or_else(Vec::new, |p| p.lookahead_indices.clone())
-            } else {
-                uncached_lookahead
-            };
-            state.pending = Some(StreamJob {
-                generation: job_gen,
-                seq_key,
-                seq: args.seq,
-                raw_primary: args.primary_index,
-                primary_index: uncached_primary,
-                lookahead_indices: keep_lookahead,
-                doc_size: args.doc_size,
-                target_fmt: args.target_fmt,
-                preview_divisor: div,
-                playing: true,
-            });
-            self.cvar.notify_one();
-            return;
-        }
-
-        if let Some(pending) = state.pending.as_mut()
-            && pending.seq_key == seq_key
-            && pending.raw_primary == args.primary_index
-        {
-            if !uncached_lookahead.is_empty() {
-                pending.lookahead_indices = uncached_lookahead;
+        if playing && let Some(pending) = state.pending.as_mut() {
+            if !pending.work.iter().any(|w| w.key == key) {
+                pending.work.insert(0, item);
+                pending.primary_count += 1;
+                if !pending.primary_keys.contains(&key) {
+                    pending.primary_keys.push(key);
+                }
+                self.cvar.notify_one();
             }
-            pending.primary_index = pending.primary_index.or(uncached_primary);
-            self.cvar.notify_one();
             return;
         }
-
-        let same_active_primary = state.active.is_some_and(|a| a.seq_key == seq_key && a.raw_primary == args.primary_index);
-        let job_gen = if same_active_primary {
+        let job_gen = if playing && state.active.as_ref().is_some_and(|a| a.playing) {
             self.generation.load(Ordering::Acquire)
         } else {
             self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
         };
         state.pending = Some(StreamJob {
             generation: job_gen,
-            seq_key,
-            seq: args.seq,
-            raw_primary: args.primary_index,
-            primary_index: uncached_primary,
-            lookahead_indices: uncached_lookahead,
-            doc_size: args.doc_size,
-            target_fmt: args.target_fmt,
-            preview_divisor: div,
-            playing: false,
+            primary_keys: vec![key],
+            primary_count: 1,
+            work: vec![item],
+            playing,
+        });
+        state.last_dispatched = Some(DispatchedTag { keys: vec![key], playing });
+        self.cvar.notify_one();
+    }
+
+    fn enqueue_batch(&self, targets: Vec<LinkedPrefetchTarget>, playing: bool) {
+        let playing = playing || is_playback_active();
+        let (work, primary_count, primary_keys) = interleave_prefetch_targets(&targets, playing, |key| global_cache().contains(key));
+        if work.is_empty() {
+            return;
+        }
+        let keys: Vec<LinkedFrameKey> = work.iter().map(|w| w.key).collect();
+        let tag = DispatchedTag { keys, playing };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.last_dispatched.as_ref() == Some(&tag) && (state.pending.is_some() || state.active.is_some()) {
+            return;
+        }
+        state.last_dispatched = Some(tag);
+
+        let keep_active_gen = if playing {
+            state.active.as_ref().is_some_and(|a| a.playing)
+                || state.pending.as_ref().is_some_and(|p| p.playing)
+        } else {
+            state.active.as_ref().is_some_and(|a| !a.playing && a.primary_keys == primary_keys)
+        };
+        let job_gen = if keep_active_gen {
+            self.generation.load(Ordering::Acquire)
+        } else {
+            self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+        };
+        state.pending = Some(StreamJob {
+            generation: job_gen,
+            primary_keys,
+            primary_count,
+            work,
+            playing,
         });
         self.cvar.notify_one();
     }
@@ -1565,7 +1974,8 @@ fn global_streamer() -> &'static Arc<LinkedSeqStreamer> {
     STREAMER.get_or_init(LinkedSeqStreamer::start)
 }
 
-/// Enqueues an async decode for `file_index` (preserving in-flight playback jobs when playing).
+/// Enqueues an async decode for `file_index`, merging into pending playback batches when playing
+/// so simultaneous linked layers never cancel each other.
 pub fn request_frame(
     seq: Arc<LinkedSequence>,
     file_index: u32,
@@ -1574,23 +1984,28 @@ pub fn request_frame(
     preview_divisor: u8,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
-    global_streamer().enqueue(EnqueueArgs {
+    global_streamer().enqueue_single_urgent(LinkedPrefetchTarget {
         seq,
         primary_index: Some(file_index),
         lookahead_indices: Vec::new(),
         doc_size,
         target_fmt,
-        div: preview_divisor,
-        playing: is_playback_active(),
+        preview_divisor,
     });
     #[cfg(target_arch = "wasm32")]
     let _ = (seq, file_index, doc_size, target_fmt, preview_divisor);
 }
 
+/// Enqueues one interleaved multi-layer prefetch batch across all visible linked layers so
+/// frame `N+1` of every layer decodes before frame `N+2`, without layers cancelling each other.
+pub fn request_lookahead_batch(targets: Vec<LinkedPrefetchTarget>, playing: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    global_streamer().enqueue_batch(targets, playing);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (targets, playing);
+}
+
 /// Enqueues an async decode for an optional primary frame plus upcoming lookahead frames.
-///
-/// When `playing == true`, avoids cancelling an active job on the same sequence and divisor,
-/// updating only the pending lookahead window so in-flight frames finish and wake the UI.
 pub fn request_lookahead(
     seq: Arc<LinkedSequence>,
     primary_index: Option<u32>,
@@ -1600,18 +2015,17 @@ pub fn request_lookahead(
     preview_divisor: u8,
     playing: bool,
 ) {
-    #[cfg(not(target_arch = "wasm32"))]
-    global_streamer().enqueue(EnqueueArgs {
-        seq,
-        primary_index,
-        lookahead_indices,
-        doc_size,
-        target_fmt,
-        div: preview_divisor,
+    request_lookahead_batch(
+        vec![LinkedPrefetchTarget {
+            seq,
+            primary_index,
+            lookahead_indices,
+            doc_size,
+            target_fmt,
+            preview_divisor,
+        }],
         playing,
-    });
-    #[cfg(target_arch = "wasm32")]
-    let _ = (seq, primary_index, lookahead_indices, doc_size, target_fmt, preview_divisor, playing);
+    );
 }
 
 /// Returns `true` while the background streamer is decoding or has a pending job.
@@ -2082,6 +2496,98 @@ mod tests {
         scaled.transform = [1.5, 0.0, 0.0, 1.5, 0.0, 0.0];
         assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &scaled, doc_sz, 1).unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interleave_prefetch_targets_alternates_layers_by_frame_step() {
+        let mk_seq = |name: &str| {
+            Arc::new(LinkedSequence {
+                base_dir: name.into(),
+                files: (0..8).map(|i| format!("f{i}.png")).collect(),
+                center_align: true,
+                scale: 1.0,
+                transform: LinkedSequence::IDENTITY_TRANSFORM,
+            })
+        };
+        let a = mk_seq("layer_a");
+        let b = mk_seq("layer_b");
+        let targets = vec![
+            LinkedPrefetchTarget {
+                seq: Arc::clone(&a),
+                primary_index: Some(0),
+                lookahead_indices: vec![1, 2, 3],
+                doc_size: Size::new(32, 32),
+                target_fmt: PixelFormat::RGBA8,
+                preview_divisor: 1,
+            },
+            LinkedPrefetchTarget {
+                seq: Arc::clone(&b),
+                primary_index: Some(0),
+                lookahead_indices: vec![1, 2, 3],
+                doc_size: Size::new(32, 32),
+                target_fmt: PixelFormat::RGBA8,
+                preview_divisor: 1,
+            },
+        ];
+        let (work, primary_count, _) = interleave_prefetch_targets(&targets, true, |_| false);
+        assert_eq!(primary_count, 2);
+        let order: Vec<(&str, u32)> = work.iter().map(|w| (w.seq.base_dir.as_str(), w.file_index)).collect();
+        assert_eq!(
+            order,
+            vec![
+                ("layer_a", 0),
+                ("layer_b", 0),
+                ("layer_a", 1),
+                ("layer_b", 1),
+                ("layer_a", 2),
+                ("layer_b", 2),
+                ("layer_a", 3),
+                ("layer_b", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn reduced_linked_cache_stores_compact_bytes_and_composites_directly() {
+        let dir = std::env::temp_dir().join(format!("pc_reduced_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "f0.png", [200, 100, 50, 255]);
+
+        let seq = Arc::new(LinkedSequence {
+            base_dir: dir.to_string_lossy().into_owned(),
+            files: vec!["f0.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        });
+        let doc_sz = Size::new(8, 8);
+        clear_cache();
+        resolve_and_cache_linked(&seq, 0, doc_sz, PixelFormat::RGBA8, 4).unwrap();
+        let rf = lookup_cached_reduced(&seq, 0, doc_sz, PixelFormat::RGBA8, 4).expect("div=4 must cache compact reduced frame");
+        assert_eq!((rf.width, rf.height, rf.rgba8.len()), (2, 2, 2 * 2 * 4));
+
+        let mut doc = Document::new("reduced-play", doc_sz, ColorMode::Rgb, SampleType::U8);
+        doc.layers.clear();
+        let mut layer = Layer::raster("Seq", PixelFormat::RGBA8);
+        let cel = photocraft_doc::Cel {
+            surface: Surface::new(PixelFormat::RGBA8),
+            kind: photocraft_doc::CelKind::Key,
+            linked_index: Some(0),
+            label: photocraft_doc::LabelColor::default(),
+        };
+        let mut v = photocraft_doc::VideoData::from_cels(vec![cel], vec![photocraft_doc::CelId(1)], 24.0);
+        v.linked = Some(Arc::clone(&seq));
+        v.show_altered = true;
+        layer.video = Some(v);
+        doc.layers.push(layer);
+        assert!(can_use_direct_reduced_playback(&doc));
+        let (pw, ph, premul, opaque) = compose_direct_reduced_playback_rgba8(&doc, 0, 4).expect("direct reduced compose");
+        assert_eq!((pw, ph, premul.len(), opaque), (2, 2, 16, true));
+        assert_eq!(&premul[..4], &[200, 100, 50, 255]);
+
+        clear_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

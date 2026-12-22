@@ -33,12 +33,12 @@ pub use ffmpeg::{
 
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
 #[cfg(any(not(target_arch = "wasm32"), test))]
-const CHUNKED_EXPORT_THRESHOLD_FRAMES: usize = 500;
+const CHUNKED_EXPORT_THRESHOLD_FRAMES: usize = 120;
 #[cfg(any(not(target_arch = "wasm32"), test))]
-const DEFAULT_EXPORT_CHUNK_FRAMES: usize = 250;
+const DEFAULT_EXPORT_CHUNK_FRAMES: usize = 100;
 const MAX_EXPORT_CHUNK_FRAMES: usize = 2_000;
 #[cfg(any(not(target_arch = "wasm32"), test))]
-const CHUNK_MANIFEST_VERSION: u32 = 1;
+const CHUNK_MANIFEST_VERSION: u32 = 2;
 const MAX_STATIC_FLATTEN_AREA: u64 = 64_000_000;
 #[cfg(not(target_arch = "wasm32"))]
 const STREAM_CHANNEL_CAPACITY: usize = 4;
@@ -2078,6 +2078,7 @@ struct PlayblastJobConfig {
     include_audio: bool,
     configured_ffmpeg: String,
     chunk_size: Option<usize>,
+    fresh: bool,
 }
 
 fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
@@ -2420,20 +2421,124 @@ fn spawn_render_producer_range(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_render_producer(
-    cfg: &PlayblastJobConfig,
-    as_video_nv12: bool,
-    seq_fmt: PlayblastFormat,
-    ctx: &JobCtx,
-) -> Result<RenderProducer> {
-    spawn_render_producer_range(cfg, (cfg.from, cfg.to), as_video_nv12, seq_fmt, ctx)
+struct SequenceExportOutcome {
+    unique_rendered: usize,
+    resumed_frames: usize,
+    audio_path: Option<PathBuf>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SequenceManifest {
+    version: u32,
+    width: u32,
+    height: u32,
+    format: String,
+    stem: String,
+    from: usize,
+    to: usize,
+    transparent_bg: bool,
+    frame_stamps: Vec<u64>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl SequenceManifest {
+    fn settings_match(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.width == other.width
+            && self.height == other.height
+            && self.format == other.format
+            && self.stem == other.stem
+            && self.from == other.from
+            && self.to == other.to
+            && self.transparent_bg == other.transparent_bg
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn seq_manifest_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!(".{stem}.playblast_seq_manifest.json"))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn read_seq_manifest(dir: &Path, stem: &str) -> Option<SequenceManifest> {
+    let raw = std::fs::read_to_string(seq_manifest_path(dir, stem)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn write_seq_manifest(dir: &Path, stem: &str, manifest: &SequenceManifest) -> Result<()> {
+    let final_path = seq_manifest_path(dir, stem);
+    let tmp_path = dir.join(format!(".{stem}.playblast_seq_manifest.json.tmp"));
+    let json_bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| EngineError::Other(format!("serialize sequence manifest: {e}")))?;
+    std::fs::write(&tmp_path, json_bytes)
+        .map_err(|e| EngineError::Other(format!("write `{}`: {e}", tmp_path.display())))?;
+    std::fs::rename(&tmp_path, &final_path)
+        .map_err(|e| EngineError::Other(format!("commit `{}`: {e}", final_path.display())))?;
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cleanup_files(files: &[PathBuf]) {
-    for p in files {
-        let _ = std::fs::remove_file(p);
+fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp_name = final_path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| "frame.tmp".into());
+    let tmp_path = final_path.with_file_name(tmp_name);
+    if let Err(err) = crate::file_cmds::write_file(&tmp_path.to_string_lossy(), bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
+    if let Err(e) = std::fs::rename(&tmp_path, final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(EngineError::Other(format!("commit `{}`: {e}", final_path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn coalesce_missing_spans(from: usize, resumed: &[bool]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < resumed.len() {
+        if resumed[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < resumed.len() && !resumed[i] {
+            i += 1;
+        }
+        spans.push((from + start, from + i - 1));
+    }
+    spans
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn plan_sequence_resume(
+    dir: &Path,
+    desired: &SequenceManifest,
+    fresh: bool,
+) -> Result<(Vec<bool>, usize)> {
+    let existing = if fresh { None } else { read_seq_manifest(dir, &desired.stem) };
+    let mut resumed = vec![false; desired.frame_stamps.len()];
+    let mut resumed_count = 0usize;
+    if let Some(prev) = existing.filter(|p| p.settings_match(desired)) {
+        for (idx, &stamp) in desired.frame_stamps.iter().enumerate() {
+            if prev.frame_stamps.get(idx).copied() != Some(stamp) {
+                continue;
+            }
+            let f = desired.from + idx;
+            let file_path = dir.join(format!("{}_{f:04}.{}", desired.stem, desired.format));
+            if std::fs::metadata(&file_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                resumed[idx] = true;
+                resumed_count += 1;
+            }
+        }
+    }
+    write_seq_manifest(dir, &desired.stem, desired)?;
+    Ok((resumed, resumed_count))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2442,70 +2547,91 @@ fn export_playblast_sequence_streaming(
     dir: &Path,
     seq_fmt: PlayblastFormat,
     with_wav: bool,
+    frame_stamps: &[u64],
     ctx: &JobCtx,
-) -> Result<(usize, Option<PathBuf>)> {
+) -> Result<SequenceExportOutcome> {
     use std::sync::atomic::Ordering;
 
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", dir.display())))?;
     let stem = crate::video_cmds::safe_stem(&cfg.base.name);
     let ext = seq_fmt.ext();
     let total = cfg.to - cfg.from + 1;
-    let mut created_files: Vec<PathBuf> = Vec::with_capacity(total + 1);
+    let manifest = SequenceManifest {
+        version: CHUNK_MANIFEST_VERSION,
+        width: cfg.out_w,
+        height: cfg.out_h,
+        format: ext.to_string(),
+        stem: stem.clone(),
+        from: cfg.from,
+        to: cfg.to,
+        transparent_bg: cfg.transparent_bg,
+        frame_stamps: frame_stamps.to_vec(),
+    };
+    let (resumed, resumed_frames) = plan_sequence_resume(dir, &manifest, cfg.fresh)?;
+    let spans = coalesce_missing_spans(cfg.from, &resumed);
+    let base_frac = if with_wav { 0.90 } else { 1.0 };
+    let mut done = resumed_frames;
+    let mut unique_rendered = 0usize;
+    if resumed_frames > 0 {
+        ctx.progress(
+            base_frac * (done as f32 / total.max(1) as f32),
+            &format!("Resumed {resumed_frames} / {total} frames..."),
+        );
+    }
 
-    let RenderProducer { rx, unique_count, handle: render_handle } = spawn_render_producer(cfg, false, seq_fmt, ctx)?;
-    for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+    for (span_from, span_to) in spans {
         if ctx.cancelled() {
-            drop(rx);
-            let _ = render_handle.join();
-            cleanup_files(&created_files);
             return Err(EngineError::Cancelled);
         }
-        let bytes = match rx.recv() {
-            Ok(Ok(b)) => b,
-            Ok(Err(err)) => {
+        let RenderProducer { rx, unique_count, handle: render_handle } =
+            spawn_render_producer_range(cfg, (span_from, span_to), false, seq_fmt, ctx)?;
+        for f in span_from..=span_to {
+            if ctx.cancelled() {
                 drop(rx);
                 let _ = render_handle.join();
-                cleanup_files(&created_files);
+                return Err(EngineError::Cancelled);
+            }
+            let bytes = match rx.recv() {
+                Ok(Ok(b)) => b,
+                Ok(Err(err)) => {
+                    drop(rx);
+                    let _ = render_handle.join();
+                    return Err(err);
+                }
+                Err(_) => break,
+            };
+            let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
+            if let Err(err) = write_file_atomic(&file_path, &bytes) {
+                drop(rx);
+                let _ = render_handle.join();
                 return Err(err);
             }
-            Err(_) => break,
-        };
-        let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
-        if let Err(err) = crate::file_cmds::write_file(&file_path.to_string_lossy(), &bytes) {
-            drop(rx);
-            let _ = render_handle.join();
-            cleanup_files(&created_files);
-            return Err(err);
+            done += 1;
+            ctx.progress(base_frac * (done as f32 / total.max(1) as f32), &format!("Exporting frame {done} / {total}..."));
         }
-        created_files.push(file_path);
-        let done = idx + 1;
-        let base_frac = if with_wav { 0.90 } else { 1.0 };
-        ctx.progress(base_frac * (done as f32 / total.max(1) as f32), &format!("Exporting frame {done} / {total}..."));
+        let _ = render_handle.join();
+        unique_rendered += unique_count.load(Ordering::Relaxed);
     }
-    let _ = render_handle.join();
 
     let mut audio_out = None;
     if with_wav && let Some(audio) = cfg.base.audio.as_ref() {
         let (fps_num, fps_den) = rational_fps(cfg.fps);
         let wav_path = dir.join(format!("{stem}_audio.wav"));
         match audio_mix::write_mixed_wav_to_path(audio, cfg.from, cfg.to, fps_num, fps_den, &wav_path, ctx) {
-            Ok(true) => {
-                created_files.push(wav_path.clone());
-                audio_out = Some(wav_path);
-            }
+            Ok(true) => audio_out = Some(wav_path),
             Ok(false) => {}
             Err(err) => {
-                cleanup_files(&created_files);
+                let _ = std::fs::remove_file(&wav_path);
                 return Err(err);
             }
         }
     }
     if ctx.cancelled() {
-        cleanup_files(&created_files);
         return Err(EngineError::Cancelled);
     }
+    let _ = std::fs::remove_file(seq_manifest_path(dir, &stem));
     ctx.progress(1.0, "Export complete");
-    Ok((unique_count.load(Ordering::Relaxed), audio_out))
+    Ok(SequenceExportOutcome { unique_rendered, resumed_frames, audio_path: audio_out })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2582,18 +2708,21 @@ struct ChunkManifest {
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
 impl ChunkManifest {
-    fn settings_match(&self, other: &Self) -> bool {
+    fn non_encoder_settings_match(&self, other: &Self) -> bool {
         self.version == other.version
             && self.width == other.width
             && self.height == other.height
             && self.fps_num == other.fps_num
             && self.fps_den == other.fps_den
             && self.format == other.format
-            && self.encoder == other.encoder
             && self.video_preset == other.video_preset
             && self.from == other.from
             && self.to == other.to
             && self.chunk_size == other.chunk_size
+    }
+
+    fn settings_match(&self, other: &Self) -> bool {
+        self.non_encoder_settings_match(other) && self.encoder == other.encoder
     }
 }
 
@@ -2654,23 +2783,472 @@ fn hash_u64_mix(acc: u64, value: u64) -> u64 {
     h
 }
 
+/// Summary of an unfinished Playblast export saved on disk that can be resumed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumablePlayblastInfo {
+    pub path: String,
+    pub format: String,
+    pub completed: usize,
+    pub total: usize,
+    pub from: usize,
+    pub to: usize,
+    pub is_sequence: bool,
+}
+
+/// Inspects `path` for an unfinished chunked video export or image sequence export on disk.
+pub fn inspect_resumable_export(path: &Path, doc_stem: &str) -> Option<ResumablePlayblastInfo> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let chunk_dir = chunk_dir_for_output(path);
+        if let Some(m) = read_chunk_manifest(&chunk_dir)
+            && m.version == CHUNK_MANIFEST_VERSION
+            && !m.chunk_stamps.is_empty()
+        {
+            let completed = (0..m.chunk_stamps.len())
+                .filter(|&i| std::fs::metadata(chunk_file_path(&chunk_dir, i, &m.format)).is_ok_and(|md| md.is_file() && md.len() > 0))
+                .count();
+            if completed > 0 {
+                return Some(ResumablePlayblastInfo {
+                    path: path.to_string_lossy().into_owned(),
+                    format: m.format,
+                    completed,
+                    total: m.chunk_stamps.len(),
+                    from: m.from,
+                    to: m.to,
+                    is_sequence: false,
+                });
+            }
+        }
+        let stem = crate::video_cmds::safe_stem(doc_stem);
+        if let Some(m) = read_seq_manifest(path, &stem)
+            && m.version == CHUNK_MANIFEST_VERSION
+            && !m.frame_stamps.is_empty()
+        {
+            let completed = (0..m.frame_stamps.len())
+                .filter(|&i| {
+                    let f = m.from + i;
+                    std::fs::metadata(path.join(format!("{}_{f:04}.{}", m.stem, m.format)))
+                        .is_ok_and(|md| md.is_file() && md.len() > 0)
+                })
+                .count();
+            if completed > 0 && completed < m.frame_stamps.len() {
+                return Some(ResumablePlayblastInfo {
+                    path: path.to_string_lossy().into_owned(),
+                    format: m.format,
+                    completed,
+                    total: m.frame_stamps.len(),
+                    from: m.from,
+                    to: m.to,
+                    is_sequence: true,
+                });
+            }
+        }
+        None
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, doc_stem);
+        None
+    }
+}
+
+/// Explicitly deletes saved intermediate chunk/sequence resume state for `path`.
+pub fn discard_resumable_export(path: &Path, doc_stem: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let chunk_dir = chunk_dir_for_output(path);
+        if chunk_dir.exists() {
+            let _ = std::fs::remove_dir_all(&chunk_dir);
+        }
+        let stem = crate::video_cmds::safe_stem(doc_stem);
+        let manifest = seq_manifest_path(path, &stem);
+        if manifest.exists() {
+            let _ = std::fs::remove_file(&manifest);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (path, doc_stem);
+}
+
 #[cfg(any(not(target_arch = "wasm32"), test))]
-fn compute_chunk_stamp(doc: &Document, chunk_from: usize, chunk_to: usize, use_camera: bool) -> u64 {
+struct Blake3StdHasher(blake3::Hasher);
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl Blake3StdHasher {
+    fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    fn finish_u64(&self) -> u64 {
+        let digest = self.0.finalize();
+        let b = digest.as_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl std::hash::Hasher for Blake3StdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        self.finish_u64()
+    }
+}
+
+/// Memoizes per-tile pixel hashes and external linked file metadata during one export so
+/// cross-process persistent stamps stay both fast and 100% deterministic across restarts.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Default)]
+struct PersistentStampCache {
+    tile_hashes: std::collections::HashMap<usize, [u8; 32]>,
+    file_meta: std::collections::HashMap<PathBuf, (u64, u128)>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl PersistentStampCache {
+    fn hash_surface(&mut self, surf: &photocraft_raster::Surface, h: &mut Blake3StdHasher) {
+        use std::hash::Hash;
+
+        (surf.format().mode as u8).hash(h);
+        (surf.format().sample as u8).hash(h);
+        surf.format().alpha.hash(h);
+        surf.default_bytes().hash(h);
+        surf.tile_count().hash(h);
+        for (coord, tile) in surf.tiles() {
+            coord.tx.hash(h);
+            coord.ty.hash(h);
+            let ptr = Arc::as_ptr(tile) as usize;
+            let digest = *self.tile_hashes.entry(ptr).or_insert_with(|| {
+                let bytes = tile.bytes();
+                *blake3::hash(&bytes).as_bytes()
+            });
+            h.0.update(&digest);
+        }
+    }
+
+    fn hash_linked_file(&mut self, base_dir: &str, rel: &str, h: &mut Blake3StdHasher) {
+        use std::hash::Hash;
+
+        base_dir.hash(h);
+        rel.hash(h);
+        let full = crate::linked_seq_cache::resolve_linked_path(base_dir, rel);
+        let (len, mtime_ns) = *self.file_meta.entry(full.clone()).or_insert_with(|| {
+            match std::fs::metadata(&full) {
+                Ok(md) => {
+                    let mtime = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    (md.len(), mtime)
+                }
+                Err(_) => (0, 0),
+            }
+        });
+        len.hash(h);
+        mtime_ns.hash(h);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn hash_persistent_camera(doc: &Document, frame: usize, fps: f32, use_camera: bool, h: &mut Blake3StdHasher) {
+    use std::hash::Hash;
+
+    use_camera.hash(h);
+    if !use_camera {
+        return;
+    }
+    let Some(cam) = doc.active_camera_at(frame).filter(|c| c.enabled) else {
+        0u8.hash(h);
+        return;
+    };
+    1u8.hash(h);
+    cam.aspect_preset.hash(h);
+    cam.eval_final_at(frame, fps).hash_into(h);
+    cam.motion_blur.hash_into(h);
+    cam.multiplane.hash_into(h);
+    if cam.multiplane.enabled {
+        cam.multiplane.eval_depth_at(frame).hash_into(h);
+    }
+    if cam.motion_blur.enabled && cam.motion_blur.shutter_angle > 0.0 {
+        let half = 0.5 * f64::from(cam.motion_blur.shutter_angle) / 360.0;
+        cam.eval_final_at_f64((frame as f64) - half, fps).hash_into(h);
+        cam.eval_final_at_f64((frame as f64) + half, fps).hash_into(h);
+    }
+    cam.post_fx.hash_into(h);
+    cam.particles.hash_into(h);
+    cam.hash_fx_at(frame, h);
+    let pf = cam.eval_post_fx_at(frame);
+    if cam.has_active_particles_at(frame) || (pf.is_active() && pf.film_grain.enabled && pf.film_grain.animated) {
+        frame.hash(h);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn hash_persistent_layer_content(
+    l: &photocraft_doc::Layer,
+    frame: usize,
+    cache: &mut PersistentStampCache,
+    h: &mut Blake3StdHasher,
+) {
+    use photocraft_doc::LayerContent;
+    use std::hash::Hash;
+
+    if let Some(v) = &l.video {
+        1u8.hash(h);
+        if v.is_empty() {
+            0u8.hash(h);
+            return;
+        }
+        let at = frame.min(v.len().saturating_sub(1));
+        if !v.show_altered
+            && let Some(orig) = v.original_frames.as_ref().and_then(|fs| fs.get(at))
+        {
+            2u8.hash(h);
+            cache.hash_surface(orig, h);
+            return;
+        }
+        let Some(cid) = v.cel_at(at) else {
+            0u8.hash(h);
+            return;
+        };
+        let Some(cel) = v.cel(cid) else {
+            0u8.hash(h);
+            return;
+        };
+        if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
+            3u8.hash(h);
+            idx.hash(h);
+            seq.center_align.hash(h);
+            seq.scale.to_bits().hash(h);
+            for m in seq.transform {
+                m.to_bits().hash(h);
+            }
+            if let Some(rel) = seq.files.get(idx as usize) {
+                cache.hash_linked_file(&seq.base_dir, rel, h);
+            }
+        } else {
+            4u8.hash(h);
+            cache.hash_surface(&cel.surface, h);
+        }
+        return;
+    }
+
+    0u8.hash(h);
+    match &l.content {
+        LayerContent::Raster(s) => {
+            1u8.hash(h);
+            cache.hash_surface(s, h);
+        }
+        LayerContent::Group(g) => {
+            2u8.hash(h);
+            g.artboard.is_some().hash(h);
+            g.children.len().hash(h);
+        }
+        other => {
+            3u8.hash(h);
+            let dbg = format!("{other:?}");
+            h.0.update(dbg.as_bytes());
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Copy)]
+struct PersistentLayerHashCtx<'a> {
+    doc: &'a Document,
+    frame: usize,
+    fps: f32,
+    scene_duration: usize,
+    timeline_step: u32,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn hash_persistent_layer_anim(
+    l: &photocraft_doc::Layer,
+    fx_enabled: bool,
+    ctx: PersistentLayerHashCtx<'_>,
+    cache: &mut PersistentStampCache,
+    h: &mut Blake3StdHasher,
+) {
+    use std::hash::Hash;
+
+    if let Some(fx) = l.anim_fx.as_deref() {
+        1u8.hash(h);
+        fx.hash_scalars_into(h);
+        if let Some(m) = &fx.motion_mask {
+            cache.hash_surface(&m.surface, h);
+        }
+        if fx_enabled && fx.has_any_effect() {
+            let eff_fx: std::borrow::Cow<'_, photocraft_doc::LayerAnimFx> =
+                if let Some(m) = l.anim_motion.as_deref().filter(|m| m.is_active() && m.has_fx_keys()) {
+                    std::borrow::Cow::Owned(m.eval_fx_at(fx, ctx.frame))
+                } else {
+                    std::borrow::Cow::Borrowed(fx)
+                };
+            let (phase, env) = eff_fx.timing.eval_time_and_envelope_stepped(ctx.frame, ctx.fps, ctx.scene_duration, ctx.timeline_step);
+            if eff_fx.uses_continuous_phase() {
+                phase.to_bits().hash(h);
+            }
+            env.to_bits().hash(h);
+            if eff_fx.line_boil.enabled {
+                eff_fx.line_boil.eval_step_seed(ctx.frame, ctx.timeline_step).hash(h);
+            }
+        }
+    } else {
+        0u8.hash(h);
+    }
+    if let Some(m) = l.anim_motion.as_deref().filter(|m| m.is_active()) {
+        1u8.hash(h);
+        m.hash_at(ctx.frame, l.z_depth, h);
+    } else {
+        0u8.hash(h);
+    }
+    if let Some(p) = l.anim_puppet.as_deref().filter(|p| p.is_active()) {
+        1u8.hash(h);
+        p.hash_at(ctx.frame, h);
+    } else {
+        0u8.hash(h);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn hash_persistent_layer_masks_and_fx(
+    l: &photocraft_doc::Layer,
+    cache: &mut PersistentStampCache,
+    h: &mut Blake3StdHasher,
+) {
+    use std::hash::Hash;
+
+    if !l.effects.items.is_empty() {
+        let dbg = format!("{:?}", l.effects);
+        h.0.update(dbg.as_bytes());
+    }
+    if let Some(mask) = &l.mask {
+        1u8.hash(h);
+        mask.enabled.hash(h);
+        mask.density.to_bits().hash(h);
+        mask.feather.to_bits().hash(h);
+        cache.hash_surface(&mask.surface, h);
+    } else {
+        0u8.hash(h);
+    }
+    if let Some(vm) = &l.vector_mask
+        && let Ok(bytes) = serde_json::to_vec(vm)
+    {
+        h.0.update(&bytes);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn hash_persistent_layer_tree(
+    ctx: PersistentLayerHashCtx<'_>,
+    l: &photocraft_doc::Layer,
+    depth: usize,
+    cache: &mut PersistentStampCache,
+    h: &mut Blake3StdHasher,
+) {
+    use photocraft_doc::{LayerContent, MAX_GROUP_DEPTH};
+    use std::hash::Hash;
+
+    let props = ctx.doc.props_at(l, ctx.frame);
+    props.visible.hash(h);
+    if !props.visible {
+        return;
+    }
+    props.opacity.to_bits().hash(h);
+    (props.blend as u8).hash(h);
+    props.fx_enabled.hash(h);
+    l.fill_opacity.to_bits().hash(h);
+    l.clipped.hash(h);
+    l.ignore_camera.hash(h);
+    l.z_depth.to_bits().hash(h);
+    l.maintain_size.hash(h);
+    l.excluded_channels.hash(h);
+    l.advanced.hash(h);
+    l.blend_if.hash(h);
+    hash_persistent_layer_anim(l, props.fx_enabled, ctx, cache, h);
+    hash_persistent_layer_masks_and_fx(l, cache, h);
+    hash_persistent_layer_content(l, ctx.frame, cache, h);
+    if depth < MAX_GROUP_DEPTH
+        && let LayerContent::Group(g) = &l.content
+    {
+        for child in &g.children {
+            hash_persistent_layer_tree(ctx, child, depth + 1, cache, h);
+        }
+    }
+}
+
+/// Deterministic, cross-process persistent frame content hash (zero RAM pointers, zero session
+/// IDs, includes external linked file size/mtime) so resume survives power cuts and restarts.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn compute_persistent_frame_stamp(
+    doc: &Document,
+    frame: usize,
+    use_camera: bool,
+    cache: &mut PersistentStampCache,
+) -> u64 {
+    use std::hash::Hash;
+
+    let mut h = Blake3StdHasher::new();
+    doc.size.width.hash(&mut h);
+    doc.size.height.hash(&mut h);
+    (doc.mode as u8).hash(&mut h);
+    (doc.depth as u8).hash(&mut h);
+    if let Some(icc) = &doc.icc_profile {
+        h.0.update(icc);
+    }
+    doc.global_light.angle.to_bits().hash(&mut h);
+    doc.global_light.altitude.to_bits().hash(&mut h);
+    doc.color_table.is_some().hash(&mut h);
+    doc.duotone.is_some().hash(&mut h);
+    let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
+    let scene_duration = doc.timeline.as_ref().map_or(24, |t| t.duration.max(1));
+    let timeline_step = doc.timeline.as_ref().map_or(1, |t| t.step.max(1));
+    fps.to_bits().hash(&mut h);
+    timeline_step.hash(&mut h);
+    hash_persistent_camera(doc, frame, fps, use_camera, &mut h);
+    let ctx = PersistentLayerHashCtx { doc, frame, fps, scene_duration, timeline_step };
+    for l in &doc.layers {
+        hash_persistent_layer_tree(ctx, l, 0, cache, &mut h);
+    }
+    h.finish_u64()
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn compute_chunk_stamp_cached(
+    doc: &Document,
+    chunk_from: usize,
+    chunk_to: usize,
+    use_camera: bool,
+    cache: &mut PersistentStampCache,
+) -> u64 {
     let mut h = FNV_OFFSET_BASIS;
     h = hash_u64_mix(h, u64::from(use_camera));
     h = hash_u64_mix(h, chunk_from as u64);
     h = hash_u64_mix(h, chunk_to as u64);
     for f in chunk_from..=chunk_to {
-        h = hash_u64_mix(h, playblast_frame_stamp(doc, f));
+        h = hash_u64_mix(h, compute_persistent_frame_stamp(doc, f, use_camera, cache));
     }
     h
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
 fn compute_all_chunk_stamps(doc: &Document, ranges: &[ChunkRange], use_camera: bool) -> Vec<u64> {
+    let mut cache = PersistentStampCache::default();
     ranges
         .iter()
-        .map(|r| compute_chunk_stamp(doc, r.from, r.to, use_camera))
+        .map(|r| compute_chunk_stamp_cached(doc, r.from, r.to, use_camera, &mut cache))
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_all_sequence_stamps(doc: &Document, from: usize, to: usize, use_camera: bool) -> Vec<u64> {
+    let mut cache = PersistentStampCache::default();
+    (from..=to)
+        .map(|f| compute_persistent_frame_stamp(doc, f, use_camera, &mut cache))
         .collect()
 }
 
@@ -2741,10 +3319,10 @@ fn write_chunk_manifest(chunk_dir: &Path, manifest: &ChunkManifest) -> Result<()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn prepare_chunk_dir(chunk_dir: &Path, desired: &ChunkManifest) -> Result<ChunkResumePlan> {
-    let existing = read_chunk_manifest(chunk_dir);
+fn prepare_chunk_dir(chunk_dir: &Path, desired: &ChunkManifest, fresh: bool) -> Result<ChunkResumePlan> {
+    let existing = if fresh { None } else { read_chunk_manifest(chunk_dir) };
     let plan = plan_chunk_resume(chunk_dir, desired, existing.as_ref());
-    if plan.invalidate_all && chunk_dir.exists() {
+    if (fresh || plan.invalidate_all) && chunk_dir.exists() {
         let _ = std::fs::remove_dir_all(chunk_dir);
     }
     std::fs::create_dir_all(chunk_dir)
@@ -2853,9 +3431,10 @@ enum ChunkedPassResult {
     RetryOnCpu,
 }
 
+/// Removes only an incomplete merged output file on cancel while keeping finished chunks and
+/// `manifest.json` intact in `chunk_dir` so the user can resume cleanly later.
 #[cfg(not(target_arch = "wasm32"))]
-fn cleanup_chunked_cancel(chunk_dir: &Path, out_path: &Path) {
-    let _ = std::fs::remove_dir_all(chunk_dir);
+fn cleanup_chunked_cancel(_chunk_dir: &Path, out_path: &Path) {
     let _ = std::fs::remove_file(out_path);
 }
 
@@ -2933,7 +3512,7 @@ fn run_chunked_video_pass(
 ) -> Result<ChunkedPassResult> {
     let out_path = Path::new(&ec.cfg.path);
     let manifest = build_chunk_manifest_for_ctx(ec, encoder);
-    let plan = prepare_chunk_dir(ec.chunk_dir, &manifest)?;
+    let plan = prepare_chunk_dir(ec.chunk_dir, &manifest, ec.cfg.fresh)?;
     let total_frames = ec.cfg.to.saturating_sub(ec.cfg.from).saturating_add(1).max(1);
     let total_chunks = ec.chunks.ranges.len();
     let mut completed_frames = 0usize;
@@ -2996,11 +3575,34 @@ struct ActiveEncoderState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn prefer_saved_cpu_chunks_on_auto(ec: &ChunkedExportCtx<'_>, enc: &mut ActiveEncoderState) {
+    if ec.cfg.fresh || ec.cfg.encoder != VideoEncoderChoice::Auto || enc.encoder == ResolvedVideoEncoder::Cpu {
+        return;
+    }
+    let Some(existing) = read_chunk_manifest(ec.chunk_dir) else { return };
+    if existing.encoder != ResolvedVideoEncoder::Cpu.codec_name() {
+        return;
+    }
+    let probe = build_chunk_manifest_for_ctx(ec, ResolvedVideoEncoder::Cpu);
+    if !existing.non_encoder_settings_match(&probe) {
+        return;
+    }
+    let has_saved_chunk = (0..existing.chunk_stamps.len())
+        .any(|i| std::fs::metadata(chunk_file_path(ec.chunk_dir, i, &existing.format)).is_ok_and(|m| m.is_file() && m.len() > 0));
+    if has_saved_chunk {
+        enc.encoder = ResolvedVideoEncoder::Cpu;
+        enc.fallback = true;
+        enc.note = Some("resuming saved CPU chunks".into());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn export_playblast_video_chunked(
     ec: &ChunkedExportCtx<'_>,
     enc: &mut ActiveEncoderState,
     ctx: &JobCtx,
 ) -> Result<ChunkedPassOutcome> {
+    prefer_saved_cpu_chunks_on_auto(ec, enc);
     match run_chunked_video_pass(ec, enc.encoder, ctx)? {
         ChunkedPassResult::Done(outcome) => Ok(outcome),
         ChunkedPassResult::RetryOnCpu => {
@@ -3043,18 +3645,23 @@ fn export_playblast_video_single(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn export_playblast_video_fallback_png(cfg: &PlayblastJobConfig, fps: (u32, u32), ctx: &JobCtx) -> Result<Value> {
+fn export_playblast_video_fallback_png(
+    cfg: &PlayblastJobConfig,
+    fps: (u32, u32),
+    seq_stamps: &[u64],
+    ctx: &JobCtx,
+) -> Result<Value> {
     let count = cfg.to - cfg.from + 1;
     let dir = fallback_dir_for_video_path(&cfg.path, &cfg.base.name);
-    let (unique_rendered, audio_path) =
-        export_playblast_sequence_streaming(cfg, &dir, PlayblastFormat::Png, cfg.include_audio, ctx)?;
+    let outcome = export_playblast_sequence_streaming(cfg, &dir, PlayblastFormat::Png, cfg.include_audio, seq_stamps, ctx)?;
     let stem = crate::video_cmds::safe_stem(&cfg.base.name);
-    let audio_str = audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let audio_str = outcome.audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     let out_name = format!("{stem}_playblast.{}", cfg.fmt.ext());
     let ffmpeg_cmd = build_ffmpeg_fallback_command(&dir, &stem, cfg.from, fps.0, fps.1, audio_str.as_deref(), &out_name);
     Ok(json!({
         "frames": count,
-        "uniqueRendered": unique_rendered,
+        "uniqueRendered": outcome.unique_rendered,
+        "resumedFrames": outcome.resumed_frames,
         "width": cfg.out_w,
         "height": cfg.out_h,
         "format": "png+wav",
@@ -3087,12 +3694,13 @@ fn mix_temp_wav(cfg: &PlayblastJobConfig, fps: (u32, u32), ctx: &JobCtx) -> Resu
 fn export_playblast_video_or_fallback(
     cfg: &PlayblastJobConfig,
     precomputed_chunks: Option<&PrecomputedChunks>,
+    seq_stamps: &[u64],
     ctx: &JobCtx,
 ) -> Result<Value> {
     let count = cfg.to - cfg.from + 1;
     let fps = rational_fps(cfg.fps);
     let Some(ffmpeg_exe) = resolve_ffmpeg_path(&cfg.configured_ffmpeg) else {
-        return export_playblast_video_fallback_png(cfg, fps, ctx);
+        return export_playblast_video_fallback_png(cfg, fps, seq_stamps, ctx);
     };
 
     ctx.check()?;
@@ -3158,6 +3766,14 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     } else {
         None
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let precomputed_seq_stamps = if matches!(cfg.fmt, PlayblastFormat::Png | PlayblastFormat::Jpg | PlayblastFormat::Webp)
+        || (cfg.fmt.is_video() && resolve_ffmpeg_path(&cfg.configured_ffmpeg).is_none())
+    {
+        compute_all_sequence_stamps(&cfg.base, cfg.from, cfg.to, cfg.use_camera)
+    } else {
+        Vec::new()
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(pool) = playblast_pool() {
@@ -3183,7 +3799,7 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     if cfg.fmt.is_video() {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            return export_playblast_video_or_fallback(&cfg, precomputed_chunks.as_ref(), ctx);
+            return export_playblast_video_or_fallback(&cfg, precomputed_chunks.as_ref(), &precomputed_seq_stamps, ctx);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -3192,14 +3808,27 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    let (unique_rendered, audio_path) =
-        export_playblast_sequence_streaming(&cfg, Path::new(&cfg.path), cfg.fmt, cfg.include_audio && cfg.fmt == PlayblastFormat::Png, ctx)?;
+    let (unique_rendered, resumed_frames, audio_path) = {
+        let outcome = export_playblast_sequence_streaming(
+            &cfg,
+            Path::new(&cfg.path),
+            cfg.fmt,
+            cfg.include_audio && cfg.fmt == PlayblastFormat::Png,
+            &precomputed_seq_stamps,
+            ctx,
+        )?;
+        (outcome.unique_rendered, outcome.resumed_frames, outcome.audio_path)
+    };
     #[cfg(target_arch = "wasm32")]
-    let (unique_rendered, audio_path) = export_playblast_sequence_inline(&cfg, Path::new(&cfg.path), cfg.fmt, ctx)?;
+    let (unique_rendered, resumed_frames, audio_path) = {
+        let (u, a) = export_playblast_sequence_inline(&cfg, Path::new(&cfg.path), cfg.fmt, ctx)?;
+        (u, 0usize, a)
+    };
 
     Ok(json!({
         "frames": count,
         "uniqueRendered": unique_rendered,
+        "resumedFrames": resumed_frames,
         "width": cfg.out_w,
         "height": cfg.out_h,
         "format": cfg.fmt.ext(),
@@ -3224,6 +3853,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     let video_preset = video_preset_param(CMD, p, quality)?;
     let encoder = encoder_param(CMD, p)?;
     let chunk_size = chunk_size_param(CMD, p)?;
+    let fresh = bool_param(CMD, p, "fresh", false)?;
     let use_camera = bool_param(CMD, p, "useCamera", true)?;
     let transparent_bg = bool_param(CMD, p, "transparentBackground", false)?;
     let include_audio = bool_param(CMD, p, "includeAudio", fmt.is_video())?;
@@ -3267,6 +3897,7 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         include_audio,
         configured_ffmpeg,
         chunk_size,
+        fresh,
     };
 
     crate::jobs::run(s, "Export Playblast", true, move |ctx| execute_playblast(cfg, ctx), |_s, val| Ok(val))
@@ -3278,7 +3909,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string, chunkSize?:number} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?, encoderNote?, chunked?, resumedChunks?, totalChunks?}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string, chunkSize?:number, fresh?:false} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?, encoderNote?, chunked?, resumedChunks?, totalChunks?, resumedFrames?}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -3511,6 +4142,7 @@ mod tests {
             include_audio: false,
             configured_ffmpeg: String::new(),
             chunk_size: None,
+            fresh: false,
         };
         let ctx = JobCtx::new();
         ctx.cancel();
@@ -4614,5 +5246,65 @@ mod tests {
             .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
             .fold(0.0f32, f32::max);
         assert!(pt_diff_anim > 0.1, "active camera particles must visibly animate between frame 0 and frame 5, diff={pt_diff_anim}");
+    }
+
+    #[test]
+    fn persistent_chunk_stamps_survive_reopen_and_cancel_keeps_chunks() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{Layer, Timeline};
+
+        let make_doc = || {
+            let mut doc = Document::new("scene_resume", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+            doc.layers.clear();
+            doc.timeline = Some(Timeline { fps: 24.0, duration: 6, current: 0, work_start: 0, work_end: 6, ..Default::default() });
+            let mut layer = Layer::raster("Art", PixelFormat::RGBA8);
+            layer.surface_mut().unwrap().fill_rect(Rect::from_xywh(4, 4, 8, 8), &[0.9, 0.2, 0.1, 1.0]);
+            doc.layers.push(layer);
+            doc
+        };
+        // Two independently allocated Documents (different DocId + different tile Arc addresses).
+        let doc_a = make_doc();
+        let doc_b = make_doc();
+        assert_ne!(doc_a.id, doc_b.id);
+        let ranges = compute_chunk_ranges(0, 5, 2);
+        let stamps_a = compute_all_chunk_stamps(&doc_a, &ranges, true);
+        let stamps_b = compute_all_chunk_stamps(&doc_b, &ranges, true);
+        assert_eq!(stamps_a, stamps_b, "persistent chunk stamps must be deterministic across restarts");
+
+        // Changing a pixel must change the stamp.
+        let mut doc_c = make_doc();
+        doc_c.layers[0].surface_mut().unwrap().write_pixel(5, 5, &[0.0, 1.0, 0.0, 1.0]);
+        assert_ne!(stamps_a, compute_all_chunk_stamps(&doc_c, &ranges, true));
+
+        // Cancel cleanup must preserve chunk_dir while removing any incomplete merged output.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_mp4 = dir.path().join("shot.mp4");
+        let chunk_dir = chunk_dir_for_output(&out_mp4);
+        std::fs::create_dir_all(&chunk_dir).unwrap();
+        let manifest = ChunkManifest {
+            version: CHUNK_MANIFEST_VERSION,
+            width: 32,
+            height: 32,
+            fps_num: 24,
+            fps_den: 1,
+            format: "mp4".into(),
+            encoder: "libx264".into(),
+            video_preset: "balanced".into(),
+            from: 0,
+            to: 5,
+            chunk_size: 2,
+            chunk_stamps: stamps_a,
+        };
+        write_chunk_manifest(&chunk_dir, &manifest).unwrap();
+        std::fs::write(chunk_file_path(&chunk_dir, 0, "mp4"), b"chunk0").unwrap();
+        std::fs::write(&out_mp4, b"partial-output").unwrap();
+
+        cleanup_chunked_cancel(&chunk_dir, &out_mp4);
+        assert!(!out_mp4.exists(), "partial merged output should be removed on cancel");
+        let info = inspect_resumable_export(&out_mp4, "scene_resume").expect("saved chunks must remain resumable");
+        assert_eq!((info.completed, info.total, info.is_sequence), (1, 3, false));
+
+        discard_resumable_export(&out_mp4, "scene_resume");
+        assert!(inspect_resumable_export(&out_mp4, "scene_resume").is_none());
     }
 }

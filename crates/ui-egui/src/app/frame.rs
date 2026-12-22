@@ -119,19 +119,56 @@ impl PhotocraftApp {
         // Finder double-click / Open With / Dock drops (macOS open-documents events).
         self.drain_os_events(ctx);
         // While files are dragged over the window it gets no pointer events: keep frames coming so
-        // the tab strip can follow the pointer.
-        let hovering = ctx.input(|i| i.raw.hovered_files.len());
-        if let Some(delay) = crate::file_open::hover_repaint_delay(hovering) {
-            ctx.request_repaint_after(delay);
+        // the tab strip and timeline can follow the pointer, and latch the release position so large
+        // multi-file drops land where the user released instead of where the cursor moved afterward.
+        let raw_hover_len = ctx.input(|i| i.raw.hovered_files.len());
+        let hovering = if raw_hover_len == 0 {
+            self.ui.timeline.hover_files_count = 0;
+            0
+        } else {
+            self.ui.timeline.hover_files_count.max(raw_hover_len)
+        };
+        if hovering > 0 {
+            if let Some(pos) = self.cursor_pos(ctx) {
+                self.ui.timeline.last_drag_hover_pos = Some(pos);
+                self.ui.timeline.last_drag_hover_ms = gpu_canvas::now_ms();
+            }
+            if let Some(delay) = crate::file_open::hover_repaint_delay(hovering) {
+                ctx.request_repaint_after(delay);
+            }
         }
         crate::file_open::log_drag_over(ctx, hovering);
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         if !dropped.is_empty() {
-            let at = self.cursor_pos(ctx);
+            let now_ms = gpu_canvas::now_ms();
+            let live_at = self.cursor_pos(ctx);
+            let at = crate::file_open::resolve_drop_pos(
+                live_at,
+                self.ui.timeline.last_drag_hover_pos,
+                self.ui.timeline.last_drag_hover_ms,
+                now_ms,
+                dropped.len(),
+            );
+            let focus_cmd = crate::file_open::drop_focus_command(
+                live_at,
+                ctx.viewport_rect(),
+                ctx.input(|i| i.focused),
+                self.ui.timeline.last_drag_hover_ms,
+                now_ms,
+            );
+            self.ui.timeline.last_drag_hover_pos = None;
+            self.ui.timeline.last_drag_hover_ms = 0.0;
+            self.ui.timeline.hover_files_count = 0;
             self.open_dropped(ctx, dropped, at);
-            // Files dragged in from another app's window: PhotoCraft comes to the front and takes
-            // the keyboard, as Photoshop does, instead of staying behind the source (#5687).
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Files dragged in from another app's window: bring PhotoCraft forward on immediate
+            // drops (#5687), or gently alert the taskbar if a delayed drop finished after the user
+            // already switched away to another app.
+            if let Some(cmd) = focus_cmd {
+                ctx.send_viewport_cmd(cmd);
+            }
+        } else if hovering == 0 {
+            self.ui.timeline.last_drag_hover_pos = None;
+            self.ui.timeline.last_drag_hover_ms = 0.0;
         }
         self.place_next_dropped(ctx);
         // The control transport wakes the UI on arrival (ctx.request_repaint); only poll while a

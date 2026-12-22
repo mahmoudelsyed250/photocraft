@@ -226,12 +226,41 @@ struct SyncCtx {
 /// Set every video layer's displayed content to its frame at the playhead.
 pub fn sync(doc: &mut Document) {
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let div = crate::linked_seq_cache::preview_divisor();
+    if div > 1
+        && crate::linked_seq_cache::is_playback_active()
+        && crate::linked_seq_cache::can_use_direct_reduced_playback(doc)
+    {
+        // Direct reduced-resolution playback composites from compact `ReducedLinkedFrame` cache
+        // entries on the GPU without expanding to full-resolution tiled surfaces per frame.
+        if !crate::linked_seq_cache::async_decode_suppressed() {
+            let f = doc.pixel_format();
+            let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+            for l in &doc.layers {
+                if !l.visible {
+                    continue;
+                }
+                if let Some(v) = &l.video
+                    && let Some(seq) = &v.linked
+                    && !v.is_empty()
+                {
+                    let at = cur.min(v.len().saturating_sub(1));
+                    if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                        && !crate::linked_seq_cache::is_cached(seq, idx, doc.size, target_fmt, div)
+                    {
+                        crate::linked_seq_cache::request_frame(std::sync::Arc::clone(seq), idx, doc.size, target_fmt, div);
+                    }
+                }
+            }
+        }
+        return;
+    }
     let ctx = SyncCtx {
         doc_id: doc.id.0,
         doc_size: doc.size,
         fmt: doc.pixel_format(),
         cur,
-        preview_divisor: crate::linked_seq_cache::preview_divisor(),
+        preview_divisor: div,
         blocking: false,
     };
     sync_layers(&mut doc.layers, ctx);
@@ -643,7 +672,7 @@ pub fn sync_linked_targets_now(s: &mut Session, ids: &[photocraft_doc::LayerId])
         }
     }
     st.doc = std::sync::Arc::new(doc);
-    st.revision += 1;
+    st.bump_non_edit_revision();
     st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
     true
 }
@@ -726,6 +755,12 @@ pub(crate) fn take_unique_doc(slot: &mut std::sync::Arc<Document>) -> Option<Doc
 /// Refreshes displayed content for linked layers whose async decoded frame is now cached, without adding a history step.
 pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
     let div = crate::linked_seq_cache::preview_divisor();
+    if div > 1
+        && crate::linked_seq_cache::is_playback_active()
+        && s.active().is_some_and(|st| crate::linked_seq_cache::can_use_direct_reduced_playback(&st.doc))
+    {
+        return false;
+    }
     let needs_update = s.active().is_some_and(|st| {
         let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
         has_ready_linked_update(&st.doc.layers, cur, st.doc.size, st.doc.pixel_format(), div)
@@ -739,7 +774,7 @@ pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
     if let Some(mut doc) = take_unique_doc(&mut st.doc) {
         sync(&mut doc);
         st.doc = std::sync::Arc::new(doc);
-        st.revision += 1;
+        st.bump_non_edit_revision();
         st.last_damage = None;
         return true;
     }
@@ -747,7 +782,7 @@ pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
     let mut doc = (*before).clone();
     sync(&mut doc);
     st.doc = std::sync::Arc::new(doc);
-    st.revision += 1;
+    st.bump_non_edit_revision();
     st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
     true
 }
@@ -762,7 +797,7 @@ pub(crate) fn resync_linked_after_quality_change(s: &mut Session) {
         store(&mut doc);
         sync(&mut doc);
         st.doc = std::sync::Arc::new(doc);
-        st.revision += 1;
+        st.bump_non_edit_revision();
         st.last_damage = None;
         return;
     }
@@ -771,7 +806,7 @@ pub(crate) fn resync_linked_after_quality_change(s: &mut Session) {
     store(&mut doc);
     sync(&mut doc);
     st.doc = std::sync::Arc::new(doc);
-    st.revision += 1;
+    st.bump_non_edit_revision();
     st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
 }
 

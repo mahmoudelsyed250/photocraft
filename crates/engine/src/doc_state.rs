@@ -20,6 +20,10 @@ pub struct DocState {
     /// Increments on every change; UIs re-render when it moves.
     pub revision: u64,
     pub saved_revision: u64,
+    /// Revisions bumped by non-edit display/navigation changes (playhead stepping, async linked
+    /// frame hydration, quality switch) so autosave ignores playback-only churn while the canvas
+    /// still observes every `revision` tick.
+    pub non_edit_revisions: u64,
     /// Native save cache shared with this document's workers, released with the editing state.
     pub pcraft_cache: photocraft_io::PcraftExportCache,
     /// How much of `revision` came from view-only changes (channel eyes, targeting): pixel caches can ignore those.
@@ -110,6 +114,7 @@ impl DocState {
             source_read_only: false,
             revision: 1,
             saved_revision: 1,
+            non_edit_revisions: 0,
             pcraft_cache: Default::default(),
             view_revision: 0,
             last_damage: None,
@@ -142,6 +147,21 @@ impl DocState {
     }
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
+    }
+    /// Monotonic edit-only revision used by autosave so playhead scrubbing and async linked
+    /// frame hydration do not trigger redundant recovery writes.
+    pub fn content_revision(&self) -> u64 {
+        self.revision.saturating_sub(self.non_edit_revisions)
+    }
+    /// Advances `revision` for a display/navigation-only update (keeping a clean document clean
+    /// and leaving [`Self::content_revision`] unchanged).
+    pub fn bump_non_edit_revision(&mut self) {
+        let clean = self.saved_revision == self.revision;
+        self.revision += 1;
+        self.non_edit_revisions += 1;
+        if clean {
+            self.saved_revision = self.revision;
+        }
     }
     /// Whether the step from `before` to the current document leaves a clean document clean:
     /// it changed nothing but the selection (#6865). Making, changing or dropping a selection

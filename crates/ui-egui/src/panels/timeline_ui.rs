@@ -673,6 +673,18 @@ pub struct TimelineUi {
     /// Per-drag O(1) cache for OS hovered-file classification (zero repeated `is_dir()` syscalls).
     #[serde(default, skip)]
     pub(crate) hover_drop_cache: Option<crate::file_open::HoveredDropCache>,
+    /// Accurate OS hovered-file count recorded in `raw_input_hook` before truncation.
+    #[serde(default, skip)]
+    pub(crate) hover_files_count: usize,
+    /// Last cursor position observed while OS-dragged files hovered over the window.
+    #[serde(default, skip)]
+    pub(crate) last_drag_hover_pos: Option<egui::Pos2>,
+    /// Monotonic timestamp (ms) when `last_drag_hover_pos` was last updated.
+    #[serde(default, skip)]
+    pub(crate) last_drag_hover_ms: f64,
+    /// egui layer ID of Audio Studio when last rendered (for drop occlusion checks).
+    #[serde(default, skip)]
+    pub(crate) last_audio_studio_layer: Option<egui::LayerId>,
     /// Screen rectangle of the Light Table split toolbar button for click-outside guards.
     #[serde(default, skip)]
     pub light_table_btn_rect: Option<Rect>,
@@ -1090,6 +1102,10 @@ impl Default for TimelineUi {
             last_strip_content_x0: None,
             hovered_frame: None,
             hover_drop_cache: None,
+            hover_files_count: 0,
+            last_drag_hover_pos: None,
+            last_drag_hover_ms: 0.0,
+            last_audio_studio_layer: None,
             light_table_btn_rect: None,
             light_table_opened_pass: 0,
             light_table_opened_frame: 0,
@@ -7570,25 +7586,26 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
             &mut collected,
         );
     };
-    let panel_rect = if wrap_panel {
-        egui::Panel::bottom("timeline_dock_bottom")
+    let (panel_rect, panel_layer) = if wrap_panel {
+        let resp = egui::Panel::bottom("timeline_dock_bottom")
             .resizable(!locked)
             .size_range(130.0..=720.0)
             .default_size(app.ui.timeline.docked_height.clamp(130.0, 720.0))
             .frame(egui::Frame::NONE.fill(t.card).stroke(Stroke::new(1.0, t.card_border)).inner_margin(egui::Margin::same(8)))
             .show(ui, draw_body)
-            .response
-            .rect
+            .response;
+        (resp.rect, resp.layer_id)
     } else {
-        egui::Frame::NONE
+        let resp = egui::Frame::NONE
             .inner_margin(egui::Margin::same(6))
             .show(ui, draw_body)
-            .response
-            .rect
+            .response;
+        (resp.rect, resp.layer_id)
     };
 
     app.ui.timeline.docked_height = panel_rect.height().clamp(130.0, 720.0);
     app.ui.timeline.last_rect = Some(panel_rect);
+    app.ui.timeline.last_win_layer = Some(panel_layer);
     app.ui.timeline.hide_sources = hide_sources;
     app.ui.timeline.import_use_step = seq_opts.use_step;
     app.ui.timeline.import_auto_hold_duplicates = seq_opts.auto_hold_duplicates;
@@ -7640,6 +7657,7 @@ fn clear_stale_studio_rects(app: &mut PhotocraftApp, cur_frame: u64) {
         || app.ui.timeline.last_audio_studio_frame.saturating_add(1) < cur_frame
     {
         app.ui.timeline.last_audio_studio_rect = None;
+        app.ui.timeline.last_audio_studio_layer = None;
         app.ui.timeline.audio_studio_lane_rect = None;
         app.ui.timeline.audio_studio_content_x0 = None;
         app.ui.timeline.audio_studio_track_rects.clear();
@@ -8200,6 +8218,7 @@ struct DropOverlayPlan {
     insertion_line: Option<(f32, f32, f32)>,
     track_rect: Option<Rect>,
     badge: String,
+    rejected: bool,
 }
 
 fn format_drop_overlay_badge(
@@ -8207,29 +8226,29 @@ fn format_drop_overlay_badge(
     kind: crate::file_open::HoveredDropKind,
     target_frame_1based: usize,
     linked_hint: bool,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     use crate::file_open::HoveredDropKind;
     match panel {
         DropOverlayPanel::AudioStudio => match kind {
             HoveredDropKind::Audio(1) | HoveredDropKind::Generic(1) => {
-                Some(format!("Drop 1 audio file at Frame {target_frame_1based}"))
+                Some((format!("Drop 1 audio file at Frame {target_frame_1based}"), false))
             }
             HoveredDropKind::Audio(n) | HoveredDropKind::Generic(n) => {
-                Some(format!("Drop {n} audio files at Frame {target_frame_1based}"))
+                Some((format!("Drop {n} audio files at Frame {target_frame_1based}"), false))
             }
-            _ => None,
+            _ => Some((tl!("Audio Studio accepts audio files only.").to_string(), true)),
         },
         DropOverlayPanel::Timeline => match kind {
-            HoveredDropKind::Images(1) => Some(format!("Drop 1 image at Frame {target_frame_1based}")),
+            HoveredDropKind::Images(1) => Some((format!("Drop 1 image at Frame {target_frame_1based}"), false)),
             HoveredDropKind::Images(n) if n > 64 && linked_hint => {
-                Some(format!("Drop {n} images at Frame {target_frame_1based} (Linked)"))
+                Some((format!("Drop {n} images at Frame {target_frame_1based} (Linked)"), false))
             }
-            HoveredDropKind::Images(n) => Some(format!("Drop {n} images at Frame {target_frame_1based}")),
-            HoveredDropKind::Folder(_) => Some(format!("Drop folder sequence at Frame {target_frame_1based} (Linked)")),
-            HoveredDropKind::Audio(1) => Some(format!("Drop 1 audio file at Frame {target_frame_1based}")),
-            HoveredDropKind::Audio(n) => Some(format!("Drop {n} audio files at Frame {target_frame_1based}")),
+            HoveredDropKind::Images(n) => Some((format!("Drop {n} images at Frame {target_frame_1based}"), false)),
+            HoveredDropKind::Folder(_) => Some((format!("Drop folder sequence at Frame {target_frame_1based} (Linked)"), false)),
+            HoveredDropKind::Audio(1) => Some((format!("Drop 1 audio file at Frame {target_frame_1based}"), false)),
+            HoveredDropKind::Audio(n) => Some((format!("Drop {n} audio files at Frame {target_frame_1based}"), false)),
             HoveredDropKind::Mixed(n) | HoveredDropKind::Generic(n) => {
-                Some(format!("Drop {n} items at Frame {target_frame_1based}"))
+                Some((format!("Drop {n} items at Frame {target_frame_1based}"), false))
             }
             HoveredDropKind::Unsupported => None,
         },
@@ -8238,23 +8257,28 @@ fn format_drop_overlay_badge(
 
 fn resolve_drop_overlay_panel(
     tl_ui: &TimelineUi,
+    ctx: Option<&egui::Context>,
     pos: egui::Pos2,
     cur_frame: u64,
     kind: crate::file_open::HoveredDropKind,
 ) -> Option<(DropOverlayPanel, Rect)> {
     use crate::file_open::HoveredDropKind;
+    let audio_layer = tl_ui.last_audio_studio_layer;
+    let audio_docked = audio_layer.is_none_or(|l| l.order == egui::Order::Background);
+    if let Some(audio_rect) = tl_ui.fresh_audio_studio_rect(cur_frame)
+        && audio_rect.contains(pos)
+        && crate::file_open::is_panel_drop_uncovered(ctx, pos, audio_layer, audio_docked)
+    {
+        return Some((DropOverlayPanel::AudioStudio, audio_rect));
+    }
     if kind == HoveredDropKind::Unsupported {
         return None;
     }
-    if let Some(audio_rect) = tl_ui.fresh_audio_studio_rect(cur_frame)
-        && audio_rect.contains(pos)
-    {
-        return matches!(kind, HoveredDropKind::Audio(_) | HoveredDropKind::Generic(_))
-            .then_some((DropOverlayPanel::AudioStudio, audio_rect));
-    }
+    let tl_docked = tl_ui.last_win_layer.is_none_or(|l| l.order == egui::Order::Background);
     if tl_ui.open
         && let Some(tl_rect) = tl_ui.last_rect
         && tl_rect.contains(pos)
+        && crate::file_open::is_panel_drop_uncovered(ctx, pos, tl_ui.last_win_layer, tl_docked)
     {
         return Some((DropOverlayPanel::Timeline, tl_rect));
     }
@@ -8309,6 +8333,7 @@ fn overlay_audio_track_rect(
     rects.iter().find(|(id, _)| *id == tid).map(|(_, r)| *r)
 }
 
+#[cfg(test)]
 fn compute_drop_overlay_plan(
     tl_ui: &TimelineUi,
     doc: &Document,
@@ -8316,7 +8341,18 @@ fn compute_drop_overlay_plan(
     cur_frame: u64,
     kind: crate::file_open::HoveredDropKind,
 ) -> Option<DropOverlayPlan> {
-    let (panel, panel_rect) = resolve_drop_overlay_panel(tl_ui, pos, cur_frame, kind)?;
+    compute_drop_overlay_plan_with_ctx(tl_ui, None, doc, pos, cur_frame, kind)
+}
+
+fn compute_drop_overlay_plan_with_ctx(
+    tl_ui: &TimelineUi,
+    ctx: Option<&egui::Context>,
+    doc: &Document,
+    pos: egui::Pos2,
+    cur_frame: u64,
+    kind: crate::file_open::HoveredDropKind,
+) -> Option<DropOverlayPlan> {
+    let (panel, panel_rect) = resolve_drop_overlay_panel(tl_ui, ctx, pos, cur_frame, kind)?;
     let raw_highlight = match panel {
         DropOverlayPanel::Timeline => tl_ui.last_strip_rect,
         DropOverlayPanel::AudioStudio => tl_ui.audio_studio_lane_rect,
@@ -8326,21 +8362,28 @@ fn compute_drop_overlay_plan(
         .filter(|r| r.is_positive())
         .unwrap_or(panel_rect);
     let target_frame = tl_ui.drop_target_frame(doc, Some(pos));
-    let badge = format_drop_overlay_badge(panel, kind, target_frame.saturating_add(1), tl_ui.import_linked)?;
-    let insertion_line = overlay_insertion_line(tl_ui, doc, panel, target_frame);
-    let track_rect = overlay_audio_track_rect(tl_ui, panel, kind, pos);
-    Some(DropOverlayPlan { panel, highlight_rect, insertion_line, track_rect, badge })
+    let (badge, rejected) = format_drop_overlay_badge(panel, kind, target_frame.saturating_add(1), tl_ui.import_linked)?;
+    let insertion_line = (!rejected).then(|| overlay_insertion_line(tl_ui, doc, panel, target_frame)).flatten();
+    let track_rect = (!rejected).then(|| overlay_audio_track_rect(tl_ui, panel, kind, pos)).flatten();
+    Some(DropOverlayPlan { panel, highlight_rect, insertion_line, track_rect, badge, rejected })
 }
 
 fn paint_drop_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if app.ui.timeline.scene.open || app.file_dialog_open() || app.session.active().is_none() {
+    if app.ui.timeline.scene.open || !app.ui.dialogs.is_empty() || app.file_dialog_open() || app.session.active().is_none() {
         app.ui.timeline.hover_drop_cache = None;
         return;
     }
-    let kind = ctx.input(|i| {
-        crate::file_open::classify_hovered_drop_cached(&mut app.ui.timeline.hover_drop_cache, &i.raw.hovered_files)
+    let hover_total = app.ui.timeline.hover_files_count;
+    let (has_hover, kind) = ctx.input(|i| {
+        let has = !i.raw.hovered_files.is_empty();
+        let kind = crate::file_open::classify_hovered_drop_cached_with_count(
+            &mut app.ui.timeline.hover_drop_cache,
+            &i.raw.hovered_files,
+            hover_total,
+        );
+        (has, kind)
     });
-    if kind == crate::file_open::HoveredDropKind::Unsupported {
+    if !has_hover {
         return;
     }
     let Some(pos) = app.cursor_pos(ctx) else {
@@ -8350,7 +8393,7 @@ fn paint_drop_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some(plan) = app
         .session
         .active()
-        .and_then(|st| compute_drop_overlay_plan(&app.ui.timeline, &st.doc, pos, cur_frame, kind))
+        .and_then(|st| compute_drop_overlay_plan_with_ctx(&app.ui.timeline, Some(ctx), &st.doc, pos, cur_frame, kind))
     else {
         return;
     };
@@ -8358,15 +8401,18 @@ fn paint_drop_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("timeline-drop-overlay")));
     let r = plan.highlight_rect;
-    painter.rect_filled(r, egui::CornerRadius::from(4.0), t.accent_soft.gamma_multiply(0.14));
-    painter.rect_stroke(r, egui::CornerRadius::from(4.0), Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    let stroke_col = if plan.rejected { t.danger } else { t.accent };
+    let fill_col = if plan.rejected { t.danger.gamma_multiply(0.14) } else { t.accent_soft.gamma_multiply(0.14) };
+    painter.rect_filled(r, egui::CornerRadius::from(4.0), fill_col);
+    painter.rect_stroke(r, egui::CornerRadius::from(4.0), Stroke::new(1.5, stroke_col), StrokeKind::Inside);
     if let Some(track_r) = plan.track_rect {
-        painter.rect_stroke(track_r, egui::CornerRadius::from(2.0), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        painter.rect_stroke(track_r, egui::CornerRadius::from(2.0), Stroke::new(2.0, stroke_col), StrokeKind::Inside);
     }
     if let Some((x, top, bottom)) = plan.insertion_line {
-        painter.line_segment([pos2(x, top), pos2(x, bottom)], Stroke::new(2.0, t.accent));
+        painter.line_segment([pos2(x, top), pos2(x, bottom)], Stroke::new(2.0, stroke_col));
     }
-    let galley = painter.layout_no_wrap(plan.badge, egui::FontId::proportional(12.0), t.text);
+    let text_col = if plan.rejected { t.danger } else { t.text };
+    let galley = painter.layout_no_wrap(plan.badge, egui::FontId::proportional(12.0), text_col);
     let pill_size = galley.size() + vec2(16.0, 8.0);
     let anchor_x = plan.insertion_line.map_or(pos.x, |(x, _, _)| x) - pill_size.x * 0.5;
     let min_x = r.left() + 6.0;
@@ -8376,8 +8422,8 @@ fn paint_drop_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let pill_min = pos2(anchor_x.clamp(min_x, max_x), min_y.min(max_y));
     let pill = Rect::from_min_size(pill_min, pill_size);
     painter.rect_filled(pill, egui::CornerRadius::from(6.0), t.card);
-    painter.rect_stroke(pill, egui::CornerRadius::from(6.0), Stroke::new(1.5, t.accent), StrokeKind::Inside);
-    painter.galley(pill.min + vec2(8.0, 4.0), galley, t.text);
+    painter.rect_stroke(pill, egui::CornerRadius::from(6.0), Stroke::new(1.5, stroke_col), StrokeKind::Inside);
+    painter.galley(pill.min + vec2(8.0, 4.0), galley, text_col);
 }
 
 pub(crate) fn poll_linked_sequence_updates_for_canvas(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -8464,37 +8510,38 @@ fn collect_linked_lookahead_indices(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn prefetch_linked_layer(ctx: &LinkedPrefetchCtx<'_>, layer: &photocraft_doc::Layer) {
-    let Some(v) = &layer.video else { return };
-    let Some(seq) = &v.linked else { return };
+fn collect_linked_prefetch_target(
+    ctx: &LinkedPrefetchCtx<'_>,
+    layer: &photocraft_doc::Layer,
+) -> Option<photocraft_engine::linked_seq_cache::LinkedPrefetchTarget> {
+    let v = layer.video.as_ref()?;
+    let seq = v.linked.as_ref()?;
     if !layer.visible || v.is_empty() {
-        return;
+        return None;
     }
-
     let cur = ctx.tl.current.min(v.len().saturating_sub(1));
     let raw_primary = v.cel_at(cur).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index);
     let mut seen = BTreeSet::new();
     if let Some(p) = raw_primary {
         seen.insert(p);
     }
-    let primary = if ctx.playing && crate::canvas::playback_cache::is_frame_in_playback_cache(ctx.app, ctx.doc, ctx.tl.current) {
+    let primary_index = if ctx.playing && crate::canvas::playback_cache::is_frame_in_playback_cache(ctx.app, ctx.doc, ctx.tl.current) {
         None
     } else {
         raw_primary
     };
-    let lookahead = collect_linked_lookahead_indices(ctx, v, &mut seen);
-    if primary.is_none() && lookahead.is_empty() {
-        return;
+    let lookahead_indices = collect_linked_lookahead_indices(ctx, v, &mut seen);
+    if primary_index.is_none() && lookahead_indices.is_empty() {
+        return None;
     }
-    photocraft_engine::linked_seq_cache::request_lookahead(
-        std::sync::Arc::clone(seq),
-        primary,
-        lookahead,
-        ctx.doc.size,
-        ctx.target_fmt,
-        ctx.div,
-        ctx.playing,
-    );
+    Some(photocraft_engine::linked_seq_cache::LinkedPrefetchTarget {
+        seq: std::sync::Arc::clone(seq),
+        primary_index,
+        lookahead_indices,
+        doc_size: ctx.doc.size,
+        target_fmt: ctx.target_fmt,
+        preview_divisor: ctx.div,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8525,8 +8572,14 @@ fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
         div,
         playing,
     };
-    for (_, _, layer) in st.doc.walk() {
-        prefetch_linked_layer(&ctx, layer);
+    let targets: Vec<_> = st
+        .doc
+        .walk()
+        .into_iter()
+        .filter_map(|(_, _, layer)| collect_linked_prefetch_target(&ctx, layer))
+        .collect();
+    if !targets.is_empty() {
+        photocraft_engine::linked_seq_cache::request_lookahead_batch(targets, playing);
     }
 }
 
@@ -10136,9 +10189,17 @@ mod tests {
         assert_eq!(plan_imgs.badge, "Drop 100 images at Frame 4 (Linked)");
         assert!(plan_imgs.insertion_line.is_some());
 
-        // Audio Studio rejects images and folders (no accept overlay).
-        assert!(compute_drop_overlay_plan(&tl_ui, doc, pos2(200.0, 180.0), 10, HoveredDropKind::Images(10)).is_none());
-        assert!(compute_drop_overlay_plan(&tl_ui, doc, pos2(200.0, 180.0), 10, HoveredDropKind::Folder(1)).is_none());
+        // Audio Studio shows a rejection warning overlay for images and folders (no insertion line).
+        let rej_imgs = compute_drop_overlay_plan(&tl_ui, doc, pos2(200.0, 180.0), 10, HoveredDropKind::Images(10))
+            .expect("audio studio shows rejection warning for images");
+        assert_eq!(rej_imgs.panel, DropOverlayPanel::AudioStudio);
+        assert!(rej_imgs.rejected);
+        assert!(rej_imgs.insertion_line.is_none());
+        let rej_dir = compute_drop_overlay_plan(&tl_ui, doc, pos2(200.0, 180.0), 10, HoveredDropKind::Folder(1))
+            .expect("audio studio shows rejection warning for folders");
+        assert_eq!(rej_dir.panel, DropOverlayPanel::AudioStudio);
+        assert!(rej_dir.rejected);
+        assert!(rej_dir.insertion_line.is_none());
 
         // Audio Studio accepts audio hover and computes insertion line on Audio Studio lane.
         let plan_audio = compute_drop_overlay_plan(&tl_ui, doc, pos2(205.0, 180.0), 10, HoveredDropKind::Audio(2))

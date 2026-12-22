@@ -119,17 +119,109 @@ pub(crate) enum HoveredDropKind {
     Unsupported,
 }
 
+/// Maximum `HoveredFile` entries kept in `RawInput::hovered_files` after `raw_input_hook`.
+///
+/// Prevents `eframe`'s `pending_raw_input.append(...)` (during Windows OLE `DragEnter` stalls)
+/// and `egui::Context::run_dyn`'s `new_input.take()` from cloning/accumulating millions of
+/// `PathBuf`s across passes, while retaining enough sample paths for O(1) drop classification.
+pub(crate) const MAX_RAW_HOVERED_FILES: usize = 16;
+
+/// Caps `hovered` in-place to [`MAX_RAW_HOVERED_FILES`] and records the accurate total file count
+/// in `recorded_count` (stripping any carried-over `pending_raw_input` duplicate prefix).
+pub(crate) fn cap_raw_hovered_files(recorded_count: &mut usize, hovered: &mut Vec<egui::HoveredFile>) {
+    let raw_len = hovered.len();
+    if raw_len == 0 {
+        *recorded_count = 0;
+        return;
+    }
+    let effective_len = if raw_len > MAX_RAW_HOVERED_FILES
+        && hovered.first().and_then(|f| f.path.as_deref()).is_some()
+        && hovered.first().and_then(|f| f.path.as_deref()) == hovered.get(MAX_RAW_HOVERED_FILES).and_then(|f| f.path.as_deref())
+    {
+        raw_len.saturating_sub(MAX_RAW_HOVERED_FILES)
+    } else {
+        raw_len
+    };
+    *recorded_count = effective_len;
+    if raw_len > MAX_RAW_HOVERED_FILES {
+        hovered.truncate(MAX_RAW_HOVERED_FILES);
+    }
+}
+
+/// Resolves the drop pointer position, preferring the last hovered release position when a large
+/// or slow OS drop stalled long enough for the user to move the cursor after releasing.
+pub(crate) fn resolve_drop_pos(
+    live_at: Option<egui::Pos2>,
+    latched_hover_pos: Option<egui::Pos2>,
+    latched_hover_ms: f64,
+    now_ms: f64,
+    dropped_count: usize,
+) -> Option<egui::Pos2> {
+    let elapsed_ms = if latched_hover_ms > 0.0 { (now_ms - latched_hover_ms).max(0.0) } else { 0.0 };
+    if (dropped_count > 32 || elapsed_ms >= 150.0) && latched_hover_pos.is_some() {
+        latched_hover_pos
+    } else {
+        live_at.or(latched_hover_pos)
+    }
+}
+
+/// Chooses whether a completed OS file drop should bring PhotoCraft to the foreground or only
+/// request taskbar attention (avoiding focus-stealing when a huge drop finished after the user
+/// already switched away to another application).
+pub(crate) fn drop_focus_command(
+    live_at: Option<egui::Pos2>,
+    viewport_rect: egui::Rect,
+    already_focused: bool,
+    latched_hover_ms: f64,
+    now_ms: f64,
+) -> Option<egui::ViewportCommand> {
+    if already_focused {
+        return None;
+    }
+    let elapsed_ms = if latched_hover_ms > 0.0 { (now_ms - latched_hover_ms).max(0.0) } else { 0.0 };
+    let cursor_inside = live_at.is_some_and(|p| viewport_rect.contains(p));
+    if elapsed_ms >= 600.0 && !cursor_inside {
+        Some(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational))
+    } else {
+        Some(egui::ViewportCommand::Focus)
+    }
+}
+
+/// Returns `true` when `pos` is not occluded by another floating window, modal dialog, or popup
+/// sitting above `target_layer` (or above the background dock when `docked_background` is true).
+pub(crate) fn is_panel_drop_uncovered(
+    ctx: Option<&egui::Context>,
+    pos: egui::Pos2,
+    target_layer: Option<egui::LayerId>,
+    docked_background: bool,
+) -> bool {
+    let Some(ctx) = ctx else {
+        return true;
+    };
+    let Some(top) = ctx.layer_id_at(pos) else {
+        return true;
+    };
+    let overlay_id = egui::Id::unique("timeline-drop-overlay");
+    if top.id == overlay_id {
+        return true;
+    }
+    if target_layer == Some(top) {
+        return true;
+    }
+    docked_background && top.order == egui::Order::Background
+}
+
 /// Repaint cadence while OS-dragged files hover over the window.
 ///
 /// Throttles repaints proportionally to the hovered file count because `egui-winit`'s
-/// `RawInput::take()` clones `hovered_files` every frame; keeping small drags smooth while
-/// preventing tens of thousands of hovered files from starving the OS drag loop.
+/// `RawInput::take()` clones its internal `hovered_files` every frame; keeping small drags smooth
+/// while preventing tens of thousands of hovered files from starving the OS drag loop.
 pub(crate) fn hover_repaint_delay(hovering: usize) -> Option<std::time::Duration> {
     match hovering {
         0 => None,
         1..=64 => Some(std::time::Duration::from_millis(16)),
-        65..=1024 => Some(std::time::Duration::from_millis(50)),
-        _ => Some(std::time::Duration::from_millis(120)),
+        65..=1024 => Some(std::time::Duration::from_millis(33)),
+        _ => Some(std::time::Duration::from_millis(60)),
     }
 }
 
@@ -144,12 +236,23 @@ pub(crate) struct HoveredDropCache {
 
 /// Classifies `hovered` using `cache` so repeated frames of the same drag incur zero `is_dir()`
 /// syscalls and zero allocations.
+#[cfg(test)]
 pub(crate) fn classify_hovered_drop_cached(
     cache: &mut Option<HoveredDropCache>,
     hovered: &[egui::HoveredFile],
 ) -> HoveredDropKind {
-    let len = hovered.len();
-    if len == 0 {
+    classify_hovered_drop_cached_with_count(cache, hovered, hovered.len())
+}
+
+/// Like [`classify_hovered_drop_cached`], preserving the true `total_count` recorded before
+/// [`cap_raw_hovered_files`] truncated `hovered`.
+pub(crate) fn classify_hovered_drop_cached_with_count(
+    cache: &mut Option<HoveredDropCache>,
+    hovered: &[egui::HoveredFile],
+    total_count: usize,
+) -> HoveredDropKind {
+    let len = total_count.max(hovered.len());
+    if hovered.is_empty() || len == 0 {
         *cache = None;
         return HoveredDropKind::Unsupported;
     }
@@ -162,7 +265,7 @@ pub(crate) fn classify_hovered_drop_cached(
     {
         return c.kind;
     }
-    let kind = classify_hovered_drop(hovered);
+    let kind = classify_hovered_drop_with_count(hovered, len);
     *cache = Some(HoveredDropCache {
         len,
         first_path: first.map(std::path::Path::to_path_buf),
@@ -177,9 +280,14 @@ pub(crate) fn classify_hovered_drop_cached(
 ///
 /// Mirrors [`classify_timeline_drop_files`]: a single unsupported file returns `Unsupported`,
 /// while multi-file selections ignore stray unsupported files (e.g. `Thumbs.db`, `.DS_Store`).
+#[cfg(test)]
 pub(crate) fn classify_hovered_drop(hovered: &[egui::HoveredFile]) -> HoveredDropKind {
-    let total = hovered.len();
-    if total == 0 {
+    classify_hovered_drop_with_count(hovered, hovered.len())
+}
+
+fn classify_hovered_drop_with_count(hovered: &[egui::HoveredFile], total_count: usize) -> HoveredDropKind {
+    let total = total_count.max(hovered.len());
+    if hovered.is_empty() || total == 0 {
         return HoveredDropKind::Unsupported;
     }
     let (mut has_img, mut has_audio, mut has_dir, mut has_path) = (false, false, false, false);
@@ -567,7 +675,7 @@ impl PhotocraftApp {
     /// Preset files (brushes, gradients) always go to their libraries. Native drops carry an
     /// absolute path, read in bounded reads (#375) rather than egui's whole-file read.
     pub fn open_dropped(&mut self, ctx: &egui::Context, files: Vec<egui::DroppedFileHandle>, at: Option<egui::Pos2>) {
-        match self.try_drop_on_timeline_at(&files, at, ctx.cumulative_frame_nr()) {
+        match self.try_drop_on_timeline_at(Some(ctx), &files, at, ctx.cumulative_frame_nr()) {
             TimelineDropOutcome::Imported | TimelineDropOutcome::Rejected => return,
             TimelineDropOutcome::NotTarget => {}
         }
@@ -612,18 +720,40 @@ impl PhotocraftApp {
 
     #[cfg(test)]
     fn try_drop_on_timeline(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>) -> bool {
-        self.try_drop_on_timeline_at(files, at, self.ui.timeline.last_audio_studio_frame) == TimelineDropOutcome::Imported
+        self.try_drop_on_timeline_at(None, files, at, self.ui.timeline.last_audio_studio_frame) == TimelineDropOutcome::Imported
     }
 
-    fn try_drop_on_timeline_at(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>, cur_frame: u64) -> TimelineDropOutcome {
-        if self.ui.timeline.scene.open || self.file_dialog_open() || self.session.active().is_none() || files.is_empty() {
+    fn try_drop_on_timeline_at(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        files: &[egui::DroppedFileHandle],
+        at: Option<egui::Pos2>,
+        cur_frame: u64,
+    ) -> TimelineDropOutcome {
+        if self.ui.timeline.scene.open
+            || !self.ui.dialogs.is_empty()
+            || self.file_dialog_open()
+            || self.session.active().is_none()
+            || files.is_empty()
+        {
             return TimelineDropOutcome::NotTarget;
         }
-        // Precedence matches `resolve_drop_overlay_panel`: Audio Studio wins when overlapping Timeline.
-        let hit_audio_studio = at.is_some_and(|p| self.ui.timeline.fresh_audio_studio_rect(cur_frame).is_some_and(|r| r.contains(p)));
+        // Precedence matches `resolve_drop_overlay_panel`: Audio Studio wins when overlapping Timeline,
+        // and neither panel steals drops through a modal dialog or floating window covering `at`.
+        let audio_layer = self.ui.timeline.last_audio_studio_layer;
+        let audio_docked = audio_layer.is_none_or(|l| l.order == egui::Order::Background);
+        let hit_audio_studio = at.is_some_and(|p| {
+            self.ui.timeline.fresh_audio_studio_rect(cur_frame).is_some_and(|r| r.contains(p))
+                && is_panel_drop_uncovered(ctx, p, audio_layer, audio_docked)
+        });
+        let tl_layer = self.ui.timeline.last_win_layer;
+        let tl_docked = tl_layer.is_none_or(|l| l.order == egui::Order::Background);
         let hit_timeline = !hit_audio_studio
             && self.ui.timeline.open
-            && at.is_some_and(|p| self.ui.timeline.last_rect.is_some_and(|r| r.contains(p)));
+            && at.is_some_and(|p| {
+                self.ui.timeline.last_rect.is_some_and(|r| r.contains(p))
+                    && is_panel_drop_uncovered(ctx, p, tl_layer, tl_docked)
+            });
         if !hit_audio_studio && !hit_timeline {
             return TimelineDropOutcome::NotTarget;
         }

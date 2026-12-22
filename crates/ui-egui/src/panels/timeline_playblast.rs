@@ -4,7 +4,8 @@
 use egui::{Color32, RichText, Sense, vec2};
 use photocraft_engine::jobs::{JobId, JobInfo};
 use photocraft_engine::playblast_cmds::{
-    PlayblastQuality, build_ffmpeg_fallback_command, playblast_output_dimensions, rational_fps, resolve_ffmpeg_path,
+    PlayblastQuality, ResumablePlayblastInfo, build_ffmpeg_fallback_command, discard_resumable_export,
+    inspect_resumable_export, playblast_output_dimensions, rational_fps, resolve_ffmpeg_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -203,10 +204,14 @@ pub struct PlayblastDialogState {
     pub use_camera: bool,
     pub include_audio: bool,
     pub transparent_bg: bool,
+    #[serde(default)]
+    pub last_export_path: Option<String>,
     #[serde(default, skip)]
     pub ffmpeg_input: String,
     #[serde(default, skip)]
     pub cached_ffmpeg: Option<Option<String>>,
+    #[serde(default, skip)]
+    pub resumable_cache: Option<Option<ResumablePlayblastInfo>>,
 }
 
 impl Default for PlayblastDialogState {
@@ -223,8 +228,10 @@ impl Default for PlayblastDialogState {
             use_camera: true,
             include_audio: true,
             transparent_bg: false,
+            last_export_path: None,
             ffmpeg_input: String::new(),
             cached_ffmpeg: None,
+            resumable_cache: None,
         }
     }
 }
@@ -234,6 +241,15 @@ impl PlayblastDialogState {
         self.open = true;
         self.ffmpeg_input = configured_ffmpeg.to_string();
         self.refresh_ffmpeg_cache(configured_ffmpeg);
+        self.resumable_cache = None;
+    }
+
+    pub fn refresh_resumable_cache(&mut self, doc_stem: &str) {
+        let found = self
+            .last_export_path
+            .as_deref()
+            .and_then(|p| inspect_resumable_export(std::path::Path::new(p), doc_stem));
+        self.resumable_cache = Some(found);
     }
 
     pub fn open_for_selection(&mut self, configured_ffmpeg: &str, from_0: usize, to_0: usize) {
@@ -369,6 +385,8 @@ fn format_frames_summary(from: usize, to: usize, effective: PlayblastRangeChoice
 struct DialogActions {
     close: bool,
     start_export: bool,
+    resume_export: Option<ResumablePlayblastInfo>,
+    discard_resumable: Option<String>,
     apply_ffmpeg: Option<String>,
     browse_ffmpeg: bool,
     cancel_job: Option<JobId>,
@@ -619,7 +637,46 @@ fn draw_ffmpeg_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogS
     });
 }
 
-fn draw_progress_section(ui: &mut egui::Ui, t: &Tokens, job: &JobInfo, actions: &mut DialogActions) {
+fn draw_resumable_banner(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    info: &ResumablePlayblastInfo,
+    actions: &mut DialogActions,
+) {
+    ui.separator();
+    let unit = if info.is_sequence { "frames" } else { "chunks" };
+    let name = std::path::Path::new(&info.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| info.path.clone());
+    egui::Frame::NONE
+        .fill(t.accent_soft.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, t.accent))
+        .corner_radius(egui::CornerRadius::from(4.0))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Unfinished export saved: {} / {} {unit} ({name})",
+                    info.completed, info.total
+                ))
+                .size(11.5)
+                .strong()
+                .color(t.text),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, tl!("Resume Export"), 130.0).clicked() {
+                    actions.resume_export = Some(info.clone());
+                }
+                if crate::widgets::secondary_button(ui, tl!("Discard Saved"), 115.0).clicked() {
+                    actions.discard_resumable = Some(info.path.clone());
+                }
+            });
+        });
+}
+
+fn draw_progress_section(ui: &mut egui::Ui, t: &Tokens, dlg: &PlayblastDialogState, job: &JobInfo, actions: &mut DialogActions) {
     ui.separator();
     let msg = if job.message.is_empty() { tl!("Exporting Playblast...").to_string() } else { job.message.clone() };
     ui.label(RichText::new(msg).color(t.text_dim).size(11.5));
@@ -630,7 +687,12 @@ fn draw_progress_section(ui: &mut egui::Ui, t: &Tokens, job: &JobInfo, actions: 
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{}%", (job.progress.clamp(0.0, 1.0) * 100.0).round() as u32)).size(11.5).color(t.text_faint));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::widgets::secondary_button(ui, tl!("Cancel Export"), 110.0).clicked() {
+            let stop_label = if dlg.format == PlayblastFormatChoice::Gif {
+                tl!("Cancel Export")
+            } else {
+                tl!("Stop (Keep Progress)")
+            };
+            if crate::widgets::secondary_button(ui, stop_label, 145.0).clicked() {
                 actions.cancel_job = Some(job.id);
             }
         });
@@ -664,7 +726,9 @@ fn draw_dialog_contents(
         draw_ffmpeg_section(ui, t, dlg, resolved_ffmpeg, actions);
     }
     if let Some(job) = info.running_job.as_ref() {
-        draw_progress_section(ui, t, job, actions);
+        draw_progress_section(ui, t, dlg, job, actions);
+    } else if let Some(Some(resumable)) = dlg.resumable_cache.as_ref() {
+        draw_resumable_banner(ui, t, resumable, actions);
     }
 
     ui.add_space(10.0);
@@ -690,10 +754,16 @@ fn draw_dialog_contents(
 }
 
 fn format_resumed_chunks_tag(v: &Value) -> Option<String> {
-    let resumed = v.get("resumedChunks").and_then(Value::as_u64).filter(|&n| n > 0)?;
-    match v.get("totalChunks").and_then(Value::as_u64).filter(|&t| t >= resumed) {
-        Some(total) => Some(format!("resumed {resumed}/{total} chunks")),
-        None => Some(format!("resumed {resumed} chunks")),
+    if let Some(resumed) = v.get("resumedChunks").and_then(Value::as_u64).filter(|&n| n > 0) {
+        return match v.get("totalChunks").and_then(Value::as_u64).filter(|&t| t >= resumed) {
+            Some(total) => Some(format!("resumed {resumed}/{total} chunks")),
+            None => Some(format!("resumed {resumed} chunks")),
+        };
+    }
+    let resumed_frames = v.get("resumedFrames").and_then(Value::as_u64).filter(|&n| n > 0)?;
+    match v.get("frames").and_then(Value::as_u64).filter(|&t| t >= resumed_frames) {
+        Some(total) => Some(format!("resumed {resumed_frames}/{total} frames")),
+        None => Some(format!("resumed {resumed_frames} frames")),
     }
 }
 
@@ -715,6 +785,7 @@ fn format_playblast_status(v: &Value, frames: u64, out_path: &str) -> String {
 /// Handles a completed `file.export.playblast` response (from background job or inline run).
 pub fn handle_playblast_result(app: &mut PhotocraftApp, v: &Value) {
     app.ui.timeline.playblast_dialog.open = false;
+    app.ui.timeline.playblast_dialog.resumable_cache = None;
     let frames = v.get("frames").and_then(Value::as_u64).unwrap_or(0);
     let out_path = v.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     if v.get("fallback").and_then(Value::as_bool) == Some(true) {
@@ -751,7 +822,7 @@ fn execute_playblast_command(app: &mut PhotocraftApp, doc_id: Option<photocraft_
     Ok(r)
 }
 
-fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, info: &ExportPreviewInfo, has_ffmpeg: bool) {
+fn build_playblast_params(dlg: &PlayblastDialogState, from: usize, to: usize, path: String) -> Value {
     let quality = match dlg.quality {
         PlayblastQualityChoice::Original => json!("full"),
         PlayblastQualityChoice::Hd1080p => json!("1080p"),
@@ -765,48 +836,70 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
     };
     let fmt = dlg.format.api_format();
     let is_video = dlg.format.is_video();
-    let video_preset = dlg.video_preset.api_preset();
-    let encoder = dlg.encoder.api_encoder();
+    let ffmpeg_path = dlg.ffmpeg_input.trim();
+    let mut obj = json!({
+        "path": path,
+        "format": fmt,
+        "from": from,
+        "to": to,
+        "scale": scale,
+        "useCamera": dlg.use_camera,
+        "includeAudio": dlg.include_audio,
+        "transparentBackground": dlg.transparent_bg && !is_video,
+        "fresh": false,
+    });
+    if !quality.is_null() {
+        obj["quality"] = quality;
+    }
+    if is_video {
+        obj["videoPreset"] = json!(dlg.video_preset.api_preset());
+        obj["encoder"] = json!(dlg.encoder.api_encoder());
+    }
+    if !ffmpeg_path.is_empty() {
+        obj["ffmpegPath"] = Value::String(ffmpeg_path.to_string());
+    }
+    obj
+}
+
+fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, info: &ExportPreviewInfo, has_ffmpeg: bool) {
+    let dlg_snap = dlg.clone();
     let from = info.from;
     let to = info.to;
-    let use_camera = dlg.use_camera;
-    let include_audio = dlg.include_audio;
-    let transparent_bg = dlg.transparent_bg && !is_video;
-    let ffmpeg_path = dlg.ffmpeg_input.trim().to_string();
     let doc_id = info.doc_id;
-    let build_params = move |path: String| {
-        let mut obj = json!({
-            "path": path,
-            "format": fmt,
-            "from": from,
-            "to": to,
-            "scale": scale,
-            "useCamera": use_camera,
-            "includeAudio": include_audio,
-            "transparentBackground": transparent_bg,
-        });
-        if !quality.is_null() {
-            obj["quality"] = quality;
-        }
-        if is_video {
-            obj["videoPreset"] = json!(video_preset);
-            obj["encoder"] = json!(encoder);
-        }
-        if !ffmpeg_path.is_empty() {
-            obj["ffmpegPath"] = Value::String(ffmpeg_path);
-        }
-        obj
+    let fmt = dlg.format.api_format();
+    let run_at = move |app: &mut PhotocraftApp, path: String| {
+        app.ui.timeline.playblast_dialog.last_export_path = Some(path.clone());
+        app.ui.timeline.playblast_dialog.resumable_cache = None;
+        let params = build_playblast_params(&dlg_snap, from, to, path);
+        execute_playblast_command(app, doc_id, params)
     };
 
     let res = if dlg.format == PlayblastFormatChoice::Gif || (dlg.format.is_video() && has_ffmpeg) {
         let suggested = format!("{}_playblast.{fmt}", info.stem);
-        app.pick_export(&suggested, move |app, path| execute_playblast_command(app, doc_id, build_params(path)))
+        app.pick_export(&suggested, run_at)
     } else {
-        app.ask_folder(move |app, dir| execute_playblast_command(app, doc_id, build_params(dir)))
+        app.ask_folder(run_at)
     };
     if let Err(e) = res
         && e != crate::file_dialog::CANCELLED
     {
+        crate::notices::error(app, e);
+    }
+}
+
+fn resume_saved_export(app: &mut PhotocraftApp, info: &ExportPreviewInfo, resumable: ResumablePlayblastInfo) {
+    let mut dlg = app.ui.timeline.playblast_dialog.clone();
+    dlg.format = match resumable.format.as_str() {
+        "mov" => PlayblastFormatChoice::Mov,
+        "png" => PlayblastFormatChoice::PngSequence,
+        "gif" => PlayblastFormatChoice::Gif,
+        _ => PlayblastFormatChoice::Mp4,
+    };
+    dlg.last_export_path = Some(resumable.path.clone());
+    dlg.resumable_cache = None;
+    app.ui.timeline.playblast_dialog = dlg.clone();
+    let params = build_playblast_params(&dlg, resumable.from, resumable.to, resumable.path);
+    if let Err(e) = execute_playblast_command(app, info.doc_id, params) {
         crate::notices::error(app, e);
     }
 }
@@ -896,6 +989,9 @@ pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if dlg.cached_ffmpeg.is_none() {
             dlg.refresh_ffmpeg_cache(&info.configured_ffmpeg);
         }
+        if info.running_job.is_none() && dlg.resumable_cache.is_none() {
+            dlg.refresh_resumable_cache(&info.stem);
+        }
         let resolved_ffmpeg = dlg.cached_ffmpeg.as_ref().and_then(|c| c.as_deref()).map(str::to_string);
         let mut actions = DialogActions::default();
 
@@ -920,6 +1016,14 @@ pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
         if let Some(job_id) = actions.cancel_job {
             crate::jobs_ui::cancel(app, job_id);
+            app.ui.timeline.playblast_dialog.resumable_cache = None;
+        }
+        if let Some(discard_path) = actions.discard_resumable {
+            discard_resumable_export(std::path::Path::new(&discard_path), &info.stem);
+            app.ui.timeline.playblast_dialog.resumable_cache = Some(None);
+        }
+        if let Some(resumable) = actions.resume_export {
+            resume_saved_export(app, &info, resumable);
         }
         if actions.start_export {
             let dlg_now = app.ui.timeline.playblast_dialog.clone();
@@ -1006,8 +1110,10 @@ mod tests {
             use_camera: false,
             include_audio: false,
             transparent_bg: true,
+            last_export_path: Some("C:/renders/shot01.mp4".into()),
             ffmpeg_input: "C:/ffmpeg/bin/ffmpeg.exe".into(),
             cached_ffmpeg: Some(Some("C:/ffmpeg/bin/ffmpeg.exe".into())),
+            resumable_cache: Some(None),
         };
         let raw = serde_json::to_string(&dlg).unwrap();
         let restored: PlayblastDialogState = serde_json::from_str(&raw).unwrap();
@@ -1019,9 +1125,11 @@ mod tests {
         assert!(!restored.use_camera);
         assert!(!restored.include_audio);
         assert!(restored.transparent_bg);
+        assert_eq!(restored.last_export_path.as_deref(), Some("C:/renders/shot01.mp4"));
         assert!(!restored.open);
         assert!(restored.ffmpeg_input.is_empty());
         assert!(restored.cached_ffmpeg.is_none());
+        assert!(restored.resumable_cache.is_none());
         assert_eq!((restored.custom_from_1, restored.custom_to_1), (1, 1));
         dlg.open = false;
 

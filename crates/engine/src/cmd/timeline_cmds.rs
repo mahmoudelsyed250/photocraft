@@ -30,6 +30,10 @@ fn has_timeline(s: &Session) -> std::result::Result<(), String> {
 
 /// Mutate the document timeline without a history step (navigation / metadata).
 fn with_timeline(s: &mut Session, f: impl FnOnce(&mut Option<Timeline>)) -> Result<Value> {
+    with_timeline_inner(s, false, f)
+}
+
+fn with_timeline_inner(s: &mut Session, nav_only: bool, f: impl FnOnce(&mut Option<Timeline>)) -> Result<Value> {
     let st = s.active_mut().ok_or(EngineError::NoDocument)?;
     let generation = photocraft_raster::spill::read_error_generation();
     let mut doc = (*st.doc).clone();
@@ -43,7 +47,11 @@ fn with_timeline(s: &mut Session, f: impl FnOnce(&mut Option<Timeline>)) -> Resu
     photocraft_raster::spill::check_since(generation).and_then(|()| doc.scratch_health()).map_err(EngineError::Other)?;
     let before = st.doc.clone();
     st.doc = Arc::new(doc);
-    st.revision += 1;
+    if nav_only {
+        st.bump_non_edit_revision();
+    } else {
+        st.revision += 1;
+    }
     // The canvas shows another frame now, so say what it must repaint: without this the canvas
     // keeps the last command's damage and repaints only that, leaving the frame stale. A video
     // layer's frame can change any pixel, so the whole canvas; a document without one changes
@@ -121,7 +129,7 @@ fn navigate_playhead(s: &mut Session, mv: PlayheadMove) -> Result<Value> {
         st.doc.timeline.as_ref().is_some_and(|t| mv.target_frame(t) != t.current && Arc::strong_count(&st.doc) == 1)
     };
     if !take_fast_path {
-        return with_timeline(s, |t| {
+        return with_timeline_inner(s, true, |t| {
             if let Some(t) = t {
                 mv.apply(t);
             }
@@ -135,7 +143,7 @@ fn navigate_playhead(s: &mut Session, mv: PlayheadMove) -> Result<Value> {
         || st.doc.has_active_anim_puppet();
     let generation = photocraft_raster::spill::read_error_generation();
     let Some(mut doc) = crate::video_cmds::take_unique_doc(&mut st.doc) else {
-        return with_timeline(s, |t| {
+        return with_timeline_inner(s, true, |t| {
             if let Some(t) = t {
                 mv.apply(t);
             }
@@ -150,7 +158,7 @@ fn navigate_playhead(s: &mut Session, mv: PlayheadMove) -> Result<Value> {
     let health = photocraft_raster::spill::check_since(generation).and_then(|()| doc.scratch_health());
     st.doc = Arc::new(doc);
     health.map_err(EngineError::Other)?;
-    st.revision += 1;
+    st.bump_non_edit_revision();
     st.last_damage = if has_frame_dependent { None } else { Some(photocraft_geom::Rect::EMPTY) };
     info(s)
 }

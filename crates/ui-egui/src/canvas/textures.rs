@@ -934,10 +934,47 @@ fn gpu_compositor_active_for(gpu: &crate::gpu_canvas::GpuCanvas, doc: &Document)
     }
 }
 
+fn try_gpu_direct_reduced_linked_proxy(
+    app: &mut PhotocraftApp,
+    gpu: &crate::gpu_canvas::GpuCanvas,
+    doc: &Document,
+    committed_stamp: u64,
+    display_key: u64,
+    cur_frame: usize,
+    div: u8,
+) -> Option<(u32, u64, [u32; 2])> {
+    if !photocraft_engine::linked_seq_cache::can_use_direct_reduced_playback(doc) {
+        return None;
+    }
+    let k = u32::from(div);
+    let (pw, ph) = super::playback_cache::linked_playback_target_size(doc, doc.size.width, doc.size.height, true);
+    let proxy_size = [pw, ph];
+    if gpu.format_for(doc.depth, proxy_size) != eframe::wgpu::TextureFormat::Rgba8Unorm
+        || u64::from(pw).saturating_mul(u64::from(ph)) > 9_000_000
+    {
+        return None;
+    }
+    let linked_mix = u64::from(div).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let pb_key = (doc.id, committed_stamp, (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
+    let proxy_key = playback_proxy_gpu_key(doc.id.0);
+    if let Some((premul, _)) = app.playback_cache.get(pb_key) {
+        gpu.upload_full(proxy_key, proxy_size, premul);
+        return Some((k, proxy_key, proxy_size));
+    }
+    if let Some((cw, ch, premul, opaque)) = photocraft_engine::linked_seq_cache::compose_direct_reduced_playback_rgba8(doc, cur_frame, div)
+        && cw == pw
+        && ch == ph
+    {
+        gpu.upload_full(proxy_key, proxy_size, &premul);
+        app.playback_cache.insert(pb_key, premul, opaque);
+        return Some((k, proxy_key, proxy_size));
+    }
+    gpu.has(proxy_key, proxy_size).then_some((k, proxy_key, proxy_size))
+}
+
 /// Reduced-resolution GPU playback proxy for interactive Anim FX / Motion / Puppet drags and
-/// Half (`1/2`) / Quarter (`1/4`) linked-sequence playback when CPU compositing is needed,
-/// keeping the primary full-resolution GPU canvas texture untouched for instant snap-back on
-/// release or pause.
+/// Half (`1/2`) / Quarter (`1/4`) linked-sequence playback, keeping the primary full-resolution
+/// GPU canvas texture untouched for instant snap-back on release or pause.
 pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
     if let Some(proxy) = try_gpu_interactive_timeline_proxy(app, idx) {
         return Some(proxy);
@@ -954,8 +991,17 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     if div <= 1 {
         return None;
     }
-    // Let the GPU compositor render directly instead of executing synchronous CPU `render_reduced`
-    // on the UI thread for every uncached Half/Quarter linked frame.
+    let (display, _) = canvas_display(app, &doc, None);
+    let display_key = texture_key(display.as_deref(), &doc);
+    let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let committed_stamp = app.session.documents().get(idx)?.doc.content_stamp(cur_frame);
+    if display.is_none()
+        && let Some(proxy) = try_gpu_direct_reduced_linked_proxy(app, &gpu, &doc, committed_stamp, display_key, cur_frame, div)
+    {
+        return Some(proxy);
+    }
+    // For complex documents (effects, masks, non-normal blends, transforms), let the GPU
+    // compositor render directly instead of executing synchronous CPU `render_reduced`.
     if gpu_compositor_active_for(&gpu, &doc) {
         return None;
     }
@@ -967,11 +1013,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     {
         return None;
     }
-    let (display, _) = canvas_display(app, &doc, None);
-    let display_key = texture_key(display.as_deref(), &doc);
-    let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
     let (linked_mix, linked_ready) = linked_playback_cache_state(&doc, cur_frame);
-    let committed_stamp = app.session.documents().get(idx)?.doc.content_stamp(cur_frame);
     let pb_key = (doc.id, committed_stamp, (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
     if let Some((premul, _)) = app.playback_cache.get(pb_key) {

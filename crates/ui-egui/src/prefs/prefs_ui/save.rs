@@ -273,7 +273,7 @@ fn autosave(app: &mut PhotocraftApp) {
             d(id.0);
         }
     }
-    if !on {
+    if !on || app.ui.timeline.playing {
         return;
     }
     let interval = minutes as f64 * 60_000.0;
@@ -289,7 +289,12 @@ fn autosave(app: &mut PhotocraftApp) {
         .session
         .documents()
         .iter()
-        .filter(|d| d.is_dirty() && app.prefs_rt.autosaved.get(&d.doc.id) != Some(&d.revision) && !app.prefs_rt.autosave_pending.contains_key(&d.doc.id))
+        .filter(|d| {
+            let content_rev = d.content_revision();
+            d.is_dirty()
+                && app.prefs_rt.autosaved.get(&d.doc.id) != Some(&content_rev)
+                && !app.prefs_rt.autosave_pending.contains_key(&d.doc.id)
+        })
         .map(|d| {
             // Recovery writes what the document shows, including paint on a video layer's
             // displayed frame, from a copy (plan X2/R9).
@@ -298,7 +303,7 @@ fn autosave(app: &mut PhotocraftApp) {
             } else {
                 d.doc.clone()
             };
-            (doc, d.revision, d.path.clone())
+            (doc, d.content_revision(), d.path.clone())
         })
         .collect();
     for (doc, rev, path) in jobs {
