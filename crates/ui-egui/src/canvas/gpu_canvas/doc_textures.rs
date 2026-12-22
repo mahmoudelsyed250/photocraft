@@ -126,7 +126,7 @@ impl DocTextures {
                 tiles.push(Tile { rect: [tx, ty, w, h], texture, levels, bind_group, _uniform: uniform, page: None });
             }
         }
-        Self { size, format, tiles }
+        Self { size, format, tiles, mips_dirty: false }
     }
 
     /// Write `size` pixels at document `origin` from `texels` (in the texture format, row stride

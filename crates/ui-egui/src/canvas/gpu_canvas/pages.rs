@@ -99,7 +99,7 @@ impl GpuCanvas {
         let Some(res) = renderer.callback_resources.get_mut::<Resources>() else { return false };
         let budget = res.canvas_budget.load(Ordering::Relaxed);
         if res.docs.get(&key).is_none_or(|d| d.size != size || d.format != format || d.tiles.iter().any(|t| t.page.is_none())) {
-            res.docs.insert(key, DocTextures { size, format, tiles: Vec::new() });
+            res.docs.insert(key, DocTextures { size, format, tiles: Vec::new(), mips_dirty: false });
         }
         let Some(d) = res.docs.get_mut(&key) else { return false };
         let replaced = d.tiles.iter().position(|t| t.page.is_some_and(|(id, _)| id == page));

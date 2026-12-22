@@ -76,6 +76,10 @@ impl CameraFrameCache {
         }
     }
 
+    fn contains(&self, key: CameraFrameCacheKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+
     fn get(&mut self, key: CameraFrameCacheKey) -> Option<Arc<[Color32]>> {
         self.tick = self.tick.saturating_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -1163,6 +1167,42 @@ fn apply_live_camera_override<'a>(frame_doc: photocraft_doc::FrameAt<'a>, camera
     let mut owned = frame_doc.into_owned();
     owned.cameras = Some(photocraft_doc::CameraRig::from_single(cam.clone()));
     photocraft_doc::FrameAt::Owned(Box::new(owned))
+}
+
+/// Read-only check whether `frame` for the active Look Through Camera is already resident in
+/// L0 GPU `camera_frame_cache` or the CPU RAM `camera_frame_cache()` LRU without triggering renders.
+pub(crate) fn is_camera_frame_cached(app: &PhotocraftApp, doc: &Document, frame: usize) -> bool {
+    let Some(tl) = doc.timeline.as_ref() else {
+        return false;
+    };
+    let Some(cam) = active_camera_for_preview(doc, frame) else {
+        return false;
+    };
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let pose = cam.eval_final_at(frame, tl.fps);
+    let depth_pose = cam.multiplane.eval_depth_at(frame);
+    let content_stamp = app.playback_cache.cached_stamp_shared(doc, app.session.active().map_or(0, |s| s.revision), frame);
+    let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
+        doc,
+        content_stamp,
+        frame,
+        cam,
+        pose,
+        depth_pose,
+        preview_divisor: div,
+        linked_state_hash: 0,
+        extra_override_hash: 0,
+    });
+    let (w, h) = preview_target_dims_with_quality(cam.output_size(doc.size), app.last_canvas_rect, 1.0, app.ui.timeline.playing, div);
+    if let Some(gpu) = app.gpu.as_ref() {
+        let (display, _) = super::display::canvas_display(app, doc, None);
+        let encode_srgb = display.is_some_and(|d| d.encode_srgb);
+        let gpu_scene_fp = scene_fp ^ if encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
+        if gpu.has_cached_camera_frame(doc.id.0, gpu_scene_fp, [w, h], false) {
+            return true;
+        }
+    }
+    camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((scene_fp, w, h))
 }
 
 /// Whether the user is actively scrubbing the timeline strip or ruler.

@@ -805,6 +805,7 @@ fn paint_sticky_top_ruler(
     vis_len: usize,
     cur: usize,
     playing: bool,
+    cache_runs: &[timeline_ruler::CacheBarRun],
     strip_drag: &mut Option<StripDrag>,
     out: &mut StripActions,
 ) {
@@ -828,6 +829,7 @@ fn paint_sticky_top_ruler(
             draw_playhead_head: true,
         },
     );
+    timeline_ruler::paint_ruler_cache_bar(ui.painter(), ruler_rect, content_x0, p, cache_runs);
 
     let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
     let mut marker_out = AudioMenuResult::default();
@@ -3158,9 +3160,15 @@ pub(crate) fn multi_track_stack_view(
     ui.scope_builder(egui::UiBuilder::new().max_rect(corner_rect), |ui| {
         render_stack_corner(ui, t, corner_rect, names_collapsed, rows.len(), out);
     });
+    let ruler_sx = timeline_ruler::clamp_render_scroll_x(stack_scroll.x, est_max_sx);
+    let ruler_x0 = ruler_rect.left() - ruler_sx;
+    let ruler_vis_len = scroll_len.max(len).max(1);
+    let ruler_first = (((ruler_rect.left() - ruler_x0) / p).floor().max(0.0) as usize).min(ruler_vis_len - 1);
+    let ruler_last = (((ruler_rect.right() - ruler_x0) / p).ceil().max(0.0) as usize).min(ruler_vis_len - 1);
+    let cache_runs = crate::canvas::playback_cache::collect_ruler_cache_runs(app, doc, st.revision, ruler_first, ruler_last, p);
     ui.scope_builder(egui::UiBuilder::new().max_rect(ruler_rect), |ui| {
         let mut ruler_scroll = StackRulerScroll { scroll_x: &mut stack_scroll.x, max_sx: est_max_sx };
-        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, &mut ruler_scroll, p, len, scroll_len, cur, app.ui.timeline.playing, strip_drag, out);
+        paint_sticky_top_ruler(ui, t, tl, doc.audio.as_ref(), ruler_rect, &mut ruler_scroll, p, len, scroll_len, cur, app.ui.timeline.playing, &cache_runs, strip_drag, out);
     });
     if let Some(p_row) = pinned_layer.as_ref() {
         let mut pinned_scroll = StackRulerScroll { scroll_x: &mut stack_scroll.x, max_sx: est_max_sx };

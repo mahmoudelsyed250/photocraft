@@ -159,6 +159,7 @@ pub(super) struct DocTextures {
     pub(super) size: [u32; 2],
     pub(super) format: wgpu::TextureFormat,
     pub(super) tiles: Vec<Tile>,
+    pub(super) mips_dirty: bool,
 }
 
 pub(super) struct Tile {

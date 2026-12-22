@@ -972,9 +972,102 @@ fn try_gpu_direct_reduced_linked_proxy(
     gpu.has(proxy_key, proxy_size).then_some((k, proxy_key, proxy_size))
 }
 
-/// Reduced-resolution GPU playback proxy for interactive Anim FX / Motion / Puppet drags and
-/// Half (`1/2`) / Quarter (`1/4`) linked-sequence playback, keeping the primary full-resolution
-/// GPU canvas texture untouched for instant snap-back on release or pause.
+struct AnimPlaybackProxyMemo {
+    doc_id: u64,
+    revision: u64,
+    factor: u32,
+    proxy_doc: Document,
+}
+
+fn anim_playback_proxy_cache() -> &'static std::sync::Mutex<Option<AnimPlaybackProxyMemo>> {
+    static ANIM_PLAYBACK_PROXY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AnimPlaybackProxyMemo>>> = std::sync::OnceLock::new();
+    ANIM_PLAYBACK_PROXY_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn get_or_build_anim_playback_proxy(committed_doc: &Document, revision: u64, k: u32) -> Document {
+    {
+        let guard = anim_playback_proxy_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(memo) = guard.as_ref()
+            && memo.doc_id == committed_doc.id.0
+            && memo.revision == revision
+            && memo.factor == k
+        {
+            return memo.proxy_doc.clone();
+        }
+    }
+    let resolved = committed_doc.frame_resolved();
+    let proxy_doc = photocraft_compose::proxy::interactive_proxy_document(resolved.doc(), k);
+    let mut guard = anim_playback_proxy_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(AnimPlaybackProxyMemo {
+        doc_id: committed_doc.id.0,
+        revision,
+        factor: k,
+        proxy_doc: proxy_doc.clone(),
+    });
+    proxy_doc
+}
+
+fn try_gpu_anim_playback_proxy(
+    app: &mut PhotocraftApp,
+    idx: usize,
+    gpu: &crate::gpu_canvas::GpuCanvas,
+    doc: &Document,
+    raw_key: u64,
+    div: u8,
+) -> Option<(u32, u64, [u32; 2])> {
+    let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
+    if div <= 1
+        || !is_plain_doc_key(raw_key)
+        || doc.has_video_layers()
+        || !is_anim
+        || !gpu.is_anim_gpu_ready()
+        || !gpu.supports_anim_gpu(doc)
+        || !photocraft_compose::proxy::interactive_proxy_eligible(doc)
+    {
+        return None;
+    }
+    let k = u32::from(div);
+    let pw = doc.size.width.div_ceil(k).max(1);
+    let ph = doc.size.height.div_ceil(k).max(1);
+    let proxy_size = [pw, ph];
+    if (pw == doc.size.width && ph == doc.size.height)
+        || gpu.format_for(doc.depth, proxy_size) != eframe::wgpu::TextureFormat::Rgba8Unorm
+        || u64::from(pw).saturating_mul(u64::from(ph)) > 9_000_000
+    {
+        return None;
+    }
+    let (revision, committed_doc) = app.session.documents().get(idx).map(|st| (st.revision, st.doc.clone()))?;
+    let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let committed_stamp = committed_doc.content_stamp(cur_frame);
+    let (display, _) = canvas_display(app, doc, None);
+    let encode_srgb = display.as_deref().is_some_and(|d| d.encode_srgb);
+    let display_key = texture_key(display.as_deref(), doc);
+    let full_disp = display_key ^ (1u64 << 63);
+    let l0_key = (doc.id.0, committed_stamp, full_disp, proxy_size);
+    let pb_key = (doc.id, committed_stamp, full_disp, pw, ph);
+    let proxy_key = playback_proxy_gpu_key(doc.id.0);
+    if gpu.try_blit_cached_canvas_frame(proxy_key, l0_key) {
+        return Some((k, proxy_key, proxy_size));
+    }
+    if let Some((premul, _)) = app.playback_cache.get(pb_key) {
+        gpu.upload_full(proxy_key, proxy_size, premul);
+        gpu.store_canvas_frame_from_doc(proxy_key, l0_key, false);
+        return Some((k, proxy_key, proxy_size));
+    }
+    let mut proxy_doc = get_or_build_anim_playback_proxy(&committed_doc, revision, k);
+    if let Some(tl) = proxy_doc.timeline.as_mut() {
+        tl.current = cur_frame;
+    }
+    if gpu.composite_anim_into_key(proxy_key, &proxy_doc, encode_srgb, true).is_ok() {
+        gpu.store_canvas_frame_from_doc(proxy_key, l0_key, true);
+        return Some((k, proxy_key, proxy_size));
+    }
+    None
+}
+
+/// Reduced-resolution GPU playback proxy for interactive Anim FX / Motion / Puppet drags,
+/// Half (`1/2`) / Quarter (`1/4`) Anim FX playback, and linked-sequence playback, keeping the
+/// primary full-resolution GPU canvas texture untouched for instant snap-back on release or pause.
 pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
     if let Some(proxy) = try_gpu_interactive_timeline_proxy(app, idx) {
         return Some(proxy);
@@ -984,11 +1077,14 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     }
     let gpu = app.gpu.clone()?;
     let (doc, raw_key) = display_doc(app, idx);
-    if !is_plain_doc_key(raw_key) || !doc.has_video_layers() || !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
-        return None;
-    }
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
     if div <= 1 {
+        return None;
+    }
+    if let Some(proxy) = try_gpu_anim_playback_proxy(app, idx, &gpu, &doc, raw_key, div) {
+        return Some(proxy);
+    }
+    if !is_plain_doc_key(raw_key) || !doc.has_video_layers() || !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
         return None;
     }
     let (display, _) = canvas_display(app, &doc, None);
@@ -1068,8 +1164,47 @@ fn should_populate_gpu_playback_miss(playing: bool, req: &GpuPlaybackCacheReq<'_
         && (req.doc.has_active_anim_fx() || req.doc.has_active_anim_motion() || req.doc.has_active_anim_puppet())
 }
 
+fn mark_gpu_cache_current(app: &mut PhotocraftApp, id: photocraft_doc::DocId, revision: u64, preview_key: u64) {
+    if let Some(cache) = app.canvases.get_mut(&(id, GPU_OUTPUT)) {
+        cache.revision = revision;
+        cache.preview_key = preview_key;
+        cache.on_gpu = true;
+        cache.texture = None;
+    }
+}
+
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
     let playing = app.ui.timeline.playing;
+    let pixels = u64::from(req.size[0]) * u64::from(req.size[1]);
+    let eligible = !req.partial
+        && super::playback_cache::doc_uses_playback_cache(req.doc)
+        && req.gpu.format_for(req.doc.depth, req.size) == eframe::wgpu::TextureFormat::Rgba8Unorm
+        && pixels <= 9_000_000;
+    if eligible {
+        let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
+        let (linked_mix, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
+        if linked_ready {
+            let stamp = req.committed_doc.content_stamp(cur_frame);
+            let full_disp = (req.display_key ^ (1u64 << 63)) ^ linked_mix;
+            let l0_key = (req.id.0, stamp, full_disp, req.size);
+            let t0 = crate::gpu_canvas::now_ms();
+            if req.gpu.try_blit_cached_canvas_frame(req.id.0, l0_key) {
+                app.perf.record("cache", pixels, 0.0, crate::gpu_canvas::now_ms() - t0);
+                mark_gpu_cache_current(app, req.id, req.revision, req.preview_key);
+                return true;
+            }
+            if req.gpu_compositor_active {
+                let pb_key = (req.id, stamp, full_disp, req.size[0], req.size[1]);
+                if let Some((premul, _)) = app.playback_cache.get(pb_key) {
+                    req.gpu.upload_full(req.id.0, req.size, premul);
+                    req.gpu.store_canvas_frame_from_doc(req.id.0, l0_key, false);
+                    app.perf.record("cache", pixels, 0.0, crate::gpu_canvas::now_ms() - t0);
+                    mark_gpu_cache_current(app, req.id, req.revision, req.preview_key);
+                    return true;
+                }
+            }
+        }
+    }
     if req.gpu_compositor_active {
         let linked_ready = if playing && req.present {
             let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
@@ -1081,11 +1216,7 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
             return handled;
         }
     }
-    let pixels = u64::from(req.size[0]) * u64::from(req.size[1]);
-    if !super::playback_cache::doc_uses_playback_cache(req.doc)
-        || req.gpu.format_for(req.doc.depth, req.size) != eframe::wgpu::TextureFormat::Rgba8Unorm
-        || pixels > 9_000_000
-    {
+    if !eligible {
         return false;
     }
     let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
@@ -1117,12 +1248,7 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
     } else {
         return false;
     }
-    if let Some(cache) = app.canvases.get_mut(&(req.id, GPU_OUTPUT)) {
-        cache.revision = req.revision;
-        cache.preview_key = req.preview_key;
-        cache.on_gpu = true;
-        cache.texture = None;
-    }
+    mark_gpu_cache_current(app, req.id, req.revision, req.preview_key);
     true
 }
 
@@ -1350,6 +1476,24 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if r.kind.starts_with("gpu") {
         app.perf.gpu_uploads = r.uploads;
     }
+    if r.kind == "gpu-full"
+        && !partial
+        && is_plain_doc_key(raw_key)
+        && !interactive_timeline_drag_active(app, id.0)
+        && super::playback_cache::doc_uses_playback_cache(&doc)
+        && gpu.format_for(doc.depth, size) == eframe::wgpu::TextureFormat::Rgba8Unorm
+        && u64::from(size[0]).saturating_mul(u64::from(size[1])) <= 9_000_000
+    {
+        let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        let (linked_mix, linked_ready) = linked_playback_cache_state(&doc, cur_frame);
+        if linked_ready {
+            let stamp = committed_doc.content_stamp(cur_frame);
+            let full_disp = (display_key ^ (1u64 << 63)) ^ linked_mix;
+            let l0_key = (id.0, stamp, full_disp, size);
+            let pb_key = (id, stamp, full_disp, size[0], size[1]);
+            gpu.store_canvas_frame_from_doc(id.0, l0_key, !app.playback_cache.contains(pb_key));
+        }
+    }
     let Some(cache) = app.canvases.get_mut(&(id, GPU_OUTPUT)) else { return true };
     cache.revision = revision;
     cache.preview_key = preview_key;
@@ -1446,6 +1590,8 @@ pub(crate) fn retain_gpu_documents(app: &mut PhotocraftApp) {
         gpu.retain(&live);
     }
     crate::background_redraw::retain(app);
+    let live_ids: Vec<photocraft_doc::DocId> = app.session.documents().iter().map(|st| st.doc.id).collect();
+    app.playback_cache.retain_docs(|d| live_ids.contains(&d));
     // Page work for closed documents (or of a dropped GPU canvas) is cancelled.
     if app.gpu.is_none() {
         app.streams.clear();

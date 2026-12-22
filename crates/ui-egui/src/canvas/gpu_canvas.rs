@@ -61,7 +61,7 @@ pub use budget::{
 use budget::{NVIDIA_VENDOR, bounded_output, drm_video_memory, parse_nvidia_smi};
 use callback::CanvasCallback;
 #[cfg(test)]
-use callback::{filter_mode, map_doc_px, tile_screen_aabb};
+use callback::{filter_mode, filter_mode_with_mips, map_doc_px, tile_screen_aabb};
 use doc_textures::init_buffer;
 #[cfg(test)]
 use doc_textures::{mip_count, mip_damage};
@@ -158,8 +158,12 @@ type CameraGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<st
 
 const MAX_CAMERA_GPU_PREVIEW_SLOTS: usize = 4;
 const MAX_CAMERA_FRAME_RECYCLE: usize = 4;
+const MAX_IN_FLIGHT_GPU_CAPTURES: usize = 2;
+const MAX_STAGING_POOL: usize = 4;
 
 type CameraFrameCacheKey = (u64, u64, [u32; 2], bool);
+/// L0 VRAM canvas frame key: `(doc_id, content_stamp, display_key, size)`.
+pub type CanvasFrameCacheKey = (u64, u64, u64, [u32; 2]);
 
 struct CameraPreviewGpuSlot {
     key: (u64, u32, u32, bool),
@@ -178,7 +182,7 @@ struct CameraPreviewGpuPool {
     tick: u64,
 }
 
-struct CachedCameraFrameEntry<T> {
+struct CachedFrameEntry<T> {
     value: T,
     size: [u32; 2],
     bytes: u64,
@@ -186,15 +190,15 @@ struct CachedCameraFrameEntry<T> {
 }
 
 /// Bounded LRU frame ring with same-size handle recycling (zero allocation churn on steady playback).
-struct CameraFrameRing<T> {
-    entries: HashMap<CameraFrameCacheKey, CachedCameraFrameEntry<T>>,
+struct FrameRing<K, T> {
+    entries: HashMap<K, CachedFrameEntry<T>>,
     recycle: Vec<([u32; 2], T)>,
     bytes: u64,
     budget: u64,
     tick: u64,
 }
 
-impl<T> CameraFrameRing<T> {
+impl<K: Copy + Eq + std::hash::Hash, T> FrameRing<K, T> {
     fn new(budget: u64) -> Self {
         Self { entries: HashMap::new(), recycle: Vec::new(), bytes: 0, budget, tick: 0 }
     }
@@ -204,7 +208,11 @@ impl<T> CameraFrameRing<T> {
         self.evict_for(0);
     }
 
-    fn get_mut_touch(&mut self, key: CameraFrameCacheKey) -> Option<&mut T> {
+    fn contains(&self, key: K) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    fn get_mut_touch(&mut self, key: K) -> Option<&mut T> {
         self.tick = self.tick.saturating_add(1);
         let now_tick = self.tick;
         let entry = self.entries.get_mut(&key)?;
@@ -240,7 +248,7 @@ impl<T> CameraFrameRing<T> {
     /// Reserves room for `key` (evicting LRU entries into the recycle list as needed).
     /// Returns `None` if `bytes > budget`, `Some(Some(handle))` when a same-size handle is reused,
     /// or `Some(None)` when the caller should allocate a fresh handle.
-    fn prepare_insert(&mut self, key: CameraFrameCacheKey, size: [u32; 2], bytes: u64) -> Option<Option<T>> {
+    fn prepare_insert(&mut self, key: K, size: [u32; 2], bytes: u64) -> Option<Option<T>> {
         if bytes > self.budget {
             return None;
         }
@@ -252,7 +260,7 @@ impl<T> CameraFrameRing<T> {
         Some(self.take_recycled(size))
     }
 
-    fn commit_insert(&mut self, key: CameraFrameCacheKey, value: T, size: [u32; 2], bytes: u64) {
+    fn commit_insert(&mut self, key: K, value: T, size: [u32; 2], bytes: u64) {
         if bytes > self.budget {
             return;
         }
@@ -263,12 +271,12 @@ impl<T> CameraFrameRing<T> {
         if self.bytes.saturating_add(bytes) <= self.budget {
             self.tick = self.tick.saturating_add(1);
             self.bytes = self.bytes.saturating_add(bytes);
-            self.entries.insert(key, CachedCameraFrameEntry { value, size, bytes, last_used: self.tick });
+            self.entries.insert(key, CachedFrameEntry { value, size, bytes, last_used: self.tick });
         }
     }
 
-    fn retain_docs(&mut self, keep: impl Fn(u64) -> bool) {
-        self.entries.retain(|k, _| keep(k.0));
+    fn retain_keys(&mut self, keep: impl Fn(&K) -> bool) {
+        self.entries.retain(|k, _| keep(k));
         self.bytes = self.entries.values().map(|e| e.bytes).sum();
         if self.entries.is_empty() {
             self.recycle.clear();
@@ -282,7 +290,37 @@ impl<T> CameraFrameRing<T> {
     }
 }
 
-type CameraFrameGpuCache = CameraFrameRing<wgpu::Texture>;
+impl<T> FrameRing<CameraFrameCacheKey, T> {
+    fn retain_docs(&mut self, keep: impl Fn(u64) -> bool) {
+        self.retain_keys(|k| keep(k.0));
+    }
+}
+
+impl<T> FrameRing<CanvasFrameCacheKey, T> {
+    fn retain_canvas_docs(&mut self, keep: impl Fn(u64) -> bool) {
+        self.retain_keys(|k| keep(k.0));
+    }
+}
+
+type CameraFrameGpuCache = FrameRing<CameraFrameCacheKey, wgpu::Texture>;
+type CanvasFrameGpuCache = FrameRing<CanvasFrameCacheKey, wgpu::Texture>;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingGpuCapture {
+    pb_key: super::playback_cache::PlaybackCacheKey,
+    size: [u32; 2],
+    row_bytes: u64,
+    buf: wgpu::Buffer,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct GpuCaptureQueue {
+    in_flight: Vec<PendingGpuCapture>,
+    staging_pool: Vec<(u64, wgpu::Buffer)>,
+}
 
 fn anim_gpu_budget_from_bytes(bytes: u64) -> u64 {
     (bytes / 2).clamp(64 << 20, photocraft_gpu::anim_gpu::DEFAULT_ANIM_GPU_CACHE_BYTES)
@@ -349,6 +387,13 @@ pub struct GpuCanvas {
     camera_preview_pool: std::sync::Arc<std::sync::Mutex<CameraPreviewGpuPool>>,
     /// Bounded zero-copy VRAM ring cache of rendered camera preview frames (`COPY_SRC | COPY_DST`).
     camera_frame_cache: std::sync::Arc<std::sync::Mutex<CameraFrameGpuCache>>,
+    /// Bounded zero-copy VRAM ring cache of rendered canvas playback frames (`COPY_SRC | COPY_DST`).
+    canvas_frame_cache: std::sync::Arc<std::sync::Mutex<CanvasFrameGpuCache>>,
+    /// When true, full texture uploads and composites skip mip regeneration and sample level 0.
+    defer_mips: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Non-blocking async GPU-to-RAM readback queue feeding L1/L2 playback cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_captures: std::sync::Arc<std::sync::Mutex<GpuCaptureQueue>>,
 }
 
 /// Whether `regenerate_mips` builds each level in a scratch texture and copies it back: on
@@ -428,7 +473,329 @@ impl GpuCanvas {
             camera_gpu_formats,
             camera_preview_pool: Default::default(),
             camera_frame_cache: std::sync::Arc::new(std::sync::Mutex::new(CameraFrameGpuCache::new(frame_cache_budget))),
+            canvas_frame_cache: std::sync::Arc::new(std::sync::Mutex::new(CanvasFrameGpuCache::new(frame_cache_budget))),
+            defer_mips: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_captures: Default::default(),
         }
+    }
+
+    /// Defers mipmap regeneration during playback or scrubbing; flushes dirty mips once on stop.
+    pub fn set_defer_mips(&self, defer: bool) {
+        let prev = self.defer_mips.swap(defer, Ordering::AcqRel);
+        if prev && !defer {
+            self.flush_deferred_mips();
+        }
+    }
+
+    fn flush_deferred_mips(&self) {
+        if !self.health.is_ok() {
+            return;
+        }
+        let mut renderer = self.rs.renderer.write();
+        let Some(res) = renderer.callback_resources.get_mut::<Resources>() else { return };
+        let dirty: Vec<(u64, [u32; 2])> = res.docs.iter().filter(|(_, d)| d.mips_dirty).map(|(&k, d)| (k, d.size)).collect();
+        for (k, sz) in dirty {
+            if let Some(d) = res.docs.get(&k) {
+                d.regenerate_mips(&self.rs.device, &self.rs.queue, res, [0, 0, sz[0], sz[1]]);
+            }
+            if let Some(d) = res.docs.get_mut(&k) {
+                d.mips_dirty = false;
+            }
+        }
+    }
+
+    /// Non-mutating check whether a rendered camera preview frame is resident in L0 VRAM.
+    pub fn has_cached_camera_frame(&self, doc_id: u64, scene_fp: u64, target_size: [u32; 2], value_check: bool) -> bool {
+        self.camera_frame_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains((doc_id, scene_fp, target_size, value_check))
+    }
+
+    /// Non-mutating check whether a rendered canvas frame is resident in L0 VRAM.
+    pub fn has_cached_canvas_frame(&self, key: CanvasFrameCacheKey) -> bool {
+        self.canvas_frame_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(key)
+    }
+
+    /// Blits a cached L0 VRAM frame straight into `target_doc_key`'s single-tile `Rgba8Unorm` texture.
+    pub fn try_blit_cached_canvas_frame(&self, target_doc_key: u64, key: CanvasFrameCacheKey) -> bool {
+        let size = key.3;
+        if !self.health.is_ok() || size[0] == 0 || size[1] == 0 {
+            return false;
+        }
+        let cached_tex = {
+            let mut fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fc.get_mut_touch(key).cloned()
+        };
+        let Some(cached_tex) = cached_tex else {
+            return false;
+        };
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let mut renderer = self.rs.renderer.write();
+        let Some(res) = renderer.callback_resources.get_mut::<Resources>() else { return false };
+        if res.docs.get(&target_doc_key).is_none_or(|d| d.size != size || d.format != FORMAT) {
+            let Some(tex) = DocTextures::new_for(device, res, target_doc_key, size, self.tile, FORMAT) else {
+                return false;
+            };
+            res.docs.insert(target_doc_key, tex);
+        }
+        let Some(d) = res.docs.get(&target_doc_key) else { return false };
+        if d.tiles.len() != 1 || d.format != FORMAT || d.size != size {
+            return false;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_canvas_l0_blit") });
+        encoder.copy_texture_to_texture(
+            cached_tex.as_image_copy(),
+            d.tiles[0].texture.as_image_copy(),
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        let defer = self.defer_mips.load(Ordering::Acquire);
+        if defer {
+            if let Some(d_mut) = res.docs.get_mut(&target_doc_key) {
+                d_mut.mips_dirty = true;
+            }
+        } else {
+            if let Some(d_ref) = res.docs.get(&target_doc_key) {
+                d_ref.regenerate_mips(device, queue, res, [0, 0, size[0], size[1]]);
+            }
+            if let Some(d_mut) = res.docs.get_mut(&target_doc_key) {
+                d_mut.mips_dirty = false;
+            }
+        }
+        true
+    }
+
+    /// Copies tile 0 of `source_doc_key`'s single-tile `Rgba8Unorm` texture into L0 VRAM and,
+    /// optionally on native, schedules a non-blocking async readback for L1/L2 capture.
+    pub fn store_canvas_frame_from_doc(&self, source_doc_key: u64, key: CanvasFrameCacheKey, capture_for_ram: bool) {
+        let size = key.3;
+        if !self.health.is_ok() || size[0] == 0 || size[1] == 0 {
+            return;
+        }
+        let src_tex = {
+            let renderer = self.rs.renderer.read();
+            let Some(res) = renderer.callback_resources.get::<Resources>() else { return };
+            let Some(d) = res.docs.get(&source_doc_key) else { return };
+            if d.size != size || d.format != FORMAT || d.tiles.len() != 1 {
+                return;
+            }
+            d.tiles[0].texture.clone()
+        };
+        let frame_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+        let recycled = {
+            let mut fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fc.prepare_insert(key, size, frame_bytes)
+        };
+        let Some(maybe_tex) = recycled else {
+            return;
+        };
+        let cache_tex = maybe_tex.unwrap_or_else(|| make_l0_canvas_tex(&self.rs.device, size));
+        let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_canvas_l0_store") });
+        encoder.copy_texture_to_texture(
+            src_tex.as_image_copy(),
+            cache_tex.as_image_copy(),
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        self.rs.queue.submit([encoder.finish()]);
+        #[cfg(not(target_arch = "wasm32"))]
+        if capture_for_ram {
+            self.enqueue_capture_from_tex(&cache_tex, key);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = capture_for_ram;
+        let mut fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fc.commit_insert(key, cache_tex, size, frame_bytes);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enqueue_capture_from_tex(&self, tex: &wgpu::Texture, key: CanvasFrameCacheKey) {
+        let size = key.3;
+        let pb_key = (photocraft_doc::DocId(key.0), key.1, key.2, size[0], size[1]);
+        let row_bytes = (u64::from(size[0]) * 4).next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        let buf_size = row_bytes.saturating_mul(u64::from(size[1]));
+        if buf_size == 0 {
+            return;
+        }
+        let buf = {
+            let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.in_flight.len() >= MAX_IN_FLIGHT_GPU_CAPTURES || q.in_flight.iter().any(|p| p.pb_key == pb_key) {
+                return;
+            }
+            if let Some(pos) = q.staging_pool.iter().position(|(sz, _)| *sz == buf_size) {
+                q.staging_pool.swap_remove(pos).1
+            } else {
+                self.rs.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("pc_canvas_async_capture"),
+                    size: buf_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            }
+        };
+        let mut enc = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_canvas_async_capture") });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes as u32),
+                    rows_per_image: Some(size[1]),
+                },
+            },
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        self.rs.queue.submit([enc.finish()]);
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_c = ready.clone();
+        let ok_c = ok.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            ok_c.store(res.is_ok(), Ordering::Release);
+            ready_c.store(true, Ordering::Release);
+        });
+        let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.in_flight.push(PendingGpuCapture { pb_key, size, row_bytes, buf, ready, ok });
+    }
+
+    /// Polls any completed non-blocking GPU readbacks without stalling the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool)> {
+        if !self.health.is_ok() {
+            return Vec::new();
+        }
+        let has_any = {
+            let q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            !q.in_flight.is_empty()
+        };
+        if !has_any {
+            return Vec::new();
+        }
+        let _ = self.rs.device.poll(wgpu::PollType::Poll);
+        let completed: Vec<PendingGpuCapture> = {
+            let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ready = Vec::new();
+            let mut i = 0;
+            while i < q.in_flight.len() {
+                if q.in_flight[i].ready.load(Ordering::Acquire) {
+                    ready.push(q.in_flight.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            ready
+        };
+        let mut finished = Vec::new();
+        for cap in completed {
+            let mut extracted = None;
+            if cap.ok.load(Ordering::Acquire) {
+                let w = cap.size[0] as usize;
+                let h = cap.size[1] as usize;
+                let tight = w * 4;
+                if let Ok(mapped) = cap.buf.slice(..).get_mapped_range() {
+                    let mut out = vec![0u8; tight * h];
+                    let row = cap.row_bytes as usize;
+                    let mut valid = true;
+                    for y in 0..h {
+                        if let (Some(src), Some(dst)) = (mapped.get(y * row..y * row + tight), out.get_mut(y * tight..(y + 1) * tight)) {
+                            dst.copy_from_slice(src);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        let opaque = out.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+                        extracted = Some((cap.pb_key, out, opaque));
+                    }
+                }
+                cap.buf.unmap();
+            }
+            let buf_size = cap.buf.size();
+            let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.staging_pool.len() < MAX_STAGING_POOL {
+                q.staging_pool.push((buf_size, cap.buf));
+            }
+            if let Some(item) = extracted {
+                finished.push(item);
+            }
+        }
+        finished
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool)> {
+        Vec::new()
+    }
+
+    /// Renders `frame` offscreen via `AnimGpuRenderer` directly into L0 VRAM cache (never touching
+    /// `res.docs` so the visible canvas never flickers) and schedules non-blocking L1/L2 capture.
+    pub fn render_anim_frame_to_cache(
+        &self,
+        doc: &photocraft_doc::Document,
+        frame: usize,
+        encode_srgb: bool,
+        is_interactive_draft: bool,
+        cache_key: CanvasFrameCacheKey,
+    ) -> Result<bool, photocraft_gpu::Unsupported> {
+        let size = cache_key.3;
+        if size != [doc.size.width, doc.size.height]
+            || size[0] == 0
+            || size[1] == 0
+            || u64::from(size[0]).saturating_mul(u64::from(size[1])) > 9_000_000
+            || self.format_for(doc.depth, size) != FORMAT
+            || std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+            || !self.health.is_ok()
+        {
+            return Ok(false);
+        }
+        let anim_arc = match self.anim_gpu.get() {
+            Some(Some(a)) => a.clone(),
+            _ => return Ok(false),
+        };
+        let frame_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+        let recycled = {
+            let mut fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fc.prepare_insert(cache_key, size, frame_bytes)
+        };
+        let Some(maybe_tex) = recycled else {
+            return Ok(false);
+        };
+        let target_tex = maybe_tex.unwrap_or_else(|| make_l0_canvas_tex(&self.rs.device, size));
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut anim = anim_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        anim.set_health(self.health.clone());
+        let renderer = self.rs.renderer.read();
+        let Some(res) = renderer.callback_resources.get::<Resources>() else {
+            return Ok(false);
+        };
+        let Some(pipe) = res.encode_pipeline(FORMAT) else {
+            return Ok(false);
+        };
+        let bgl = &res.encode_bgl;
+        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            anim.render_frame_with_draft(&self.rs.device, &self.rs.queue, doc, frame, is_interactive_draft, |enc, out| {
+                encode_chunk_into_view(&self.rs.device, pipe, bgl, &target_view, [0, 0, size[0], size[1]], enc, &out, encode_srgb, 0);
+            })
+        }));
+        drop(renderer);
+        drop(anim);
+        let Ok(result) = rendered else {
+            self.health.mark(photocraft_gpu::Fault::Lost("the animation GPU compositor stopped (internal error)".into()));
+            return Err(photocraft_gpu::Unsupported("GPU device lost".into()));
+        };
+        result?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.enqueue_capture_from_tex(&target_tex, cache_key);
+        let mut fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fc.commit_insert(cache_key, target_tex, size, frame_bytes);
+        Ok(true)
     }
 
     /// Whether `doc` can be composited on GPU by [`photocraft_gpu::AnimGpuRenderer`].
@@ -959,6 +1326,13 @@ impl GpuCanvas {
             cam.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_caches();
         }
         self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.in_flight.clear();
+            q.staging_pool.clear();
+        }
         let freed_preview_ids: Vec<egui::TextureId> = {
             let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             pool.slots.drain(..).map(|s| s.tex_id).collect()
@@ -1037,6 +1411,10 @@ impl GpuCanvas {
                 .set_cache_budget(camera_gpu_budget_from_bytes(bytes));
         }
         self.camera_frame_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_budget(camera_frame_cache_budget_from_bytes(bytes));
+        self.canvas_frame_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_budget(camera_frame_cache_budget_from_bytes(bytes));
@@ -1296,7 +1674,18 @@ impl GpuCanvas {
         }
         let Some(d) = res.docs.get(&doc) else { return };
         d.write(queue, [0, 0], size, size[0], texels);
-        d.regenerate_mips(device, queue, res, [0, 0, size[0], size[1]]);
+        if self.defer_mips.load(Ordering::Acquire) {
+            if let Some(d_mut) = res.docs.get_mut(&doc) {
+                d_mut.mips_dirty = true;
+            }
+        } else {
+            if let Some(d_ref) = res.docs.get(&doc) {
+                d_ref.regenerate_mips(device, queue, res, [0, 0, size[0], size[1]]);
+            }
+            if let Some(d_mut) = res.docs.get_mut(&doc) {
+                d_mut.mips_dirty = false;
+            }
+        }
     }
 
     /// Replace a rectangle `origin..origin+size` of an uploaded document with premultiplied texels
@@ -1502,7 +1891,18 @@ impl GpuCanvas {
             None => result,
         };
         if result.is_ok() {
-            d.regenerate_mips(device, queue, res, [region.x0 as u32, region.y0 as u32, region.x1 as u32, region.y1 as u32]);
+            if self.defer_mips.load(Ordering::Acquire) {
+                if let Some(d_mut) = res.docs.get_mut(&key) {
+                    d_mut.mips_dirty = true;
+                }
+            } else {
+                if let Some(d_ref) = res.docs.get(&key) {
+                    d_ref.regenerate_mips(device, queue, res, [region.x0 as u32, region.y0 as u32, region.x1 as u32, region.y1 as u32]);
+                }
+                if let Some(d_mut) = res.docs.get_mut(&key) {
+                    d_mut.mips_dirty = false;
+                }
+            }
             if std::env::var_os("PHOTOCRAFT_GPU_SYNC").is_some() {
                 // Benchmarking: wait for the GPU so callers can time the whole refresh.
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1534,6 +1934,17 @@ impl GpuCanvas {
         encode_srgb: bool,
         is_interactive_draft: bool,
     ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
+        self.composite_anim_into_key(doc.id.0, doc, encode_srgb, is_interactive_draft)
+    }
+
+    /// Composite an animated RGB document into an arbitrary display-texture `key` (e.g., proxy key).
+    pub fn composite_anim_into_key(
+        &self,
+        key: u64,
+        doc: &photocraft_doc::Document,
+        encode_srgb: bool,
+        is_interactive_draft: bool,
+    ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let size = [doc.size.width, doc.size.height];
         if size[0] == 0 || size[1] == 0 {
@@ -1545,7 +1956,6 @@ impl GpuCanvas {
         if let Some(f) = self.fault() {
             return Err(photocraft_gpu::Unsupported(f.to_string()));
         }
-        let key = doc.id.0;
         let format = self.format_for(doc.depth, size);
         let needs_validate = {
             let renderer = self.rs.renderer.read();
@@ -1600,7 +2010,18 @@ impl GpuCanvas {
             None => result,
         };
         if result.is_ok() {
-            d.regenerate_mips(device, queue, res, [0, 0, size[0], size[1]]);
+            if self.defer_mips.load(Ordering::Acquire) {
+                if let Some(d_mut) = res.docs.get_mut(&key) {
+                    d_mut.mips_dirty = true;
+                }
+            } else {
+                if let Some(d_ref) = res.docs.get(&key) {
+                    d_ref.regenerate_mips(device, queue, res, [0, 0, size[0], size[1]]);
+                }
+                if let Some(d_mut) = res.docs.get_mut(&key) {
+                    d_mut.mips_dirty = false;
+                }
+            }
             if std::env::var_os("PHOTOCRAFT_GPU_SYNC").is_some() {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.health.wait(device, None);
@@ -1781,6 +2202,10 @@ impl GpuCanvas {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain_docs(|d| live.contains(&d));
+        self.canvas_frame_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_canvas_docs(|d| live.contains(&d));
         let evicted_preview_ids: Vec<egui::TextureId> = {
             let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut freed = Vec::new();
@@ -1928,6 +2353,65 @@ impl GpuCanvas {
     }
 }
 
+fn make_l0_canvas_tex(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pc_canvas_l0_rgba8"),
+        size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_chunk_into_view(
+    device: &wgpu::Device,
+    pipe: &wgpu::RenderPipeline,
+    bgl: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    dst_rect: [u32; 4],
+    enc: &mut wgpu::CommandEncoder,
+    out: &photocraft_gpu::ChunkOut<'_>,
+    encode_srgb: bool,
+    keep_hdr: i32,
+) {
+    let [tx, ty, tw, th] = dst_rect.map(|v| v as i32);
+    let r = out.rect.intersect(&photocraft_geom::Rect::from_xywh(tx, ty, tw as u32, th as u32));
+    if r.is_empty() {
+        return;
+    }
+    let offset = [out.rect.x0 - tx, out.rect.y0 - ty, i32::from(encode_srgb), keep_hdr];
+    let ubuf = init_buffer(device, "pc_encode", &offset.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::UNIFORM);
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pc_encode"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(out.view) },
+            wgpu::BindGroupEntry { binding: 1, resource: ubuf.as_entire_binding() },
+        ],
+    });
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("pc_encode"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, &bg, &[0]);
+    pass.set_scissor_rect((r.x0 - tx) as u32, (r.y0 - ty) as u32, r.width(), r.height());
+    pass.draw(0..3, 0..1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_chunk_into_tiles(
     device: &wgpu::Device,
@@ -1940,38 +2424,7 @@ fn encode_chunk_into_tiles(
     keep_hdr: i32,
 ) {
     for t in &d.tiles {
-        let [tx, ty, tw, th] = t.rect.map(|v| v as i32);
-        let r = out.rect.intersect(&photocraft_geom::Rect::from_xywh(tx, ty, tw as u32, th as u32));
-        if r.is_empty() {
-            continue;
-        }
-        let offset = [out.rect.x0 - tx, out.rect.y0 - ty, i32::from(encode_srgb), keep_hdr];
-        let ubuf = init_buffer(device, "pc_encode", &offset.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::UNIFORM);
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pc_encode"),
-            layout: bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(out.view) },
-                wgpu::BindGroupEntry { binding: 1, resource: ubuf.as_entire_binding() },
-            ],
-        });
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("pc_encode"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &t.levels[0],
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &bg, &[0]);
-        pass.set_scissor_rect((r.x0 - tx) as u32, (r.y0 - ty) as u32, r.width(), r.height());
-        pass.draw(0..3, 0..1);
+        encode_chunk_into_view(device, pipe, bgl, &t.levels[0], t.rect, enc, &out, encode_srgb, keep_hdr);
     }
 }
 
@@ -1995,7 +2448,7 @@ mod camera_frame_cache_tests {
         assert_eq!(camera_frame_cache_budget_from_bytes(800 << 20), 200 << 20);
         assert_eq!(camera_frame_cache_budget_from_bytes(4 << 30), 512 << 20);
 
-        let mut ring: CameraFrameRing<u32> = CameraFrameRing::new(300);
+        let mut ring: FrameRing<CameraFrameCacheKey, u32> = FrameRing::new(300);
         let sz = [10, 10];
         let k1 = (1, 101, sz, false);
         let k2 = (1, 102, sz, false);
@@ -2037,5 +2490,36 @@ mod camera_frame_cache_tests {
         ring.retain_docs(|_| false);
         assert_eq!(ring.bytes, 0);
         assert!(ring.recycle.is_empty());
+    }
+
+    #[test]
+    fn deferred_mips_forces_level_zero_sampling_when_dirty_and_resets_on_clear() {
+        assert_eq!(filter_mode_with_mips(0.5, true), (1.0, 0.0));
+        assert_eq!(filter_mode_with_mips(0.25, true), (1.0, 0.0));
+        assert_eq!(filter_mode_with_mips(0.5, false), filter_mode(0.5));
+        assert_eq!(filter_mode_with_mips(1.0, true), filter_mode(1.0));
+        assert_eq!(filter_mode_with_mips(2.0, true), filter_mode(2.0));
+
+        let mut canvas_ring: FrameRing<CanvasFrameCacheKey, u32> = FrameRing::new(200);
+        let k1 = (1, 10, 99, [4, 4]);
+        let k2 = (2, 20, 99, [4, 4]);
+        let k3 = (1, 30, 99, [4, 4]);
+        assert_eq!(canvas_ring.prepare_insert(k1, [4, 4], 100), Some(None));
+        canvas_ring.commit_insert(k1, 1, [4, 4], 100);
+        assert_eq!(canvas_ring.prepare_insert(k2, [4, 4], 100), Some(None));
+        canvas_ring.commit_insert(k2, 2, [4, 4], 100);
+        assert!(canvas_ring.contains(k1) && canvas_ring.contains(k2));
+
+        // Evicts LRU (k1) when inserting k3.
+        assert_eq!(canvas_ring.prepare_insert(k3, [4, 4], 100), Some(Some(1)));
+        canvas_ring.commit_insert(k3, 1, [4, 4], 100);
+        assert!(!canvas_ring.contains(k1));
+        assert!(canvas_ring.contains(k2) && canvas_ring.contains(k3));
+
+        // Closed doc 2 is dropped cleanly.
+        canvas_ring.retain_canvas_docs(|d| d == 1);
+        assert!(!canvas_ring.contains(k2));
+        assert!(canvas_ring.contains(k3));
+        assert_eq!(canvas_ring.bytes, 100);
     }
 }

@@ -3518,6 +3518,7 @@ fn paint_strip_visuals(
     v: Option<&VideoData>,
     selected_frames: &BTreeSet<usize>,
     strip_drag: Option<StripDrag>,
+    cache_runs: &[crate::panels::timeline_ruler::CacheBarRun],
 ) {
     let ruler_vis_x0 = vis.left().max(strip_rect.left());
     let ruler_vis_x1 = vis.right().max(ruler_vis_x0 + 1.0);
@@ -3537,6 +3538,7 @@ fn paint_strip_visuals(
             draw_playhead_head: false,
         },
     );
+    crate::panels::timeline_ruler::paint_ruler_cache_bar(painter, ruler_rect, strip_rect.left(), p, cache_runs);
 
     if p < 4.0 {
         paint_strip_body_zoomed_out(painter, t, strip_rect, vis, p, fps, cur, first_vis, last_vis, draw_start, draw_end, v, selected_frames, strip_drag);
@@ -4410,6 +4412,9 @@ fn unified_frame_strip(
         let work_end = tl.work_end.clamp(work_start + 1, len);
         let work_cropped = tl.work_start > 0 || tl.work_end < tl.duration;
         let row_sel = selection.active_layer_frames(Some(layer_id));
+        let cache_runs = app.session.active().map_or_else(Vec::new, |st| {
+            crate::canvas::playback_cache::collect_ruler_cache_runs(app, &st.doc, st.revision, first_vis, last_vis, p)
+        });
 
         paint_strip_visuals(
             ui.painter(),
@@ -4429,6 +4434,7 @@ fn unified_frame_strip(
             v,
             &row_sel,
             *strip_drag,
+            &cache_runs,
         );
         if filter_tab != TimelineFilterTab::Layers
             && app.ui.timeline.audio_waveform_in_frames
@@ -4949,6 +4955,7 @@ struct TimelineFrameCollect {
     open_playblast_dialog: bool,
     open_playblast_selected: Option<(usize, usize)>,
     clear_playback_cache: bool,
+    toggle_work_area_prerender: bool,
     open_delete_confirm: bool,
     toggle_cel_kind_popup: bool,
     cel_kind_btn_rect: Option<Rect>,
@@ -5773,9 +5780,35 @@ fn render_header_row2_left(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
         s.collected,
     );
 
+    render_cache_work_area_button(ui, s);
     if s.app.session.active().is_some_and(|st| photocraft_engine::video_cmds::doc_has_linked_video(&st.doc)) {
         preview_quality_switcher(ui, s.t, s.collected);
     }
+}
+
+fn render_cache_work_area_button(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    let eligible = s
+        .app
+        .session
+        .active()
+        .is_some_and(|st| crate::canvas::playback_cache::doc_uses_playback_cache(&st.doc));
+    let running = s.app.playback_prerender.is_work_area_running();
+    let (active, tip, progress) = match running {
+        Some((done, total)) => (
+            true,
+            tl!("Caching Work Area... (Click or Esc to cancel)"),
+            Some(format!("{done}/{total}")),
+        ),
+        None => (false, tl!("Cache Work Area for smooth playback"), None),
+    };
+    ui.add_enabled_ui(eligible || active, |ui| {
+        if crate::icons::button(ui, "gauge", 22.0, active, tip).clicked() {
+            s.collected.toggle_work_area_prerender = true;
+        }
+        if let Some(txt) = progress {
+            ui.label(RichText::new(txt).small().color(s.t.accent_text).monospace());
+        }
+    });
 }
 
 fn render_header_row2_transport_tools(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
@@ -6603,6 +6636,16 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     }
     if c.clear_playback_cache {
         app.playback_cache.clear();
+        app.playback_prerender.cancel();
+    }
+    if c.toggle_work_area_prerender {
+        if app.playback_prerender.is_work_area_running().is_some() {
+            app.playback_prerender.cancel();
+        } else {
+            let mut prerender = std::mem::take(&mut app.playback_prerender);
+            prerender.start_work_area(app, ctx);
+            app.playback_prerender = prerender;
+        }
     }
     if let Some((from_0, to_0)) = c.open_playblast_selected {
         app.ui.timeline.playing = false;
@@ -8218,15 +8261,34 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     app.ui.timeline.was_playing = app.ui.timeline.playing;
 
-    let direct_reduced_ok = app.gpu.is_some()
-        && crate::gpu_canvas::gpu_view_ok(app.ui.view.flip_horizontal, 0.0, app.ui.view.display_aspect())
-        && app.session.active().is_some_and(|st| {
-            let (disp, _) = crate::canvas::canvas_display(app, &st.doc, None);
-            disp.as_deref().is_none_or(|d| d.is_identity())
-        });
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let direct_reduced_ok = app.gpu.as_ref().is_some_and(|gpu| {
+        crate::gpu_canvas::gpu_view_ok(app.ui.view.flip_horizontal, 0.0, app.ui.view.display_aspect())
+            && app.session.active().is_some_and(|st| {
+                let (disp, _) = crate::canvas::canvas_display(app, &st.doc, None);
+                if !disp.as_deref().is_none_or(|d| d.is_identity()) {
+                    return false;
+                }
+                if div > 1 {
+                    let (pw, ph) = crate::canvas::playback_cache::linked_playback_target_size(
+                        &st.doc,
+                        st.doc.size.width,
+                        st.doc.size.height,
+                        true,
+                    );
+                    u64::from(pw).saturating_mul(u64::from(ph)) <= 9_000_000
+                        && gpu.format_for(st.doc.depth, [pw, ph]) == eframe::wgpu::TextureFormat::Rgba8Unorm
+                } else {
+                    true
+                }
+            })
+    });
     let was_allowed = photocraft_engine::linked_seq_cache::is_direct_reduced_allowed();
     photocraft_engine::linked_seq_cache::set_direct_reduced_allowed(direct_reduced_ok);
     photocraft_engine::linked_seq_cache::set_playback_active(app.ui.timeline.playing);
+    if let Some(gpu) = app.gpu.as_ref() {
+        gpu.set_defer_mips(app.ui.timeline.playing || crate::canvas::camera_overlay::is_camera_scrubbing(app));
+    }
     if (stopped_now || (app.ui.timeline.playing && was_allowed && !direct_reduced_ok))
         && photocraft_engine::linked_seq_cache::preview_divisor() > 1
     {

@@ -699,6 +699,14 @@ fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
     }
 }
 
+fn layer_tree_has_video(layer: &Layer, depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return true;
+    }
+    layer.video.is_some()
+        || layer.children().is_some_and(|children| children.iter().any(|c| layer_tree_has_video(c, depth + 1)))
+}
+
 fn try_build_fast_path_plane(
     base: &Layer,
     z_depth: f32,
@@ -720,9 +728,10 @@ fn try_build_fast_path_plane(
     } else {
         transform_rect_bounds(rest_content_bounds, &unit_world_affine).intersect(&doc_bounds)
     };
-    let is_static = !layer_is_time_varying(base, 0);
+    let has_video = layer_tree_has_video(base, 0);
     let mut layer = clone_layer_for_frame(base, frame, 0);
     strip_transform_motion(&mut layer);
+    let is_static = !has_video && !layer_is_time_varying(&layer, 0);
     let allow_merge = blend == BlendMode::Normal && !has_motion && motion_opacity >= 1.0 - 1e-4;
     Some(DepthPlane {
         z_depth,
@@ -3175,5 +3184,34 @@ mod tests {
         };
         let px = surf.pixel(4, 4);
         assert!(px[1] > 0.9 && px[0] < 0.1, "plane content must hold frame 1's green surface, got {px:?}");
+    }
+
+    #[test]
+    fn static_layer_with_layer_motion_stays_static_in_multiplane_plan() {
+        use photocraft_doc::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let size = Size::new(64, 64);
+        let mut doc = Document::new("mp-static-motion", size, ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline { fps: 24.0, duration: 12, current: 0, work_start: 0, work_end: 12, ..Default::default() });
+
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::new(8, 8, 24, 24), &[0.2, 0.4, 0.8, 1.0]);
+        let mut layer = Layer::new("StaticMotion", LayerContent::Raster(surf));
+        layer.z_depth = 50.0;
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 20.0, interp: CameraInterp::Linear, breakdown: false });
+        layer.anim_motion = Some(Box::new(motion));
+        let lid = layer.id;
+        doc.layers = vec![layer];
+
+        let cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let plan = build_gpu_multiplane_plan(&doc, &cam, 4, 24.0, size);
+        let plane = plan.planes.iter().find(|p| p.sub_doc.layer(lid).is_some()).expect("motion layer plane");
+        assert!(plane.is_static, "static raster layer with LayerMotion must remain cached (is_static == true)");
     }
 }

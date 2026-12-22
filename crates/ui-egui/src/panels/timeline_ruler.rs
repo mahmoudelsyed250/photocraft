@@ -411,6 +411,76 @@ fn paint_ruler_ticks_and_labels(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CacheBarRun {
+    pub start: usize,
+    pub end: usize,
+    pub tier: crate::canvas::playback_cache::FrameCacheTier,
+}
+
+pub(crate) fn collect_cache_bar_runs(
+    first_vis: usize,
+    last_vis: usize,
+    p: f32,
+    mut tier_at: impl FnMut(usize) -> crate::canvas::playback_cache::FrameCacheTier,
+) -> Vec<CacheBarRun> {
+    use crate::canvas::playback_cache::FrameCacheTier;
+
+    if first_vis > last_vis || !p.is_finite() || p <= 0.0 {
+        return Vec::new();
+    }
+    let step = (1.5 / p.max(1e-4)).floor().max(1.0) as usize;
+    let mut runs: Vec<CacheBarRun> = Vec::new();
+    let mut f = first_vis;
+    loop {
+        let end = f.saturating_add(step).min(last_vis.saturating_add(1));
+        let tier = tier_at(f);
+        if tier != FrameCacheTier::None {
+            if let Some(prev) = runs.last_mut().filter(|r| r.tier == tier && r.end >= f) {
+                prev.end = end;
+            } else {
+                runs.push(CacheBarRun { start: f, end, tier });
+            }
+        }
+        if end > last_vis || f >= last_vis {
+            break;
+        }
+        f = end;
+    }
+    runs
+}
+
+pub(crate) fn paint_ruler_cache_bar(
+    painter: &egui::Painter,
+    ruler_rect: Rect,
+    content_x0: f32,
+    p: f32,
+    runs: &[CacheBarRun],
+) {
+    use crate::canvas::playback_cache::FrameCacheTier;
+
+    if runs.is_empty() || ruler_rect.width() <= 0.0 || !p.is_finite() || p <= 0.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(ruler_rect);
+    let y0 = ruler_rect.top() + 2.0;
+    let y1 = (ruler_rect.top() + 4.5).min(ruler_rect.bottom());
+    let ram_color = egui::Color32::from_rgb(72, 214, 114);
+    let disk_color = egui::Color32::from_rgb(56, 178, 172);
+    for run in runs {
+        let color = match run.tier {
+            FrameCacheTier::RamGpu => ram_color,
+            FrameCacheTier::Disk => disk_color,
+            FrameCacheTier::None => continue,
+        };
+        let x0 = (content_x0 + run.start as f32 * p).max(ruler_rect.left());
+        let x1 = (content_x0 + run.end as f32 * p).min(ruler_rect.right()).max(x0 + 1.0);
+        if x1 > ruler_rect.left() && x0 < ruler_rect.right() {
+            clipped.rect_filled(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), CornerRadius::ZERO, color);
+        }
+    }
+}
+
 pub(crate) fn paint_adaptive_ruler(painter: &egui::Painter, t: &Tokens, params: &RulerPaintParams) {
     let rect = params.ruler_rect;
     if rect.width() <= 0.0 || rect.height() <= 0.0 || !params.p.is_finite() || params.p <= 0.0 {
@@ -645,5 +715,37 @@ mod tests {
         });
         assert_eq!(sx_left, Some(0.0));
         assert_eq!(f_left, 0);
+    }
+
+    #[test]
+    fn collect_cache_bar_runs_coalesces_tiers_and_bounds_work_on_100k_frames() {
+        use crate::canvas::playback_cache::FrameCacheTier;
+
+        let runs = collect_cache_bar_runs(0, 11, 10.0, |f| match f {
+            0..=2 | 7..=8 => FrameCacheTier::RamGpu,
+            3..=4 | 9..=10 => FrameCacheTier::Disk,
+            _ => FrameCacheTier::None,
+        });
+        assert_eq!(
+            runs,
+            [
+                CacheBarRun { start: 0, end: 3, tier: FrameCacheTier::RamGpu },
+                CacheBarRun { start: 3, end: 5, tier: FrameCacheTier::Disk },
+                CacheBarRun { start: 7, end: 9, tier: FrameCacheTier::RamGpu },
+                CacheBarRun { start: 9, end: 11, tier: FrameCacheTier::Disk },
+            ]
+        );
+
+        let mut samples = 0usize;
+        let big = collect_cache_bar_runs(0, 99_999, 0.01, |f| {
+            samples += 1;
+            if (f / 5_000).is_multiple_of(2) {
+                FrameCacheTier::RamGpu
+            } else {
+                FrameCacheTier::Disk
+            }
+        });
+        assert!(samples < 1_000, "sampling must stay O(visible pixels), got {samples}");
+        assert!(!big.is_empty() && big.len() <= 30, "expected bounded coalesced runs, got {}", big.len());
     }
 }

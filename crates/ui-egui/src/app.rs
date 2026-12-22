@@ -233,6 +233,8 @@ impl PhotocraftApp {
             last_frame_start_ms: 0.0,
             jobs: Default::default(),
             playback_cache: Default::default(),
+            playback_prerender: Default::default(),
+            last_user_activity_time: 0.0,
             audio_player: Default::default(),
             #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
             live_tokens: theme::live::LiveTokens::from_env(),

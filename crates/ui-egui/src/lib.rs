@@ -778,6 +778,8 @@ pub struct PhotocraftApp {
     /// Background job bookkeeping: opening tabs, control replies waiting on a job.
     pub jobs: jobs_ui::JobsUi,
     pub(crate) playback_cache: canvas::playback_cache::PlaybackCache,
+    pub(crate) playback_prerender: canvas::playback_cache::PlaybackPreRender,
+    pub(crate) last_user_activity_time: f64,
     pub(crate) audio_player: panels::timeline_audio::AudioPlayer,
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     live_tokens: theme::live::LiveTokens,

@@ -52,6 +52,18 @@ impl PhotocraftApp {
             self.fps = self.fps * 0.9 + (1.0 / dt).min(240.0) * 0.1;
         }
         self.last_frame_time = now;
+        let user_active = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down())
+            || self.live_stroke.is_some()
+            || self.drag.is_some()
+            || self.ui.timeline.playing
+            || crate::canvas::camera_overlay::is_camera_scrubbing(self)
+            || !self.ui.dialogs.is_empty();
+        if user_active {
+            self.last_user_activity_time = now;
+            if self.playback_prerender.is_idle_running() {
+                self.playback_prerender.cancel();
+            }
+        }
         self.sync_views();
         crate::memory_warning::tick(self, now);
         crate::type_font_preview::follow_hover(self, ctx);
@@ -100,12 +112,30 @@ impl PhotocraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             crate::dialogs::filter_preview_worker::discard_closed(self);
             if type_tool::in_ui_pass(ctx) {
+                if self.playback_prerender.is_work_area_running().is_some()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.playback_prerender.cancel();
+                    ctx.request_repaint();
+                }
                 if self.fonts_ready {
                     shortcuts::handle(self, ctx);
                 } else {
                     type_tool::controls_only(self, ctx);
                 }
             }
+        }
+        if let Some(gpu) = self.gpu.clone() {
+            for (key, premul, opaque) in gpu.poll_canvas_captures() {
+                self.playback_cache.insert(key, premul, opaque);
+            }
+        }
+        if self.home_screen_up() {
+            self.playback_prerender.cancel();
+        } else {
+            let mut prerender = std::mem::take(&mut self.playback_prerender);
+            prerender.tick(self, ctx, now);
+            self.playback_prerender = prerender;
         }
         let arrived: Vec<(String, Vec<u8>)> =
             self.services.inbox.as_ref().map(|q| std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();

@@ -68,6 +68,7 @@ enum CachedTexRole {
     FeatheredMask(u32),
     VectorCombinedMask,
     HybridBake(u64),
+    StaticRun(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,6 +152,7 @@ struct RenderFrameCtx<'a> {
     is_interactive_draft: bool,
     max_dim: u32,
     allow_ref_layers: bool,
+    pool_uniforms: bool,
 }
 
 /// Supported render-target and sampling formats probed from an adapter for [`AnimGpuRenderer`].
@@ -230,6 +232,8 @@ pub struct AnimGpuRenderer {
     acc_size: [u32; 2],
     acc_pool: Vec<Tex>,
     scratch_pool: Vec<ScratchEntry>,
+    uniform_pool: HashMap<u64, Vec<wgpu::Buffer>>,
+    uniform_in_flight: Vec<(u64, wgpu::Buffer)>,
     warmed_up: bool,
     health: Option<DeviceHealth>,
 }
@@ -322,6 +326,8 @@ impl AnimGpuRenderer {
         self.acc_pool.clear();
         self.acc_size = [0, 0];
         self.scratch_pool.clear();
+        self.uniform_pool.clear();
+        self.uniform_in_flight.clear();
     }
 
     /// Composites `doc` at its current timeline frame on GPU and hands the finished document-sized
@@ -344,16 +350,30 @@ impl AnimGpuRenderer {
         queue: &wgpu::Queue,
         doc: &Document,
         is_interactive_draft: bool,
+        sink: impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
+    ) -> Result<Stats, Unsupported> {
+        let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+        self.render_frame_with_draft(device, queue, doc, frame, is_interactive_draft, sink)
+    }
+
+    /// Composites `doc` at an explicit `frame` on GPU without mutating `doc.timeline.current`.
+    pub fn render_frame_with_draft(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        frame: usize,
+        is_interactive_draft: bool,
         mut sink: impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
     ) -> Result<Stats, Unsupported> {
         if let Some(f) = self.health.as_ref().and_then(DeviceHealth::fault) {
             return Err(Unsupported(f.to_string()));
         }
         let max_dim = device.limits().max_texture_dimension_2d;
-        Self::supports_with_formats(doc, max_dim, self.formats)?;
+        validate_document_with_formats(doc, frame, max_dim, self.formats, true)?;
 
         let result = scoped_work(device, self.health.clone(), || {
-            self.render_inner(device, queue, doc, max_dim, is_interactive_draft, &mut sink)
+            self.render_inner(device, queue, doc, frame, max_dim, is_interactive_draft, &mut sink)
         });
         if result.is_err() {
             self.clear_caches();
@@ -406,10 +426,11 @@ impl AnimGpuRenderer {
             is_interactive_draft,
             max_dim,
             allow_ref_layers: true,
+            pool_uniforms: false,
         };
         let mut stats = Stats { chunks: 1, ..Stats::default() };
         let root_acc = self.acquire_cleared_acc(device, encoder, [dst_rect.width(), dst_rect.height()]);
-        let finished = self.render_stack(&rctx, encoder, &doc.layers, root_acc, dst_rect, Affine::IDENTITY, &mut stats)?;
+        let finished = self.render_stack(&rctx, encoder, &doc.layers, root_acc, dst_rect, Affine::IDENTITY, true, &mut stats)?;
         self.trim_scratch_pool();
         Ok(finished)
     }
@@ -456,16 +477,20 @@ impl AnimGpuRenderer {
             acc_size: [0, 0],
             acc_pool: Vec::new(),
             scratch_pool: Vec::new(),
+            uniform_pool: HashMap::new(),
+            uniform_in_flight: Vec::new(),
             warmed_up: false,
             health: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_inner(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         doc: &Document,
+        frame: usize,
         max_dim: u32,
         is_interactive_draft: bool,
         sink: &mut impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
@@ -476,6 +501,7 @@ impl AnimGpuRenderer {
             queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
             self.warmed_up = true;
         }
+        self.recycle_uniform_bufs();
         self.tick = self.tick.saturating_add(1);
         let doc_size = [doc.size.width, doc.size.height];
         if self.acc_size != doc_size {
@@ -483,7 +509,6 @@ impl AnimGpuRenderer {
             self.acc_size = doc_size;
         }
         let tl = doc.timeline.as_ref();
-        let frame = tl.map_or(0, |t| t.current);
         let fps = tl.map_or(24.0, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { 24.0 });
         let duration = tl.map_or(24, |t| t.duration.max(1));
         let timeline_step = tl.map_or(1, |t| t.step.max(1));
@@ -500,19 +525,48 @@ impl AnimGpuRenderer {
             is_interactive_draft,
             max_dim,
             allow_ref_layers: true,
+            pool_uniforms: true,
         };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_anim_gpu") });
         let mut stats = Stats { chunks: 1, ..Stats::default() };
 
         let root_acc = self.acquire_cleared_acc(device, &mut encoder, doc_size);
-        let finished = self.render_stack(&rctx, &mut encoder, &doc.layers, root_acc, rctx.canvas, Affine::IDENTITY, &mut stats)?;
+        let finished = self.render_stack(&rctx, &mut encoder, &doc.layers, root_acc, rctx.canvas, Affine::IDENTITY, true, &mut stats)?;
 
         sink(&mut encoder, ChunkOut { rect: rctx.canvas, texture: &finished.texture, view: &finished.view });
         queue.submit([encoder.finish()]);
+        self.recycle_uniform_bufs();
         self.release_acc(finished);
         self.trim_scratch_pool();
         Ok(stats)
+    }
+
+    fn acquire_uniform_buf(&mut self, rctx: &RenderFrameCtx<'_>, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+        if !rctx.pool_uniforms {
+            return make_mapped_buf(rctx.device, label, bytes, wgpu::BufferUsages::UNIFORM);
+        }
+        let padded = (bytes.len() as u64).next_multiple_of(16).max(16);
+        let buf = self.uniform_pool.get_mut(&padded).and_then(Vec::pop).unwrap_or_else(|| {
+            rctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: padded,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        rctx.queue.write_buffer(&buf, 0, bytes);
+        self.uniform_in_flight.push((padded, buf.clone()));
+        buf
+    }
+
+    fn recycle_uniform_bufs(&mut self) {
+        for (bucket, buf) in self.uniform_in_flight.drain(..) {
+            let list = self.uniform_pool.entry(bucket).or_default();
+            if list.len() < 64 {
+                list.push(buf);
+            }
+        }
     }
 
     // ---- Pool & Cache Management -----------------------------------------------------------
@@ -828,7 +882,7 @@ impl AnimGpuRenderer {
         stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(tex_bytes as usize);
 
         let final_tex = if do_blur {
-            self.run_blur_gpu(rctx.device, encoder, &uploaded.view, bounds.width(), bounds.height(), format, false, feather_radius, false, stats)
+            self.run_blur_gpu(rctx, encoder, &uploaded.view, bounds.width(), bounds.height(), format, false, feather_radius, false, stats)
         } else {
             uploaded
         };
@@ -849,7 +903,7 @@ impl AnimGpuRenderer {
     #[allow(clippy::too_many_arguments)]
     fn run_blur_gpu(
         &mut self,
-        device: &wgpu::Device,
+        rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         w: u32,
@@ -864,15 +918,15 @@ impl AnimGpuRenderer {
             let factor: u32 = if radius > 20.0 && w >= 512 && h >= 512 { 4 } else { 2 };
             let dw = w.div_ceil(factor).max(1);
             let dh = h.div_ceil(factor).max(1);
-            let down = self.acquire_scratch(device, dw, dh, out_format);
-            self.dispatch_blur_pass(device, encoder, src_view, &down.view, (w, h), (dw, dh), (0, 0), factor as i32, 1, &[], out_format, src_is_alpha, stats);
-            let blurred_small = self.run_blur_full_res(device, encoder, &down.view, dw, dh, out_format, false, radius / factor as f32, true, stats);
+            let down = self.acquire_scratch(rctx.device, dw, dh, out_format);
+            self.dispatch_blur_pass(rctx, encoder, src_view, &down.view, (w, h), (dw, dh), (0, 0), factor as i32, 1, &[], out_format, src_is_alpha, stats);
+            let blurred_small = self.run_blur_full_res(rctx, encoder, &down.view, dw, dh, out_format, false, radius / factor as f32, true, stats);
             self.release_scratch(dw, dh, out_format, down);
             let up = if use_scratch {
-                self.acquire_scratch(device, w, h, out_format)
+                self.acquire_scratch(rctx.device, w, h, out_format)
             } else {
                 Tex::new(
-                    device,
+                    rctx.device,
                     "pc_anim_blur_up",
                     w,
                     h,
@@ -880,17 +934,17 @@ impl AnimGpuRenderer {
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 )
             };
-            self.dispatch_blur_pass(device, encoder, &blurred_small.view, &up.view, (dw, dh), (w, h), (0, 0), 0, 2, &[], out_format, false, stats);
+            self.dispatch_blur_pass(rctx, encoder, &blurred_small.view, &up.view, (dw, dh), (w, h), (0, 0), 0, 2, &[], out_format, false, stats);
             self.release_scratch(dw, dh, out_format, blurred_small);
             return up;
         }
-        self.run_blur_full_res(device, encoder, src_view, w, h, out_format, src_is_alpha, radius, use_scratch, stats)
+        self.run_blur_full_res(rctx, encoder, src_view, w, h, out_format, src_is_alpha, radius, use_scratch, stats)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_blur_full_res(
         &mut self,
-        device: &wgpu::Device,
+        rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         w: u32,
@@ -903,13 +957,13 @@ impl AnimGpuRenderer {
     ) -> Tex {
         let weights = build_gaussian_half_kernel(radius);
         let rad = (weights.len().saturating_sub(1)).min(64) as i32;
-        let tmp = self.acquire_scratch(device, w, h, out_format);
-        self.dispatch_blur_pass(device, encoder, src_view, &tmp.view, (w, h), (w, h), (1, 0), rad, 0, &weights, out_format, src_is_alpha, stats);
+        let tmp = self.acquire_scratch(rctx.device, w, h, out_format);
+        self.dispatch_blur_pass(rctx, encoder, src_view, &tmp.view, (w, h), (w, h), (1, 0), rad, 0, &weights, out_format, src_is_alpha, stats);
         let dst = if use_scratch {
-            self.acquire_scratch(device, w, h, out_format)
+            self.acquire_scratch(rctx.device, w, h, out_format)
         } else {
             Tex::new(
-                device,
+                rctx.device,
                 "pc_anim_blur_out",
                 w,
                 h,
@@ -917,15 +971,15 @@ impl AnimGpuRenderer {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             )
         };
-        self.dispatch_blur_pass(device, encoder, &tmp.view, &dst.view, (w, h), (w, h), (0, 1), rad, 0, &weights, out_format, false, stats);
+        self.dispatch_blur_pass(rctx, encoder, &tmp.view, &dst.view, (w, h), (w, h), (0, 1), rad, 0, &weights, out_format, false, stats);
         self.release_scratch(w, h, out_format, tmp);
         dst
     }
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_blur_pass(
-        &self,
-        device: &wgpu::Device,
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         dst_view: &wgpu::TextureView,
@@ -946,8 +1000,8 @@ impl AnimGpuRenderer {
             *dst = src;
         }
         write_f32s(&mut bytes, &w_arr);
-        let ubuf = make_uniform_buf(device, "pc_anim_blur_u", &bytes);
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_blur_u", &bytes);
+        let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_blur_bg"),
             layout: &self.pipes.blur_bgl,
             entries: &[
@@ -1009,7 +1063,7 @@ impl AnimGpuRenderer {
                 rest_tex.default_pixel[3],
             ],
         );
-        let ubuf = make_uniform_buf(rctx.device, "pc_anim_puppet_u", &u_bytes);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_puppet_u", &u_bytes);
         let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_puppet_bg"),
             layout: &self.pipes.puppet_bgl,
@@ -1080,20 +1134,21 @@ impl AnimGpuRenderer {
             wgpu::TextureFormat::R16Float
         };
         let owned_vbuf;
-        let (m_vbuf, m_view, m_sz, has_src) = match &src_mask {
+        let (m_vbuf, m_sz, has_src) = match &src_mask {
             Some(sm) => {
                 let mv = build_puppet_vertices(solved, sm.origin, sm.size);
                 owned_vbuf = make_vertex_buf(rctx.device, "pc_anim_pmask_vb", &mv);
-                (&owned_vbuf, &sm.tex.view, sm.size, 1.0f32)
+                (&owned_vbuf, sm.size, 1.0f32)
             }
-            None => (fallback_vbuf, &self.dummy_r.view, [1, 1], 0.0f32),
+            None => (fallback_vbuf, [1, 1], 0.0f32),
         };
         let mut mu_bytes = Vec::with_capacity(48);
         write_f32s(
             &mut mu_bytes,
             &[dst_rect.x0 as f32, dst_rect.y0 as f32, dw as f32, dh as f32, m_sz[0] as f32, m_sz[1] as f32, has_src, 1.0, def_v, 0.0, 0.0, 1.0],
         );
-        let mu_buf = make_uniform_buf(rctx.device, "pc_anim_pmask_u", &mu_bytes);
+        let mu_buf = self.acquire_uniform_buf(rctx, "pc_anim_pmask_u", &mu_bytes);
+        let m_view = src_mask.as_ref().map_or(&self.dummy_r.view, |sm| &sm.tex.view);
         let m_bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_pmask_bg"),
             layout: &self.pipes.puppet_bgl,
@@ -1136,7 +1191,7 @@ impl AnimGpuRenderer {
         stats.passes += 1;
         let feather_sigma = photocraft_compose::masks::feather_sigma(m.feather);
         let final_m = if feather_sigma > 0.0 {
-            let blurred = self.run_blur_gpu(rctx.device, encoder, &dst_m.view, dw, dh, m_fmt, false, feather_sigma * 2.0, true, stats);
+            let blurred = self.run_blur_gpu(rctx, encoder, &dst_m.view, dw, dh, m_fmt, false, feather_sigma * 2.0, true, stats);
             self.release_scratch(dw, dh, m_fmt, dst_m);
             blurred
         } else {
@@ -1207,7 +1262,7 @@ impl AnimGpuRenderer {
             let oy = eval_drift_axis_offset(fx.drift.speed_y_px_s, fx.drift.wrap_y, wh as f32, &fx.timing, q_frame, rctx.fps, rctx.duration) * env;
             if ox.abs() > 1e-6 || oy.abs() > 1e-6 {
                 let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
-                self.dispatch_drift_pass(rctx.device, encoder, &cur.view, &next.view, ww, wh, ox, oy, fx.drift.wrap_x, fx.drift.wrap_y, stats);
+                self.dispatch_drift_pass(rctx, encoder, &cur.view, &next.view, ww, wh, ox, oy, fx.drift.wrap_x, fx.drift.wrap_y, stats);
                 self.release_scratch(ww, wh, self.formats.acc, cur);
                 cur = next;
             }
@@ -1379,9 +1434,9 @@ impl AnimGpuRenderer {
                 None
             };
             let (ww, wh) = (work_rect.width(), work_rect.height());
-            let (p_org, p_sz, p_view, has_p) = match &painted_opt {
-                Some(pt) => (pt.origin, pt.size, &pt.tex.view, 1.0f32),
-                None => ([0, 0], [0, 0], &self.dummy_r.view, 0.0f32),
+            let (p_org, p_sz, has_p) = match &painted_opt {
+                Some(pt) => (pt.origin, pt.size, 1.0f32),
+                None => ([0, 0], [0, 0], 0.0f32),
             };
             let mut u_bytes = Vec::with_capacity(48);
             write_f32s(
@@ -1401,7 +1456,8 @@ impl AnimGpuRenderer {
                     0.0,
                 ],
             );
-            let ubuf = make_uniform_buf(rctx.device, "pc_anim_mask_combine_u", &u_bytes);
+            let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_mask_combine_u", &u_bytes);
+            let p_view = painted_opt.as_ref().map_or(&self.dummy_r.view, |pt| &pt.tex.view);
             let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("pc_anim_mask_combine_bg"),
                 layout: &self.pipes.mask_combine_bgl,
@@ -1418,7 +1474,7 @@ impl AnimGpuRenderer {
             self.release_scratch(matte_ret.0, matte_ret.1, matte_ret.2, matte_ret.3);
 
             let final_tex = if feather_px > 0.25 {
-                let blurred = self.run_blur_gpu(rctx.device, encoder, &combined.view, ww, wh, map_fmt, false, feather_px, true, stats);
+                let blurred = self.run_blur_gpu(rctx, encoder, &combined.view, ww, wh, map_fmt, false, feather_px, true, stats);
                 self.release_scratch(ww, wh, map_fmt, combined);
                 blurred
             } else {
@@ -1447,8 +1503,8 @@ impl AnimGpuRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_drift_pass(
-        &self,
-        device: &wgpu::Device,
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         dst_view: &wgpu::TextureView,
@@ -1463,8 +1519,8 @@ impl AnimGpuRenderer {
         let mut bytes = Vec::with_capacity(32);
         write_f32s(&mut bytes, &[ww as f32, wh as f32, ox, oy]);
         write_u32s(&mut bytes, &[u32::from(wrap_x), u32::from(wrap_y), 0, 0]);
-        let ubuf = make_uniform_buf(device, "pc_anim_drift_u", &bytes);
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_drift_u", &bytes);
+        let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_drift_bg"),
             layout: &self.pipes.drift_bgl,
             entries: &[
@@ -1478,7 +1534,7 @@ impl AnimGpuRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_motion_pass(
-        &self,
+        &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
@@ -1525,9 +1581,9 @@ impl AnimGpuRenderer {
         let lb_scale = finite_clamp(lb.scale_px, 24.0, MIN_LINE_BOIL_SCALE_PX, MAX_LINE_BOIL_SCALE_PX);
         let lb_seed = lb.eval_step_seed(rctx.frame, rctx.timeline_step);
 
-        let (m_org, m_sz, m_view) = match mask_tex {
-            Some(mt) => (mt.origin, mt.size, &mt.tex.view),
-            None => ([0, 0], [0, 0], &self.dummy_r.view),
+        let (m_org, m_sz) = match mask_tex {
+            Some(mt) => (mt.origin, mt.size),
+            None => ([0, 0], [0, 0]),
         };
 
         let mut bytes = Vec::with_capacity(176);
@@ -1574,7 +1630,8 @@ impl AnimGpuRenderer {
             &[m_org[0] as f32, m_org[1] as f32, m_sz[0] as f32, m_sz[1] as f32, mask_default_or_uniform, 0.0, 0.0, 0.0],
         );
 
-        let ubuf = make_uniform_buf(rctx.device, "pc_anim_motion_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_motion_u", &bytes);
+        let m_view = mask_tex.map_or(&self.dummy_r.view, |mt| &mt.tex.view);
         let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_motion_bg"),
             layout: &self.pipes.motion_bgl,
@@ -1615,14 +1672,14 @@ impl AnimGpuRenderer {
         let sh_rad = 0.8 + sh_soft * sh_w * 0.35;
         let rim_rad = 0.8 + rim_soft * rim_w * 0.35;
         let map_fmt = self.formats.map;
-        let sh_tex = do_shadow.then(|| self.run_blur_gpu(rctx.device, encoder, src_view, ww, wh, map_fmt, true, sh_rad, true, stats));
+        let sh_tex = do_shadow.then(|| self.run_blur_gpu(rctx, encoder, src_view, ww, wh, map_fmt, true, sh_rad, true, stats));
         let mut rim_shared = false;
         let rim_tex = if do_rim {
             if let Some(st) = sh_tex.as_ref().filter(|_| (sh_rad - rim_rad).abs() <= 1e-4) {
                 rim_shared = true;
                 Some(st.clone())
             } else {
-                Some(self.run_blur_gpu(rctx.device, encoder, src_view, ww, wh, map_fmt, true, rim_rad, true, stats))
+                Some(self.run_blur_gpu(rctx, encoder, src_view, ww, wh, map_fmt, true, rim_rad, true, stats))
             }
         } else {
             None
@@ -1647,7 +1704,7 @@ impl AnimGpuRenderer {
             ],
         );
         write_u32s(&mut bytes, &[ww, wh, flags, 0]);
-        let ubuf = make_uniform_buf(rctx.device, "pc_anim_cel_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_cel_u", &bytes);
         let sh_view = sh_tex.as_ref().map_or(&self.dummy_r.view, |t| &t.view);
         let rim_view = rim_tex.as_ref().map_or(&self.dummy_r.view, |t| &t.view);
         let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1674,7 +1731,7 @@ impl AnimGpuRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_water_pass(
-        &self,
+        &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         w: &AnimFxWater,
@@ -1719,7 +1776,7 @@ impl AnimGpuRenderer {
                 0.0,
             ],
         );
-        let ubuf = make_uniform_buf(rctx.device, "pc_anim_water_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_water_u", &bytes);
         let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_water_bg"),
             layout: &self.pipes.water_bgl,
@@ -1796,7 +1853,7 @@ impl AnimGpuRenderer {
         );
         write_u32s(&mut bytes, &[samples, u32::from(r.blend_additive), u32::from(has_occ), u32::from(r.occluder_invert)]);
         write_f32s(&mut bytes, &[occ_strength, 0.0, 0.0, 0.0]);
-        let ubuf = make_uniform_buf(rctx.device, "pc_anim_rays_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_rays_u", &bytes);
 
         let (ww, wh) = (work_rect.width(), work_rect.height());
         let map_fmt = self.formats.map;
@@ -1843,22 +1900,146 @@ impl AnimGpuRenderer {
         mut backdrop: Tex,
         dst_rect: Rect,
         ancestor_affine: Affine,
+        backdrop_is_clear: bool,
         stats: &mut Stats,
     ) -> Result<Tex, Unsupported> {
-        let mut i = 0;
-        while i < layers.len() {
-            let base = &layers[i];
-            let mut j = i + 1;
-            while j < layers.len() && layers[j].clipped && !base.clipped {
-                j += 1;
-            }
-            let clipped = &layers[i + 1..j];
-            if base.visible {
+        let units = collect_visible_units(layers);
+        let mut idx = 0;
+        while idx < units.len() {
+            let (base, clipped) = units[idx];
+            if !layer_unit_is_static(base, clipped, rctx.frame) {
                 backdrop = self.render_layer_unit(rctx, encoder, base, clipped, backdrop, dst_rect, ancestor_affine, stats)?;
+                idx += 1;
+                continue;
             }
-            i = j.max(i + 1);
+            if idx == 0 && backdrop_is_clear {
+                let mut end = idx + 1;
+                while end < units.len() && layer_unit_is_static(units[end].0, units[end].1, rctx.frame) {
+                    end += 1;
+                }
+                if end - idx >= 2 {
+                    backdrop = self.render_static_prefix_run(rctx, encoder, &units[idx..end], backdrop, dst_rect, ancestor_affine, stats)?;
+                    idx = end;
+                    continue;
+                }
+            } else if layer_unit_normal_isolated(base, clipped, rctx.frame) {
+                let mut end = idx + 1;
+                while end < units.len()
+                    && layer_unit_is_static(units[end].0, units[end].1, rctx.frame)
+                    && layer_unit_normal_isolated(units[end].0, units[end].1, rctx.frame)
+                {
+                    end += 1;
+                }
+                if end - idx >= 2 {
+                    backdrop = self.render_static_overlay_run(rctx, encoder, &units[idx..end], backdrop, dst_rect, ancestor_affine, stats)?;
+                    idx = end;
+                    continue;
+                }
+            }
+            backdrop = self.render_layer_unit(rctx, encoder, base, clipped, backdrop, dst_rect, ancestor_affine, stats)?;
+            idx += 1;
         }
         Ok(backdrop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_static_prefix_run(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        run: &[(&Layer, &[Layer])],
+        mut backdrop: Tex,
+        dst_rect: Rect,
+        ancestor_affine: Affine,
+        stats: &mut Stats,
+    ) -> Result<Tex, Unsupported> {
+        let (fp, pins, readable) = static_run_fingerprint_and_pins(rctx, run, dst_rect, ancestor_affine);
+        let key = SurfaceCacheKey {
+            doc_id: rctx.doc.id,
+            surface_fp: fp,
+            bounds: [dst_rect.x0, dst_rect.y0, dst_rect.x1, dst_rect.y1],
+            role: CachedTexRole::StaticRun(fp),
+        };
+        let extent = wgpu::Extent3d { width: dst_rect.width(), height: dst_rect.height(), depth_or_array_layers: 1 };
+        if readable && let Some(hit) = self.cache_lookup(key) {
+            encoder.copy_texture_to_texture(hit.tex.texture.as_image_copy(), backdrop.texture.as_image_copy(), extent);
+            return Ok(backdrop);
+        }
+        for &(base, clipped) in run {
+            backdrop = self.render_layer_unit(rctx, encoder, base, clipped, backdrop, dst_rect, ancestor_affine, stats)?;
+        }
+        let tex_bytes = u64::from(dst_rect.width()) * u64::from(dst_rect.height()) * acc_texel_bytes(self.formats.acc);
+        if readable && tex_bytes <= self.cache_budget {
+            let cached = Tex::new(
+                rctx.device,
+                "pc_anim_static_run",
+                dst_rect.width(),
+                dst_rect.height(),
+                self.formats.acc,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            );
+            encoder.copy_texture_to_texture(backdrop.texture.as_image_copy(), cached.texture.as_image_copy(), extent);
+            let tr = TexRect {
+                tex: cached,
+                origin: [dst_rect.x0, dst_rect.y0],
+                size: [dst_rect.width(), dst_rect.height()],
+                default_pixel: [0.0; 4],
+            };
+            self.cache_insert(key, tr, tex_bytes, pins);
+        }
+        Ok(backdrop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_static_overlay_run(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        run: &[(&Layer, &[Layer])],
+        backdrop: Tex,
+        dst_rect: Rect,
+        ancestor_affine: Affine,
+        stats: &mut Stats,
+    ) -> Result<Tex, Unsupported> {
+        let (fp, pins, readable) = static_run_fingerprint_and_pins(rctx, run, dst_rect, ancestor_affine);
+        let key = SurfaceCacheKey {
+            doc_id: rctx.doc.id,
+            surface_fp: fp,
+            bounds: [dst_rect.x0, dst_rect.y0, dst_rect.x1, dst_rect.y1],
+            role: CachedTexRole::StaticRun(fp),
+        };
+        let (ww, wh) = (dst_rect.width(), dst_rect.height());
+        if readable && let Some(hit) = self.cache_lookup(key) {
+            let next = self.acquire_acc(rctx.device, [ww, wh]);
+            self.dispatch_compose_pass(rctx, encoder, &backdrop.view, &next.view, dst_rect, None, Some(&hit), None, Affine::IDENTITY, BlendMode::Normal, 1.0, 1.0, 0, stats);
+            self.release_acc(backdrop);
+            return Ok(next);
+        }
+        let mut run_acc = self.acquire_cleared_acc(rctx.device, encoder, [ww, wh]);
+        for &(base, clipped) in run {
+            run_acc = self.render_layer_unit(rctx, encoder, base, clipped, run_acc, dst_rect, ancestor_affine, stats)?;
+        }
+        let tex_bytes = u64::from(ww) * u64::from(wh) * acc_texel_bytes(self.formats.acc);
+        if readable && tex_bytes <= self.cache_budget {
+            let cached = Tex::new(
+                rctx.device,
+                "pc_anim_static_run",
+                ww,
+                wh,
+                self.formats.acc,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            );
+            let extent = wgpu::Extent3d { width: ww, height: wh, depth_or_array_layers: 1 };
+            encoder.copy_texture_to_texture(run_acc.texture.as_image_copy(), cached.texture.as_image_copy(), extent);
+            let tr = TexRect { tex: cached, origin: [dst_rect.x0, dst_rect.y0], size: [ww, wh], default_pixel: [0.0; 4] };
+            self.cache_insert(key, tr, tex_bytes, pins);
+        }
+        let run_tr = TexRect { tex: run_acc.clone(), origin: [dst_rect.x0, dst_rect.y0], size: [ww, wh], default_pixel: [0.0; 4] };
+        let next = self.acquire_acc(rctx.device, [ww, wh]);
+        self.dispatch_compose_pass(rctx, encoder, &backdrop.view, &next.view, dst_rect, None, Some(&run_tr), None, Affine::IDENTITY, BlendMode::Normal, 1.0, 1.0, 0, stats);
+        self.release_acc(run_acc);
+        self.release_acc(backdrop);
+        Ok(next)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1995,7 +2176,7 @@ impl AnimGpuRenderer {
         let has_mask = layer.mask.as_ref().is_some_and(|m| m.enabled) || layer.vector_mask.as_ref().is_some_and(|v| v.enabled);
         let needs_mix = eff_opacity < 1.0 || has_mask;
         if !needs_mix {
-            return self.render_stack(rctx, encoder, children, backdrop, dst_rect, world_affine, stats);
+            return self.render_stack(rctx, encoder, children, backdrop, dst_rect, world_affine, false, stats);
         }
         let saved = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
         encoder.copy_texture_to_texture(
@@ -2003,7 +2184,7 @@ impl AnimGpuRenderer {
             saved.texture.as_image_copy(),
             wgpu::Extent3d { width: dst_rect.width(), height: dst_rect.height(), depth_or_array_layers: 1 },
         );
-        let after = self.render_stack(rctx, encoder, children, backdrop, dst_rect, world_affine, stats)?;
+        let after = self.render_stack(rctx, encoder, children, backdrop, dst_rect, world_affine, false, stats)?;
         let mask_binding = self.prepare_layer_mask(rctx, encoder, layer, stats)?;
         let mixed = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
         let after_tr = TexRect {
@@ -2322,7 +2503,7 @@ impl AnimGpuRenderer {
             LayerContent::Group(g) => {
                 let child_rect = isolated_group_rect(layer, world_affine, rctx.canvas, parent_dst_rect, rctx.max_dim);
                 let child_acc = self.acquire_cleared_acc(rctx.device, encoder, [child_rect.width(), child_rect.height()]);
-                let done = self.render_stack(rctx, encoder, &g.children, child_acc, child_rect, Affine::IDENTITY, stats)?;
+                let done = self.render_stack(rctx, encoder, &g.children, child_acc, child_rect, Affine::IDENTITY, true, stats)?;
                 let tr = TexRect {
                     tex: done.clone(),
                     origin: [child_rect.x0, child_rect.y0],
@@ -2409,7 +2590,7 @@ impl AnimGpuRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_compose_pass(
-        &self,
+        &mut self,
         rctx: &RenderFrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         backdrop_view: &wgpu::TextureView,
@@ -2429,14 +2610,14 @@ impl AnimGpuRenderer {
         if rctx.hdr {
             flags |= CF_HDR;
         }
-        let (src_org, src_sz, src_view, solid_color) = if let Some(c) = solid {
+        let (src_org, src_sz, solid_color) = if let Some(c) = solid {
             flags |= CF_SOLID;
-            ([0, 0], [0, 0], &self.dummy_rgba.view, c)
+            ([0, 0], [0, 0], c)
         } else if let Some(s) = src {
             flags |= CF_HAS_SRC;
-            (s.origin, s.size, &s.tex.view, s.default_pixel)
+            (s.origin, s.size, s.default_pixel)
         } else {
-            ([0, 0], [0, 0], &self.dummy_rgba.view, [0.0; 4])
+            ([0, 0], [0, 0], [0.0; 4])
         };
 
         let (inv0, inv1) = if !affine_is_identity(&world_affine)
@@ -2449,19 +2630,19 @@ impl AnimGpuRenderer {
             ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0])
         };
 
-        let (m_org, m_sz, m_view, m_density, m_default) = if let Some(m) = mask {
+        let (m_org, m_sz, m_density, m_default) = if let Some(m) = mask {
             flags |= CF_HAS_MASK;
             if m.linked {
                 flags |= CF_MASK_LINKED;
             }
             if let Some(mt) = &m.tex {
                 flags |= CF_MASK_TEX;
-                (mt.origin, mt.size, &mt.tex.view, m.density, m.default_val)
+                (mt.origin, mt.size, m.density, m.default_val)
             } else {
-                ([0, 0], [0, 0], &self.dummy_r.view, m.density, m.default_val)
+                ([0, 0], [0, 0], m.density, m.default_val)
             }
         } else {
-            ([0, 0], [0, 0], &self.dummy_r.view, 1.0, 1.0)
+            ([0, 0], [0, 0], 1.0, 1.0)
         };
 
         let mut bytes = Vec::with_capacity(128);
@@ -2500,7 +2681,13 @@ impl AnimGpuRenderer {
         );
         let mode_u = mode_index(blend).max(0) as u32;
         write_u32s(&mut bytes, &[mode_u, flags, 0, 0]);
-        let ubuf = make_uniform_buf(rctx.device, "pc_anim_compose_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_compose_u", &bytes);
+        let src_view = if solid.is_some() {
+            &self.dummy_rgba.view
+        } else {
+            src.map_or(&self.dummy_rgba.view, |s| &s.tex.view)
+        };
+        let m_view = mask.and_then(|m| m.tex.as_ref()).map_or(&self.dummy_r.view, |mt| &mt.tex.view);
         let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_anim_compose_bg"),
             layout: &self.pipes.compose_bgl,
@@ -2514,6 +2701,195 @@ impl AnimGpuRenderer {
         draw_fullscreen(encoder, dst_view, &self.pipes.compose, &bg, "pc_anim_compose");
         stats.passes += 1;
     }
+}
+
+fn acc_texel_bytes(format: wgpu::TextureFormat) -> u64 {
+    match format {
+        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::Rgba16Float => 8,
+        _ => 4,
+    }
+}
+
+fn collect_visible_units(layers: &[Layer]) -> Vec<(&Layer, &[Layer])> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < layers.len() {
+        let base = &layers[i];
+        let mut j = i + 1;
+        while j < layers.len() && layers[j].clipped && !base.clipped {
+            j += 1;
+        }
+        if base.visible {
+            out.push((base, &layers[i + 1..j]));
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
+fn layer_tree_is_static(layer: &Layer, frame: usize, depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    if !layer.visible {
+        return true;
+    }
+    if layer.video.is_some()
+        || effective_anim_fx(layer, frame).is_some_and(|f| f.is_active())
+        || layer.has_active_anim_motion()
+        || layer.has_active_anim_puppet()
+        || matches!(layer.content, LayerContent::Adjustment(_))
+    {
+        return false;
+    }
+    match &layer.content {
+        LayerContent::Group(g) => g.children.iter().all(|c| layer_tree_is_static(c, frame, depth + 1)),
+        _ => true,
+    }
+}
+
+fn layer_unit_is_static(base: &Layer, clipped: &[Layer], frame: usize) -> bool {
+    layer_tree_is_static(base, frame, 0) && clipped.iter().all(|c| layer_tree_is_static(c, frame, 0))
+}
+
+fn layer_has_non_normal_passthrough_descendant(layer: &Layer, frame: usize, depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return true;
+    }
+    if !layer.visible {
+        return false;
+    }
+    if effective_blend(layer) != BlendMode::Normal {
+        return true;
+    }
+    if let LayerContent::Group(g) = &layer.content
+        && !is_isolated_group(layer, false, &Affine::IDENTITY, frame)
+    {
+        return g
+            .children
+            .iter()
+            .any(|c| layer_has_non_normal_passthrough_descendant(c, frame, depth + 1));
+    }
+    false
+}
+
+fn layer_unit_normal_isolated(base: &Layer, clipped: &[Layer], frame: usize) -> bool {
+    let has_clipped = clipped.iter().any(|c| c.visible);
+    if effective_blend(base) != BlendMode::Normal {
+        return false;
+    }
+    if let LayerContent::Group(g) = &base.content
+        && !is_isolated_group(base, has_clipped, &Affine::IDENTITY, frame)
+    {
+        return g
+            .children
+            .iter()
+            .all(|c| !layer_has_non_normal_passthrough_descendant(c, frame, 1));
+    }
+    true
+}
+
+fn hash_static_layer_tree(
+    layer: &Layer,
+    frame: usize,
+    canvas: Rect,
+    depth: usize,
+    h: &mut DefaultHasher,
+    pins: &mut Vec<Weak<Tile>>,
+    readable: &mut bool,
+) {
+    if depth > MAX_GROUP_DEPTH {
+        *readable = false;
+        return;
+    }
+    (layer.id.0, layer.visible, layer.clipped, layer.blend, layer.opacity.to_bits(), layer.fill_opacity.to_bits()).hash(h);
+    if !layer.visible {
+        return;
+    }
+    let pose = layer_local_pose(layer, frame);
+    pose.opacity.to_bits().hash(h);
+    for c in layer_local_affine(layer, canvas, frame).m {
+        (if c.is_nan() || c == 0.0 { 0.0f64.to_bits() } else { c.to_bits() }).hash(h);
+    }
+    format!("{:?}", layer.effects).hash(h);
+    format!("{:?}", layer.frame).hash(h);
+    format!("{:?}", layer.vector_mask).hash(h);
+    if let Some(m) = &layer.mask {
+        (m.enabled, m.linked, m.density.to_bits(), m.feather.to_bits()).hash(h);
+        let (fp, p, r) = surface_fingerprint_and_pins(&m.surface);
+        fp.hash(h);
+        pins.extend(p);
+        *readable &= r;
+    }
+    match &layer.content {
+        LayerContent::Group(g) => {
+            1u8.hash(h);
+            g.children.len().hash(h);
+            for child in &g.children {
+                hash_static_layer_tree(child, frame, canvas, depth + 1, h, pins, readable);
+            }
+        }
+        _ => {
+            if let Some(s) = layer.surface() {
+                2u8.hash(h);
+                let (fp, p, r) = surface_fingerprint_and_pins(s);
+                fp.hash(h);
+                pins.extend(p);
+                *readable &= r;
+            } else {
+                3u8.hash(h);
+                format!("{:?}", layer.content).hash(h);
+            }
+        }
+    }
+}
+
+fn static_run_fingerprint_and_pins(
+    rctx: &RenderFrameCtx<'_>,
+    units: &[(&Layer, &[Layer])],
+    dst_rect: Rect,
+    ancestor_affine: Affine,
+) -> (u64, Vec<Weak<Tile>>, bool) {
+    static_run_fingerprint_and_pins_inner(rctx.doc, units, dst_rect, ancestor_affine, rctx.frame, rctx.hdr)
+}
+
+fn static_run_fingerprint_and_pins_inner(
+    doc: &Document,
+    units: &[(&Layer, &[Layer])],
+    dst_rect: Rect,
+    ancestor_affine: Affine,
+    frame: usize,
+    hdr: bool,
+) -> (u64, Vec<Weak<Tile>>, bool) {
+    let mut h = DefaultHasher::new();
+    let mut pins = Vec::new();
+    let mut readable = true;
+    (
+        doc.size.width,
+        doc.size.height,
+        doc.mode,
+        doc.depth,
+        hdr,
+        doc.global_light.angle.to_bits(),
+        doc.global_light.altitude.to_bits(),
+        [dst_rect.x0, dst_rect.y0, dst_rect.x1, dst_rect.y1],
+        units.len(),
+    )
+        .hash(&mut h);
+    for c in ancestor_affine.m {
+        (if c.is_nan() || c == 0.0 { 0.0f64.to_bits() } else { c.to_bits() }).hash(&mut h);
+    }
+    hash_doc_pattern_state(doc, &mut h, &mut pins, &mut readable);
+    let canvas = doc.bounds();
+    for &(base, clipped) in units {
+        hash_static_layer_tree(base, frame, canvas, 0, &mut h, &mut pins, &mut readable);
+        clipped.len().hash(&mut h);
+        for c in clipped {
+            hash_static_layer_tree(c, frame, canvas, 0, &mut h, &mut pins, &mut readable);
+        }
+    }
+    (h.finish(), pins, readable)
 }
 
 // ---- Validation Helpers --------------------------------------------------------------------
@@ -3562,10 +3938,6 @@ fn write_u32s(out: &mut Vec<u8>, vals: &[u32]) {
     }
 }
 
-fn make_uniform_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
-    make_mapped_buf(device, label, bytes, wgpu::BufferUsages::UNIFORM)
-}
-
 fn make_vertex_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
     make_mapped_buf(device, label, bytes, wgpu::BufferUsages::VERTEX)
 }
@@ -4178,5 +4550,70 @@ mod tests {
         let mut f32_doc = animated_rgb_doc();
         f32_doc.depth = SampleType::F32;
         assert!(AnimGpuRenderer::supports_with_formats(&f32_doc, 4096, preferred).is_ok());
+    }
+
+    #[test]
+    fn static_layer_run_detection_and_fingerprint_invalidation() {
+        use photocraft_doc::{
+            Adjustment, AnimChannelId, AnimFxWave, CameraInterp, LayerAnimFx, LayerMotion, LayerPuppet, ScalarKey, VideoData,
+        };
+        use photocraft_doc::puppet::MAX_PUPPET_COORD_PX;
+
+        let mut doc = Document::new("static-run", photocraft_geom::Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        let mut bg = Layer::raster("BG", PixelFormat::RGBA8);
+        bg.surface_mut().unwrap().write_pixel(0, 0, &[1.0, 0.0, 0.0, 1.0]);
+        let mut fg = Layer::raster("FG", PixelFormat::RGBA8);
+        fg.surface_mut().unwrap().write_pixel(1, 1, &[0.0, 1.0, 0.0, 1.0]);
+        assert!(layer_unit_is_static(&bg, &[], 0));
+        assert!(layer_unit_is_static(&fg, &[], 0));
+
+        let mut video_layer = Layer::raster("Video", PixelFormat::RGBA8);
+        video_layer.video = Some(VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0));
+        assert!(!layer_unit_is_static(&video_layer, &[], 0));
+
+        let mut fx_layer = Layer::raster("Fx", PixelFormat::RGBA8);
+        fx_layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        assert!(!layer_unit_is_static(&fx_layer, &[], 0));
+
+        let mut motion_layer = Layer::raster("Motion", PixelFormat::RGBA8);
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 5, value: 12.0, interp: CameraInterp::Linear, breakdown: false });
+        motion_layer.anim_motion = Some(Box::new(motion));
+        assert!(!layer_unit_is_static(&motion_layer, &[], 0));
+
+        let mut puppet_layer = Layer::raster("Puppet", PixelFormat::RGBA8);
+        let mut rig = LayerPuppet::default();
+        let _root = rig.add_pin([4.0, 16.0], Some("Root".into())).unwrap();
+        let tip = rig.add_pin([28.0, 16.0], Some("Tip".into())).unwrap();
+        if let Some(t) = rig.pin_mut(tip) {
+            t.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 5, value: 8.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+        puppet_layer.anim_puppet = Some(Box::new(rig));
+        assert!(!layer_unit_is_static(&puppet_layer, &[], 0));
+
+        let adj_layer = Layer::new("Adj", LayerContent::Adjustment(Adjustment::Invert));
+        assert!(!layer_unit_is_static(&adj_layer, &[], 0));
+
+        doc.layers = vec![bg, fg];
+        let units = collect_visible_units(&doc.layers);
+        let (fp_before, pins_before, readable_before) =
+            static_run_fingerprint_and_pins_inner(&doc, &units, doc.bounds(), Affine::IDENTITY, 0, false);
+        assert!(readable_before);
+        assert!(pins_before.iter().all(|w| w.strong_count() > 0));
+
+        doc.layers[0].surface_mut().unwrap().write_pixel(0, 0, &[0.0, 0.0, 1.0, 1.0]);
+        let units_after = collect_visible_units(&doc.layers);
+        let (fp_after, _, _) = static_run_fingerprint_and_pins_inner(&doc, &units_after, doc.bounds(), Affine::IDENTITY, 0, false);
+        assert_ne!(fp_before, fp_after, "modifying a static layer tile must invalidate the static run fingerprint");
+        assert!(
+            pins_before.iter().any(|w| w.strong_count() == 0),
+            "mutating CoW tile must drop at least one Weak<Tile> pin"
+        );
     }
 }

@@ -20,6 +20,15 @@ pub(super) fn filter_mode(scale: f32) -> (f32, f32) {
     }
 }
 
+/// Uses bilinear level 0 when zoomed out while deferred mips have not been regenerated yet.
+pub(super) fn filter_mode_with_mips(scale: f32, mips_dirty: bool) -> (f32, f32) {
+    if mips_dirty && scale < 0.999 {
+        (1.0, 0.0)
+    } else {
+        filter_mode(scale)
+    }
+}
+
 pub(super) fn map_doc_px(origin: [f32; 2], scale: f32, center: [f32; 2], cos: f32, sin: f32, x: f32, y: f32) -> [f32; 2] {
     let dx = x - center[0];
     let dy = y - center[1];
@@ -65,10 +74,10 @@ impl CanvasCallback {
         ([ox, oy], scale)
     }
 
-    fn uniforms(&self, screen: [u32; 2], ppp: f32, out_linear: bool, style: &CanvasStyle) -> [f32; VIEW_FLOATS] {
+    fn uniforms(&self, screen: [u32; 2], ppp: f32, out_linear: bool, style: &CanvasStyle, mips_dirty: bool) -> [f32; VIEW_FLOATS] {
         let p = &self.params;
         let (origin, scale) = self.placement(ppp);
-        let (mode, lod) = filter_mode(scale);
+        let (mode, lod) = filter_mode_with_mips(scale, mips_dirty);
         // The pixel grid shows above 500% (the constants are shared with the CPU path,
         // pixel_grid.rs). `p.zoom` is screen points per document pixel; the shared threshold is
         // in device pixels, so scale by the display's pixels per point.
@@ -136,7 +145,8 @@ impl CallbackTrait for CanvasCallback {
         if !res.health.is_ok() {
             return Vec::new();
         }
-        let data = self.uniforms(screen.size_in_pixels, screen.pixels_per_point, res.out_linear, &res.style);
+        let mips_dirty = res.docs.get(&self.params.doc).is_some_and(|d| d.mips_dirty);
+        let data = self.uniforms(screen.size_in_pixels, screen.pixels_per_point, res.out_linear, &res.style, mips_dirty);
         let (bgl, sampler) = (&res.view_bgl, &res.sampler);
         let v = res.views.entry(self.params.view_key).or_insert_with(|| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
