@@ -370,7 +370,7 @@ impl AnimGpuRenderer {
             return Err(Unsupported(f.to_string()));
         }
         let max_dim = device.limits().max_texture_dimension_2d;
-        validate_document_with_formats(doc, frame, max_dim, self.formats, true)?;
+        validate_document_with_formats(doc, frame, max_dim, self.formats, false)?;
 
         let result = scoped_work(device, self.health.clone(), || {
             self.render_inner(device, queue, doc, frame, max_dim, is_interactive_draft, &mut sink)

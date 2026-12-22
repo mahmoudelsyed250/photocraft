@@ -179,6 +179,8 @@ pub struct CameraGpuRenderer {
     acc_size: [u32; 2],
     acc_pool: Vec<Tex>,
     scratch_pool: Vec<ScratchEntry>,
+    uniform_pool: HashMap<u64, Vec<wgpu::Buffer>>,
+    uniform_in_flight: Vec<(u64, wgpu::Buffer)>,
     warmed_up: bool,
     health: Option<DeviceHealth>,
 }
@@ -266,6 +268,8 @@ impl CameraGpuRenderer {
         self.acc_pool.clear();
         self.acc_size = [0, 0];
         self.scratch_pool.clear();
+        self.uniform_pool.clear();
+        self.uniform_in_flight.clear();
     }
 
     /// Renders `req` directly into caller-provided `Rgba8Unorm` `dst_view` with zero CPU readback.
@@ -321,6 +325,8 @@ impl CameraGpuRenderer {
             acc_size: [0, 0],
             acc_pool: Vec::new(),
             scratch_pool: Vec::new(),
+            uniform_pool: HashMap::new(),
+            uniform_in_flight: Vec::new(),
             warmed_up: false,
             health: None,
         }
@@ -341,6 +347,7 @@ impl CameraGpuRenderer {
             self.warmed_up = true;
         }
         self.tick = self.tick.saturating_add(1);
+        self.recycle_uniform_bufs();
         let out_size = [req.out_w, req.out_h];
         if self.acc_size != out_size {
             self.acc_pool.clear();
@@ -358,7 +365,7 @@ impl CameraGpuRenderer {
         if req.track.enabled && post_fx.is_active() {
             let ref_h = req.track.output_size(req.doc.size).height.max(1);
             let res_scale = (req.out_h as f32 / ref_h as f32).clamp(0.05, 4.0);
-            acc = self.apply_post_fx(device, &mut encoder, acc, &post_fx, req.frame, req.out_w, req.out_h, res_scale);
+            acc = self.apply_post_fx(device, queue, &mut encoder, acc, &post_fx, req.frame, req.out_w, req.out_h, res_scale);
         }
 
         let hud = if req.doc.has_camera_ignored_layers() {
@@ -366,9 +373,10 @@ impl CameraGpuRenderer {
         } else {
             None
         };
-        self.dispatch_output_pass(device, &mut encoder, &acc.view, hud.as_ref(), req, dst_view);
+        self.dispatch_output_pass(device, queue, &mut encoder, &acc.view, hud.as_ref(), req, dst_view);
 
         queue.submit([encoder.finish()]);
+        self.recycle_uniform_bufs();
         self.release_acc(acc);
         self.trim_scratch_pool();
         Ok(())
@@ -430,6 +438,37 @@ impl CameraGpuRenderer {
         while self.scratch_pool.len() > MAX_SCRATCH_POOL {
             self.scratch_pool.remove(0);
         }
+    }
+
+    fn recycle_uniform_bufs(&mut self) {
+        for (sz, buf) in self.uniform_in_flight.drain(..) {
+            let bucket = self.uniform_pool.entry(sz).or_default();
+            if bucket.len() < 64 {
+                bucket.push(buf);
+            }
+        }
+    }
+
+    fn acquire_uniform_buf(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+        let padded = (bytes.len() as u64).next_multiple_of(16).max(16);
+        let buf = self.uniform_pool.get_mut(&padded).and_then(Vec::pop).unwrap_or_else(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: padded,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        if bytes.len().is_multiple_of(4) && (bytes.len() as u64) <= padded {
+            queue.write_buffer(&buf, 0, bytes);
+        } else {
+            let mut tmp = vec![0u8; padded as usize];
+            let n = bytes.len().min(tmp.len());
+            tmp[..n].copy_from_slice(&bytes[..n]);
+            queue.write_buffer(&buf, 0, &tmp);
+        }
+        self.uniform_in_flight.push((padded, buf.clone()));
+        buf
     }
 
     fn evict_cache_for(&mut self, incoming: u64) {
@@ -588,7 +627,7 @@ impl CameraGpuRenderer {
             (bounds.width().max(1), bounds.height().max(1), m)
         };
 
-        let skip_cache = !plane.is_static && (req.is_interactive_draft || req.is_playing);
+        let skip_cache = !plane.is_static && (req.is_interactive_draft || (req.is_playing && plane.has_anim_fx_or_puppet));
         let key = PlaneTexCacheKey {
             doc_id: req.doc.id,
             fingerprint: plane.fingerprint,
@@ -824,7 +863,7 @@ impl CameraGpuRenderer {
                 if end > p_cursor
                     && let Some(slice) = plan.particles.get(p_cursor..end)
                 {
-                    acc = self.render_particle_slice(device, encoder, acc, out_size, slice);
+                    acc = self.render_particle_slice(device, queue, encoder, acc, out_size, slice);
                     p_cursor = end;
                 }
             }
@@ -849,7 +888,7 @@ impl CameraGpuRenderer {
         if p_cursor < plan.particles.len()
             && let Some(slice) = plan.particles.get(p_cursor..)
         {
-            acc = self.render_particle_slice(device, encoder, acc, out_size, slice);
+            acc = self.render_particle_slice(device, queue, encoder, acc, out_size, slice);
         }
         Ok(acc)
     }
@@ -979,16 +1018,17 @@ impl CameraGpuRenderer {
 
         let (rw, rh) = (screen_rect.width().max(1), screen_rect.height().max(1));
         let resampled = self.acquire_scratch(device, rw, rh, self.formats.acc);
-        self.dispatch_plane_resample(device, encoder, &src_tex.view, &resampled.view, screen_rect, src_sz, &affines, shutter.len());
+        self.dispatch_plane_resample(device, queue, encoder, &src_tex.view, &resampled.view, screen_rect, src_sz, &affines, shutter.len());
         if src_is_scratch {
             self.release_scratch(src_sz[0], src_sz[1], self.formats.acc, src_tex);
         }
 
-        let (final_plane, final_sz) = self.apply_dof_blur_gpu(device, encoder, resampled, [rw, rh], scaled_blur_px);
+        let (final_plane, final_sz) = self.apply_dof_blur_gpu(device, queue, encoder, resampled, [rw, rh], scaled_blur_px);
         let next = self.acquire_acc(device, [req.out_w, req.out_h]);
         let comp_flags = if hdr { COMP_FLAG_HDR } else { 0 };
         self.dispatch_plane_composite(
             device,
+            queue,
             encoder,
             &acc.view,
             &final_plane.view,
@@ -1026,7 +1066,7 @@ impl CameraGpuRenderer {
 
         let full_rect = Rect::from_size(out_size);
         let resampled = self.acquire_scratch(device, req.out_w, req.out_h, self.formats.acc);
-        self.dispatch_plane_resample(device, encoder, &src_tex.view, &resampled.view, full_rect, src_sz, &affines, shutter.len());
+        self.dispatch_plane_resample(device, queue, encoder, &src_tex.view, &resampled.view, full_rect, src_sz, &affines, shutter.len());
         if src_is_scratch {
             self.release_scratch(src_sz[0], src_sz[1], self.formats.acc, src_tex);
         }
@@ -1036,6 +1076,7 @@ impl CameraGpuRenderer {
         let comp_flags = if req.doc.depth == SampleType::F32 { COMP_FLAG_HDR } else { 0 };
         self.dispatch_plane_composite(
             device,
+            queue,
             encoder,
             &cleared.view,
             &resampled.view,
@@ -1055,7 +1096,7 @@ impl CameraGpuRenderer {
             let anim_fps = req.doc.timeline.as_ref().map_or(req.fps, |t| if t.fps.is_finite() && t.fps > 0.0 { t.fps } else { req.fps });
             let projected = evaluate_particles_for_camera(req.doc.size, out_size, req.track, &shutter, req.frame, anim_fps, false);
             if !projected.is_empty() {
-                acc = self.render_particle_slice(device, encoder, acc, out_size, &projected);
+                acc = self.render_particle_slice(device, queue, encoder, acc, out_size, &projected);
             }
         }
         Ok(acc)
@@ -1065,8 +1106,9 @@ impl CameraGpuRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_plane_resample(
-        &self,
+        &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         dst_view: &wgpu::TextureView,
@@ -1087,7 +1129,7 @@ impl CameraGpuRenderer {
             let m = affines.get(i).map_or(Affine::IDENTITY.m, |a| a.m);
             write_f32s(&mut bytes, &[m[1] as f32, m[3] as f32, m[5] as f32, 0.0]);
         }
-        let ubuf = make_uniform_buf(device, "pc_cam_resample_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_resample_u", &bytes);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_resample_bg"),
             layout: &self.pipes.resample_bgl,
@@ -1102,6 +1144,7 @@ impl CameraGpuRenderer {
     fn apply_dof_blur_gpu(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         src: Tex,
         sz: [u32; 2],
@@ -1113,47 +1156,50 @@ impl CameraGpuRenderer {
         let [w, h] = sz;
         if radius <= DOF_DOWNSAMPLE_2X_THRESHOLD || w < 4 || h < 4 {
             let weights = build_dof_gaussian_half_kernel(radius);
-            let out = self.run_separable_blur_rgba(device, encoder, &src.view, w, h, &weights);
+            let out = self.run_separable_blur_rgba(device, queue, encoder, &src.view, w, h, &weights);
             self.release_scratch(w, h, self.formats.acc, src);
             return (out, [w, h]);
         }
         if radius > DOF_DOWNSAMPLE_4X_THRESHOLD && w >= 8 && h >= 8 {
             let (w2, h2) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
             let ds2 = self.acquire_scratch(device, w2, h2, self.formats.acc);
-            self.dispatch_downsample_2x(device, encoder, &src.view, &ds2.view, [w, h], [w2, h2]);
+            self.dispatch_downsample_2x(device, queue, encoder, &src.view, &ds2.view, [w, h], [w2, h2]);
             self.release_scratch(w, h, self.formats.acc, src);
 
             let (w4, h4) = (w2.div_ceil(2).max(1), h2.div_ceil(2).max(1));
             let ds4 = self.acquire_scratch(device, w4, h4, self.formats.acc);
-            self.dispatch_downsample_2x(device, encoder, &ds2.view, &ds4.view, [w2, h2], [w4, h4]);
+            self.dispatch_downsample_2x(device, queue, encoder, &ds2.view, &ds4.view, [w2, h2], [w4, h4]);
             self.release_scratch(w2, h2, self.formats.acc, ds2);
 
             let weights = build_dof_gaussian_half_kernel(radius * 0.25);
-            let out = self.run_separable_blur_rgba(device, encoder, &ds4.view, w4, h4, &weights);
+            let out = self.run_separable_blur_rgba(device, queue, encoder, &ds4.view, w4, h4, &weights);
             self.release_scratch(w4, h4, self.formats.acc, ds4);
             return (out, [w4, h4]);
         }
         let (w2, h2) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
         let ds2 = self.acquire_scratch(device, w2, h2, self.formats.acc);
-        self.dispatch_downsample_2x(device, encoder, &src.view, &ds2.view, [w, h], [w2, h2]);
+        self.dispatch_downsample_2x(device, queue, encoder, &src.view, &ds2.view, [w, h], [w2, h2]);
         self.release_scratch(w, h, self.formats.acc, src);
 
         let weights = build_dof_gaussian_half_kernel(radius * 0.5);
-        let out = self.run_separable_blur_rgba(device, encoder, &ds2.view, w2, h2, &weights);
+        let out = self.run_separable_blur_rgba(device, queue, encoder, &ds2.view, w2, h2, &weights);
         self.release_scratch(w2, h2, self.formats.acc, ds2);
         (out, [w2, h2])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_downsample_2x(
-        &self,
+        &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         dst_view: &wgpu::TextureView,
         src_sz: [u32; 2],
         dst_sz: [u32; 2],
     ) {
-        let ubuf = make_blur_uniform(device, src_sz, dst_sz, 0, &[]);
+        let bytes = make_blur_uniform(src_sz, dst_sz, 0, &[]);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_blur_u", &bytes);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_ds2_bg"),
             layout: &self.pipes.blur_bgl,
@@ -1165,9 +1211,11 @@ impl CameraGpuRenderer {
         draw_fullscreen(encoder, dst_view, &self.pipes.downsample_2x, &bg, "pc_cam_ds2");
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_separable_blur_rgba(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         w: u32,
@@ -1175,7 +1223,8 @@ impl CameraGpuRenderer {
         weights: &[f32],
     ) -> Tex {
         let rad = weights.len().saturating_sub(1).min(64) as i32;
-        let ubuf = make_blur_uniform(device, [w, h], [w, h], rad, weights);
+        let bytes = make_blur_uniform([w, h], [w, h], rad, weights);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_blur_u", &bytes);
 
         let tmp = self.acquire_scratch(device, w, h, self.formats.acc);
         let bg_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1204,8 +1253,9 @@ impl CameraGpuRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_plane_composite(
-        &self,
+        &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         backdrop_view: &wgpu::TextureView,
         plane_view: &wgpu::TextureView,
@@ -1224,7 +1274,7 @@ impl CameraGpuRenderer {
         write_i32s(&mut bytes, &[src_sz[0] as i32, src_sz[1] as i32, mode_i, flags as i32]);
         write_f32s(&mut bytes, &[clamp01(haze_factor), clamp01(alpha_mul), 0.0, 0.0]);
         write_f32s(&mut bytes, &[clamp01(haze_rgb[0]), clamp01(haze_rgb[1]), clamp01(haze_rgb[2]), 0.0]);
-        let ubuf = make_uniform_buf(device, "pc_cam_comp_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_comp_u", &bytes);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_comp_bg"),
             layout: &self.pipes.comp_bgl,
@@ -1242,6 +1292,7 @@ impl CameraGpuRenderer {
     fn render_particle_slice(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         mut acc: Tex,
         out_size: Size,
@@ -1252,20 +1303,22 @@ impl CameraGpuRenderer {
         }
         let Some((normal, add)) = partition_particle_slab(particles) else {
             let additive = particles[0].additive();
-            return self.render_particle_run(device, encoder, acc, out_size, particles, additive);
+            return self.render_particle_run(device, queue, encoder, acc, out_size, particles, additive);
         };
         if !normal.is_empty() {
-            acc = self.render_particle_run(device, encoder, acc, out_size, &normal, false);
+            acc = self.render_particle_run(device, queue, encoder, acc, out_size, &normal, false);
         }
         if !add.is_empty() {
-            acc = self.render_particle_run(device, encoder, acc, out_size, &add, true);
+            acc = self.render_particle_run(device, queue, encoder, acc, out_size, &add, true);
         }
         acc
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_particle_run(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         acc: Tex,
         out_size: Size,
@@ -1310,7 +1363,7 @@ impl CameraGpuRenderer {
 
         let mut u_bytes = Vec::with_capacity(16);
         write_f32s(&mut u_bytes, &[out_size.width as f32, out_size.height as f32, 0.0, 0.0]);
-        let ubuf = make_uniform_buf(device, "pc_cam_part_u", &u_bytes);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_part_u", &u_bytes);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_part_bg"),
             layout: &self.pipes.particle_bgl,
@@ -1343,6 +1396,7 @@ impl CameraGpuRenderer {
         let flags = if additive { COMP_FLAG_PARTICLE_ADDITIVE } else { 0 };
         self.dispatch_plane_composite(
             device,
+            queue,
             encoder,
             &acc.view,
             &layer.view,
@@ -1366,6 +1420,7 @@ impl CameraGpuRenderer {
     fn apply_post_fx(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         mut acc: Tex,
         post_fx: &CameraPostFx,
@@ -1374,15 +1429,16 @@ impl CameraGpuRenderer {
         h: u32,
         res_scale: f32,
     ) -> Tex {
-        acc = self.apply_post_ca(device, encoder, acc, &post_fx.chromatic_aberration, w, h, res_scale);
-        acc = self.apply_post_bloom(device, encoder, acc, &post_fx.bloom, w, h, res_scale);
-        self.apply_post_vgl(device, encoder, acc, post_fx, frame, w, h, res_scale)
+        acc = self.apply_post_ca(device, queue, encoder, acc, &post_fx.chromatic_aberration, w, h, res_scale);
+        acc = self.apply_post_bloom(device, queue, encoder, acc, &post_fx.bloom, w, h, res_scale);
+        self.apply_post_vgl(device, queue, encoder, acc, post_fx, frame, w, h, res_scale)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_post_ca(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         acc: Tex,
         ca: &CameraChromaticAberration,
@@ -1398,7 +1454,7 @@ impl CameraGpuRenderer {
         let mut bytes = Vec::with_capacity(32);
         write_f32s(&mut bytes, &[w as f32, h as f32, shift, 0.0]);
         write_u32s(&mut bytes, &[u32::from(ca.radial), 0, 0, 0]);
-        let ubuf = make_uniform_buf(device, "pc_cam_ca_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_ca_u", &bytes);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_ca_bg"),
             layout: &self.pipes.ca_bgl,
@@ -1417,6 +1473,7 @@ impl CameraGpuRenderer {
     fn apply_post_bloom(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         acc: Tex,
         bloom: &CameraBloom,
@@ -1440,7 +1497,8 @@ impl CameraGpuRenderer {
 
         let (bw, bh) = if w >= 4 && h >= 4 { (w / 2, h / 2) } else { (w, h) };
         let bright = self.acquire_scratch(device, bw, bh, self.formats.acc);
-        let u_extract = make_bloom_uniform(device, threshold, knee, intensity, tint, [w, h], [bw, bh]);
+        let ext_bytes = make_bloom_uniform(threshold, knee, intensity, tint, [w, h], [bw, bh]);
+        let u_extract = self.acquire_uniform_buf(device, queue, "pc_cam_bloom_u", &ext_bytes);
         let bg_extract = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_bloom_ext_bg"),
             layout: &self.pipes.bloom_extract_bgl,
@@ -1455,20 +1513,21 @@ impl CameraGpuRenderer {
         let (blurred, gw, gh) = if blur_r > 12.0 && bw >= 128 && bh >= 128 {
             let (qw, qh) = ((bw / 2).max(1), (bh / 2).max(1));
             let q = self.acquire_scratch(device, qw, qh, self.formats.acc);
-            self.dispatch_downsample_2x(device, encoder, &bright.view, &q.view, [bw, bh], [qw, qh]);
+            self.dispatch_downsample_2x(device, queue, encoder, &bright.view, &q.view, [bw, bh], [qw, qh]);
             self.release_scratch(bw, bh, self.formats.acc, bright);
             let weights = build_bloom_gaussian_half_kernel(blur_r * 0.5);
-            let b = self.run_separable_blur_rgba(device, encoder, &q.view, qw, qh, &weights);
+            let b = self.run_separable_blur_rgba(device, queue, encoder, &q.view, qw, qh, &weights);
             self.release_scratch(qw, qh, self.formats.acc, q);
             (b, qw, qh)
         } else {
             let weights = build_bloom_gaussian_half_kernel(blur_r);
-            let b = self.run_separable_blur_rgba(device, encoder, &bright.view, bw, bh, &weights);
+            let b = self.run_separable_blur_rgba(device, queue, encoder, &bright.view, bw, bh, &weights);
             self.release_scratch(bw, bh, self.formats.acc, bright);
             (b, bw, bh)
         };
 
-        let u_comp = make_bloom_uniform(device, threshold, knee, intensity, tint, [w, h], [gw, gh]);
+        let comp_bytes = make_bloom_uniform(threshold, knee, intensity, tint, [w, h], [gw, gh]);
+        let u_comp = self.acquire_uniform_buf(device, queue, "pc_cam_bloom_u", &comp_bytes);
         let bg_comp = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_bloom_comp_bg"),
             layout: &self.pipes.bloom_comp_bgl,
@@ -1489,6 +1548,7 @@ impl CameraGpuRenderer {
     fn apply_post_vgl(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         acc: Tex,
         post_fx: &CameraPostFx,
@@ -1546,7 +1606,7 @@ impl CameraGpuRenderer {
         write_f32s(&mut bytes, &[lb_bar_h, lb_opacity, 0.0, 0.0]);
         write_f32s(&mut bytes, &[clamp01(lb.color_rgb[0]), clamp01(lb.color_rgb[1]), clamp01(lb.color_rgb[2]), 0.0]);
 
-        let ubuf = make_uniform_buf(device, "pc_cam_vgl_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_vgl_u", &bytes);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_vgl_bg"),
             layout: &self.pipes.vgl_bgl,
@@ -1563,24 +1623,26 @@ impl CameraGpuRenderer {
 
     // ---- Pass 6: HUD Over + Value Check + Final Output Encode ------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_output_pass(
-        &self,
+        &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene_view: &wgpu::TextureView,
         hud: Option<&(Tex, [u32; 2], SourceMapping)>,
         req: &CameraGpuRequest<'_>,
         dst_view: &wgpu::TextureView,
     ) {
-        let (has_hud, hud_view, hud_sz, hud_m) = match hud {
-            Some((tex, sz, map)) => {
+        let (has_hud, hud_sz, hud_m) = match hud {
+            Some((_, sz, map)) => {
                 let aff = fold_source_mapping(
                     CameraPose::default().doc_from_viewport_affine(req.doc.size, Size::new(req.out_w, req.out_h)),
                     *map,
                 );
-                (1u32, &tex.view, *sz, aff.m)
+                (1u32, *sz, aff.m)
             }
-            None => (0u32, &self.dummy_rgba.view, [1, 1], Affine::IDENTITY.m),
+            None => (0u32, [1, 1], Affine::IDENTITY.m),
         };
         let mut bytes = Vec::with_capacity(64);
         write_f32s(&mut bytes, &[hud_m[0] as f32, hud_m[2] as f32, hud_m[4] as f32, 0.0]);
@@ -1588,7 +1650,8 @@ impl CameraGpuRenderer {
         write_i32s(&mut bytes, &[hud_sz[0] as i32, hud_sz[1] as i32, 0, 0]);
         write_u32s(&mut bytes, &[has_hud, u32::from(req.value_check), u32::from(req.encode_srgb), 0]);
 
-        let ubuf = make_uniform_buf(device, "pc_cam_out_u", &bytes);
+        let ubuf = self.acquire_uniform_buf(device, queue, "pc_cam_out_u", &bytes);
+        let hud_view = hud.map_or(&self.dummy_rgba.view, |(tex, _, _)| &tex.view);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pc_cam_out_bg"),
             layout: &self.pipes.out_bgl,
@@ -2079,10 +2142,6 @@ fn write_u32s(out: &mut Vec<u8>, vals: &[u32]) {
     }
 }
 
-fn make_uniform_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
-    make_mapped_buf(device, label, bytes, wgpu::BufferUsages::UNIFORM)
-}
-
 fn make_mapped_buf(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
     let padded = (bytes.len() as u64).next_multiple_of(16).max(16);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2100,7 +2159,7 @@ fn make_mapped_buf(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu
     buf
 }
 
-fn make_blur_uniform(device: &wgpu::Device, src_sz: [u32; 2], dst_sz: [u32; 2], rad: i32, weights: &[f32]) -> wgpu::Buffer {
+fn make_blur_uniform(src_sz: [u32; 2], dst_sz: [u32; 2], rad: i32, weights: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(304);
     write_i32s(&mut bytes, &[src_sz[0] as i32, src_sz[1] as i32, dst_sz[0] as i32, dst_sz[1] as i32]);
     write_i32s(&mut bytes, &[rad, 0, 0, 0]);
@@ -2109,23 +2168,22 @@ fn make_blur_uniform(device: &wgpu::Device, src_sz: [u32; 2], dst_sz: [u32; 2], 
         *dst = src;
     }
     write_f32s(&mut bytes, &w_arr);
-    make_uniform_buf(device, "pc_cam_blur_u", &bytes)
+    bytes
 }
 
 fn make_bloom_uniform(
-    device: &wgpu::Device,
     threshold: f32,
     knee: f32,
     intensity: f32,
     tint: [f32; 3],
     src_sz: [u32; 2],
     dst_sz: [u32; 2],
-) -> wgpu::Buffer {
+) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(48);
     write_f32s(&mut bytes, &[threshold, knee, intensity, 0.0]);
     write_f32s(&mut bytes, &[tint[0], tint[1], tint[2], 0.0]);
     write_u32s(&mut bytes, &[src_sz[0], src_sz[1], dst_sz[0], dst_sz[1]]);
-    make_uniform_buf(device, "pc_cam_bloom_u", &bytes)
+    bytes
 }
 
 fn clear_target(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {

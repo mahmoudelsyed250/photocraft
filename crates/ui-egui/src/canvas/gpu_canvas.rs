@@ -158,12 +158,17 @@ type CameraGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<st
 
 const MAX_CAMERA_GPU_PREVIEW_SLOTS: usize = 4;
 const MAX_CAMERA_FRAME_RECYCLE: usize = 4;
-const MAX_IN_FLIGHT_GPU_CAPTURES: usize = 2;
+const MAX_IN_FLIGHT_GPU_CAPTURES: usize = 4;
 const MAX_STAGING_POOL: usize = 4;
 
 type CameraFrameCacheKey = (u64, u64, [u32; 2], bool);
 /// L0 VRAM canvas frame key: `(doc_id, content_stamp, display_key, size)`.
 pub type CanvasFrameCacheKey = (u64, u64, u64, [u32; 2]);
+
+/// PlaybackCache display-key namespace for composed Look Through Camera frames.
+pub(crate) fn camera_playback_disp_key(value_check: bool) -> u64 {
+    0x5A3C_91D7_4B82_1350 ^ u64::from(value_check)
+}
 
 struct CameraPreviewGpuSlot {
     key: (u64, u32, u32, bool),
@@ -768,6 +773,13 @@ impl GpuCanvas {
         };
         let target_tex = maybe_tex.unwrap_or_else(|| make_l0_canvas_tex(&self.rs.device, size));
         let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let resolved_guard;
+        let render_doc = if photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+            doc
+        } else {
+            resolved_guard = doc.frame_at(frame);
+            resolved_guard.doc()
+        };
 
         let mut anim = anim_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         anim.set_health(self.health.clone());
@@ -780,7 +792,7 @@ impl GpuCanvas {
         };
         let bgl = &res.encode_bgl;
         let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            anim.render_frame_with_draft(&self.rs.device, &self.rs.queue, doc, frame, is_interactive_draft, |enc, out| {
+            anim.render_frame_with_draft(&self.rs.device, &self.rs.queue, render_doc, frame, is_interactive_draft, |enc, out| {
                 encode_chunk_into_view(&self.rs.device, pipe, bgl, &target_view, [0, 0, size[0], size[1]], enc, &out, encode_srgb, 0);
             })
         }));
@@ -1035,7 +1047,28 @@ impl GpuCanvas {
         Some(tex_id)
     }
 
-    fn store_camera_frame_cache(&self, doc_id: u64, scene_fp: u64, target_size: [u32; 2], value_check: bool, target_tex: &wgpu::Texture) {
+    fn make_camera_frame_cache_tex(&self, target_size: [u32; 2]) -> wgpu::Texture {
+        self.rs.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pc_camera_frame_cache_rgba8"),
+            size: wgpu::Extent3d { width: target_size[0], height: target_size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn store_camera_frame_cache(
+        &self,
+        doc_id: u64,
+        scene_fp: u64,
+        target_size: [u32; 2],
+        value_check: bool,
+        target_tex: &wgpu::Texture,
+        capture_for_ram: bool,
+    ) {
         let frame_bytes = u64::from(target_size[0]) * u64::from(target_size[1]) * 4;
         let cache_key = (doc_id, scene_fp, target_size, value_check);
         let recycled = {
@@ -1045,18 +1078,7 @@ impl GpuCanvas {
         let Some(maybe_tex) = recycled else {
             return;
         };
-        let cache_tex = maybe_tex.unwrap_or_else(|| {
-            self.rs.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("pc_camera_frame_cache_rgba8"),
-                size: wgpu::Extent3d { width: target_size[0], height: target_size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        });
+        let cache_tex = maybe_tex.unwrap_or_else(|| self.make_camera_frame_cache_tex(target_size));
         let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("pc_camera_frame_cache_store"),
         });
@@ -1066,8 +1088,154 @@ impl GpuCanvas {
             wgpu::Extent3d { width: target_size[0], height: target_size[1], depth_or_array_layers: 1 },
         );
         self.rs.queue.submit([encoder.finish()]);
+        #[cfg(not(target_arch = "wasm32"))]
+        if capture_for_ram {
+            self.enqueue_capture_from_tex(&cache_tex, (doc_id, scene_fp, camera_playback_disp_key(value_check), target_size));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = capture_for_ram;
         let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         fc.commit_insert(cache_key, cache_tex, target_size, frame_bytes);
+    }
+
+    /// Uploads a cached premultiplied RGBA8 camera preview frame into the `egui_wgpu` slot pool
+    /// and promotes it to L0 VRAM (`camera_frame_cache`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_cached_camera_preview(
+        &self,
+        slot_key: (u64, u32, u32, bool),
+        doc_id: u64,
+        scene_fp: u64,
+        target_size: [u32; 2],
+        value_check: bool,
+        premul_rgba8: &[u8],
+    ) -> Option<egui::TextureId> {
+        let [w, h] = target_size;
+        let expected = usize::try_from(w).ok()?.checked_mul(usize::try_from(h).ok()?)?.checked_mul(4)?;
+        if !self.health.is_ok() || w == 0 || h == 0 || premul_rgba8.len() != expected {
+            return None;
+        }
+        let (tex_id, _view, slot_tex) = self.acquire_camera_preview_slot(slot_key, doc_id, target_size, scene_fp);
+        self.rs.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &slot_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            premul_rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w.checked_mul(4)?),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.store_camera_frame_cache(doc_id, scene_fp, target_size, value_check, &slot_tex, false);
+        let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.tick = pool.tick.saturating_add(1);
+        let now_tick = pool.tick;
+        if let Some(slot) = pool.slots.iter_mut().find(|s| s.key == slot_key && s.tex_id == tex_id) {
+            slot.scene_fp = scene_fp;
+            slot.doc_id = doc_id;
+            slot.last_used = now_tick;
+        }
+        Some(tex_id)
+    }
+
+    /// Renders a composed camera preview offscreen directly into L0 VRAM (`camera_frame_cache`)
+    /// without touching `camera_preview_pool`, scheduling async L1/L2 capture on native targets.
+    pub fn render_camera_frame_to_cache(
+        &self,
+        doc_id: u64,
+        scene_fp: u64,
+        req: &photocraft_gpu::CameraGpuRequest<'_>,
+    ) -> Result<bool, photocraft_gpu::Unsupported> {
+        let target_size = [req.out_w, req.out_h];
+        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
+            || !self.health.is_ok()
+            || target_size[0] == 0
+            || target_size[1] == 0
+        {
+            return Ok(false);
+        }
+        let cam_arc = match self.camera_gpu.get() {
+            Some(Some(c)) => c.clone(),
+            _ => return Ok(false),
+        };
+        let cache_key = (doc_id, scene_fp, target_size, req.value_check);
+        let frame_bytes = u64::from(target_size[0]) * u64::from(target_size[1]) * 4;
+        let recycled = {
+            let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fc.prepare_insert(cache_key, target_size, frame_bytes)
+        };
+        let Some(maybe_tex) = recycled else {
+            return Ok(false);
+        };
+        let cache_tex = maybe_tex.unwrap_or_else(|| self.make_camera_frame_cache_tex(target_size));
+        let target_view = cache_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Strict fixed lock order: camera_gpu -> anim_gpu (deadlock-free across all callers).
+        let anim_arc = match self.anim_gpu.get() {
+            Some(Some(a)) => Some(a.clone()),
+            _ => None,
+        };
+        let mut cam = cam_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cam.set_health(self.health.clone());
+        let mut anim_guard = anim_arc.as_ref().map(|a| {
+            let mut g = a.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.set_health(self.health.clone());
+            g
+        });
+        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cam.render_into(&self.rs.device, &self.rs.queue, req, &target_view, anim_guard.as_deref_mut())
+        }));
+        drop(anim_guard);
+        drop(cam);
+        let Ok(result) = rendered else {
+            self.health.mark(photocraft_gpu::Fault::Lost("the camera GPU preview renderer stopped (internal error)".into()));
+            return Err(photocraft_gpu::Unsupported("GPU device lost".into()));
+        };
+        if let Some(f) = self.fault() {
+            return Err(photocraft_gpu::Unsupported(f.to_string()));
+        }
+        result?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.enqueue_capture_from_tex(&cache_tex, (doc_id, scene_fp, camera_playback_disp_key(req.value_check), target_size));
+        let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fc.commit_insert(cache_key, cache_tex, target_size, frame_bytes);
+        Ok(true)
+    }
+
+    /// Clears all L0 VRAM playback caches (canvas and camera), invalidates camera preview pool
+    /// fingerprints without freeing registered `egui::TextureId`s, and drops in-flight captures.
+    pub fn clear_playback_caches(&self) {
+        self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        {
+            let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for slot in &mut pool.slots {
+                slot.scene_fp = slot.scene_fp.wrapping_add(1);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.in_flight.clear();
+        }
+    }
+
+    /// Combined `(bytes, count)` resident across L0 VRAM canvas and camera frame caches.
+    pub fn playback_cache_stats(&self) -> (u64, usize) {
+        let canvas = {
+            let fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (fc.bytes, fc.entries.len())
+        };
+        let camera = {
+            let fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (fc.bytes, fc.entries.len())
+        };
+        (canvas.0.saturating_add(camera.0), canvas.1.saturating_add(camera.1))
     }
 
     /// Renders a composed 2D/2.5D camera preview directly into a pooled native `Rgba8Unorm` wgpu
@@ -1078,6 +1246,7 @@ impl GpuCanvas {
         slot_key: (u64, u32, u32, bool),
         scene_fp: u64,
         req: &photocraft_gpu::CameraGpuRequest<'_>,
+        capture_for_ram: bool,
     ) -> Result<egui::TextureId, photocraft_gpu::Unsupported> {
         if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() {
             return Err(photocraft_gpu::Unsupported("disabled by PHOTOCRAFT_CPU_COMPOSE".into()));
@@ -1138,7 +1307,7 @@ impl GpuCanvas {
         result?;
 
         if !req.is_interactive_draft {
-            self.store_camera_frame_cache(req.doc.id.0, scene_fp, target_size, req.value_check, &target_tex);
+            self.store_camera_frame_cache(req.doc.id.0, scene_fp, target_size, req.value_check, &target_tex, capture_for_ram);
         }
 
         let mut pool = self.camera_preview_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

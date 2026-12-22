@@ -125,10 +125,21 @@ impl PhotocraftApp {
                 }
             }
         }
+        self.playback_cache.poll_disk_prewarmed();
         if let Some(gpu) = self.gpu.clone() {
+            let allow_disk_spill = self
+                .session
+                .active()
+                .is_none_or(|st| crate::canvas::playback_cache::doc_effective_disk_spill(self, &st.doc));
             for (key, premul, opaque) in gpu.poll_canvas_captures() {
-                self.playback_cache.insert(key, premul, opaque);
+                self.playback_cache.insert_with_spill(key, premul, opaque, allow_disk_spill);
             }
+        }
+        if self.ui.timeline.playing
+            && self.playback_cache.disk_bytes_and_len().1 > 0
+            && let Some((doc, revision)) = self.session.active().map(|st| (st.doc.clone(), st.revision))
+        {
+            crate::canvas::playback_cache::prewarm_upcoming_disk_frames(self, &doc, revision, ctx.pixels_per_point().max(1.0));
         }
         if self.home_screen_up() {
             self.playback_prerender.cancel();
