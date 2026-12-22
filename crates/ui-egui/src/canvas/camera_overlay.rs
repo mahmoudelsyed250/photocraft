@@ -257,6 +257,49 @@ impl CameraPreviewCachePool {
         Some(&mut entry.cache)
     }
 
+    /// Finds an already-rendered slot key for the same `(camera_id, scene_fp)` whose dimensions
+    /// are at least `(min_w, min_h)` and match aspect ratio within 2%.
+    pub(crate) fn find_reusable_key(
+        &self,
+        camera_id: u64,
+        scene_fp: u64,
+        min_w: u32,
+        min_h: u32,
+    ) -> Option<PreviewCacheKey> {
+        if min_w == 0 || min_h == 0 {
+            return None;
+        }
+        let target_ar = f64::from(min_w) / f64::from(min_h);
+        self.entries
+            .iter()
+            .find(|e| {
+                e.key.camera_id == camera_id
+                    && e.cache.scene_fingerprint == scene_fp
+                    && e.cache.out_w >= min_w
+                    && e.cache.out_h >= min_h
+                    && e.cache.out_h > 0
+                    && {
+                        let slot_ar = f64::from(e.cache.out_w) / f64::from(e.cache.out_h);
+                        (slot_ar - target_ar).abs() <= 0.02 * target_ar.max(1e-3)
+                    }
+            })
+            .map(|e| e.key)
+    }
+
+    /// Reuses an already-rendered slot for the same `(camera_id, scene_fp)` whose dimensions are
+    /// at least `(min_w, min_h)` and match aspect ratio within 2%.
+    #[cfg(test)]
+    pub(crate) fn find_reusable_mut(
+        &mut self,
+        camera_id: u64,
+        scene_fp: u64,
+        min_w: u32,
+        min_h: u32,
+    ) -> Option<&mut CameraPreviewTexCache> {
+        let key = self.find_reusable_key(camera_id, scene_fp, min_w, min_h)?;
+        self.get_mut_touch(key)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upsert_color32(
         &mut self,
@@ -842,6 +885,22 @@ fn color32_to_grayscale_image(pixels: &[Color32], w: usize, h: usize) -> egui::C
     egui::ColorImage::new([w, h], out)
 }
 
+pub(crate) fn preview_target_dims_with_quality(
+    out_spec: photocraft_geom::Size,
+    rect: Rect,
+    ppp: f32,
+    active_motion: bool,
+    preview_divisor: u8,
+) -> (u32, u32) {
+    let (w, h) = preview_target_dims(out_spec, rect, ppp, active_motion);
+    if active_motion && preview_divisor > 1 {
+        let div = u32::from(photocraft_engine::linked_seq_cache::normalize_divisor(preview_divisor));
+        ((w / div).max(16), (h / div).max(16))
+    } else {
+        (w, h)
+    }
+}
+
 fn preview_target_dims(out_spec: photocraft_geom::Size, rect: Rect, ppp: f32, playing: bool) -> (u32, u32) {
     let max_side = if playing { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
     let safe_ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
@@ -1106,6 +1165,11 @@ fn apply_live_camera_override<'a>(frame_doc: photocraft_doc::FrameAt<'a>, camera
     photocraft_doc::FrameAt::Owned(Box::new(owned))
 }
 
+/// Whether the user is actively scrubbing the timeline strip or ruler.
+pub(crate) fn is_camera_scrubbing(app: &PhotocraftApp) -> bool {
+    matches!(app.ui.timeline.strip_drag, Some(crate::timeline_ui::StripDrag::Scrub))
+}
+
 pub(crate) fn is_preview_interactive_drag(app: &PhotocraftApp) -> bool {
     app.ui.timeline.camera_drag.is_some()
         || app.ui.timeline.multiplane_ui.overhead_drag_cam.is_some()
@@ -1358,7 +1422,13 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
         .get(pool_key)
         .is_some_and(|c| c.scene_fingerprint == scene_fp && c.out_w >= target_w && c.out_h >= target_h);
 
-    if !cache_hit {
+    let reusable_key = if cache_hit {
+        None
+    } else {
+        app.ui.timeline.camera_preview_cache.find_reusable_key(cam.id.0, scene_fp, target_w, target_h)
+    };
+
+    if !cache_hit && reusable_key.is_none() {
         let ram_hit = (!interactive_drag && !stroke_active)
             .then(|| camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).get((scene_fp, target_w, target_h)))
             .flatten();
@@ -1400,7 +1470,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
         }
     }
 
-    let cache = app.ui.timeline.camera_preview_cache.get_mut_touch(pool_key)?;
+    let cache = app.ui.timeline.camera_preview_cache.get_mut_touch(reusable_key.unwrap_or(pool_key))?;
     resolve_preview_texture_id(cache, req.ctx, req.value_check).map(|id| (id, CameraPreviewSource::Cpu))
 }
 
@@ -1467,7 +1537,7 @@ fn camera_view_needs_composed_preview(
 /// Whether Look Through Camera can skip recompositing the base canvas this frame because the
 /// composed camera preview immediately paints over the entire aperture.
 pub(crate) fn camera_view_skips_base_canvas_refresh(app: &PhotocraftApp, doc: &Document, st_cam: &CameraViewFrameState) -> bool {
-    (app.ui.timeline.playing || is_preview_interactive_drag(app))
+    (app.ui.timeline.playing || is_camera_scrubbing(app) || is_preview_interactive_drag(app))
         && app.live_stroke.is_none()
         && app.ui.dialogs.is_empty()
         && app.ui.transform.is_none()
@@ -1495,7 +1565,9 @@ fn paint_live_camera_frame_preview(
     };
 
     let ppp = ctx.pixels_per_point().max(1.0);
-    let (req_w, req_h) = preview_target_dims(out_spec, aperture, ppp, app.ui.timeline.playing);
+    let active_motion = app.ui.timeline.playing || is_camera_scrubbing(app);
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let (req_w, req_h) = preview_target_dims_with_quality(out_spec, aperture, ppp, active_motion, div);
     let (tex_id, src) = ensure_camera_preview_texture_with_source(
         app,
         &CameraPreviewRequest {
@@ -1839,7 +1911,9 @@ fn paint_pip_monitor_image(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egu
     {
         let out_spec = inp.cam.output_size(inp.doc.size);
         let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let (req_w, req_h) = preview_target_dims(out_spec, inp.monitor_rect, ppp, app.ui.timeline.playing);
+        let active_motion = app.ui.timeline.playing || is_camera_scrubbing(app);
+        let div = photocraft_engine::linked_seq_cache::preview_divisor();
+        let (req_w, req_h) = preview_target_dims_with_quality(out_spec, inp.monitor_rect, ppp, active_motion, div);
         if let Some(tex_id) = ensure_camera_preview_texture(
             app,
             &CameraPreviewRequest {
@@ -2634,5 +2708,60 @@ mod tests {
         app.live_stroke = None;
         app.drag = None;
         assert!(camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+    }
+
+    #[test]
+    fn camera_preview_unifies_play_scrub_quality_skips_base_on_scrub_and_reuses_larger_slot() {
+        let hd = photocraft_geom::Size::new(1920, 1080);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let full_motion = preview_target_dims_with_quality(hd, rect, 1.0, true, 1);
+        let half_motion = preview_target_dims_with_quality(hd, rect, 1.0, true, 2);
+        let quarter_motion = preview_target_dims_with_quality(hd, rect, 1.0, true, 4);
+        assert_eq!(full_motion, (960, 540));
+        assert_eq!(half_motion, (480, 270));
+        assert_eq!(quarter_motion, (240, 135));
+        assert_eq!(preview_target_dims_with_quality(hd, rect, 1.0, false, 4), (1600, 900));
+
+        // Scrub drag must skip base canvas refresh even when playing is false.
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 64, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", serde_json::json!({ "duration": 12, "fps": 24.0 })).unwrap();
+        app.run("animation.camera.enable", serde_json::json!({ "enabled": true })).unwrap();
+        let cam_id = {
+            let st = app.session.active_mut().expect("active doc");
+            let d = std::sync::Arc::make_mut(&mut st.doc);
+            let cam = d.cameras.as_mut().and_then(|r| r.active_camera_mut()).expect("active camera");
+            cam.post_fx.enabled = true;
+            cam.post_fx.vignette.enabled = true;
+            cam.post_fx.vignette.intensity = 0.5;
+            cam.id
+        };
+        let st_cam = CameraViewFrameState {
+            aperture: Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0)),
+            pre_view: View::default(),
+            camera_center_doc: [32.0, 32.0],
+            base_fit_zoom: 1.0,
+            pose_zoom: 1.0,
+            camera_id: cam_id,
+            frame: 0,
+        };
+        let doc = app.session.active().expect("doc").doc.clone();
+        app.ui.timeline.playing = false;
+        app.ui.timeline.strip_drag = Some(crate::timeline_ui::StripDrag::Scrub);
+        assert!(camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+        app.ui.timeline.strip_drag = None;
+        assert!(!camera_view_skips_base_canvas_refresh(&app, &doc, &st_cam));
+
+        // Pool slot reuse hits a larger same-aspect slot for the same (camera_id, scene_fp).
+        let ctx = egui::Context::default();
+        let mut pool = CameraPreviewCachePool::default();
+        let key = PreviewCacheKey::from_req(cam_id.0, 640, 360);
+        let pixels: Arc<[Color32]> = vec![Color32::WHITE; 640 * 360].into();
+        pool.upsert_color32(key, &ctx, 42, 1.0, 640, 360, pixels);
+        assert!(pool.find_reusable_mut(cam_id.0, 42, 320, 180).is_some());
+        assert!(pool.find_reusable_mut(cam_id.0, 99, 320, 180).is_none());
+        assert!(pool.find_reusable_mut(cam_id.0 + 1, 42, 320, 180).is_none());
+        assert!(pool.find_reusable_mut(cam_id.0, 42, 800, 450).is_none());
+        assert!(pool.find_reusable_mut(cam_id.0, 42, 320, 320).is_none());
     }
 }

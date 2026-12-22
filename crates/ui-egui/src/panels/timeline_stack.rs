@@ -1828,6 +1828,42 @@ fn interact_stack_row_zoomed_out(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn update_stack_row_hover_cursor(
+    ui: &egui::Ui,
+    vis_row_rect: Rect,
+    row_top: f32,
+    grid_origin_x: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    is_active_row: bool,
+    v: Option<&VideoData>,
+    hovered: bool,
+    strip_drag: Option<StripDrag>,
+) {
+    if strip_drag.is_some() {
+        return;
+    }
+    let Some(hp) = ui.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    if vis_row_rect.contains(hp) && is_near_stack_playhead(hp, grid_origin_x, p, cur) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        return;
+    }
+    if hovered && is_active_row && p >= 14.0 {
+        let hat = (((hp.x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+        let hcid = v.and_then(|video| video.cel_at(hat)).unwrap_or(CelId::EMPTY);
+        let h_is_tail = !hcid.is_empty() && v.is_some_and(|video| hat + 1 >= video.len() || video.cel_at(hat + 1) != Some(hcid));
+        let h_cell = Rect::from_min_size(pos2(grid_origin_x + hat as f32 * p, row_top), vec2(p, ROW_H));
+        let h_grip = Rect::from_min_max(pos2((h_cell.right() - 6.0).max(h_cell.left()), h_cell.top() + 2.0), h_cell.max);
+        if h_is_tail && h_grip.contains(hp) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn interact_stack_row(
     ui: &mut egui::Ui,
     rows: &[StackRowInfo],
@@ -1876,72 +1912,71 @@ fn interact_stack_row(
         return;
     }
 
-    if strip_drag.is_none()
-        && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| vis_row_rect.contains(pos) && is_near_stack_playhead(pos, grid_origin_x, p, cur)))
-    {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
+    let resp = ui.interact(vis_row_rect, ui.make_persistent_id(("tl-stack-row", row.id.0)), Sense::click_and_drag());
+    update_stack_row_hover_cursor(ui, vis_row_rect, row_rect.top(), grid_origin_x, p, len, cur, is_active_row, v, resp.hovered(), *strip_drag);
 
-    let row_sel = selection.active_layer_frames(Some(row.id));
-    let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
-    let sel_contiguous = is_contiguous(&row_sel);
-    let range_from = row_sel.first().copied();
-    let range_to = row_sel.last().copied();
-    let sel_len = row_sel.len();
+    let frame_at_x = |x: f32| (((x - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+    let ptr = ui
+        .input(|i| i.pointer.press_origin())
+        .or_else(|| resp.interact_pointer_pos())
+        .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())));
+    let at = ptr.map_or(cur, |pos| frame_at_x(pos.x));
+    let cell_rect = Rect::from_min_size(pos2(grid_origin_x + at as f32 * p, row_rect.top()), vec2(p, ROW_H));
+    let grip_rect = if p >= 14.0 {
+        Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + 2.0), cell_rect.max)
+    } else {
+        cell_rect
+    };
+    let row_name = row.name.clone();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{row_name} frame {}", at + 1)));
 
-    for at in first_vis..=last_vis {
-        let cell_rect = Rect::from_min_size(pos2(grid_origin_x + at as f32 * p, row_rect.top()), vec2(p, ROW_H));
-        let resp = ui.interact(cell_rect, ui.make_persistent_id(("tl-stack-cell", row.id.0, at)), Sense::click_and_drag());
-        let access_name = format!("{} frame {}", row.name, at + 1);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access_name.clone()));
+    handle_stack_cell_drag(
+        ui,
+        &resp,
+        rows,
+        vrows,
+        row,
+        row_rect,
+        cell_rect,
+        grip_rect,
+        grid_origin_x,
+        canvas_top,
+        p,
+        len,
+        at,
+        cur,
+        is_active_row,
+        v,
+        selection,
+        selection_anchor,
+        drag_base,
+        strip_drag,
+        scrub,
+        link_tracks,
+        out,
+    );
+    handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, motion_ui, out);
 
-        let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + 2.0), cell_rect.max);
-        handle_stack_cell_drag(
-            ui,
+    if v.is_some() {
+        let row_sel = selection.active_layer_frames(Some(row.id));
+        let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
+        let ctx_at = context_frame.unwrap_or(at);
+        show_cell_context_menu(
             &resp,
-            rows,
-            vrows,
-            row,
-            row_rect,
-            cell_rect,
-            grip_rect,
-            grid_origin_x,
-            canvas_top,
-            p,
             len,
-            at,
-            cur,
-            is_active_row,
-            v,
+            ctx_at,
+            work_cropped,
             selection,
-            selection_anchor,
-            drag_base,
-            strip_drag,
-            scrub,
+            Some(row.id),
+            &sel_sorted,
+            has_clip,
+            is_contiguous(&row_sel) && row_sel.len() >= 2,
+            row_sel.first().copied().unwrap_or(ctx_at),
+            row_sel.last().copied().unwrap_or(ctx_at),
             link_tracks,
+            row.has_anim_fx,
             out,
         );
-        handle_stack_cell_click(ui, &resp, rows, row, at, cur, is_active_row, selection, selection_anchor, context_frame, motion_ui, out);
-
-        if v.is_some() {
-            let ctx_at = context_frame.unwrap_or(at);
-            show_cell_context_menu(
-                &resp,
-                len,
-                ctx_at,
-                work_cropped,
-                selection,
-                Some(row.id),
-                &sel_sorted,
-                has_clip,
-                sel_contiguous && sel_len >= 2,
-                range_from.unwrap_or(ctx_at),
-                range_to.unwrap_or(ctx_at),
-                link_tracks,
-                row.has_anim_fx,
-                out,
-            );
-        }
     }
 }
 

@@ -126,6 +126,7 @@ struct DisplayLayout {
 }
 
 /// Computes target preview pixel dimensions respecting resolution mode, playback caps, and aspect ratio.
+#[cfg(test)]
 pub(crate) fn compute_monitor_render_size(
     out_spec: Size,
     display_rect: Rect,
@@ -133,9 +134,22 @@ pub(crate) fn compute_monitor_render_size(
     res_mode: CameraMonitorResMode,
     playing: bool,
 ) -> (u32, u32) {
+    compute_monitor_render_size_with_divisor(out_spec, display_rect, ppp, res_mode, playing, 1)
+}
+
+/// Computes target preview pixel dimensions, also scaling `Auto` and `Half` modes by `preview_divisor`
+/// during active motion (playback or scrubbing) while keeping `Full` mode at the full cap.
+pub(crate) fn compute_monitor_render_size_with_divisor(
+    out_spec: Size,
+    display_rect: Rect,
+    ppp: f32,
+    res_mode: CameraMonitorResMode,
+    active_motion: bool,
+    preview_divisor: u8,
+) -> (u32, u32) {
     let spec_w = out_spec.width.max(1);
     let spec_h = out_spec.height.max(1);
-    let max_side = if playing { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
+    let max_side = if active_motion { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
     let cap_scale = (f64::from(max_side) / f64::from(spec_w.max(spec_h))).min(1.0);
 
     let auto_dims = || -> (u32, u32) {
@@ -149,7 +163,7 @@ pub(crate) fn compute_monitor_render_size(
         (w, h)
     };
 
-    match res_mode {
+    let (w, h) = match res_mode {
         CameraMonitorResMode::Auto => auto_dims(),
         CameraMonitorResMode::Half => {
             let (aw, ah) = auto_dims();
@@ -162,6 +176,12 @@ pub(crate) fn compute_monitor_render_size(
             let h = ((f64::from(spec_h) * cap_scale).round() as u32).clamp(16, max_side);
             (w, h)
         }
+    };
+    if active_motion && preview_divisor > 1 && res_mode != CameraMonitorResMode::Full {
+        let div = u32::from(photocraft_engine::linked_seq_cache::normalize_divisor(preview_divisor));
+        ((w / div).max(16), (h / div).max(16))
+    } else {
+        (w, h)
     }
 }
 
@@ -748,7 +768,9 @@ pub fn camera_monitor_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let layout = compute_display_layout(viewport_rect, snap.out_spec, ppp, state.zoom_mode, state.pan_pts);
     handle_viewport_interactions(app, ui, &resp, &layout, &snap, &state, &mut collect);
 
-    let (req_w, req_h) = compute_monitor_render_size(snap.out_spec, layout.display_rect, ppp, state.res_mode, snap.playing);
+    let active_motion = snap.playing || camera_overlay::is_camera_scrubbing(app);
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let (req_w, req_h) = compute_monitor_render_size_with_divisor(snap.out_spec, layout.display_rect, ppp, state.res_mode, active_motion, div);
     let preview = camera_overlay::ensure_camera_preview_texture_with_source(
         app,
         &CameraPreviewRequest {
@@ -820,6 +842,27 @@ mod tests {
         let tiny = Rect::from_min_size(Pos2::ZERO, vec2(20.0, 20.0));
         let (tw, th) = compute_monitor_render_size(hd, tiny, 1.0, CameraMonitorResMode::Half, false);
         assert!(tw >= 16 && th >= 16);
+    }
+
+    #[test]
+    fn compute_monitor_render_size_with_divisor_scales_auto_and_half_keeps_full() {
+        let hd = Size::new(1920, 1080);
+        let disp = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
+
+        // Active motion scales Auto and Half by 1/2 and 1/4.
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Auto, true, 2), (400, 225));
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Auto, true, 4), (200, 112));
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Half, true, 2), (200, 112));
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Half, true, 4), (100, 56));
+
+        // Full mode retains the full motion cap regardless of divisor.
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Full, true, 2), (960, 540));
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Full, true, 4), (960, 540));
+
+        // Paused state ignores preview_divisor across all modes.
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Auto, false, 4), (800, 450));
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Half, false, 4), (400, 225));
+        assert_eq!(compute_monitor_render_size_with_divisor(hd, disp, 1.0, CameraMonitorResMode::Full, false, 4), (1600, 900));
     }
 
     fn opaque_rect_layer(name: &str, fmt: photocraft_color::PixelFormat, rect: photocraft_geom::Rect, z_depth: f32) -> Layer {

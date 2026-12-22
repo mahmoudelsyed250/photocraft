@@ -223,14 +223,19 @@ struct SyncCtx {
     blocking: bool,
 }
 
+fn direct_reduced_active(doc: &Document) -> bool {
+    crate::linked_seq_cache::preview_divisor() > 1
+        && crate::linked_seq_cache::is_playback_active()
+        && crate::linked_seq_cache::is_direct_reduced_allowed()
+        && crate::linked_seq_cache::can_use_direct_reduced_playback(doc)
+}
+
 /// Set every video layer's displayed content to its frame at the playhead.
 pub fn sync(doc: &mut Document) {
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
     let div = crate::linked_seq_cache::preview_divisor();
-    if div > 1
-        && crate::linked_seq_cache::is_playback_active()
-        && crate::linked_seq_cache::can_use_direct_reduced_playback(doc)
-    {
+    if direct_reduced_active(doc) {
+        crate::linked_seq_cache::mark_direct_reduced_stale(doc.id.0);
         // Direct reduced-resolution playback composites from compact `ReducedLinkedFrame` cache
         // entries on the GPU without expanding to full-resolution tiled surfaces per frame.
         if !crate::linked_seq_cache::async_decode_suppressed() {
@@ -255,6 +260,7 @@ pub fn sync(doc: &mut Document) {
         }
         return;
     }
+    crate::linked_seq_cache::clear_direct_reduced_stale(doc.id.0);
     let ctx = SyncCtx {
         doc_id: doc.id.0,
         doc_size: doc.size,
@@ -268,6 +274,7 @@ pub fn sync(doc: &mut Document) {
 
 /// Synchronous full-quality sync used by export and rendering pipelines.
 pub(crate) fn sync_blocking(doc: &mut Document) {
+    crate::linked_seq_cache::clear_direct_reduced_stale(doc.id.0);
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
     let ctx = SyncCtx {
         doc_id: doc.id.0,
@@ -595,9 +602,7 @@ pub fn all_visible_linked_layers_synced(doc: &Document, frame: usize) -> bool {
     let div = crate::linked_seq_cache::preview_divisor();
     let f = doc.pixel_format();
     let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
-    let direct_reduced = div > 1
-        && crate::linked_seq_cache::is_playback_active()
-        && crate::linked_seq_cache::can_use_direct_reduced_playback(doc);
+    let direct_reduced = direct_reduced_active(doc);
     walk(&doc.layers, SyncCheckCtx { frame, doc_size: doc.size, target_fmt, div, direct_reduced }, 0)
 }
 
@@ -764,10 +769,7 @@ pub(crate) fn take_unique_doc(slot: &mut std::sync::Arc<Document>) -> Option<Doc
 /// Refreshes displayed content for linked layers whose async decoded frame is now cached, without adding a history step.
 pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
     let div = crate::linked_seq_cache::preview_divisor();
-    if div > 1
-        && crate::linked_seq_cache::is_playback_active()
-        && s.active().is_some_and(|st| crate::linked_seq_cache::can_use_direct_reduced_playback(&st.doc))
-    {
+    if s.active().is_some_and(|st| direct_reduced_active(&st.doc)) {
         return false;
     }
     let needs_update = s.active().is_some_and(|st| {
@@ -905,9 +907,11 @@ pub fn snapshot_for_write(doc: &Document) -> Document {
 fn store_layers(layers: &mut [Layer], ctx: StoreCtx) {
     for l in layers.iter_mut() {
         if let (Some(v), LayerContent::Raster(s)) = (&mut l.video, &l.content) {
+            // Skip stale pre-playback surfaces while direct reduced playback skipped `sync_layers`.
+            let stale_linked = v.linked.is_some() && crate::linked_seq_cache::is_direct_reduced_stale(ctx.doc_id);
             // When showing the original, the layer's displayed surface is a preview,
             // not an edit to write over the altered frame (#3060).
-            if v.show_altered || v.original_frames.is_none() {
+            if !stale_linked && (v.show_altered || v.original_frames.is_none()) {
                 // A playhead past the last drawing edits the last one, as the frame stack did.
                 let at = ctx.cur.min(v.len().saturating_sub(1));
                 store_layer_frame(v, l.id.0, at, s, ctx);
@@ -945,6 +949,9 @@ fn is_linked_surface_unchanged(v: &VideoData, layer_id: u64, idx: u32, surface: 
 }
 
 fn store_layer_frame(v: &mut VideoData, layer_id: u64, frame: usize, surface: &Surface, ctx: StoreCtx) {
+    if v.linked.is_some() && crate::linked_seq_cache::is_unmodified_synced_surface(ctx.doc_id, layer_id, surface) {
+        return;
+    }
     let Some(id) = v.cel_at(frame) else { return };
     if let Some(cel) = v.cel(id)
         && let Some(idx) = cel.linked_index
@@ -2182,19 +2189,28 @@ mod linked_sync_tests {
         assert!(st.last_damage.is_none());
     }
 
+    fn direct_reduced_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn direct_reduced_playback_sync_check_uses_reduced_cache_and_resyncs_on_stop() {
-        struct RestoreGlobals(u8, bool);
+        let _lock = direct_reduced_test_lock();
+        struct RestoreGlobals(u8, bool, bool);
         impl Drop for RestoreGlobals {
             fn drop(&mut self) {
                 crate::linked_seq_cache::set_preview_divisor(self.0);
                 crate::linked_seq_cache::set_playback_active(self.1);
+                crate::linked_seq_cache::set_direct_reduced_allowed(self.2);
             }
         }
         let _guard = RestoreGlobals(
             crate::linked_seq_cache::preview_divisor(),
             crate::linked_seq_cache::is_playback_active(),
+            crate::linked_seq_cache::is_direct_reduced_allowed(),
         );
+        crate::linked_seq_cache::set_direct_reduced_allowed(true);
 
         let mut s = Session::new();
         s.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
@@ -2280,5 +2296,165 @@ mod linked_sync_tests {
             panic!("expected raster linked layer");
         };
         assert!(!same_surface_tiles(shown_after, &s0), "stop resync must update layer.content to frame 1");
+    }
+
+    #[test]
+    fn direct_reduced_playback_never_overwrites_blank_or_cow_cel_and_respects_display_gate() {
+        let _lock = direct_reduced_test_lock();
+        struct RestoreGlobals(u8, bool, bool, u64);
+        impl Drop for RestoreGlobals {
+            fn drop(&mut self) {
+                crate::linked_seq_cache::set_preview_divisor(self.0);
+                crate::linked_seq_cache::set_playback_active(self.1);
+                crate::linked_seq_cache::set_direct_reduced_allowed(self.2);
+                crate::linked_seq_cache::clear_direct_reduced_stale(self.3);
+            }
+        }
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
+        let size = Size::new(8, 8);
+        let fmt = PixelFormat::RGBA8;
+        let doc_id = s.active().unwrap().doc.id.0;
+        let _guard = RestoreGlobals(
+            crate::linked_seq_cache::preview_divisor(),
+            crate::linked_seq_cache::is_playback_active(),
+            crate::linked_seq_cache::is_direct_reduced_allowed(),
+            doc_id,
+        );
+
+        let seq = LinkedSequence {
+            base_dir: format!("__test_direct_reduced_guard_{}", std::process::id()),
+            files: vec!["f0.png".into(), "f1.png".into(), "f2.png".into(), "f3.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        };
+
+        let mut s0 = Surface::new(fmt);
+        s0.fill_rect(Rect::new(0, 0, 8, 8), &[1.0, 0.0, 0.0, 1.0]);
+        let mut s2_cow = Surface::new(fmt);
+        s2_cow.fill_rect(Rect::new(0, 0, 8, 8), &[0.0, 0.0, 1.0, 1.0]);
+        let mut s3 = Surface::new(fmt);
+        s3.fill_rect(Rect::new(0, 0, 8, 8), &[1.0, 1.0, 0.0, 1.0]);
+
+        let k0_full = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 0, size, fmt, 1);
+        let k0_half = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 0, size, fmt, 2);
+        let k3_half = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 3, size, fmt, 2);
+        crate::linked_seq_cache::insert_cached(k0_full, s0.clone());
+        crate::linked_seq_cache::insert_cached(k0_half, s0.clone());
+        crate::linked_seq_cache::insert_cached(k3_half, s3.clone());
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(fmt)], vec![VideoData::EMPTY; 4], 24.0);
+        let mut c0 = Cel::blank(fmt);
+        c0.linked_index = Some(0);
+        let id0 = v.push_cel(c0);
+        let mut c2 = Cel::blank(fmt);
+        c2.linked_index = None;
+        c2.surface = s2_cow.clone();
+        let id2 = v.push_cel(c2);
+        let mut c3 = Cel::blank(fmt);
+        c3.linked_index = Some(3);
+        let id3 = v.push_cel(c3);
+        v.exposure[0] = id0;
+        v.exposure[1] = VideoData::EMPTY;
+        v.exposure[2] = id2;
+        v.exposure[3] = id3;
+        v.linked = Some(std::sync::Arc::new(seq));
+        v.show_altered = true;
+
+        let mut layer = Layer::raster("LinkedSeq", fmt);
+        layer.video = Some(v);
+        if let LayerContent::Raster(shown) = &mut layer.content {
+            *shown = s0.clone();
+        }
+        let lid = layer.id;
+
+        {
+            let st = s.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            doc.layers.clear();
+            let mut tl = Timeline::new(4, 24.0);
+            tl.current = 0;
+            doc.timeline = Some(tl);
+            doc.layers.push(layer);
+            crate::linked_seq_cache::set_preview_divisor(1);
+            crate::linked_seq_cache::set_playback_active(false);
+            crate::linked_seq_cache::set_direct_reduced_allowed(true);
+            sync(&mut doc);
+            st.doc = std::sync::Arc::new(doc);
+        }
+
+        // Start 1/2 direct reduced playback on frame 0 so direct_reduced_stale is marked.
+        crate::linked_seq_cache::set_preview_divisor(2);
+        crate::linked_seq_cache::set_playback_active(true);
+        crate::linked_seq_cache::set_direct_reduced_allowed(true);
+        {
+            let mut doc = (*s.active().unwrap().doc).clone();
+            assert!(crate::linked_seq_cache::can_use_direct_reduced_playback(&doc));
+            sync(&mut doc);
+            assert!(crate::linked_seq_cache::is_direct_reduced_stale(doc.id.0));
+
+            // Step to blank frame 1: store must not write stale frame 0 pixels into blank cel 1.
+            store(&mut doc);
+            doc.timeline.as_mut().unwrap().current = 1;
+            sync(&mut doc);
+            assert!(crate::linked_seq_cache::can_use_direct_reduced_playback(&doc));
+            assert_eq!(doc.layer(lid).unwrap().video.as_ref().unwrap().cel_at(1), Some(VideoData::EMPTY));
+
+            // Calling store while parked on blank frame 1 with stale frame 0 content must keep cel 1 blank.
+            store(&mut doc);
+            assert_eq!(doc.layer(lid).unwrap().video.as_ref().unwrap().cel_at(1), Some(VideoData::EMPTY));
+            s.active_mut().unwrap().doc = std::sync::Arc::new(doc);
+        }
+
+        // Stop playback on blank frame 1: resync calls store() first and must still leave cel 1 blank.
+        crate::linked_seq_cache::set_playback_active(false);
+        resync_linked_after_quality_change(&mut s);
+        {
+            let st = s.active().unwrap();
+            let v_after = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            assert_eq!(v_after.cel_at(1), Some(VideoData::EMPTY), "stopping playback must not overwrite blank cel");
+        }
+
+        // Re-enter direct reduced playback with stale frame 0 content and step onto detached CoW frame 2.
+        {
+            let mut doc = (*s.active().unwrap().doc).clone();
+            doc.timeline.as_mut().unwrap().current = 0;
+            if let LayerContent::Raster(shown) = &mut doc.layer_mut(lid).unwrap().content {
+                *shown = s0.clone();
+            }
+            crate::linked_seq_cache::note_layer_synced(doc.id.0, lid.0, &s0);
+            crate::linked_seq_cache::set_playback_active(true);
+            sync(&mut doc);
+            assert!(crate::linked_seq_cache::is_direct_reduced_stale(doc.id.0));
+
+            doc.timeline.as_mut().unwrap().current = 2;
+            // Even before sync(), store() must not overwrite detached CoW cel 2 with stale frame 0 pixels.
+            store(&mut doc);
+            let cow_surf = &doc.layer(lid).unwrap().video.as_ref().unwrap().cel(id2).unwrap().surface;
+            assert!(same_surface_tiles(cow_surf, &s2_cow), "detached CoW cel must not be overwritten by stale content");
+
+            // (b) Detached CoW cel at current frame disables direct reduced playback.
+            assert!(!crate::linked_seq_cache::can_use_direct_reduced_playback(&doc));
+            sync(&mut doc);
+            assert!(!crate::linked_seq_cache::is_direct_reduced_stale(doc.id.0));
+            let LayerContent::Raster(shown_f2) = &doc.layer(lid).unwrap().content else {
+                panic!("expected raster linked layer");
+            };
+            assert!(same_surface_tiles(shown_f2, &s2_cow), "sync on CoW frame must display painted CoW surface");
+
+            // (c) Setting direct_reduced_allowed(false) forces normal sync during 1/2 playback.
+            doc.timeline.as_mut().unwrap().current = 3;
+            if let LayerContent::Raster(shown) = &mut doc.layer_mut(lid).unwrap().content {
+                *shown = s0.clone();
+            }
+            crate::linked_seq_cache::set_direct_reduced_allowed(false);
+            sync(&mut doc);
+            let LayerContent::Raster(shown_f3) = &doc.layer(lid).unwrap().content else {
+                panic!("expected raster linked layer");
+            };
+            assert!(same_surface_tiles(shown_f3, &s3), "disabling direct reduced gate must sync layer.content");
+        }
     }
 }

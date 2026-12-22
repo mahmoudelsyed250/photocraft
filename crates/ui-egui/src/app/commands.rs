@@ -385,6 +385,28 @@ impl PhotocraftApp {
         crate::perspective_crop_ui::cancel_stale(self);
         // A pen path under construction belongs to the document it was started on too.
         vector_ui::cancel_stale(self);
+        let docs_unchanged = same_document
+            && self.ui.views.len() == self.view_docs.len()
+            && self.session.documents().len() == self.view_docs.len()
+            && self.session.documents().iter().zip(&self.view_docs).all(|(d, id)| d.doc.id == *id);
+        if !docs_unchanged {
+            self.reconcile_open_documents();
+        }
+        if !(self.ui.timeline.playing || crate::canvas::camera_overlay::is_camera_scrubbing(self)) {
+            self.prune_thumbs();
+        }
+        self.sync_mask_targets();
+        // With no document left, no canvas paints the Levels clipping display to drop its cache.
+        if self.session.documents().is_empty() {
+            self.levels_clipping = None;
+        }
+        // Commands may close and reopen a preserved-ID document before the next repaint.
+        if !docs_unchanged || (self.gpu.is_none() && !self.streams.is_empty()) {
+            canvas::retain_gpu_documents(self);
+        }
+    }
+
+    fn reconcile_open_documents(&mut self) {
         let ids: Vec<DocId> = self.session.documents().iter().map(|d| d.doc.id).collect();
         // Where the document of view `i` is now. Views not tracked yet keep their index.
         let now = |i: usize| match self.view_docs.get(i) {
@@ -413,19 +435,11 @@ impl PhotocraftApp {
         // Closing a document cancels its page work; its GPU pages go with `retain_gpu_documents`.
         self.streams.retain(|doc, _| ids.contains(doc));
         self.view_docs = ids;
-        self.prune_thumbs();
-        self.sync_mask_targets();
         // Channel-view textures outlive a hidden view (cheap re-show), not their document.
         if !self.channel_views.is_empty() {
             let docs = self.session.documents();
             self.channel_views.retain(|id, _| docs.iter().any(|d| d.doc.id.0 == *id));
         }
-        // With no document left, no canvas paints the Levels clipping display to drop its cache.
-        if self.session.documents().is_empty() {
-            self.levels_clipping = None;
-        }
-        // Commands may close and reopen a preserved-ID document before the next repaint.
-        canvas::retain_gpu_documents(self);
     }
 }
 

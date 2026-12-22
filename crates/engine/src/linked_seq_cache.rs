@@ -5,7 +5,7 @@
 //! lock-free `AtomicU8`, and decodes/warps into true canvas coordinates so every brush, effect,
 //! and compositor path works transparently.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -66,6 +66,7 @@ impl PreviewQuality {
 
 static PREVIEW_DIVISOR: AtomicU8 = AtomicU8::new(1);
 static PLAYBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIRECT_REDUCED_ALLOWED: AtomicBool = AtomicBool::new(true);
 static SUPPRESS_ASYNC_DECODE: AtomicBool = AtomicBool::new(false);
 
 const MAX_LOOKAHEAD_PLAYING: usize = 24;
@@ -117,6 +118,33 @@ pub fn set_playback_active(active: bool) {
 /// Returns `true` when timeline playback is currently active.
 pub fn is_playback_active() -> bool {
     PLAYBACK_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Updates whether the active display path supports direct reduced GPU playback.
+pub fn set_direct_reduced_allowed(allowed: bool) {
+    DIRECT_REDUCED_ALLOWED.store(allowed, Ordering::Release);
+}
+
+/// Returns `true` when direct reduced GPU playback is allowed by the active display path.
+pub fn is_direct_reduced_allowed() -> bool {
+    DIRECT_REDUCED_ALLOWED.load(Ordering::Acquire)
+}
+
+fn direct_reduced_stale_docs() -> &'static Mutex<HashSet<u64>> {
+    static STALE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    STALE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn mark_direct_reduced_stale(doc_id: u64) {
+    direct_reduced_stale_docs().lock().unwrap_or_else(PoisonError::into_inner).insert(doc_id);
+}
+
+pub(crate) fn clear_direct_reduced_stale(doc_id: u64) {
+    direct_reduced_stale_docs().lock().unwrap_or_else(PoisonError::into_inner).remove(&doc_id);
+}
+
+pub(crate) fn is_direct_reduced_stale(doc_id: u64) -> bool {
+    direct_reduced_stale_docs().lock().unwrap_or_else(PoisonError::into_inner).contains(&doc_id)
 }
 
 /// Clamps any divisor to a supported preview divisor (`1`, `2`, or `4`).
@@ -1343,6 +1371,7 @@ pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
     {
         return false;
     }
+    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
     let mut saw_linked = false;
     for l in &doc.layers {
         if !l.visible {
@@ -1363,6 +1392,10 @@ pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
         if let Some(v) = &l.video {
             let Some(seq) = &v.linked else { return false };
             if v.is_empty() || is_pure_translation(seq.transform).is_none() || (!v.show_altered && v.original_frames.is_some()) {
+                return false;
+            }
+            let at = cur.min(v.len().saturating_sub(1));
+            if v.cel_at(at).is_some_and(|cid| !cid.is_empty() && v.cel(cid).is_some_and(|c| c.linked_index.is_none())) {
                 return false;
             }
             saw_linked = true;

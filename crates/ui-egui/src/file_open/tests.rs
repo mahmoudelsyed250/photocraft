@@ -2257,7 +2257,7 @@ fn batch_canvas_place_auto_commits_smart_objects_without_free_transform() {
     let layers_before = layer_count(&app);
 
     let pending = PendingCanvasDrop {
-        doc: doc_id,
+        doc: Some(doc_id),
         image_paths: paths,
         drop_frame_layer: None,
         target_frame: 0,
@@ -2283,6 +2283,43 @@ fn batch_canvas_place_auto_commits_smart_objects_without_free_transform() {
             other => panic!("expected embedded Smart Object layer, got {other:?}"),
         }
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn home_screen_large_multi_image_drop_opens_prompt_without_opening_tabs() {
+    let dir = scratch("home-screen-large-drop");
+    let bytes = png_bytes(16, 12);
+    let mut handles = Vec::with_capacity(65);
+    for i in 1..=65 {
+        let p = dir.join(format!("shot_{i:04}.png"));
+        std::fs::write(&p, &bytes).unwrap();
+        handles.push(dropped(p, Err("unused".into())));
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    assert!(app.session.active().is_none());
+
+    app.open_dropped(&ctx, handles, Some(egui::pos2(10.0, 10.0)));
+    assert_eq!(app.session.documents().len(), 0, "dropping >64 images on Home Screen must not open tabs");
+    let pending = app.pending_canvas_drop.take().expect("dropping >64 images on Home Screen must open prompt");
+    assert_eq!(pending.doc, None);
+    assert_eq!(pending.image_paths.len(), 65);
+
+    // PlaceLayers with no document must be a safe no-op.
+    apply_multi_drop_action(&mut app, &ctx, pending.clone(), MultiDropAction::PlaceLayers);
+    assert!(app.session.documents().is_empty());
+    assert!(app.drop_places.is_empty());
+
+    // ImportSequence creates a new document sized from the first image and imports linked.
+    apply_multi_drop_action(&mut app, &ctx, pending, MultiDropAction::ImportSequence);
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.ui.chrome.home, None);
+    let st = app.session.active().expect("new document must be active");
+    assert_eq!(st.doc.size, Size::new(16, 12));
+    assert!(photocraft_engine::video_cmds::doc_has_linked_video(&st.doc));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

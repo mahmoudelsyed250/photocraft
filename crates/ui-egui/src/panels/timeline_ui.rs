@@ -4121,6 +4121,42 @@ fn interact_strip_zoomed_out(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn apply_strip_row_hover(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    doc_opt: Option<&Document>,
+    strip_rect: Rect,
+    p: f32,
+    len: usize,
+    cur: usize,
+    v: Option<&VideoData>,
+) -> egui::Response {
+    if !resp.hovered() {
+        return resp;
+    }
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let hat = hover_pos.map_or(cur, |pos| (((pos.x - strip_rect.left()) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize);
+    let h_cid = v.and_then(|video| video.cel_at(hat)).unwrap_or(CelId::EMPTY);
+    let h_is_tail = !h_cid.is_empty() && v.is_some_and(|video| hat + 1 >= video.len() || video.cel_at(hat + 1) != Some(h_cid));
+    let h_cell = Rect::from_min_size(pos2(strip_rect.left() + hat as f32 * p, strip_rect.top()), vec2(p, CELL_H));
+    let h_grip = Rect::from_min_max(pos2((h_cell.right() - 6.0).max(h_cell.left()), h_cell.top() + SUBHEADER_H), h_cell.max);
+    if h_is_tail && p >= 14.0 && hover_pos.is_some_and(|pos| h_grip.contains(pos)) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let frame_label = crate::i18n::fmt(tl!("Frame {n}"), &[("n", &(hat + 1).to_string())]);
+    let mut tip = match v.and_then(|video| (!h_cid.is_empty()).then(|| video.cel(h_cid)).flatten()) {
+        Some(cel) => format!("{frame_label} ({})", kind_name(cel.kind)),
+        None => frame_label,
+    };
+    if let Some(doc) = doc_opt
+        && let Some(summary) = crate::panels::timeline_stack::stack_tooltip_summary(doc, hat)
+    {
+        tip = format!("{tip} | {summary}");
+    }
+    resp.on_hover_text(tip)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn interact_strip_cells(
     app: &PhotocraftApp,
     ui: &mut egui::Ui,
@@ -4146,106 +4182,98 @@ fn interact_strip_cells(
     motion_ui: &mut crate::panels::timeline_motion_row::MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
-    let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
-    let sel_contiguous = is_contiguous(row_sel);
-    let range_from = row_sel.first().copied();
-    let range_to = row_sel.last().copied();
-    let sel_len = row_sel.len();
+    let vis_x0 = strip_rect.left() + first_vis as f32 * p;
+    let vis_x1 = (strip_rect.left() + (last_vis + 1) as f32 * p).max(vis_x0 + 1.0);
+    let vis_row_rect = Rect::from_min_max(pos2(vis_x0, strip_rect.top()), pos2(vis_x1, strip_rect.bottom()));
+    let resp = ui.interact(vis_row_rect, ui.make_persistent_id("tl-strip-cells-row"), Sense::click_and_drag());
+    let resp = apply_strip_row_hover(ui, resp, doc_opt, strip_rect, p, len, cur, v);
+
+    let frame_at_x = |x: f32| (((x - strip_rect.left()) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize;
+    let ptr = ui
+        .input(|i| i.pointer.press_origin())
+        .or_else(|| resp.interact_pointer_pos())
+        .or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())));
+    let at = ptr.map_or(cur, |pos| frame_at_x(pos.x));
+    let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
+    let cid = v.and_then(|video| video.cel_at(at)).unwrap_or(CelId::EMPTY);
+    let is_block_tail = !cid.is_empty() && v.is_some_and(|video| at + 1 >= video.len() || video.cel_at(at + 1) != Some(cid));
+    let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + SUBHEADER_H), cell_rect.max);
     let link_tracks = app.ui.timeline.link_tracks;
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::fmt(tl!("Frame {n}"), &[("n", &(at + 1).to_string())])));
 
-    for at in first_vis..=last_vis {
-        let cell_rect = Rect::from_min_size(pos2(strip_rect.left() + at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
-        let resp = ui.interact(cell_rect, ui.make_persistent_id(("tl-strip-cell", at)), Sense::click_and_drag());
-        let cid = v.and_then(|video| video.cel_at(at)).unwrap_or(CelId::EMPTY);
-        let frame_label = crate::i18n::fmt(tl!("Frame {n}"), &[("n", &(at + 1).to_string())]);
-        let mut tip = match v.and_then(|video| (!cid.is_empty()).then(|| video.cel(cid)).flatten()) {
-            Some(cel) => format!("{frame_label} ({})", kind_name(cel.kind)),
-            None => frame_label.clone(),
-        };
-        if let Some(doc) = doc_opt
-            && let Some(summary) = crate::panels::timeline_stack::stack_tooltip_summary(doc, at)
-        {
-            tip = format!("{tip} | {summary}");
-        }
-        let resp = resp.on_hover_text(tip);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, frame_label.as_str()));
+    let dnd_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+    let dnd_at = dnd_pos.map_or(at, |pos| frame_at_x(pos.x));
+    let dnd_cell = Rect::from_min_size(pos2(strip_rect.left() + dnd_at as f32 * p, strip_rect.top()), vec2(p, CELL_H));
+    handle_pose_bank_cell_drop(ui, t, dnd_cell, &resp, dnd_at, out);
 
-        let is_block_tail = !cid.is_empty() && v.is_some_and(|video| at + 1 >= video.len() || video.cel_at(at + 1) != Some(cid));
-        let grip_rect = Rect::from_min_max(pos2((cell_rect.right() - 6.0).max(cell_rect.left()), cell_rect.top() + SUBHEADER_H), cell_rect.max);
-        if is_block_tail && p >= 14.0 && resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| grip_rect.contains(pos))) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-
-        handle_pose_bank_cell_drop(ui, t, cell_rect, &resp, at, out);
-
-        if resp.drag_started() {
-            start_cell_drag(
-                ui,
-                cell_rect,
-                grip_rect,
-                p,
-                layer_id,
-                at,
-                cur,
-                cid,
-                v,
-                is_block_tail,
-                true,
-                selection,
-                selection_anchor,
-                drag_base,
-                strip_drag,
-            );
-        }
-        if resp.dragged() {
-            if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
-                out.stop = true;
-            }
-            update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub);
-        }
-        finish_or_click_cell(
+    if resp.drag_started() {
+        start_cell_drag(
             ui,
-            &resp,
-            strip_rect,
+            cell_rect,
+            grip_rect,
             p,
-            len,
             layer_id,
             at,
             cur,
+            cid,
+            v,
+            is_block_tail,
+            true,
             selection,
             selection_anchor,
             drag_base,
             strip_drag,
-            context_frame,
-            true,
+        );
+    }
+    if resp.dragged() {
+        if matches!(*strip_drag, Some(StripDrag::Scrub)) && app.ui.timeline.playing {
+            out.stop = true;
+        }
+        update_cell_drag(ui, cell_rect, strip_rect, p, len, layer_id, selection, drag_base.as_ref(), strip_drag, scrub);
+    }
+    finish_or_click_cell(
+        ui,
+        &resp,
+        strip_rect,
+        p,
+        len,
+        layer_id,
+        at,
+        cur,
+        selection,
+        selection_anchor,
+        drag_base,
+        strip_drag,
+        context_frame,
+        true,
+        link_tracks,
+        scrub,
+        motion_ui,
+        out,
+    );
+
+    if v.is_some() {
+        let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
+        let ctx_at = context_frame.unwrap_or(at);
+        let has_anim_fx = doc_opt
+            .and_then(|doc| doc.layer(layer_id))
+            .is_some_and(|l| l.anim_fx.is_some());
+        show_cell_context_menu(
+            &resp,
+            len,
+            ctx_at,
+            work_cropped,
+            selection,
+            Some(layer_id),
+            &sel_sorted,
+            has_clip,
+            is_contiguous(row_sel) && row_sel.len() >= 2,
+            row_sel.first().copied().unwrap_or(ctx_at),
+            row_sel.last().copied().unwrap_or(ctx_at),
             link_tracks,
-            scrub,
-            motion_ui,
+            has_anim_fx,
             out,
         );
-
-        if v.is_some() {
-            let ctx_at = context_frame.unwrap_or(at);
-            let has_anim_fx = doc_opt
-                .and_then(|doc| doc.layer(layer_id))
-                .is_some_and(|l| l.anim_fx.is_some());
-            show_cell_context_menu(
-                &resp,
-                len,
-                ctx_at,
-                work_cropped,
-                selection,
-                Some(layer_id),
-                &sel_sorted,
-                has_clip,
-                sel_contiguous && sel_len >= 2,
-                range_from.unwrap_or(ctx_at),
-                range_to.unwrap_or(ctx_at),
-                link_tracks,
-                has_anim_fx,
-                out,
-            );
-        }
     }
 }
 
@@ -8190,8 +8218,18 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     app.ui.timeline.was_playing = app.ui.timeline.playing;
 
+    let direct_reduced_ok = app.gpu.is_some()
+        && crate::gpu_canvas::gpu_view_ok(app.ui.view.flip_horizontal, 0.0, app.ui.view.display_aspect())
+        && app.session.active().is_some_and(|st| {
+            let (disp, _) = crate::canvas::canvas_display(app, &st.doc, None);
+            disp.as_deref().is_none_or(|d| d.is_identity())
+        });
+    let was_allowed = photocraft_engine::linked_seq_cache::is_direct_reduced_allowed();
+    photocraft_engine::linked_seq_cache::set_direct_reduced_allowed(direct_reduced_ok);
     photocraft_engine::linked_seq_cache::set_playback_active(app.ui.timeline.playing);
-    if stopped_now && photocraft_engine::linked_seq_cache::preview_divisor() > 1 {
+    if (stopped_now || (app.ui.timeline.playing && was_allowed && !direct_reduced_ok))
+        && photocraft_engine::linked_seq_cache::preview_divisor() > 1
+    {
         photocraft_engine::video_cmds::resync_linked_after_quality_change(&mut app.session);
         ctx.request_repaint();
     }

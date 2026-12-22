@@ -156,7 +156,7 @@ pub(crate) const MAX_BATCH_CANVAS_LAYERS: usize = 64;
 /// Deferred choice modal when `>= 10` flat images are dropped on Canvas (or `> 64` outside Timeline).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingCanvasDrop {
-    pub doc: DocId,
+    pub doc: Option<DocId>,
     pub image_paths: Vec<String>,
     pub drop_frame_layer: Option<photocraft_doc::LayerId>,
     pub target_frame: usize,
@@ -762,18 +762,15 @@ impl PhotocraftApp {
         target: DropTarget,
         drop_frame_layer: Option<photocraft_doc::LayerId>,
     ) -> bool {
-        let Some((doc, target_frame)) = self
+        let active_info = self
             .session
             .active()
-            .map(|st| (st.doc.id, st.doc.timeline.as_ref().map_or(0, |t| t.current)))
-        else {
-            return false;
-        };
+            .map(|st| (st.doc.id, st.doc.timeline.as_ref().map_or(0, |t| t.current)));
         let flat_image_count = files
             .iter()
             .filter(|f| f.path().is_absolute() && is_flat_image_path(f.path()))
             .count();
-        let should_prompt = (target == DropTarget::Canvas && flat_image_count >= CANVAS_MULTI_DROP_PROMPT_THRESHOLD)
+        let should_prompt = (target == DropTarget::Canvas && active_info.is_some() && flat_image_count >= CANVAS_MULTI_DROP_PROMPT_THRESHOLD)
             || (target != DropTarget::Canvas && flat_image_count > MAX_BATCH_CANVAS_LAYERS);
         if !should_prompt {
             return false;
@@ -789,10 +786,10 @@ impl PhotocraftApp {
         }
         if !image_paths.is_empty() {
             self.pending_canvas_drop = Some(PendingCanvasDrop {
-                doc,
+                doc: active_info.map(|(id, _)| id),
                 image_paths,
                 drop_frame_layer,
-                target_frame,
+                target_frame: active_info.map_or(0, |(_, f)| f),
                 from_canvas: target == DropTarget::Canvas,
             });
         }
@@ -1288,12 +1285,13 @@ pub(crate) fn show_multi_drop_prompt(app: &mut PhotocraftApp, ctx: &egui::Contex
     let Some(pending) = app.pending_canvas_drop.as_ref() else {
         return;
     };
-    if app.session.active().is_none_or(|st| st.doc.id != pending.doc) {
+    if pending.doc.is_some_and(|want| app.session.active().is_none_or(|st| st.doc.id != want)) {
         app.pending_canvas_drop = None;
         return;
     }
     let count = pending.image_paths.len();
-    let can_place_layers = count <= MAX_BATCH_CANVAS_LAYERS;
+    let no_doc = pending.doc.is_none();
+    let can_place_layers = pending.doc.is_some() && count <= MAX_BATCH_CANVAS_LAYERS;
     let from_canvas = pending.from_canvas;
     let t = crate::theme::Tokens::get(ctx);
     let mut chosen: Option<MultiDropAction> = None;
@@ -1301,7 +1299,7 @@ pub(crate) fn show_multi_drop_prompt(app: &mut PhotocraftApp, ctx: &egui::Contex
     let modal = egui::Modal::new(egui::Id::unique("canvas-multi-drop-prompt"))
         .backdrop_color(egui::Color32::from_black_alpha(36))
         .show(ctx, |ui| {
-            draw_multi_drop_modal_body(ui, &t, count, can_place_layers, from_canvas, &mut chosen);
+            draw_multi_drop_modal_body(ui, &t, count, no_doc, can_place_layers, from_canvas, &mut chosen);
         });
     if modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         chosen = Some(MultiDropAction::Cancel);
@@ -1318,6 +1316,7 @@ fn draw_multi_drop_modal_body(
     ui: &mut egui::Ui,
     t: &crate::theme::Tokens,
     count: usize,
+    no_doc: bool,
     can_place_layers: bool,
     from_canvas: bool,
     chosen: &mut Option<MultiDropAction>,
@@ -1334,14 +1333,20 @@ fn draw_multi_drop_modal_body(
     ui.add_space(6.0);
     crate::widgets::hairline(ui);
     ui.add_space(8.0);
-    ui.label(RichText::new(tl!("Choose how to bring these images into the active document:")).color(t.text_dim));
+    let subtitle = if no_doc {
+        tl!("A new document sized from the first image will be created for the Linked Sequence:")
+    } else {
+        tl!("Choose how to bring these images into the active document:")
+    };
+    ui.label(RichText::new(subtitle).color(t.text_dim));
     if !can_place_layers {
         ui.add_space(6.0);
-        ui.label(
-            RichText::new(tl!("Limit 64 images for individual canvas layers; use Timeline Sequence (Linked)."))
-                .size(11.5)
-                .color(t.warning),
-        );
+        let warn = if no_doc {
+            tl!("Open a document first to place individual layers; otherwise import as a Linked Sequence.")
+        } else {
+            tl!("Limit 64 images for individual canvas layers; use Timeline Sequence (Linked).")
+        };
+        ui.label(RichText::new(warn).size(11.5).color(t.warning));
     }
     ui.add_space(12.0);
     ui.vertical(|ui| {
@@ -1364,6 +1369,25 @@ fn draw_multi_drop_modal_body(
     });
 }
 
+fn probe_first_image_size(paths: &[String]) -> (u32, u32) {
+    const FALLBACK: (u32, u32) = (1920, 1080);
+    const MAX_HEADER_BYTES: u64 = 256 * 1024;
+    let Some(first) = paths.first() else {
+        return FALLBACK;
+    };
+    let Ok(file) = std::fs::File::open(first) else {
+        return FALLBACK;
+    };
+    let mut buf = Vec::new();
+    if std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_HEADER_BYTES), &mut buf).is_err() {
+        return FALLBACK;
+    }
+    match photocraft_codecs::probe_size(&buf) {
+        Ok((w, h)) if w > 0 && h > 0 => (w, h),
+        _ => FALLBACK,
+    }
+}
+
 /// Executes the chosen action from the multi-image drop modal.
 pub(crate) fn apply_multi_drop_action(
     app: &mut PhotocraftApp,
@@ -1371,7 +1395,7 @@ pub(crate) fn apply_multi_drop_action(
     pending: PendingCanvasDrop,
     action: MultiDropAction,
 ) {
-    if app.session.active().is_none_or(|st| st.doc.id != pending.doc) {
+    if pending.doc.is_some_and(|want| app.session.active().is_none_or(|st| st.doc.id != want)) {
         return;
     }
     match action {
@@ -1379,6 +1403,14 @@ pub(crate) fn apply_multi_drop_action(
         MultiDropAction::ImportSequence => {
             let mut paths = pending.image_paths;
             paths.sort_by(|a, b| natural_cmp(a, b));
+            if pending.doc.is_none() && app.session.active().is_none() {
+                let (w, h) = probe_first_image_size(&paths);
+                if let Err(e) = app.run("file.new", serde_json::json!({ "width": w, "height": h, "background": "transparent" })) {
+                    app.failed(e);
+                    return;
+                }
+                app.ui.chrome.home = None;
+            }
             let step_mode = if app.ui.timeline.import_use_step { "timelineStep" } else { "ones" };
             let res = app.run(
                 "animation.layer.importSequence",
@@ -1402,7 +1434,10 @@ pub(crate) fn apply_multi_drop_action(
             }
         }
         MultiDropAction::PlaceLayers => {
-            if pending.image_paths.len() > MAX_BATCH_CANVAS_LAYERS {
+            let Some(doc_id) = pending.doc else {
+                return;
+            };
+            if app.session.active().is_none_or(|st| st.doc.id != doc_id) || pending.image_paths.len() > MAX_BATCH_CANVAS_LAYERS {
                 return;
             }
             if app.ui.transform.is_some() {
@@ -1412,7 +1447,7 @@ pub(crate) fn apply_multi_drop_action(
             paths.sort_by(|a, b| natural_cmp(a, b));
             for path in paths {
                 app.queue_drop(
-                    pending.doc,
+                    doc_id,
                     DropPlace::At {
                         source: Box::new(DropPlace::Path(path)),
                         frame: pending.drop_frame_layer,

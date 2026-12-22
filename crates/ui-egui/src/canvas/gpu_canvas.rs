@@ -293,7 +293,7 @@ fn camera_gpu_budget_from_bytes(bytes: u64) -> u64 {
 }
 
 fn camera_frame_cache_budget_from_bytes(bytes: u64) -> u64 {
-    (bytes / 6).clamp(32 << 20, 128 << 20)
+    (bytes / 4).clamp(64 << 20, 512 << 20)
 }
 
 fn make_camera_preview_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -408,7 +408,7 @@ impl GpuCanvas {
         );
         let anim_gpu_formats = photocraft_gpu::AnimGpuRenderer::preferred_formats(&rs.adapter);
         let camera_gpu_formats = photocraft_gpu::CameraGpuRenderer::preferred_formats(&rs.adapter);
-        let frame_cache_budget = vram.map_or(64 << 20, camera_frame_cache_budget_from_bytes);
+        let frame_cache_budget = vram.map_or(128 << 20, camera_frame_cache_budget_from_bytes);
         Self {
             rs: rs.clone(),
             tile,
@@ -622,6 +622,23 @@ impl GpuCanvas {
                 .iter_mut()
                 .find(|s| s.key == slot_key && s.scene_fp == scene_fp && s.size == target_size)
             {
+                slot.last_used = now_tick;
+                return Some(slot.tex_id);
+            }
+            let target_ar = f64::from(target_size[0]) / f64::from(target_size[1]);
+            if let Some(slot) = pool.slots.iter_mut().find(|s| {
+                s.doc_id == doc_id
+                    && s.key.0 == slot_key.0
+                    && s.key.3 == value_check
+                    && s.scene_fp == scene_fp
+                    && s.size[0] >= target_size[0]
+                    && s.size[1] >= target_size[1]
+                    && s.size[1] > 0
+                    && {
+                        let slot_ar = f64::from(s.size[0]) / f64::from(s.size[1]);
+                        (slot_ar - target_ar).abs() <= 0.02 * target_ar.max(1e-3)
+                    }
+            }) {
                 slot.last_used = now_tick;
                 return Some(slot.tex_id);
             }
@@ -1973,10 +1990,10 @@ mod camera_frame_cache_tests {
 
     #[test]
     fn camera_frame_ring_cache_evicts_lru_recycles_same_size_and_retains_live_docs() {
-        // Budget clamping: [32 MiB, 128 MiB] at 1/6 of passed VRAM/budget bytes.
-        assert_eq!(camera_frame_cache_budget_from_bytes(60 << 20), 32 << 20);
-        assert_eq!(camera_frame_cache_budget_from_bytes(360 << 20), 60 << 20);
-        assert_eq!(camera_frame_cache_budget_from_bytes(2 << 30), 128 << 20);
+        // Budget clamping: [64 MiB, 512 MiB] at 1/4 of passed VRAM/budget bytes.
+        assert_eq!(camera_frame_cache_budget_from_bytes(160 << 20), 64 << 20);
+        assert_eq!(camera_frame_cache_budget_from_bytes(800 << 20), 200 << 20);
+        assert_eq!(camera_frame_cache_budget_from_bytes(4 << 30), 512 << 20);
 
         let mut ring: CameraFrameRing<u32> = CameraFrameRing::new(300);
         let sz = [10, 10];

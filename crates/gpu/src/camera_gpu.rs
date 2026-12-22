@@ -16,7 +16,7 @@ use photocraft_doc::camera::{
     MAX_POST_FX_GRAIN_SIZE, MAX_POST_FX_LETTERBOX_PCT, MIN_POST_FX_BLOOM_RADIUS_PX, MIN_POST_FX_GRAIN_SIZE,
 };
 use photocraft_doc::{
-    CameraDepthPose, CameraPose, CameraTrack, DocId, Document, Layer, LayerContent, LayerDepthProjection, MAX_GROUP_DEPTH, ParticleKind, clamp_depth_z,
+    CameraDepthPose, CameraPose, CameraTrack, DocId, Document, Group, Layer, LayerContent, LayerDepthProjection, MAX_GROUP_DEPTH, ParticleKind, clamp_depth_z,
 };
 use photocraft_geom::{Affine, Point, Rect, Size};
 
@@ -694,7 +694,7 @@ impl CameraGpuRenderer {
 
         let stripped;
         let scene_doc = if req.doc.has_camera_ignored_layers() {
-            stripped = clone_without_ignored_layers(req.doc);
+            stripped = clone_without_ignored_layers(req.doc, req.frame);
             &stripped
         } else {
             req.doc
@@ -774,7 +774,7 @@ impl CameraGpuRenderer {
             return (hit, [tex_w, tex_h], map);
         }
 
-        let hud_doc = clone_only_ignored_layers(req.doc);
+        let hud_doc = clone_only_ignored_layers(req.doc, req.frame);
         let buf = if oversized {
             photocraft_compose::render_reduced_at_frame(&hud_doc, tex_w, tex_h, req.frame)
         } else {
@@ -1905,14 +1905,114 @@ fn keep_only_ignored_layers(layers: &mut [Layer], ancestor_ignored: bool) -> boo
     any_visible
 }
 
-fn clone_without_ignored_layers(doc: &Document) -> Document {
-    let mut out = doc.clone();
+fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
+    let mut content = match &layer.content {
+        LayerContent::Group(g) if depth <= MAX_GROUP_DEPTH => LayerContent::Group(Group {
+            children: g.children.iter().map(|c| clone_layer_for_frame(c, frame, depth + 1)).collect(),
+            expanded: g.expanded,
+            artboard: g.artboard.clone(),
+            frame_stroke: g.frame_stroke.clone(),
+        }),
+        LayerContent::Group(g) => LayerContent::Group(Group {
+            children: Vec::new(),
+            expanded: g.expanded,
+            artboard: g.artboard.clone(),
+            frame_stroke: g.frame_stroke.clone(),
+        }),
+        other => other.clone(),
+    };
+    let mut visible = layer.visible;
+    let mut opacity = layer.opacity;
+    let mut blend = layer.blend;
+    let mut anim_fx = layer.anim_fx.clone();
+    if let Some(v) = &layer.video {
+        let at = frame.min(v.len().saturating_sub(1));
+        let shown = if !v.show_altered && v.original_frames.is_some() {
+            v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
+        } else {
+            v.cel_at(at)
+                .and_then(|cid| v.cel(cid))
+                .filter(|c| c.linked_index.is_none())
+                .map(|c| c.surface.clone())
+        };
+        if let Some(surf) = shown
+            && let LayerContent::Raster(s) = &mut content
+        {
+            *s = surf;
+        }
+        if let Some(o) = v.overrides.at(at) {
+            if let Some(vis) = o.visible {
+                visible = vis;
+            }
+            if let Some(op) = o.opacity.filter(|op| op.is_finite()) {
+                opacity = op.clamp(0.0, 1.0);
+            }
+            if let Some(b) = o.blend {
+                blend = b;
+            }
+            if let Some(fx_en) = o.fx_enabled
+                && let Some(fx) = anim_fx.as_deref_mut()
+            {
+                fx.enabled = fx_en;
+            }
+        }
+    }
+    Layer {
+        id: layer.id,
+        name: layer.name.clone(),
+        visible,
+        locks: layer.locks,
+        blend,
+        opacity,
+        fill_opacity: layer.fill_opacity,
+        clipped: layer.clipped,
+        mask: layer.mask.clone(),
+        vector_mask: layer.vector_mask.clone(),
+        effects: layer.effects.clone(),
+        label: layer.label,
+        content,
+        frame: layer.frame.clone(),
+        psd_blocks: layer.psd_blocks.clone(),
+        psd_id: layer.psd_id,
+        fill_cache: layer.fill_cache.clone(),
+        link_group: layer.link_group,
+        excluded_channels: layer.excluded_channels,
+        blend_if: layer.blend_if.clone(),
+        advanced: layer.advanced,
+        video: None,
+        ignore_camera: layer.ignore_camera,
+        z_depth: layer.z_depth,
+        maintain_size: layer.maintain_size,
+        anim_fx,
+        anim_motion: layer.anim_motion.clone(),
+        anim_puppet: layer.anim_puppet.clone(),
+        xmp: layer.xmp.clone(),
+    }
+}
+
+fn clone_shell_document_for_frame(doc: &Document, frame: usize) -> Document {
+    let mut out = Document::new(doc.name.as_str(), doc.size, doc.mode, doc.depth);
+    out.id = doc.id;
+    out.resolution_dpi = doc.resolution_dpi;
+    out.icc_profile = doc.icc_profile.clone();
+    out.global_light = doc.global_light;
+    out.patterns = doc.patterns.clone();
+    out.color_table = doc.color_table.clone();
+    out.duotone = doc.duotone.clone();
+    out.timeline = doc.timeline.clone();
+    out.cameras = doc.cameras.clone();
+    out.layers = doc.layers.iter().map(|l| clone_layer_for_frame(l, frame, 0)).collect();
+    out
+}
+
+fn clone_without_ignored_layers(doc: &Document, frame: usize) -> Document {
+    let mut out = clone_shell_document_for_frame(doc, frame);
     hide_ignored_layers(&mut out.layers);
     out
 }
 
-fn clone_only_ignored_layers(doc: &Document) -> Document {
-    let mut out = doc.clone();
+fn clone_only_ignored_layers(doc: &Document, frame: usize) -> Document {
+    let mut out = clone_shell_document_for_frame(doc, frame);
     keep_only_ignored_layers(&mut out.layers, false);
     out
 }

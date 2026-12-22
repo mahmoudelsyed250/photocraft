@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use photocraft_color::BlendMode;
 use photocraft_doc::{
-    CameraDepthPose, CameraPose, CameraTrack, Document, Layer, LayerContent, LayerDepthProjection, MAX_GROUP_DEPTH, clamp_depth_z,
+    CameraDepthPose, CameraPose, CameraTrack, Document, Group, Layer, LayerContent, LayerDepthProjection, MAX_GROUP_DEPTH, clamp_depth_z,
 };
 use photocraft_geom::{Affine, Point, Rect, Size};
 use photocraft_raster::Tile;
@@ -614,6 +614,91 @@ fn strip_transform_motion(layer: &mut Layer) {
     }
 }
 
+fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
+    let mut content = match &layer.content {
+        LayerContent::Group(g) if depth <= MAX_GROUP_DEPTH => LayerContent::Group(Group {
+            children: g.children.iter().map(|c| clone_layer_for_frame(c, frame, depth + 1)).collect(),
+            expanded: g.expanded,
+            artboard: g.artboard.clone(),
+            frame_stroke: g.frame_stroke.clone(),
+        }),
+        LayerContent::Group(g) => LayerContent::Group(Group {
+            children: Vec::new(),
+            expanded: g.expanded,
+            artboard: g.artboard.clone(),
+            frame_stroke: g.frame_stroke.clone(),
+        }),
+        other => other.clone(),
+    };
+    let mut visible = layer.visible;
+    let mut opacity = layer.opacity;
+    let mut blend = layer.blend;
+    let mut anim_fx = layer.anim_fx.clone();
+    if let Some(v) = &layer.video {
+        let at = frame.min(v.len().saturating_sub(1));
+        let shown = if !v.show_altered && v.original_frames.is_some() {
+            v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
+        } else {
+            v.cel_at(at)
+                .and_then(|cid| v.cel(cid))
+                .filter(|c| c.linked_index.is_none())
+                .map(|c| c.surface.clone())
+        };
+        if let Some(surf) = shown
+            && let LayerContent::Raster(s) = &mut content
+        {
+            *s = surf;
+        }
+        if let Some(o) = v.overrides.at(at) {
+            if let Some(vis) = o.visible {
+                visible = vis;
+            }
+            if let Some(op) = o.opacity.filter(|op| op.is_finite()) {
+                opacity = op.clamp(0.0, 1.0);
+            }
+            if let Some(b) = o.blend {
+                blend = b;
+            }
+            if let Some(fx_en) = o.fx_enabled
+                && let Some(fx) = anim_fx.as_deref_mut()
+            {
+                fx.enabled = fx_en;
+            }
+        }
+    }
+    Layer {
+        id: layer.id,
+        name: layer.name.clone(),
+        visible,
+        locks: layer.locks,
+        blend,
+        opacity,
+        fill_opacity: layer.fill_opacity,
+        clipped: layer.clipped,
+        mask: layer.mask.clone(),
+        vector_mask: layer.vector_mask.clone(),
+        effects: layer.effects.clone(),
+        label: layer.label,
+        content,
+        frame: layer.frame.clone(),
+        psd_blocks: layer.psd_blocks.clone(),
+        psd_id: layer.psd_id,
+        fill_cache: layer.fill_cache.clone(),
+        link_group: layer.link_group,
+        excluded_channels: layer.excluded_channels,
+        blend_if: layer.blend_if.clone(),
+        advanced: layer.advanced,
+        video: None,
+        ignore_camera: layer.ignore_camera,
+        z_depth: layer.z_depth,
+        maintain_size: layer.maintain_size,
+        anim_fx,
+        anim_motion: layer.anim_motion.clone(),
+        anim_puppet: layer.anim_puppet.clone(),
+        xmp: layer.xmp.clone(),
+    }
+}
+
 fn try_build_fast_path_plane(
     base: &Layer,
     z_depth: f32,
@@ -635,9 +720,9 @@ fn try_build_fast_path_plane(
     } else {
         transform_rect_bounds(rest_content_bounds, &unit_world_affine).intersect(&doc_bounds)
     };
-    let mut layer = base.clone();
+    let is_static = !layer_is_time_varying(base, 0);
+    let mut layer = clone_layer_for_frame(base, frame, 0);
     strip_transform_motion(&mut layer);
-    let is_static = !layer_is_time_varying(&layer, 0);
     let allow_merge = blend == BlendMode::Normal && !has_motion && motion_opacity >= 1.0 - 1e-4;
     Some(DepthPlane {
         z_depth,
@@ -669,8 +754,8 @@ fn build_depth_plane(
     let unit_world_affine = layer_local_affine(base, doc_bounds, frame).then(&ancestor_affine);
 
     if matches!(base.content, LayerContent::Adjustment(_)) {
-        let layers = slice.to_vec();
-        let is_static = layers.iter().all(|l| !layer_is_time_varying(l, 0));
+        let is_static = slice.iter().all(|l| !layer_is_time_varying(l, 0));
+        let layers = slice.iter().map(|l| clone_layer_for_frame(l, frame, 0)).collect();
         return Some(DepthPlane {
             z_depth,
             maintain_size: base.maintain_size,
@@ -700,7 +785,8 @@ fn build_depth_plane(
         }
     }
 
-    let mut unit_layers: Vec<Layer> = slice.to_vec();
+    let is_static = slice.iter().all(|l| !layer_is_time_varying(l, 0));
+    let mut unit_layers: Vec<Layer> = slice.iter().map(|l| clone_layer_for_frame(l, frame, 0)).collect();
     if ancestor_opacity < 1.0
         && let Some(first) = unit_layers.first_mut()
     {
@@ -720,7 +806,6 @@ fn build_depth_plane(
     if rest_content_bounds.is_empty() || content_bounds.is_empty() {
         return None;
     }
-    let is_static = unit_layers.iter().all(|l| !layer_is_time_varying(l, 0));
     let allow_merge = blend == BlendMode::Normal && !has_motion && ancestor_opacity >= 1.0 - 1e-4;
     Some(DepthPlane {
         z_depth,
@@ -913,9 +998,9 @@ fn strip_plane_ref_anim_fx(layer: &mut Layer, depth: usize) {
     }
 }
 
-fn clone_hidden_ref_with_ancestor_motion(doc: &Document, ref_id: photocraft_doc::LayerId) -> Option<Layer> {
+fn clone_hidden_ref_with_ancestor_motion(doc: &Document, ref_id: photocraft_doc::LayerId, frame: usize) -> Option<Layer> {
     let src = doc.layer(ref_id)?;
-    let mut wrapped = src.clone();
+    let mut wrapped = clone_layer_for_frame(src, frame, 0);
     wrapped.visible = false;
     wrapped.clipped = false;
     strip_plane_ref_anim_fx(&mut wrapped, 0);
@@ -942,7 +1027,14 @@ fn clone_hidden_ref_with_ancestor_motion(doc: &Document, ref_id: photocraft_doc:
     Some(wrapped)
 }
 
-fn build_plane_document(doc: &Document, track: &CameraTrack, plane: &DepthPlane, strip_ignored: bool) -> Document {
+fn build_plane_document_with_layers(
+    doc: &Document,
+    track: &CameraTrack,
+    layers: Vec<Layer>,
+    blend: BlendMode,
+    frame: usize,
+    strip_ignored: bool,
+) -> Document {
     let mut sub = Document::new("__multiplane_batch", doc.size, doc.mode, doc.depth);
     sub.id = doc.id;
     sub.resolution_dpi = doc.resolution_dpi;
@@ -953,8 +1045,8 @@ fn build_plane_document(doc: &Document, track: &CameraTrack, plane: &DepthPlane,
     sub.duotone = doc.duotone.clone();
     sub.timeline = doc.timeline.clone();
     sub.cameras = Some(photocraft_doc::CameraRig::from_single(track.clone()));
-    sub.layers = plane.layers.clone();
-    if plane.blend != BlendMode::Normal
+    sub.layers = layers;
+    if blend != BlendMode::Normal
         && let Some(first) = sub.layers.first_mut()
     {
         first.blend = BlendMode::Normal;
@@ -963,15 +1055,24 @@ fn build_plane_document(doc: &Document, track: &CameraTrack, plane: &DepthPlane,
         hide_ignored_layers(&mut sub.layers);
     }
     let mut ref_ids = Vec::new();
-    collect_plane_ref_layer_ids(&plane.layers, 0, &mut ref_ids);
+    collect_plane_ref_layer_ids(&sub.layers, 0, &mut ref_ids);
     for ref_id in ref_ids {
         if sub.layer(ref_id).is_none()
-            && let Some(hidden_ref) = clone_hidden_ref_with_ancestor_motion(doc, ref_id)
+            && let Some(hidden_ref) = clone_hidden_ref_with_ancestor_motion(doc, ref_id, frame)
         {
             sub.layers.push(hidden_ref);
         }
     }
     sub
+}
+
+fn build_plane_document(doc: &Document, track: &CameraTrack, plane: &DepthPlane, frame: usize, strip_ignored: bool) -> Document {
+    build_plane_document_with_layers(doc, track, plane.layers.clone(), plane.blend, frame, strip_ignored)
+}
+
+fn build_plane_document_owned(doc: &Document, track: &CameraTrack, plane: &mut DepthPlane, frame: usize, strip_ignored: bool) -> Document {
+    let layers = std::mem::take(&mut plane.layers);
+    build_plane_document_with_layers(doc, track, layers, plane.blend, frame, strip_ignored)
 }
 
 fn premultiply_buffer_in_place(buf: &mut Buffer) {
@@ -1134,7 +1235,7 @@ fn fetch_or_render_oversized_plane(
     }
 
     let generation = photocraft_raster::spill::read_error_generation();
-    let sub = build_plane_document(doc, track, plane, strip_ignored);
+    let sub = build_plane_document(doc, track, plane, frame, strip_ignored);
     let mut src = crate::render_reduced_at_frame(&sub, reduced_w, reduced_h, frame);
     premultiply_buffer_in_place(&mut src);
     let map = reduced_source_mapping(doc.size, &src);
@@ -1207,7 +1308,7 @@ fn fetch_or_render_plane(
     }
 
     let generation = photocraft_raster::spill::read_error_generation();
-    let sub = build_plane_document(doc, track, plane, strip_ignored);
+    let sub = build_plane_document(doc, track, plane, frame, strip_ignored);
     let mut rendered = crate::render_at_frame(&sub, bounds, frame);
     premultiply_buffer_in_place(&mut rendered);
     let spill_ok = !skip_cache && photocraft_raster::spill::check_since(generation).is_ok();
@@ -1892,12 +1993,12 @@ pub fn build_gpu_multiplane_plan(
     let strip_ignored = doc.has_camera_ignored_layers();
     let mut has_adjustment_plane = false;
     let mut planes = Vec::with_capacity(raw_planes.len());
-    for plane in raw_planes {
+    for mut plane in raw_planes {
         if plane.is_adjustment {
             has_adjustment_plane = true;
         }
         let has_anim_fx_or_puppet = plane_has_anim_fx(&plane.layers, 0) || plane_has_anim_puppet(&plane.layers, 0);
-        let sub_doc = build_plane_document(doc, track, &plane, strip_ignored);
+        let sub_doc = build_plane_document_owned(doc, track, &mut plane, frame, strip_ignored);
         planes.push(GpuDepthPlane {
             z_depth: plane.z_depth,
             maintain_size: plane.maintain_size,
@@ -3025,5 +3126,54 @@ mod tests {
         let side = out.get(40, 34)[3];
         assert!(side > behind + 0.05, "translated plane must align with world-space occluder: side={side}, center={behind}");
         purge_multiplane_cache();
+    }
+
+    #[test]
+    fn build_gpu_multiplane_plan_strips_video_vectors_and_preserves_static_flag() {
+        use photocraft_doc::{Cel, FrameOverride, VideoData};
+
+        let size = Size::new(32, 32);
+        let fmt = PixelFormat::RGBA8;
+        let mut doc = Document::new("mp-strip-video", size, ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline { fps: 24.0, duration: 2, current: 0, work_start: 0, work_end: 2, ..Default::default() });
+
+        let mut s0 = Surface::new(fmt);
+        s0.fill_rect(Rect::new(0, 0, 16, 16), &[1.0, 0.0, 0.0, 1.0]);
+        let mut s1 = Surface::new(fmt);
+        s1.fill_rect(Rect::new(0, 0, 16, 16), &[0.0, 1.0, 0.0, 1.0]);
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(fmt)], vec![VideoData::EMPTY; 2], 24.0);
+        let mut c0 = Cel::blank(fmt);
+        c0.surface = s0.clone();
+        let id0 = v.push_cel(c0);
+        let mut c1 = Cel::blank(fmt);
+        c1.surface = s1;
+        let id1 = v.push_cel(c1);
+        v.exposure[0] = id0;
+        v.exposure[1] = id1;
+        v.overrides.set(1, FrameOverride { opacity: Some(0.5), ..Default::default() });
+
+        let mut layer = Layer::new("Anim", LayerContent::Raster(s0));
+        layer.z_depth = 100.0;
+        layer.video = Some(v);
+        let lid = layer.id;
+        doc.layers = vec![layer];
+
+        let cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let plan = build_gpu_multiplane_plan(&doc, &cam, 1, 24.0, size);
+        let plane = plan.planes.iter().find(|p| p.sub_doc.layer(lid).is_some()).expect("video layer plane");
+        assert!(!plane.is_static, "video plane must remain marked non-static after stripping VideoData");
+        let sub_layer = plane.sub_doc.layer(lid).unwrap();
+        assert!(sub_layer.video.is_none(), "plane.sub_doc must strip VideoData vectors");
+        assert!((sub_layer.opacity - 0.5).abs() < 1e-4, "frame override opacity must be applied");
+        let LayerContent::Raster(surf) = &sub_layer.content else {
+            panic!("expected raster content on resolved plane layer");
+        };
+        let px = surf.pixel(4, 4);
+        assert!(px[1] > 0.9 && px[0] < 0.1, "plane content must hold frame 1's green surface, got {px:?}");
     }
 }
