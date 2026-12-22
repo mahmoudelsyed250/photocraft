@@ -112,6 +112,7 @@ impl PhotocraftApp {
             frame_tool_ctx: None,
             frame_preview: None,
             drop_places: Default::default(),
+            pending_canvas_drop: None,
             view_docs: Vec::new(),
             path_document: None,
             fps: 0.0,

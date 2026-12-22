@@ -275,7 +275,7 @@ impl ReducedLinkedFrame {
 
 enum CachedFrameData {
     FullSurface(Surface),
-    Reduced(ReducedLinkedFrame),
+    Reduced { frame: ReducedLinkedFrame, expanded: Option<Surface> },
 }
 
 struct CacheEntry {
@@ -309,10 +309,17 @@ impl LruInner {
     }
 
     fn evict_to_budget(&mut self) {
+        self.evict_to_budget_keeping(None);
+    }
+
+    fn evict_to_budget_keeping(&mut self, keep: Option<&LinkedFrameKey>) {
         while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
             let Some((&oldest_tick, &oldest_key)) = self.order.first_key_value() else {
                 break;
             };
+            if keep.is_some_and(|k| *k == oldest_key) {
+                break;
+            }
             self.order.remove(&oldest_tick);
             if let Some(removed) = self.entries.remove(&oldest_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
@@ -347,22 +354,38 @@ impl LinkedFrameCache {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.entries.get(key).is_some_and(|e| match &e.data {
             CachedFrameData::FullSurface(s) => same_surface_tiles(s, shown),
-            CachedFrameData::Reduced(_) => false,
+            CachedFrameData::Reduced { expanded, .. } => expanded.as_ref().is_some_and(|s| same_surface_tiles(s, shown)),
         })
     }
 
     pub fn get(&self, key: &LinkedFrameKey) -> Option<Surface> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let new_tick = inner.next_tick();
-        let entry = inner.entries.get_mut(key)?;
-        let old_tick = entry.last_used;
-        entry.last_used = new_tick;
-        let out = match &entry.data {
-            CachedFrameData::FullSurface(s) => s.clone(),
-            CachedFrameData::Reduced(r) => r.expand_to_surface(),
+        let (out, old_tick, bytes_delta) = {
+            let entry = inner.entries.get_mut(key)?;
+            let old_tick = entry.last_used;
+            entry.last_used = new_tick;
+            match &mut entry.data {
+                CachedFrameData::FullSurface(s) => (s.clone(), old_tick, 0usize),
+                CachedFrameData::Reduced { frame, expanded } => {
+                    if let Some(surf) = expanded.as_ref() {
+                        (surf.clone(), old_tick, 0usize)
+                    } else {
+                        let surf = frame.expand_to_surface();
+                        let added = Self::surface_bytes(&surf);
+                        entry.bytes = entry.bytes.saturating_add(added);
+                        *expanded = Some(surf.clone());
+                        (surf, old_tick, added)
+                    }
+                }
+            }
         };
         inner.order.remove(&old_tick);
         inner.order.insert(new_tick, *key);
+        if bytes_delta > 0 {
+            inner.total_bytes = inner.total_bytes.saturating_add(bytes_delta);
+            inner.evict_to_budget_keeping(Some(key));
+        }
         Some(out)
     }
 
@@ -370,12 +393,12 @@ impl LinkedFrameCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let new_tick = inner.next_tick();
         let entry = inner.entries.get_mut(key)?;
-        let CachedFrameData::Reduced(ref r) = entry.data else {
+        let CachedFrameData::Reduced { frame, .. } = &entry.data else {
             return None;
         };
         let old_tick = entry.last_used;
         entry.last_used = new_tick;
-        let out = r.clone();
+        let out = frame.clone();
         inner.order.remove(&old_tick);
         inner.order.insert(new_tick, *key);
         Some(out)
@@ -388,7 +411,7 @@ impl LinkedFrameCache {
 
     pub fn insert_reduced(&self, key: LinkedFrameKey, frame: ReducedLinkedFrame) {
         let bytes = frame.rgba8.len().max(256);
-        self.insert_data(key, CachedFrameData::Reduced(frame), bytes);
+        self.insert_data(key, CachedFrameData::Reduced { frame, expanded: None }, bytes);
     }
 
     fn insert_data(&self, key: LinkedFrameKey, data: CachedFrameData, bytes: usize) {
@@ -490,6 +513,11 @@ pub fn lookup_cached_reduced(
 /// Inserts a decoded surface into the global bounded LRU cache.
 pub fn insert_cached(key: LinkedFrameKey, surface: Surface) {
     global_cache().insert(key, surface);
+}
+
+#[cfg(test)]
+pub(crate) fn insert_cached_reduced(key: LinkedFrameKey, frame: ReducedLinkedFrame) {
+    global_cache().insert_reduced(key, frame);
 }
 
 /// Clears all entries from the global linked-frame cache.
@@ -2589,5 +2617,54 @@ mod tests {
 
         clear_cache();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reduced_cache_entry_expands_once_and_matches_contains_matching() {
+        let seq = LinkedSequence {
+            base_dir: format!("__test_reduced_expand_once_{}", std::process::id()),
+            files: vec!["f0.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        };
+        let doc_sz = Size::new(8, 8);
+        let key = LinkedFrameKey::from_seq(&seq, 0, doc_sz, PixelFormat::RGBA8, 2);
+        let reduced = ReducedLinkedFrame {
+            width: 4,
+            height: 4,
+            ox: 0,
+            oy: 0,
+            full_w: 8,
+            full_h: 8,
+            div: 2,
+            has_alpha: false,
+            rgba8: Arc::new([180, 90, 45, 255].repeat(4 * 4)),
+        };
+
+        // 1) Local cache verifies get_reduced does not expand and get expands once into `expanded`.
+        let local = LinkedFrameCache::with_max_bytes(LINKED_CACHE_MAX_BYTES);
+        local.insert_reduced(key, reduced.clone());
+        let bytes_before = local.total_bytes();
+        let got_r = local.get_reduced(&key).expect("reduced frame must be returned");
+        assert_eq!((got_r.width, got_r.height), (4, 4));
+        assert_eq!(local.total_bytes(), bytes_before, "get_reduced must not allocate expanded surface");
+
+        let s1 = local.get(&key).expect("first get must expand reduced frame");
+        let bytes_after_expand = local.total_bytes();
+        assert!(bytes_after_expand > bytes_before);
+        assert!(local.contains_matching(&key, &s1), "contains_matching must match expanded surface");
+        let s2 = local.get(&key).expect("second get must reuse cached expanded surface");
+        assert!(same_surface_tiles(&s1, &s2), "second get must not re-expand into new tiles");
+        assert_eq!(local.total_bytes(), bytes_after_expand);
+
+        // 2) Global lookup helpers agree on the same invariant.
+        insert_cached_reduced(key, reduced);
+        assert!(is_cached(&seq, 0, doc_sz, PixelFormat::RGBA8, 2));
+        assert!(lookup_cached_reduced(&seq, 0, doc_sz, PixelFormat::RGBA8, 2).is_some());
+        let g1 = lookup_cached(&seq, 0, doc_sz, PixelFormat::RGBA8, 2).expect("global lookup expands once");
+        let g2 = lookup_cached(&seq, 0, doc_sz, PixelFormat::RGBA8, 2).expect("global second lookup reuses");
+        assert!(same_surface_tiles(&g1, &g2));
+        assert!(cached_surface_matches(&seq, 0, doc_sz, PixelFormat::RGBA8, 2, &g1));
     }
 }

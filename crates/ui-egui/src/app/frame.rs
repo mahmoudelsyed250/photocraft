@@ -142,16 +142,21 @@ impl PhotocraftApp {
         if !dropped.is_empty() {
             let now_ms = gpu_canvas::now_ms();
             let live_at = self.cursor_pos(ctx);
-            let at = crate::file_open::resolve_drop_pos(
+            let viewport_rect = ctx.viewport_rect();
+            let latched = self.ui.timeline.last_drag_hover_pos;
+            let at = crate::file_open::resolve_drop_pos(crate::file_open::DropPosInput {
                 live_at,
-                self.ui.timeline.last_drag_hover_pos,
-                self.ui.timeline.last_drag_hover_ms,
+                latched_hover_pos: latched,
+                latched_hover_ms: self.ui.timeline.last_drag_hover_ms,
                 now_ms,
-                dropped.len(),
-            );
+                dropped_count: dropped.len(),
+                live_hits_timeline: self.pos_hits_timeline_drop_target(ctx, live_at),
+                latched_hits_timeline: self.pos_hits_timeline_drop_target(ctx, latched),
+                live_in_viewport: live_at.is_some_and(|p| viewport_rect.contains(p)),
+            });
             let focus_cmd = crate::file_open::drop_focus_command(
                 live_at,
-                ctx.viewport_rect(),
+                viewport_rect,
                 ctx.input(|i| i.focused),
                 self.ui.timeline.last_drag_hover_ms,
                 now_ms,
@@ -411,6 +416,7 @@ impl PhotocraftApp {
         rasterize_prompt::run_pending(self, &ctx);
         jobs_ui::dialog(self, &ctx);
         discard_ui::show(self, &ctx);
+        crate::file_open::show_multi_drop_prompt(self, &ctx);
         tiff_options_ui::show(self, &ctx);
         targa_options_ui::show(self, &ctx);
         jpeg_options_ui::show(self, &ctx);

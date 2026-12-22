@@ -148,20 +148,69 @@ pub(crate) fn cap_raw_hovered_files(recorded_count: &mut usize, hovered: &mut Ve
     }
 }
 
-/// Resolves the drop pointer position, preferring the last hovered release position when a large
-/// or slow OS drop stalled long enough for the user to move the cursor after releasing.
-pub(crate) fn resolve_drop_pos(
-    live_at: Option<egui::Pos2>,
-    latched_hover_pos: Option<egui::Pos2>,
-    latched_hover_ms: f64,
-    now_ms: f64,
-    dropped_count: usize,
-) -> Option<egui::Pos2> {
-    let elapsed_ms = if latched_hover_ms > 0.0 { (now_ms - latched_hover_ms).max(0.0) } else { 0.0 };
-    if (dropped_count > 32 || elapsed_ms >= 150.0) && latched_hover_pos.is_some() {
-        latched_hover_pos
+/// Minimum flat-image count dropped on Canvas that opens the multi-drop choice modal.
+pub(crate) const CANVAS_MULTI_DROP_PROMPT_THRESHOLD: usize = 10;
+/// Maximum images allowed for batch "Place on Canvas as Layers"; larger drops use Timeline Sequence.
+pub(crate) const MAX_BATCH_CANVAS_LAYERS: usize = 64;
+
+/// Deferred choice modal when `>= 10` flat images are dropped on Canvas (or `> 64` outside Timeline).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCanvasDrop {
+    pub doc: DocId,
+    pub image_paths: Vec<String>,
+    pub drop_frame_layer: Option<photocraft_doc::LayerId>,
+    pub target_frame: usize,
+    pub from_canvas: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiDropAction {
+    ImportSequence,
+    PlaceLayers,
+    Cancel,
+}
+
+/// Returns `true` when an open modal dialog or missing active document blocks Timeline/Audio drops.
+pub(crate) fn drop_blocked_by_modal(app: &PhotocraftApp) -> bool {
+    app.ui.timeline.scene.open
+        || app.ui.timeline.playblast_dialog.open
+        || app.ui.timeline.playblast_fallback.is_some()
+        || app.ui.timeline.delete_confirm_open
+        || app.pending_canvas_drop.is_some()
+        || !app.ui.dialogs.is_empty()
+        || app.file_dialog_open()
+        || app.session.active().is_none()
+}
+
+/// Pure input snapshot for resolving where an OS file drop landed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DropPosInput {
+    pub live_at: Option<egui::Pos2>,
+    pub latched_hover_pos: Option<egui::Pos2>,
+    pub latched_hover_ms: f64,
+    pub now_ms: f64,
+    pub dropped_count: usize,
+    pub live_hits_timeline: bool,
+    pub latched_hits_timeline: bool,
+    pub live_in_viewport: bool,
+}
+
+/// Resolves the drop pointer position across fast drops and slow OS OLE multi-file stalls.
+pub(crate) fn resolve_drop_pos(input: DropPosInput) -> Option<egui::Pos2> {
+    let elapsed_ms = if input.latched_hover_ms > 0.0 {
+        (input.now_ms - input.latched_hover_ms).max(0.0)
     } else {
-        live_at.or(latched_hover_pos)
+        0.0
+    };
+    if input.latched_hits_timeline
+        && input.latched_hover_pos.is_some()
+        && (input.dropped_count > 32 || elapsed_ms >= 150.0)
+    {
+        input.latched_hover_pos
+    } else if input.live_at.is_some() && (input.live_hits_timeline || (input.live_in_viewport && elapsed_ms < 600.0)) {
+        input.live_at
+    } else {
+        input.latched_hover_pos.or(input.live_at)
     }
 }
 
@@ -406,9 +455,16 @@ pub(crate) fn log_drag_over(ctx: &egui::Context, hovering: usize) {
 /// (queued with its [`DocId`] in `drop_places`).
 pub(crate) enum DropPlace {
     /// Destination captured when the file is dropped, before a later pointer move.
-    At { source: Box<DropPlace>, frame: Option<photocraft_doc::LayerId> },
+    At {
+        source: Box<DropPlace>,
+        frame: Option<photocraft_doc::LayerId>,
+        auto_commit: bool,
+        force_smart_object: bool,
+    },
     /// Dropped onto the window (desktop): read from its path, or through egui.
     File(egui::DroppedFileHandle),
+    /// Deferred native path (e.g. from the multi-drop choice modal) without holding OS drop handles.
+    Path(String),
     /// Read by the shell itself (the browser reads dropped files asynchronously): its name and
     /// contents, delivered through [`Services::place_inbox`](crate::Services::place_inbox).
     Bytes(String, Vec<u8>),
@@ -419,7 +475,7 @@ impl DropPlace {
     fn queued_bytes(&self) -> usize {
         match self {
             Self::At { source, .. } => source.queued_bytes(),
-            Self::File(_) => 0,
+            Self::File(_) | Self::Path(_) => 0,
             Self::Bytes(_, bytes) => bytes.len(),
         }
     }
@@ -429,9 +485,14 @@ impl DropPlace {
     fn holds_bytes(&self) -> bool {
         match self {
             Self::At { source, .. } => source.holds_bytes(),
-            Self::File(_) => false,
+            Self::File(_) | Self::Path(_) => false,
             Self::Bytes(..) => true,
         }
+    }
+
+    /// Whether this entry belongs to an auto-commit batch placement.
+    pub(crate) fn is_auto_commit(&self) -> bool {
+        matches!(self, Self::At { auto_commit: true, .. })
     }
 }
 
@@ -671,6 +732,73 @@ impl PhotocraftApp {
         notices::error(self, msg);
     }
 
+    /// Returns `true` when `pos` lands inside an active, uncovered Timeline or Audio Studio drop rect.
+    pub(crate) fn pos_hits_timeline_drop_target(&self, ctx: &egui::Context, pos: Option<egui::Pos2>) -> bool {
+        let Some(p) = pos else {
+            return false;
+        };
+        if drop_blocked_by_modal(self) {
+            return false;
+        }
+        let cur_frame = ctx.cumulative_frame_nr();
+        let audio_layer = self.ui.timeline.last_audio_studio_layer;
+        let audio_docked = audio_layer.is_none_or(|l| l.order == egui::Order::Background);
+        if self.ui.timeline.fresh_audio_studio_rect(cur_frame).is_some_and(|r| r.contains(p))
+            && is_panel_drop_uncovered(Some(ctx), p, audio_layer, audio_docked)
+        {
+            return true;
+        }
+        let tl_layer = self.ui.timeline.last_win_layer;
+        let tl_docked = tl_layer.is_none_or(|l| l.order == egui::Order::Background);
+        self.ui.timeline.open
+            && self.ui.timeline.last_rect.is_some_and(|r| r.contains(p))
+            && is_panel_drop_uncovered(Some(ctx), p, tl_layer, tl_docked)
+    }
+
+    /// Intercepts large multi-image drops with zero disk syscalls to open the choice modal.
+    fn maybe_prompt_multi_image_drop(
+        &mut self,
+        files: &[egui::DroppedFileHandle],
+        target: DropTarget,
+        drop_frame_layer: Option<photocraft_doc::LayerId>,
+    ) -> bool {
+        let Some((doc, target_frame)) = self
+            .session
+            .active()
+            .map(|st| (st.doc.id, st.doc.timeline.as_ref().map_or(0, |t| t.current)))
+        else {
+            return false;
+        };
+        let flat_image_count = files
+            .iter()
+            .filter(|f| f.path().is_absolute() && is_flat_image_path(f.path()))
+            .count();
+        let should_prompt = (target == DropTarget::Canvas && flat_image_count >= CANVAS_MULTI_DROP_PROMPT_THRESHOLD)
+            || (target != DropTarget::Canvas && flat_image_count > MAX_BATCH_CANVAS_LAYERS);
+        if !should_prompt {
+            return false;
+        }
+        let mut image_paths = Vec::with_capacity(flat_image_count);
+        for f in files {
+            if f.path().is_absolute() && is_flat_image_path(f.path()) {
+                match path_text(f.path(), false) {
+                    Ok(p) => image_paths.push(p),
+                    Err(e) => self.place_failed(&dropped_name(f), &e),
+                }
+            }
+        }
+        if !image_paths.is_empty() {
+            self.pending_canvas_drop = Some(PendingCanvasDrop {
+                doc,
+                image_paths,
+                drop_frame_layer,
+                target_frame,
+                from_canvas: target == DropTarget::Canvas,
+            });
+        }
+        true
+    }
+
     /// Files dropped onto the window at `at` (the pointer, when known), routed by [`DropTarget`].
     /// Preset files (brushes, gradients) always go to their libraries. Native drops carry an
     /// absolute path, read in bounded reads (#375) rather than egui's whole-file read.
@@ -684,6 +812,9 @@ impl PhotocraftApp {
         // process, refused it) from one the app routed (#10492). File names stay out of it.
         log::info!("{} file(s) dropped on the window: {target:?}, pointer {}", files.len(), if at.is_some() { "known" } else { "unknown" });
         let frame = at.and_then(|at| crate::canvas::ViewXform::active(self).map(|xf| xf.to_doc(at))).and_then(|p| crate::frame_tool::frame_at(self, p));
+        if self.maybe_prompt_multi_image_drop(&files, target, frame) {
+            return;
+        }
         let mut slot = match target {
             DropTarget::Tabs(slot) => Some(slot),
             DropTarget::Canvas | DropTarget::Elsewhere => None,
@@ -706,7 +837,15 @@ impl PhotocraftApp {
             }
             if route == DropRoute::Place {
                 if let Some(doc) = self.session.active().map(|st| st.doc.id) {
-                    self.queue_drop(doc, DropPlace::At { source: Box::new(DropPlace::File(f)), frame });
+                    self.queue_drop(
+                        doc,
+                        DropPlace::At {
+                            source: Box::new(DropPlace::File(f)),
+                            frame,
+                            auto_commit: false,
+                            force_smart_object: false,
+                        },
+                    );
                 }
                 continue;
             }
@@ -730,12 +869,7 @@ impl PhotocraftApp {
         at: Option<egui::Pos2>,
         cur_frame: u64,
     ) -> TimelineDropOutcome {
-        if self.ui.timeline.scene.open
-            || !self.ui.dialogs.is_empty()
-            || self.file_dialog_open()
-            || self.session.active().is_none()
-            || files.is_empty()
-        {
+        if drop_blocked_by_modal(self) || files.is_empty() {
             return TimelineDropOutcome::NotTarget;
         }
         // Precedence matches `resolve_drop_overlay_panel`: Audio Studio wins when overlapping Timeline,
@@ -991,18 +1125,27 @@ impl PhotocraftApp {
             let Some((_, next)) = self.drop_places.iter().position(|(doc, _)| *doc == active).and_then(|i| self.drop_places.remove(i)) else {
                 return;
             };
-            let (next, frame) = match next {
-                DropPlace::At { source, frame } => (*source, Some(frame)),
-                next => (next, None),
+            let (next, frame, auto_commit, force_smart_object) = match next {
+                DropPlace::At { source, frame, auto_commit, force_smart_object } => (*source, Some(frame), auto_commit, force_smart_object),
+                next => (next, None, false, false),
             };
-            let params = frame.map_or_else(
+            let mut params = frame.map_or_else(
                 || serde_json::json!({}),
                 |frame| serde_json::json!({"frame": frame.map_or(serde_json::Value::Bool(false), |id| serde_json::json!(id.0))}),
             );
+            if force_smart_object {
+                params["smartObject"] = serde_json::json!(true);
+            }
             let (name, placed) = match next {
                 DropPlace::At { .. } => {
                     self.failed(tl!("Invalid nested file drop").into());
                     continue;
+                }
+                DropPlace::Path(path) => {
+                    let name = display_name(&path);
+                    let mut p = params.clone();
+                    p["path"] = serde_json::json!(path);
+                    (name, self.run("file.placeEmbedded", p))
                 }
                 DropPlace::File(f) if f.path().is_absolute() => (
                     dropped_name(&f),
@@ -1023,10 +1166,10 @@ impl PhotocraftApp {
                 }
             };
             match placed {
-                // Running in the background: Free Transform starts when the layer has landed.
-                Ok(started) if crate::jobs_ui::track_place(self, &name, &started) => return,
+                // Running in the background: Free Transform starts when the layer has landed (unless auto_commit).
+                Ok(started) if crate::jobs_ui::track_place_with(self, &name, &started, auto_commit) => return,
                 Ok(result) => {
-                    if result.get("frame").and_then(serde_json::Value::as_u64).is_some() {
+                    if auto_commit || result.get("frame").and_then(serde_json::Value::as_u64).is_some() {
                         continue;
                     }
                     if let Err(e) = crate::transform_tool::begin_placed(self, ctx) {
@@ -1051,16 +1194,27 @@ impl PhotocraftApp {
 
     /// Queue a canvas drop for the document it was dropped on, keeping the file contents it holds
     /// bounded: files dropped on a document in another tab wait here, and a browser drop carries
-    /// its whole file. A path drop holds no contents, so any number of them queue.
+    /// its whole file. A path drop holds no contents, so any number of them queue in O(1).
     fn queue_drop(&mut self, doc: DocId, place: DropPlace) {
+        if !place.holds_bytes() {
+            self.drop_places.push_back((doc, place));
+            return;
+        }
         let held = self.drop_places.iter().filter(|(_, p)| p.holds_bytes()).count();
         let bytes = self.drop_places.iter().fold(0usize, |sum, (_, p)| sum.saturating_add(p.queued_bytes()));
-        if place.holds_bytes() && !queue_takes_drop(held, bytes, place.queued_bytes()) {
+        if !queue_takes_drop(held, bytes, place.queued_bytes()) {
             self.ui.status = tl!("Dropped files weren't placed: too many are waiting for their document.").into();
             self.ui.status_error = true;
             return;
         }
         self.drop_places.push_back((doc, place));
+    }
+
+    /// Removes all queued auto-commit batch canvas placements for `doc` and returns how many were dropped.
+    pub(crate) fn cancel_auto_commit_drops(&mut self, doc: DocId) -> usize {
+        let before = self.drop_places.len();
+        self.drop_places.retain(|(d, p)| !(*d == doc && p.is_auto_commit()));
+        before.saturating_sub(self.drop_places.len())
     }
 
     /// Drop the queued files whose document has been closed, saying so. True when one was dropped
@@ -1125,6 +1279,149 @@ impl PhotocraftApp {
                 }
                 OsEvent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
+        }
+    }
+}
+
+/// Renders the choice modal for large multi-image drops (`>= 10` on Canvas, or `> 64` elsewhere).
+pub(crate) fn show_multi_drop_prompt(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some(pending) = app.pending_canvas_drop.as_ref() else {
+        return;
+    };
+    if app.session.active().is_none_or(|st| st.doc.id != pending.doc) {
+        app.pending_canvas_drop = None;
+        return;
+    }
+    let count = pending.image_paths.len();
+    let can_place_layers = count <= MAX_BATCH_CANVAS_LAYERS;
+    let from_canvas = pending.from_canvas;
+    let t = crate::theme::Tokens::get(ctx);
+    let mut chosen: Option<MultiDropAction> = None;
+
+    let modal = egui::Modal::new(egui::Id::unique("canvas-multi-drop-prompt"))
+        .backdrop_color(egui::Color32::from_black_alpha(36))
+        .show(ctx, |ui| {
+            draw_multi_drop_modal_body(ui, &t, count, can_place_layers, from_canvas, &mut chosen);
+        });
+    if modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        chosen = Some(MultiDropAction::Cancel);
+    }
+
+    if let Some(action) = chosen
+        && let Some(pending) = app.pending_canvas_drop.take()
+    {
+        apply_multi_drop_action(app, ctx, pending, action);
+    }
+}
+
+fn draw_multi_drop_modal_body(
+    ui: &mut egui::Ui,
+    t: &crate::theme::Tokens,
+    count: usize,
+    can_place_layers: bool,
+    from_canvas: bool,
+    chosen: &mut Option<MultiDropAction>,
+) {
+    use egui::RichText;
+
+    ui.set_width(430.0);
+    let title = if from_canvas {
+        crate::i18n::fmt(tl!("Drop {count} Images on Canvas"), &[("count", &count.to_string())])
+    } else {
+        crate::i18n::fmt(tl!("Drop {count} Images"), &[("count", &count.to_string())])
+    };
+    ui.label(RichText::new(title).font(crate::theme::semibold(15.0)).color(t.text));
+    ui.add_space(6.0);
+    crate::widgets::hairline(ui);
+    ui.add_space(8.0);
+    ui.label(RichText::new(tl!("Choose how to bring these images into the active document:")).color(t.text_dim));
+    if !can_place_layers {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(tl!("Limit 64 images for individual canvas layers; use Timeline Sequence (Linked)."))
+                .size(11.5)
+                .color(t.warning),
+        );
+    }
+    ui.add_space(12.0);
+    ui.vertical(|ui| {
+        if crate::widgets::primary_button(ui, tl!("Import as Timeline Sequence (Linked)"), 390.0).clicked() {
+            *chosen = Some(MultiDropAction::ImportSequence);
+        }
+        ui.add_space(6.0);
+        if ui
+            .add_enabled_ui(can_place_layers, |ui| crate::widgets::secondary_button(ui, tl!("Place on Canvas as Layers"), 390.0))
+            .inner
+            .clicked()
+            && can_place_layers
+        {
+            *chosen = Some(MultiDropAction::PlaceLayers);
+        }
+        ui.add_space(6.0);
+        if crate::widgets::secondary_button(ui, tl!("Cancel"), 390.0).clicked() {
+            *chosen = Some(MultiDropAction::Cancel);
+        }
+    });
+}
+
+/// Executes the chosen action from the multi-image drop modal.
+pub(crate) fn apply_multi_drop_action(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    pending: PendingCanvasDrop,
+    action: MultiDropAction,
+) {
+    if app.session.active().is_none_or(|st| st.doc.id != pending.doc) {
+        return;
+    }
+    match action {
+        MultiDropAction::Cancel => {}
+        MultiDropAction::ImportSequence => {
+            let mut paths = pending.image_paths;
+            paths.sort_by(|a, b| natural_cmp(a, b));
+            let step_mode = if app.ui.timeline.import_use_step { "timelineStep" } else { "ones" };
+            let res = app.run(
+                "animation.layer.importSequence",
+                serde_json::json!({
+                    "paths": paths,
+                    "linked": true,
+                    "stepMode": step_mode,
+                    "autoExtendTimeline": true,
+                    "at": pending.target_frame,
+                }),
+            );
+            match res {
+                Ok(val) => {
+                    app.ui.timeline.open = true;
+                    if let Some(w) = val.get("warning").and_then(serde_json::Value::as_str) {
+                        app.ui.status = w.to_owned();
+                        notices::post(app, tl!("Image Sequence Import"), vec![w.to_owned()], true, None);
+                    }
+                }
+                Err(e) => app.failed(e),
+            }
+        }
+        MultiDropAction::PlaceLayers => {
+            if pending.image_paths.len() > MAX_BATCH_CANVAS_LAYERS {
+                return;
+            }
+            if app.ui.transform.is_some() {
+                crate::transform_tool::commit(app);
+            }
+            let mut paths = pending.image_paths;
+            paths.sort_by(|a, b| natural_cmp(a, b));
+            for path in paths {
+                app.queue_drop(
+                    pending.doc,
+                    DropPlace::At {
+                        source: Box::new(DropPlace::Path(path)),
+                        frame: pending.drop_frame_layer,
+                        auto_commit: true,
+                        force_smart_object: true,
+                    },
+                );
+            }
+            app.place_next_dropped(ctx);
         }
     }
 }

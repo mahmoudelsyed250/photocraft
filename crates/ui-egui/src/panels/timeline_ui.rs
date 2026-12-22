@@ -8181,14 +8181,20 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let _ = handle_timeline_escape(app, ctx);
     }
 
-    // Stop audio immediately whenever playback transitions from playing -> stopped (including shortcuts).
-    if app.ui.timeline.was_playing && !app.ui.timeline.playing {
+    // Stop audio immediately whenever playback transitions from playing -> stopped (including shortcuts),
+    // and resync linked layers after direct reduced-resolution playback so the stopped frame renders immediately.
+    let stopped_now = app.ui.timeline.was_playing && !app.ui.timeline.playing;
+    if stopped_now {
         app.ui.timeline.linked_wait_since = None;
         app.audio_player.stop();
     }
     app.ui.timeline.was_playing = app.ui.timeline.playing;
 
     photocraft_engine::linked_seq_cache::set_playback_active(app.ui.timeline.playing);
+    if stopped_now && photocraft_engine::linked_seq_cache::preview_divisor() > 1 {
+        photocraft_engine::video_cmds::resync_linked_after_quality_change(&mut app.session);
+        ctx.request_repaint();
+    }
     if app.ui.timeline.playing {
         tick_playback(app, ctx);
     } else {
@@ -8369,7 +8375,7 @@ fn compute_drop_overlay_plan_with_ctx(
 }
 
 fn paint_drop_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if app.ui.timeline.scene.open || !app.ui.dialogs.is_empty() || app.file_dialog_open() || app.session.active().is_none() {
+    if crate::file_open::drop_blocked_by_modal(app) {
         app.ui.timeline.hover_drop_cache = None;
         return;
     }

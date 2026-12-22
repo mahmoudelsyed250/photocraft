@@ -159,6 +159,21 @@ impl PlayblastQuality {
             CameraResampleQuality::Bilinear
         }
     }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    fn manifest_fields(self) -> (Option<String>, Option<f32>) {
+        match self {
+            Self::Draft720p => (Some("draft720p".into()), None),
+            Self::Fit1080p => (Some("1080p".into()), None),
+            Self::Full => (Some("full".into()), None),
+            Self::Scale(s) => (None, Some(s)),
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn scale_to_milli(scale: Option<f32>) -> Option<u32> {
+    scale.filter(|s| s.is_finite() && *s > 0.0).map(|s| (s * 1000.0).round() as u32)
 }
 
 /// Rounds a pixel dimension up to the nearest even integer `>= 2` for `yuv420p` compatibility.
@@ -2428,7 +2443,7 @@ struct SequenceExportOutcome {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SequenceManifest {
     version: u32,
     width: u32,
@@ -2439,6 +2454,14 @@ struct SequenceManifest {
     to: usize,
     transparent_bg: bool,
     frame_stamps: Vec<u64>,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    scale: Option<f32>,
+    #[serde(default)]
+    use_camera: Option<bool>,
+    #[serde(default)]
+    include_audio: Option<bool>,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -2556,6 +2579,7 @@ fn export_playblast_sequence_streaming(
     let stem = crate::video_cmds::safe_stem(&cfg.base.name);
     let ext = seq_fmt.ext();
     let total = cfg.to - cfg.from + 1;
+    let (quality, scale) = cfg.quality.manifest_fields();
     let manifest = SequenceManifest {
         version: CHUNK_MANIFEST_VERSION,
         width: cfg.out_w,
@@ -2566,6 +2590,10 @@ fn export_playblast_sequence_streaming(
         to: cfg.to,
         transparent_bg: cfg.transparent_bg,
         frame_stamps: frame_stamps.to_vec(),
+        quality,
+        scale,
+        use_camera: Some(cfg.use_camera),
+        include_audio: Some(cfg.include_audio),
     };
     let (resumed, resumed_frames) = plan_sequence_resume(dir, &manifest, cfg.fresh)?;
     let spans = coalesce_missing_spans(cfg.from, &resumed);
@@ -2690,7 +2718,7 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ChunkManifest {
     version: u32,
     width: u32,
@@ -2704,6 +2732,16 @@ struct ChunkManifest {
     to: usize,
     chunk_size: usize,
     chunk_stamps: Vec<u64>,
+    #[serde(default)]
+    doc_stem: String,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    scale: Option<f32>,
+    #[serde(default)]
+    use_camera: Option<bool>,
+    #[serde(default)]
+    include_audio: Option<bool>,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -2793,16 +2831,26 @@ pub struct ResumablePlayblastInfo {
     pub from: usize,
     pub to: usize,
     pub is_sequence: bool,
+    pub doc_stem: String,
+    pub video_preset: Option<String>,
+    pub encoder: Option<String>,
+    pub quality: Option<String>,
+    pub scale_milli: Option<u32>,
+    pub use_camera: Option<bool>,
+    pub include_audio: Option<bool>,
+    pub transparent_bg: Option<bool>,
 }
 
 /// Inspects `path` for an unfinished chunked video export or image sequence export on disk.
 pub fn inspect_resumable_export(path: &Path, doc_stem: &str) -> Option<ResumablePlayblastInfo> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let want_stem = crate::video_cmds::safe_stem(doc_stem);
         let chunk_dir = chunk_dir_for_output(path);
         if let Some(m) = read_chunk_manifest(&chunk_dir)
             && m.version == CHUNK_MANIFEST_VERSION
             && !m.chunk_stamps.is_empty()
+            && (m.doc_stem.is_empty() || m.doc_stem == want_stem)
         {
             let completed = (0..m.chunk_stamps.len())
                 .filter(|&i| std::fs::metadata(chunk_file_path(&chunk_dir, i, &m.format)).is_ok_and(|md| md.is_file() && md.len() > 0))
@@ -2816,11 +2864,18 @@ pub fn inspect_resumable_export(path: &Path, doc_stem: &str) -> Option<Resumable
                     from: m.from,
                     to: m.to,
                     is_sequence: false,
+                    doc_stem: if m.doc_stem.is_empty() { want_stem } else { m.doc_stem },
+                    video_preset: Some(m.video_preset),
+                    encoder: Some(m.encoder),
+                    quality: m.quality,
+                    scale_milli: scale_to_milli(m.scale),
+                    use_camera: m.use_camera,
+                    include_audio: m.include_audio,
+                    transparent_bg: None,
                 });
             }
         }
-        let stem = crate::video_cmds::safe_stem(doc_stem);
-        if let Some(m) = read_seq_manifest(path, &stem)
+        if let Some(m) = read_seq_manifest(path, &want_stem)
             && m.version == CHUNK_MANIFEST_VERSION
             && !m.frame_stamps.is_empty()
         {
@@ -2840,6 +2895,14 @@ pub fn inspect_resumable_export(path: &Path, doc_stem: &str) -> Option<Resumable
                     from: m.from,
                     to: m.to,
                     is_sequence: true,
+                    doc_stem: m.stem,
+                    video_preset: None,
+                    encoder: None,
+                    quality: m.quality,
+                    scale_milli: scale_to_milli(m.scale),
+                    use_camera: m.use_camera,
+                    include_audio: m.include_audio,
+                    transparent_bg: Some(m.transparent_bg),
                 });
             }
         }
@@ -2861,9 +2924,21 @@ pub fn discard_resumable_export(path: &Path, doc_stem: &str) {
             let _ = std::fs::remove_dir_all(&chunk_dir);
         }
         let stem = crate::video_cmds::safe_stem(doc_stem);
+        if let Some(m) = read_seq_manifest(path, &stem) {
+            for f in m.from..=m.to {
+                let frame_name = format!("{}_{f:04}.{}", m.stem, m.format);
+                let _ = std::fs::remove_file(path.join(&frame_name));
+                let _ = std::fs::remove_file(path.join(format!("{frame_name}.tmp")));
+            }
+            let _ = std::fs::remove_file(path.join(format!("{}_audio.wav", m.stem)));
+        }
         let manifest = seq_manifest_path(path, &stem);
         if manifest.exists() {
             let _ = std::fs::remove_file(&manifest);
+        }
+        let manifest_tmp = path.join(format!(".{stem}.playblast_seq_manifest.json.tmp"));
+        if manifest_tmp.exists() {
+            let _ = std::fs::remove_file(&manifest_tmp);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -3440,6 +3515,7 @@ fn cleanup_chunked_cancel(_chunk_dir: &Path, out_path: &Path) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVideoEncoder) -> ChunkManifest {
+    let (quality, scale) = ec.cfg.quality.manifest_fields();
     ChunkManifest {
         version: CHUNK_MANIFEST_VERSION,
         width: ec.cfg.out_w,
@@ -3453,6 +3529,11 @@ fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVide
         to: ec.cfg.to,
         chunk_size: ec.chunks.chunk_size,
         chunk_stamps: ec.chunks.stamps.clone(),
+        doc_stem: crate::video_cmds::safe_stem(&ec.cfg.base.name),
+        quality,
+        scale,
+        use_camera: Some(ec.cfg.use_camera),
+        include_audio: Some(ec.cfg.include_audio),
     }
 }
 
@@ -4782,6 +4863,11 @@ mod tests {
             to: 9,
             chunk_size: 2,
             chunk_stamps: base_stamps.clone(),
+            doc_stem: "scene01".into(),
+            quality: Some("1080p".into()),
+            scale: None,
+            use_camera: Some(true),
+            include_audio: Some(true),
         };
         write_chunk_manifest(&chunk_dir, &initial_manifest).expect("write manifest");
 
@@ -5294,6 +5380,11 @@ mod tests {
             to: 5,
             chunk_size: 2,
             chunk_stamps: stamps_a,
+            doc_stem: "scene_resume".into(),
+            quality: Some("full".into()),
+            scale: None,
+            use_camera: Some(true),
+            include_audio: Some(true),
         };
         write_chunk_manifest(&chunk_dir, &manifest).unwrap();
         std::fs::write(chunk_file_path(&chunk_dir, 0, "mp4"), b"chunk0").unwrap();
@@ -5306,5 +5397,94 @@ mod tests {
 
         discard_resumable_export(&out_mp4, "scene_resume");
         assert!(inspect_resumable_export(&out_mp4, "scene_resume").is_none());
+    }
+
+    #[test]
+    fn resumable_export_isolates_doc_stem_preserves_settings_and_discards_partial_sequence_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1) Chunked video manifest: isolated by doc_stem and preserves quality/preset/encoder/camera/audio.
+        let out_mp4 = dir.path().join("shot_alpha.mp4");
+        let chunk_dir = chunk_dir_for_output(&out_mp4);
+        std::fs::create_dir_all(&chunk_dir).unwrap();
+        let chunk_manifest = ChunkManifest {
+            version: CHUNK_MANIFEST_VERSION,
+            width: 1280,
+            height: 720,
+            fps_num: 24,
+            fps_den: 1,
+            format: "mp4".into(),
+            encoder: "h264_nvenc".into(),
+            video_preset: "high".into(),
+            from: 2,
+            to: 11,
+            chunk_size: 5,
+            chunk_stamps: vec![111, 222],
+            doc_stem: "scene_alpha".into(),
+            quality: Some("draft720p".into()),
+            scale: None,
+            use_camera: Some(false),
+            include_audio: Some(false),
+        };
+        write_chunk_manifest(&chunk_dir, &chunk_manifest).unwrap();
+        std::fs::write(chunk_file_path(&chunk_dir, 0, "mp4"), b"chunk0").unwrap();
+
+        assert!(
+            inspect_resumable_export(&out_mp4, "other_scene").is_none(),
+            "mismatched doc_stem must not expose another document's resumable export"
+        );
+        let chunk_info = inspect_resumable_export(&out_mp4, "scene_alpha").expect("matching doc_stem must be resumable");
+        assert_eq!(chunk_info.doc_stem, "scene_alpha");
+        assert_eq!(chunk_info.quality.as_deref(), Some("draft720p"));
+        assert_eq!(chunk_info.video_preset.as_deref(), Some("high"));
+        assert_eq!(chunk_info.encoder.as_deref(), Some("h264_nvenc"));
+        assert_eq!(chunk_info.use_camera, Some(false));
+        assert_eq!(chunk_info.include_audio, Some(false));
+
+        // 2) Sequence manifest: preserves transparent_bg/scale and discard deletes partial PNG frames + wav + manifest.
+        let seq_dir = dir.path().join("seq_out");
+        std::fs::create_dir_all(&seq_dir).unwrap();
+        let seq_manifest = SequenceManifest {
+            version: CHUNK_MANIFEST_VERSION,
+            width: 640,
+            height: 360,
+            format: "png".into(),
+            stem: "scene_beta".into(),
+            from: 0,
+            to: 3,
+            transparent_bg: true,
+            frame_stamps: vec![10, 20, 30, 40],
+            quality: None,
+            scale: Some(0.5),
+            use_camera: Some(true),
+            include_audio: Some(false),
+        };
+        write_seq_manifest(&seq_dir, "scene_beta", &seq_manifest).unwrap();
+        let f0 = seq_dir.join("scene_beta_0000.png");
+        let f1 = seq_dir.join("scene_beta_0001.png");
+        let f2_tmp = seq_dir.join("scene_beta_0002.png.tmp");
+        let wav = seq_dir.join("scene_beta_audio.wav");
+        let unrelated = seq_dir.join("keep_me.png");
+        std::fs::write(&f0, b"png0").unwrap();
+        std::fs::write(&f1, b"png1").unwrap();
+        std::fs::write(&f2_tmp, b"tmp").unwrap();
+        std::fs::write(&wav, b"wav").unwrap();
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+
+        assert!(inspect_resumable_export(&seq_dir, "other_doc").is_none());
+        let seq_info = inspect_resumable_export(&seq_dir, "scene_beta").expect("partial sequence must be resumable");
+        assert!(seq_info.is_sequence);
+        assert_eq!((seq_info.completed, seq_info.total), (2, 4));
+        assert_eq!(seq_info.transparent_bg, Some(true));
+        assert_eq!(seq_info.scale_milli, Some(500));
+        assert_eq!(seq_info.use_camera, Some(true));
+        assert_eq!(seq_info.include_audio, Some(false));
+
+        discard_resumable_export(&seq_dir, "scene_beta");
+        assert!(inspect_resumable_export(&seq_dir, "scene_beta").is_none());
+        assert!(!seq_manifest_path(&seq_dir, "scene_beta").exists(), "manifest must be deleted");
+        assert!(!f0.exists() && !f1.exists(), "rendered partial sequence frames must be deleted");
+        assert!(!f2_tmp.exists() && !wav.exists(), "partial tmp and audio wav must be deleted");
+        assert!(unrelated.exists(), "unrelated files in directory must not be touched");
     }
 }

@@ -212,6 +212,10 @@ pub struct PlayblastDialogState {
     pub cached_ffmpeg: Option<Option<String>>,
     #[serde(default, skip)]
     pub resumable_cache: Option<Option<ResumablePlayblastInfo>>,
+    #[serde(default, skip)]
+    pub resumable_cache_doc: Option<photocraft_doc::DocId>,
+    #[serde(default, skip)]
+    pub last_export_by_doc: std::collections::HashMap<photocraft_doc::DocId, String>,
 }
 
 impl Default for PlayblastDialogState {
@@ -232,6 +236,8 @@ impl Default for PlayblastDialogState {
             ffmpeg_input: String::new(),
             cached_ffmpeg: None,
             resumable_cache: None,
+            resumable_cache_doc: None,
+            last_export_by_doc: std::collections::HashMap::new(),
         }
     }
 }
@@ -244,11 +250,12 @@ impl PlayblastDialogState {
         self.resumable_cache = None;
     }
 
-    pub fn refresh_resumable_cache(&mut self, doc_stem: &str) {
-        let found = self
-            .last_export_path
-            .as_deref()
-            .and_then(|p| inspect_resumable_export(std::path::Path::new(p), doc_stem));
+    pub fn refresh_resumable_cache(&mut self, doc_id: Option<photocraft_doc::DocId>, doc_stem: &str) {
+        self.resumable_cache_doc = doc_id;
+        let path = doc_id
+            .and_then(|id| self.last_export_by_doc.get(&id).map(String::as_str))
+            .or(self.last_export_path.as_deref());
+        let found = path.and_then(|p| inspect_resumable_export(std::path::Path::new(p), doc_stem));
         self.resumable_cache = Some(found);
     }
 
@@ -868,6 +875,9 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
     let doc_id = info.doc_id;
     let fmt = dlg.format.api_format();
     let run_at = move |app: &mut PhotocraftApp, path: String| {
+        if let Some(id) = doc_id {
+            app.ui.timeline.playblast_dialog.last_export_by_doc.insert(id, path.clone());
+        }
         app.ui.timeline.playblast_dialog.last_export_path = Some(path.clone());
         app.ui.timeline.playblast_dialog.resumable_cache = None;
         let params = build_playblast_params(&dlg_snap, from, to, path);
@@ -887,16 +897,66 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
     }
 }
 
-fn resume_saved_export(app: &mut PhotocraftApp, info: &ExportPreviewInfo, resumable: ResumablePlayblastInfo) {
-    let mut dlg = app.ui.timeline.playblast_dialog.clone();
+fn apply_resumable_settings(dlg: &mut PlayblastDialogState, resumable: &ResumablePlayblastInfo) {
     dlg.format = match resumable.format.as_str() {
         "mov" => PlayblastFormatChoice::Mov,
         "png" => PlayblastFormatChoice::PngSequence,
         "gif" => PlayblastFormatChoice::Gif,
         _ => PlayblastFormatChoice::Mp4,
     };
+    if let Some(q) = resumable.quality.as_deref() {
+        dlg.quality = match q.to_ascii_lowercase().as_str() {
+            "draft720p" | "draft" | "720p" => PlayblastQualityChoice::Hd720p,
+            "1080p" | "hd1080p" | "fit1080p" => PlayblastQualityChoice::Hd1080p,
+            _ => PlayblastQualityChoice::Original,
+        };
+    } else if let Some(milli) = resumable.scale_milli {
+        dlg.quality = if milli <= 300 {
+            PlayblastQualityChoice::Quarter25
+        } else if milli <= 600 {
+            PlayblastQualityChoice::Half50
+        } else {
+            PlayblastQualityChoice::Original
+        };
+    }
+    if let Some(preset) = resumable.video_preset.as_deref() {
+        dlg.video_preset = match preset.to_ascii_lowercase().as_str() {
+            "fast" => PlayblastVideoPresetChoice::Fast,
+            "high" => PlayblastVideoPresetChoice::High,
+            _ => PlayblastVideoPresetChoice::Balanced,
+        };
+    }
+    if let Some(enc) = resumable.encoder.as_deref() {
+        dlg.encoder = match enc {
+            "libx264" => PlayblastEncoderChoice::Cpu,
+            "h264_nvenc" => PlayblastEncoderChoice::Nvenc,
+            "h264_amf" => PlayblastEncoderChoice::Amf,
+            "h264_qsv" => PlayblastEncoderChoice::Qsv,
+            "h264_mf" => PlayblastEncoderChoice::MediaFoundation,
+            "h264_videotoolbox" => PlayblastEncoderChoice::VideoToolbox,
+            _ => PlayblastEncoderChoice::Auto,
+        };
+    }
+    if let Some(use_camera) = resumable.use_camera {
+        dlg.use_camera = use_camera;
+    }
+    if let Some(include_audio) = resumable.include_audio {
+        dlg.include_audio = include_audio;
+    }
+    if let Some(transparent_bg) = resumable.transparent_bg {
+        dlg.transparent_bg = transparent_bg;
+    }
+}
+
+fn resume_saved_export(app: &mut PhotocraftApp, info: &ExportPreviewInfo, resumable: ResumablePlayblastInfo) {
+    let mut dlg = app.ui.timeline.playblast_dialog.clone();
+    apply_resumable_settings(&mut dlg, &resumable);
+    if let Some(id) = info.doc_id {
+        dlg.last_export_by_doc.insert(id, resumable.path.clone());
+    }
     dlg.last_export_path = Some(resumable.path.clone());
     dlg.resumable_cache = None;
+    dlg.resumable_cache_doc = info.doc_id;
     app.ui.timeline.playblast_dialog = dlg.clone();
     let params = build_playblast_params(&dlg, resumable.from, resumable.to, resumable.path);
     if let Err(e) = execute_playblast_command(app, info.doc_id, params) {
@@ -989,8 +1049,12 @@ pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if dlg.cached_ffmpeg.is_none() {
             dlg.refresh_ffmpeg_cache(&info.configured_ffmpeg);
         }
+        if dlg.resumable_cache_doc != info.doc_id {
+            dlg.resumable_cache = None;
+            dlg.resumable_cache_doc = info.doc_id;
+        }
         if info.running_job.is_none() && dlg.resumable_cache.is_none() {
-            dlg.refresh_resumable_cache(&info.stem);
+            dlg.refresh_resumable_cache(info.doc_id, &info.stem);
         }
         let resolved_ffmpeg = dlg.cached_ffmpeg.as_ref().and_then(|c| c.as_deref()).map(str::to_string);
         let mut actions = DialogActions::default();
@@ -1114,6 +1178,8 @@ mod tests {
             ffmpeg_input: "C:/ffmpeg/bin/ffmpeg.exe".into(),
             cached_ffmpeg: Some(Some("C:/ffmpeg/bin/ffmpeg.exe".into())),
             resumable_cache: Some(None),
+            resumable_cache_doc: Some(photocraft_doc::DocId(7)),
+            last_export_by_doc: std::collections::HashMap::from([(photocraft_doc::DocId(7), "C:/renders/shot01.mp4".into())]),
         };
         let raw = serde_json::to_string(&dlg).unwrap();
         let restored: PlayblastDialogState = serde_json::from_str(&raw).unwrap();
@@ -1130,6 +1196,8 @@ mod tests {
         assert!(restored.ffmpeg_input.is_empty());
         assert!(restored.cached_ffmpeg.is_none());
         assert!(restored.resumable_cache.is_none());
+        assert!(restored.resumable_cache_doc.is_none());
+        assert!(restored.last_export_by_doc.is_empty());
         assert_eq!((restored.custom_from_1, restored.custom_to_1), (1, 1));
         dlg.open = false;
 

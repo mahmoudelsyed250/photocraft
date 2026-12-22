@@ -513,6 +513,8 @@ pub struct PhotocraftApp {
     /// Files dropped on the canvas still to place, one Free Transform at a time, each with the
     /// document it was dropped on.
     pub(crate) drop_places: std::collections::VecDeque<(DocId, file_open::DropPlace)>,
+    /// Deferred choice modal when `>= 10` flat images are dropped on Canvas (or `> 64` elsewhere).
+    pub(crate) pending_canvas_drop: Option<file_open::PendingCanvasDrop>,
     /// The document each of `ui.views` belongs to, as of the last [`Self::sync_views`].
     view_docs: Vec<DocId>,
     /// The document `ui.selected_path` belongs to, as of the last [`Self::sync_views`]: a Paths

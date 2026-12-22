@@ -79,6 +79,8 @@ pub struct PlaceJob {
     pub name: String,
     /// The document it lands in: Free Transform starts only while that one is in view.
     pub doc: DocId,
+    /// When `true`, skip interactive Free Transform so batch canvas drops commit automatically.
+    pub auto_commit: bool,
 }
 
 /// The job command of a background save.
@@ -236,9 +238,15 @@ pub(crate) fn start_place_bytes(app: &mut PhotocraftApp, name: &str, bytes: Vec<
 /// `name`) began in the background: when it lands, Free Transform starts on its layer and the
 /// next dropped file is placed (see `on_event`). False when it already ran (nothing to follow).
 pub(crate) fn track_place(app: &mut PhotocraftApp, name: &str, started: &Value) -> bool {
+    track_place_with(app, name, started, false)
+}
+
+/// Like [`track_place`], optionally enabling `auto_commit` so batch canvas placements skip Free
+/// Transform and advance immediately to the next queued file.
+pub(crate) fn track_place_with(app: &mut PhotocraftApp, name: &str, started: &Value, auto_commit: bool) -> bool {
     let job = started.get("pending").and_then(Value::as_bool).filter(|pending| *pending).and_then(|_| started.get("job")?.as_u64());
     let (Some(job), Some(doc)) = (job, app.session.active().map(|st| st.doc.id)) else { return false };
-    app.jobs.place = Some(PlaceJob { job: JobId(job), name: crate::file_open::display_name(name), doc });
+    app.jobs.place = Some(PlaceJob { job: JobId(job), name: crate::file_open::display_name(name), doc, auto_commit });
     true
 }
 
@@ -249,8 +257,10 @@ fn finish_place(app: &mut PhotocraftApp, ctx: &egui::Context, place: PlaceJob, o
     match outcome {
         JobOutcome::Done(result) => {
             // The tab can change while the file is placed: the box opens only on the document it
-            // was placed in, and never over another one. An image placed into a frame has none.
-            if app.ui.transform.is_none()
+            // was placed in, and never over another one. An image placed into a frame or via
+            // batch auto-commit has none.
+            if !place.auto_commit
+                && app.ui.transform.is_none()
                 && result.get("frame").and_then(Value::as_u64).is_none()
                 && app.session.active().is_some_and(|st| st.doc.id == place.doc)
                 && let Err(e) = crate::transform_tool::begin_placed(app, ctx)
@@ -260,10 +270,26 @@ fn finish_place(app: &mut PhotocraftApp, ctx: &egui::Context, place: PlaceJob, o
         }
         JobOutcome::Failed(err) => app.place_failed(&place.name, &err),
         JobOutcome::Cancelled if app.session.documents().iter().any(|st| st.doc.id == place.doc) => {
-            app.ui.status = crate::i18n::fmt(tl!("Cancelled placing {name}"), &[("name", &place.name)]);
+            if place.auto_commit {
+                let remaining = app.cancel_auto_commit_drops(place.doc);
+                app.ui.status = if remaining > 0 {
+                    crate::i18n::fmt(
+                        tl!("Cancelled placing {name} and {remaining} remaining image(s)"),
+                        &[("name", &place.name), ("remaining", &remaining.to_string())],
+                    )
+                } else {
+                    crate::i18n::fmt(tl!("Cancelled placing {name}"), &[("name", &place.name)])
+                };
+            } else {
+                app.ui.status = crate::i18n::fmt(tl!("Cancelled placing {name}"), &[("name", &place.name)]);
+            }
             app.ui.status_error = false;
         }
-        JobOutcome::Cancelled => {}
+        JobOutcome::Cancelled => {
+            if place.auto_commit {
+                app.cancel_auto_commit_drops(place.doc);
+            }
+        }
     }
     app.place_next_dropped(ctx);
 }

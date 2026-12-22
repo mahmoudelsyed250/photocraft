@@ -548,19 +548,18 @@ pub fn has_uncached_current_linked_frame(doc: &Document) -> bool {
 }
 
 /// Returns `true` when every visible layer holding a `LinkedSequence` at `frame` is already
-/// displaying a raster surface whose tile identity matches the cached surface for `(frame, div)`.
+/// displaying a raster surface whose tile identity matches the cached surface for `(frame, div)`
+/// (or, during direct reduced-resolution playback, has its reduced frame cached for GPU compositing).
 pub fn all_visible_linked_layers_synced(doc: &Document, frame: usize) -> bool {
-    let div = crate::linked_seq_cache::preview_divisor();
-    let f = doc.pixel_format();
-    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
-    fn walk(
-        layers: &[Layer],
+    #[derive(Clone, Copy)]
+    struct SyncCheckCtx {
         frame: usize,
         doc_size: photocraft_geom::Size,
         target_fmt: photocraft_color::PixelFormat,
         div: u8,
-        depth: usize,
-    ) -> bool {
+        direct_reduced: bool,
+    }
+    fn walk(layers: &[Layer], ctx: SyncCheckCtx, depth: usize) -> bool {
         if depth > photocraft_doc::MAX_GROUP_DEPTH {
             return true;
         }
@@ -572,24 +571,34 @@ pub fn all_visible_linked_layers_synced(doc: &Document, frame: usize) -> bool {
                 && let Some(seq) = &v.linked
                 && !v.is_empty()
             {
-                let at = frame.min(v.len().saturating_sub(1));
+                let at = ctx.frame.min(v.len().saturating_sub(1));
                 if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|cel| cel.linked_index) {
-                    let matched = matches!(&l.content, LayerContent::Raster(shown)
-                        if crate::linked_seq_cache::cached_surface_matches(seq, idx, doc_size, target_fmt, div, shown));
+                    let matched = if ctx.direct_reduced {
+                        crate::linked_seq_cache::is_cached(seq, idx, ctx.doc_size, ctx.target_fmt, ctx.div)
+                    } else {
+                        matches!(&l.content, LayerContent::Raster(shown)
+                            if crate::linked_seq_cache::cached_surface_matches(seq, idx, ctx.doc_size, ctx.target_fmt, ctx.div, shown))
+                    };
                     if !matched {
                         return false;
                     }
                 }
             }
             if let Some(ch) = l.children()
-                && !walk(ch, frame, doc_size, target_fmt, div, depth + 1)
+                && !walk(ch, ctx, depth + 1)
             {
                 return false;
             }
         }
         true
     }
-    walk(&doc.layers, frame, doc.size, target_fmt, div, 0)
+    let div = crate::linked_seq_cache::preview_divisor();
+    let f = doc.pixel_format();
+    let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+    let direct_reduced = div > 1
+        && crate::linked_seq_cache::is_playback_active()
+        && crate::linked_seq_cache::can_use_direct_reduced_playback(doc);
+    walk(&doc.layers, SyncCheckCtx { frame, doc_size: doc.size, target_fmt, div, direct_reduced }, 0)
 }
 
 fn layer_tree_needs_linked_sync(
@@ -707,8 +716,8 @@ fn has_ready_linked_update(layers: &[Layer], cur: usize, doc_size: photocraft_ge
         {
             let at = cur.min(v.len().saturating_sub(1));
             if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-                && let Some(cached) = crate::linked_seq_cache::lookup_cached(seq, idx, doc_size, target_fmt, div)
-                && !same_surface_tiles(shown, &cached)
+                && crate::linked_seq_cache::is_cached(seq, idx, doc_size, target_fmt, div)
+                && !crate::linked_seq_cache::cached_surface_matches(seq, idx, doc_size, target_fmt, div, shown)
             {
                 return true;
             }
@@ -788,7 +797,7 @@ pub fn refresh_ready_linked_frames(s: &mut Session) -> bool {
 }
 
 /// Re-syncs the active document's linked layers after a preview quality change (no history step).
-pub(crate) fn resync_linked_after_quality_change(s: &mut Session) {
+pub fn resync_linked_after_quality_change(s: &mut Session) {
     let Some(st) = s.active_mut() else { return };
     if !doc_has_linked_video(&st.doc) {
         return;
@@ -2171,5 +2180,105 @@ mod linked_sync_tests {
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(st.revision, rev_before + 1);
         assert!(st.last_damage.is_none());
+    }
+
+    #[test]
+    fn direct_reduced_playback_sync_check_uses_reduced_cache_and_resyncs_on_stop() {
+        struct RestoreGlobals(u8, bool);
+        impl Drop for RestoreGlobals {
+            fn drop(&mut self) {
+                crate::linked_seq_cache::set_preview_divisor(self.0);
+                crate::linked_seq_cache::set_playback_active(self.1);
+            }
+        }
+        let _guard = RestoreGlobals(
+            crate::linked_seq_cache::preview_divisor(),
+            crate::linked_seq_cache::is_playback_active(),
+        );
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
+        let size = Size::new(8, 8);
+        let fmt = PixelFormat::RGBA8;
+
+        let seq = LinkedSequence {
+            base_dir: format!("__test_direct_reduced_sync_{}", std::process::id()),
+            files: vec!["f0.png".into(), "f1.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        };
+
+        let mut s0 = Surface::new(fmt);
+        s0.fill_rect(Rect::new(0, 0, 8, 8), &[1.0, 0.0, 0.0, 1.0]);
+        let r1 = crate::linked_seq_cache::ReducedLinkedFrame {
+            width: 4,
+            height: 4,
+            ox: 0,
+            oy: 0,
+            full_w: 8,
+            full_h: 8,
+            div: 2,
+            has_alpha: false,
+            rgba8: std::sync::Arc::new([0, 220, 40, 255].repeat(4 * 4)),
+        };
+
+        let k0 = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 0, size, fmt, 2);
+        let k1 = crate::linked_seq_cache::LinkedFrameKey::from_seq(&seq, 1, size, fmt, 2);
+        crate::linked_seq_cache::insert_cached(k0, s0.clone());
+        crate::linked_seq_cache::insert_cached_reduced(k1, r1);
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(fmt)], vec![VideoData::EMPTY; 2], 24.0);
+        let mut c0 = Cel::blank(fmt);
+        c0.linked_index = Some(0);
+        let id0 = v.push_cel(c0);
+        let mut c1 = Cel::blank(fmt);
+        c1.linked_index = Some(1);
+        let id1 = v.push_cel(c1);
+        v.exposure[0] = id0;
+        v.exposure[1] = id1;
+        v.linked = Some(std::sync::Arc::new(seq));
+        v.show_altered = true;
+
+        let mut layer = Layer::raster("LinkedSeq", fmt);
+        layer.video = Some(v);
+        if let LayerContent::Raster(shown) = &mut layer.content {
+            *shown = s0.clone();
+        }
+        let lid = layer.id;
+
+        {
+            let st = s.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            doc.layers.clear();
+            let mut tl = Timeline::new(2, 24.0);
+            tl.current = 1;
+            doc.timeline = Some(tl);
+            doc.layers.push(layer);
+            st.doc = std::sync::Arc::new(doc);
+        }
+
+        crate::linked_seq_cache::set_preview_divisor(2);
+        crate::linked_seq_cache::set_playback_active(true);
+
+        {
+            let st = s.active().unwrap();
+            assert!(crate::linked_seq_cache::can_use_direct_reduced_playback(&st.doc));
+            // During active direct reduced playback, frame 1 is ready from ReducedLinkedFrame even
+            // while layer.content still holds frame 0's stale surface.
+            assert!(all_visible_linked_layers_synced(&st.doc, 1));
+        }
+
+        // Stopping playback disables direct reduced mode: layer.content is now stale until resynced.
+        crate::linked_seq_cache::set_playback_active(false);
+        assert!(!all_visible_linked_layers_synced(&s.active().unwrap().doc, 1));
+
+        resync_linked_after_quality_change(&mut s);
+        let st = s.active().unwrap();
+        assert!(all_visible_linked_layers_synced(&st.doc, 1));
+        let LayerContent::Raster(shown_after) = &st.doc.layer(lid).unwrap().content else {
+            panic!("expected raster linked layer");
+        };
+        assert!(!same_surface_tiles(shown_after, &s0), "stop resync must update layer.content to frame 1");
     }
 }

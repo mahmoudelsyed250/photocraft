@@ -2168,3 +2168,121 @@ fn timeline_drop_skips_stray_files_in_multi_drop_and_audio_studio_wins_overlap()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolve_drop_pos_prefers_live_timeline_over_stale_canvas_but_keeps_latched_timeline() {
+    let canvas_pos = egui::pos2(300.0, 180.0);
+    let timeline_pos = egui::pos2(420.0, 520.0);
+    let away_pos = egui::pos2(950.0, 40.0);
+
+    // (a) Stale latched hover position frozen over Canvas during a huge OLE stall, while live_at
+    // is released over Timeline -> must pick live_at so drop lands on Timeline.
+    let resolved_a = resolve_drop_pos(DropPosInput {
+        live_at: Some(timeline_pos),
+        latched_hover_pos: Some(canvas_pos),
+        latched_hover_ms: 1000.0,
+        now_ms: 4500.0,
+        dropped_count: 36_000,
+        live_hits_timeline: true,
+        latched_hits_timeline: false,
+        live_in_viewport: true,
+    });
+    assert_eq!(resolved_a, Some(timeline_pos));
+
+    // (b) Latched hover position on Timeline, then user moved pointer away after slow release ->
+    // must keep latched_hover_pos so the release frame on Timeline is preserved.
+    let resolved_b = resolve_drop_pos(DropPosInput {
+        live_at: Some(away_pos),
+        latched_hover_pos: Some(timeline_pos),
+        latched_hover_ms: 1000.0,
+        now_ms: 1400.0,
+        dropped_count: 500,
+        live_hits_timeline: false,
+        latched_hits_timeline: true,
+        live_in_viewport: false,
+    });
+    assert_eq!(resolved_b, Some(timeline_pos));
+}
+
+#[test]
+fn canvas_drop_ten_or_more_images_prompts_while_nine_places_directly() {
+    let ctx = egui::Context::default();
+    let canvas_pos = Some(egui::pos2(300.0, 300.0));
+
+    // 9 flat images on Canvas: bypasses prompt and queues directly for normal Place + Free Transform.
+    let mut app9 = app_with_canvas();
+    let nine: Vec<_> = (1..=9).map(|i| dropped(format!("/pics/img_{i:02}.png"), Err("unused".into()))).collect();
+    app9.open_dropped(&ctx, nine, canvas_pos);
+    assert!(app9.pending_canvas_drop.is_none(), "9 images must not open the multi-drop modal");
+    assert_eq!(app9.drop_places.len(), 9);
+    assert!(app9.drop_places.iter().all(|(_, p)| !p.is_auto_commit()));
+
+    // 10 flat images on Canvas: opens pending_canvas_drop without queueing drop_places.
+    let mut app10 = app_with_canvas();
+    let ten: Vec<_> = (1..=10).map(|i| dropped(format!("/pics/img_{i:02}.png"), Err("unused".into()))).collect();
+    app10.open_dropped(&ctx, ten, canvas_pos);
+    assert!(app10.drop_places.is_empty(), "10+ images must wait for modal choice instead of queueing");
+    let pending10 = app10.pending_canvas_drop.as_ref().expect("10 images on canvas must open prompt");
+    assert_eq!(pending10.image_paths.len(), 10);
+    assert!(pending10.from_canvas);
+    assert!(pending10.image_paths.len() <= MAX_BATCH_CANVAS_LAYERS);
+
+    // >64 flat images on Canvas (or elsewhere): opens prompt and disables Place on Canvas as Layers.
+    let mut app65 = app_with_canvas();
+    let docs_before = app65.session.documents().len();
+    let sixty_five: Vec<_> = (1..=65).map(|i| dropped(format!("/pics/frame_{i:04}.png"), Err("unused".into()))).collect();
+    app65.open_dropped(&ctx, sixty_five, Some(egui::pos2(10.0, 10.0)));
+    assert_eq!(app65.session.documents().len(), docs_before, ">64 images outside canvas must not open tabs");
+    let pending65 = app65.pending_canvas_drop.take().expect(">64 images must open prompt");
+    assert_eq!(pending65.image_paths.len(), 65);
+    assert!(pending65.image_paths.len() > MAX_BATCH_CANVAS_LAYERS);
+    // Attempting PlaceLayers above MAX_BATCH_CANVAS_LAYERS must be a no-op.
+    apply_multi_drop_action(&mut app65, &ctx, pending65, MultiDropAction::PlaceLayers);
+    assert!(app65.drop_places.is_empty());
+}
+
+#[test]
+fn batch_canvas_place_auto_commits_smart_objects_without_free_transform() {
+    let dir = scratch("batch-canvas-smart-place");
+    let mut paths = Vec::new();
+    for i in [10, 2, 1] {
+        let p = dir.join(format!("shot_{i}.png"));
+        std::fs::write(&p, png_bytes(4, 4)).unwrap();
+        paths.push(p.to_string_lossy().into_owned());
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = app_with_canvas();
+    let doc_id = app.session.active().unwrap().doc.id;
+    let layers_before = layer_count(&app);
+
+    let pending = PendingCanvasDrop {
+        doc: doc_id,
+        image_paths: paths,
+        drop_frame_layer: None,
+        target_frame: 0,
+        from_canvas: true,
+    };
+    apply_multi_drop_action(&mut app, &ctx, pending, MultiDropAction::PlaceLayers);
+
+    assert!(app.ui.transform.is_none(), "batch canvas place must auto-commit without opening Free Transform");
+    assert!(app.drop_places.is_empty(), "inline batch canvas place must drain all queued items");
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), layers_before + 3);
+    let added = &st.doc.layers[layers_before..];
+    let names: Vec<&str> = added.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["shot_1", "shot_2", "shot_10"]);
+    for layer in added {
+        match &layer.content {
+            photocraft_doc::LayerContent::Smart(so) => {
+                assert!(
+                    matches!(so.source, photocraft_doc::SmartSource::Embedded { .. }),
+                    "batch canvas place must embed lossless original bytes as Smart Object"
+                );
+            }
+            other => panic!("expected embedded Smart Object layer, got {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

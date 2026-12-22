@@ -995,7 +995,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let display_key = texture_key(display.as_deref(), &doc);
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
     let committed_stamp = app.session.documents().get(idx)?.doc.content_stamp(cur_frame);
-    if display.is_none()
+    if display.as_deref().is_none_or(|d| d.is_identity())
         && let Some(proxy) = try_gpu_direct_reduced_linked_proxy(app, &gpu, &doc, committed_stamp, display_key, cur_frame, div)
     {
         return Some(proxy);
