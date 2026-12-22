@@ -1795,13 +1795,25 @@ impl Session {
         self.jobs.spawn = background;
         // Commands this one runs on its own behalf journal after this mark (#3067).
         let nested_from = self.journal.len();
+        let playhead_nav = matches!(
+            id,
+            "timeline.setFrame" | "timeline.nextFrame" | "timeline.previousFrame" | "animation.setPreviewQuality"
+        );
         let pre_selected = if self.actions.recording.is_some() { self.active().map(|st| st.selected_layers()) } else { None };
-        let mut record_before = crate::actions_record::Before::capture(self);
+        let mut record_before = if playhead_nav {
+            crate::actions_record::Before::default()
+        } else {
+            crate::actions_record::Before::capture(self)
+        };
         // A replayable command is recorded as one step, so recording pauses while it runs: an
         // action it plays (a script step) must not flush the steps it ran so far into the action
         // being recorded, nor move the recording mark past the entries it is about to replace.
         let recording = if spec.journal && crate::actions_cmds::replayable(id) { self.actions.recording.take() } else { None };
-        let before = self.active().map(|st| (st.doc.clone(), st.revision));
+        let before = if playhead_nav {
+            None
+        } else {
+            self.active().map(|st| (st.doc.clone(), st.revision))
+        };
         let docs_before: Vec<_> = self.docs.iter().map(|st| st.doc.id).collect();
         // Last-resort guard (AGENTS.md, Never crash): a command that panics anyway fails with an
         // error instead of taking the app down. `edit` only commits a document after its closure

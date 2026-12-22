@@ -670,6 +670,9 @@ pub struct TimelineUi {
     /// Latest hovered 0-based frame index inside the exposure strip or stack grid.
     #[serde(default, skip)]
     pub hovered_frame: Option<usize>,
+    /// Per-drag O(1) cache for OS hovered-file classification (zero repeated `is_dir()` syscalls).
+    #[serde(default, skip)]
+    pub(crate) hover_drop_cache: Option<crate::file_open::HoveredDropCache>,
     /// Screen rectangle of the Light Table split toolbar button for click-outside guards.
     #[serde(default, skip)]
     pub light_table_btn_rect: Option<Rect>,
@@ -1086,6 +1089,7 @@ impl Default for TimelineUi {
             last_strip_rect: None,
             last_strip_content_x0: None,
             hovered_frame: None,
+            hover_drop_cache: None,
             light_table_btn_rect: None,
             light_table_opened_pass: 0,
             light_table_opened_frame: 0,
@@ -1441,8 +1445,9 @@ impl TimelineUi {
     /// then current Playhead).
     pub fn drop_target_frame(&self, doc: &Document, at: Option<egui::Pos2>) -> usize {
         let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
+        let in_audio_panel = at.is_some_and(|pos| self.last_audio_studio_rect.is_some_and(|r| r.contains(pos)));
         if let (Some(pos), Some(lane_r), Some(x0)) = (at, self.audio_studio_lane_rect, self.audio_studio_content_x0)
-            && lane_r.contains(pos)
+            && (lane_r.contains(pos) || (in_audio_panel && (lane_r.left()..=lane_r.right()).contains(&pos.x)))
         {
             let p = crate::panels::timeline_ruler::clamp_pitch_range(
                 self.audio_studio_pitch,
@@ -1452,8 +1457,10 @@ impl TimelineUi {
             );
             return (((pos.x - x0) / p).floor().max(0.0) as usize).min(max_f);
         }
-        if let (Some(pos), Some(strip_r), Some(x0)) = (at, self.last_strip_rect, self.last_strip_content_x0)
-            && strip_r.contains(pos)
+        if !in_audio_panel
+            && let (Some(pos), Some(strip_r), Some(x0)) = (at, self.last_strip_rect, self.last_strip_content_x0)
+            && (strip_r.contains(pos)
+                || (self.last_rect.is_some_and(|r| r.contains(pos)) && (strip_r.left()..=strip_r.right()).contains(&pos.x)))
         {
             let p = clamp_pitch(self.cell_pitch);
             return (((pos.x - x0) / p).floor().max(0.0) as usize).min(max_f);
@@ -2632,6 +2639,7 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.camera_graph = cam_graph;
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     app.ui.timeline.camera_stretch_factor = cam_stretch_factor;
+    drop(doc);
     let ctx = ui.ctx().clone();
     apply_camera_studio_result(app, &ctx, res);
 }
@@ -2735,6 +2743,7 @@ pub fn camera_settings_tab_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tab:
         2 => crate::panels::timeline_camera::paint_camera_shake_tab(ui, &t, &cam_state, &mut cam_rename_buf, &mut res),
         _ => crate::panels::timeline_camera::paint_camera_post_fx_tab(ui, &t, &cam_state, &mut cam_rename_buf, &mut res),
     });
+    drop(doc);
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     let ctx = ui.ctx().clone();
     apply_camera_studio_result(app, &ctx, res);
@@ -2758,6 +2767,7 @@ pub fn camera_quick_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         crate::panels::timeline_camera::paint_camera_full_settings(ui, &t, &cam_state, &mut cam_rename_buf, false, &mut res);
     });
+    drop(doc);
     app.ui.timeline.camera_rename_buf = cam_rename_buf;
     let ctx = ui.ctx().clone();
     apply_camera_studio_result(app, &ctx, res);
@@ -2805,6 +2815,7 @@ pub fn anim_color_suite_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.timeline.playing = false;
         app.audio_player.stop();
     }
+    drop(doc_cloned);
     crate::panels::timeline_anim_tools::apply_anim_tools_collect(app, anim_out);
 }
 
@@ -4335,7 +4346,7 @@ fn unified_frame_strip(
         let total_w = (audio_scroll_len as f32 * p).max(ui.available_width().max(1.0));
         let (strip_rect, _) = ui.allocate_exact_size(vec2(total_w, CELL_H), Sense::hover());
         out.strip_content_x0 = Some(strip_rect.left());
-        if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos())
             && vis.contains(pos)
         {
             let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
@@ -6227,6 +6238,7 @@ fn render_timeline_contents(
         if app.ui.docking.is_some() {
             *last_header_rect = None;
         }
+        *last_strip_rect = None;
         ui.weak(tl!("Open a document to use the timeline."));
         return;
     }
@@ -6235,6 +6247,7 @@ fn render_timeline_contents(
         if app.ui.docking.is_some() {
             *last_header_rect = None;
         }
+        *last_strip_rect = None;
         render_empty_timeline_cta(app, ui, collected);
         return;
     };
@@ -6639,7 +6652,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     );
     if let Some((a, b)) = c.camera_fit_range {
         let span = (b.saturating_sub(a) + 2).max(4) as f32;
-        let strip_w = app.ui.timeline.last_strip_rect.map_or(420.0, |r| (r.width() - 160.0).max(160.0));
+        let strip_w = app.ui.timeline.last_strip_rect.map_or(420.0, |r| r.width().max(160.0));
         let fitted = clamp_pitch(strip_w / span);
         let target_sx = (a as f32 * fitted).max(0.0);
         if app.ui.timeline.sync_zoom_scroll {
@@ -8171,6 +8184,200 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         crate::panels::timeline_anim_3b::paint_pose_bank_drag_ghost(ctx);
     }
     crate::panels::timeline_playblast::show_dialogs(app, ctx);
+    paint_drop_overlay(app, ctx);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropOverlayPanel {
+    Timeline,
+    AudioStudio,
+}
+
+#[derive(Debug, PartialEq)]
+struct DropOverlayPlan {
+    panel: DropOverlayPanel,
+    highlight_rect: Rect,
+    insertion_line: Option<(f32, f32, f32)>,
+    track_rect: Option<Rect>,
+    badge: String,
+}
+
+fn format_drop_overlay_badge(
+    panel: DropOverlayPanel,
+    kind: crate::file_open::HoveredDropKind,
+    target_frame_1based: usize,
+    linked_hint: bool,
+) -> Option<String> {
+    use crate::file_open::HoveredDropKind;
+    match panel {
+        DropOverlayPanel::AudioStudio => match kind {
+            HoveredDropKind::Audio(1) | HoveredDropKind::Generic(1) => {
+                Some(format!("Drop 1 audio file at Frame {target_frame_1based}"))
+            }
+            HoveredDropKind::Audio(n) | HoveredDropKind::Generic(n) => {
+                Some(format!("Drop {n} audio files at Frame {target_frame_1based}"))
+            }
+            _ => None,
+        },
+        DropOverlayPanel::Timeline => match kind {
+            HoveredDropKind::Images(1) => Some(format!("Drop 1 image at Frame {target_frame_1based}")),
+            HoveredDropKind::Images(n) if n > 64 && linked_hint => {
+                Some(format!("Drop {n} images at Frame {target_frame_1based} (Linked)"))
+            }
+            HoveredDropKind::Images(n) => Some(format!("Drop {n} images at Frame {target_frame_1based}")),
+            HoveredDropKind::Folder(_) => Some(format!("Drop folder sequence at Frame {target_frame_1based} (Linked)")),
+            HoveredDropKind::Audio(1) => Some(format!("Drop 1 audio file at Frame {target_frame_1based}")),
+            HoveredDropKind::Audio(n) => Some(format!("Drop {n} audio files at Frame {target_frame_1based}")),
+            HoveredDropKind::Mixed(n) | HoveredDropKind::Generic(n) => {
+                Some(format!("Drop {n} items at Frame {target_frame_1based}"))
+            }
+            HoveredDropKind::Unsupported => None,
+        },
+    }
+}
+
+fn resolve_drop_overlay_panel(
+    tl_ui: &TimelineUi,
+    pos: egui::Pos2,
+    cur_frame: u64,
+    kind: crate::file_open::HoveredDropKind,
+) -> Option<(DropOverlayPanel, Rect)> {
+    use crate::file_open::HoveredDropKind;
+    if kind == HoveredDropKind::Unsupported {
+        return None;
+    }
+    if let Some(audio_rect) = tl_ui.fresh_audio_studio_rect(cur_frame)
+        && audio_rect.contains(pos)
+    {
+        return matches!(kind, HoveredDropKind::Audio(_) | HoveredDropKind::Generic(_))
+            .then_some((DropOverlayPanel::AudioStudio, audio_rect));
+    }
+    if tl_ui.open
+        && let Some(tl_rect) = tl_ui.last_rect
+        && tl_rect.contains(pos)
+    {
+        return Some((DropOverlayPanel::Timeline, tl_rect));
+    }
+    None
+}
+
+fn overlay_insertion_line(
+    tl_ui: &TimelineUi,
+    doc: &Document,
+    panel: DropOverlayPanel,
+    target_frame: usize,
+) -> Option<(f32, f32, f32)> {
+    match panel {
+        DropOverlayPanel::AudioStudio => {
+            let lane_r = tl_ui.audio_studio_lane_rect?;
+            let x0 = tl_ui.audio_studio_content_x0?;
+            let p = crate::panels::timeline_ruler::clamp_pitch_range(
+                tl_ui.audio_studio_pitch,
+                crate::panels::timeline_ruler::MIN_TIMELINE_PITCH,
+                crate::panels::timeline_ruler::MAX_TIMELINE_PITCH,
+                24.0,
+            );
+            let x = (x0 + target_frame as f32 * p).clamp(lane_r.left(), lane_r.right());
+            Some((x, lane_r.top(), lane_r.bottom()))
+        }
+        DropOverlayPanel::Timeline => {
+            doc.timeline.as_ref()?;
+            let strip_r = tl_ui.last_strip_rect?;
+            let x0 = tl_ui.last_strip_content_x0?;
+            let p = clamp_pitch(tl_ui.cell_pitch);
+            let x = (x0 + target_frame as f32 * p).clamp(strip_r.left(), strip_r.right());
+            Some((x, strip_r.top(), strip_r.bottom()))
+        }
+    }
+}
+
+fn overlay_audio_track_rect(
+    tl_ui: &TimelineUi,
+    panel: DropOverlayPanel,
+    kind: crate::file_open::HoveredDropKind,
+    pos: egui::Pos2,
+) -> Option<Rect> {
+    use crate::file_open::HoveredDropKind;
+    if !matches!(kind, HoveredDropKind::Audio(_) | HoveredDropKind::Mixed(_) | HoveredDropKind::Generic(_)) {
+        return None;
+    }
+    let tid = tl_ui.audio_track_at(pos)?;
+    let rects = match panel {
+        DropOverlayPanel::AudioStudio => &tl_ui.audio_studio_track_rects,
+        DropOverlayPanel::Timeline => &tl_ui.audio_track_rects,
+    };
+    rects.iter().find(|(id, _)| *id == tid).map(|(_, r)| *r)
+}
+
+fn compute_drop_overlay_plan(
+    tl_ui: &TimelineUi,
+    doc: &Document,
+    pos: egui::Pos2,
+    cur_frame: u64,
+    kind: crate::file_open::HoveredDropKind,
+) -> Option<DropOverlayPlan> {
+    let (panel, panel_rect) = resolve_drop_overlay_panel(tl_ui, pos, cur_frame, kind)?;
+    let raw_highlight = match panel {
+        DropOverlayPanel::Timeline => tl_ui.last_strip_rect,
+        DropOverlayPanel::AudioStudio => tl_ui.audio_studio_lane_rect,
+    };
+    let highlight_rect = raw_highlight
+        .map(|r| r.intersect(panel_rect))
+        .filter(|r| r.is_positive())
+        .unwrap_or(panel_rect);
+    let target_frame = tl_ui.drop_target_frame(doc, Some(pos));
+    let badge = format_drop_overlay_badge(panel, kind, target_frame.saturating_add(1), tl_ui.import_linked)?;
+    let insertion_line = overlay_insertion_line(tl_ui, doc, panel, target_frame);
+    let track_rect = overlay_audio_track_rect(tl_ui, panel, kind, pos);
+    Some(DropOverlayPlan { panel, highlight_rect, insertion_line, track_rect, badge })
+}
+
+fn paint_drop_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if app.ui.timeline.scene.open || app.file_dialog_open() || app.session.active().is_none() {
+        app.ui.timeline.hover_drop_cache = None;
+        return;
+    }
+    let kind = ctx.input(|i| {
+        crate::file_open::classify_hovered_drop_cached(&mut app.ui.timeline.hover_drop_cache, &i.raw.hovered_files)
+    });
+    if kind == crate::file_open::HoveredDropKind::Unsupported {
+        return;
+    }
+    let Some(pos) = app.cursor_pos(ctx) else {
+        return;
+    };
+    let cur_frame = ctx.cumulative_frame_nr();
+    let Some(plan) = app
+        .session
+        .active()
+        .and_then(|st| compute_drop_overlay_plan(&app.ui.timeline, &st.doc, pos, cur_frame, kind))
+    else {
+        return;
+    };
+
+    let t = Tokens::get(ctx);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("timeline-drop-overlay")));
+    let r = plan.highlight_rect;
+    painter.rect_filled(r, egui::CornerRadius::from(4.0), t.accent_soft.gamma_multiply(0.14));
+    painter.rect_stroke(r, egui::CornerRadius::from(4.0), Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    if let Some(track_r) = plan.track_rect {
+        painter.rect_stroke(track_r, egui::CornerRadius::from(2.0), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    if let Some((x, top, bottom)) = plan.insertion_line {
+        painter.line_segment([pos2(x, top), pos2(x, bottom)], Stroke::new(2.0, t.accent));
+    }
+    let galley = painter.layout_no_wrap(plan.badge, egui::FontId::proportional(12.0), t.text);
+    let pill_size = galley.size() + vec2(16.0, 8.0);
+    let anchor_x = plan.insertion_line.map_or(pos.x, |(x, _, _)| x) - pill_size.x * 0.5;
+    let min_x = r.left() + 6.0;
+    let max_x = (r.right() - pill_size.x - 6.0).max(min_x);
+    let min_y = r.top() + 6.0;
+    let max_y = (r.bottom() - pill_size.y - 6.0).max(min_y);
+    let pill_min = pos2(anchor_x.clamp(min_x, max_x), min_y.min(max_y));
+    let pill = Rect::from_min_size(pill_min, pill_size);
+    painter.rect_filled(pill, egui::CornerRadius::from(6.0), t.card);
+    painter.rect_stroke(pill, egui::CornerRadius::from(6.0), Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    painter.galley(pill.min + vec2(8.0, 4.0), galley, t.text);
 }
 
 pub(crate) fn poll_linked_sequence_updates_for_canvas(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -9833,5 +10040,213 @@ mod tests {
         sync_timeline_selection_from_app(&mut app);
         assert!(!app.ui.timeline.camera_view_active);
         assert!(!app.ui.timeline.camera_edit_on_canvas);
+    }
+
+    #[test]
+    fn app_run_timeline_set_frame_keeps_unique_doc_and_zero_clone_video_ptrs() {
+        use std::sync::Arc;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+        app.run("timeline.create", json!({"duration": 64, "fps": 24.0})).unwrap();
+        app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let lid = app.session.active().unwrap().active_layer.unwrap();
+
+        // First step detaches from history snapshot so Arc::strong_count == 1.
+        app.run("timeline.setFrame", json!({"frame": 1})).unwrap();
+        let (cels_ptr, exposure_ptr) = {
+            let st = app.session.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            (v.cels.as_ptr(), v.exposure.as_ptr())
+        };
+
+        for f in 2..=6u64 {
+            app.run("timeline.setFrame", json!({"frame": f})).unwrap();
+            let st = app.session.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1, "frame {f} must stay uniquely owned");
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            assert_eq!(v.cels.as_ptr(), cels_ptr, "frame {f} must not clone cels Vec");
+            assert_eq!(v.exposure.as_ptr(), exposure_ptr, "frame {f} must not clone exposure Vec");
+        }
+    }
+
+    #[test]
+    fn hovered_drop_classifier_and_overlay_plan_handle_timeline_audio_studio_and_10k_files() {
+        use crate::file_open::{HoveredDropKind, classify_hovered_drop};
+        use std::path::PathBuf;
+
+        let dir = std::env::temp_dir().join(format!("photocraft-hover-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk = |p: PathBuf| egui::HoveredFile { path: Some(p), ..Default::default() };
+
+        assert_eq!(classify_hovered_drop(&[]), HoveredDropKind::Unsupported);
+        assert_eq!(classify_hovered_drop(&[mk(PathBuf::from("frame_01.PNG"))]), HoveredDropKind::Images(1));
+        assert_eq!(classify_hovered_drop(&[mk(PathBuf::from("track.WAV"))]), HoveredDropKind::Audio(1));
+        assert_eq!(classify_hovered_drop(&[mk(dir.clone())]), HoveredDropKind::Folder(1));
+        assert_eq!(
+            classify_hovered_drop(&[mk(PathBuf::from("a.png")), mk(PathBuf::from("b.mp3"))]),
+            HoveredDropKind::Mixed(2)
+        );
+        assert_eq!(classify_hovered_drop(&[mk(PathBuf::from("readme.txt"))]), HoveredDropKind::Unsupported);
+        assert_eq!(
+            classify_hovered_drop(&[egui::HoveredFile { path: None, ..Default::default() }]),
+            HoveredDropKind::Generic(1)
+        );
+
+        // 10,000 hovered files stay O(1): only the first 4 entries are sampled.
+        let mut huge: Vec<egui::HoveredFile> = (0..10_000)
+            .map(|i| mk(PathBuf::from(format!("C:\\seq\\frame_{i:05}.png"))))
+            .collect();
+        // Put a non-image past index 4 to prove sampling stays strictly O(1).
+        huge[9_999] = mk(PathBuf::from("C:\\seq\\ignored_tail.txt"));
+        assert_eq!(classify_hovered_drop(&huge), HoveredDropKind::Images(10_000));
+
+        // Overlay plan checks: Timeline vs Audio Studio acceptance and linked badge hint.
+        let mut s = photocraft_engine::Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 60, "fps": 24.0})).unwrap();
+        let doc = &s.active().unwrap().doc;
+
+        let tl_rect = Rect::from_min_size(pos2(0.0, 400.0), vec2(800.0, 200.0));
+        let strip_rect = Rect::from_min_size(pos2(100.0, 430.0), vec2(600.0, 38.0));
+        let audio_rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(600.0, 220.0));
+        let audio_lane = Rect::from_min_size(pos2(150.0, 140.0), vec2(500.0, 120.0));
+        let tl_ui = TimelineUi {
+            open: true,
+            import_linked: true,
+            last_rect: Some(tl_rect),
+            last_strip_rect: Some(strip_rect),
+            last_strip_content_x0: Some(100.0),
+            cell_pitch: 20.0,
+            last_audio_studio_rect: Some(audio_rect),
+            last_audio_studio_frame: 10,
+            audio_studio_lane_rect: Some(audio_lane),
+            audio_studio_content_x0: Some(150.0),
+            audio_studio_pitch: 10.0,
+            ..Default::default()
+        };
+
+        // >64 images on Timeline -> Linked badge + vertical insertion line at frame 3 (1-based 4).
+        let plan_imgs = compute_drop_overlay_plan(&tl_ui, doc, pos2(165.0, 445.0), 10, HoveredDropKind::Images(100))
+            .expect("timeline accepts image sequence hover");
+        assert_eq!(plan_imgs.panel, DropOverlayPanel::Timeline);
+        assert_eq!(plan_imgs.badge, "Drop 100 images at Frame 4 (Linked)");
+        assert!(plan_imgs.insertion_line.is_some());
+
+        // Audio Studio rejects images and folders (no accept overlay).
+        assert!(compute_drop_overlay_plan(&tl_ui, doc, pos2(200.0, 180.0), 10, HoveredDropKind::Images(10)).is_none());
+        assert!(compute_drop_overlay_plan(&tl_ui, doc, pos2(200.0, 180.0), 10, HoveredDropKind::Folder(1)).is_none());
+
+        // Audio Studio accepts audio hover and computes insertion line on Audio Studio lane.
+        let plan_audio = compute_drop_overlay_plan(&tl_ui, doc, pos2(205.0, 180.0), 10, HoveredDropKind::Audio(2))
+            .expect("audio studio accepts audio hover");
+        assert_eq!(plan_audio.panel, DropOverlayPanel::AudioStudio);
+        assert_eq!(plan_audio.badge, "Drop 2 audio files at Frame 6");
+        assert!(plan_audio.insertion_line.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_target_frame_projects_panel_x_and_overlay_highlights_strip_only() {
+        use crate::file_open::HoveredDropKind;
+
+        let mut s = photocraft_engine::Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 60, "fps": 24.0})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 9})).unwrap();
+        let doc = &s.active().unwrap().doc;
+
+        let tl_rect = Rect::from_min_size(pos2(0.0, 400.0), vec2(800.0, 220.0));
+        let strip_rect = Rect::from_min_size(pos2(180.0, 470.0), vec2(620.0, 140.0));
+        let audio_rect = Rect::from_min_size(pos2(50.0, 220.0), vec2(650.0, 260.0));
+        let audio_lane = Rect::from_min_size(pos2(260.0, 270.0), vec2(440.0, 200.0));
+        let tl_ui = TimelineUi {
+            open: true,
+            import_linked: true,
+            last_rect: Some(tl_rect),
+            last_strip_rect: Some(strip_rect),
+            last_strip_content_x0: Some(180.0),
+            cell_pitch: 20.0,
+            last_audio_studio_rect: Some(audio_rect),
+            last_audio_studio_frame: 12,
+            audio_studio_lane_rect: Some(audio_lane),
+            audio_studio_content_x0: Some(260.0),
+            audio_studio_pitch: 10.0,
+            hovered_frame: None,
+            ..Default::default()
+        };
+
+        // Inside Timeline panel vertically outside last_strip_rect (toolbar area, outside Audio Studio)
+        // projects pos.x horizontally onto last_strip_rect: (725 - 180) / 20 = 27.25 -> frame 27.
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(725.0, 420.0))), 27);
+
+        // Inside Timeline panel to the left of last_strip_rect (Stack header column) falls back to Playhead (9).
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(40.0, 520.0))), 9);
+
+        // Inside Audio Studio toolbar (above audio_lane, x inside lane) projects onto Audio Studio lane:
+        // (315 - 260) / 10 = 5.5 -> frame 5.
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(315.0, 240.0))), 5);
+
+        // Inside Audio Studio left track-name column overlapping Timeline's strip must NOT leak Timeline coords.
+        assert_eq!(tl_ui.drop_target_frame(doc, Some(pos2(210.0, 475.0))), 9);
+
+        // Overlay highlights only last_strip_rect for Timeline and audio_studio_lane_rect for Audio Studio.
+        let plan_tl = compute_drop_overlay_plan(&tl_ui, doc, pos2(725.0, 420.0), 12, HoveredDropKind::Images(4))
+            .expect("timeline overlay plan");
+        assert_eq!(plan_tl.panel, DropOverlayPanel::Timeline);
+        assert_eq!(plan_tl.highlight_rect, strip_rect);
+
+        let plan_audio = compute_drop_overlay_plan(&tl_ui, doc, pos2(315.0, 240.0), 12, HoveredDropKind::Audio(2))
+            .expect("audio studio overlay plan");
+        assert_eq!(plan_audio.panel, DropOverlayPanel::AudioStudio);
+        assert_eq!(plan_audio.highlight_rect, audio_lane);
+    }
+
+    #[test]
+    fn app_run_set_preview_quality_keeps_unique_doc_and_zero_clone_video_ptrs() {
+        use std::sync::Arc;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+        app.run("timeline.create", json!({"duration": 8, "fps": 24.0})).unwrap();
+        app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        let lid = app.session.active().unwrap().active_layer.unwrap();
+        {
+            let st = app.session.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            let layer = doc.layers.iter_mut().find(|l| l.id == lid).unwrap();
+            let v = layer.video.as_mut().unwrap();
+            v.linked = Some(Arc::new(photocraft_doc::LinkedSequence {
+                base_dir: format!("__test_ui_preview_quality_{}", std::process::id()),
+                files: vec!["f0.png".into(), "f1.png".into()],
+                ..Default::default()
+            }));
+            if let Some(c) = v.cels.first_mut() {
+                c.linked_index = Some(0);
+            }
+            st.doc = Arc::new(doc);
+        }
+
+        // Detach from history snapshot via one timeline.setFrame so Arc::strong_count == 1.
+        app.run("timeline.setFrame", json!({"frame": 1})).unwrap();
+        let (cels_ptr, exposure_ptr) = {
+            let st = app.session.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            (v.cels.as_ptr(), v.exposure.as_ptr())
+        };
+
+        for quality in ["half", "quarter", "full"] {
+            app.run("animation.setPreviewQuality", json!({"quality": quality})).unwrap();
+            let st = app.session.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1, "quality `{quality}` must keep unique doc");
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            assert_eq!(v.cels.as_ptr(), cels_ptr, "quality `{quality}` must not clone cels Vec");
+            assert_eq!(v.exposure.as_ptr(), exposure_ptr, "quality `{quality}` must not clone exposure Vec");
+        }
     }
 }

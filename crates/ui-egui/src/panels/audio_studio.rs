@@ -1246,39 +1246,37 @@ fn render_tracks_body(
     }
 }
 
-fn apply_fit_requests(
-    app: &mut PhotocraftApp,
-    tl: &Timeline,
-    audio: Option<&AudioTimeline>,
-    lane_w: f32,
-    fit_all: bool,
-    fit_clip: bool,
-) {
-    let mut fitted: Option<(f32, f32)> = None;
-    if fit_all {
-        let total = audio_scroll_frames(tl.duration.max(1), audio, tl.fps).max(4);
-        let new_p = clamp_studio_pitch((lane_w - 16.0).max(40.0) / total as f32);
-        fitted = Some((new_p, 0.0));
-    } else if fit_clip && let Some(audio) = audio {
-        let sel = app.ui.timeline.selection.selected_audio_clips();
-        let mut min_s = f64::INFINITY;
-        let mut max_s = 0.0_f64;
-        for tr in &audio.tracks {
-            for c in &tr.clips {
-                if sel.contains(&c.id) {
-                    min_s = min_s.min(c.timeline_start_sec);
-                    max_s = max_s.max(c.timeline_end_sec());
+fn apply_fit_requests(app: &mut PhotocraftApp, lane_w: f32, fit_all: bool, fit_clip: bool) {
+    let fitted: Option<(f32, f32)> = app.session.active().and_then(|st| {
+        let tl = st.doc.timeline.as_ref()?;
+        let audio = st.doc.audio.as_ref();
+        if fit_all {
+            let total = audio_scroll_frames(tl.duration.max(1), audio, tl.fps).max(4);
+            let new_p = clamp_studio_pitch((lane_w - 16.0).max(40.0) / total as f32);
+            return Some((new_p, 0.0));
+        }
+        if fit_clip && let Some(audio) = audio {
+            let sel = app.ui.timeline.selection.selected_audio_clips();
+            let mut min_s = f64::INFINITY;
+            let mut max_s = 0.0_f64;
+            for tr in &audio.tracks {
+                for c in &tr.clips {
+                    if sel.contains(&c.id) {
+                        min_s = min_s.min(c.timeline_start_sec);
+                        max_s = max_s.max(c.timeline_end_sec());
+                    }
                 }
             }
+            if min_s.is_finite() && max_s > min_s {
+                let fps = f64::from(tl.fps.max(1e-3));
+                let span_frames = ((max_s - min_s) * fps).max(2.0) as f32;
+                let new_p = clamp_studio_pitch((lane_w * 0.85) / span_frames);
+                let new_sx = ((min_s * fps) as f32 * new_p - lane_w * 0.075).max(0.0);
+                return Some((new_p, new_sx));
+            }
         }
-        if min_s.is_finite() && max_s > min_s {
-            let fps = f64::from(tl.fps.max(1e-3));
-            let span_frames = ((max_s - min_s) * fps).max(2.0) as f32;
-            let new_p = clamp_studio_pitch((lane_w * 0.85) / span_frames);
-            let new_sx = ((min_s * fps) as f32 * new_p - lane_w * 0.075).max(0.0);
-            fitted = Some((new_p, new_sx));
-        }
-    }
+        None
+    });
     if let Some((new_p, new_sx)) = fitted {
         if app.ui.timeline.sync_zoom_scroll {
             app.ui.timeline.broadcast_zoom_scroll(new_p, new_sx);
@@ -1614,8 +1612,9 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let fit_all = out.fit_all;
     let fit_clip = out.fit_clip;
     let ctx = ui.ctx().clone();
+    drop(doc);
     apply_studio_collect(app, &ctx, out);
     if fit_all || fit_clip {
-        apply_fit_requests(app, tl, audio_opt, last_lane_w, fit_all, fit_clip);
+        apply_fit_requests(app, last_lane_w, fit_all, fit_clip);
     }
 }

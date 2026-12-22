@@ -77,6 +77,195 @@ pub(crate) fn target_at(
     DropTarget::Elsewhere
 }
 
+/// Allocation-free check whether `path` carries a supported flat image extension.
+pub(crate) fn is_flat_image_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("bmp")
+        || ext.eq_ignore_ascii_case("tga")
+        || ext.eq_ignore_ascii_case("tif")
+        || ext.eq_ignore_ascii_case("tiff")
+        || ext.eq_ignore_ascii_case("gif")
+}
+
+/// Allocation-free check whether `path` carries a supported audio file extension.
+pub(crate) fn is_audio_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("m4a")
+        || ext.eq_ignore_ascii_case("aac")
+        || ext.eq_ignore_ascii_case("aif")
+        || ext.eq_ignore_ascii_case("aiff")
+}
+
+/// O(1) classification of OS-dragged files hovering over Timeline or Audio Studio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoveredDropKind {
+    Images(usize),
+    Audio(usize),
+    Folder(usize),
+    Mixed(usize),
+    Generic(usize),
+    Unsupported,
+}
+
+/// Repaint cadence while OS-dragged files hover over the window.
+///
+/// Throttles repaints proportionally to the hovered file count because `egui-winit`'s
+/// `RawInput::take()` clones `hovered_files` every frame; keeping small drags smooth while
+/// preventing tens of thousands of hovered files from starving the OS drag loop.
+pub(crate) fn hover_repaint_delay(hovering: usize) -> Option<std::time::Duration> {
+    match hovering {
+        0 => None,
+        1..=64 => Some(std::time::Duration::from_millis(16)),
+        65..=1024 => Some(std::time::Duration::from_millis(50)),
+        _ => Some(std::time::Duration::from_millis(120)),
+    }
+}
+
+/// Cached O(1) hover-drop classification held per drag to avoid repeated `is_dir()` syscalls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HoveredDropCache {
+    len: usize,
+    first_path: Option<std::path::PathBuf>,
+    last_path: Option<std::path::PathBuf>,
+    kind: HoveredDropKind,
+}
+
+/// Classifies `hovered` using `cache` so repeated frames of the same drag incur zero `is_dir()`
+/// syscalls and zero allocations.
+pub(crate) fn classify_hovered_drop_cached(
+    cache: &mut Option<HoveredDropCache>,
+    hovered: &[egui::HoveredFile],
+) -> HoveredDropKind {
+    let len = hovered.len();
+    if len == 0 {
+        *cache = None;
+        return HoveredDropKind::Unsupported;
+    }
+    let first = hovered.first().and_then(|f| f.path.as_deref());
+    let last = hovered.last().and_then(|f| f.path.as_deref());
+    if let Some(c) = cache.as_ref()
+        && c.len == len
+        && c.first_path.as_deref() == first
+        && c.last_path.as_deref() == last
+    {
+        return c.kind;
+    }
+    let kind = classify_hovered_drop(hovered);
+    *cache = Some(HoveredDropCache {
+        len,
+        first_path: first.map(std::path::Path::to_path_buf),
+        last_path: last.map(std::path::Path::to_path_buf),
+        kind,
+    });
+    kind
+}
+
+/// Classifies `hovered` in O(1) time by inspecting at most the first 8 entries, avoiding per-file
+/// filesystem metadata syscalls when hovering tens of thousands of sequence frames.
+///
+/// Mirrors [`classify_timeline_drop_files`]: a single unsupported file returns `Unsupported`,
+/// while multi-file selections ignore stray unsupported files (e.g. `Thumbs.db`, `.DS_Store`).
+pub(crate) fn classify_hovered_drop(hovered: &[egui::HoveredFile]) -> HoveredDropKind {
+    let total = hovered.len();
+    if total == 0 {
+        return HoveredDropKind::Unsupported;
+    }
+    let (mut has_img, mut has_audio, mut has_dir, mut has_path) = (false, false, false, false);
+    for file in hovered.iter().take(8) {
+        let Some(path) = file.path.as_deref() else {
+            continue;
+        };
+        has_path = true;
+        if total == 1 && path.is_dir() {
+            has_dir = true;
+        } else if is_audio_path(path) {
+            has_audio = true;
+        } else if is_flat_image_path(path) {
+            has_img = true;
+        } else if total <= 8 && path.is_dir() {
+            has_dir = true;
+        } else if total == 1 {
+            return HoveredDropKind::Unsupported;
+        }
+    }
+    if !has_path {
+        return HoveredDropKind::Generic(total);
+    }
+    match (has_img, has_audio, has_dir) {
+        (true, false, false) => HoveredDropKind::Images(total),
+        (false, true, false) => HoveredDropKind::Audio(total),
+        (false, false, true) => HoveredDropKind::Folder(total),
+        (false, false, false) => HoveredDropKind::Unsupported,
+        _ => HoveredDropKind::Mixed(total),
+    }
+}
+
+struct TimelineDropFiles {
+    images: Vec<String>,
+    audio: Vec<String>,
+    folders: Vec<String>,
+}
+
+fn classify_timeline_drop_files(files: &[egui::DroppedFileHandle]) -> Option<TimelineDropFiles> {
+    let single = files.len() == 1;
+    let first_path = files.first().map(|f| f.path());
+    let cap_images = if !single && first_path.is_some_and(is_flat_image_path) { files.len() } else { 0 };
+    let cap_audio = if !single && first_path.is_some_and(is_audio_path) { files.len() } else { 0 };
+    let mut images = Vec::with_capacity(cap_images);
+    let mut audio = Vec::with_capacity(cap_audio);
+    let mut folders = Vec::new();
+    for f in files {
+        let path = f.path();
+        if !path.is_absolute() {
+            return None;
+        }
+        if single {
+            if path.is_dir() {
+                folders.push(path.to_string_lossy().into_owned());
+            } else if is_audio_path(path) {
+                audio.push(path.to_string_lossy().into_owned());
+            } else if is_flat_image_path(path) {
+                images.push(path.to_string_lossy().into_owned());
+            } else {
+                return None;
+            }
+        } else if is_audio_path(path) {
+            audio.push(path.to_string_lossy().into_owned());
+        } else if is_flat_image_path(path) {
+            images.push(path.to_string_lossy().into_owned());
+        } else if path.is_dir() {
+            folders.push(path.to_string_lossy().into_owned());
+        }
+    }
+    if images.is_empty() && audio.is_empty() && folders.is_empty() {
+        return None;
+    }
+    Some(TimelineDropFiles { images, audio, folders })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimelineDropOutcome {
+    /// Drop was not handled by Timeline or Audio Studio; continue normal File Open / Canvas routing.
+    NotTarget,
+    /// Drop was imported into Timeline or Audio Studio.
+    Imported,
+    /// Drop landed on Audio Studio with unsupported non-audio items; absorbed with a notice so it
+    /// neither leaks into Timeline behind it nor opens thousands of images as document tabs.
+    Rejected,
+}
+
 /// Why a dropped `path` can't be opened or placed when it is a folder, for a clear message in
 /// place of the operating system's (Windows says "Access is denied" for reading a directory).
 /// `None` for anything else, including a path that can't be inspected: the open reports that.
@@ -378,8 +567,9 @@ impl PhotocraftApp {
     /// Preset files (brushes, gradients) always go to their libraries. Native drops carry an
     /// absolute path, read in bounded reads (#375) rather than egui's whole-file read.
     pub fn open_dropped(&mut self, ctx: &egui::Context, files: Vec<egui::DroppedFileHandle>, at: Option<egui::Pos2>) {
-        if self.try_drop_on_timeline(&files, at) {
-            return;
+        match self.try_drop_on_timeline_at(&files, at, ctx.cumulative_frame_nr()) {
+            TimelineDropOutcome::Imported | TimelineDropOutcome::Rejected => return,
+            TimelineDropOutcome::NotTarget => {}
         }
         let target = self.drop_target(ctx, at);
         // The log tells a drop that never reached the app (the operating system, or an elevated
@@ -420,47 +610,33 @@ impl PhotocraftApp {
         }
     }
 
+    #[cfg(test)]
     fn try_drop_on_timeline(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>) -> bool {
-        let hit_timeline = self.ui.timeline.open
+        self.try_drop_on_timeline_at(files, at, self.ui.timeline.last_audio_studio_frame) == TimelineDropOutcome::Imported
+    }
+
+    fn try_drop_on_timeline_at(&mut self, files: &[egui::DroppedFileHandle], at: Option<egui::Pos2>, cur_frame: u64) -> TimelineDropOutcome {
+        if self.ui.timeline.scene.open || self.file_dialog_open() || self.session.active().is_none() || files.is_empty() {
+            return TimelineDropOutcome::NotTarget;
+        }
+        // Precedence matches `resolve_drop_overlay_panel`: Audio Studio wins when overlapping Timeline.
+        let hit_audio_studio = at.is_some_and(|p| self.ui.timeline.fresh_audio_studio_rect(cur_frame).is_some_and(|r| r.contains(p)));
+        let hit_timeline = !hit_audio_studio
+            && self.ui.timeline.open
             && at.is_some_and(|p| self.ui.timeline.last_rect.is_some_and(|r| r.contains(p)));
-        let hit_audio_studio = at.is_some_and(|p| self.ui.timeline.last_audio_studio_rect.is_some_and(|r| r.contains(p)));
-        let on_target = (hit_timeline || hit_audio_studio)
-            && !self.ui.timeline.scene.open
-            && !self.file_dialog_open()
-            && self.session.active().is_some()
-            && !files.is_empty();
-        if !on_target {
-            return false;
+        if !hit_audio_studio && !hit_timeline {
+            return TimelineDropOutcome::NotTarget;
         }
-        let ext_lower = |p: &std::path::Path| p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-        let is_flat_image = |p: &std::path::Path| {
-            matches!(ext_lower(p).as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "gif"))
-        };
-        let is_audio_file = |p: &std::path::Path| {
-            matches!(ext_lower(p).as_deref(), Some("wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" | "aif" | "aiff"))
-        };
-        let mut image_paths = Vec::new();
-        let mut audio_paths = Vec::new();
-        let mut folder_paths = Vec::new();
-        for f in files {
-            let path = f.path();
-            if !path.is_absolute() {
-                return false;
+        let Some(dropped) = classify_timeline_drop_files(files) else {
+            if hit_audio_studio {
+                self.failed(tl!("Audio Studio accepts audio files only.").to_string());
+                return TimelineDropOutcome::Rejected;
             }
-            if path.is_dir() {
-                folder_paths.push(path.to_string_lossy().into_owned());
-            } else if folder_error(path).is_some() {
-                return false;
-            } else if is_audio_file(path) {
-                audio_paths.push(path.to_string_lossy().into_owned());
-            } else if is_flat_image(path) {
-                image_paths.push(path.to_string_lossy().into_owned());
-            } else {
-                return false;
-            }
-        }
-        if !hit_timeline && hit_audio_studio && (audio_paths.is_empty() || !image_paths.is_empty() || !folder_paths.is_empty()) {
-            return false;
+            return TimelineDropOutcome::NotTarget;
+        };
+        if hit_audio_studio && (dropped.audio.is_empty() || !dropped.images.is_empty() || !dropped.folders.is_empty()) {
+            self.failed(tl!("Audio Studio accepts audio files only.").to_string());
+            return TimelineDropOutcome::Rejected;
         }
         let Some((target_frame, target_track_id)) = self.session.active().map(|st| {
             (
@@ -468,18 +644,18 @@ impl PhotocraftApp {
                 at.and_then(|pos| self.ui.timeline.audio_track_at(pos)),
             )
         }) else {
-            return false;
+            return TimelineDropOutcome::NotTarget;
         };
-        for folder in folder_paths {
+        for folder in dropped.folders {
             self.drop_folder_sequence_at_frame(folder, target_frame);
         }
-        if !image_paths.is_empty() {
-            self.drop_image_sequence_at_frame(image_paths, target_frame);
+        if !dropped.images.is_empty() {
+            self.drop_image_sequence_at_frame(dropped.images, target_frame);
         }
-        if !audio_paths.is_empty() {
-            self.drop_audio_files_at_frame(audio_paths, target_frame, target_track_id);
+        if !dropped.audio.is_empty() {
+            self.drop_audio_files_at_frame(dropped.audio, target_frame, target_track_id);
         }
-        true
+        TimelineDropOutcome::Imported
     }
 
     fn drop_folder_sequence_at_frame(&mut self, folder: String, target_frame: usize) {

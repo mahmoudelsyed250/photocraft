@@ -924,9 +924,20 @@ fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Op
     Some((k, proxy_key, proxy_size))
 }
 
+/// Whether the active GPU compositor can render `doc` directly without falling back to CPU.
+fn gpu_compositor_active_for(gpu: &crate::gpu_canvas::GpuCanvas, doc: &Document) -> bool {
+    let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
+    if is_anim {
+        gpu.is_anim_gpu_ready() && gpu.supports_anim_gpu(doc)
+    } else {
+        gpu.is_compositor_ready_for(doc)
+    }
+}
+
 /// Reduced-resolution GPU playback proxy for interactive Anim FX / Motion / Puppet drags and
-/// Half (`1/2`) / Quarter (`1/4`) linked-sequence playback, keeping the primary full-resolution
-/// GPU canvas texture untouched for instant snap-back on release or pause.
+/// Half (`1/2`) / Quarter (`1/4`) linked-sequence playback when CPU compositing is needed,
+/// keeping the primary full-resolution GPU canvas texture untouched for instant snap-back on
+/// release or pause.
 pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
     if let Some(proxy) = try_gpu_interactive_timeline_proxy(app, idx) {
         return Some(proxy);
@@ -941,6 +952,11 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     }
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
     if div <= 1 {
+        return None;
+    }
+    // Let the GPU compositor render directly instead of executing synchronous CPU `render_reduced`
+    // on the UI thread for every uncached Half/Quarter linked frame.
+    if gpu_compositor_active_for(&gpu, &doc) {
         return None;
     }
     let k = u32::from(div);
@@ -1217,8 +1233,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if is_anim && !gpu.is_anim_gpu_ready() {
         maybe_start_anim_gpu(&gpu, ctx, &doc);
     }
-    let anim_gpu_active = is_anim && gpu.is_anim_gpu_ready() && gpu.supports_anim_gpu(&doc);
-    let gpu_compositor_active = if is_anim { anim_gpu_active } else { gpu.is_compositor_ready_for(&doc) };
+    let gpu_compositor_active = gpu_compositor_active_for(&gpu, &doc);
     if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
             app,

@@ -45,47 +45,67 @@ fn has_video(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
+fn cmp_digit_runs(ab: &[u8], i0: usize, i1: usize, bb: &[u8], j0: usize, j1: usize) -> Ordering {
+    let mut mi = i0;
+    while mi < i1 && ab[mi] == b'0' {
+        mi += 1;
+    }
+    let mut nj = j0;
+    while nj < j1 && bb[nj] == b'0' {
+        nj += 1;
+    }
+    let (mt, nt) = (&ab[mi..i1], &bb[nj..j1]);
+    mt.len().cmp(&nt.len()).then_with(|| mt.cmp(nt))
+}
+
 /// Natural comparison so digit runs sort numerically (`shot_2.png` < `shot_10.png`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let mut m = String::new();
-                while let Some(ch) = x.peek().copied().filter(char::is_ascii_digit) {
-                    m.push(ch);
-                    x.next();
-                }
-                let mut n = String::new();
-                while let Some(ch) = y.peek().copied().filter(char::is_ascii_digit) {
-                    n.push(ch);
-                    y.next();
-                }
-                let (mt, nt) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
-                match mt.len().cmp(&nt.len()).then_with(|| mt.cmp(nt)) {
-                    Ordering::Equal => {}
-                    o => return o,
-                }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
             }
-            (Some(c), Some(d)) => {
-                x.next();
-                y.next();
-                match c.to_lowercase().cmp(d.to_lowercase()) {
-                    Ordering::Equal => {}
-                    o => return o,
-                }
+            let j0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            match cmp_digit_runs(ab, i0, i, bb, j0, j) {
+                Ordering::Equal => continue,
+                o => return o,
             }
         }
+        let (Some(c), Some(d)) = (a[i..].chars().next(), b[j..].chars().next()) else {
+            break;
+        };
+        i += c.len_utf8();
+        j += d.len_utf8();
+        let ord = if c.is_ascii() && d.is_ascii() {
+            c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase())
+        } else {
+            c.to_lowercase().cmp(d.to_lowercase())
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
     }
+    match (i < ab.len(), j < bb.len()) {
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+
+fn path_filename(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
 
 fn sort_paths_naturally(paths: &mut [String]) {
     paths.sort_by(|a, b| {
-        let fa = Path::new(a).file_name().and_then(|s| s.to_str()).unwrap_or(a);
-        let fb = Path::new(b).file_name().and_then(|s| s.to_str()).unwrap_or(b);
+        let fa = path_filename(a);
+        let fb = path_filename(b);
         natural_cmp(fa, fb).then_with(|| natural_cmp(a, b))
     });
 }
@@ -94,10 +114,15 @@ fn is_supported_seq_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "gif"
-    )
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("bmp")
+        || ext.eq_ignore_ascii_case("tga")
+        || ext.eq_ignore_ascii_case("tif")
+        || ext.eq_ignore_ascii_case("tiff")
+        || ext.eq_ignore_ascii_case("gif")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,7 +136,14 @@ fn read_folder_sequence_paths(cmd: &str, folder: &str) -> Result<(Vec<String>, O
     for entry in entries {
         let entry = entry.map_err(|e| EngineError::Other(format!("read folder `{folder}`: {e}")))?;
         let path = entry.path();
-        if path.is_file() && is_supported_seq_image(&path) {
+        if !is_supported_seq_image(&path) {
+            continue;
+        }
+        let is_file = entry
+            .file_type()
+            .map(|ft| ft.is_file() || (ft.is_symlink() && path.is_file()))
+            .unwrap_or_else(|_| path.is_file());
+        if is_file {
             if out.len() >= photocraft_doc::video::MAX_FRAMES {
                 return Err(bad(
                     cmd,
@@ -671,7 +703,8 @@ fn import_linked_layer_sequence(s: &mut Session, args: LinkedImportArgs) -> Resu
         let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
         let mut cels = Vec::with_capacity(image_count.saturating_add(1));
         cels.push(Cel::blank(fmt));
-        let mut exposure = vec![CelId::EMPTY; args.at];
+        let mut exposure = Vec::with_capacity(args.at.saturating_add(args.added_frames));
+        exposure.resize(args.at, CelId::EMPTY);
         for i in 0..image_count {
             let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
             cels.push(Cel {
@@ -752,7 +785,8 @@ fn apply_embedded_layer_sequence(s: &mut Session, loaded: LoadedSequence, args: 
         }
         let fps = doc.timeline.as_ref().map_or(12.0, |t| t.fps);
         let mut cels = vec![Cel::blank(fmt)];
-        let mut exposure = vec![CelId::EMPTY; args.at];
+        let mut exposure = Vec::with_capacity(args.at.saturating_add(args.added_frames));
+        exposure.resize(args.at, CelId::EMPTY);
         let mut seq_exposure = push_sequence_cels(frames, args.step, args.auto_hold, &mut |surf| {
             let cid = CelId(u32::try_from(cels.len()).unwrap_or(u32::MAX));
             cels.push(Cel::from_surface(surf));
@@ -1110,6 +1144,38 @@ mod tests {
         ];
         sort_paths_naturally(&mut items);
         assert_eq!(items, vec!["shot_1.png", "shot_2.png", "shot_10.png", "shot_11.png"]);
+    }
+
+    #[test]
+    fn natural_cmp_handles_leading_zeros_case_mixed_paths_and_unicode() {
+        assert_eq!(natural_cmp("frame_002.png", "frame_10.png"), Ordering::Less);
+        assert_eq!(natural_cmp("frame_01.png", "frame_1.png"), Ordering::Less);
+        assert_eq!(natural_cmp("frame_1.png", "frame_01.png"), Ordering::Greater);
+        assert_eq!(natural_cmp("000", "0"), Ordering::Greater);
+        assert_eq!(natural_cmp("Frame_2.PNG", "frame_10.png"), Ordering::Less);
+        assert_eq!(natural_cmp("A.png", "a.png"), Ordering::Less);
+        assert_eq!(natural_cmp("", ""), Ordering::Equal);
+        assert_eq!(natural_cmp("", "a"), Ordering::Less);
+        assert_eq!(natural_cmp("a", ""), Ordering::Greater);
+        assert_eq!(natural_cmp("مشهد_2.png", "مشهد_10.png"), Ordering::Less);
+        assert_eq!(natural_cmp("Ä_2.png", "ä_10.png"), Ordering::Less);
+
+        let mut paths = vec![
+            r"C:\shots\b\frame_10.png".to_string(),
+            r"C:\shots\a\frame_002.png".to_string(),
+            "/shots/a/frame_2.png".to_string(),
+            "/shots/b/frame_1.png".to_string(),
+        ];
+        sort_paths_naturally(&mut paths);
+        assert_eq!(
+            paths,
+            vec![
+                "/shots/b/frame_1.png",
+                r"C:\shots\a\frame_002.png",
+                "/shots/a/frame_2.png",
+                r"C:\shots\b\frame_10.png",
+            ]
+        );
     }
 
     #[test]

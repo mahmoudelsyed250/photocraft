@@ -2941,7 +2941,8 @@ pub(crate) fn multi_track_stack_view(
     let body_rect = Rect::from_min_max(pos2(outer_rect.left(), body_top), outer_rect.max);
     let left_rect = Rect::from_min_max(pos2(outer_rect.left(), body_top), pos2(outer_rect.left() + header_w, outer_rect.bottom()));
     let grid_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, body_top), outer_rect.max);
-    *last_strip_rect = Some(outer_rect);
+    let frame_strip_rect = Rect::from_min_max(pos2(outer_rect.left() + header_w, outer_rect.top()), outer_rect.max);
+    *last_strip_rect = Some(frame_strip_rect);
 
     let (horiz_override, vert_override) = handle_stack_wheel(
         ui,
@@ -3021,8 +3022,8 @@ pub(crate) fn multi_track_stack_view(
                 scrub.vis_left = vis.left();
                 scrub.vis_right = vis.right();
                 scrub.max_scroll_x = (content_w - vis.width()).max(0.0);
-                if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
-                    && outer_rect.contains(pos)
+                if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos())
+                    && frame_strip_rect.contains(pos)
                 {
                     let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
                     out.hovered_frame = Some((((pos.x - canvas_rect.left()) / p).floor().max(0.0) as usize).min(max_f));
@@ -3109,6 +3110,14 @@ pub(crate) fn multi_track_stack_view(
             out.scroll_changed_by_user = true;
         }
         scroll_now.x = timeline_ruler::clamp_render_scroll_x(stack_scroll.x, est_max_sx);
+        let cam_x0 = ruler_rect.left() - scroll_now.x;
+        out.strip_content_x0 = Some(cam_x0);
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos())
+            && frame_strip_rect.contains(pos)
+        {
+            let max_f = photocraft_doc::video::MAX_FRAMES.saturating_sub(1);
+            out.hovered_frame = Some((((pos.x - cam_x0) / p).floor().max(0.0) as usize).min(max_f));
+        }
     }
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(corner_rect), |ui| {

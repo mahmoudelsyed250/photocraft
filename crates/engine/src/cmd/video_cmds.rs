@@ -758,6 +758,14 @@ pub(crate) fn resync_linked_after_quality_change(s: &mut Session) {
     if !doc_has_linked_video(&st.doc) {
         return;
     }
+    if let Some(mut doc) = take_unique_doc(&mut st.doc) {
+        store(&mut doc);
+        sync(&mut doc);
+        st.doc = std::sync::Arc::new(doc);
+        st.revision += 1;
+        st.last_damage = None;
+        return;
+    }
     let before = st.doc.clone();
     let mut doc = (*before).clone();
     store(&mut doc);
@@ -2073,6 +2081,60 @@ mod linked_sync_tests {
         let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
         assert_eq!(v.cels.as_ptr(), cels_ptr);
         assert_eq!(weak.strong_count(), 0);
+        assert!(st.last_damage.is_none());
+    }
+
+    #[test]
+    fn resync_linked_after_quality_change_reuses_unique_doc_without_cloning_cels() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+        let fmt = PixelFormat::RGBA8;
+
+        let seq = LinkedSequence {
+            base_dir: format!("__test_linked_quality_resync_{}", std::process::id()),
+            files: vec!["f0.png".into(), "f1.png".into()],
+            ..Default::default()
+        };
+
+        let mut v = VideoData::from_cels(vec![Cel::blank(fmt)], vec![VideoData::EMPTY; 2], 24.0);
+        let mut c0 = Cel::blank(fmt);
+        c0.linked_index = Some(0);
+        let id0 = v.push_cel(c0);
+        let mut c1 = Cel::blank(fmt);
+        c1.linked_index = Some(1);
+        let id1 = v.push_cel(c1);
+        v.exposure[0] = id0;
+        v.exposure[1] = id1;
+        v.linked = Some(std::sync::Arc::new(seq));
+
+        let mut layer = Layer::raster("LinkedSeq", fmt);
+        layer.video = Some(v);
+        let lid = layer.id;
+
+        {
+            let st = s.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            doc.timeline = Some(Timeline::new(2, 24.0));
+            doc.layers.push(layer);
+            st.doc = std::sync::Arc::new(doc);
+        }
+
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        let (cels_ptr, exposure_ptr, rev_before, weak) = {
+            let st = s.active().unwrap();
+            assert_eq!(std::sync::Arc::strong_count(&st.doc), 1);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            (v.cels.as_ptr(), v.exposure.as_ptr(), st.revision, std::sync::Arc::downgrade(&st.doc))
+        };
+
+        resync_linked_after_quality_change(&mut s);
+        let st = s.active().unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&st.doc), 1);
+        let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+        assert_eq!(v.cels.as_ptr(), cels_ptr);
+        assert_eq!(v.exposure.as_ptr(), exposure_ptr);
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(st.revision, rev_before + 1);
         assert!(st.last_damage.is_none());
     }
 }

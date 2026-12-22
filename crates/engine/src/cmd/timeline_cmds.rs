@@ -594,21 +594,46 @@ mod tests {
 
         // Detach from history snapshot so Arc::strong_count == 1.
         s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
-        let (cels_ptr, weak) = {
+        let (cels_ptr, exposure_ptr, weak) = {
             let st = s.active().unwrap();
             assert_eq!(Arc::strong_count(&st.doc), 1);
             let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
-            (v.cels.as_ptr(), Arc::downgrade(&st.doc))
+            (v.cels.as_ptr(), v.exposure.as_ptr(), Arc::downgrade(&st.doc))
         };
 
+        // Verify pointer stability after EVERY individual step (not only after two steps, where
+        // an allocator could otherwise reuse freed memory across alternating clones).
         s.execute("timeline.setFrame", json!({"frame": 2})).unwrap();
+        {
+            let st = s.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
+            assert_eq!(st.doc.timeline.as_ref().unwrap().current, 2);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            assert_eq!(v.cels.as_ptr(), cels_ptr);
+            assert_eq!(v.exposure.as_ptr(), exposure_ptr);
+            assert_eq!(weak.strong_count(), 0);
+            assert!(st.last_damage.is_none());
+        }
+
         s.execute("timeline.nextFrame", json!({})).unwrap();
         {
             let st = s.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
             assert_eq!(st.doc.timeline.as_ref().unwrap().current, 3);
             let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
             assert_eq!(v.cels.as_ptr(), cels_ptr);
-            assert_eq!(weak.strong_count(), 0);
+            assert_eq!(v.exposure.as_ptr(), exposure_ptr);
+            assert!(st.last_damage.is_none());
+        }
+
+        s.execute("timeline.previousFrame", json!({})).unwrap();
+        {
+            let st = s.active().unwrap();
+            assert_eq!(Arc::strong_count(&st.doc), 1);
+            assert_eq!(st.doc.timeline.as_ref().unwrap().current, 2);
+            let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
+            assert_eq!(v.cels.as_ptr(), cels_ptr);
+            assert_eq!(v.exposure.as_ptr(), exposure_ptr);
             assert!(st.last_damage.is_none());
         }
 

@@ -121,11 +121,11 @@ impl PhotocraftApp {
         // While files are dragged over the window it gets no pointer events: keep frames coming so
         // the tab strip can follow the pointer.
         let hovering = ctx.input(|i| i.raw.hovered_files.len());
-        if hovering > 0 {
-            ctx.request_repaint();
+        if let Some(delay) = crate::file_open::hover_repaint_delay(hovering) {
+            ctx.request_repaint_after(delay);
         }
         crate::file_open::log_drag_over(ctx, hovering);
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         if !dropped.is_empty() {
             let at = self.cursor_pos(ctx);
             self.open_dropped(ctx, dropped, at);

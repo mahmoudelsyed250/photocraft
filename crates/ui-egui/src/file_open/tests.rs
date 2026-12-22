@@ -2022,3 +2022,149 @@ fn open_as_smart_object_opens_in_the_background_in_name_order() {
     assert!(app.ui.notices.iter().any(|n| n.error && n.title.starts_with("Couldn't open bad.png")), "the unreadable file is reported");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn timeline_drop_routes_single_folder_multi_images_and_audio_studio_rules() {
+    let dir = std::env::temp_dir().join(format!("photocraft-tl-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Single folder whose name ends in `.png` must still route as a folder sequence on Timeline.
+    let dot_dir = dir.join("shot.png");
+    std::fs::create_dir_all(&dot_dir).unwrap();
+    let f1 = dot_dir.join("frame_1.png");
+    let f2 = dot_dir.join("frame_2.png");
+    std::fs::write(&f1, png_bytes(4, 4)).unwrap();
+    std::fs::write(&f2, png_bytes(4, 4)).unwrap();
+    let wav1 = dir.join("clip1.wav");
+    let wav2 = dir.join("clip2.wav");
+    std::fs::write(&wav1, b"RIFF").unwrap();
+    std::fs::write(&wav2, b"RIFF").unwrap();
+
+    let (mut app, _) = app_with(Vec::new());
+    app.run("file.new", json!({"width": 8, "height": 8})).unwrap();
+    app.run("timeline.create", json!({"duration": 12, "fps": 24.0})).unwrap();
+
+    let tl_rect = egui::Rect::from_min_size(egui::pos2(0.0, 400.0), egui::vec2(800.0, 200.0));
+    let audio_rect = egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(600.0, 200.0));
+    app.ui.timeline.open = true;
+    app.ui.timeline.last_rect = Some(tl_rect);
+    app.ui.timeline.last_audio_studio_rect = Some(audio_rect);
+
+    // 1) Single `.png`-suffixed folder on Timeline imports as a linked sequence layer.
+    let layers_before = layer_count(&app);
+    assert!(app.try_drop_on_timeline(&[dropped(&dot_dir, Err("unused".into()))], Some(egui::pos2(100.0, 450.0))));
+    assert_eq!(layer_count(&app), layers_before + 1);
+    let top_id = app.session.active().unwrap().active_layer.unwrap();
+    assert!(app.session.active().unwrap().doc.layer(top_id).unwrap().video.as_ref().unwrap().linked.is_some());
+
+    // 2) Multi-image drop on Timeline routes via extension fast path without folder checks.
+    let layers_before = layer_count(&app);
+    assert!(app.try_drop_on_timeline(
+        &[dropped(&f1, Err("unused".into())), dropped(&f2, Err("unused".into()))],
+        Some(egui::pos2(100.0, 450.0)),
+    ));
+    assert_eq!(layer_count(&app), layers_before + 1);
+
+    // 3) Audio Studio rejects images and folders cleanly (returns false), accepts multi-audio.
+    assert!(!app.try_drop_on_timeline(
+        &[dropped(&f1, Err("unused".into())), dropped(&f2, Err("unused".into()))],
+        Some(egui::pos2(100.0, 150.0)),
+    ));
+    assert!(!app.try_drop_on_timeline(&[dropped(&dot_dir, Err("unused".into()))], Some(egui::pos2(100.0, 150.0))));
+    assert!(app.try_drop_on_timeline(
+        &[dropped(&wav1, Err("unused".into())), dropped(&wav2, Err("unused".into()))],
+        Some(egui::pos2(100.0, 150.0)),
+    ));
+    assert!(app.ui.timeline.pending_audio_drop.is_some());
+    assert_eq!(app.ui.timeline.pending_audio_drop.as_ref().unwrap().paths.len(), 2);
+
+    // 4) Unsupported extension on Timeline returns false.
+    let txt = dir.join("notes.txt");
+    std::fs::write(&txt, b"hello").unwrap();
+    assert!(!app.try_drop_on_timeline(&[dropped(&txt, Err("unused".into()))], Some(egui::pos2(100.0, 450.0))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hover_repaint_delay_throttles_large_drag_sets_and_ignores_empty() {
+    use std::time::Duration;
+
+    assert_eq!(hover_repaint_delay(0), None);
+    assert_eq!(hover_repaint_delay(1), Some(Duration::from_millis(16)));
+    assert_eq!(hover_repaint_delay(64), Some(Duration::from_millis(16)));
+    assert_eq!(hover_repaint_delay(65), Some(Duration::from_millis(50)));
+    assert_eq!(hover_repaint_delay(1024), Some(Duration::from_millis(50)));
+    assert_eq!(hover_repaint_delay(88_882), Some(Duration::from_millis(120)));
+}
+
+#[test]
+fn timeline_drop_skips_stray_files_in_multi_drop_and_audio_studio_wins_overlap() {
+    let dir = scratch("stray-and-overlap");
+    let img1 = dir.join("frame_001.png");
+    let img2 = dir.join("frame_002.png");
+    let notes = dir.join("notes.txt");
+    let wav1 = dir.join("dialog_01.wav");
+    std::fs::write(&img1, png_bytes(4, 4)).unwrap();
+    std::fs::write(&img2, png_bytes(4, 4)).unwrap();
+    std::fs::write(&notes, b"stray metadata").unwrap();
+    std::fs::write(&wav1, b"RIFF").unwrap();
+
+    // Hover classification + cache also skip stray files in multi-file drags.
+    let mk_hover = |p: &std::path::Path| egui::HoveredFile { path: Some(p.to_path_buf()), ..Default::default() };
+    let mut cache: Option<HoveredDropCache> = None;
+    let hovered_with_stray = [mk_hover(&notes), mk_hover(&img1), mk_hover(&img2)];
+    assert_eq!(classify_hovered_drop_cached(&mut cache, &hovered_with_stray), HoveredDropKind::Images(3));
+    assert_eq!(classify_hovered_drop_cached(&mut cache, &hovered_with_stray), HoveredDropKind::Images(3));
+    assert_eq!(classify_hovered_drop_cached(&mut cache, &[]), HoveredDropKind::Unsupported);
+    assert!(cache.is_none());
+
+    let (mut app, _) = app_with(Vec::new());
+    app.run("file.new", json!({"width": 8, "height": 8})).unwrap();
+    app.run("timeline.create", json!({"duration": 12, "fps": 24.0})).unwrap();
+
+    let tl_rect = egui::Rect::from_min_size(egui::pos2(0.0, 300.0), egui::vec2(800.0, 240.0));
+    let audio_rect = egui::Rect::from_min_size(egui::pos2(100.0, 260.0), egui::vec2(500.0, 220.0));
+    app.ui.timeline.open = true;
+    app.ui.timeline.last_rect = Some(tl_rect);
+    app.ui.timeline.last_audio_studio_rect = Some(audio_rect);
+    app.ui.timeline.last_audio_studio_frame = 0;
+
+    // 1) Multi-file drop with a stray .txt on Timeline (outside Audio Studio) imports the 2 images.
+    let layers_before = layer_count(&app);
+    assert!(app.try_drop_on_timeline(
+        &[
+            dropped(&img1, Err("unused".into())),
+            dropped(&img2, Err("unused".into())),
+            dropped(&notes, Err("unused".into())),
+        ],
+        Some(egui::pos2(700.0, 400.0)),
+    ));
+    assert_eq!(layer_count(&app), layers_before + 1);
+
+    // 2) Inside the Audio Studio / Timeline overlap, Audio Studio wins: images return false and
+    //    `open_dropped` absorbs them without leaking into Timeline or opening new document tabs.
+    let overlap_pos = egui::pos2(250.0, 360.0);
+    let layers_before = layer_count(&app);
+    let docs_before = app.session.documents().len();
+    assert!(!app.try_drop_on_timeline(
+        &[dropped(&img1, Err("unused".into())), dropped(&img2, Err("unused".into()))],
+        Some(overlap_pos),
+    ));
+    assert_eq!(layer_count(&app), layers_before);
+
+    let ctx = egui::Context::default();
+    app.open_dropped(
+        &ctx,
+        vec![dropped(&img1, Err("unused".into())), dropped(&img2, Err("unused".into()))],
+        Some(overlap_pos),
+    );
+    assert_eq!(layer_count(&app), layers_before, "rejected images must not leak into Timeline");
+    assert_eq!(app.session.documents().len(), docs_before, "rejected images on Audio Studio must not open document tabs");
+    assert!(app.ui.status_error);
+
+    // 3) Audio dropped inside the overlap succeeds on Audio Studio.
+    assert!(app.try_drop_on_timeline(&[dropped(&wav1, Err("unused".into()))], Some(overlap_pos)));
+    assert!(app.ui.timeline.pending_audio_drop.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
