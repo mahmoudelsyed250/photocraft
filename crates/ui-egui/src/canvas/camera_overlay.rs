@@ -1420,40 +1420,59 @@ pub(crate) fn camera_frame_tier(
     best
 }
 
-/// Read-only check whether `frame` for the active Look Through Camera is already resident in
-/// L0 GPU `camera_frame_cache` or the CPU RAM `camera_frame_cache()` LRU without triggering renders.
-pub(crate) fn is_camera_frame_cached(app: &PhotocraftApp, doc: &Document, frame: usize) -> bool {
-    let Some(tl) = doc.timeline.as_ref() else {
+/// Read-only check whether `frame` for `cam_id` is already cached at `size` across L0 VRAM,
+/// L1/L2 `PlaybackCache`, or the CPU `camera_frame_cache()` LRU.
+#[allow(clippy::too_many_arguments)]
+fn camera_frame_cached_at_size(
+    app: &PhotocraftApp,
+    doc: &Document,
+    content_rev: u64,
+    frame: usize,
+    cam_id: photocraft_doc::CameraId,
+    size: [u32; 2],
+    div: u8,
+    encode_srgb: bool,
+) -> bool {
+    let Some(cam) = doc
+        .cameras
+        .as_ref()
+        .and_then(|r| r.camera(cam_id))
+        .or_else(|| active_camera_for_preview(doc, frame))
+    else {
         return false;
     };
+    let lhash = linked_ready_state_hash(doc, frame);
+    let (scene_fp, gpu_scene_fp, _) = camera_frame_fingerprints(app, doc, content_rev, frame, cam, div, encode_srgb, lhash);
+    let disp_key = crate::gpu_canvas::camera_playback_disp_key(false);
+    if let Some(gpu) = app.gpu.as_ref()
+        && (gpu.has_cached_camera_frame(doc.id.0, gpu_scene_fp, size, false)
+            || app.playback_cache.contains((doc.id, gpu_scene_fp, disp_key, size[0], size[1])))
+    {
+        return true;
+    }
+    app.playback_cache.contains((doc.id, scene_fp, disp_key, size[0], size[1]))
+        || camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((scene_fp, size[0], size[1]))
+}
+
+/// Read-only check whether `frame` for the active Look Through Camera is already resident in
+/// L0 GPU `camera_frame_cache`, L1/L2 `PlaybackCache`, or the CPU RAM `camera_frame_cache()` LRU
+/// without triggering renders.
+pub(crate) fn is_camera_frame_cached(app: &PhotocraftApp, doc: &Document, frame: usize) -> bool {
     let Some(cam) = active_camera_for_preview(doc, frame) else {
         return false;
     };
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let pose = cam.eval_final_at(frame, tl.fps);
-    let depth_pose = cam.multiplane.eval_depth_at(frame);
-    let content_stamp = app.playback_cache.cached_stamp_shared(doc, app.session.active().map_or(0, |s| s.revision), frame);
-    let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
-        doc,
-        content_stamp,
-        frame,
-        cam,
-        pose,
-        depth_pose,
-        preview_divisor: div,
-        linked_state_hash: 0,
-        extra_override_hash: 0,
+    let ppp = app.ui.timeline.last_pixels_per_point.max(1.0);
+    let content_rev = app
+        .session
+        .active()
+        .filter(|s| s.doc.id == doc.id)
+        .map_or(0, |s| s.content_revision());
+    let (w, h) = preview_target_dims_with_quality(cam.output_size(doc.size), app.last_canvas_rect, ppp, app.ui.timeline.playing, div);
+    let encode_srgb = app.gpu.as_ref().is_some_and(|_| {
+        super::display::canvas_display(app, doc, None).0.is_some_and(|d| d.encode_srgb)
     });
-    let (w, h) = preview_target_dims_with_quality(cam.output_size(doc.size), app.last_canvas_rect, 1.0, app.ui.timeline.playing, div);
-    if let Some(gpu) = app.gpu.as_ref() {
-        let (display, _) = super::display::canvas_display(app, doc, None);
-        let encode_srgb = display.is_some_and(|d| d.encode_srgb);
-        let gpu_scene_fp = scene_fp ^ if encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
-        if gpu.has_cached_camera_frame(doc.id.0, gpu_scene_fp, [w, h], false) {
-            return true;
-        }
-    }
-    camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((scene_fp, w, h))
+    camera_frame_cached_at_size(app, doc, content_rev, frame, cam.id, [w, h], div, encode_srgb)
 }
 
 /// Whether the user is actively scrubbing the timeline strip or ruler.
@@ -1616,6 +1635,115 @@ pub(crate) fn ensure_camera_preview_texture(app: &mut PhotocraftApp, req: &Camer
     ensure_camera_preview_texture_with_source(app, req).map(|(id, _)| id)
 }
 
+struct FastLinkedCacheLookupInput<'a> {
+    ctx: &'a egui::Context,
+    gpu_opt: Option<&'a crate::gpu_canvas::GpuCanvas>,
+    doc: &'a Document,
+    content_stamp: u64,
+    frame: usize,
+    cam: &'a CameraTrack,
+    pose: CameraPose,
+    depth_pose: photocraft_doc::CameraDepthPose,
+    div: u8,
+    encode_srgb: bool,
+    req_w: u32,
+    req_h: u32,
+    pool_key: PreviewCacheKey,
+    value_check: bool,
+    diag_t0: Option<f64>,
+}
+
+fn try_fast_linked_camera_cache_hit(
+    app: &mut PhotocraftApp,
+    inp: &FastLinkedCacheLookupInput<'_>,
+) -> Option<(egui::TextureId, CameraPreviewSource)> {
+    let ready_lhash = linked_ready_state_hash(inp.doc, inp.frame);
+    let ready_scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
+        doc: inp.doc,
+        content_stamp: inp.content_stamp,
+        frame: inp.frame,
+        cam: inp.cam,
+        pose: inp.pose,
+        depth_pose: inp.depth_pose,
+        preview_divisor: inp.div,
+        linked_state_hash: ready_lhash,
+        extra_override_hash: 0,
+    });
+    let ready_gpu_scene_fp = ready_scene_fp ^ if inp.encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
+    let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
+    let doc_id = inp.doc.id;
+    let size = [inp.req_w, inp.req_h];
+    if let Some(gpu) = inp.gpu_opt {
+        let gpu_hit = gpu
+            .try_cached_camera_preview(slot_key, doc_id.0, ready_gpu_scene_fp, size, inp.value_check)
+            .or_else(|| {
+                let cam_pb_key = (
+                    doc_id,
+                    ready_gpu_scene_fp,
+                    crate::gpu_canvas::camera_playback_disp_key(inp.value_check),
+                    inp.req_w,
+                    inp.req_h,
+                );
+                let (premul, _) = app.playback_cache.get(cam_pb_key)?;
+                gpu.upload_cached_camera_preview(slot_key, doc_id.0, ready_gpu_scene_fp, size, inp.value_check, premul)
+            });
+        if let Some(tex_id) = gpu_hit {
+            if let Some(t0) = inp.diag_t0 {
+                crate::session_diagnostics::note_camera_preview(
+                    app,
+                    crate::gpu_canvas::now_ms() - t0,
+                    crate::session_diagnostics::CameraFrameSourceKind::GpuCached,
+                );
+            }
+            return Some((tex_id, CameraPreviewSource::GpuCached));
+        }
+    }
+    let mut ram_hit = camera_frame_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get((ready_scene_fp, inp.req_w, inp.req_h));
+    if ram_hit.is_none() {
+        let cpu_pb_key = (
+            doc_id,
+            ready_scene_fp,
+            crate::gpu_canvas::camera_playback_disp_key(false),
+            inp.req_w,
+            inp.req_h,
+        );
+        if let Some((premul, _)) = app.playback_cache.get(cpu_pb_key)
+            && premul.len() == (inp.req_w as usize).saturating_mul(inp.req_h as usize).saturating_mul(4)
+        {
+            let pixels: Arc<[Color32]> = premul
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
+                .collect();
+            camera_frame_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((ready_scene_fp, inp.req_w, inp.req_h), Arc::clone(&pixels));
+            ram_hit = Some(pixels);
+        }
+    }
+    let pixels = ram_hit?;
+    let now = inp.ctx.input(|i| i.time);
+    app.ui
+        .timeline
+        .camera_preview_cache
+        .upsert_color32(inp.pool_key, inp.ctx, ready_scene_fp, now, inp.req_w, inp.req_h, pixels);
+    let cache = app.ui.timeline.camera_preview_cache.get_mut_touch(inp.pool_key)?;
+    let tex_id = resolve_preview_texture_id(cache, inp.ctx, inp.value_check)?;
+    if let Some(t0) = inp.diag_t0 {
+        crate::session_diagnostics::note_camera_preview(
+            app,
+            crate::gpu_canvas::now_ms() - t0,
+            crate::session_diagnostics::CameraFrameSourceKind::CpuCached,
+        );
+    }
+    Some((tex_id, CameraPreviewSource::Cpu))
+}
+
 /// Like [`ensure_camera_preview_texture`], also returning which backend produced the preview texture.
 pub(crate) fn ensure_camera_preview_texture_with_source(
     app: &mut PhotocraftApp,
@@ -1628,8 +1756,13 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
         let live = super::strokes::live_stroke(app, req.idx);
         let live_hash = live.map_or(0, |l| l.display_key().wrapping_mul(0x517c_c1b7_2722_0a95));
         let st = app.session.documents().get(req.idx)?;
-        let content_stamp = st.doc.content_stamp(req.frame);
+        let content_rev = st.content_revision();
         let doc_arc = Arc::clone(live.map_or(&st.doc, |l| l.doc()));
+        let content_stamp = if live.is_none() {
+            app.playback_cache.cached_stamp_shared(&doc_arc, content_rev, req.frame)
+        } else {
+            doc_arc.content_stamp(req.frame)
+        };
         (doc_arc, content_stamp, st.revision, live_hash)
     };
     let doc = &doc_arc;
@@ -1645,6 +1778,70 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
     let (temp_cam, pose, depth_pose) = build_preview_override_camera_with_drag(app, cam, req.frame, tl.fps, interactive_drag);
     let render_cam = temp_cam.as_ref().unwrap_or(cam);
+
+    let req_w = req.req_w.max(16);
+    let req_h = req.req_h.max(16);
+    let pool_key = PreviewCacheKey::from_req(cam.id.0, req_w, req_h);
+    let gpu_allowed = app.session.prefs().performance.effective_rendering_mode() != photocraft_engine::prefs::RenderingMode::Cpu;
+    let gpu_opt = gpu_allowed.then(|| app.gpu.clone()).flatten();
+
+    let has_linked = photocraft_engine::video_cmds::doc_has_linked_video(doc);
+    let no_overrides = live_hash == 0
+        && wind_camera_override(doc, temp_cam.is_some(), render_cam, req.frame).is_none()
+        && app
+            .ui
+            .timeline
+            .multiplane_live_preview
+            .as_ref()
+            .filter(|p| p.camera_id == cam.id.0)
+            .and_then(|p| p.layer_z_override)
+            .is_none()
+        && app
+            .ui
+            .timeline
+            .anim_fx_live_preview
+            .as_ref()
+            .is_none_or(|p| p.doc_id != doc.id.0)
+        && app
+            .ui
+            .timeline
+            .layer_motion_live_preview
+            .as_ref()
+            .is_none_or(|p| p.doc_id != doc.id.0 || p.frame != req.frame)
+        && app
+            .ui
+            .timeline
+            .puppet_live_preview
+            .as_ref()
+            .is_none_or(|p| p.doc_id != doc.id.0 || p.frame != req.frame);
+    if !interactive_drag && !stroke_active && has_linked && no_overrides {
+        let fast_encode_srgb = gpu_opt
+            .as_ref()
+            .is_some_and(|_| super::display::canvas_display(app, doc, None).0.is_some_and(|d| d.encode_srgb));
+        let hit = try_fast_linked_camera_cache_hit(
+            app,
+            &FastLinkedCacheLookupInput {
+                ctx: req.ctx,
+                gpu_opt: gpu_opt.as_ref(),
+                doc,
+                content_stamp,
+                frame: req.frame,
+                cam: render_cam,
+                pose,
+                depth_pose,
+                div,
+                encode_srgb: fast_encode_srgb,
+                req_w,
+                req_h,
+                pool_key,
+                value_check: req.value_check,
+                diag_t0,
+            },
+        );
+        if hit.is_some() {
+            return hit;
+        }
+    }
 
     let overrides = LivePreviewOverrides {
         layer_z: app
@@ -1676,7 +1873,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
         live_hash,
     };
 
-    let (pre_resolved, linked_state_hash) = if photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+    let (pre_resolved, linked_state_hash) = if has_linked {
         let (frame_doc, lhash) = resolve_preview_document(doc, req.frame, tl.current, div);
         (Some(apply_live_overrides(frame_doc, &overrides, req.frame)), lhash)
     } else {
@@ -1696,14 +1893,9 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
         extra_override_hash,
     });
 
-    let req_w = req.req_w.max(16);
-    let req_h = req.req_h.max(16);
-    let pool_key = PreviewCacheKey::from_req(cam.id.0, req_w, req_h);
     let doc_id = doc.id;
     let playing = app.ui.timeline.playing;
     let allow_disk_spill = super::playback_cache::doc_effective_disk_spill(app, doc);
-    let gpu_allowed = app.session.prefs().performance.effective_rendering_mode() != photocraft_engine::prefs::RenderingMode::Cpu;
-    let gpu_opt = gpu_allowed.then(|| app.gpu.clone()).flatten();
     let encode_srgb = gpu_opt
         .as_ref()
         .is_some_and(|_| super::display::canvas_display(app, fp_doc, None).0.is_some_and(|d| d.encode_srgb));
@@ -1942,7 +2134,28 @@ fn paint_live_camera_frame_preview(
     let ppp = ctx.pixels_per_point().max(1.0);
     let active_motion = app.ui.timeline.playing || is_camera_scrubbing(app);
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let (req_w, req_h) = preview_target_dims_with_quality(out_spec, aperture, ppp, active_motion, div);
+    let (mut req_w, mut req_h) = preview_target_dims_with_quality(out_spec, aperture, ppp, active_motion, div);
+    if !active_motion && !is_preview_interactive_drag(app) && app.live_stroke.is_none() {
+        let (play_w, play_h) = preview_target_dims_with_quality(out_spec, aperture, ppp, true, div);
+        if [play_w, play_h] != [req_w, req_h]
+            && let Some((doc_arc, content_rev)) = app
+                .session
+                .documents()
+                .get(idx)
+                .map(|st| (Arc::clone(&st.doc), st.content_revision()))
+        {
+            let encode_srgb = app.gpu.as_ref().is_some_and(|_| {
+                super::display::canvas_display(app, &doc_arc, None).0.is_some_and(|d| d.encode_srgb)
+            });
+            let paused_cached = camera_frame_cached_at_size(app, &doc_arc, content_rev, frame, cam_id, [req_w, req_h], div, encode_srgb);
+            if !paused_cached
+                && camera_frame_cached_at_size(app, &doc_arc, content_rev, frame, cam_id, [play_w, play_h], div, encode_srgb)
+            {
+                req_w = play_w;
+                req_h = play_h;
+            }
+        }
+    }
     let (tex_id, src) = ensure_camera_preview_texture_with_source(
         app,
         &CameraPreviewRequest {
@@ -3179,5 +3392,102 @@ mod tests {
         assert!(camera_frame_cache_stats_live().1 > 0);
         clear_camera_frame_cache();
         assert_eq!(camera_frame_cache_stats_live(), (0, 0));
+    }
+
+    #[test]
+    fn paused_camera_view_reuses_cached_play_size_and_hits_linked_cache_without_decode() {
+        use photocraft_doc::{CameraMultiplane, CameraRig, CameraTrack, Layer, LinkedSequence, PixelFormat, Surface, Timeline, VideoData};
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut doc = Document::new(
+            "cam-linked-paused",
+            photocraft_geom::Size::new(1920, 1080),
+            photocraft_color::ColorMode::Rgb,
+            photocraft_color::SampleType::U8,
+        );
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 4, current: 0, work_start: 0, work_end: 4, ..Default::default() });
+        let mut layer = Layer::raster("LinkedPlane", PixelFormat::RGBA8);
+        layer.z_depth = 50.0;
+        let mut video = VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0);
+        if let Some(cid0) = video.cel_at(0)
+            && let Some(c0) = video.cel_mut(cid0)
+        {
+            c0.linked_index = Some(0);
+        }
+        video.linked = Some(Arc::new(LinkedSequence {
+            base_dir: "/nonexistent/photocraft/linked-dir".to_string(),
+            files: vec!["missing_0001.png".to_string()],
+            ..Default::default()
+        }));
+        layer.video = Some(video);
+        doc.layers.push(layer);
+        let cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        doc.cameras = Some(CameraRig::from_single(cam));
+        app.last_canvas_rect = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.playing = false;
+
+        let target = active_composed_camera_target(&app, &doc, 1.0).expect("composed target");
+        assert_ne!(target.play_size, target.paused_size);
+        app.session.open_document(doc, None);
+        let doc_arc = app.session.active().expect("active").doc.clone();
+        let content_rev = app.session.active().expect("active").content_revision();
+        let cam_ref = active_camera_for_preview(&doc_arc, 0).expect("cam");
+        let lhash = linked_ready_state_hash(&doc_arc, 0);
+        let (scene_fp, gpu_scene_fp, _) =
+            camera_frame_fingerprints(&app, &doc_arc, content_rev, 0, cam_ref, target.div, target.encode_srgb, lhash);
+        let [pw, ph] = target.play_size;
+        let disp_key = crate::gpu_canvas::camera_playback_disp_key(false);
+        app.playback_cache
+            .insert_with_spill((doc_arc.id, scene_fp, disp_key, pw, ph), [200u8, 120, 60, 255].repeat((pw * ph) as usize), true, false);
+        if app.gpu.is_some() {
+            app.playback_cache.insert_with_spill(
+                (doc_arc.id, gpu_scene_fp, disp_key, pw, ph),
+                [200u8, 120, 60, 255].repeat((pw * ph) as usize),
+                true,
+                false,
+            );
+        }
+
+        assert!(camera_frame_cached_at_size(
+            &app,
+            &doc_arc,
+            content_rev,
+            0,
+            target.cam_id,
+            target.play_size,
+            target.div,
+            target.encode_srgb
+        ));
+        assert!(!camera_frame_cached_at_size(
+            &app,
+            &doc_arc,
+            content_rev,
+            0,
+            target.cam_id,
+            target.paused_size,
+            target.div,
+            target.encode_srgb
+        ));
+
+        let ctx = egui::Context::default();
+        let hit = ensure_camera_preview_texture_with_source(
+            &mut app,
+            &CameraPreviewRequest {
+                ctx: &ctx,
+                idx: 0,
+                cam_id: target.cam_id,
+                frame: 0,
+                req_w: pw,
+                req_h: ph,
+                value_check: false,
+                throttle_stroke: false,
+            },
+        );
+        assert!(matches!(hit, Some((_, CameraPreviewSource::Cpu))));
     }
 }

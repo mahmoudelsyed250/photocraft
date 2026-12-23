@@ -46,6 +46,7 @@ impl PhotocraftApp {
             self.fonts_ready = true;
         }
         self.frame += 1;
+        self.ui.timeline.last_pixels_per_point = ctx.pixels_per_point().max(1.0);
         let now = ctx.input(|i| i.time);
         let dt = (now - self.last_frame_time) as f32;
         if dt > 0.0 {
@@ -129,19 +130,27 @@ impl PhotocraftApp {
         }
         self.playback_cache.poll_disk_prewarmed();
         if let Some(gpu) = self.gpu.clone() {
-            let allow_disk_spill = self
-                .session
-                .active()
-                .is_none_or(|st| crate::canvas::playback_cache::doc_effective_disk_spill(self, &st.doc));
-            for (key, premul, opaque) in gpu.poll_canvas_captures() {
-                self.playback_cache.insert_with_spill(key, premul, opaque, allow_disk_spill);
+            let captures = gpu.poll_canvas_captures();
+            if !captures.is_empty() {
+                let allow_disk_spill = self
+                    .session
+                    .active()
+                    .is_none_or(|st| crate::canvas::playback_cache::doc_effective_disk_spill(self, &st.doc));
+                for (key, premul, opaque) in captures {
+                    self.playback_cache.insert_with_spill(key, premul, opaque, allow_disk_spill);
+                }
             }
         }
         if self.ui.timeline.playing
             && self.playback_cache.disk_bytes_and_len().1 > 0
-            && let Some((doc, revision)) = self.session.active().map(|st| (st.doc.clone(), st.revision))
+            && let Some((doc, content_rev)) = self.session.active().map(|st| (st.doc.clone(), st.content_revision()))
         {
-            crate::canvas::playback_cache::prewarm_upcoming_disk_frames(self, &doc, revision, ctx.pixels_per_point().max(1.0));
+            crate::canvas::playback_cache::prewarm_upcoming_disk_frames(
+                self,
+                &doc,
+                content_rev,
+                ctx.pixels_per_point().max(1.0),
+            );
         }
         if self.home_screen_up() {
             self.playback_prerender.cancel();

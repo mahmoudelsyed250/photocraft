@@ -158,8 +158,8 @@ type CameraGpuSlot = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<st
 
 const MAX_CAMERA_GPU_PREVIEW_SLOTS: usize = 4;
 const MAX_CAMERA_FRAME_RECYCLE: usize = 4;
-const MAX_IN_FLIGHT_GPU_CAPTURES: usize = 4;
-const MAX_STAGING_POOL: usize = 4;
+const MAX_IN_FLIGHT_GPU_CAPTURES: usize = 8;
+const MAX_STAGING_POOL: usize = 8;
 
 type CameraFrameCacheKey = (u64, u64, [u32; 2], bool);
 /// L0 VRAM canvas frame key: `(doc_id, content_stamp, display_key, size)`.
@@ -736,6 +736,23 @@ impl GpuCanvas {
     #[cfg(target_arch = "wasm32")]
     pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool)> {
         Vec::new()
+    }
+
+    /// Returns `true` when the async GPU->CPU capture ring is full and callers should throttle.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_capture_queue_full(&self) -> bool {
+        self.pending_captures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+            .len()
+            >= MAX_IN_FLIGHT_GPU_CAPTURES
+    }
+
+    /// Returns `false` on web builds where async GPU readback capture is disabled.
+    #[cfg(target_arch = "wasm32")]
+    pub fn is_capture_queue_full(&self) -> bool {
+        false
     }
 
     /// Renders `frame` offscreen via `AnimGpuRenderer` directly into L0 VRAM cache (never touching

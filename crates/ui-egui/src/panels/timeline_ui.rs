@@ -1081,6 +1081,9 @@ pub struct TimelineUi {
     /// Optional user override for L2 temp disk spill (`None` = auto per scene type).
     #[serde(default)]
     pub cache_disk_spill: Option<bool>,
+    /// Most recent display scale factor observed from `egui::Context::pixels_per_point()`.
+    #[serde(default, skip)]
+    pub last_pixels_per_point: f32,
 }
 
 impl Default for TimelineUi {
@@ -1248,6 +1251,7 @@ impl Default for TimelineUi {
             delete_confirm_open: false,
             auto_cache_idle: None,
             cache_disk_spill: None,
+            last_pixels_per_point: 1.0,
         }
     }
 }
@@ -4424,7 +4428,7 @@ fn unified_frame_strip(
             crate::canvas::playback_cache::collect_ruler_cache_runs(
                 app,
                 &st.doc,
-                st.revision,
+                st.content_revision(),
                 first_vis,
                 last_vis,
                 p,
@@ -4975,6 +4979,7 @@ struct TimelineFrameCollect {
     start_prerender: Option<crate::canvas::playback_cache::PreRenderScope>,
     set_auto_cache_idle: Option<bool>,
     set_cache_disk_spill: Option<bool>,
+    reset_cache_policy_auto: bool,
     open_delete_confirm: bool,
     toggle_cel_kind_popup: bool,
     cel_kind_btn_rect: Option<Rect>,
@@ -5222,9 +5227,9 @@ fn timeline_settings_menu(
             preview_quality_menu_row(ui, t, collected);
         }
         ui.separator();
-        let (mb, frames, any_cached) = playback_cache_stats_summary(app);
-        ui.label(RichText::new(format!("Playback Cache: {mb:.1} MB ({frames} frames)")).color(t.text_dim));
-        if ui.add_enabled(any_cached, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
+        let stats = playback_cache_stats_summary(app);
+        ui.label(RichText::new(stats.format_compact()).color(t.text_dim));
+        if ui.add_enabled(stats.any_entries, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
             collected.clear_playback_cache = true;
             ui.close();
         }
@@ -5805,19 +5810,51 @@ fn render_header_row2_left(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
     }
 }
 
-fn playback_cache_stats_summary(app: &PhotocraftApp) -> (f64, usize, bool) {
+struct PlaybackCacheStatsBreakdown {
+    ram_mb: f64,
+    ram_frames: usize,
+    vram_mb: f64,
+    vram_frames: usize,
+    disk_mb: f64,
+    disk_frames: usize,
+    any_entries: bool,
+}
+
+impl PlaybackCacheStatsBreakdown {
+    fn format_compact(&self) -> String {
+        if self.disk_frames > 0 {
+            format!(
+                "RAM: {:.1} MB ({}f) | VRAM: {:.1} MB ({}f) | Disk: {:.1} MB ({}f)",
+                self.ram_mb, self.ram_frames, self.vram_mb, self.vram_frames, self.disk_mb, self.disk_frames
+            )
+        } else {
+            format!(
+                "RAM: {:.1} MB ({}f) | VRAM: {:.1} MB ({}f)",
+                self.ram_mb, self.ram_frames, self.vram_mb, self.vram_frames
+            )
+        }
+    }
+}
+
+fn playback_cache_stats_summary(app: &PhotocraftApp) -> PlaybackCacheStatsBreakdown {
+    const MIB: f64 = 1024.0 * 1024.0;
     let l1_bytes = app.playback_cache.total_bytes() as u64;
     let l1_len = app.playback_cache.len();
     let (l2_bytes, l2_len) = app.playback_cache.disk_bytes_and_len();
     let (l0_bytes, l0_len) = app.gpu.as_ref().map_or((0, 0), |g| g.playback_cache_stats());
     let (cpu_cam_bytes, cpu_cam_len) = crate::canvas::camera_overlay::camera_frame_cache_stats_live();
-    let total_bytes = l1_bytes
-        .saturating_add(l2_bytes)
-        .saturating_add(l0_bytes)
-        .saturating_add(cpu_cam_bytes as u64);
-    let total_frames = l1_len.saturating_add(l2_len).saturating_add(l0_len).saturating_add(cpu_cam_len);
+    let ram_bytes = l1_bytes.saturating_add(cpu_cam_bytes as u64);
+    let ram_frames = l1_len.saturating_add(cpu_cam_len);
     let any_entries = app.playback_cache.has_any_entries() || l0_len > 0 || cpu_cam_len > 0;
-    (total_bytes as f64 / (1024.0 * 1024.0), total_frames, any_entries)
+    PlaybackCacheStatsBreakdown {
+        ram_mb: ram_bytes as f64 / MIB,
+        ram_frames,
+        vram_mb: l0_bytes as f64 / MIB,
+        vram_frames: l0_len,
+        disk_mb: l2_bytes as f64 / MIB,
+        disk_frames: l2_len,
+        any_entries,
+    }
 }
 
 fn selected_cache_frames(selection: &TimelineSelection, doc_len: usize) -> Vec<usize> {
@@ -5861,15 +5898,21 @@ fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, 
         4 => "1/4",
         _ => "Full",
     };
-    let (mb, frames, any_entries) = playback_cache_stats_summary(s.app);
+    let stats = playback_cache_stats_summary(s.app);
     let mode_label = if summary.is_some_and(|sum| sum.is_camera_mode) {
         tl!("Look Through Camera")
     } else {
         tl!("Canvas")
     };
-    ui.label(RichText::new(format!("{mode_label} ({quality}) - {mb:.1} MB ({frames} frames)")).color(s.t.text));
+    ui.label(RichText::new(format!("{mode_label} ({quality})")).color(s.t.text));
+    ui.label(RichText::new(stats.format_compact()).small().color(s.t.text_dim));
     if let Some(sum) = summary {
-        ui.label(RichText::new(format!("RAM capacity: ~{} frames", sum.ram_frame_cap)).small().color(s.t.text_dim));
+        let cap_text = if sum.disk_spill_active {
+            format!("Capacity: ~{} RAM + L2 disk (max {} frames)", sum.ram_frame_cap, sum.max_safe_frames)
+        } else {
+            format!("RAM capacity: ~{} frames (enable L2 Disk Spill for more)", sum.ram_frame_cap)
+        };
+        ui.label(RichText::new(cap_text).small().color(s.t.text_dim));
         ui.separator();
 
         let fit_label = format!("{} (~{} frames)", tl!("Cache From Playhead (Fit RAM)"), sum.ram_frame_cap);
@@ -5881,14 +5924,25 @@ fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, 
         let len = s.tl.duration.max(1);
         let has_sel = s.selection.frame_bounds().is_some();
         let sel_frames = if has_sel { selected_cache_frames(s.selection, len) } else { Vec::new() };
+        let sel_count = sel_frames.len();
         let sel_label = if has_sel {
-            format!("{} ({} frames)", tl!("Cache Selected Frames"), sel_frames.len())
+            format!("{} ({sel_count} frames)", tl!("Cache Selected Frames"))
         } else {
             tl!("Cache Selected Frames").to_string()
         };
         if ui.add_enabled(has_sel && !sel_frames.is_empty(), egui::Button::new(sel_label)).clicked() {
             s.collected.start_prerender = Some(PreRenderScope::SelectedFrames(sel_frames));
             ui.close();
+        }
+        if sel_count > sum.max_safe_frames {
+            ui.label(
+                RichText::new(format!(
+                    "Capped to {} frames to fit cache; narrow selection for full loop",
+                    sum.max_safe_frames
+                ))
+                .small()
+                .color(s.t.text_dim),
+            );
         }
 
         let ws = s.tl.work_start.min(len - 1);
@@ -5912,25 +5966,40 @@ fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, 
     }
 
     ui.separator();
+    let auto_idle_label = if s.app.ui.timeline.auto_cache_idle.is_none() {
+        format!("{} (Auto)", tl!("Auto-Cache When Idle"))
+    } else {
+        tl!("Auto-Cache When Idle").to_string()
+    };
     let mut auto_idle = doc_effective_auto_cache_idle(s.app, doc);
     if ui
-        .checkbox(&mut auto_idle, tl!("Auto-Cache When Idle"))
+        .checkbox(&mut auto_idle, auto_idle_label)
         .on_hover_text(tl!("Heavy scenes ON / Pure linked sequences OFF by default"))
         .changed()
     {
         s.collected.set_auto_cache_idle = Some(auto_idle);
     }
+    let disk_spill_label = if s.app.ui.timeline.cache_disk_spill.is_none() {
+        format!("{} (Auto)", tl!("Use Temp Disk Spill (L2)"))
+    } else {
+        tl!("Use Temp Disk Spill (L2)").to_string()
+    };
     let mut disk_spill = doc_effective_disk_spill(s.app, doc);
     if ui
-        .checkbox(&mut disk_spill, tl!("Use Temp Disk Spill (L2)"))
+        .checkbox(&mut disk_spill, disk_spill_label)
         .on_hover_text(tl!("OFF by default for pure linked sequences"))
         .changed()
     {
         s.collected.set_cache_disk_spill = Some(disk_spill);
     }
+    if (s.app.ui.timeline.auto_cache_idle.is_some() || s.app.ui.timeline.cache_disk_spill.is_some())
+        && ui.button(tl!("Reset to Auto")).clicked()
+    {
+        s.collected.reset_cache_policy_auto = true;
+    }
 
     ui.separator();
-    if ui.add_enabled(any_entries, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
+    if ui.add_enabled(stats.any_entries, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
         s.collected.clear_playback_cache = true;
         ui.close();
     }
@@ -6817,6 +6886,17 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
             }
         }
         app.playback_prerender = prerender;
+    }
+    if c.reset_cache_policy_auto {
+        app.ui.timeline.auto_cache_idle = None;
+        app.ui.timeline.cache_disk_spill = None;
+        let auto_on = app
+            .session
+            .active()
+            .is_some_and(|st| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, &st.doc));
+        if !auto_on && app.playback_prerender.is_idle_running() {
+            app.playback_prerender.cancel();
+        }
     }
     if let Some(v) = c.set_auto_cache_idle {
         app.ui.timeline.auto_cache_idle = Some(v);
@@ -8354,6 +8434,7 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
 
 /// Render the floating Timeline window (when not docked bottom), Scene Settings, Studio windows, and playback tick.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    app.ui.timeline.last_pixels_per_point = ctx.pixels_per_point().max(1.0);
     flush_pending_panel_cmds(app, ctx);
     sync_anim_fx_window_state(app);
     if app.ui.docking.is_some() {

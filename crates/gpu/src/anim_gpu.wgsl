@@ -621,8 +621,8 @@ fn fs_anim_cel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let sh_occ = clamp(1.0 - sh_alpha, 0.0, 1.0);
         let sh_edge = clamp(0.04 + u_cel.shadow_p.y * 0.44, 0.04, 0.48);
         let sh_mask = smoothstep_unit((sh_occ - (0.5 - sh_edge)) / (2.0 * sh_edge)) * u_cel.shadow_p.z * ink_mod;
-        let target = select(u_cel.shadow_color.rgb, base_rgb * u_cel.shadow_color.rgb, (flags & 2u) != 0u);
-        rgb = rgb + (target - rgb) * sh_mask;
+        let shadow_rgb = select(u_cel.shadow_color.rgb, base_rgb * u_cel.shadow_color.rgb, (flags & 2u) != 0u);
+        rgb = rgb + (shadow_rgb - rgb) * sh_mask;
     }
 
     if ((flags & 4u) != 0u) {

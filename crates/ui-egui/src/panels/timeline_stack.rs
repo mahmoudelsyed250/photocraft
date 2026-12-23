@@ -3168,7 +3168,7 @@ pub(crate) fn multi_track_stack_view(
     let cache_runs = crate::canvas::playback_cache::collect_ruler_cache_runs(
         app,
         doc,
-        st.revision,
+        st.content_revision(),
         ruler_first,
         ruler_last,
         p,

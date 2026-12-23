@@ -182,6 +182,82 @@ impl DiskCacheIndex {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const MAX_PENDING_SPILL_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const HARD_PENDING_SPILL_BYTES: usize = 512 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingDiskEntry {
+    premul: Vec<u8>,
+    opaque: bool,
+    epoch: (u64, u64),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct DiskPendingWriteQueue {
+    entries: HashMap<PlaybackCacheKey, PendingDiskEntry>,
+    order: VecDeque<PlaybackCacheKey>,
+    total_bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DiskPendingWriteQueue {
+    fn pop_oldest(&mut self) -> Option<(PlaybackCacheKey, PendingDiskEntry)> {
+        while let Some(k) = self.order.pop_front() {
+            if let Some(e) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(e.premul.len());
+                return Some((k, e));
+            }
+        }
+        None
+    }
+
+    fn peek_front_clone(&mut self) -> Option<DiskWriteMsg> {
+        while let Some(&k) = self.order.front() {
+            if let Some(e) = self.entries.get(&k) {
+                return Some(DiskWriteMsg { key: k, premul: e.premul.clone(), opaque: e.opaque, epoch: e.epoch });
+            }
+            self.order.pop_front();
+        }
+        None
+    }
+
+    fn remove_if_epoch(&mut self, key: PlaybackCacheKey, epoch: (u64, u64)) {
+        if self.entries.get(&key).is_some_and(|e| e.epoch == epoch) {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.premul.len());
+            }
+            if self.order.front() == Some(&key) {
+                self.order.pop_front();
+            } else if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    fn retain_docs(&mut self, keep: impl Fn(DocId) -> bool) {
+        let mut freed = 0usize;
+        self.entries.retain(|k, e| {
+            if keep(k.0) {
+                true
+            } else {
+                freed = freed.saturating_add(e.premul.len());
+                false
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        self.order.retain(|k| keep(k.0));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct DiskWriteMsg {
     key: PlaybackCacheKey,
     premul: Vec<u8>,
@@ -201,7 +277,8 @@ type PrewarmResult = ((u64, u64), PlaybackCacheKey, Vec<u8>, bool);
 #[cfg(not(target_arch = "wasm32"))]
 struct DiskSpill {
     index: Arc<Mutex<DiskCacheIndex>>,
-    tx: Option<mpsc::SyncSender<DiskWriteMsg>>,
+    write_pending: Arc<(Mutex<DiskPendingWriteQueue>, std::sync::Condvar)>,
+    write_stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     clean_tx: Option<mpsc::Sender<DiskCleanMsg>>,
     clean_worker: Option<std::thread::JoinHandle<()>>,
@@ -301,7 +378,19 @@ fn read_compressed_entry(path: &Path, expected_len: usize) -> Option<(Vec<u8>, b
 type LoadedDiskEntry = ((u64, u64), Vec<u8>, bool);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_disk_entry(index: &Arc<Mutex<DiskCacheIndex>>, key: PlaybackCacheKey) -> Result<LoadedDiskEntry, Option<PathBuf>> {
+fn load_disk_entry(
+    index: &Arc<Mutex<DiskCacheIndex>>,
+    pending: &Arc<(Mutex<DiskPendingWriteQueue>, std::sync::Condvar)>,
+    key: PlaybackCacheKey,
+) -> Result<LoadedDiskEntry, Option<PathBuf>> {
+    // Check pending writes first so frames still compressing remain immediately readable in O(1)
+    // and hand off to the committed index without a gap.
+    {
+        let p = pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = p.entries.get(&key) {
+            return Ok((entry.epoch, entry.premul.clone(), entry.opaque));
+        }
+    }
     let expected_len = usize::try_from(key.3)
         .ok()
         .and_then(|w| usize::try_from(key.4).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)))
@@ -332,7 +421,8 @@ impl DiskSpill {
     fn new(base_dir: PathBuf, max_bytes: u64) -> Self {
         Self {
             index: Arc::new(Mutex::new(DiskCacheIndex::new(base_dir, max_bytes))),
-            tx: None,
+            write_pending: Arc::new((Mutex::new(DiskPendingWriteQueue::default()), std::sync::Condvar::new())),
+            write_stop: Arc::new(AtomicBool::new(false)),
             worker: None,
             clean_tx: None,
             clean_worker: None,
@@ -343,24 +433,41 @@ impl DiskSpill {
         }
     }
 
-    fn ensure_worker(&mut self) -> Option<&mpsc::SyncSender<DiskWriteMsg>> {
-        if self.tx.is_none() {
-            let (tx, rx) = mpsc::sync_channel::<DiskWriteMsg>(8);
-            let idx = self.index.clone();
-            let handle = std::thread::Builder::new().name("pc-pb-disk-cache".into()).spawn(move || {
-                while let Ok(msg) = rx.recv() {
-                    write_compressed_entry(&idx, msg);
-                }
-            });
-            match handle {
-                Ok(h) => {
-                    self.tx = Some(tx);
-                    self.worker = Some(h);
-                }
-                Err(_) => return None,
-            }
+    fn ensure_worker(&mut self) -> bool {
+        if self.worker.is_some() {
+            return true;
         }
-        self.tx.as_ref()
+        let idx = self.index.clone();
+        let pending = self.write_pending.clone();
+        let stop = self.write_stop.clone();
+        let handle = std::thread::Builder::new().name("pc-pb-disk-cache".into()).spawn(move || {
+            loop {
+                let msg = {
+                    let (lock, cvar) = &*pending;
+                    let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(item) = q.peek_front_clone() {
+                            break item;
+                        }
+                        q = cvar.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                };
+                let (key, epoch) = (msg.key, msg.epoch);
+                write_compressed_entry(&idx, msg);
+                let mut q = pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.remove_if_epoch(key, epoch);
+            }
+        });
+        match handle {
+            Ok(h) => {
+                self.worker = Some(h);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn ensure_clean_worker(&mut self) -> Option<&mpsc::Sender<DiskCleanMsg>> {
@@ -411,6 +518,7 @@ impl DiskSpill {
         }
         let (tx, rx) = mpsc::channel::<PrewarmResult>();
         let idx = self.index.clone();
+        let pending = self.write_pending.clone();
         let req = self.read_req.clone();
         let stop = self.read_stop.clone();
         let spawned = std::thread::Builder::new().name("pc-pb-disk-read".into()).spawn(move || {
@@ -427,7 +535,7 @@ impl DiskSpill {
                     q.pop_front()
                 };
                 let Some(key) = next_key else { continue };
-                match load_disk_entry(&idx, key) {
+                match load_disk_entry(&idx, &pending, key) {
                     Ok((epoch, bytes, opaque)) => {
                         if tx.send((epoch, key, bytes, opaque)).is_err() {
                             break;
@@ -479,23 +587,64 @@ impl DiskSpill {
 
     fn spill(&mut self, key: PlaybackCacheKey, premul: Vec<u8>, opaque: bool) {
         let epoch = {
-            let idx = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if idx.max_bytes == 0 {
+                return;
+            }
+            let next_tick = idx.tick.saturating_add(1);
+            if let Some(entry) = idx.entries.get_mut(&key) {
+                entry.last_use = next_tick;
+                idx.tick = next_tick;
                 return;
             }
             idx.gen_of(key.0)
         };
-        if let Some(tx) = self.ensure_worker() {
-            let _ = tx.try_send(DiskWriteMsg { key, premul, opaque, epoch });
+        let incoming = premul.len();
+        if incoming > HARD_PENDING_SPILL_BYTES || !self.ensure_worker() {
+            return;
         }
+        let (lock, cvar) = &*self.write_pending;
+        let mut p = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p.entries.contains_key(&key) {
+            return;
+        }
+        while p.total_bytes.saturating_add(incoming) > HARD_PENDING_SPILL_BYTES {
+            if p.pop_oldest().is_none() {
+                break;
+            }
+        }
+        p.total_bytes = p.total_bytes.saturating_add(incoming);
+        p.order.push_back(key);
+        p.entries.insert(key, PendingDiskEntry { premul, opaque, epoch });
+        cvar.notify_one();
+    }
+
+    fn is_busy(&self) -> bool {
+        self.write_pending
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes
+            >= MAX_PENDING_SPILL_BYTES
     }
 
     fn contains(&self, key: PlaybackCacheKey) -> bool {
+        // Check pending first, then index: worker commits to index before removing from pending.
+        if self
+            .write_pending
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .contains_key(&key)
+        {
+            return true;
+        }
         self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.contains_key(&key)
     }
 
     fn load(&mut self, key: PlaybackCacheKey) -> Option<(Vec<u8>, bool)> {
-        match load_disk_entry(&self.index, key) {
+        match load_disk_entry(&self.index, &self.write_pending, key) {
             Ok((_, bytes, opaque)) => Some((bytes, opaque)),
             Err(Some(bad_path)) => {
                 self.dispatch_clean(vec![bad_path], None);
@@ -510,7 +659,12 @@ impl DiskSpill {
             let (lock, _) = &*self.read_req;
             lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
-        let (paths, dir) = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_all();
+        let (paths, dir) = {
+            let mut idx = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cleared = idx.clear_all();
+            self.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            cleared
+        };
         self.dispatch_clean(paths, dir);
     }
 
@@ -519,7 +673,16 @@ impl DiskSpill {
             let (lock, _) = &*self.read_req;
             lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|k| k.0 != doc_id);
         }
-        let paths = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_doc(doc_id);
+        let paths = {
+            let mut idx = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = idx.clear_doc(doc_id);
+            self.write_pending
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain_docs(|d| d != doc_id);
+            removed
+        };
         self.dispatch_clean(paths, None);
     }
 
@@ -528,7 +691,16 @@ impl DiskSpill {
             let (lock, _) = &*self.read_req;
             lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|k| keep(k.0));
         }
-        let paths = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(keep);
+        let paths = {
+            let mut idx = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = idx.retain_docs(&keep);
+            self.write_pending
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain_docs(&keep);
+            removed
+        };
         self.dispatch_clean(paths, None);
     }
 }
@@ -536,7 +708,8 @@ impl DiskSpill {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for DiskSpill {
     fn drop(&mut self) {
-        self.tx.take();
+        self.write_stop.store(true, Ordering::Release);
+        self.write_pending.1.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -550,7 +723,12 @@ impl Drop for DiskSpill {
         if let Some(worker) = self.clean_worker.take() {
             let _ = worker.join();
         }
-        let (paths, dir) = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_all();
+        let (paths, dir) = {
+            let mut idx = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cleared = idx.clear_all();
+            self.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            cleared
+        };
         for p in paths {
             let _ = std::fs::remove_file(p);
         }
@@ -673,8 +851,9 @@ impl PlaybackCache {
             let Some(disk) = self.disk.as_mut() else { return };
             let filtered: Vec<PlaybackCacheKey> = {
                 let idx = disk.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pending = disk.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 keys.into_iter()
-                    .filter(|k| !self.entries.contains_key(k) && idx.entries.contains_key(k))
+                    .filter(|k| !self.entries.contains_key(k) && (idx.entries.contains_key(k) || pending.entries.contains_key(k)))
                     .take(16)
                     .collect()
             };
@@ -684,6 +863,22 @@ impl PlaybackCache {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = keys;
+    }
+
+    /// Returns `true` when queued L2 disk spill writes exceed the backpressure threshold.
+    pub fn is_disk_spill_busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(disk) = self.disk.as_ref() {
+            return disk.is_busy();
+        }
+        false
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn pending_spill_len(&self) -> usize {
+        self.disk
+            .as_ref()
+            .map_or(0, |d| d.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len())
     }
 
     /// Drains finished async L2 disk pre-warms into L1 RAM without spilling evicted frames back to disk.
@@ -800,12 +995,21 @@ impl PlaybackCache {
         }
     }
 
-    /// Total `(compressed_bytes, entry_count)` currently resident in L2 disk spill.
+    /// Total `(bytes, unique_entry_count)` currently resident in L2 disk spill or pending writes.
     pub fn disk_bytes_and_len(&self) -> (u64, usize) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = self.disk.as_ref() {
             let idx = disk.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            return (idx.total_bytes, idx.entries.len());
+            let pending = disk.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut bytes = idx.total_bytes;
+            let mut count = idx.entries.len();
+            for (k, e) in &pending.entries {
+                if !idx.entries.contains_key(k) {
+                    bytes = bytes.saturating_add(e.premul.len() as u64);
+                    count = count.saturating_add(1);
+                }
+            }
+            return (bytes, count);
         }
         (0, 0)
     }
@@ -958,11 +1162,13 @@ pub(crate) fn cache_target_summary(
 
 struct FrameCacheQueryCtx {
     uses_cache: bool,
-    linked_mix: u64,
+    playing: bool,
     gpu_disp_key: Option<u64>,
-    gpu_size: (u32, u32),
+    play_gpu_size: (u32, u32),
+    full_gpu_size: (u32, u32),
     cpu_disp_key: u64,
-    cpu_size: (u32, u32),
+    play_cpu_size: (u32, u32),
+    full_cpu_size: (u32, u32),
     camera_view_active: bool,
     camera_target: Option<super::camera_overlay::ComposedCameraTarget>,
 }
@@ -977,35 +1183,53 @@ impl FrameCacheQueryCtx {
             let k = display.as_deref().map_or(0, |d| d.texture_key) ^ ink_preview_key_for_doc(doc);
             (k ^ (1u64 << 63)) ^ linked_mix
         });
-        let gpu_size = linked_playback_target_size(doc, doc.size.width, doc.size.height, playing);
-        let (base_w, base_h) = if playing && photocraft_engine::video_cmds::doc_has_linked_video(doc) {
-            let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
-            ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1))
+        let play_gpu_size = linked_playback_target_size(doc, doc.size.width, doc.size.height, true);
+        let full_gpu_size = (doc.size.width.max(1), doc.size.height.max(1));
+        let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
+        let fallback_base = ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1));
+        let full_base = app
+            .canvases
+            .get(&super::cache_key(doc.id, None))
+            .and_then(|c| c.texture.as_ref())
+            .map(|t| t.size())
+            .map_or(fallback_base, |[tw, th]| (tw as u32, th as u32));
+        let play_base = if photocraft_engine::video_cmds::doc_has_linked_video(doc) {
+            fallback_base
         } else {
-            app.canvases
-                .get(&super::cache_key(doc.id, None))
-                .and_then(|c| c.texture.as_ref())
-                .map(|t| t.size())
-                .map_or_else(
-                    || {
-                        let factor = doc.size.width.max(doc.size.height).div_ceil(super::MAX_TEXTURE.max(1)).max(1);
-                        ((doc.size.width / factor).max(1), (doc.size.height / factor).max(1))
-                    },
-                    |[tw, th]| (tw as u32, th as u32),
-                )
+            full_base
         };
-        let cpu_size = linked_playback_target_size(doc, base_w, base_h, playing);
+        let play_cpu_size = linked_playback_target_size(doc, play_base.0, play_base.1, true);
+        let full_cpu_size = (full_base.0.max(1), full_base.1.max(1));
         let camera_target = super::camera_overlay::active_composed_camera_target(app, doc, ppp);
         Self {
             uses_cache,
-            linked_mix,
+            playing,
             gpu_disp_key,
-            gpu_size,
+            play_gpu_size,
+            full_gpu_size,
             cpu_disp_key: cpu_display_key ^ linked_mix,
-            cpu_size,
+            play_cpu_size,
+            full_cpu_size,
             camera_view_active: app.ui.timeline.camera_view_active,
             camera_target,
         }
+    }
+
+    fn tier_for_gpu(
+        app: &crate::PhotocraftApp,
+        doc_id: DocId,
+        stamp: u64,
+        gpu_disp: u64,
+        size: (u32, u32),
+    ) -> FrameCacheTier {
+        if app
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.has_cached_canvas_frame((doc_id.0, stamp, gpu_disp, [size.0, size.1])))
+        {
+            return FrameCacheTier::RamGpu;
+        }
+        app.playback_cache.tier_of((doc_id, stamp, gpu_disp, size.0, size.1))
     }
 
     fn tier_at(&self, app: &crate::PhotocraftApp, doc: &photocraft_doc::Document, revision: u64, frame: usize) -> FrameCacheTier {
@@ -1016,31 +1240,20 @@ impl FrameCacheQueryCtx {
             let stamp = app.playback_cache.cached_stamp_shared(doc, revision, frame);
             let mut best = FrameCacheTier::None;
             if let Some(gpu_disp) = self.gpu_disp_key {
-                let (gw, gh) = self.gpu_size;
-                if app
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| g.has_cached_canvas_frame((doc.id.0, stamp, gpu_disp, [gw, gh])))
-                {
-                    return FrameCacheTier::RamGpu;
-                }
-                let tier = app.playback_cache.tier_of((doc.id, stamp, gpu_disp, gw, gh));
-                if tier == FrameCacheTier::RamGpu {
-                    return tier;
-                }
-                if tier == FrameCacheTier::Disk {
-                    best = FrameCacheTier::Disk;
+                for size in [Some(self.play_gpu_size), (!self.playing && self.full_gpu_size != self.play_gpu_size).then_some(self.full_gpu_size)].into_iter().flatten() {
+                    match Self::tier_for_gpu(app, doc.id, stamp, gpu_disp, size) {
+                        FrameCacheTier::RamGpu => return FrameCacheTier::RamGpu,
+                        FrameCacheTier::Disk => best = FrameCacheTier::Disk,
+                        FrameCacheTier::None => {}
+                    }
                 }
             }
-            let _ = self.linked_mix;
-            let cpu_tier = app
-                .playback_cache
-                .tier_of((doc.id, stamp, self.cpu_disp_key, self.cpu_size.0, self.cpu_size.1));
-            if cpu_tier == FrameCacheTier::RamGpu {
-                return cpu_tier;
-            }
-            if cpu_tier == FrameCacheTier::Disk {
-                best = FrameCacheTier::Disk;
+            for size in [Some(self.play_cpu_size), (!self.playing && self.full_cpu_size != self.play_cpu_size).then_some(self.full_cpu_size)].into_iter().flatten() {
+                match app.playback_cache.tier_of((doc.id, stamp, self.cpu_disp_key, size.0, size.1)) {
+                    FrameCacheTier::RamGpu => return FrameCacheTier::RamGpu,
+                    FrameCacheTier::Disk => best = FrameCacheTier::Disk,
+                    FrameCacheTier::None => {}
+                }
             }
             if best != FrameCacheTier::None {
                 return best;
@@ -1070,7 +1283,8 @@ pub(crate) fn frame_cache_tier_ref(
     revision: u64,
     frame: usize,
 ) -> FrameCacheTier {
-    let q = FrameCacheQueryCtx::for_doc(app, doc, 1.0);
+    let ppp = app.ui.timeline.last_pixels_per_point.max(1.0);
+    let q = FrameCacheQueryCtx::for_doc(app, doc, ppp);
     q.tier_at(app, doc, revision, frame)
 }
 
@@ -1125,9 +1339,9 @@ pub(crate) fn prewarm_upcoming_disk_frames(
         } else {
             let stamp = app.playback_cache.cached_stamp_shared(doc, revision, f);
             if let Some(gpu_disp) = q.gpu_disp_key {
-                keys.push((doc.id, stamp, gpu_disp, q.gpu_size.0, q.gpu_size.1));
+                keys.push((doc.id, stamp, gpu_disp, q.play_gpu_size.0, q.play_gpu_size.1));
             }
-            keys.push((doc.id, stamp, q.cpu_disp_key, q.cpu_size.0, q.cpu_size.1));
+            keys.push((doc.id, stamp, q.cpu_disp_key, q.play_cpu_size.0, q.play_cpu_size.1));
         }
     }
     if !keys.is_empty() {
@@ -1161,7 +1375,7 @@ struct PreRenderJob {
     mode: PreRenderMode,
     backend: PreRenderBackend,
     doc_id: DocId,
-    revision: u64,
+    content_revision: u64,
     camera_view_active: bool,
     preview_divisor: u8,
     allow_disk_spill: bool,
@@ -1333,8 +1547,11 @@ fn select_prerender_plan(
 
     let can_canvas_gpu = gpu_rgba8
         && (!has_linked || div == 1)
-        && app.gpu.as_ref().is_some_and(|g| g.is_anim_gpu_ready() && g.supports_anim_gpu(doc));
+        && app.gpu.as_ref().is_some_and(|g| g.supports_anim_gpu(doc));
     if can_canvas_gpu {
+        if let Some(g) = app.gpu.as_ref() {
+            g.start_anim_gpu(ctx);
+        }
         return PreRenderPlan {
             backend: PreRenderBackend::CanvasGpu,
             encode_srgb,
@@ -1446,6 +1663,48 @@ fn spawn_camera_cpu_worker(
     Some((Some(rx), Some(cancel)))
 }
 
+fn prerender_scope_total(tl: &photocraft_doc::Timeline, scope: &PreRenderScope) -> usize {
+    let len = tl.duration.max(1);
+    let ws = tl.work_start.min(len - 1);
+    let we = tl.work_end.clamp(ws + 1, len);
+    match scope {
+        PreRenderScope::FromPlayheadFitRam => we - tl.current.clamp(ws, we - 1),
+        PreRenderScope::SelectedFrames(frames) => {
+            let mut f = frames.clone();
+            f.retain(|&i| i < len);
+            f.sort_unstable();
+            f.dedup();
+            f.len()
+        }
+        PreRenderScope::WorkArea => we - ws,
+    }
+}
+
+fn report_prerender_status(
+    app: &mut crate::PhotocraftApp,
+    mode: PreRenderMode,
+    queued: usize,
+    scope_total: usize,
+    truncated: bool,
+    disk_spill_active: bool,
+) {
+    if mode != PreRenderMode::WorkArea {
+        return;
+    }
+    if queued == 0 {
+        app.ui.status = "Playback Cache: requested frames are already cached".into();
+        app.ui.status_error = false;
+    } else if truncated {
+        let reason = if disk_spill_active {
+            "total cache cap reached"
+        } else {
+            "RAM limit reached; enable L2 Disk Spill for more"
+        };
+        app.ui.status = format!("Playback Cache: queued {queued} of {scope_total} frames ({reason})");
+        app.ui.status_error = false;
+    }
+}
+
 impl PlaybackPreRender {
     pub(crate) fn is_idle_running(&self) -> bool {
         self.job.as_ref().is_some_and(|j| j.mode == PreRenderMode::Idle)
@@ -1503,7 +1762,7 @@ impl PlaybackPreRender {
         cap_override: Option<usize>,
     ) {
         self.cancel();
-        let Some((doc, revision)) = app.session.active().map(|st| (st.doc.clone(), st.revision)) else {
+        let Some((doc, content_revision)) = app.session.active().map(|st| (st.doc.clone(), st.content_revision())) else {
             return;
         };
         let ppp = ctx.pixels_per_point().max(1.0);
@@ -1517,17 +1776,20 @@ impl PlaybackPreRender {
             PreRenderScope::FromPlayheadFitRam => summary.ram_frame_cap,
             PreRenderScope::SelectedFrames(_) | PreRenderScope::WorkArea => summary.max_safe_frames,
         });
+        let scope_total = prerender_scope_total(tl, &scope);
         let max_scan = cap.saturating_mul(2).clamp(64, 4_096);
         let ordered = build_candidate_frames(tl, scope, max_scan);
+        let ordered_len = ordered.len();
         let div = photocraft_engine::linked_seq_cache::preview_divisor();
         let plan = select_prerender_plan(app, ctx, &doc, tl, ppp, div);
 
         let mut uncached: VecDeque<usize> = VecDeque::new();
+        let mut truncated = false;
         for f in ordered {
             let already_cached = if let Some(cam_target) = &plan.camera_target {
-                super::camera_overlay::camera_frame_tier(app, &doc, revision, f, cam_target) != FrameCacheTier::None
+                super::camera_overlay::camera_frame_tier(app, &doc, content_revision, f, cam_target) != FrameCacheTier::None
             } else {
-                let stamp = app.playback_cache.cached_stamp_shared(&doc, revision, f);
+                let stamp = app.playback_cache.cached_stamp_shared(&doc, content_revision, f);
                 let in_l0 = app
                     .gpu
                     .as_ref()
@@ -1535,12 +1797,17 @@ impl PlaybackPreRender {
                 in_l0 || app.playback_cache.contains((doc.id, stamp, plan.gpu_disp_key, plan.size[0], plan.size[1]))
             };
             if !already_cached {
-                uncached.push_back(f);
                 if uncached.len() >= cap {
+                    truncated = true;
                     break;
                 }
+                uncached.push_back(f);
             }
         }
+        if !truncated && ordered_len < scope_total && uncached.len() >= cap {
+            truncated = true;
+        }
+        report_prerender_status(app, mode, uncached.len(), scope_total, truncated, summary.disk_spill_active);
         if uncached.is_empty() {
             return;
         }
@@ -1551,7 +1818,7 @@ impl PlaybackPreRender {
             PreRenderBackend::CanvasCpu => {
                 let frames: Vec<(usize, u64)> = uncached
                     .iter()
-                    .map(|&f| (f, app.playback_cache.cached_stamp_shared(&doc, revision, f)))
+                    .map(|&f| (f, app.playback_cache.cached_stamp_shared(&doc, content_revision, f)))
                     .collect();
                 let Some(pair) = spawn_canvas_cpu_worker(doc.clone(), plan.display.clone(), frames, plan.gpu_disp_key, plan.size, div) else {
                     return;
@@ -1562,7 +1829,7 @@ impl PlaybackPreRender {
                 let Some(cam_target) = plan.camera_target else { return };
                 let frames: Vec<(usize, u64)> = uncached
                     .iter()
-                    .map(|&f| (f, app.playback_cache.cached_stamp_shared(&doc, revision, f)))
+                    .map(|&f| (f, app.playback_cache.cached_stamp_shared(&doc, content_revision, f)))
                     .collect();
                 let Some(pair) = spawn_camera_cpu_worker(doc.clone(), cam_target, frames, plan.gpu_disp_key) else {
                     return;
@@ -1576,7 +1843,7 @@ impl PlaybackPreRender {
             mode,
             backend: plan.backend,
             doc_id: doc.id,
-            revision,
+            content_revision,
             camera_view_active: app.ui.timeline.camera_view_active,
             preview_divisor: div,
             allow_disk_spill: summary.disk_spill_active,
@@ -1597,9 +1864,9 @@ impl PlaybackPreRender {
 
     pub(crate) fn tick(&mut self, app: &mut crate::PhotocraftApp, ctx: &egui::Context, now: f64) {
         if let Some(job_ref) = self.job.as_ref() {
-            let (doc_id, revision, cam_view, div, backend) = (
+            let (doc_id, content_revision, cam_view, div, backend) = (
                 job_ref.doc_id,
-                job_ref.revision,
+                job_ref.content_revision,
                 job_ref.camera_view_active,
                 job_ref.preview_divisor,
                 job_ref.backend,
@@ -1607,7 +1874,7 @@ impl PlaybackPreRender {
             let still_valid = !app.ui.timeline.playing
                 && app.ui.timeline.camera_view_active == cam_view
                 && photocraft_engine::linked_seq_cache::preview_divisor() == div
-                && app.session.active().is_some_and(|st| st.doc.id == doc_id && st.revision == revision);
+                && app.session.active().is_some_and(|st| st.doc.id == doc_id && st.content_revision() == content_revision);
             if !still_valid {
                 self.cancel();
                 return;
@@ -1651,19 +1918,31 @@ impl PlaybackPreRender {
             self.cancel();
             return;
         };
+        let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
+            self.cancel();
+            return;
+        };
+        if !gpu.is_anim_gpu_ready() {
+            if !gpu.supports_anim_gpu(&doc) {
+                self.cancel();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            return;
+        }
+        if gpu.is_capture_queue_full() || app.playback_cache.is_disk_spill_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            return;
+        }
         let Some(job) = self.job.as_mut() else { return };
         let is_idle = job.mode == PreRenderMode::Idle;
         if is_idle && app.perf.ui_ms >= 12.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
-        let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
-            self.cancel();
-            return;
-        };
         let mut rendered_one = false;
         while let Some(frame) = job.queue.pop_front() {
-            let stamp = app.playback_cache.cached_stamp_shared(&doc, job.revision, frame);
+            let stamp = app.playback_cache.cached_stamp_shared(&doc, job.content_revision, frame);
             let l0_key = (job.doc_id.0, stamp, job.gpu_disp_key, job.size);
             if gpu.has_cached_canvas_frame(l0_key) {
                 job.done += 1;
@@ -1701,8 +1980,18 @@ impl PlaybackPreRender {
             self.cancel();
             return;
         };
-        if !gpu.is_camera_gpu_ready() {
+        let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
+            self.cancel();
+            return;
+        };
+        let needs_anim = (doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet())
+            && gpu.supports_anim_gpu(&doc);
+        if !gpu.is_camera_gpu_ready() || (needs_anim && !gpu.is_anim_gpu_ready()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
+        if gpu.is_capture_queue_full() || app.playback_cache.is_disk_spill_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
             return;
         }
         let Some(job) = self.job.as_mut() else { return };
@@ -1715,10 +2004,6 @@ impl PlaybackPreRender {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
-        let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
-            self.cancel();
-            return;
-        };
         let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
         let mut rendered_one = false;
         while let Some(frame) = job.queue.pop_front() {
@@ -1732,8 +2017,16 @@ impl PlaybackPreRender {
                 job.done += 1;
                 continue;
             };
-            let (_, gpu_scene_fp, content_stamp) =
-                super::camera_overlay::camera_frame_fingerprints(app, &doc, job.revision, frame, cam, cam_target.div, cam_target.encode_srgb, lhash);
+            let (_, gpu_scene_fp, content_stamp) = super::camera_overlay::camera_frame_fingerprints(
+                app,
+                &doc,
+                job.content_revision,
+                frame,
+                cam,
+                cam_target.div,
+                cam_target.encode_srgb,
+                lhash,
+            );
             if gpu.has_cached_camera_frame(doc.id.0, gpu_scene_fp, cam_target.play_size, false) {
                 job.done += 1;
                 continue;
@@ -1777,6 +2070,14 @@ impl PlaybackPreRender {
     fn tick_cpu(&mut self, app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self
+                .job
+                .as_ref()
+                .is_some_and(|j| j.allow_disk_spill && app.playback_cache.is_disk_spill_busy())
+            {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                return;
+            }
             let mut finished = false;
             let mut is_idle = false;
             if let Some(job) = self.job.as_mut() {
@@ -1818,11 +2119,16 @@ impl PlaybackPreRender {
 
 /// Immediate O(1) check whether `frame` of `doc` is already composited in playback or camera cache.
 pub(crate) fn is_frame_in_playback_cache(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document, frame: usize) -> bool {
+    let ppp = app.ui.timeline.last_pixels_per_point.max(1.0);
     if app.ui.timeline.camera_view_active
-        && let Some(cam_target) = super::camera_overlay::active_composed_camera_target(app, doc, 1.0)
+        && let Some(cam_target) = super::camera_overlay::active_composed_camera_target(app, doc, ppp)
     {
-        let revision = app.session.active().filter(|s| s.doc.id == doc.id).map_or(0, |s| s.revision);
-        return super::camera_overlay::camera_frame_tier(app, doc, revision, frame, &cam_target) != FrameCacheTier::None;
+        let content_rev = app
+            .session
+            .active()
+            .filter(|s| s.doc.id == doc.id)
+            .map_or(0, |s| s.content_revision());
+        return super::camera_overlay::camera_frame_tier(app, doc, content_rev, frame, &cam_target) != FrameCacheTier::None;
     }
     if !doc_uses_playback_cache(doc) {
         return false;
@@ -2337,5 +2643,114 @@ mod tests {
         cache.clear();
         assert_eq!(cache.disk_bytes_and_len(), (0, 0));
         assert!(!cache.has_any_entries());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disk_spill_lossless_queue_preserves_burst_evictions_without_drops_or_rewrites() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cache = PlaybackCache::new_with_disk(128, 4 << 20, dir.path().to_path_buf());
+        let frames: Vec<(PlaybackCacheKey, Vec<u8>)> = (0u64..24)
+            .map(|i| {
+                let key = (DocId(77), 1000 + i, 3, 4, 4);
+                let bytes: Vec<u8> = (0u8..64).map(|b| b.wrapping_add(i as u8 * 9)).collect();
+                (key, bytes)
+            })
+            .collect();
+
+        for (k, bytes) in &frames {
+            cache.insert_with_spill(*k, bytes.clone(), k.1.is_multiple_of(2), true);
+        }
+
+        // All 22 evicted frames must immediately report Disk residency (zero transient gap).
+        for (k, _) in &frames[..22] {
+            assert_eq!(cache.tier_of(*k), FrameCacheTier::Disk, "evicted key {k:?} dropped or missing");
+        }
+        assert_eq!(cache.tier_of(frames[22].0), FrameCacheTier::RamGpu);
+        assert_eq!(cache.tier_of(frames[23].0), FrameCacheTier::RamGpu);
+        assert_eq!(cache.disk_bytes_and_len().1, 22);
+
+        // Wait for background writer to drain pending queue onto disk.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.pending_spill_len() > 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.pending_spill_len(), 0, "writer must finish draining pending queue");
+
+        // Every evicted frame must survive on disk with exact bytes and opaque flag.
+        for (k, expected) in &frames[..22] {
+            let (got, opaque) = cache.get(*k).expect("evicted frame must survive on disk");
+            assert_eq!(got, expected.as_slice());
+            assert_eq!(opaque, k.1.is_multiple_of(2));
+        }
+
+        // Promote frame 0 again, then evict it by re-inserting frames 22 & 23, and verify disk entry stays valid.
+        let (k0, exp0) = (&frames[0].0, &frames[0].1);
+        assert!(cache.get(*k0).is_some());
+        cache.insert_with_spill(frames[22].0, frames[22].1.clone(), frames[22].0.1.is_multiple_of(2), true);
+        cache.insert_with_spill(frames[23].0, frames[23].1.clone(), frames[23].0.1.is_multiple_of(2), true);
+        assert_eq!(cache.tier_of(*k0), FrameCacheTier::Disk);
+        let (got0, opaque0) = cache.get(*k0).expect("re-evicted frame 0 must stay valid on disk");
+        assert_eq!(got0, exp0.as_slice());
+        assert_eq!(opaque0, k0.1.is_multiple_of(2));
+    }
+
+    #[test]
+    fn ruler_cache_runs_stay_visible_when_paused_at_half_quality_and_playhead_step_keeps_prerender() {
+        let _guard = PREVIEW_QUALITY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut doc = make_linked_video_doc(640, 360);
+        doc.timeline = Some(photocraft_doc::Timeline {
+            fps: 24.0,
+            duration: 8,
+            current: 0,
+            work_start: 0,
+            work_end: 8,
+            ..Default::default()
+        });
+        if let Some(v) = doc.layers[0].video.as_mut() {
+            v.extend_hold_by(0, 7);
+            for f in 0..8 {
+                v.overrides.set(f, FrameOverride { opacity: Some(0.2 + f as f32 * 0.08), ..Default::default() });
+            }
+        }
+        app.session.open_document(doc, None);
+        let doc_arc = app.session.active().expect("active").doc.clone();
+        let content_rev = app.session.active().expect("active").content_revision();
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Half);
+        let (_, cpu_display_key) = super::super::canvas_display(&app, &doc_arc, None);
+        let (pw, ph) = linked_playback_target_size(&doc_arc, 640, 360, true);
+        assert_eq!((pw, ph), (320, 180));
+        let disp_key = cpu_display_key ^ linked_key_mix(&doc_arc);
+        for f in [0usize, 1] {
+            let stamp = app.playback_cache.cached_stamp_shared(&doc_arc, content_rev, f);
+            app.playback_cache
+                .insert_with_spill((doc_arc.id, stamp, disp_key, pw, ph), [255u8; 4].repeat((pw * ph) as usize), true, false);
+        }
+
+        app.ui.timeline.playing = false;
+        let runs = collect_ruler_cache_runs(&app, &doc_arc, content_rev, 0, 5, 16.0, 1.0);
+        assert!(
+            runs.iter().any(|r| r.tier == FrameCacheTier::RamGpu),
+            "paused Half-quality ruler must still light up play_size cached frames: {runs:?}"
+        );
+
+        let ctx = egui::Context::default();
+        let mut prerender = PlaybackPreRender::default();
+        prerender.start_work_area(&mut app, &ctx);
+        assert!(prerender.is_work_area_running().is_some());
+
+        // Playhead stepping bumps revision + non_edit_revisions while preserving content_revision.
+        app.session.active_mut().expect("active").bump_non_edit_revision();
+        prerender.tick(&mut app, &ctx, 10.0);
+        assert!(prerender.is_work_area_running().is_some(), "playhead step must not cancel running pre-render");
+
+        // Real content edits bump revision without bumping non_edit_revisions.
+        app.session.active_mut().expect("active").revision += 1;
+        prerender.tick(&mut app, &ctx, 10.0);
+        assert_eq!(prerender.is_work_area_running(), None, "real edit must cancel running pre-render");
+
+        photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Full);
     }
 }
