@@ -120,10 +120,11 @@ pub(crate) fn ensure_texture_in_view(
     view: Option<InView>,
 ) -> Option<CpuTextures> {
     let output = display;
-    let (revision, last_damage, id, committed_doc) = {
+    let (revision, content_rev, last_damage, id, committed_doc) = {
         let st = app.session.documents().get(idx)?;
         (
             st.revision,
+            st.content_revision(),
             (st.damage_from(), st.last_damage.map(|r| if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) })),
             st.doc.id,
             st.doc.clone(),
@@ -237,6 +238,7 @@ pub(crate) fn ensure_texture_in_view(
                 CpuFullFrameReq {
                     doc: &doc,
                     committed_doc: &committed_doc,
+                    content_rev,
                     display: display.as_deref(),
                     id,
                     output,
@@ -445,6 +447,7 @@ fn linked_playback_cache_state(doc: &Document, cur_frame: usize) -> (u64, bool) 
 struct CpuFullFrameReq<'a> {
     doc: &'a Document,
     committed_doc: &'a Document,
+    content_rev: u64,
     display: Option<&'a photocraft_engine::display_color::CanvasDisplay>,
     id: photocraft_doc::DocId,
     output: Option<u32>,
@@ -522,7 +525,15 @@ fn upload_cpu_full_frame(
     } else {
         req.factor
     };
-    let content_key = can_use_cache.then(|| (req.id, req.committed_doc.content_stamp(cur_frame), req.display_key ^ linked_mix, eff_w, eff_h));
+    let content_key = can_use_cache.then(|| {
+        (
+            req.id,
+            playback_cache.cached_stamp_shared(req.committed_doc, req.content_rev, cur_frame),
+            req.display_key ^ linked_mix,
+            eff_w,
+            eff_h,
+        )
+    });
     if let Some(k) = content_key
         && let Some((premul, opaque)) = playback_cache.get(k)
         && let Some(img) = super::playback_cache::premul_rgba8_to_color_image(eff_w, eff_h, premul)
@@ -1057,9 +1068,9 @@ fn try_gpu_anim_playback_proxy(
     {
         return None;
     }
-    let (revision, committed_doc) = app.session.documents().get(idx).map(|st| (st.revision, st.doc.clone()))?;
+    let (revision, content_rev, committed_doc) = app.session.documents().get(idx).map(|st| (st.revision, st.content_revision(), st.doc.clone()))?;
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-    let committed_stamp = committed_doc.content_stamp(cur_frame);
+    let committed_stamp = app.playback_cache.cached_stamp_shared(&committed_doc, content_rev, cur_frame);
     let (display, _) = canvas_display(app, doc, None);
     let encode_srgb = display.as_deref().is_some_and(|d| d.encode_srgb);
     let display_key = texture_key(display.as_deref(), doc);
@@ -1114,7 +1125,8 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let (display, _) = canvas_display(app, &doc, None);
     let display_key = texture_key(display.as_deref(), &doc);
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
-    let committed_stamp = app.session.documents().get(idx)?.doc.content_stamp(cur_frame);
+    let (committed_doc, content_rev) = app.session.documents().get(idx).map(|st| (st.doc.clone(), st.content_revision()))?;
+    let committed_stamp = app.playback_cache.cached_stamp_shared(&committed_doc, content_rev, cur_frame);
     if display.as_deref().is_none_or(|d| d.is_identity())
         && let Some(proxy) = try_gpu_direct_reduced_linked_proxy(app, &gpu, &doc, committed_stamp, display_key, cur_frame, div, cache_enabled)
     {
@@ -1162,6 +1174,7 @@ struct GpuPlaybackCacheReq<'a> {
     id: photocraft_doc::DocId,
     doc: &'a Document,
     committed_doc: &'a Document,
+    content_rev: u64,
     display: Option<&'a photocraft_engine::display_color::CanvasDisplay>,
     revision: u64,
     preview_key: u64,
@@ -1212,7 +1225,7 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
     let cur_frame = req.doc.timeline.as_ref().map_or(0, |t| t.current);
     if eligible {
         let linked_mix = linked_playback_cache_mix(req.doc);
-        let stamp = req.committed_doc.content_stamp(cur_frame);
+        let stamp = app.playback_cache.cached_stamp_shared(req.committed_doc, req.content_rev, cur_frame);
         let full_disp = (req.display_key ^ (1u64 << 63)) ^ linked_mix;
         let l0_key = (req.id.0, stamp, full_disp, req.size);
         let pb_key = (req.id, stamp, full_disp, req.size[0], req.size[1]);
@@ -1248,7 +1261,7 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
     let (linked_mix, linked_ready) = linked_playback_cache_state(req.doc, cur_frame);
     let pb_key = (
         req.id,
-        req.committed_doc.content_stamp(cur_frame),
+        app.playback_cache.cached_stamp_shared(req.committed_doc, req.content_rev, cur_frame),
         (req.display_key ^ (1u64 << 63)) ^ linked_mix,
         req.size[0],
         req.size[1],
@@ -1277,9 +1290,11 @@ fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>)
 
 #[allow(clippy::too_many_arguments)]
 fn deferred_playback_cache_key(
+    playback_cache: &super::playback_cache::PlaybackCache,
     gpu: &crate::gpu_canvas::GpuCanvas,
     doc: &Document,
     committed_doc: &Document,
+    content_rev: u64,
     id: photocraft_doc::DocId,
     raw_key: u64,
     display_key: u64,
@@ -1301,7 +1316,13 @@ fn deferred_playback_cache_key(
     if !linked_ready {
         return None;
     }
-    Some((id, committed_doc.content_stamp(cur_frame), (display_key ^ (1u64 << 63)) ^ linked_mix, size[0], size[1]))
+    Some((
+        id,
+        playback_cache.cached_stamp_shared(committed_doc, content_rev, cur_frame),
+        (display_key ^ (1u64 << 63)) ^ linked_mix,
+        size[0],
+        size[1],
+    ))
 }
 
 fn maybe_start_anim_gpu(gpu: &crate::gpu_canvas::GpuCanvas, ctx: &egui::Context, doc: &Document) {
@@ -1315,10 +1336,11 @@ fn maybe_start_anim_gpu(gpu: &crate::gpu_canvas::GpuCanvas, ctx: &egui::Context,
 /// Returns false if there is no GPU canvas.
 pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize, visible: DRect) -> bool {
     let Some(gpu) = app.gpu.clone() else { return false };
-    let Some((revision, last_damage, id, committed_doc)) =
+    let Some((revision, content_rev, last_damage, id, committed_doc)) =
         app.session.documents().get(idx).map(|st| {
             (
                 st.revision,
+                st.content_revision(),
                 (st.damage_from(), st.last_damage.map(|r| if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) })),
                 st.doc.id,
                 st.doc.clone(),
@@ -1436,6 +1458,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
                 id,
                 doc: &doc,
                 committed_doc: &committed_doc,
+                content_rev,
                 display: display.as_deref(),
                 revision,
                 preview_key,
@@ -1470,7 +1493,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if r.kind == crate::gpu_canvas::REFRESH_DEFERRED {
         // Composited off the UI thread, the visible part first (#4024).
         let region = if partial { damage.unwrap_or(doc.bounds()) } else { doc.bounds() };
-        let pb_key = deferred_playback_cache_key(&gpu, &doc, &committed_doc, id, raw_key, display_key, size, partial, cache_enabled);
+        let pb_key = deferred_playback_cache_key(&app.playback_cache, &gpu, &doc, &committed_doc, content_rev, id, raw_key, display_key, size, partial, cache_enabled);
         crate::background_redraw::start_with_playback_key(
             app,
             ctx,
@@ -1515,7 +1538,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
         let (linked_mix, linked_ready) = linked_playback_cache_state(&doc, cur_frame);
         if linked_ready {
-            let stamp = committed_doc.content_stamp(cur_frame);
+            let stamp = app.playback_cache.cached_stamp_shared(&committed_doc, content_rev, cur_frame);
             let full_disp = (display_key ^ (1u64 << 63)) ^ linked_mix;
             let l0_key = (id.0, stamp, full_disp, size);
             let pb_key = (id, stamp, full_disp, size[0], size[1]);
@@ -1849,6 +1872,7 @@ mod playback_proxy_tests {
             super::CpuFullFrameReq {
                 doc: &doc,
                 committed_doc: &doc,
+                content_rev: 0,
                 display: display.as_deref(),
                 id: doc.id,
                 output: None,
@@ -1879,6 +1903,7 @@ mod playback_proxy_tests {
             super::CpuFullFrameReq {
                 doc: &doc_f1,
                 committed_doc: &doc_f1,
+                content_rev: 0,
                 display: display.as_deref(),
                 id: doc_f1.id,
                 output: None,

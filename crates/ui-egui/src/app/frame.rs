@@ -146,6 +146,7 @@ impl PhotocraftApp {
                 }
             }
         }
+        crate::canvas::playback_cache::sync_persistent_cache(self);
         self.playback_cache.poll_disk_prewarmed();
         let cache_enabled = crate::canvas::playback_cache::playback_cache_enabled(self);
         if let Some(gpu) = self.gpu.clone() {

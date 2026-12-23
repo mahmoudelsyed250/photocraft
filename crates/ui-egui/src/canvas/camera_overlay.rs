@@ -46,7 +46,7 @@ impl Default for CameraViewWorkspaceNav {
 const MAX_PREVIEW_CACHE_SLOTS: usize = 4;
 const MAX_CAMERA_FRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-type CameraFrameCacheKey = (u64, u32, u32);
+type CameraFrameCacheKey = (photocraft_doc::DocId, u64, u32, u32);
 
 struct CameraFrameCacheEntry {
     pixels: Arc<[Color32]>,
@@ -774,29 +774,44 @@ struct SceneFingerprintInput<'a> {
     preview_divisor: u8,
     linked_state_hash: u64,
     extra_override_hash: u64,
+    persistent_scope: bool,
+}
+
+fn hash_scene_fingerprint(inp: &SceneFingerprintInput<'_>, h: &mut impl std::hash::Hasher) {
+    if inp.persistent_scope {
+        inp.cam.name.hash(h);
+    } else {
+        inp.doc.id.0.hash(h);
+        inp.cam.id.0.hash(h);
+    }
+    inp.content_stamp.hash(h);
+    inp.frame.hash(h);
+    inp.cam.enabled.hash(h);
+    inp.pose.hash_into(h);
+    inp.depth_pose.hash_into(h);
+    inp.cam.multiplane.hash_into(h);
+    inp.cam.motion_blur.hash_into(h);
+    inp.cam.post_fx.hash_into(h);
+    inp.cam.particles.hash_into(h);
+    inp.cam.hash_fx_at(inp.frame, h);
+    inp.cam.aspect_preset.hash(h);
+    inp.preview_divisor.hash(h);
+    inp.linked_state_hash.hash(h);
+    inp.extra_override_hash.hash(h);
+    inp.doc.has_camera_ignored_layers().hash(h);
+    inp.doc.has_depth_layers().hash(h);
 }
 
 fn live_preview_scene_fingerprint(inp: &SceneFingerprintInput<'_>) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    inp.doc.id.0.hash(&mut h);
-    inp.content_stamp.hash(&mut h);
-    inp.frame.hash(&mut h);
-    inp.cam.id.0.hash(&mut h);
-    inp.cam.enabled.hash(&mut h);
-    inp.pose.hash_into(&mut h);
-    inp.depth_pose.hash_into(&mut h);
-    inp.cam.multiplane.hash_into(&mut h);
-    inp.cam.motion_blur.hash_into(&mut h);
-    inp.cam.post_fx.hash_into(&mut h);
-    inp.cam.particles.hash_into(&mut h);
-    inp.cam.hash_fx_at(inp.frame, &mut h);
-    inp.cam.aspect_preset.hash(&mut h);
-    inp.preview_divisor.hash(&mut h);
-    inp.linked_state_hash.hash(&mut h);
-    inp.extra_override_hash.hash(&mut h);
-    inp.doc.has_camera_ignored_layers().hash(&mut h);
-    inp.doc.has_depth_layers().hash(&mut h);
-    h.finish()
+    if inp.persistent_scope {
+        let mut h = super::playback_cache_disk::Fnv1a64::new();
+        hash_scene_fingerprint(inp, &mut h);
+        h.finish()
+    } else {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_scene_fingerprint(inp, &mut h);
+        h.finish()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -809,12 +824,15 @@ fn resolve_linked_layers_walk(
     fmt: photocraft_color::PixelFormat,
     div: u8,
     depth: usize,
-    hasher: &mut std::collections::hash_map::DefaultHasher,
+    ordinal: &mut usize,
+    hasher: &mut super::playback_cache_disk::Fnv1a64,
 ) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return;
     }
     for layer in layers.iter_mut() {
+        let layer_ord = *ordinal;
+        *ordinal = ordinal.saturating_add(1);
         if !layer.visible {
             continue;
         }
@@ -824,7 +842,7 @@ fn resolve_linked_layers_walk(
         {
             let at = frame.min(v.len().saturating_sub(1));
             if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) {
-                layer.id.0.hash(hasher);
+                layer_ord.hash(hasher);
                 idx.hash(hasher);
                 if let Some(surf) = photocraft_engine::video_cmds::resolve_video_frame_surface(v, frame, doc_size, fmt, div, false) {
                     true.hash(hasher);
@@ -844,7 +862,7 @@ fn resolve_linked_layers_walk(
             }
         }
         if let Some(children) = layer.children_mut() {
-            resolve_linked_layers_walk(children, source_doc, frame, cur_frame, doc_size, fmt, div, depth + 1, hasher);
+            resolve_linked_layers_walk(children, source_doc, frame, cur_frame, doc_size, fmt, div, depth + 1, ordinal, hasher);
         }
     }
 }
@@ -856,11 +874,13 @@ fn resolve_preview_document(doc: &Document, frame: usize, cur_frame: usize, div:
     let mut owned = doc.frame_at(frame).into_owned();
     let doc_size = doc.size;
     let fmt = doc.pixel_format();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    resolve_linked_layers_walk(&mut owned.layers, doc, frame, cur_frame, doc_size, fmt, div, 0, &mut h);
+    let mut h = super::playback_cache_disk::Fnv1a64::new();
+    let mut ordinal = 0usize;
+    resolve_linked_layers_walk(&mut owned.layers, doc, frame, cur_frame, doc_size, fmt, div, 0, &mut ordinal, &mut h);
     (photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_linked_layers_export_walk(
     layers: &mut [photocraft_doc::Layer],
     frame: usize,
@@ -868,12 +888,15 @@ fn resolve_linked_layers_export_walk(
     fmt: photocraft_color::PixelFormat,
     div: u8,
     depth: usize,
-    hasher: &mut std::collections::hash_map::DefaultHasher,
+    ordinal: &mut usize,
+    hasher: &mut super::playback_cache_disk::Fnv1a64,
 ) -> bool {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return true;
     }
     for layer in layers.iter_mut() {
+        let layer_ord = *ordinal;
+        *ordinal = ordinal.saturating_add(1);
         if !layer.visible {
             continue;
         }
@@ -883,7 +906,7 @@ fn resolve_linked_layers_export_walk(
         {
             let at = frame.min(v.len().saturating_sub(1));
             if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) {
-                layer.id.0.hash(hasher);
+                layer_ord.hash(hasher);
                 idx.hash(hasher);
                 let Ok(surf) = photocraft_engine::linked_seq_cache::resolve_linked_surface_for_export(seq, idx, doc_size, fmt, div, false) else {
                     return false;
@@ -895,7 +918,7 @@ fn resolve_linked_layers_export_walk(
             }
         }
         if let Some(children) = layer.children_mut()
-            && !resolve_linked_layers_export_walk(children, frame, doc_size, fmt, div, depth + 1, hasher)
+            && !resolve_linked_layers_export_walk(children, frame, doc_size, fmt, div, depth + 1, ordinal, hasher)
         {
             return false;
         }
@@ -912,8 +935,9 @@ pub(crate) fn resolve_camera_prerender_doc<'a>(doc: &'a Document, frame: usize, 
     let mut owned = doc.frame_at(frame).into_owned();
     let doc_size = doc.size;
     let fmt = doc.pixel_format();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    if !resolve_linked_layers_export_walk(&mut owned.layers, frame, doc_size, fmt, div, 0, &mut h) {
+    let mut h = super::playback_cache_disk::Fnv1a64::new();
+    let mut ordinal = 0usize;
+    if !resolve_linked_layers_export_walk(&mut owned.layers, frame, doc_size, fmt, div, 0, &mut ordinal, &mut h) {
         return None;
     }
     Some((photocraft_doc::FrameAt::Owned(Box::new(owned)), h.finish()))
@@ -923,12 +947,15 @@ fn hash_ready_linked_walk(
     layers: &[photocraft_doc::Layer],
     frame: usize,
     depth: usize,
-    hasher: &mut std::collections::hash_map::DefaultHasher,
+    ordinal: &mut usize,
+    hasher: &mut super::playback_cache_disk::Fnv1a64,
 ) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return;
     }
     for layer in layers {
+        let layer_ord = *ordinal;
+        *ordinal = ordinal.saturating_add(1);
         let visible = layer
             .video
             .as_ref()
@@ -945,25 +972,26 @@ fn hash_ready_linked_walk(
         {
             let at = frame.min(v.len().saturating_sub(1));
             if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) {
-                layer.id.0.hash(hasher);
+                layer_ord.hash(hasher);
                 idx.hash(hasher);
                 true.hash(hasher);
             }
         }
         if let photocraft_doc::LayerContent::Group(g) = &layer.content {
-            hash_ready_linked_walk(&g.children, frame, depth + 1, hasher);
+            hash_ready_linked_walk(&g.children, frame, depth + 1, ordinal, hasher);
         }
     }
 }
 
-/// Deterministic hash of `(layer.id.0, idx, true)` for all visible linked layers at `frame`
+/// Deterministic hash of `(layer_ordinal, idx, true)` for all visible linked layers at `frame`
 /// without decoding or querying `linked_seq_cache`.
 pub(crate) fn linked_ready_state_hash(doc: &Document, frame: usize) -> u64 {
     if !photocraft_engine::video_cmds::doc_has_linked_video(doc) {
         return 0;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash_ready_linked_walk(&doc.layers, frame, 0, &mut h);
+    let mut h = super::playback_cache_disk::Fnv1a64::new();
+    let mut ordinal = 0usize;
+    hash_ready_linked_walk(&doc.layers, frame, 0, &mut ordinal, &mut h);
     h.finish()
 }
 
@@ -1362,6 +1390,7 @@ pub(crate) fn camera_scene_fp_for_stamp(
     cam: &CameraTrack,
     div: u8,
     linked_state_hash: u64,
+    persistent_scope: bool,
 ) -> u64 {
     let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
     let pose = cam.eval_final_at(frame, fps);
@@ -1376,6 +1405,7 @@ pub(crate) fn camera_scene_fp_for_stamp(
         preview_divisor: div,
         linked_state_hash,
         extra_override_hash: 0,
+        persistent_scope,
     })
 }
 
@@ -1392,7 +1422,8 @@ pub(crate) fn camera_frame_fingerprints(
     linked_state_hash: u64,
 ) -> (u64, u64, u64) {
     let content_stamp = app.playback_cache.cached_stamp_shared(doc, revision, frame);
-    let scene_fp = camera_scene_fp_for_stamp(doc, content_stamp, frame, cam, div, linked_state_hash);
+    let persistent_scope = app.playback_cache.is_doc_persistent(doc.id);
+    let scene_fp = camera_scene_fp_for_stamp(doc, content_stamp, frame, cam, div, linked_state_hash, persistent_scope);
     let gpu_scene_fp = scene_fp ^ if encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
     (scene_fp, gpu_scene_fp, content_stamp)
 }
@@ -1429,7 +1460,7 @@ pub(crate) fn camera_frame_tier(
                 FrameCacheTier::None => {}
             }
         }
-        if camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((scene_fp, w, h)) {
+        if camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((doc.id, scene_fp, w, h)) {
             return FrameCacheTier::RamGpu;
         }
         match app.playback_cache.tier_of((doc.id, scene_fp, disp_key, w, h)) {
@@ -1472,7 +1503,7 @@ fn camera_frame_cached_at_size(
         return true;
     }
     app.playback_cache.contains((doc.id, scene_fp, disp_key, size[0], size[1]))
-        || camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((scene_fp, size[0], size[1]))
+        || camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).contains((doc.id, scene_fp, size[0], size[1]))
 }
 
 /// Read-only check whether `frame` for the active Look Through Camera is already resident in
@@ -1682,6 +1713,7 @@ fn try_fast_linked_camera_cache_hit(
     inp: &FastLinkedCacheLookupInput<'_>,
 ) -> Option<(egui::TextureId, CameraPreviewSource)> {
     let ready_lhash = linked_ready_state_hash(inp.doc, inp.frame);
+    let persistent_scope = app.playback_cache.is_doc_persistent(inp.doc.id);
     let ready_scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
         doc: inp.doc,
         content_stamp: inp.content_stamp,
@@ -1692,6 +1724,7 @@ fn try_fast_linked_camera_cache_hit(
         preview_divisor: inp.div,
         linked_state_hash: ready_lhash,
         extra_override_hash: 0,
+        persistent_scope,
     });
     let ready_gpu_scene_fp = ready_scene_fp ^ if inp.encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
     let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
@@ -1725,7 +1758,7 @@ fn try_fast_linked_camera_cache_hit(
     let mut ram_hit = camera_frame_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get((ready_scene_fp, inp.req_w, inp.req_h));
+        .get((doc_id, ready_scene_fp, inp.req_w, inp.req_h));
     if ram_hit.is_none() {
         let cpu_pb_key = (
             doc_id,
@@ -1746,7 +1779,7 @@ fn try_fast_linked_camera_cache_hit(
             camera_frame_cache()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert((ready_scene_fp, inp.req_w, inp.req_h), Arc::clone(&pixels));
+                .insert((doc_id, ready_scene_fp, inp.req_w, inp.req_h), Arc::clone(&pixels));
             ram_hit = Some(pixels);
         }
     }
@@ -1906,6 +1939,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
     };
     let fp_doc: &Document = pre_resolved.as_ref().map_or(doc.as_ref(), |fd| fd.doc());
     let extra_override_hash = compute_extra_override_hash(fp_doc, &overrides, revision, req.frame);
+    let persistent_scope = app.playback_cache.is_doc_persistent(doc.id);
     let scene_fp = live_preview_scene_fingerprint(&SceneFingerprintInput {
         doc: fp_doc,
         content_stamp,
@@ -1916,6 +1950,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
         preview_divisor: div,
         linked_state_hash,
         extra_override_hash,
+        persistent_scope,
     });
 
     let doc_id = doc.id;
@@ -1984,7 +2019,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
 
     if !cache_hit && reusable_key.is_none() {
         let mut ram_hit = (cache_enabled && !interactive_drag && !stroke_active)
-            .then(|| camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).get((scene_fp, target_w, target_h)))
+            .then(|| camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).get((doc_id, scene_fp, target_w, target_h)))
             .flatten();
         if cache_enabled && ram_hit.is_none() && !interactive_drag && !stroke_active {
             let cpu_pb_key = (doc_id, scene_fp, crate::gpu_canvas::camera_playback_disp_key(false), target_w, target_h);
@@ -2000,7 +2035,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
                 camera_frame_cache()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert((scene_fp, target_w, target_h), Arc::clone(&pixels));
+                    .insert((doc_id, scene_fp, target_w, target_h), Arc::clone(&pixels));
                 ram_hit = Some(pixels);
             }
         }
@@ -2034,7 +2069,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
                 camera_frame_cache()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert((scene_fp, w, h), Arc::clone(&pixels));
+                    .insert((doc_id, scene_fp, w, h), Arc::clone(&pixels));
                 let mut premul = Vec::with_capacity(pixels.len().saturating_mul(4));
                 let mut opaque = true;
                 for c in pixels.iter() {
@@ -3080,6 +3115,7 @@ mod tests {
                 preview_divisor: 1,
                 linked_state_hash: 0,
                 extra_override_hash: 0,
+                persistent_scope: false,
             })
         };
 
@@ -3204,9 +3240,9 @@ mod tests {
 
         // CameraFrameCache accounts bytes accurately and returns cheap Arc clones on hit.
         let mut cache = CameraFrameCache::new();
-        cache.insert((77, 4, 2), Arc::clone(&pixels));
+        cache.insert((photocraft_doc::DocId(1), 77, 4, 2), Arc::clone(&pixels));
         assert_eq!(cache.total_bytes, samples.len() * std::mem::size_of::<Color32>());
-        let hit = cache.get((77, 4, 2)).expect("expected cache hit");
+        let hit = cache.get((photocraft_doc::DocId(1), 77, 4, 2)).expect("expected cache hit");
         assert!(Arc::ptr_eq(&pixels, &hit), "CameraFrameCache::get must share Arc allocation on hit");
 
         // Premultiplied grayscale preserves alpha exactly, stays neutral (r == g == b <= a), and has zero color cast.
@@ -3417,7 +3453,7 @@ mod tests {
         assert_eq!(camera_frame_tier(&app, &doc, rev, 2, &t1), FrameCacheTier::None);
 
         let px: Arc<[Color32]> = vec![Color32::WHITE; 4 * 4].into();
-        camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).insert((0xDEAD_BEEF_1234, 4, 4), px);
+        camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).insert((doc.id, 0xDEAD_BEEF_1234, 4, 4), px);
         assert!(camera_frame_cache_stats_live().1 > 0);
         clear_camera_frame_cache();
         assert_eq!(camera_frame_cache_stats_live(), (0, 0));

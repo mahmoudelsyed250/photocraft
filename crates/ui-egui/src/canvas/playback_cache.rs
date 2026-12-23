@@ -44,19 +44,51 @@ struct CacheEntry {
 struct StampMemo {
     entries: HashMap<(DocId, u64, usize), u64>,
     doc_rev: HashMap<DocId, u64>,
+    persistent_docs: std::collections::HashSet<DocId>,
+    tile_hash_memo: super::playback_cache_disk::TileHashMemo,
+    linked_meta_memo: super::playback_cache_disk::LinkedFileMetaMemo,
 }
 
 impl StampMemo {
+    fn set_doc_persistent(&mut self, doc_id: DocId, persistent: bool) -> bool {
+        let changed = if persistent {
+            self.persistent_docs.insert(doc_id)
+        } else {
+            self.persistent_docs.remove(&doc_id)
+        };
+        if changed {
+            self.entries.retain(|k, _| k.0 != doc_id);
+            self.doc_rev.remove(&doc_id);
+            self.linked_meta_memo.clear();
+        }
+        changed
+    }
+
     fn get_or_compute(&mut self, doc: &photocraft_doc::Document, revision: u64, frame: usize) -> u64 {
         let prev_rev = self.doc_rev.insert(doc.id, revision);
         if prev_rev.is_some_and(|r| r != revision) {
             self.entries.retain(|k, _| k.0 != doc.id);
+            self.linked_meta_memo.clear();
         }
         if self.entries.len() > MAX_STAMP_MEMO_ENTRIES {
             self.entries.clear();
         }
         if let Some(&stamp) = self.entries.get(&(doc.id, revision, frame)) {
             return stamp;
+        }
+        if self.persistent_docs.contains(&doc.id) {
+            return match super::playback_cache_disk::persistent_content_stamp(
+                doc,
+                frame,
+                &mut self.tile_hash_memo,
+                &mut self.linked_meta_memo,
+            ) {
+                Some(stamp) => {
+                    self.entries.insert((doc.id, revision, frame), stamp);
+                    stamp
+                }
+                None => doc.content_stamp(frame),
+            };
         }
         let stamp = doc.content_stamp(frame);
         self.entries.insert((doc.id, revision, frame), stamp);
@@ -66,11 +98,13 @@ impl StampMemo {
     fn clear(&mut self) {
         self.entries.clear();
         self.doc_rev.clear();
+        self.linked_meta_memo.clear();
     }
 
     fn retain_docs(&mut self, keep: impl Fn(DocId) -> bool) {
         self.entries.retain(|k, _| keep(k.0));
         self.doc_rev.retain(|&id, _| keep(id));
+        self.persistent_docs.retain(|&id| keep(id));
     }
 }
 
@@ -738,7 +772,23 @@ impl Drop for DiskSpill {
     }
 }
 
-/// Bounded L1 RAM LRU (+ optional native L2 compressed SSD spill) frame cache for playback.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PersistentSyncSig {
+    keep_on_disk: bool,
+    root_dir: Option<PathBuf>,
+    disk_limit_gb: u32,
+    imported_hash: u64,
+    open_docs: Vec<(DocId, Option<String>, u32, u32, u8, u8)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn to_persistent_key(key: PlaybackCacheKey) -> super::playback_cache_disk::PersistentFrameKey {
+    (key.1, key.2, key.3, key.4)
+}
+
+/// Bounded L1 RAM LRU (+ optional native L2 compressed SSD spill and persistent per-project cache)
+/// frame cache for playback.
 pub struct PlaybackCache {
     max_bytes: usize,
     total_bytes: usize,
@@ -747,6 +797,10 @@ pub struct PlaybackCache {
     stamp_memo: std::sync::Mutex<StampMemo>,
     #[cfg(not(target_arch = "wasm32"))]
     disk: Option<DiskSpill>,
+    #[cfg(not(target_arch = "wasm32"))]
+    persistent: Option<super::playback_cache_disk::PersistentDiskCache>,
+    #[cfg(not(target_arch = "wasm32"))]
+    persistent_sync_sig: Option<PersistentSyncSig>,
 }
 
 impl Default for PlaybackCache {
@@ -760,6 +814,8 @@ impl Default for PlaybackCache {
                 entries: HashMap::new(),
                 stamp_memo: Default::default(),
                 disk: Some(DiskSpill::new(next_disk_dir(), MAX_DISK_CACHE_BYTES)),
+                persistent: None,
+                persistent_sync_sig: None,
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -780,6 +836,10 @@ impl PlaybackCache {
             stamp_memo: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             disk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            persistent: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            persistent_sync_sig: None,
         }
     }
 
@@ -793,6 +853,21 @@ impl PlaybackCache {
             entries: HashMap::new(),
             stamp_memo: Default::default(),
             disk: Some(DiskSpill::new(dir, max_disk_bytes)),
+            persistent: None,
+            persistent_sync_sig: None,
+        }
+    }
+
+    /// Returns `true` when `doc_id` is attached to the opt-in persistent per-project disk cache.
+    pub(crate) fn is_doc_persistent(&self, doc_id: DocId) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.persistent.as_ref().is_some_and(|p| p.is_doc_attached(doc_id))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = doc_id;
+            false
         }
     }
 
@@ -813,6 +888,16 @@ impl PlaybackCache {
     pub fn tier_of(&self, key: PlaybackCacheKey) -> FrameCacheTier {
         if self.entries.contains_key(&key) {
             return FrameCacheTier::RamGpu;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_ref()
+            && p.is_doc_attached(key.0)
+        {
+            return if p.contains(key.0, to_persistent_key(key)) {
+                FrameCacheTier::Disk
+            } else {
+                FrameCacheTier::None
+            };
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.disk.as_ref().is_some_and(|d| d.contains(key)) {
@@ -837,8 +922,18 @@ impl PlaybackCache {
             return Some((&entry.premul_rgba8, entry.opaque));
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_mut()
+            && p.is_doc_attached(key.0)
+        {
+            if let Some((bytes, opaque)) = p.load(key.0, to_persistent_key(key)) {
+                self.insert_into_l1_only(key, bytes, opaque, false);
+                return self.entries.get(&key).map(|e| (&e.premul_rgba8[..], e.opaque));
+            }
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some((bytes, opaque)) = self.disk.as_mut().and_then(|d| d.load(key)) {
-            self.insert(key, bytes, opaque);
+            self.insert_into_l1_only(key, bytes, opaque, true);
             return self.entries.get(&key).map(|e| (&e.premul_rgba8[..], e.opaque));
         }
         None
@@ -848,17 +943,46 @@ impl PlaybackCache {
     pub fn request_disk_prewarm(&mut self, keys: Vec<PlaybackCacheKey>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(disk) = self.disk.as_mut() else { return };
-            let filtered: Vec<PlaybackCacheKey> = {
-                let idx = disk.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let pending = disk.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                keys.into_iter()
-                    .filter(|k| !self.entries.contains_key(k) && (idx.entries.contains_key(k) || pending.entries.contains_key(k)))
+            let mut persist_keys = Vec::new();
+            let mut ephem_keys = Vec::new();
+            for k in keys {
+                if self.entries.contains_key(&k) {
+                    continue;
+                }
+                if self.persistent.as_ref().is_some_and(|p| p.is_doc_attached(k.0)) {
+                    persist_keys.push(k);
+                } else {
+                    ephem_keys.push(k);
+                }
+            }
+            if !persist_keys.is_empty()
+                && let Some(p) = self.persistent.as_mut()
+            {
+                let filtered: Vec<_> = persist_keys
+                    .into_iter()
+                    .map(|k| (k.0, to_persistent_key(k)))
+                    .filter(|&(doc_id, pk)| p.contains(doc_id, pk))
                     .take(16)
-                    .collect()
-            };
-            if !filtered.is_empty() {
-                disk.enqueue_prewarm(filtered);
+                    .collect();
+                if !filtered.is_empty() {
+                    p.enqueue_prewarm(filtered);
+                }
+            }
+            if !ephem_keys.is_empty()
+                && let Some(disk) = self.disk.as_mut()
+            {
+                let filtered: Vec<PlaybackCacheKey> = {
+                    let idx = disk.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let pending = disk.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ephem_keys
+                        .into_iter()
+                        .filter(|k| idx.entries.contains_key(k) || pending.entries.contains_key(k))
+                        .take(16)
+                        .collect()
+                };
+                if !filtered.is_empty() {
+                    disk.enqueue_prewarm(filtered);
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -868,8 +992,13 @@ impl PlaybackCache {
     /// Returns `true` when queued L2 disk spill writes exceed the backpressure threshold.
     pub fn is_disk_spill_busy(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = self.disk.as_ref() {
-            return disk.is_busy();
+        {
+            if self.disk.as_ref().is_some_and(DiskSpill::is_busy) {
+                return true;
+            }
+            if self.persistent.as_ref().is_some_and(|p| p.is_busy()) {
+                return true;
+            }
         }
         false
     }
@@ -885,15 +1014,22 @@ impl PlaybackCache {
     pub fn poll_disk_prewarmed(&mut self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let items = match self.disk.as_ref() {
-                Some(disk) => disk.drain_prewarmed(),
-                None => return 0,
-            };
             let mut count = 0usize;
-            for (key, bytes, opaque) in items {
-                if !self.entries.contains_key(&key) {
-                    self.insert_with_spill(key, bytes, opaque, false);
-                    count = count.saturating_add(1);
+            if let Some(disk) = self.disk.as_ref() {
+                for (key, bytes, opaque) in disk.drain_prewarmed() {
+                    if !self.entries.contains_key(&key) {
+                        self.insert_into_l1_only(key, bytes, opaque, false);
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(p) = self.persistent.as_mut() {
+                for ((doc_id, pk), bytes, opaque) in p.drain_prewarmed() {
+                    let key = (doc_id, pk.0, pk.1, pk.2, pk.3);
+                    if !self.entries.contains_key(&key) {
+                        self.insert_into_l1_only(key, bytes, opaque, false);
+                        count = count.saturating_add(1);
+                    }
                 }
             }
             count
@@ -931,7 +1067,10 @@ impl PlaybackCache {
             if let Some(evicted) = self.entries.remove(&oldest_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.premul_rgba8.len());
                 #[cfg(not(target_arch = "wasm32"))]
-                if allow_disk_spill && let Some(disk) = self.disk.as_mut() {
+                if allow_disk_spill
+                    && !self.persistent.as_ref().is_some_and(|p| p.is_doc_attached(oldest_key.0))
+                    && let Some(disk) = self.disk.as_mut()
+                {
                     disk.spill(oldest_key, evicted.premul_rgba8, evicted.opaque);
                 }
             }
@@ -940,8 +1079,7 @@ impl PlaybackCache {
         let _ = allow_disk_spill;
     }
 
-    /// Stores a premultiplied RGBA8 frame under `key`, optionally suppressing L2 disk spill on LRU eviction.
-    pub fn insert_with_spill(&mut self, key: PlaybackCacheKey, premul_rgba8: Vec<u8>, opaque: bool, allow_disk_spill: bool) {
+    fn insert_into_l1_only(&mut self, key: PlaybackCacheKey, premul_rgba8: Vec<u8>, opaque: bool, allow_ephemeral_spill: bool) {
         let len = premul_rgba8.len();
         if len == 0 || len > self.max_bytes {
             return;
@@ -949,7 +1087,7 @@ impl PlaybackCache {
         if let Some(prev) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.premul_rgba8.len());
         }
-        self.evict_to_budget(self.max_bytes.saturating_sub(len), allow_disk_spill);
+        self.evict_to_budget(self.max_bytes.saturating_sub(len), allow_ephemeral_spill);
         self.tick = self.tick.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(len);
         self.entries.insert(
@@ -960,6 +1098,26 @@ impl PlaybackCache {
                 last_use: self.tick,
             },
         );
+    }
+
+    /// Stores a premultiplied RGBA8 frame under `key`, optionally suppressing L2 disk spill on LRU eviction.
+    pub fn insert_with_spill(&mut self, key: PlaybackCacheKey, premul_rgba8: Vec<u8>, opaque: bool, allow_disk_spill: bool) {
+        let len = premul_rgba8.len();
+        if len == 0 || len > self.max_bytes {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_mut()
+            && p.is_doc_attached(key.0)
+        {
+            let pk = to_persistent_key(key);
+            if allow_disk_spill && !p.contains(key.0, pk) {
+                p.write_frame(key.0, pk, premul_rgba8.clone(), opaque);
+            }
+            self.insert_into_l1_only(key, premul_rgba8, opaque, false);
+            return;
+        }
+        self.insert_into_l1_only(key, premul_rgba8, opaque, allow_disk_spill);
     }
 
     /// Removes every cached frame across L1 RAM and L2 SSD spill (disk unlink runs asynchronously).
@@ -973,8 +1131,31 @@ impl PlaybackCache {
         }
     }
 
-    /// Removes cached frames belonging to `doc_id` from L1 RAM and L2 SSD spill.
-    #[allow(dead_code)]
+    /// Removes cached frames belonging to `doc_id` from volatile L1 RAM, stamp memo entries,
+    /// and ephemeral L2 spill without deleting persistent on-disk project caches.
+    pub(crate) fn clear_volatile_doc(&mut self, doc_id: DocId) {
+        let mut freed = 0usize;
+        self.entries.retain(|k, v| {
+            if k.0 == doc_id {
+                freed = freed.saturating_add(v.premul_rgba8.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        {
+            let mut memo = self.stamp_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            memo.entries.retain(|k, _| k.0 != doc_id);
+            memo.doc_rev.remove(&doc_id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(disk) = self.disk.as_mut() {
+            disk.clear_doc_async(doc_id);
+        }
+    }
+
+    /// Removes cached frames belonging to `doc_id` from L1 RAM, ephemeral L2 spill, and persistent disk.
     pub fn clear_doc(&mut self, doc_id: DocId) {
         let mut freed = 0usize;
         self.entries.retain(|k, v| {
@@ -986,11 +1167,47 @@ impl PlaybackCache {
             }
         });
         self.total_bytes = self.total_bytes.saturating_sub(freed);
-        self.stamp_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(|d| d != doc_id);
+        {
+            let mut memo = self.stamp_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            memo.entries.retain(|k, _| k.0 != doc_id);
+            memo.doc_rev.remove(&doc_id);
+            memo.linked_meta_memo.clear();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = self.disk.as_mut() {
             disk.clear_doc_async(doc_id);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_mut() {
+            p.clear_doc(doc_id);
+        }
+    }
+
+    /// Purges all persistent managed project folders along with L1 RAM and ephemeral L2 spill.
+    pub(crate) fn purge_all_persistent(&mut self) {
+        self.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_mut() {
+            p.purge_all();
+        }
+    }
+
+    /// Flushes dirty persistent `index.json` manifests before process exit without deleting cached files.
+    pub(crate) fn flush_persistent_on_exit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_mut() {
+            p.flush_all();
+        }
+    }
+
+    /// Returns persistent disk usage stats for the active project and all managed caches.
+    pub(crate) fn persistent_disk_stats(&self, doc_id: Option<DocId>) -> super::playback_cache_disk::PersistentDiskStats {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_ref() {
+            return p.stats(doc_id);
+        }
+        let _ = doc_id;
+        super::playback_cache_disk::PersistentDiskStats::default()
     }
 
     /// Retains cached frames only for open documents where `keep(doc_id)` returns `true`.
@@ -1008,12 +1225,16 @@ impl PlaybackCache {
         self.stamp_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(&keep);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = self.disk.as_mut() {
-            disk.retain_docs_async(keep);
+            disk.retain_docs_async(&keep);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_mut() {
+            p.detach_closed_docs(&keep);
         }
     }
 
-    /// Total `(bytes, unique_entry_count)` currently resident in L2 disk spill or pending writes.
-    pub fn disk_bytes_and_len(&self) -> (u64, usize) {
+    /// Total `(bytes, unique_entry_count)` currently resident in the ephemeral L2 temp spill or its pending writes.
+    pub(crate) fn ephemeral_disk_bytes_and_len(&self) -> (u64, usize) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = self.disk.as_ref() {
             let idx = disk.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1029,6 +1250,67 @@ impl PlaybackCache {
             return (bytes, count);
         }
         (0, 0)
+    }
+
+    /// Total `(bytes, unique_entry_count)` currently resident in L2 disk spill or pending writes.
+    pub fn disk_bytes_and_len(&self) -> (u64, usize) {
+        let (mut bytes, mut count) = self.ephemeral_disk_bytes_and_len();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = self.persistent.as_ref() {
+            let (pb, pc) = p.total_bytes_and_len();
+            bytes = bytes.saturating_add(pb);
+            count = count.saturating_add(pc);
+        }
+        (bytes, count)
+    }
+
+    /// Returns `true` when `doc_id` has cached entries in L1 RAM, ephemeral L2 spill, or persistent disk.
+    pub(crate) fn active_doc_has_entries(&self, doc_id: DocId) -> bool {
+        if self.entries.keys().any(|k| k.0 == doc_id) {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(disk) = self.disk.as_ref() {
+                if disk
+                    .index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries
+                    .keys()
+                    .any(|k| k.0 == doc_id)
+                {
+                    return true;
+                }
+                if disk
+                    .write_pending
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries
+                    .keys()
+                    .any(|k| k.0 == doc_id)
+                {
+                    return true;
+                }
+            }
+            if self.persistent.as_ref().is_some_and(|p| p.doc_has_entries(doc_id)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when any attached persistent project cache uses an external imported folder.
+    pub(crate) fn has_external_imported_persistent(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.persistent.as_ref().is_some_and(|p| p.has_external_imported_attached())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Returns `true` when either L1 RAM or L2 SSD spill holds at least one entry.
@@ -1134,6 +1416,255 @@ pub(crate) fn doc_effective_disk_spill(app: &crate::PhotocraftApp, doc: &photocr
     app.ui.timeline.cache_disk_spill.unwrap_or_else(|| doc_is_heavy_scene(app, doc))
 }
 
+const OPTIONS_PREF: &str = "playbackCache";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct PersistedPlaybackCacheOptions {
+    cache_mode: crate::panels::timeline_ui::PlaybackCacheMode,
+    cache_bar_visibility: crate::panels::timeline_ui::CacheBarVisibility,
+    cache_auto_range: crate::panels::timeline_ui::PlaybackCacheAutoRange,
+    cache_ram_limit_mb: u32,
+    cache_disk_spill: Option<bool>,
+    cache_keep_on_disk: bool,
+    cache_disk_limit_gb: u32,
+    cache_custom_dir: Option<String>,
+    cache_imported_folders: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for PersistedPlaybackCacheOptions {
+    fn default() -> Self {
+        Self {
+            cache_mode: crate::panels::timeline_ui::PlaybackCacheMode::Auto,
+            cache_bar_visibility: crate::panels::timeline_ui::CacheBarVisibility::Hidden,
+            cache_auto_range: crate::panels::timeline_ui::PlaybackCacheAutoRange::NearPlayhead,
+            cache_ram_limit_mb: crate::panels::timeline_ui::DEFAULT_CACHE_RAM_LIMIT_MB,
+            cache_disk_spill: None,
+            cache_keep_on_disk: false,
+            cache_disk_limit_gb: super::playback_cache_disk::DEFAULT_DISK_LIMIT_GB,
+            cache_custom_dir: None,
+            cache_imported_folders: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Persists Playback Cache popover options under `prefs.dialogs["playbackCache"]`.
+pub(crate) fn persist_cache_options(app: &mut crate::PhotocraftApp) {
+    let tl = &app.ui.timeline;
+    let payload = PersistedPlaybackCacheOptions {
+        cache_mode: tl.cache_mode,
+        cache_bar_visibility: tl.cache_bar_visibility,
+        cache_auto_range: tl.cache_auto_range,
+        cache_ram_limit_mb: tl.cache_ram_limit_mb,
+        cache_disk_spill: tl.cache_disk_spill,
+        cache_keep_on_disk: tl.cache_keep_on_disk,
+        cache_disk_limit_gb: tl.cache_disk_limit_gb,
+        cache_custom_dir: tl.cache_custom_dir.clone(),
+        cache_imported_folders: tl.cache_imported_folders.clone(),
+    };
+    if let Ok(value) = serde_json::to_value(payload) {
+        if app.session.prefs().dialogs.get(OPTIONS_PREF) == Some(&value) {
+            return;
+        }
+        app.session.prefs.edit(|p| {
+            p.dialogs.insert(OPTIONS_PREF.into(), value);
+        });
+    }
+}
+
+/// Restores Playback Cache popover options from `prefs.dialogs["playbackCache"]`.
+pub(crate) fn restore_cache_options(app: &mut crate::PhotocraftApp) {
+    if let Some(v) = app.session.prefs().dialogs.get(OPTIONS_PREF)
+        && let Ok(opts) = serde_json::from_value::<PersistedPlaybackCacheOptions>(v.clone())
+    {
+        let tl = &mut app.ui.timeline;
+        tl.cache_mode = opts.cache_mode;
+        tl.cache_bar_visibility = opts.cache_bar_visibility;
+        tl.cache_auto_range = opts.cache_auto_range;
+        tl.cache_ram_limit_mb = opts.cache_ram_limit_mb.clamp(
+            crate::panels::timeline_ui::MIN_CACHE_RAM_LIMIT_MB,
+            crate::panels::timeline_ui::MAX_CACHE_RAM_LIMIT_MB,
+        );
+        tl.cache_disk_spill = opts.cache_disk_spill;
+        tl.cache_keep_on_disk = opts.cache_keep_on_disk;
+        tl.cache_disk_limit_gb = opts.cache_disk_limit_gb.clamp(
+            super::playback_cache_disk::MIN_DISK_LIMIT_GB,
+            super::playback_cache_disk::MAX_DISK_LIMIT_GB,
+        );
+        tl.cache_custom_dir = opts.cache_custom_dir.filter(|s| !s.trim().is_empty());
+        tl.cache_imported_folders = opts.cache_imported_folders;
+        tl.cache_disk_input_buf = tl.cache_disk_limit_gb.to_string();
+    }
+    sync_persistent_cache(app);
+}
+
+/// Resolves the active root directory for persistent per-project playback caches.
+pub(crate) fn effective_persistent_cache_root(app: &crate::PhotocraftApp) -> Option<std::path::PathBuf> {
+    if let Some(custom) = app.ui.timeline.cache_custom_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(custom));
+    }
+    if let Some(default_dir) = app.services.default_playback_cache_dir.as_ref() {
+        return Some(default_dir.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(std::env::temp_dir().join("PhotocraftPlaybackCache"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_flipped_persistent_docs(app: &mut crate::PhotocraftApp, flipped_docs: &[DocId]) {
+    if flipped_docs.is_empty() {
+        return;
+    }
+    for &doc_id in flipped_docs {
+        app.playback_cache.clear_volatile_doc(doc_id);
+    }
+    app.playback_prerender.cancel_active_for_docs(flipped_docs);
+    if let Some(gpu) = app.gpu.as_ref() {
+        gpu.clear_playback_caches();
+    }
+    super::camera_overlay::clear_camera_frame_cache();
+}
+
+/// Synchronizes `PlaybackCache`'s persistent store with current settings and open documents.
+/// Steady-state frames short-circuit via a lightweight in-memory signature with zero filesystem I/O.
+pub(crate) fn sync_persistent_cache(app: &mut crate::PhotocraftApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::hash::{Hash, Hasher};
+
+        if let Some(warning) = app.playback_cache.persistent.as_mut().and_then(|p| p.take_warning()) {
+            app.ui.status = warning;
+            app.ui.status_error = true;
+        }
+        let keep_on_disk = app.ui.timeline.cache_keep_on_disk;
+        let root_dir = keep_on_disk.then(|| effective_persistent_cache_root(app)).flatten();
+        let disk_limit_gb = app.ui.timeline.cache_disk_limit_gb.clamp(
+            super::playback_cache_disk::MIN_DISK_LIMIT_GB,
+            super::playback_cache_disk::MAX_DISK_LIMIT_GB,
+        );
+        let mut ih = super::playback_cache_disk::Fnv1a64::new();
+        for (k, v) in &app.ui.timeline.cache_imported_folders {
+            k.hash(&mut ih);
+            v.hash(&mut ih);
+        }
+        let imported_hash = ih.finish();
+        let open_docs_sig: Vec<(DocId, Option<String>, u32, u32, u8, u8)> = app
+            .session
+            .documents()
+            .iter()
+            .map(|st| {
+                (
+                    st.doc.id,
+                    st.path.clone().filter(|p| !p.trim().is_empty()),
+                    st.doc.size.width,
+                    st.doc.size.height,
+                    st.doc.mode as u8,
+                    st.doc.depth as u8,
+                )
+            })
+            .collect();
+        let sig = PersistentSyncSig {
+            keep_on_disk,
+            root_dir: root_dir.clone(),
+            disk_limit_gb,
+            imported_hash,
+            open_docs: open_docs_sig.clone(),
+        };
+        if app.playback_cache.persistent_sync_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        app.playback_cache.persistent_sync_sig = Some(sig);
+
+        let Some(root) = root_dir.filter(|_| keep_on_disk) else {
+            let prev_ids: Vec<DocId> = open_docs_sig.iter().map(|(id, ..)| *id).collect();
+            if let Some(mut p) = app.playback_cache.persistent.take() {
+                p.flush_all();
+            }
+            let mut flipped_docs = Vec::new();
+            {
+                let mut memo = app.playback_cache.stamp_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for id in prev_ids {
+                    if memo.set_doc_persistent(id, false) {
+                        flipped_docs.push(id);
+                    }
+                }
+            }
+            clear_flipped_persistent_docs(app, &flipped_docs);
+            return;
+        };
+
+        let p = app
+            .playback_cache
+            .persistent
+            .get_or_insert_with(|| super::playback_cache_disk::PersistentDiskCache::new(root.clone(), disk_limit_gb));
+        if p.root_dir() != root {
+            p.set_root_dir(root);
+        }
+        if p.requested_limit_gb() != disk_limit_gb {
+            p.set_requested_limit_gb(disk_limit_gb);
+        }
+
+        let live_ids: Vec<DocId> = open_docs_sig.iter().map(|(id, ..)| *id).collect();
+        let mut attached_flags: Vec<(DocId, bool)> = Vec::with_capacity(open_docs_sig.len());
+        for (doc_id, path_opt, _, _, _, _) in open_docs_sig {
+            let Some(doc_path) = path_opt else {
+                attached_flags.push((doc_id, false));
+                continue;
+            };
+            let Some(doc_arc) = app.session.documents().iter().find(|s| s.doc.id == doc_id).map(|s| s.doc.clone()) else {
+                attached_flags.push((doc_id, false));
+                continue;
+            };
+            let norm = super::playback_cache_disk::normalize_doc_path_key(&doc_path);
+            let imported = app
+                .ui
+                .timeline
+                .cache_imported_folders
+                .get(&norm)
+                .or_else(|| app.ui.timeline.cache_imported_folders.get(&doc_path))
+                .map(std::path::PathBuf::from);
+            let ok = p.attach_doc(doc_id, &doc_arc, &doc_path, imported.as_deref());
+            attached_flags.push((doc_id, ok));
+        }
+        p.detach_closed_docs(&|id| live_ids.contains(&id) && attached_flags.iter().any(|&(d, ok)| d == id && ok));
+        let budget = p.budget();
+        let mut flipped_docs = Vec::new();
+        {
+            let mut memo = app.playback_cache.stamp_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (id, ok) in attached_flags {
+                if memo.set_doc_persistent(id, ok) {
+                    flipped_docs.push(id);
+                }
+            }
+        }
+        clear_flipped_persistent_docs(app, &flipped_docs);
+        if budget.free_bytes.is_some() {
+            let max_gb = budget.max_allowed_gb.clamp(
+                super::playback_cache_disk::MIN_DISK_LIMIT_GB,
+                super::playback_cache_disk::MAX_DISK_LIMIT_GB,
+            );
+            if app.ui.timeline.cache_disk_limit_gb > max_gb {
+                app.ui.timeline.cache_disk_limit_gb = max_gb;
+                app.ui.timeline.cache_disk_input_buf = max_gb.to_string();
+                if let Some(p) = app.playback_cache.persistent.as_mut() {
+                    p.set_requested_limit_gb(max_gb);
+                }
+                if let Some(sig_ref) = app.playback_cache.persistent_sync_sig.as_mut() {
+                    sig_ref.disk_limit_gb = max_gb;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = app;
+}
+
 /// True when the active document supports manual or idle timeline pre-rendering.
 pub(crate) fn doc_can_cache_work_area(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document) -> bool {
     doc.timeline.is_some() && (doc_uses_playback_cache(doc) || super::camera_overlay::doc_has_composed_camera_view(app, doc))
@@ -1184,7 +1715,12 @@ pub(crate) fn cache_target_summary(
         ram_frame_cap
     } else {
         let approx_disk_frame = (frame_bytes.saturating_mul(2) / 3).max(1);
-        let disk_cap = (MAX_DISK_CACHE_BYTES / approx_disk_frame) as usize;
+        let disk_limit_bytes = if app.playback_cache.is_doc_persistent(doc.id) {
+            app.playback_cache.persistent_disk_stats(Some(doc.id)).budget.effective_limit_bytes
+        } else {
+            MAX_DISK_CACHE_BYTES
+        };
+        let disk_cap = (disk_limit_bytes / approx_disk_frame) as usize;
         ram_frame_cap.saturating_add(disk_cap).clamp(ram_frame_cap, 20_000)
     };
     #[cfg(target_arch = "wasm32")]
@@ -1715,6 +2251,7 @@ fn spawn_camera_cpu_worker(
     cam_target: super::camera_overlay::ComposedCameraTarget,
     frames: Vec<(usize, u64)>,
     disp_key: u64,
+    persistent_scope: bool,
 ) -> Option<CpuWorkerPair> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_w = cancel.clone();
@@ -1735,7 +2272,7 @@ fn spawn_camera_cpu_worker(
             let Some((frame_doc, lhash)) = super::camera_overlay::resolve_camera_prerender_doc(&doc_w, f, cam_target.div) else {
                 continue;
             };
-            let scene_fp = super::camera_overlay::camera_scene_fp_for_stamp(&doc_w, content_stamp, f, cam, cam_target.div, lhash);
+            let scene_fp = super::camera_overlay::camera_scene_fp_for_stamp(&doc_w, content_stamp, f, cam, cam_target.div, lhash, persistent_scope);
             let buf = photocraft_compose::camera::render_camera_frame(frame_doc.doc(), cam, f, fps, w, h);
             let premul = crate::gpu_canvas::premultiply_rgba8(&buf.px);
             let opaque = buf.px.iter().all(|p| p[3] >= 0.999);
@@ -1851,6 +2388,13 @@ impl PlaybackPreRender {
             return;
         }
         self.job = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_active_for_docs(&mut self, doc_ids: &[DocId]) {
+        if self.job.as_ref().is_some_and(|j| doc_ids.contains(&j.doc_id)) {
+            self.cancel_active();
+        }
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -2030,7 +2574,7 @@ impl PlaybackPreRender {
             truncated = true;
         }
         let allow_disk_spill = if req.mode == PreRenderMode::Idle {
-            false
+            summary.disk_spill_active && app.playback_cache.is_doc_persistent(doc.id)
         } else {
             summary.disk_spill_active
         };
@@ -2069,7 +2613,8 @@ impl PlaybackPreRender {
                     .collect();
                 let pending: VecDeque<usize> = frames.iter().map(|&(f, _)| f).collect();
                 let weights: HashMap<usize, usize> = frames.iter().map(|&(f, _)| (f, 1usize)).collect();
-                let Some(pair) = spawn_camera_cpu_worker(doc.clone(), cam_target, frames, plan.gpu_disp_key) else {
+                let persistent_scope = app.playback_cache.is_doc_persistent(doc.id);
+                let Some(pair) = spawn_camera_cpu_worker(doc.clone(), cam_target, frames, plan.gpu_disp_key, persistent_scope) else {
                     return;
                 };
                 (pair.0, pair.1, pending, weights)
@@ -2405,7 +2950,12 @@ pub(crate) fn is_frame_in_playback_cache(app: &crate::PhotocraftApp, doc: &photo
         return false;
     }
     let playing = app.ui.timeline.playing;
-    let stamp = doc.content_stamp(frame);
+    let content_rev = app
+        .session
+        .active()
+        .filter(|s| s.doc.id == doc.id)
+        .map_or(0, |s| s.content_revision());
+    let stamp = app.playback_cache.cached_stamp_shared(doc, content_rev, frame);
     let linked_mix = linked_key_mix(doc);
     let (display, cpu_display_key) = super::canvas_display(app, doc, None);
     if app.gpu.is_some() {
@@ -3310,5 +3860,241 @@ mod tests {
             );
             photocraft_engine::linked_seq_cache::set_preview_quality(photocraft_engine::linked_seq_cache::PreviewQuality::Full);
         }
+    }
+
+    #[test]
+    fn playback_cache_options_persist_and_restore_across_app_restart() {
+        use crate::panels::timeline_ui::{CacheBarVisibility, PlaybackCacheAutoRange, PlaybackCacheMode};
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.timeline.cache_mode = PlaybackCacheMode::On;
+        app.ui.timeline.cache_bar_visibility = CacheBarVisibility::TimelineAndAudioStudio;
+        app.ui.timeline.cache_auto_range = PlaybackCacheAutoRange::WorkArea;
+        app.ui.timeline.cache_ram_limit_mb = 2048;
+        app.ui.timeline.cache_keep_on_disk = true;
+        app.ui.timeline.cache_disk_limit_gb = 16;
+        app.ui.timeline.cache_custom_dir = Some(std::env::temp_dir().join("pc-custom-cache-opt").to_string_lossy().into_owned());
+        persist_cache_options(&mut app);
+
+        let raw = serde_json::to_string(app.session.prefs()).expect("serialize prefs");
+        let restored_prefs: photocraft_engine::prefs::Preferences = serde_json::from_str(&raw).expect("deserialize prefs");
+
+        let mut fresh_session = photocraft_engine::Session::new();
+        fresh_session.prefs.edit(|p| *p = restored_prefs);
+        let fresh = crate::PhotocraftApp::new(fresh_session, crate::Services::default());
+
+        assert_eq!(fresh.ui.timeline.cache_mode, PlaybackCacheMode::On);
+        assert_eq!(fresh.ui.timeline.cache_bar_visibility, CacheBarVisibility::TimelineAndAudioStudio);
+        assert_eq!(fresh.ui.timeline.cache_auto_range, PlaybackCacheAutoRange::WorkArea);
+        assert_eq!(fresh.ui.timeline.cache_ram_limit_mb, 2048);
+        assert!(fresh.ui.timeline.cache_keep_on_disk);
+        assert!(fresh.ui.timeline.cache_disk_limit_gb >= 1 && fresh.ui.timeline.cache_disk_limit_gb <= 16);
+        assert_eq!(fresh.ui.timeline.cache_custom_dir, app.ui.timeline.cache_custom_dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn keep_on_disk_respects_pure_linked_sequence_and_explicit_l2_off_and_clears_volatile_on_toggle() {
+        use crate::panels::timeline_ui::PlaybackCacheMode;
+        use photocraft_doc::{AnimFxWave, LayerAnimFx, Timeline};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = crate::Services {
+            default_playback_cache_dir: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), services);
+        app.ui.timeline.cache_keep_on_disk = true;
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        app.ui.timeline.cache_disk_spill = None;
+
+        // Pure linked sequence in Auto mode must never write persistent disk frames.
+        let mut linked_doc = make_linked_video_doc(64, 64);
+        linked_doc.timeline = Some(Timeline { fps: 24.0, duration: 4, current: 0, work_start: 0, work_end: 4, ..Default::default() });
+        let linked_id = linked_doc.id;
+        let linked_path = root.path().join("linked.pcraft").to_string_lossy().into_owned();
+        app.session.open_document(linked_doc, Some(linked_path));
+        sync_persistent_cache(&mut app);
+        let linked_arc = app.session.active().expect("linked active").doc.clone();
+        assert!(app.playback_cache.is_doc_persistent(linked_id));
+        assert!(!doc_effective_disk_spill(&app, &linked_arc));
+        let linked_key = (linked_id, 1001, 1, 4, 4);
+        app.playback_cache.insert_with_spill(linked_key, [42u8; 4].repeat(16), true, false);
+        assert_eq!(app.playback_cache.len(), 1);
+        let linked_stats = app.playback_cache.persistent_disk_stats(Some(linked_id));
+        assert_eq!(linked_stats.active_project_frames, 0);
+        assert_eq!(linked_stats.total_frames, 0);
+
+        // Heavy Anim FX doc enables spill in Auto mode, and explicit L2 OFF disables it.
+        let mut fx_doc = Document::new("fx-l2", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        fx_doc.timeline = Some(Timeline { fps: 24.0, duration: 4, current: 0, work_start: 0, work_end: 4, ..Default::default() });
+        let mut fx_layer = Layer::raster("Fx", PixelFormat::RGBA8);
+        fx_layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        fx_doc.layers.push(fx_layer);
+        let fx_id = fx_doc.id;
+        let fx_path = root.path().join("fx.pcraft").to_string_lossy().into_owned();
+        app.session.open_document(fx_doc, Some(fx_path));
+        sync_persistent_cache(&mut app);
+        let fx_arc = app.session.active().expect("fx active").doc.clone();
+        assert!(doc_effective_disk_spill(&app, &fx_arc));
+        app.ui.timeline.cache_disk_spill = Some(false);
+        assert!(!doc_effective_disk_spill(&app, &fx_arc));
+
+        // Write a persistent frame first, flip Keep on Disk OFF, insert a stale L1 frame,
+        // then flip Keep on Disk ON: stale L1 frame clears while persistent disk frame stays.
+        let persist_key = (fx_id, 2002, 1, 4, 4);
+        let persist_bytes: Vec<u8> = (0u8..64).collect();
+        app.playback_cache.insert_with_spill(persist_key, persist_bytes.clone(), true, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.playback_cache.persistent.as_ref().is_some_and(|p| p.pending_write_len() > 0) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.playback_cache.persistent_disk_stats(Some(fx_id)).active_project_frames, 1);
+        app.playback_cache.flush_persistent_on_exit();
+
+        let toggle_services = crate::Services {
+            default_playback_cache_dir: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut toggle_app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), toggle_services);
+        toggle_app.ui.timeline.cache_keep_on_disk = false;
+        let mut ghost_doc = Document::new("ghost", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        ghost_doc.timeline = Some(Timeline { fps: 24.0, duration: 4, current: 0, work_start: 0, work_end: 4, ..Default::default() });
+        let ghost_id = ghost_doc.id;
+        let ghost_path = root.path().join("fx.pcraft").to_string_lossy().into_owned();
+        toggle_app.session.open_document(ghost_doc, Some(ghost_path));
+        sync_persistent_cache(&mut toggle_app);
+        toggle_app.playback_cache.insert_with_spill((ghost_id, 3003, 1, 4, 4), [7u8; 4].repeat(16), true, false);
+        assert_eq!(toggle_app.playback_cache.len(), 1);
+
+        toggle_app.ui.timeline.cache_keep_on_disk = true;
+        sync_persistent_cache(&mut toggle_app);
+        assert_eq!(toggle_app.playback_cache.len(), 0, "flipping Keep on Disk ON must clear stale L1 ghost frames");
+        assert!(
+            toggle_app.playback_cache.contains((ghost_id, 2002, 1, 4, 4)),
+            "persistent disk frame must remain untouched across Keep on Disk toggle"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn active_doc_has_entries_ignores_closed_project_disk_cache() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = crate::Services {
+            default_playback_cache_dir: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), services);
+        app.ui.timeline.cache_keep_on_disk = true;
+
+        let proj_a = Document::new("proj_a", Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+        let proj_a_id = proj_a.id;
+        let path_a = root.path().join("proj_a.pcraft").to_string_lossy().into_owned();
+        app.session.open_document(proj_a, Some(path_a));
+        sync_persistent_cache(&mut app);
+
+        let key_a = (proj_a_id, 5005, 1, 4, 4);
+        app.playback_cache.insert_with_spill(key_a, [9u8; 4].repeat(16), true, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.playback_cache.persistent.as_ref().is_some_and(|p| p.pending_write_len() > 0) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.playback_cache.persistent_disk_stats(Some(proj_a_id)).active_project_frames, 1);
+
+        // Close proj_a and open empty proj_b.
+        drop(app.session.close(0));
+        let proj_b = Document::new("proj_b", Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+        let proj_b_id = proj_b.id;
+        let path_b = root.path().join("proj_b.pcraft").to_string_lossy().into_owned();
+        app.session.open_document(proj_b, Some(path_b));
+        app.playback_cache.retain_docs(|id| id == proj_b_id);
+        sync_persistent_cache(&mut app);
+
+        assert!(!app.playback_cache.active_doc_has_entries(proj_b_id));
+        assert!(app.playback_cache.persistent_disk_stats(Some(proj_b_id)).total_frames > 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn clear_doc_preserves_persistent_stamp_mode_for_reopened_doc() {
+        use photocraft_doc::{AnimFxWave, LayerAnimFx, Timeline};
+
+        let make_fx_doc = || {
+            let mut doc = Document::new("clear-persist", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+            doc.timeline = Some(Timeline { fps: 24.0, duration: 4, current: 0, work_start: 0, work_end: 4, ..Default::default() });
+            let mut layer = Layer::raster("Fx", PixelFormat::RGBA8);
+            layer.anim_fx = Some(Box::new(LayerAnimFx {
+                enabled: true,
+                wave: AnimFxWave { enabled: true, ..Default::default() },
+                ..Default::default()
+            }));
+            doc.layers.push(layer);
+            doc
+        };
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let doc_path = root.path().join("clear_persist.pcraft").to_string_lossy().into_owned();
+        let bytes: Vec<u8> = (0u8..64).collect();
+
+        let services1 = crate::Services {
+            default_playback_cache_dir: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), services1);
+        app.ui.timeline.cache_keep_on_disk = true;
+        let doc1 = make_fx_doc();
+        let doc1_id = doc1.id;
+        app.session.open_document(doc1, Some(doc_path.clone()));
+        sync_persistent_cache(&mut app);
+
+        let (doc1_arc, rev1) = {
+            let st = app.session.active().expect("active doc1");
+            (st.doc.clone(), st.content_revision())
+        };
+        let stamp1 = app.playback_cache.cached_stamp_shared(&doc1_arc, rev1, 0);
+        app.playback_cache.insert_with_spill((doc1_id, stamp1, 1, 4, 4), bytes.clone(), true, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.playback_cache.persistent.as_ref().is_some_and(|p| p.pending_write_len() > 0) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.playback_cache.persistent_disk_stats(Some(doc1_id)).active_project_frames, 1);
+
+        // Clear Cache on the open doc must keep persistent stamp mode active.
+        app.playback_cache.clear_doc(doc1_id);
+        let stamp2 = app.playback_cache.cached_stamp_shared(&doc1_arc, rev1, 0);
+        assert_eq!(stamp2, stamp1, "clear_doc must not strip doc from persistent_docs");
+        app.playback_cache.insert_with_spill((doc1_id, stamp2, 1, 4, 4), bytes.clone(), true, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.playback_cache.persistent.as_ref().is_some_and(|p| p.pending_write_len() > 0) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        app.playback_cache.flush_persistent_on_exit();
+
+        // Reopen the same file path in a fresh app instance with a new DocId.
+        let services2 = crate::Services {
+            default_playback_cache_dir: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut app2 = crate::PhotocraftApp::new(photocraft_engine::Session::new(), services2);
+        app2.ui.timeline.cache_keep_on_disk = true;
+        let doc2 = make_fx_doc();
+        let doc2_id = doc2.id;
+        assert_ne!(doc1_id, doc2_id);
+        app2.session.open_document(doc2, Some(doc_path));
+        sync_persistent_cache(&mut app2);
+
+        let (doc2_arc, rev2) = {
+            let st = app2.session.active().expect("active doc2");
+            (st.doc.clone(), st.content_revision())
+        };
+        let stamp_reopened = app2.playback_cache.cached_stamp_shared(&doc2_arc, rev2, 0);
+        assert_eq!(stamp_reopened, stamp2);
+        let reopened_key = (doc2_id, stamp_reopened, 1, 4, 4);
+        assert_eq!(app2.playback_cache.tier_of(reopened_key), FrameCacheTier::Disk);
+        assert_eq!(app2.playback_cache.get(reopened_key), Some((&bytes[..], true)));
     }
 }

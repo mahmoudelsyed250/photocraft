@@ -245,6 +245,7 @@ impl PhotocraftApp {
         layers_panel_ui::restore_options(&mut app);
         histogram_panel::restore_options(&mut app);
         crate::session_diagnostics::restore_options(&mut app);
+        crate::canvas::playback_cache::restore_cache_options(&mut app);
         // After the saved preferences, which say whether the set was already offered.
         kys_import::offer_import(&mut app);
         // File › Scripts › Script Events Manager: "Start Application".
@@ -255,6 +256,7 @@ impl PhotocraftApp {
 
 impl eframe::App for PhotocraftApp {
     fn on_exit(&mut self) {
+        self.playback_cache.flush_persistent_on_exit();
         if let Err(err) = tool_memory::save_on_exit(self) {
             log::warn!("Preferences: could not save the final tool state: {err}");
         }

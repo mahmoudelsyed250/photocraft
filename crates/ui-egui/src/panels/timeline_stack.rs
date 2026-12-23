@@ -826,10 +826,11 @@ fn paint_sticky_top_ruler(
             cur,
             work_start: tl.work_start,
             work_end: tl.work_end,
-            draw_playhead_head: true,
+            draw_playhead_head: false,
         },
     );
     timeline_ruler::paint_ruler_cache_bar(ui.painter(), ruler_rect, content_x0, p, cache_runs);
+    timeline_ruler::paint_ruler_playhead_head(ui.painter(), t, ruler_rect, content_x0, p, cur);
 
     let resp = ui.interact(ruler_rect, ui.make_persistent_id("tl-stack-ruler"), Sense::click_and_drag());
     let mut marker_out = AudioMenuResult::default();

@@ -825,6 +825,21 @@ fn with_purgeable_space(_dir: &Path, available: u64, _total: u64) -> u64 {
     available
 }
 
+/// `(available, total)` bytes of the volume that holds `dir`, resolving to the nearest existing
+/// ancestor when `dir` has not been created yet. Read-only; does not alter scratch-disk state.
+pub fn volume_free_space(dir: &Path) -> Option<(u64, u64)> {
+    #[cfg(any(unix, windows))]
+    {
+        let existing = dir.ancestors().find(|p| p.exists())?;
+        free_space(existing)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 fn free_space(_dir: &Path) -> Option<(u64, u64)> {
     None
@@ -1276,6 +1291,15 @@ mod tests {
     fn free_space_of_a_missing_directory_is_unknown() {
         let missing = std::env::temp_dir().join(format!("photocraft-missing-{}", std::process::id()));
         assert_eq!(free_space(&missing), None);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn volume_free_space_resolves_missing_child_directory() {
+        let missing_child = std::env::temp_dir().join("pc-nonexistent-subdir-probe");
+        let (avail, total) = volume_free_space(&missing_child).expect("volume_free_space should resolve existing ancestor");
+        assert!(total > 0);
+        assert!(avail <= total);
     }
 
     #[cfg(any(unix, windows))]

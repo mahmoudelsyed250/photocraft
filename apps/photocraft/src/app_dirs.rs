@@ -93,6 +93,35 @@ pub fn resolve_recovery(data: &DataDir, env: impl Fn(&str) -> Option<OsString>) 
     data.dir.as_ref().map(|d| d.join(RECOVERY))
 }
 
+/// The persistent playback cache folder's name.
+const PLAYBACK_CACHE: &str = "PlaybackCache";
+
+/// Where persistent per-project playback cache folders live by default on desktop platforms.
+pub fn playback_cache_dir() -> Option<PathBuf> {
+    resolve_playback_cache(current(), |k| std::env::var_os(k))
+}
+
+/// Resolves the default persistent playback cache folder following the same platform, portable,
+/// and override conventions as [`resolve_recovery`].
+pub fn resolve_playback_cache(data: &DataDir, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if data.mode == Mode::Platform {
+        if cfg!(windows) {
+            if let Some(local) = env("LOCALAPPDATA").filter(|l| !l.is_empty()) {
+                return Some(PathBuf::from(local).join("Photocraft").join(PLAYBACK_CACHE));
+            }
+        } else if !cfg!(target_os = "macos") {
+            let state = env("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|s| s.is_absolute())
+                .or_else(|| env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local").join("state")));
+            if let Some(state) = state {
+                return Some(state.join("photocraft").join(PLAYBACK_CACHE));
+            }
+        }
+    }
+    data.dir.as_ref().map(|d| d.join(PLAYBACK_CACHE))
+}
+
 /// The lock file, beside the recovery folder, that keeps two PhotoCraft processes starting at
 /// once (`--new-instance`, control launches) from moving the same autosaves.
 const MIGRATION_LOCK: &str = "recovery-migration.lock";
@@ -438,3 +467,47 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod playback_cache_dir_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_of(pairs: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+        let m: HashMap<String, OsString> = pairs.iter().map(|(k, v)| (k.to_string(), v.as_os_str().to_owned())).collect();
+        move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn resolve_playback_cache_follows_platform_portable_and_override_rules() {
+        let root = std::env::temp_dir().join(format!("pc-pb-dir-rules-{}", std::process::id()));
+        let local = root.join("local");
+        let state = root.join("state");
+        let home = root.join("home");
+        let appdata = root.join("appdata");
+        let custom = root.join("custom");
+        let portable_dir = root.join("PhotoCraftData");
+        let env = env_of(&[
+            ("LOCALAPPDATA", &local),
+            ("XDG_STATE_HOME", &state),
+            ("HOME", &home),
+            ("APPDATA", &appdata),
+        ]);
+
+        let platform = DataDir { mode: Mode::Platform, dir: Some(appdata.join("Photocraft")), warning: None };
+        let resolved_platform = resolve_playback_cache(&platform, &env).expect("platform cache dir");
+        if cfg!(windows) {
+            assert_eq!(resolved_platform, local.join("Photocraft").join("PlaybackCache"));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(resolved_platform, appdata.join("Photocraft").join("PlaybackCache"));
+        } else {
+            assert_eq!(resolved_platform, state.join("photocraft").join("PlaybackCache"));
+        }
+
+        let portable = DataDir { mode: Mode::Portable, dir: Some(portable_dir.clone()), warning: None };
+        assert_eq!(resolve_playback_cache(&portable, &env), Some(portable_dir.join("PlaybackCache")));
+
+        let overridden = DataDir { mode: Mode::Override, dir: Some(custom.clone()), warning: None };
+        assert_eq!(resolve_playback_cache(&overridden, &env), Some(custom.join("PlaybackCache")));
+    }
+}

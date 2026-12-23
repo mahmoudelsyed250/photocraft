@@ -46,6 +46,7 @@ pub mod patch_preview;
 pub mod pattern_preview;
 pub mod pixel_grid;
 pub mod playback_cache;
+pub(crate) mod playback_cache_disk;
 pub(crate) mod puppet_overlay;
 pub mod quick_pick;
 pub mod rotate_view;

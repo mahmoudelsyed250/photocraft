@@ -74,6 +74,10 @@ fn default_cache_ram_limit_mb() -> u32 {
     DEFAULT_CACHE_RAM_LIMIT_MB
 }
 
+fn default_cache_disk_limit_gb() -> u32 {
+    crate::canvas::playback_cache_disk::DEFAULT_DISK_LIMIT_GB
+}
+
 /// User-selectable playback caching mode controlling idle auto-caching and manual cache access.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackCacheMode {
@@ -1125,6 +1129,24 @@ pub struct TimelineUi {
     /// Optional user override for L2 temp disk spill (`None` = auto per scene type).
     #[serde(default)]
     pub cache_disk_spill: Option<bool>,
+    /// Opt-in persistent per-project disk cache across restarts (default `false`).
+    #[serde(default)]
+    pub cache_keep_on_disk: bool,
+    /// User-requested persistent disk cache ceiling in GiB (`1..=100`, default `8`).
+    #[serde(default = "default_cache_disk_limit_gb")]
+    pub cache_disk_limit_gb: u32,
+    /// Optional custom root folder for persistent per-project caches.
+    #[serde(default)]
+    pub cache_custom_dir: Option<String>,
+    /// Linked external cache folders keyed by normalized document path.
+    #[serde(default)]
+    pub cache_imported_folders: BTreeMap<String, String>,
+    /// Editable single-line text buffer for typed disk cache limit in GiB.
+    #[serde(default, skip)]
+    pub cache_disk_input_buf: String,
+    /// Expiry timestamp (`ctx.input.time`) for the two-click Purge All confirmation state.
+    #[serde(default, skip)]
+    pub cache_purge_confirm_until: f64,
     /// Most recent display scale factor observed from `egui::Context::pixels_per_point()`.
     #[serde(default, skip)]
     pub last_pixels_per_point: f32,
@@ -1298,6 +1320,12 @@ impl Default for TimelineUi {
             cache_auto_range: PlaybackCacheAutoRange::NearPlayhead,
             cache_ram_limit_mb: DEFAULT_CACHE_RAM_LIMIT_MB,
             cache_disk_spill: None,
+            cache_keep_on_disk: false,
+            cache_disk_limit_gb: default_cache_disk_limit_gb(),
+            cache_custom_dir: None,
+            cache_imported_folders: BTreeMap::new(),
+            cache_disk_input_buf: default_cache_disk_limit_gb().to_string(),
+            cache_purge_confirm_until: 0.0,
             last_pixels_per_point: 1.0,
         }
     }
@@ -5044,6 +5072,14 @@ struct TimelineFrameCollect {
     set_cache_auto_range: Option<PlaybackCacheAutoRange>,
     set_cache_ram_limit_mb: Option<u32>,
     set_cache_disk_spill: Option<bool>,
+    set_cache_keep_on_disk: Option<bool>,
+    set_cache_disk_limit_gb: Option<u32>,
+    pick_cache_folder: bool,
+    open_cache_folder: bool,
+    import_cache_folder: bool,
+    unlink_imported_cache: bool,
+    purge_all_disk_cache: bool,
+    set_cache_purge_confirm_until: Option<f64>,
     reset_cache_policy_auto: bool,
     open_delete_confirm: bool,
     toggle_cel_kind_popup: bool,
@@ -5294,7 +5330,7 @@ fn timeline_settings_menu(
         ui.separator();
         let stats = playback_cache_stats_summary(app);
         ui.label(RichText::new(stats.format_compact()).color(t.text_dim));
-        if ui.add_enabled(stats.any_entries, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
+        if ui.add_enabled(stats.clear_enabled, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
             collected.clear_playback_cache = true;
             ui.close();
         }
@@ -5882,7 +5918,7 @@ struct PlaybackCacheStatsBreakdown {
     vram_frames: usize,
     disk_mb: f64,
     disk_frames: usize,
-    any_entries: bool,
+    clear_enabled: bool,
 }
 
 impl PlaybackCacheStatsBreakdown {
@@ -5905,12 +5941,22 @@ fn playback_cache_stats_summary(app: &PhotocraftApp) -> PlaybackCacheStatsBreakd
     const MIB: f64 = 1024.0 * 1024.0;
     let l1_bytes = app.playback_cache.total_bytes() as u64;
     let l1_len = app.playback_cache.len();
-    let (l2_bytes, l2_len) = app.playback_cache.disk_bytes_and_len();
     let (l0_bytes, l0_len) = app.gpu.as_ref().map_or((0, 0), |g| g.playback_cache_stats());
     let (cpu_cam_bytes, cpu_cam_len) = crate::canvas::camera_overlay::camera_frame_cache_stats_live();
     let ram_bytes = l1_bytes.saturating_add(cpu_cam_bytes as u64);
     let ram_frames = l1_len.saturating_add(cpu_cam_len);
-    let any_entries = app.playback_cache.has_any_entries() || l0_len > 0 || cpu_cam_len > 0;
+    let (l2_bytes, l2_len, clear_enabled) = if app.ui.timeline.cache_keep_on_disk {
+        let (eb, el) = app.playback_cache.ephemeral_disk_bytes_and_len();
+        let active_has = app
+            .session
+            .active()
+            .is_some_and(|st| app.playback_cache.active_doc_has_entries(st.doc.id));
+        (eb, el, active_has || l0_len > 0 || cpu_cam_len > 0)
+    } else {
+        let (db, dl) = app.playback_cache.disk_bytes_and_len();
+        let any = app.playback_cache.has_any_entries() || l0_len > 0 || cpu_cam_len > 0;
+        (db, dl, any)
+    };
     PlaybackCacheStatsBreakdown {
         ram_mb: ram_bytes as f64 / MIB,
         ram_frames,
@@ -5918,7 +5964,7 @@ fn playback_cache_stats_summary(app: &PhotocraftApp) -> PlaybackCacheStatsBreakd
         vram_frames: l0_len,
         disk_mb: l2_bytes as f64 / MIB,
         disk_frames: l2_len,
-        any_entries,
+        clear_enabled,
     }
 }
 
@@ -6155,6 +6201,171 @@ fn render_cache_manual_scopes(
     });
 }
 
+fn short_cache_folder_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| path.to_string_lossy().into_owned(), str::to_string)
+}
+
+fn render_cache_disk_limit_row(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    use crate::canvas::playback_cache_disk::{MAX_DISK_LIMIT_GB, MIN_DISK_LIMIT_GB};
+    let cur_gb = s.app.ui.timeline.cache_disk_limit_gb;
+    let budget = s.app.playback_cache.persistent_disk_stats(None).budget;
+    ui.horizontal(|ui| {
+        let lbl = ui.label(RichText::new(tl!("Disk:")).small().color(s.t.text_dim));
+        for (gb, label, a11y) in [
+            (4u32, "4G", "Disk Limit: 4 GB"),
+            (8u32, "8G", "Disk Limit: 8 GB"),
+            (16u32, "16G", "Disk Limit: 16 GB"),
+            (32u32, "32G", "Disk Limit: 32 GB"),
+        ] {
+            if cache_segmented_button(ui, s.t, label, a11y, cur_gb == gb, false, true).clicked() && cur_gb != gb {
+                s.collected.set_cache_disk_limit_gb = Some(gb);
+            }
+        }
+        let buf_id = egui::Id::unique("pb-cache-disk-gb-buf");
+        let cur_text = cur_gb.to_string();
+        let mut buf = ui.ctx().data_mut(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| {
+            if s.app.ui.timeline.cache_disk_input_buf.is_empty() {
+                cur_text.clone()
+            } else {
+                s.app.ui.timeline.cache_disk_input_buf.clone()
+            }
+        });
+        let edit_resp = ui.add(
+            egui::TextEdit::singleline(&mut buf)
+                .id(egui::Id::unique("pb-cache-disk-gb-edit"))
+                .desired_width(36.0)
+                .font(egui::TextStyle::Small),
+        ).labelled_by(lbl.id);
+        let commit = edit_resp.lost_focus();
+        if commit {
+            if let Ok(parsed) = buf.trim().parse::<u32>() {
+                let clamped = parsed.clamp(MIN_DISK_LIMIT_GB, MAX_DISK_LIMIT_GB);
+                if clamped != cur_gb {
+                    s.collected.set_cache_disk_limit_gb = Some(clamped);
+                }
+                buf = clamped.to_string();
+            } else {
+                buf = cur_text;
+            }
+        } else if !edit_resp.has_focus() && buf != cur_text {
+            buf = cur_text;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
+    });
+    let info_text = match budget.free_bytes {
+        Some(free) => {
+            let free_gb = free / (1024 * 1024 * 1024);
+            format!("Free: {free_gb}G | Max: {}G", budget.max_allowed_gb)
+        }
+        None => format!("Max: {MAX_DISK_LIMIT_GB}G"),
+    };
+    ui.label(RichText::new(info_text).small().color(s.t.text_dim));
+}
+
+fn render_cache_folder_row(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    let root = crate::canvas::playback_cache::effective_persistent_cache_root(s.app);
+    let (display_name, full_path) = match root.as_deref() {
+        Some(p) => (short_cache_folder_name(p), p.to_string_lossy().into_owned()),
+        None => (tl!("Unavailable").to_string(), String::new()),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tl!("Folder:")).small().color(s.t.text_dim));
+        let name_lbl = ui.label(RichText::new(display_name).small().color(s.t.text));
+        if !full_path.is_empty() {
+            name_lbl.on_hover_text(full_path);
+        }
+        if ui.small_button(tl!("Pick")).clicked() {
+            s.collected.pick_cache_folder = true;
+        }
+        if ui.add_enabled(root.is_some(), egui::Button::new(RichText::new(tl!("Open")).small())).clicked() {
+            s.collected.open_cache_folder = true;
+        }
+    });
+}
+
+fn render_cache_import_row(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
+    let doc_path = s
+        .app
+        .session
+        .documents()
+        .iter()
+        .find(|st| st.doc.id == doc.id)
+        .and_then(|st| st.path.as_deref())
+        .filter(|p| !p.trim().is_empty());
+    let imported_dir = doc_path.and_then(|p| {
+        let norm = crate::canvas::playback_cache_disk::normalize_doc_path_key(p);
+        s.app
+            .ui
+            .timeline
+            .cache_imported_folders
+            .get(&norm)
+            .or_else(|| s.app.ui.timeline.cache_imported_folders.get(p))
+            .map(String::as_str)
+    });
+    ui.horizontal(|ui| {
+        let import_btn = egui::Button::new(RichText::new(tl!("Import")).small());
+        let resp = ui.add_enabled(doc_path.is_some(), import_btn).on_hover_text(if doc_path.is_some() {
+            tl!("Link a relocated project cache folder in place")
+        } else {
+            tl!("Save this document first to import a cache folder")
+        });
+        if resp.clicked() {
+            s.collected.import_cache_folder = true;
+        }
+        if let Some(dir_str) = imported_dir {
+            let short = short_cache_folder_name(std::path::Path::new(dir_str));
+            ui.label(RichText::new(short).small().color(s.t.text_dim)).on_hover_text(dir_str);
+            let unlink_btn = egui::Button::image(crate::icons::image("x", 11.0, s.t.text_dim)).frame(false);
+            if ui.add(unlink_btn).on_hover_text(tl!("Unlink imported cache folder (keeps files on disk)")).clicked() {
+                s.collected.unlink_imported_cache = true;
+            }
+        }
+    });
+}
+
+fn render_cache_purge_row(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
+    let now = ui.ctx().input(|i| i.time);
+    let confirming = now < s.app.ui.timeline.cache_purge_confirm_until;
+    let (label, color) = if confirming {
+        (tl!("Confirm Purge?"), s.t.warning)
+    } else {
+        (tl!("Purge All"), s.t.text_dim)
+    };
+    let btn = egui::Button::new(RichText::new(label).small().color(color));
+    if ui.add(btn).on_hover_text(tl!("Delete all persistent project caches")).clicked() {
+        if confirming {
+            s.collected.purge_all_disk_cache = true;
+            s.collected.set_cache_purge_confirm_until = Some(0.0);
+        } else {
+            s.collected.set_cache_purge_confirm_until = Some(now + 5.0);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_cache_disk_persistence_options(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
+    let mut keep_on_disk = s.app.ui.timeline.cache_keep_on_disk;
+    if ui
+        .checkbox(&mut keep_on_disk, tl!("Keep on Disk"))
+        .on_hover_text(tl!("Persist cached frames for saved documents across restarts"))
+        .changed()
+    {
+        s.collected.set_cache_keep_on_disk = Some(keep_on_disk);
+    }
+    if keep_on_disk {
+        render_cache_disk_limit_row(ui, s);
+        render_cache_folder_row(ui, s);
+        render_cache_import_row(ui, s, doc);
+        render_cache_purge_row(ui, s);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn render_cache_disk_persistence_options(_ui: &mut egui::Ui, _s: &mut HeaderRowState<'_>, _doc: &Document) {}
+
 fn render_cache_options_section(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
     let tl_ui = &s.app.ui.timeline;
     let mode = tl_ui.cache_mode;
@@ -6166,7 +6377,10 @@ fn render_cache_options_section(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, d
         || bar != CacheBarVisibility::Hidden
         || range != PlaybackCacheAutoRange::NearPlayhead
         || ram_mb != DEFAULT_CACHE_RAM_LIMIT_MB
-        || spill_override.is_some();
+        || spill_override.is_some()
+        || tl_ui.cache_keep_on_disk
+        || tl_ui.cache_disk_limit_gb != crate::canvas::playback_cache_disk::DEFAULT_DISK_LIMIT_GB
+        || tl_ui.cache_custom_dir.is_some();
     let range_enabled = matches!(mode, PlaybackCacheMode::Auto | PlaybackCacheMode::On);
     let spill_enabled = mode != PlaybackCacheMode::Off;
     let mut disk_spill = crate::canvas::playback_cache::doc_effective_disk_spill(s.app, doc);
@@ -6223,6 +6437,7 @@ fn render_cache_options_section(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, d
             {
                 s.collected.set_cache_disk_spill = Some(disk_spill);
             }
+            render_cache_disk_persistence_options(ui, s, doc);
             if is_custom && ui.small_button(tl!("Reset")).clicked() {
                 s.collected.reset_cache_policy_auto = true;
             }
@@ -6234,13 +6449,22 @@ fn render_cache_memory_section(
     t: &Tokens,
     stats: &PlaybackCacheStatsBreakdown,
     summary: Option<crate::canvas::playback_cache::CacheTargetSummary>,
+    persist_stats: Option<crate::canvas::playback_cache_disk::PersistentDiskStats>,
 ) {
-    let total_mb = stats.ram_mb + stats.vram_mb + stats.disk_mb;
-    egui::CollapsingHeader::new(format!("Memory | {total_mb:.1} MB"))
+    let header_mb = stats.ram_mb + stats.vram_mb + if persist_stats.is_some() { 0.0 } else { stats.disk_mb };
+    egui::CollapsingHeader::new(format!("Memory | {header_mb:.1} MB"))
         .id_salt("pb-cache-mem")
         .default_open(false)
         .show(ui, |ui| {
             ui.label(RichText::new(stats.format_compact()).small().color(t.text_dim));
+            if let Some(ps) = persist_stats {
+                const MIB: f64 = 1024.0 * 1024.0;
+                const GIB: f64 = 1024.0 * MIB;
+                let proj_mb = ps.active_project_bytes as f64 / MIB;
+                let tot_mb = ps.total_bytes as f64 / MIB;
+                let lim_gb = ps.budget.effective_limit_bytes as f64 / GIB;
+                ui.label(RichText::new(format!("Disk: {proj_mb:.0} MB proj | {tot_mb:.0} MB / {lim_gb:.1} GB")).small().color(t.text_dim));
+            }
             if let Some(sum) = summary {
                 let cap_text = if sum.disk_spill_active {
                     format!("Cap: ~{} RAM + L2 ({} max)", sum.ram_frame_cap, sum.max_safe_frames)
@@ -6258,6 +6482,12 @@ fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, 
     let ppp = ui.ctx().pixels_per_point().max(1.0);
     let summary = crate::canvas::playback_cache::cache_target_summary(s.app, doc, ppp);
     let stats = playback_cache_stats_summary(s.app);
+    let persist_stats = s
+        .app
+        .ui
+        .timeline
+        .cache_keep_on_disk
+        .then(|| s.app.playback_cache.persistent_disk_stats(Some(doc.id)));
 
     render_cache_popover_header(ui, s, doc, summary);
     render_cache_mode_row(ui, s, doc);
@@ -6266,14 +6496,14 @@ fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, 
     render_cache_manual_scopes(ui, s, summary);
     ui.separator();
     render_cache_options_section(ui, s, doc);
-    render_cache_memory_section(ui, s.t, &stats, summary);
+    render_cache_memory_section(ui, s.t, &stats, summary, persist_stats);
     ui.separator();
-    let clear_tint = if stats.any_entries { s.t.text } else { s.t.text_dim };
+    let clear_tint = if stats.clear_enabled { s.t.text } else { s.t.text_dim };
     let clear_btn = egui::Button::image_and_text(
         crate::icons::image("trash", 12.0, clear_tint),
         RichText::new(tl!("Clear Cache")).small().color(clear_tint),
     );
-    if ui.add_enabled(stats.any_entries, clear_btn).clicked() {
+    if ui.add_enabled(stats.clear_enabled, clear_btn).clicked() {
         s.collected.clear_playback_cache = true;
         ui.close();
     }
@@ -7139,9 +7369,176 @@ fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c
     }
 }
 
+fn start_pick_cache_folder(app: &mut PhotocraftApp) {
+    let initial_dir = crate::canvas::playback_cache::effective_persistent_cache_root(app)
+        .map(|p| p.to_string_lossy().into_owned());
+    let _ = app.ask_file(FileDialogRequest::Folder { initial_dir }, |app, answer| match answer {
+        FileDialogAnswer::FolderTo(path) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Err(e) = crate::canvas::playback_cache_disk::verify_writable_dir(std::path::Path::new(&path)) {
+                app.ui.status = format!("Playback Cache: {e}");
+                app.ui.status_error = true;
+                return Err(e);
+            }
+            app.ui.timeline.cache_custom_dir = Some(path.clone());
+            crate::canvas::playback_cache::sync_persistent_cache(app);
+            crate::canvas::playback_cache::persist_cache_options(app);
+            app.ui.status = format!("Playback Cache: folder set to {path}");
+            app.ui.status_error = false;
+            Ok(json!({ "cacheFolder": path }))
+        }
+        _ => Err("unexpected folder dialog answer".into()),
+    });
+}
+
+fn start_import_cache_folder(app: &mut PhotocraftApp) {
+    let Some((doc_id, doc_path)) = app.session.active().and_then(|st| {
+        st.path.clone().filter(|p| !p.trim().is_empty()).map(|p| (st.doc.id, p))
+    }) else {
+        app.ui.status = "Playback Cache: save this document first before importing a cache folder".into();
+        app.ui.status_error = true;
+        return;
+    };
+    let initial_dir = std::path::Path::new(&doc_path)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| crate::canvas::playback_cache::effective_persistent_cache_root(app))
+        .map(|p| p.to_string_lossy().into_owned());
+    let _ = app.ask_file(FileDialogRequest::Folder { initial_dir }, move |app, answer| match answer {
+        FileDialogAnswer::FolderTo(picked) => {
+            let Some(doc) = app.session.documents().iter().find(|s| s.doc.id == doc_id).map(|s| s.doc.clone()) else {
+                return Err("document was closed".into());
+            };
+            match crate::canvas::playback_cache_disk::validate_import_folder(std::path::Path::new(&picked), &doc) {
+                Ok(info) => {
+                    let norm = crate::canvas::playback_cache_disk::normalize_doc_path_key(&doc_path);
+                    app.ui.timeline.cache_imported_folders.insert(norm, picked.clone());
+                    crate::canvas::playback_cache::sync_persistent_cache(app);
+                    crate::canvas::playback_cache::persist_cache_options(app);
+                    app.ui.status = if info.name_mismatch {
+                        format!(
+                            "Playback Cache: linked {} frames from '{}' (name differs from document)",
+                            info.entry_count, info.project_name
+                        )
+                    } else {
+                        format!("Playback Cache: linked {} frames from '{}'", info.entry_count, info.project_name)
+                    };
+                    app.ui.status_error = false;
+                    Ok(json!({ "importedCache": picked, "entries": info.entry_count }))
+                }
+                Err(err) => {
+                    app.ui.status = format!("Playback Cache import failed: {err}");
+                    app.ui.status_error = true;
+                    Err(err)
+                }
+            }
+        }
+        _ => Err("unexpected folder dialog answer".into()),
+    });
+}
+
+fn apply_cache_disk_limit(app: &mut PhotocraftApp, req_gb: u32) {
+    let clamped_req = req_gb.clamp(
+        crate::canvas::playback_cache_disk::MIN_DISK_LIMIT_GB,
+        crate::canvas::playback_cache_disk::MAX_DISK_LIMIT_GB,
+    );
+    let stats = app.playback_cache.persistent_disk_stats(None);
+    let budget = if stats.budget.free_bytes.is_some() {
+        stats.budget
+    } else if let Some(root) = crate::canvas::playback_cache::effective_persistent_cache_root(app) {
+        crate::canvas::playback_cache_disk::measure_volume_disk_budget(&root, clamped_req, stats.budget.existing_cache_bytes)
+    } else {
+        stats.budget
+    };
+    let safe_max = budget.max_allowed_gb.clamp(
+        crate::canvas::playback_cache_disk::MIN_DISK_LIMIT_GB,
+        crate::canvas::playback_cache_disk::MAX_DISK_LIMIT_GB,
+    );
+    let final_gb = clamped_req.min(safe_max);
+    app.ui.timeline.cache_disk_limit_gb = final_gb;
+    app.ui.timeline.cache_disk_input_buf = final_gb.to_string();
+    if final_gb < clamped_req {
+        app.ui.status = format!("Playback Cache: disk limit clamped to {final_gb} GB to preserve safe free space");
+        app.ui.status_error = false;
+    }
+    crate::canvas::playback_cache::sync_persistent_cache(app);
+}
+
+fn apply_cache_disk_actions(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) -> bool {
+    let mut options_changed = false;
+    if let Some(until) = c.set_cache_purge_confirm_until {
+        app.ui.timeline.cache_purge_confirm_until = until;
+    }
+    if let Some(keep) = c.set_cache_keep_on_disk {
+        app.ui.timeline.cache_keep_on_disk = keep;
+        crate::canvas::playback_cache::sync_persistent_cache(app);
+        options_changed = true;
+    }
+    if let Some(req_gb) = c.set_cache_disk_limit_gb {
+        apply_cache_disk_limit(app, req_gb);
+        options_changed = true;
+    }
+    if c.pick_cache_folder {
+        start_pick_cache_folder(app);
+    }
+    if c.open_cache_folder
+        && let Some(dir) = crate::canvas::playback_cache::effective_persistent_cache_root(app)
+    {
+        let _ = std::fs::create_dir_all(&dir);
+        let path_str = dir.to_string_lossy().into_owned();
+        if let Some(open) = app.services.open_url.as_ref() {
+            if let Err(e) = open(&path_str) {
+                app.ui.status = format!("Playback Cache: failed to open folder ({e})");
+                app.ui.status_error = true;
+            }
+        } else {
+            ctx.open_url(egui::OpenUrl::new_tab(path_str));
+        }
+    }
+    if c.import_cache_folder {
+        start_import_cache_folder(app);
+    }
+    if c.unlink_imported_cache
+        && let Some(doc_path) = app.session.active().and_then(|st| st.path.clone()).filter(|p| !p.trim().is_empty())
+    {
+        let norm = crate::canvas::playback_cache_disk::normalize_doc_path_key(&doc_path);
+        let removed = app.ui.timeline.cache_imported_folders.remove(&norm).is_some()
+            | app.ui.timeline.cache_imported_folders.remove(&doc_path).is_some();
+        if removed {
+            crate::canvas::playback_cache::sync_persistent_cache(app);
+            options_changed = true;
+            app.ui.status = "Playback Cache: unlinked imported cache folder (files kept on disk)".into();
+            app.ui.status_error = false;
+        }
+    }
+    if c.purge_all_disk_cache {
+        let kept_external = app.playback_cache.has_external_imported_persistent();
+        app.playback_cache.purge_all_persistent();
+        app.playback_prerender.cancel();
+        if let Some(gpu) = app.gpu.as_ref() {
+            gpu.clear_playback_caches();
+        }
+        crate::canvas::camera_overlay::clear_camera_frame_cache();
+        app.ui.status = if kept_external {
+            "Playback Cache: purged managed project caches (external imported folders kept)".into()
+        } else {
+            "Playback Cache: purged all persistent project caches".into()
+        };
+        app.ui.status_error = false;
+    }
+    options_changed
+}
+
 fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) {
+    let mut options_changed = false;
     if c.clear_playback_cache {
-        app.playback_cache.clear();
+        if app.ui.timeline.cache_keep_on_disk
+            && let Some(active_id) = app.session.active().map(|st| st.doc.id)
+        {
+            app.playback_cache.clear_doc(active_id);
+        } else {
+            app.playback_cache.clear();
+        }
         app.playback_prerender.cancel();
         if let Some(gpu) = app.gpu.as_ref() {
             gpu.clear_playback_caches();
@@ -7159,6 +7556,7 @@ fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c:
     }
     if let Some(mode) = c.set_cache_mode {
         app.ui.timeline.cache_mode = mode;
+        options_changed = true;
         match mode {
             PlaybackCacheMode::Off => app.playback_prerender.cancel_active(),
             PlaybackCacheMode::Manual => app.playback_prerender.cancel_idle(),
@@ -7167,12 +7565,15 @@ fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c:
     }
     if let Some(vis) = c.set_cache_bar_visibility {
         app.ui.timeline.cache_bar_visibility = vis;
+        options_changed = true;
     }
     if let Some(range) = c.set_cache_auto_range {
         app.ui.timeline.cache_auto_range = range;
+        options_changed = true;
     }
     if let Some(v) = c.set_cache_disk_spill {
         app.ui.timeline.cache_disk_spill = Some(v);
+        options_changed = true;
     }
     if let Some(mb) = c.set_cache_ram_limit_mb {
         app.ui.timeline.cache_ram_limit_mb = mb.clamp(MIN_CACHE_RAM_LIMIT_MB, MAX_CACHE_RAM_LIMIT_MB);
@@ -7181,13 +7582,20 @@ fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c:
             .active()
             .is_some_and(|st| crate::canvas::playback_cache::doc_effective_disk_spill(app, &st.doc));
         app.playback_cache.set_max_bytes(app.ui.timeline.cache_ram_limit_bytes(), allow_spill);
+        options_changed = true;
     }
+    options_changed |= apply_cache_disk_actions(app, ctx, c);
     if c.reset_cache_policy_auto {
         app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
         app.ui.timeline.cache_bar_visibility = CacheBarVisibility::Hidden;
         app.ui.timeline.cache_auto_range = PlaybackCacheAutoRange::NearPlayhead;
         app.ui.timeline.cache_ram_limit_mb = DEFAULT_CACHE_RAM_LIMIT_MB;
         app.ui.timeline.cache_disk_spill = None;
+        app.ui.timeline.cache_keep_on_disk = false;
+        app.ui.timeline.cache_disk_limit_gb = default_cache_disk_limit_gb();
+        app.ui.timeline.cache_disk_input_buf = default_cache_disk_limit_gb().to_string();
+        app.ui.timeline.cache_custom_dir = None;
+        crate::canvas::playback_cache::sync_persistent_cache(app);
         let allow_spill = app
             .session
             .active()
@@ -7200,6 +7608,10 @@ fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c:
         if !auto_on {
             app.playback_prerender.cancel_idle();
         }
+        options_changed = true;
+    }
+    if options_changed {
+        crate::canvas::playback_cache::persist_cache_options(app);
     }
     if let Some(scope) = c.start_prerender.as_ref() {
         let mut prerender = std::mem::take(&mut app.playback_prerender);
