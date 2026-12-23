@@ -1010,6 +1010,11 @@ impl PlaybackCache {
             .map_or(0, |d| d.write_pending.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len())
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn persistent_pending_write_len(&self) -> usize {
+        self.persistent.as_ref().map_or(0, |p| p.pending_write_len())
+    }
+
     /// Drains finished async L2 disk pre-warms into L1 RAM without spilling evicted frames back to disk.
     pub fn poll_disk_prewarmed(&mut self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1539,6 +1544,7 @@ pub(crate) fn sync_persistent_cache(app: &mut crate::PhotocraftApp) {
         use std::hash::{Hash, Hasher};
 
         if let Some(warning) = app.playback_cache.persistent.as_mut().and_then(|p| p.take_warning()) {
+            crate::session_diagnostics::record_cache_warning(app, &warning);
             app.ui.status = warning;
             app.ui.status_error = true;
         }
@@ -1650,6 +1656,7 @@ pub(crate) fn sync_persistent_cache(app: &mut crate::PhotocraftApp) {
                 super::playback_cache_disk::MAX_DISK_LIMIT_GB,
             );
             if app.ui.timeline.cache_disk_limit_gb > max_gb {
+                let prev_gb = app.ui.timeline.cache_disk_limit_gb;
                 app.ui.timeline.cache_disk_limit_gb = max_gb;
                 app.ui.timeline.cache_disk_input_buf = max_gb.to_string();
                 if let Some(p) = app.playback_cache.persistent.as_mut() {
@@ -1658,6 +1665,9 @@ pub(crate) fn sync_persistent_cache(app: &mut crate::PhotocraftApp) {
                 if let Some(sig_ref) = app.playback_cache.persistent_sync_sig.as_mut() {
                     sig_ref.disk_limit_gb = max_gb;
                 }
+                crate::session_diagnostics::record_cache_op(app, "disk_limit_auto_clamp", || {
+                    format!("from_gb={prev_gb} to_gb={max_gb}")
+                });
             }
         }
     }

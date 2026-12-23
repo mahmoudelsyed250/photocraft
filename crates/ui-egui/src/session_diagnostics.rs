@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
-use crate::panels::timeline_ui::TimelineViewMode;
+use crate::panels::timeline_ui::{CacheBarVisibility, PlaybackCacheAutoRange, PlaybackCacheMode, TimelineViewMode};
 use crate::theme::Tokens;
 
 pub(crate) const MENU_ID: &str = "help.sessionDiagnostics";
@@ -258,7 +258,29 @@ struct TrackedDoc {
     content_revision: u64,
 }
 
-type PolicyCacheKey = (u64, u64, bool, crate::panels::timeline_ui::PlaybackCacheMode, Option<bool>);
+type PolicyCacheKey = (u64, u64, bool, PlaybackCacheMode, Option<bool>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModeSnapshot {
+    timeline_open: bool,
+    view_mode: TimelineViewMode,
+    camera_view_active: bool,
+    preview_divisor: u8,
+    cache_mode: PlaybackCacheMode,
+    auto_cache_eff: Option<bool>,
+    disk_spill_raw: Option<bool>,
+    disk_spill_eff: Option<bool>,
+    cache_bar: CacheBarVisibility,
+    cache_auto_range: PlaybackCacheAutoRange,
+    cache_ram_limit_mb: u32,
+    cache_keep_on_disk: bool,
+    cache_disk_limit_gb: u32,
+    active_doc_persistent: bool,
+    playing: bool,
+    prerender_idle: bool,
+    prerender_work_area_total: Option<usize>,
+    prerender_paused: Option<(usize, usize)>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct ObservedSessionState {
@@ -266,18 +288,8 @@ struct ObservedSessionState {
     docs: Vec<TrackedDoc>,
     active_index: Option<usize>,
     bg_opens: usize,
-    timeline_open: bool,
-    view_mode: TimelineViewMode,
-    camera_view_active: bool,
-    preview_divisor: u8,
-    cache_mode: crate::panels::timeline_ui::PlaybackCacheMode,
-    auto_cache_eff: Option<bool>,
-    disk_spill_raw: Option<bool>,
-    disk_spill_eff: Option<bool>,
+    mode: ModeSnapshot,
     policy_cache_key: Option<PolicyCacheKey>,
-    playing: bool,
-    prerender_idle: bool,
-    prerender_work_area_total: Option<usize>,
     render_path_kind: Option<&'static str>,
 }
 
@@ -289,6 +301,7 @@ struct HudSnapshot {
     l0_len: usize,
     l1_len: usize,
     l2_len: usize,
+    l2_persist_doc: bool,
     hitch_count: u64,
 }
 
@@ -298,24 +311,43 @@ struct CacheStats {
     l0_len: usize,
     l1_bytes: u64,
     l1_len: usize,
-    l2_bytes: u64,
-    l2_len: usize,
+    l2_ephem_bytes: u64,
+    l2_ephem_len: usize,
+    l2_persist_proj_bytes: u64,
+    l2_persist_proj_len: usize,
+    l2_persist_total_bytes: u64,
+    l2_persist_total_len: usize,
+    persist_effective_limit_bytes: u64,
+    persist_max_allowed_gb: u32,
+    persist_free_bytes: Option<u64>,
+    persist_active: bool,
+    active_doc_persistent: bool,
     cpu_cam_bytes: u64,
     cpu_cam_len: usize,
 }
 
 impl CacheStats {
+    fn active_l2_bytes(self) -> u64 {
+        self.l2_ephem_bytes
+            .saturating_add(if self.persist_active { self.l2_persist_proj_bytes } else { 0 })
+    }
+
+    fn active_l2_len(self) -> usize {
+        self.l2_ephem_len
+            .saturating_add(if self.persist_active { self.l2_persist_proj_len } else { 0 })
+    }
+
     fn total_bytes(self) -> u64 {
         self.l0_bytes
             .saturating_add(self.l1_bytes)
-            .saturating_add(self.l2_bytes)
+            .saturating_add(self.active_l2_bytes())
             .saturating_add(self.cpu_cam_bytes)
     }
 
     fn total_frames(self) -> usize {
         self.l0_len
             .saturating_add(self.l1_len)
-            .saturating_add(self.l2_len)
+            .saturating_add(self.active_l2_len())
             .saturating_add(self.cpu_cam_len)
     }
 
@@ -589,10 +621,47 @@ pub(crate) fn record_command(app: &mut PhotocraftApp, id: &str, ms: f64, ok: boo
     app.session_diag.push_event(rel_ms, "CMD", detail);
 }
 
+/// Records an explicit playback-cache lifecycle operation when recording is active.
+/// Returns immediately without evaluating `detail` when recording is off.
+pub(crate) fn record_cache_op(app: &mut PhotocraftApp, op: &'static str, detail: impl FnOnce() -> String) {
+    if !app.session_diag.recording {
+        return;
+    }
+    let rel_ms = app.session_diag.rel_ms(crate::gpu_canvas::now_ms());
+    let doc_id = app.session.active().map_or(0, |st| st.doc.id.0);
+    let extra = detail();
+    let msg = if extra.is_empty() {
+        format!("doc={doc_id} op={op}")
+    } else {
+        format!("doc={doc_id} op={op} {extra}")
+    };
+    app.session_diag.push_event(rel_ms, "CACHE_OP", msg);
+}
+
+/// Records a persistent playback-cache volume or write warning while recording is active.
+pub(crate) fn record_cache_warning(app: &mut PhotocraftApp, warning: &str) {
+    if !app.session_diag.recording {
+        return;
+    }
+    let rel_ms = app.session_diag.rel_ms(crate::gpu_canvas::now_ms());
+    let doc_id = app.session.active().map_or(0, |st| st.doc.id.0);
+    let short: String = warning.chars().take(MAX_ERROR_CHARS).collect();
+    let clean = short.replace(['\r', '\n'], " ");
+    app.session_diag.push_event(rel_ms, "CACHE_WARN", format!("doc={doc_id} msg={clean}"));
+}
+
 fn collect_cache_stats(app: &PhotocraftApp) -> CacheStats {
     let l1_bytes = app.playback_cache.total_bytes() as u64;
     let l1_len = app.playback_cache.len();
-    let (l2_bytes, l2_len) = app.playback_cache.disk_bytes_and_len();
+    let (l2_ephem_bytes, l2_ephem_len) = app.playback_cache.ephemeral_disk_bytes_and_len();
+    let active_doc_id = app.session.active().map(|st| st.doc.id);
+    let active_doc_persistent = active_doc_id.is_some_and(|id| app.playback_cache.is_doc_persistent(id));
+    let persist_active = app.ui.timeline.cache_keep_on_disk;
+    let p_stats = if persist_active {
+        app.playback_cache.persistent_disk_stats(active_doc_id)
+    } else {
+        Default::default()
+    };
     let (l0_bytes, l0_len) = app.gpu.as_ref().map_or((0, 0), |g| g.playback_cache_stats());
     let (cpu_cam_bytes, cpu_cam_len) = crate::canvas::camera_overlay::camera_frame_cache_stats_live();
     CacheStats {
@@ -600,8 +669,17 @@ fn collect_cache_stats(app: &PhotocraftApp) -> CacheStats {
         l0_len,
         l1_bytes,
         l1_len,
-        l2_bytes,
-        l2_len,
+        l2_ephem_bytes,
+        l2_ephem_len,
+        l2_persist_proj_bytes: p_stats.active_project_bytes,
+        l2_persist_proj_len: p_stats.active_project_frames,
+        l2_persist_total_bytes: p_stats.total_bytes,
+        l2_persist_total_len: p_stats.total_frames,
+        persist_effective_limit_bytes: p_stats.budget.effective_limit_bytes,
+        persist_max_allowed_gb: p_stats.budget.max_allowed_gb,
+        persist_free_bytes: p_stats.budget.free_bytes,
+        persist_active,
+        active_doc_persistent,
         cpu_cam_bytes: cpu_cam_bytes as u64,
         cpu_cam_len,
     }
@@ -627,8 +705,7 @@ fn view_mode_label(mode: TimelineViewMode) -> &'static str {
     }
 }
 
-fn cache_mode_label(mode: crate::panels::timeline_ui::PlaybackCacheMode, eff: Option<bool>) -> &'static str {
-    use crate::panels::timeline_ui::PlaybackCacheMode;
+fn cache_mode_label(mode: PlaybackCacheMode, eff: Option<bool>) -> &'static str {
     match (mode, eff) {
         (PlaybackCacheMode::Off, _) => "off",
         (PlaybackCacheMode::Manual, _) => "manual",
@@ -636,6 +713,28 @@ fn cache_mode_label(mode: crate::panels::timeline_ui::PlaybackCacheMode, eff: Op
         (PlaybackCacheMode::Auto, Some(false)) => "auto(off)",
         (PlaybackCacheMode::Auto, None) => "auto(-)",
         (PlaybackCacheMode::On, _) => "on",
+    }
+}
+
+fn cache_bar_label(vis: CacheBarVisibility) -> &'static str {
+    match vis {
+        CacheBarVisibility::Hidden => "off",
+        CacheBarVisibility::AudioStudioOnly => "audio",
+        CacheBarVisibility::TimelineAndAudioStudio => "both",
+    }
+}
+
+fn auto_range_label(r: PlaybackCacheAutoRange) -> &'static str {
+    match r {
+        PlaybackCacheAutoRange::NearPlayhead => "playhead",
+        PlaybackCacheAutoRange::WorkArea => "work_area",
+    }
+}
+
+fn format_paused_opt(paused: Option<(usize, usize)>) -> String {
+    match paused {
+        Some((done, total)) => format!("{done}/{total}"),
+        None => "none".to_string(),
     }
 }
 
@@ -751,96 +850,102 @@ fn observe_tab_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
     }
 }
 
-fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
-    let timeline_open = app.ui.timeline.open;
-    let view_mode = app.ui.timeline.view_mode;
-    let camera_view_active = app.ui.timeline.camera_view_active;
+fn capture_mode_snapshot(app: &PhotocraftApp) -> (u64, PolicyCacheKey, ModeSnapshot) {
+    let tl = &app.ui.timeline;
+    let camera_view_active = tl.camera_view_active;
     let preview_divisor = photocraft_engine::linked_seq_cache::preview_divisor();
-    let cache_mode = app.ui.timeline.cache_mode;
-    let disk_spill_raw = app.ui.timeline.cache_disk_spill;
-    let (active_doc_id, cur_policy_key) = {
-        let active_st = app.session.active();
-        let id = active_st.map_or(0, |st| st.doc.id.0);
-        let rev = active_st.map_or(0, |st| st.content_revision());
-        (id, (id, rev, camera_view_active, cache_mode, disk_spill_raw))
-    };
+    let cache_mode = tl.cache_mode;
+    let disk_spill_raw = tl.cache_disk_spill;
+    let active_st = app.session.active();
+    let active_doc_id: Option<photocraft_doc::DocId> = active_st.map(|st| st.doc.id);
+    let doc_id_raw = active_doc_id.map_or(0, |id| id.0);
+    let rev = active_st.map_or(0, |st| st.content_revision());
+    let cur_policy_key = (doc_id_raw, rev, camera_view_active, cache_mode, disk_spill_raw);
     let (auto_cache_eff, disk_spill_eff) =
         if !app.session_diag.last_state.initialized || app.session_diag.last_state.policy_cache_key != Some(cur_policy_key) {
-            let active_doc = app.session.active().map(|st| &st.doc);
+            let active_doc = active_st.map(|st| &st.doc);
             (
                 active_doc.map(|d| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, d)),
                 active_doc.map(|d| crate::canvas::playback_cache::doc_effective_disk_spill(app, d)),
             )
         } else {
-            (app.session_diag.last_state.auto_cache_eff, app.session_diag.last_state.disk_spill_eff)
+            (app.session_diag.last_state.mode.auto_cache_eff, app.session_diag.last_state.mode.disk_spill_eff)
         };
-    let playing = app.ui.timeline.playing;
-    let prerender_idle = app.playback_prerender.is_idle_running();
-    let prerender_work_area_total = app.playback_prerender.is_work_area_running().map(|(_, total)| total);
+    let active_doc_persistent = active_doc_id.is_some_and(|id| app.playback_cache.is_doc_persistent(id));
+    let prerender_paused = active_doc_id
+        .and_then(|id| app.playback_prerender.paused_progress(id, camera_view_active, preview_divisor));
+    let mode = ModeSnapshot {
+        timeline_open: tl.open,
+        view_mode: tl.view_mode,
+        camera_view_active,
+        preview_divisor,
+        cache_mode,
+        auto_cache_eff,
+        disk_spill_raw,
+        disk_spill_eff,
+        cache_bar: tl.cache_bar_visibility,
+        cache_auto_range: tl.cache_auto_range,
+        cache_ram_limit_mb: tl.cache_ram_limit_mb,
+        cache_keep_on_disk: tl.cache_keep_on_disk,
+        cache_disk_limit_gb: tl.cache_disk_limit_gb,
+        active_doc_persistent,
+        playing: tl.playing,
+        prerender_idle: app.playback_prerender.is_idle_running(),
+        prerender_work_area_total: app.playback_prerender.is_work_area_running().map(|(_, total)| total),
+        prerender_paused,
+    };
+    (doc_id_raw, cur_policy_key, mode)
+}
+
+fn format_mode_detail(m: &ModeSnapshot) -> String {
+    let div_label = match m.preview_divisor {
+        2 => "1/2",
+        4 => "1/4",
+        _ => "Full",
+    };
+    let wa_label = match (m.prerender_work_area_total, m.prerender_paused) {
+        (Some(total), _) => format!("active(total={total})"),
+        (None, Some((done, total))) => format!("paused({done}/{total})"),
+        (None, None) => "off".to_string(),
+    };
+    format!(
+        "tl_open={} view={} look_cam={} div={div_label} cache_mode={} disk_spill={} playing={} prerender_idle={} prerender_wa={wa_label} bar={} auto_range={} ram_mb={} keep_disk={} disk_gb={} doc_persist={}",
+        m.timeline_open,
+        view_mode_label(m.view_mode),
+        m.camera_view_active,
+        cache_mode_label(m.cache_mode, m.auto_cache_eff),
+        opt_policy_label(m.disk_spill_raw, m.disk_spill_eff),
+        m.playing,
+        m.prerender_idle,
+        cache_bar_label(m.cache_bar),
+        auto_range_label(m.cache_auto_range),
+        m.cache_ram_limit_mb,
+        m.cache_keep_on_disk,
+        m.cache_disk_limit_gb,
+        m.active_doc_persistent,
+    )
+}
+
+fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
+    let (active_doc_id, cur_policy_key, mode) = capture_mode_snapshot(app);
     let render_path_kind = app.render_path.current(active_doc_id).map(|r| r.kind());
 
-    let prev = &app.session_diag.last_state;
-    if !prev.initialized {
-        let diag = &mut app.session_diag;
-        diag.last_state.timeline_open = timeline_open;
-        diag.last_state.view_mode = view_mode;
-        diag.last_state.camera_view_active = camera_view_active;
-        diag.last_state.preview_divisor = preview_divisor;
-        diag.last_state.cache_mode = cache_mode;
-        diag.last_state.auto_cache_eff = auto_cache_eff;
-        diag.last_state.disk_spill_raw = disk_spill_raw;
-        diag.last_state.disk_spill_eff = disk_spill_eff;
-        diag.last_state.policy_cache_key = Some(cur_policy_key);
-        diag.last_state.playing = playing;
-        diag.last_state.prerender_idle = prerender_idle;
-        diag.last_state.prerender_work_area_total = prerender_work_area_total;
-        diag.last_state.render_path_kind = render_path_kind;
-        diag.last_state.initialized = true;
+    if !app.session_diag.last_state.initialized {
+        let st = &mut app.session_diag.last_state;
+        st.mode = mode;
+        st.policy_cache_key = Some(cur_policy_key);
+        st.render_path_kind = render_path_kind;
+        st.initialized = true;
         return;
     }
 
-    let mode_changed = prev.timeline_open != timeline_open
-        || prev.view_mode != view_mode
-        || prev.camera_view_active != camera_view_active
-        || prev.preview_divisor != preview_divisor
-        || prev.cache_mode != cache_mode
-        || prev.auto_cache_eff != auto_cache_eff
-        || prev.disk_spill_raw != disk_spill_raw
-        || prev.disk_spill_eff != disk_spill_eff
-        || prev.playing != playing
-        || prev.prerender_idle != prerender_idle
-        || prev.prerender_work_area_total != prerender_work_area_total;
-    let render_changed = prev.render_path_kind != render_path_kind;
+    let mode_changed = app.session_diag.last_state.mode != mode;
+    let render_changed = app.session_diag.last_state.render_path_kind != render_path_kind;
 
     if mode_changed {
-        let div_label = match preview_divisor {
-            2 => "1/2",
-            4 => "1/4",
-            _ => "Full",
-        };
-        let wa_label = match prerender_work_area_total {
-            Some(total) => format!("active(total={total})"),
-            None => "off".to_string(),
-        };
-        let detail = format!(
-            "tl_open={timeline_open} view={} look_cam={camera_view_active} div={div_label} cache_mode={} disk_spill={} playing={playing} prerender_idle={prerender_idle} prerender_wa={wa_label}",
-            view_mode_label(view_mode),
-            cache_mode_label(cache_mode, auto_cache_eff),
-            opt_policy_label(disk_spill_raw, disk_spill_eff),
-        );
+        let detail = format_mode_detail(&mode);
         app.session_diag.push_event(rel_ms, "MODE", detail);
-        let st = &mut app.session_diag.last_state;
-        st.timeline_open = timeline_open;
-        st.view_mode = view_mode;
-        st.camera_view_active = camera_view_active;
-        st.preview_divisor = preview_divisor;
-        st.cache_mode = cache_mode;
-        st.auto_cache_eff = auto_cache_eff;
-        st.disk_spill_raw = disk_spill_raw;
-        st.disk_spill_eff = disk_spill_eff;
-        st.playing = playing;
-        st.prerender_idle = prerender_idle;
-        st.prerender_work_area_total = prerender_work_area_total;
+        app.session_diag.last_state.mode = mode;
     }
     app.session_diag.last_state.policy_cache_key = Some(cur_policy_key);
 
@@ -929,7 +1034,8 @@ pub(crate) fn record_frame(app: &mut PhotocraftApp, stages: &crate::frame_stages
             source: hud_source_label(stages, cam_src),
             l0_len: cache.l0_len,
             l1_len: cache.l1_len,
-            l2_len: cache.l2_len,
+            l2_len: cache.active_l2_len(),
+            l2_persist_doc: cache.active_doc_persistent,
             hitch_count: app.session_diag.hitch_count,
         };
     }
@@ -1021,17 +1127,29 @@ pub(crate) fn mark_issue(app: &mut PhotocraftApp) {
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
     let auto_eff = active_doc.map(|st| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, &st.doc));
     let spill_eff = active_doc.map(|st| crate::canvas::playback_cache::doc_effective_disk_spill(app, &st.doc));
+    let tl = &app.ui.timeline;
+    let paused = active_doc
+        .map(|st| st.doc.id)
+        .and_then(|id| app.playback_prerender.paused_progress(id, tl.camera_view_active, div));
     let context = format!(
-        "tabs={} active_idx={active_idx:?} active=[{active_desc}] view={} look_cam={} div={div} cache_mode={} disk_spill={} playing={} L0={} L1={} L2={} CPU_CAM={} cache_mb={:.1}",
+        "tabs={} active_idx={active_idx:?} active=[{active_desc}] view={} look_cam={} div={div} cache_mode={} disk_spill={} bar={} auto_range={} ram_mb={} keep_disk={} disk_gb={} doc_persist={} paused={} playing={} L0={} L1={} L2={} L2_all={} CPU_CAM={} cache_mb={:.1}",
         app.session.documents().len(),
-        view_mode_label(app.ui.timeline.view_mode),
-        app.ui.timeline.camera_view_active,
-        cache_mode_label(app.ui.timeline.cache_mode, auto_eff),
-        opt_policy_label(app.ui.timeline.cache_disk_spill, spill_eff),
-        app.ui.timeline.playing,
+        view_mode_label(tl.view_mode),
+        tl.camera_view_active,
+        cache_mode_label(tl.cache_mode, auto_eff),
+        opt_policy_label(tl.cache_disk_spill, spill_eff),
+        cache_bar_label(tl.cache_bar_visibility),
+        auto_range_label(tl.cache_auto_range),
+        tl.cache_ram_limit_mb,
+        tl.cache_keep_on_disk,
+        tl.cache_disk_limit_gb,
+        cache.active_doc_persistent,
+        format_paused_opt(paused),
+        tl.playing,
         cache.l0_len,
         cache.l1_len,
-        cache.l2_len,
+        cache.active_l2_len(),
+        cache.l2_persist_total_len,
         cache.cpu_cam_len,
         cache.total_mb(),
     );
@@ -1109,9 +1227,11 @@ fn write_tabs_snapshot(app: &PhotocraftApp, out: &mut String) {
         let mark = if active_idx == Some(idx) { "*" } else { " " };
         let path_label = app.render_path.current(st.doc.id.0).map_or("gpu", |r| r.kind());
         let summary = doc_feature_summary(&st.doc);
+        let saved = st.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+        let persist = app.playback_cache.is_doc_persistent(st.doc.id);
         let _ = writeln!(
             out,
-            "[{mark}] tab={idx} doc={} name=\"{}\" mode={:?}/{:?} render={path_label} {summary}",
+            "[{mark}] tab={idx} doc={} name=\"{}\" mode={:?}/{:?} render={path_label} {summary} saved={saved} persist={persist}",
             st.doc.id.0, st.doc.name, st.doc.mode, st.doc.depth
         );
     }
@@ -1119,6 +1239,8 @@ fn write_tabs_snapshot(app: &PhotocraftApp, out: &mut String) {
 
 fn write_session_summary(app: &PhotocraftApp, out: &mut String) {
     use std::fmt::Write as _;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let diag = &app.session_diag;
     let cache = collect_cache_stats(app);
     out.push_str("\n=== SESSION SUMMARY ===\n");
@@ -1133,14 +1255,48 @@ fn write_session_summary(app: &PhotocraftApp, out: &mut String) {
         cache.total_mb(),
         cache.total_frames(),
         cache.l0_len,
-        cache.l0_bytes as f64 / (1024.0 * 1024.0),
+        cache.l0_bytes as f64 / MIB,
         cache.l1_len,
-        cache.l1_bytes as f64 / (1024.0 * 1024.0),
-        cache.l2_len,
-        cache.l2_bytes as f64 / (1024.0 * 1024.0),
+        cache.l1_bytes as f64 / MIB,
+        cache.active_l2_len(),
+        cache.active_l2_bytes() as f64 / MIB,
         cache.cpu_cam_len,
-        cache.cpu_cam_bytes as f64 / (1024.0 * 1024.0),
+        cache.cpu_cam_bytes as f64 / MIB,
     );
+    let tl = &app.ui.timeline;
+    let active_doc = app.session.active();
+    let div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let auto_eff = active_doc.map(|st| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, &st.doc));
+    let spill_eff = active_doc.map(|st| crate::canvas::playback_cache::doc_effective_disk_spill(app, &st.doc));
+    let paused = active_doc
+        .map(|st| st.doc.id)
+        .and_then(|id| app.playback_prerender.paused_progress(id, tl.camera_view_active, div));
+    let _ = writeln!(
+        out,
+        "cache_config: mode={} bar={} auto_range={} ram_limit_mb={} disk_spill={} keep_on_disk={} disk_limit_gb={} doc_persist={} paused={}",
+        cache_mode_label(tl.cache_mode, auto_eff),
+        cache_bar_label(tl.cache_bar_visibility),
+        auto_range_label(tl.cache_auto_range),
+        tl.cache_ram_limit_mb,
+        opt_policy_label(tl.cache_disk_spill, spill_eff),
+        tl.cache_keep_on_disk,
+        tl.cache_disk_limit_gb,
+        cache.active_doc_persistent,
+        format_paused_opt(paused),
+    );
+    if cache.persist_active {
+        let free_gb = cache.persist_free_bytes.map_or_else(|| "-".to_string(), |b| format!("{:.2}", b as f64 / GIB));
+        let _ = writeln!(
+            out,
+            "persistent_disk: active_proj=({} frames, {:.2} MB) all_projects=({} frames, {:.2} MB) effective_limit_gb={:.2} max_allowed_gb={} free_gb={free_gb}",
+            cache.l2_persist_proj_len,
+            cache.l2_persist_proj_bytes as f64 / MIB,
+            cache.l2_persist_total_len,
+            cache.l2_persist_total_bytes as f64 / MIB,
+            cache.persist_effective_limit_bytes as f64 / GIB,
+            cache.persist_max_allowed_gb,
+        );
+    }
 }
 
 /// Formats the complete ASCII-safe plain-text session diagnostics report.
@@ -1378,9 +1534,10 @@ fn draw_live_hud(app: &mut PhotocraftApp, ctx: &egui::Context) {
                         ui.label(egui::RichText::new(badge).small().strong().color(color));
                         ui.label(egui::RichText::new(format!("{:.1} fps | {:.1} ms", hud.fps, hud.frame_ms)).small().color(t.text));
                     });
+                    let l2_tag = if hud.l2_persist_doc { "L2p" } else { "L2" };
                     ui.label(
                         egui::RichText::new(format!(
-                            "src: {} | L0:{} L1:{} L2:{} | hitches: {}",
+                            "src: {} | L0:{} L1:{} {l2_tag}:{} | hitches: {}",
                             hud.source, hud.l0_len, hud.l1_len, hud.l2_len, hud.hitch_count
                         ))
                         .small()
@@ -1686,5 +1843,151 @@ mod tests {
         assert!((resumed - frozen).abs() < 250.0, "expected resumed ~{frozen}ms, got {resumed}");
         let advanced = app.session_diag.elapsed_ms(resumed_now + 2_000.0);
         assert!((advanced - (resumed + 2_000.0)).abs() < 1.0, "expected advancing elapsed, got {advanced}");
+    }
+
+    #[test]
+    fn cache_op_and_warning_hooks_are_noop_when_recording_is_off() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        assert!(!app.session_diag.recording);
+        let mut called = false;
+        record_cache_op(&mut app, "clear", || {
+            called = true;
+            panic!("record_cache_op closure must not run when recording is off");
+        });
+        record_cache_warning(&mut app, "disk write failed");
+        assert!(!called);
+        assert!(app.session_diag.events.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn diagnostics_tracks_cache_controls_pause_resume_and_isolates_closed_project_l2() {
+        let make_fx_doc = |name: &str| {
+            let mut doc = photocraft_doc::Document::new(
+                name,
+                photocraft_geom::Size::new(32, 32),
+                photocraft_color::ColorMode::Rgb,
+                photocraft_color::SampleType::U8,
+            );
+            doc.timeline = Some(photocraft_doc::Timeline {
+                fps: 24.0,
+                duration: 6,
+                current: 0,
+                work_start: 0,
+                work_end: 6,
+                ..Default::default()
+            });
+            let mut layer = photocraft_doc::Layer::raster("Fx", photocraft_color::PixelFormat::RGBA8);
+            layer.anim_fx = Some(Box::new(photocraft_doc::LayerAnimFx {
+                enabled: true,
+                wave: photocraft_doc::AnimFxWave { enabled: true, ..Default::default() },
+                ..Default::default()
+            }));
+            doc.layers.push(layer);
+            doc
+        };
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = crate::Services {
+            default_playback_cache_dir: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+        app.session_diag.options.show_hud = true;
+        start_recording(&mut app, false);
+        record_frame(&mut app, &sample_stage(100.0, 8.0, 0.0));
+
+        let proj_a = make_fx_doc("proj_a");
+        let proj_a_id = proj_a.id;
+        let path_a = root.path().join("proj_a.pcraft").to_string_lossy().into_owned();
+        app.session.open_document(proj_a, Some(path_a));
+        app.ui.timeline.cache_keep_on_disk = true;
+        crate::canvas::playback_cache::sync_persistent_cache(&mut app);
+        app.playback_cache.insert_with_spill((proj_a_id, 5005, 1, 4, 4), [9u8; 4].repeat(16), true, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.playback_cache.persistent_pending_write_len() > 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.playback_cache.persistent_disk_stats(Some(proj_a_id)).active_project_frames, 1);
+
+        drop(app.session.close(0));
+        let proj_b = make_fx_doc("proj_b");
+        let proj_b_id = proj_b.id;
+        let path_b = root.path().join("proj_b.pcraft").to_string_lossy().into_owned();
+        app.session.open_document(proj_b, Some(path_b));
+        app.playback_cache.retain_docs(|id| id == proj_b_id);
+        crate::canvas::playback_cache::sync_persistent_cache(&mut app);
+
+        app.ui.timeline.cache_bar_visibility = CacheBarVisibility::AudioStudioOnly;
+        app.ui.timeline.cache_auto_range = PlaybackCacheAutoRange::WorkArea;
+        app.ui.timeline.cache_ram_limit_mb = 2048;
+        app.ui.timeline.cache_disk_limit_gb = 16;
+        record_frame(&mut app, &sample_stage(200.0, 8.0, 0.0));
+
+        let stats = collect_cache_stats(&app);
+        assert_eq!(stats.active_l2_len(), 0);
+        assert_eq!(stats.l2_persist_total_len, 1);
+        assert_eq!(app.session_diag.last_hud.l2_len, 0);
+        assert!(app.session_diag.last_hud.l2_persist_doc);
+
+        let ctx = egui::Context::default();
+        let mut prerender = std::mem::take(&mut app.playback_prerender);
+        prerender.start_work_area(&mut app, &ctx);
+        prerender.pause();
+        app.playback_prerender = prerender;
+
+        record_frame(&mut app, &sample_stage(300.0, 8.0, 0.0));
+        record_cache_op(&mut app, "prerender_pause", || "done=0 total=6".to_string());
+        record_cache_warning(&mut app, "low disk space\nwarning");
+        mark_issue(&mut app);
+
+        let report = format_report(&app);
+        let tabs_sec = report
+            .split("=== OPEN TABS SNAPSHOT ===")
+            .nth(1)
+            .and_then(|s| s.split("=== SESSION SUMMARY ===").next())
+            .unwrap_or_default();
+        let summary_sec = report
+            .split("=== SESSION SUMMARY ===")
+            .nth(1)
+            .and_then(|s| s.split("=== USER ISSUE MARKS ===").next())
+            .unwrap_or_default();
+        let marks_sec = report
+            .split("=== USER ISSUE MARKS ===")
+            .nth(1)
+            .and_then(|s| s.split("=== TIMELINE OF EVENTS ===").next())
+            .unwrap_or_default();
+        let events_sec = report
+            .split("=== TIMELINE OF EVENTS ===")
+            .nth(1)
+            .and_then(|s| s.split("=== PLAYBACK 1s SUMMARIES ===").next())
+            .unwrap_or_default();
+
+        assert!(tabs_sec.contains("saved=true persist=true"), "{tabs_sec}");
+        assert!(summary_sec.contains("L2_disk=(0 frames"), "{summary_sec}");
+        assert!(summary_sec.contains("cache_config:"), "{summary_sec}");
+        assert!(summary_sec.contains("persistent_disk: active_proj=(0 frames"), "{summary_sec}");
+        let mode_lines: String = events_sec
+            .lines()
+            .filter(|l| l.contains("[MODE]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "bar=audio",
+            "auto_range=work_area",
+            "ram_mb=2048",
+            "keep_disk=true",
+            "disk_gb=16",
+            "doc_persist=true",
+            "prerender_wa=paused(",
+        ] {
+            assert!(mode_lines.contains(needle), "missing {needle} in MODE events:\n{mode_lines}");
+        }
+        assert!(events_sec.contains("[CACHE_OP]"), "{events_sec}");
+        assert!(events_sec.contains("[CACHE_WARN]"), "{events_sec}");
+        assert!(marks_sec.contains("L2=0"), "{marks_sec}");
+        assert!(marks_sec.contains("L2_all=1"), "{marks_sec}");
+
+        app.playback_prerender.cancel();
     }
 }

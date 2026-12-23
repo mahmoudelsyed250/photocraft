@@ -7376,6 +7376,9 @@ fn start_pick_cache_folder(app: &mut PhotocraftApp) {
         FileDialogAnswer::FolderTo(path) => {
             #[cfg(not(target_arch = "wasm32"))]
             if let Err(e) = crate::canvas::playback_cache_disk::verify_writable_dir(std::path::Path::new(&path)) {
+                crate::session_diagnostics::record_cache_op(app, "pick_folder_err", || {
+                    format!("err={}", e.replace(['\r', '\n'], " "))
+                });
                 app.ui.status = format!("Playback Cache: {e}");
                 app.ui.status_error = true;
                 return Err(e);
@@ -7383,6 +7386,7 @@ fn start_pick_cache_folder(app: &mut PhotocraftApp) {
             app.ui.timeline.cache_custom_dir = Some(path.clone());
             crate::canvas::playback_cache::sync_persistent_cache(app);
             crate::canvas::playback_cache::persist_cache_options(app);
+            crate::session_diagnostics::record_cache_op(app, "pick_folder", String::new);
             app.ui.status = format!("Playback Cache: folder set to {path}");
             app.ui.status_error = false;
             Ok(json!({ "cacheFolder": path }))
@@ -7415,6 +7419,11 @@ fn start_import_cache_folder(app: &mut PhotocraftApp) {
                     app.ui.timeline.cache_imported_folders.insert(norm, picked.clone());
                     crate::canvas::playback_cache::sync_persistent_cache(app);
                     crate::canvas::playback_cache::persist_cache_options(app);
+                    let entries = info.entry_count;
+                    let mismatch = info.name_mismatch;
+                    crate::session_diagnostics::record_cache_op(app, "import_folder", || {
+                        format!("entries={entries} mismatch={mismatch}")
+                    });
                     app.ui.status = if info.name_mismatch {
                         format!(
                             "Playback Cache: linked {} frames from '{}' (name differs from document)",
@@ -7427,6 +7436,9 @@ fn start_import_cache_folder(app: &mut PhotocraftApp) {
                     Ok(json!({ "importedCache": picked, "entries": info.entry_count }))
                 }
                 Err(err) => {
+                    crate::session_diagnostics::record_cache_op(app, "import_folder_err", || {
+                        format!("err={}", err.replace(['\r', '\n'], " "))
+                    });
                     app.ui.status = format!("Playback Cache import failed: {err}");
                     app.ui.status_error = true;
                     Err(err)
@@ -7458,6 +7470,9 @@ fn apply_cache_disk_limit(app: &mut PhotocraftApp, req_gb: u32) {
     app.ui.timeline.cache_disk_limit_gb = final_gb;
     app.ui.timeline.cache_disk_input_buf = final_gb.to_string();
     if final_gb < clamped_req {
+        crate::session_diagnostics::record_cache_op(app, "disk_limit_clamped", || {
+            format!("req_gb={clamped_req} final_gb={final_gb}")
+        });
         app.ui.status = format!("Playback Cache: disk limit clamped to {final_gb} GB to preserve safe free space");
         app.ui.status_error = false;
     }
@@ -7506,6 +7521,7 @@ fn apply_cache_disk_actions(app: &mut PhotocraftApp, ctx: &egui::Context, c: &Ti
             | app.ui.timeline.cache_imported_folders.remove(&doc_path).is_some();
         if removed {
             crate::canvas::playback_cache::sync_persistent_cache(app);
+            crate::session_diagnostics::record_cache_op(app, "unlink_import", String::new);
             options_changed = true;
             app.ui.status = "Playback Cache: unlinked imported cache folder (files kept on disk)".into();
             app.ui.status_error = false;
@@ -7519,6 +7535,9 @@ fn apply_cache_disk_actions(app: &mut PhotocraftApp, ctx: &egui::Context, c: &Ti
             gpu.clear_playback_caches();
         }
         crate::canvas::camera_overlay::clear_camera_frame_cache();
+        crate::session_diagnostics::record_cache_op(app, "purge_all", || {
+            format!("kept_external={kept_external}")
+        });
         app.ui.status = if kept_external {
             "Playback Cache: purged managed project caches (external imported folders kept)".into()
         } else {
@@ -7529,30 +7548,74 @@ fn apply_cache_disk_actions(app: &mut PhotocraftApp, ctx: &egui::Context, c: &Ti
     options_changed
 }
 
+fn apply_prerender_trigger(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) {
+    if let Some(scope) = c.start_prerender.as_ref() {
+        let mut prerender = std::mem::take(&mut app.playback_prerender);
+        let scope_label = match scope {
+            crate::canvas::playback_cache::PreRenderScope::FromPlayheadFitRam => {
+                prerender.start_from_playhead_fit_ram(app, ctx);
+                "playhead"
+            }
+            crate::canvas::playback_cache::PreRenderScope::SelectedFrames(frames) => {
+                prerender.start_selected_frames(app, ctx, frames.clone());
+                "selected"
+            }
+            crate::canvas::playback_cache::PreRenderScope::WorkArea => {
+                prerender.start_work_area(app, ctx);
+                "work_area"
+            }
+        };
+        let total = prerender.is_work_area_running().map_or(0, |(_, t)| t);
+        app.playback_prerender = prerender;
+        crate::session_diagnostics::record_cache_op(app, "prerender_start", || {
+            format!("scope={scope_label} total={total}")
+        });
+    } else if c.resume_prerender {
+        let mut prerender = std::mem::take(&mut app.playback_prerender);
+        prerender.resume(app, ctx);
+        let progress = prerender.is_work_area_running();
+        app.playback_prerender = prerender;
+        crate::session_diagnostics::record_cache_op(app, "prerender_resume", || match progress {
+            Some((done, total)) => format!("done={done} total={total}"),
+            None => "noop".to_string(),
+        });
+    }
+}
+
 fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) {
     let mut options_changed = false;
     if c.clear_playback_cache {
-        if app.ui.timeline.cache_keep_on_disk
+        let scope = if app.ui.timeline.cache_keep_on_disk
             && let Some(active_id) = app.session.active().map(|st| st.doc.id)
         {
             app.playback_cache.clear_doc(active_id);
+            "active_doc"
         } else {
             app.playback_cache.clear();
-        }
+            "all_session"
+        };
         app.playback_prerender.cancel();
         if let Some(gpu) = app.gpu.as_ref() {
             gpu.clear_playback_caches();
         }
         crate::canvas::camera_overlay::clear_camera_frame_cache();
+        crate::session_diagnostics::record_cache_op(app, "clear", || format!("scope={scope}"));
     }
     if c.cancel_prerender {
         app.playback_prerender.cancel();
+        crate::session_diagnostics::record_cache_op(app, "prerender_cancel", String::new);
     }
     if c.pause_prerender {
+        let progress = app.playback_prerender.is_work_area_running();
         app.playback_prerender.pause();
+        crate::session_diagnostics::record_cache_op(app, "prerender_pause", || match progress {
+            Some((done, total)) => format!("done={done} total={total}"),
+            None => String::new(),
+        });
     }
     if c.discard_paused_prerender {
         app.playback_prerender.discard_paused();
+        crate::session_diagnostics::record_cache_op(app, "prerender_discard_paused", String::new);
     }
     if let Some(mode) = c.set_cache_mode {
         app.ui.timeline.cache_mode = mode;
@@ -7608,30 +7671,13 @@ fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c:
         if !auto_on {
             app.playback_prerender.cancel_idle();
         }
+        crate::session_diagnostics::record_cache_op(app, "reset_options", String::new);
         options_changed = true;
     }
     if options_changed {
         crate::canvas::playback_cache::persist_cache_options(app);
     }
-    if let Some(scope) = c.start_prerender.as_ref() {
-        let mut prerender = std::mem::take(&mut app.playback_prerender);
-        match scope {
-            crate::canvas::playback_cache::PreRenderScope::FromPlayheadFitRam => {
-                prerender.start_from_playhead_fit_ram(app, ctx);
-            }
-            crate::canvas::playback_cache::PreRenderScope::SelectedFrames(frames) => {
-                prerender.start_selected_frames(app, ctx, frames.clone());
-            }
-            crate::canvas::playback_cache::PreRenderScope::WorkArea => {
-                prerender.start_work_area(app, ctx);
-            }
-        }
-        app.playback_prerender = prerender;
-    } else if c.resume_prerender {
-        let mut prerender = std::mem::take(&mut app.playback_prerender);
-        prerender.resume(app, ctx);
-        app.playback_prerender = prerender;
-    }
+    apply_prerender_trigger(app, ctx, c);
 }
 
 fn apply_audio_ui_toggles(app: &mut PhotocraftApp, c: &TimelineFrameCollect) {
