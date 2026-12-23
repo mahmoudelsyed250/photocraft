@@ -318,6 +318,7 @@ struct PendingGpuCapture {
     buf: wgpu::Buffer,
     ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    allow_disk_spill: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -609,7 +610,7 @@ impl GpuCanvas {
         self.rs.queue.submit([encoder.finish()]);
         #[cfg(not(target_arch = "wasm32"))]
         if capture_for_ram {
-            self.enqueue_capture_from_tex(&cache_tex, key);
+            self.enqueue_capture_from_tex(&cache_tex, key, true);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = capture_for_ram;
@@ -618,7 +619,7 @@ impl GpuCanvas {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn enqueue_capture_from_tex(&self, tex: &wgpu::Texture, key: CanvasFrameCacheKey) {
+    fn enqueue_capture_from_tex(&self, tex: &wgpu::Texture, key: CanvasFrameCacheKey, allow_disk_spill: bool) {
         let size = key.3;
         let pb_key = (photocraft_doc::DocId(key.0), key.1, key.2, size[0], size[1]);
         let row_bytes = (u64::from(size[0]) * 4).next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
@@ -665,12 +666,12 @@ impl GpuCanvas {
             ready_c.store(true, Ordering::Release);
         });
         let mut q = self.pending_captures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.in_flight.push(PendingGpuCapture { pb_key, size, row_bytes, buf, ready, ok });
+        q.in_flight.push(PendingGpuCapture { pb_key, size, row_bytes, buf, ready, ok, allow_disk_spill });
     }
 
     /// Polls any completed non-blocking GPU readbacks without stalling the UI thread.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool)> {
+    pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool, bool)> {
         if !self.health.is_ok() {
             return Vec::new();
         }
@@ -716,7 +717,7 @@ impl GpuCanvas {
                     }
                     if valid {
                         let opaque = out.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-                        extracted = Some((cap.pb_key, out, opaque));
+                        extracted = Some((cap.pb_key, out, opaque, cap.allow_disk_spill));
                     }
                 }
                 cap.buf.unmap();
@@ -734,7 +735,7 @@ impl GpuCanvas {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool)> {
+    pub fn poll_canvas_captures(&self) -> Vec<(super::playback_cache::PlaybackCacheKey, Vec<u8>, bool, bool)> {
         Vec::new()
     }
 
@@ -764,6 +765,7 @@ impl GpuCanvas {
         encode_srgb: bool,
         is_interactive_draft: bool,
         cache_key: CanvasFrameCacheKey,
+        allow_disk_spill: bool,
     ) -> Result<bool, photocraft_gpu::Unsupported> {
         let size = cache_key.3;
         if size != [doc.size.width, doc.size.height]
@@ -821,7 +823,7 @@ impl GpuCanvas {
         };
         result?;
         #[cfg(not(target_arch = "wasm32"))]
-        self.enqueue_capture_from_tex(&target_tex, cache_key);
+        self.enqueue_capture_from_tex(&target_tex, cache_key, allow_disk_spill);
         let mut fc = self.canvas_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         fc.commit_insert(cache_key, target_tex, size, frame_bytes);
         Ok(true)
@@ -1107,7 +1109,7 @@ impl GpuCanvas {
         self.rs.queue.submit([encoder.finish()]);
         #[cfg(not(target_arch = "wasm32"))]
         if capture_for_ram {
-            self.enqueue_capture_from_tex(&cache_tex, (doc_id, scene_fp, camera_playback_disp_key(value_check), target_size));
+            self.enqueue_capture_from_tex(&cache_tex, (doc_id, scene_fp, camera_playback_disp_key(value_check), target_size), true);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = capture_for_ram;
@@ -1167,6 +1169,7 @@ impl GpuCanvas {
         doc_id: u64,
         scene_fp: u64,
         req: &photocraft_gpu::CameraGpuRequest<'_>,
+        allow_disk_spill: bool,
     ) -> Result<bool, photocraft_gpu::Unsupported> {
         let target_size = [req.out_w, req.out_h];
         if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some()
@@ -1218,7 +1221,7 @@ impl GpuCanvas {
         }
         result?;
         #[cfg(not(target_arch = "wasm32"))]
-        self.enqueue_capture_from_tex(&cache_tex, (doc_id, scene_fp, camera_playback_disp_key(req.value_check), target_size));
+        self.enqueue_capture_from_tex(&cache_tex, (doc_id, scene_fp, camera_playback_disp_key(req.value_check), target_size), allow_disk_spill);
         let mut fc = self.camera_frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         fc.commit_insert(cache_key, cache_tex, target_size, frame_bytes);
         Ok(true)

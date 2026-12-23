@@ -66,6 +66,41 @@ fn default_stretch_factor() -> f32 {
     1.5
 }
 
+pub const MIN_CACHE_RAM_LIMIT_MB: u32 = 512;
+pub const MAX_CACHE_RAM_LIMIT_MB: u32 = 4096;
+pub const DEFAULT_CACHE_RAM_LIMIT_MB: u32 = 1024;
+
+fn default_cache_ram_limit_mb() -> u32 {
+    DEFAULT_CACHE_RAM_LIMIT_MB
+}
+
+/// User-selectable playback caching mode controlling idle auto-caching and manual cache access.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackCacheMode {
+    Off,
+    Manual,
+    #[default]
+    Auto,
+    On,
+}
+
+/// Controls where the green/teal ruler playback cache bar is painted.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheBarVisibility {
+    #[default]
+    Hidden,
+    AudioStudioOnly,
+    TimelineAndAudioStudio,
+}
+
+/// Frame range targeted by idle auto-caching when enabled.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackCacheAutoRange {
+    #[default]
+    NearPlayhead,
+    WorkArea,
+}
+
 fn default_pip_width() -> f32 {
     240.0
 }
@@ -1075,9 +1110,18 @@ pub struct TimelineUi {
     /// Confirmation modal visibility before deleting the document timeline.
     #[serde(default, skip)]
     pub delete_confirm_open: bool,
-    /// Optional user override for idle background playback caching (`None` = auto per scene type).
+    /// Playback caching policy (`Off`, `Manual`, `Auto` default, `On`).
     #[serde(default)]
-    pub auto_cache_idle: Option<bool>,
+    pub cache_mode: PlaybackCacheMode,
+    /// Visibility of the green/teal ruler playback cache bar (`Hidden` default).
+    #[serde(default)]
+    pub cache_bar_visibility: CacheBarVisibility,
+    /// Frame range used by idle auto-caching (`NearPlayhead` default or `WorkArea`).
+    #[serde(default)]
+    pub cache_auto_range: PlaybackCacheAutoRange,
+    /// Maximum L1 RAM budget in MiB for `PlaybackCache` (`512..=4096`, default `1024`).
+    #[serde(default = "default_cache_ram_limit_mb")]
+    pub cache_ram_limit_mb: u32,
     /// Optional user override for L2 temp disk spill (`None` = auto per scene type).
     #[serde(default)]
     pub cache_disk_spill: Option<bool>,
@@ -1249,7 +1293,10 @@ impl Default for TimelineUi {
             playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState::default(),
             playblast_fallback: None,
             delete_confirm_open: false,
-            auto_cache_idle: None,
+            cache_mode: PlaybackCacheMode::Auto,
+            cache_bar_visibility: CacheBarVisibility::Hidden,
+            cache_auto_range: PlaybackCacheAutoRange::NearPlayhead,
+            cache_ram_limit_mb: DEFAULT_CACHE_RAM_LIMIT_MB,
             cache_disk_spill: None,
             last_pixels_per_point: 1.0,
         }
@@ -1257,6 +1304,12 @@ impl Default for TimelineUi {
 }
 
 impl TimelineUi {
+    /// Clamped L1 RAM budget in bytes (`512 MiB..=4096 MiB`).
+    pub fn cache_ram_limit_bytes(&self) -> usize {
+        let mb = self.cache_ram_limit_mb.clamp(MIN_CACHE_RAM_LIMIT_MB, MAX_CACHE_RAM_LIMIT_MB);
+        (mb as usize).saturating_mul(1024 * 1024)
+    }
+
     /// Broadcasts a normalized zoom pitch (`MIN_TIMELINE_PITCH..=MAX_TIMELINE_PITCH`) and horizontal
     /// scroll offset across Timeline, Audio Studio, and Camera & Graph.
     pub(crate) fn broadcast_zoom_scroll(&mut self, pitch: f32, scroll_x: f32) {
@@ -4424,17 +4477,23 @@ fn unified_frame_strip(
         let work_end = tl.work_end.clamp(work_start + 1, len);
         let work_cropped = tl.work_start > 0 || tl.work_end < tl.duration;
         let row_sel = selection.active_layer_frames(Some(layer_id));
-        let cache_runs = app.session.active().map_or_else(Vec::new, |st| {
-            crate::canvas::playback_cache::collect_ruler_cache_runs(
-                app,
-                &st.doc,
-                st.content_revision(),
-                first_vis,
-                last_vis,
-                p,
-                ui.ctx().pixels_per_point().max(1.0),
-            )
-        });
+        let show_cache_bar = crate::canvas::playback_cache::playback_cache_enabled(app)
+            && app.ui.timeline.cache_bar_visibility == CacheBarVisibility::TimelineAndAudioStudio;
+        let cache_runs = if show_cache_bar {
+            app.session.active().map_or_else(Vec::new, |st| {
+                crate::canvas::playback_cache::collect_ruler_cache_runs(
+                    app,
+                    &st.doc,
+                    st.content_revision(),
+                    first_vis,
+                    last_vis,
+                    p,
+                    ui.ctx().pixels_per_point().max(1.0),
+                )
+            })
+        } else {
+            Vec::new()
+        };
 
         paint_strip_visuals(
             ui.painter(),
@@ -4976,8 +5035,14 @@ struct TimelineFrameCollect {
     open_playblast_selected: Option<(usize, usize)>,
     clear_playback_cache: bool,
     cancel_prerender: bool,
+    pause_prerender: bool,
+    resume_prerender: bool,
+    discard_paused_prerender: bool,
     start_prerender: Option<crate::canvas::playback_cache::PreRenderScope>,
-    set_auto_cache_idle: Option<bool>,
+    set_cache_mode: Option<PlaybackCacheMode>,
+    set_cache_bar_visibility: Option<CacheBarVisibility>,
+    set_cache_auto_range: Option<PlaybackCacheAutoRange>,
+    set_cache_ram_limit_mb: Option<u32>,
     set_cache_disk_spill: Option<bool>,
     reset_cache_policy_auto: bool,
     open_delete_confirm: bool,
@@ -5885,124 +5950,366 @@ fn selected_cache_frames(selection: &TimelineSelection, doc_len: usize) -> Vec<u
     }
 }
 
-fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
-    use crate::canvas::playback_cache::{
-        PreRenderScope, cache_target_summary, doc_effective_auto_cache_idle, doc_effective_disk_spill,
+fn cache_segmented_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    label: &str,
+    a11y_label: &str,
+    selected: bool,
+    neutral_fill: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (fill, fg, stroke) = if selected && neutral_fill {
+        (t.card_border, t.text, egui::Stroke::new(1.0, t.field_border))
+    } else if selected {
+        (t.primary_bg, t.primary_text, egui::Stroke::NONE)
+    } else {
+        (t.field, t.text_dim, egui::Stroke::NONE)
     };
+    let btn = egui::Button::new(RichText::new(label).small().color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(t.radius_sm as u8))
+        .min_size(vec2(0.0, 20.0));
+    let resp = ui.add_enabled(enabled, btn);
+    let accessible = a11y_label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.clone()));
+    resp
+}
 
-    ui.set_min_width(265.0);
-    let ppp = ui.ctx().pixels_per_point().max(1.0);
-    let summary = cache_target_summary(s.app, doc, ppp);
+fn cache_auto_subtitle(app: &PhotocraftApp, doc: &Document) -> &'static str {
+    use crate::canvas::playback_cache::{doc_is_heavy_scene, doc_is_pure_linked_sequence};
+    if doc_is_heavy_scene(app, doc) {
+        tl!("Auto: Active (FX/Cam)")
+    } else if doc_is_pure_linked_sequence(app, doc) {
+        tl!("Auto: Standby (linked seq)")
+    } else {
+        tl!("Auto: Standby (light scene)")
+    }
+}
+
+fn cache_status_badge(app: &PhotocraftApp, t: &Tokens, doc: &Document) -> (String, egui::Color32) {
+    if app.ui.timeline.cache_mode == PlaybackCacheMode::Off {
+        (tl!("Off").to_string(), t.text_dim)
+    } else if let Some((done, total)) = app.playback_prerender.is_work_area_running() {
+        (format!("Caching {done}/{total}"), t.accent_text)
+    } else if app
+        .playback_prerender
+        .paused_progress(doc.id, app.ui.timeline.camera_view_active, photocraft_engine::linked_seq_cache::preview_divisor())
+        .is_some()
+    {
+        (tl!("Paused").to_string(), t.warning)
+    } else if app.playback_prerender.is_idle_running() {
+        (tl!("Active").to_string(), t.accent_text)
+    } else if crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, doc) {
+        (tl!("Active").to_string(), t.text)
+    } else {
+        (tl!("Standby").to_string(), t.text_dim)
+    }
+}
+
+fn render_cache_popover_header(
+    ui: &mut egui::Ui,
+    s: &HeaderRowState<'_>,
+    doc: &Document,
+    summary: Option<crate::canvas::playback_cache::CacheTargetSummary>,
+) {
     let quality = match photocraft_engine::linked_seq_cache::preview_divisor() {
         2 => "1/2",
         4 => "1/4",
         _ => "Full",
     };
-    let stats = playback_cache_stats_summary(s.app);
-    let mode_label = if summary.is_some_and(|sum| sum.is_camera_mode) {
-        tl!("Look Through Camera")
-    } else {
-        tl!("Canvas")
-    };
-    ui.label(RichText::new(format!("{mode_label} ({quality})")).color(s.t.text));
-    ui.label(RichText::new(stats.format_compact()).small().color(s.t.text_dim));
-    if let Some(sum) = summary {
-        let cap_text = if sum.disk_spill_active {
-            format!("Capacity: ~{} RAM + L2 disk (max {} frames)", sum.ram_frame_cap, sum.max_safe_frames)
-        } else {
-            format!("RAM capacity: ~{} frames (enable L2 Disk Spill for more)", sum.ram_frame_cap)
-        };
-        ui.label(RichText::new(cap_text).small().color(s.t.text_dim));
-        ui.separator();
+    let target = if summary.is_some_and(|sum| sum.is_camera_mode) { "Cam" } else { "Canvas" };
+    let (badge, badge_color) = cache_status_badge(s.app, s.t, doc);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{target} | {quality}")).color(s.t.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(badge).small().color(badge_color).monospace());
+        });
+    });
+}
 
-        let fit_label = format!("{} (~{} frames)", tl!("Cache From Playhead (Fit RAM)"), sum.ram_frame_cap);
-        if ui.button(fit_label).clicked() {
+fn render_cache_mode_row(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
+    let cur = s.app.ui.timeline.cache_mode;
+    let choices = [
+        (PlaybackCacheMode::Off, tl!("Off"), "Cache Mode: Off", true),
+        (PlaybackCacheMode::Manual, tl!("Manual"), "Cache Mode: Manual", false),
+        (PlaybackCacheMode::Auto, tl!("Auto"), "Cache Mode: Auto", false),
+        (PlaybackCacheMode::On, tl!("On"), "Cache Mode: On", false),
+    ];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (mode, label, a11y, neutral) in choices {
+            let selected = cur == mode;
+            if cache_segmented_button(ui, s.t, label, a11y, selected, neutral, true).clicked() && !selected {
+                s.collected.set_cache_mode = Some(mode);
+            }
+        }
+    });
+    if cur == PlaybackCacheMode::Auto {
+        ui.label(RichText::new(cache_auto_subtitle(s.app, doc)).small().color(s.t.text_dim));
+    }
+}
+
+fn render_cache_job_strip(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
+    if let Some((done, total)) = s.app.playback_prerender.is_work_area_running() {
+        let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        ui.add(egui::ProgressBar::new(frac).desired_height(5.0));
+        ui.horizontal(|ui| {
+            let pause_btn = egui::Button::image_and_text(
+                crate::icons::image("pause", 12.0, s.t.text),
+                RichText::new(tl!("Pause")).small().color(s.t.text),
+            );
+            if ui.add(pause_btn).clicked() {
+                s.collected.pause_prerender = true;
+            }
+            let cancel_btn = egui::Button::image_and_text(
+                crate::icons::image("x", 12.0, s.t.text_dim),
+                RichText::new(tl!("Cancel")).small().color(s.t.text_dim),
+            );
+            if ui.add(cancel_btn).clicked() {
+                s.collected.cancel_prerender = true;
+            }
+        });
+    } else if let Some((done, total)) = s.app.playback_prerender.paused_progress(
+        doc.id,
+        s.app.ui.timeline.camera_view_active,
+        photocraft_engine::linked_seq_cache::preview_divisor(),
+    ) {
+        let rem = total.saturating_sub(done);
+        let can_resume = s.app.ui.timeline.cache_mode != PlaybackCacheMode::Off;
+        let fg = if can_resume { s.t.text } else { s.t.text_dim };
+        ui.horizontal(|ui| {
+            let resume_btn = egui::Button::image_and_text(
+                crate::icons::image("play", 12.0, fg),
+                RichText::new(format!("Resume ({rem} left)")).small().color(fg),
+            );
+            if ui.add_enabled(can_resume, resume_btn).clicked() {
+                s.collected.resume_prerender = true;
+                ui.close();
+            }
+            if crate::icons::button(ui, "x", 20.0, false, tl!("Discard paused cache job")).clicked() {
+                s.collected.discard_paused_prerender = true;
+            }
+        });
+    }
+}
+
+fn render_cache_manual_scopes(
+    ui: &mut egui::Ui,
+    s: &mut HeaderRowState<'_>,
+    summary: Option<crate::canvas::playback_cache::CacheTargetSummary>,
+) {
+    use crate::canvas::playback_cache::PreRenderScope;
+
+    let enabled = s.app.ui.timeline.cache_mode != PlaybackCacheMode::Off && summary.is_some();
+    let len = s.tl.duration.max(1);
+    let has_sel = s.selection.frame_bounds().is_some();
+    let sel_frames = if has_sel { selected_cache_frames(s.selection, len) } else { Vec::new() };
+    let ws = s.tl.work_start.min(len - 1);
+    let we = s.tl.work_end.clamp(ws + 1, len);
+    let work_len = we - ws;
+    let fit_tip = summary.map_or_else(
+        || tl!("Cache frames starting at playhead").to_string(),
+        |sum| format!("Cache up to ~{} frames from playhead (fit RAM)", sum.ram_frame_cap),
+    );
+    let sel_tip = match summary {
+        Some(sum) if sel_frames.len() > sum.max_safe_frames => {
+            format!("{} selected (capped to {})", sel_frames.len(), sum.max_safe_frames)
+        }
+        _ if has_sel => format!("Cache {} selected frames", sel_frames.len()),
+        _ => tl!("Select timeline frames first").to_string(),
+    };
+    let wa_tip = match summary {
+        Some(sum) if work_len > sum.max_safe_frames => {
+            format!("{work_len} frames (capped to {})", sum.max_safe_frames)
+        }
+        _ => format!("Cache Work Area ({work_len} frames)"),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if ui
+            .add_enabled(enabled, egui::Button::new(RichText::new(tl!("From Playhead")).small()))
+            .on_hover_text(fit_tip)
+            .clicked()
+        {
             s.collected.start_prerender = Some(PreRenderScope::FromPlayheadFitRam);
             ui.close();
         }
-
-        let len = s.tl.duration.max(1);
-        let has_sel = s.selection.frame_bounds().is_some();
-        let sel_frames = if has_sel { selected_cache_frames(s.selection, len) } else { Vec::new() };
-        let sel_count = sel_frames.len();
-        let sel_label = if has_sel {
-            format!("{} ({sel_count} frames)", tl!("Cache Selected Frames"))
-        } else {
-            tl!("Cache Selected Frames").to_string()
-        };
-        if ui.add_enabled(has_sel && !sel_frames.is_empty(), egui::Button::new(sel_label)).clicked() {
+        if ui
+            .add_enabled(enabled && has_sel && !sel_frames.is_empty(), egui::Button::new(RichText::new(tl!("Selected")).small()))
+            .on_hover_text(sel_tip)
+            .clicked()
+        {
             s.collected.start_prerender = Some(PreRenderScope::SelectedFrames(sel_frames));
             ui.close();
         }
-        if sel_count > sum.max_safe_frames {
-            ui.label(
-                RichText::new(format!(
-                    "Capped to {} frames to fit cache; narrow selection for full loop",
-                    sum.max_safe_frames
-                ))
-                .small()
-                .color(s.t.text_dim),
-            );
-        }
-
-        let ws = s.tl.work_start.min(len - 1);
-        let we = s.tl.work_end.clamp(ws + 1, len);
-        let work_len = we - ws;
-        let wa_label = format!("{} ({work_len} frames)", tl!("Cache Work Area"));
-        if ui.button(wa_label).clicked() {
+        if ui
+            .add_enabled(enabled, egui::Button::new(RichText::new(tl!("Work Area")).small()))
+            .on_hover_text(wa_tip)
+            .clicked()
+        {
             s.collected.start_prerender = Some(PreRenderScope::WorkArea);
             ui.close();
         }
-        if work_len > sum.max_safe_frames {
-            ui.label(
-                RichText::new(format!(
-                    "Capped to {} frames to fit cache; narrow Work Area for full loop",
-                    sum.max_safe_frames
-                ))
-                .small()
-                .color(s.t.text_dim),
-            );
-        }
-    }
+    });
+}
 
-    ui.separator();
-    let auto_idle_label = if s.app.ui.timeline.auto_cache_idle.is_none() {
-        format!("{} (Auto)", tl!("Auto-Cache When Idle"))
+fn render_cache_options_section(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
+    let tl_ui = &s.app.ui.timeline;
+    let mode = tl_ui.cache_mode;
+    let bar = tl_ui.cache_bar_visibility;
+    let range = tl_ui.cache_auto_range;
+    let ram_mb = tl_ui.cache_ram_limit_mb;
+    let spill_override = tl_ui.cache_disk_spill;
+    let is_custom = mode != PlaybackCacheMode::Auto
+        || bar != CacheBarVisibility::Hidden
+        || range != PlaybackCacheAutoRange::NearPlayhead
+        || ram_mb != DEFAULT_CACHE_RAM_LIMIT_MB
+        || spill_override.is_some();
+    let range_enabled = matches!(mode, PlaybackCacheMode::Auto | PlaybackCacheMode::On);
+    let spill_enabled = mode != PlaybackCacheMode::Off;
+    let mut disk_spill = crate::canvas::playback_cache::doc_effective_disk_spill(s.app, doc);
+    let spill_label = if spill_override.is_none() {
+        format!("{} (Auto)", tl!("Disk Spill (L2)"))
     } else {
-        tl!("Auto-Cache When Idle").to_string()
+        tl!("Disk Spill (L2)").to_string()
     };
-    let mut auto_idle = doc_effective_auto_cache_idle(s.app, doc);
-    if ui
-        .checkbox(&mut auto_idle, auto_idle_label)
-        .on_hover_text(tl!("Heavy scenes ON / Pure linked sequences OFF by default"))
-        .changed()
-    {
-        s.collected.set_auto_cache_idle = Some(auto_idle);
-    }
-    let disk_spill_label = if s.app.ui.timeline.cache_disk_spill.is_none() {
-        format!("{} (Auto)", tl!("Use Temp Disk Spill (L2)"))
-    } else {
-        tl!("Use Temp Disk Spill (L2)").to_string()
-    };
-    let mut disk_spill = doc_effective_disk_spill(s.app, doc);
-    if ui
-        .checkbox(&mut disk_spill, disk_spill_label)
-        .on_hover_text(tl!("OFF by default for pure linked sequences"))
-        .changed()
-    {
-        s.collected.set_cache_disk_spill = Some(disk_spill);
-    }
-    if (s.app.ui.timeline.auto_cache_idle.is_some() || s.app.ui.timeline.cache_disk_spill.is_some())
-        && ui.button(tl!("Reset to Auto")).clicked()
-    {
-        s.collected.reset_cache_policy_auto = true;
-    }
 
+    egui::CollapsingHeader::new(tl!("Options"))
+        .id_salt("pb-cache-opts")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Bar:")).small().color(s.t.text_dim));
+                for (vis, lbl, a11y) in [
+                    (CacheBarVisibility::Hidden, tl!("Off"), "Cache Bar: Off"),
+                    (CacheBarVisibility::AudioStudioOnly, tl!("Audio"), "Cache Bar: Audio Studio"),
+                    (CacheBarVisibility::TimelineAndAudioStudio, tl!("Both"), "Cache Bar: Timeline and Audio Studio"),
+                ] {
+                    if cache_segmented_button(ui, s.t, lbl, a11y, bar == vis, false, true).clicked() && bar != vis {
+                        s.collected.set_cache_bar_visibility = Some(vis);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Auto Range:")).small().color(s.t.text_dim));
+                for (r, lbl, a11y) in [
+                    (PlaybackCacheAutoRange::NearPlayhead, tl!("Playhead"), "Auto Range: Playhead"),
+                    (PlaybackCacheAutoRange::WorkArea, tl!("Work Area"), "Auto Range: Work Area"),
+                ] {
+                    if cache_segmented_button(ui, s.t, lbl, a11y, range == r, false, range_enabled).clicked() && range != r {
+                        s.collected.set_cache_auto_range = Some(r);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("RAM:")).small().color(s.t.text_dim));
+                for (mb, lbl, a11y) in [
+                    (512u32, "512M", "RAM Limit: 512 MB"),
+                    (1024u32, "1G", "RAM Limit: 1 GB"),
+                    (2048u32, "2G", "RAM Limit: 2 GB"),
+                    (4096u32, "4G", "RAM Limit: 4 GB"),
+                ] {
+                    if cache_segmented_button(ui, s.t, lbl, a11y, ram_mb == mb, false, true).clicked() && ram_mb != mb {
+                        s.collected.set_cache_ram_limit_mb = Some(mb);
+                    }
+                }
+            });
+            if ui
+                .add_enabled(spill_enabled, egui::Checkbox::new(&mut disk_spill, spill_label))
+                .on_hover_text(tl!("Auto enables L2 spill only for heavy scenes"))
+                .changed()
+            {
+                s.collected.set_cache_disk_spill = Some(disk_spill);
+            }
+            if is_custom && ui.small_button(tl!("Reset")).clicked() {
+                s.collected.reset_cache_policy_auto = true;
+            }
+        });
+}
+
+fn render_cache_memory_section(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    stats: &PlaybackCacheStatsBreakdown,
+    summary: Option<crate::canvas::playback_cache::CacheTargetSummary>,
+) {
+    let total_mb = stats.ram_mb + stats.vram_mb + stats.disk_mb;
+    egui::CollapsingHeader::new(format!("Memory | {total_mb:.1} MB"))
+        .id_salt("pb-cache-mem")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(RichText::new(stats.format_compact()).small().color(t.text_dim));
+            if let Some(sum) = summary {
+                let cap_text = if sum.disk_spill_active {
+                    format!("Cap: ~{} RAM + L2 ({} max)", sum.ram_frame_cap, sum.max_safe_frames)
+                } else {
+                    format!("Cap: ~{} RAM frames", sum.ram_frame_cap)
+                };
+                ui.label(RichText::new(cap_text).small().color(t.text_dim));
+            }
+        });
+}
+
+fn render_cache_popover_contents(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>, doc: &Document) {
+    ui.set_min_width(240.0);
+    ui.set_max_width(275.0);
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let summary = crate::canvas::playback_cache::cache_target_summary(s.app, doc, ppp);
+    let stats = playback_cache_stats_summary(s.app);
+
+    render_cache_popover_header(ui, s, doc, summary);
+    render_cache_mode_row(ui, s, doc);
+    render_cache_job_strip(ui, s, doc);
     ui.separator();
-    if ui.add_enabled(stats.any_entries, egui::Button::new(tl!("Clear Playback Cache"))).clicked() {
+    render_cache_manual_scopes(ui, s, summary);
+    ui.separator();
+    render_cache_options_section(ui, s, doc);
+    render_cache_memory_section(ui, s.t, &stats, summary);
+    ui.separator();
+    let clear_tint = if stats.any_entries { s.t.text } else { s.t.text_dim };
+    let clear_btn = egui::Button::image_and_text(
+        crate::icons::image("trash", 12.0, clear_tint),
+        RichText::new(tl!("Clear Cache")).small().color(clear_tint),
+    );
+    if ui.add_enabled(stats.any_entries, clear_btn).clicked() {
         s.collected.clear_playback_cache = true;
         ui.close();
     }
+}
+
+fn render_cache_gauge_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    selected: bool,
+    dimmed: bool,
+    tip: &str,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), Sense::empty());
+    let resp = ui.interact(rect, ui.make_persistent_id("tl-pb-cache-btn"), Sense::click());
+    let tint = if selected {
+        ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), t.accent_soft);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::from(t.radius_sm),
+            Stroke::new(1.0, t.accent_border),
+            StrokeKind::Inside,
+        );
+        t.accent_text
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), t.hover);
+        if dimmed { t.text_dim } else { t.text }
+    } else if dimmed {
+        t.text_dim
+    } else {
+        t.icon
+    };
+    crate::icons::paint(ui, rect, "gauge", 11.0, tint);
+    let enabled = ui.is_enabled();
+    let label = tip.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
+    resp.on_hover_text(tip)
 }
 
 fn render_cache_work_area_button(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) {
@@ -6011,29 +6318,42 @@ fn render_cache_work_area_button(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>) 
         .as_ref()
         .is_some_and(|doc| crate::canvas::playback_cache::doc_can_cache_work_area(s.app, doc));
     let running = s.app.playback_prerender.is_work_area_running();
-    let (active, tip, progress) = match running {
-        Some((done, total)) => (
-            true,
-            tl!("Caching frames... (Click or Esc to cancel)"),
-            Some(format!("{done}/{total}")),
-        ),
-        None => (false, tl!("Playback Cache options and pre-render"), None),
+    let cur_div = photocraft_engine::linked_seq_cache::preview_divisor();
+    let paused = active_doc
+        .as_ref()
+        .and_then(|doc| s.app.playback_prerender.paused_progress(doc.id, s.app.ui.timeline.camera_view_active, cur_div));
+    let cache_off = s.app.ui.timeline.cache_mode == PlaybackCacheMode::Off;
+    let tip = if cache_off {
+        tl!("Playback Cache: Off (Click for options)").to_string()
+    } else if running.is_some() {
+        tl!("Caching frames... (Left-click: options | Right-click: pause)").to_string()
+    } else if let Some((done, total)) = paused {
+        format!("Cache paused {done}/{total} (Left-click: options | Right-click: resume)")
+    } else {
+        tl!("Playback Cache options and pre-render").to_string()
     };
-    ui.add_enabled_ui(eligible || active, |ui| {
-        let btn_resp = crate::icons::button(ui, "gauge", 22.0, active, tip);
-        if running.is_some() {
-            if btn_resp.clicked() {
-                s.collected.cancel_prerender = true;
+    ui.add_enabled_ui(eligible || running.is_some() || paused.is_some(), |ui| {
+        let btn_resp = render_cache_gauge_button(ui, s.t, running.is_some(), cache_off && running.is_none(), &tip);
+        if paused.is_some() {
+            let dot = pos2(btn_resp.rect.right() - 4.0, btn_resp.rect.top() + 4.0);
+            ui.painter().circle_filled(dot, 2.5, s.t.warning);
+        }
+        if btn_resp.secondary_clicked() {
+            if running.is_some() {
+                s.collected.pause_prerender = true;
+            } else if paused.is_some() {
+                s.collected.resume_prerender = true;
             }
-            if let Some(txt) = progress {
-                ui.label(RichText::new(txt).small().color(s.t.accent_text).monospace());
-            }
-        } else if let Some(doc) = active_doc.as_ref() {
+        }
+        if let Some(doc) = active_doc.as_ref() {
             egui::Popup::menu(&btn_resp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     render_cache_popover_contents(ui, s, doc);
                 });
+        }
+        if let Some((done, total)) = running {
+            ui.label(RichText::new(format!("{done}/{total}")).small().color(s.t.accent_text).monospace());
         }
     });
 }
@@ -6819,6 +7139,89 @@ fn apply_onion_and_stack_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c
     }
 }
 
+fn apply_playback_cache_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &TimelineFrameCollect) {
+    if c.clear_playback_cache {
+        app.playback_cache.clear();
+        app.playback_prerender.cancel();
+        if let Some(gpu) = app.gpu.as_ref() {
+            gpu.clear_playback_caches();
+        }
+        crate::canvas::camera_overlay::clear_camera_frame_cache();
+    }
+    if c.cancel_prerender {
+        app.playback_prerender.cancel();
+    }
+    if c.pause_prerender {
+        app.playback_prerender.pause();
+    }
+    if c.discard_paused_prerender {
+        app.playback_prerender.discard_paused();
+    }
+    if let Some(mode) = c.set_cache_mode {
+        app.ui.timeline.cache_mode = mode;
+        match mode {
+            PlaybackCacheMode::Off => app.playback_prerender.cancel_active(),
+            PlaybackCacheMode::Manual => app.playback_prerender.cancel_idle(),
+            PlaybackCacheMode::Auto | PlaybackCacheMode::On => {}
+        }
+    }
+    if let Some(vis) = c.set_cache_bar_visibility {
+        app.ui.timeline.cache_bar_visibility = vis;
+    }
+    if let Some(range) = c.set_cache_auto_range {
+        app.ui.timeline.cache_auto_range = range;
+    }
+    if let Some(v) = c.set_cache_disk_spill {
+        app.ui.timeline.cache_disk_spill = Some(v);
+    }
+    if let Some(mb) = c.set_cache_ram_limit_mb {
+        app.ui.timeline.cache_ram_limit_mb = mb.clamp(MIN_CACHE_RAM_LIMIT_MB, MAX_CACHE_RAM_LIMIT_MB);
+        let allow_spill = app
+            .session
+            .active()
+            .is_some_and(|st| crate::canvas::playback_cache::doc_effective_disk_spill(app, &st.doc));
+        app.playback_cache.set_max_bytes(app.ui.timeline.cache_ram_limit_bytes(), allow_spill);
+    }
+    if c.reset_cache_policy_auto {
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        app.ui.timeline.cache_bar_visibility = CacheBarVisibility::Hidden;
+        app.ui.timeline.cache_auto_range = PlaybackCacheAutoRange::NearPlayhead;
+        app.ui.timeline.cache_ram_limit_mb = DEFAULT_CACHE_RAM_LIMIT_MB;
+        app.ui.timeline.cache_disk_spill = None;
+        let allow_spill = app
+            .session
+            .active()
+            .is_some_and(|st| crate::canvas::playback_cache::doc_effective_disk_spill(app, &st.doc));
+        app.playback_cache.set_max_bytes(app.ui.timeline.cache_ram_limit_bytes(), allow_spill);
+        let auto_on = app
+            .session
+            .active()
+            .is_some_and(|st| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, &st.doc));
+        if !auto_on {
+            app.playback_prerender.cancel_idle();
+        }
+    }
+    if let Some(scope) = c.start_prerender.as_ref() {
+        let mut prerender = std::mem::take(&mut app.playback_prerender);
+        match scope {
+            crate::canvas::playback_cache::PreRenderScope::FromPlayheadFitRam => {
+                prerender.start_from_playhead_fit_ram(app, ctx);
+            }
+            crate::canvas::playback_cache::PreRenderScope::SelectedFrames(frames) => {
+                prerender.start_selected_frames(app, ctx, frames.clone());
+            }
+            crate::canvas::playback_cache::PreRenderScope::WorkArea => {
+                prerender.start_work_area(app, ctx);
+            }
+        }
+        app.playback_prerender = prerender;
+    } else if c.resume_prerender {
+        let mut prerender = std::mem::take(&mut app.playback_prerender);
+        prerender.resume(app, ctx);
+        app.playback_prerender = prerender;
+    }
+}
+
 fn apply_audio_ui_toggles(app: &mut PhotocraftApp, c: &TimelineFrameCollect) {
     if let Some(in_frames) = c.set_audio_in_frames {
         app.ui.timeline.audio_waveform_in_frames = in_frames;
@@ -6861,52 +7264,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
     if c.dock_toggle {
         app.ui.timeline.docked_bottom = !app.ui.timeline.docked_bottom;
     }
-    if c.clear_playback_cache {
-        app.playback_cache.clear();
-        app.playback_prerender.cancel();
-        if let Some(gpu) = app.gpu.as_ref() {
-            gpu.clear_playback_caches();
-        }
-        crate::canvas::camera_overlay::clear_camera_frame_cache();
-    }
-    if c.cancel_prerender {
-        app.playback_prerender.cancel();
-    }
-    if let Some(scope) = c.start_prerender.as_ref() {
-        let mut prerender = std::mem::take(&mut app.playback_prerender);
-        match scope {
-            crate::canvas::playback_cache::PreRenderScope::FromPlayheadFitRam => {
-                prerender.start_from_playhead_fit_ram(app, ctx);
-            }
-            crate::canvas::playback_cache::PreRenderScope::SelectedFrames(frames) => {
-                prerender.start_selected_frames(app, ctx, frames.clone());
-            }
-            crate::canvas::playback_cache::PreRenderScope::WorkArea => {
-                prerender.start_work_area(app, ctx);
-            }
-        }
-        app.playback_prerender = prerender;
-    }
-    if c.reset_cache_policy_auto {
-        app.ui.timeline.auto_cache_idle = None;
-        app.ui.timeline.cache_disk_spill = None;
-        let auto_on = app
-            .session
-            .active()
-            .is_some_and(|st| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, &st.doc));
-        if !auto_on && app.playback_prerender.is_idle_running() {
-            app.playback_prerender.cancel();
-        }
-    }
-    if let Some(v) = c.set_auto_cache_idle {
-        app.ui.timeline.auto_cache_idle = Some(v);
-        if !v && app.playback_prerender.is_idle_running() {
-            app.playback_prerender.cancel();
-        }
-    }
-    if let Some(v) = c.set_cache_disk_spill {
-        app.ui.timeline.cache_disk_spill = Some(v);
-    }
+    apply_playback_cache_toggles(app, ctx, c);
     if let Some((from_0, to_0)) = c.open_playblast_selected {
         app.ui.timeline.playing = false;
         app.audio_player.stop();
@@ -10675,6 +11033,25 @@ mod tests {
             let v = st.doc.layer(lid).unwrap().video.as_ref().unwrap();
             assert_eq!(v.cels.as_ptr(), cels_ptr, "quality `{quality}` must not clone cels Vec");
             assert_eq!(v.exposure.as_ptr(), exposure_ptr, "quality `{quality}` must not clone exposure Vec");
+        }
+    }
+
+    #[test]
+    fn cache_bar_visibility_defaults_hidden_and_routes_independently() {
+        let defaults = TimelineUi::default();
+        assert_eq!(defaults.cache_mode, PlaybackCacheMode::Auto);
+        assert_eq!(defaults.cache_bar_visibility, CacheBarVisibility::Hidden);
+        assert_eq!(defaults.cache_auto_range, PlaybackCacheAutoRange::NearPlayhead);
+        assert_eq!(defaults.cache_ram_limit_mb, 1024);
+
+        for mode in [
+            CacheBarVisibility::Hidden,
+            CacheBarVisibility::AudioStudioOnly,
+            CacheBarVisibility::TimelineAndAudioStudio,
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize CacheBarVisibility");
+            let decoded: CacheBarVisibility = serde_json::from_str(&encoded).expect("deserialize CacheBarVisibility");
+            assert_eq!(decoded, mode);
         }
     }
 }

@@ -463,8 +463,8 @@ pub(crate) fn paint_ruler_cache_bar(
         return;
     }
     let clipped = painter.with_clip_rect(ruler_rect);
-    let y0 = ruler_rect.top() + 2.0;
-    let y1 = (ruler_rect.top() + 4.5).min(ruler_rect.bottom());
+    let y1 = (ruler_rect.bottom() - 1.0).max(ruler_rect.top());
+    let y0 = (y1 - 2.0).max(ruler_rect.top());
     let ram_color = egui::Color32::from_rgb(72, 214, 114);
     let disk_color = egui::Color32::from_rgb(56, 178, 172);
     for run in runs {
@@ -479,6 +479,33 @@ pub(crate) fn paint_ruler_cache_bar(
             clipped.rect_filled(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), CornerRadius::ZERO, color);
         }
     }
+}
+
+pub(crate) fn paint_ruler_playhead_head(
+    painter: &egui::Painter,
+    t: &Tokens,
+    ruler_rect: Rect,
+    content_x0: f32,
+    p: f32,
+    cur: usize,
+) {
+    if ruler_rect.width() <= 0.0 || ruler_rect.height() <= 0.0 || !p.is_finite() || p <= 0.0 {
+        return;
+    }
+    let first = (((ruler_rect.left() - content_x0) / p).floor().max(0.0) as usize).min(MAX_RULER_FRAME);
+    let last = (((ruler_rect.right() - content_x0) / p).ceil().max(0.0) as usize).min(MAX_RULER_FRAME);
+    if !(first..=last).contains(&cur) {
+        return;
+    }
+    let clipped = painter.with_clip_rect(ruler_rect);
+    let cur_x = content_x0 + (cur as f32 + 0.5) * p;
+    let half_w = 5.0_f32.min(p.max(8.0) * 0.45).max(3.0);
+    let top_y = (ruler_rect.bottom() - 6.0).max(ruler_rect.top() + 2.0);
+    clipped.add(egui::Shape::convex_polygon(
+        vec![pos2(cur_x - half_w, top_y), pos2(cur_x + half_w, top_y), pos2(cur_x, ruler_rect.bottom())],
+        playhead_color(t),
+        Stroke::NONE,
+    ));
 }
 
 pub(crate) fn paint_adaptive_ruler(painter: &egui::Painter, t: &Tokens, params: &RulerPaintParams) {
@@ -503,13 +530,7 @@ pub(crate) fn paint_adaptive_ruler(painter: &egui::Painter, t: &Tokens, params: 
         clipped.rect_filled(pill, CornerRadius::from(2.0), t.accent_soft);
         clipped.text(pos2(cur_x, rect.center().y - 1.0), Align2::CENTER_CENTER, cur_txt, FontId::monospace(9.5), t.accent_text);
         if params.draw_playhead_head {
-            let half_w = 5.0_f32.min(params.p.max(8.0) * 0.45).max(3.0);
-            let top_y = (rect.bottom() - 6.0).max(rect.top() + 2.0);
-            clipped.add(egui::Shape::convex_polygon(
-                vec![pos2(cur_x - half_w, top_y), pos2(cur_x + half_w, top_y), pos2(cur_x, rect.bottom())],
-                playhead_color(t),
-                Stroke::NONE,
-            ));
+            paint_ruler_playhead_head(&clipped, t, rect, params.content_x0, params.p, params.cur);
         }
     }
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.card_border));

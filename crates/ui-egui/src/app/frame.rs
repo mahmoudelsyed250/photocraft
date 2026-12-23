@@ -6,6 +6,17 @@ use super::{
     wide_angle_ui, work_area, workspace_ui,
 };
 
+fn is_meaningful_activity_event(ev: &egui::Event) -> bool {
+    !matches!(
+        ev,
+        egui::Event::PointerMoved(_)
+            | egui::Event::MouseMoved(_)
+            | egui::Event::PointerGone
+            | egui::Event::WindowFocused(_)
+            | egui::Event::AccessKitActionRequest(_)
+    )
+}
+
 impl PhotocraftApp {
     /// Wait out the rest of [`Self::min_frame_ms`] since the last frame started.
     fn cap_frame_rate(&mut self) {
@@ -53,17 +64,24 @@ impl PhotocraftApp {
             self.fps = self.fps * 0.9 + (1.0 / dt).min(240.0) * 0.1;
         }
         self.last_frame_time = now;
-        let user_active = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down())
+        let target_bytes = self.ui.timeline.cache_ram_limit_bytes();
+        if target_bytes != self.playback_cache.max_bytes() {
+            let allow_disk_spill = self
+                .session
+                .active()
+                .is_some_and(|st| crate::canvas::playback_cache::doc_effective_disk_spill(self, &st.doc));
+            self.playback_cache.set_max_bytes(target_bytes, allow_disk_spill);
+        }
+        let user_active = ctx.input(|i| i.pointer.any_down() || i.events.iter().any(is_meaningful_activity_event))
             || self.live_stroke.is_some()
             || self.drag.is_some()
             || self.ui.timeline.playing
             || crate::canvas::camera_overlay::is_camera_scrubbing(self)
+            || crate::canvas::camera_overlay::is_preview_interactive_drag(self)
             || !self.ui.dialogs.is_empty();
         if user_active {
             self.last_user_activity_time = now;
-            if self.playback_prerender.is_idle_running() {
-                self.playback_prerender.cancel();
-            }
+            self.playback_prerender.cancel_idle();
         }
         self.sync_views();
         crate::memory_warning::tick(self, now);
@@ -129,19 +147,21 @@ impl PhotocraftApp {
             }
         }
         self.playback_cache.poll_disk_prewarmed();
+        let cache_enabled = crate::canvas::playback_cache::playback_cache_enabled(self);
         if let Some(gpu) = self.gpu.clone() {
             let captures = gpu.poll_canvas_captures();
-            if !captures.is_empty() {
-                let allow_disk_spill = self
+            if cache_enabled && !captures.is_empty() {
+                let doc_allow_disk_spill = self
                     .session
                     .active()
                     .is_none_or(|st| crate::canvas::playback_cache::doc_effective_disk_spill(self, &st.doc));
-                for (key, premul, opaque) in captures {
-                    self.playback_cache.insert_with_spill(key, premul, opaque, allow_disk_spill);
+                for (key, premul, opaque, cap_allow_spill) in captures {
+                    self.playback_cache.insert_with_spill(key, premul, opaque, doc_allow_disk_spill && cap_allow_spill);
                 }
             }
         }
-        if self.ui.timeline.playing
+        if cache_enabled
+            && self.ui.timeline.playing
             && self.playback_cache.disk_bytes_and_len().1 > 0
             && let Some((doc, content_rev)) = self.session.active().map(|st| (st.doc.clone(), st.content_revision()))
         {
@@ -524,5 +544,22 @@ impl PhotocraftApp {
             ctx.set_cursor_icon(egui::CursorIcon::Wait);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_meaningful_activity_event;
+
+    #[test]
+    fn passive_mouse_moved_does_not_count_as_meaningful_activity() {
+        assert!(!is_meaningful_activity_event(&egui::Event::MouseMoved(egui::vec2(1.0, 0.0))));
+        assert!(!is_meaningful_activity_event(&egui::Event::PointerMoved(egui::pos2(1.0, 0.0))));
+        assert!(is_meaningful_activity_event(&egui::Event::PointerButton {
+            pos: egui::pos2(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }));
     }
 }

@@ -411,10 +411,12 @@ pub(crate) fn poll(app: &mut PhotocraftApp, gpu: &GpuCanvas, doc: DocId) {
     if r.collected.len() == r.blocks.len() && r.collected.iter().all(Option::is_some) {
         let texels: Vec<Vec<u8>> = std::mem::take(&mut r.collected).into_iter().flatten().collect();
         if r.format == eframe::wgpu::TextureFormat::Rgba8Unorm
+            && super::playback_cache::playback_cache_enabled(app)
             && let Some(pb_key) = r.pb_cache_key
             && let Some((stitched, opaque)) = stitch_rgba8_blocks([r.doc.size.width, r.doc.size.height], &r.blocks, &texels)
         {
-            app.playback_cache.insert(pb_key, stitched, opaque);
+            let allow_disk_spill = super::playback_cache::doc_effective_disk_spill(app, &r.doc);
+            app.playback_cache.insert_with_spill(pb_key, stitched, opaque, allow_disk_spill);
         }
         let k = Kept {
             doc: Arc::downgrade(&r.doc),

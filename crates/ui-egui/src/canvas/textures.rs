@@ -194,6 +194,7 @@ pub(crate) fn ensure_texture_in_view(
     } else {
         None
     };
+    let cache_enabled = super::playback_cache::playback_cache_enabled(app);
     let allow_disk_spill = super::playback_cache::doc_effective_disk_spill(app, &committed_doc);
     let cache = app.canvases.entry(cache_key(id, output)).or_insert(CanvasCache {
         revision: 0,
@@ -249,6 +250,7 @@ pub(crate) fn ensure_texture_in_view(
                     interactive_drag,
                     interactive_proxy,
                     allow_disk_spill,
+                    cache_enabled,
                 },
             )
         };
@@ -456,6 +458,7 @@ struct CpuFullFrameReq<'a> {
     interactive_drag: bool,
     interactive_proxy: Option<(u32, Document)>,
     allow_disk_spill: bool,
+    cache_enabled: bool,
 }
 
 fn set_cpu_canvas_texture(
@@ -506,9 +509,10 @@ fn upload_cpu_full_frame(
         perf.record("full", req.doc.size.width as u64 * req.doc.size.height as u64, t1 - req.t0, crate::gpu_canvas::now_ms() - t1);
         return true;
     }
-    let can_use_cache = super::playback_cache::doc_uses_playback_cache(req.doc) && is_plain_doc_key(req.preview_key ^ req.display_key);
-    let linked_mix = if can_use_cache { linked_playback_cache_mix(req.doc) } else { 0 };
-    let (eff_w, eff_h) = if can_use_cache {
+    let is_cacheable_doc = super::playback_cache::doc_uses_playback_cache(req.doc) && is_plain_doc_key(req.preview_key ^ req.display_key);
+    let can_use_cache = req.cache_enabled && is_cacheable_doc;
+    let linked_mix = if is_cacheable_doc { linked_playback_cache_mix(req.doc) } else { 0 };
+    let (eff_w, eff_h) = if is_cacheable_doc {
         super::playback_cache::linked_playback_target_size(req.doc, req.w, req.h, req.playing)
     } else {
         (req.w, req.h)
@@ -527,12 +531,12 @@ fn upload_cpu_full_frame(
         set_cpu_canvas_texture(ctx, cache, req.id, req.output, img, eff_factor);
         return true;
     }
-    let linked_ready = if can_use_cache {
+    let linked_ready = if is_cacheable_doc {
         linked_playback_cache_state(req.doc, cur_frame).1
     } else {
         false
     };
-    if req.playing && can_use_cache && !linked_ready && cache.texture.is_some() {
+    if req.playing && is_cacheable_doc && !linked_ready && cache.texture.is_some() {
         return false;
     }
     let full = photocraft_compose::render_reduced_at_frame(req.doc, eff_w, eff_h, cur_frame);
@@ -945,6 +949,7 @@ fn gpu_compositor_active_for(gpu: &crate::gpu_canvas::GpuCanvas, doc: &Document)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_gpu_direct_reduced_linked_proxy(
     app: &mut PhotocraftApp,
     gpu: &crate::gpu_canvas::GpuCanvas,
@@ -953,6 +958,7 @@ fn try_gpu_direct_reduced_linked_proxy(
     display_key: u64,
     cur_frame: usize,
     div: u8,
+    cache_enabled: bool,
 ) -> Option<(u32, u64, [u32; 2])> {
     if !photocraft_engine::linked_seq_cache::can_use_direct_reduced_playback(doc) {
         return None;
@@ -968,7 +974,7 @@ fn try_gpu_direct_reduced_linked_proxy(
     let linked_mix = u64::from(div).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let pb_key = (doc.id, committed_stamp, (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
-    if let Some((premul, _)) = app.playback_cache.get(pb_key) {
+    if cache_enabled && let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
         return Some((k, proxy_key, proxy_size));
     }
@@ -976,9 +982,11 @@ fn try_gpu_direct_reduced_linked_proxy(
         && cw == pw
         && ch == ph
     {
-        let allow_spill = super::playback_cache::doc_effective_disk_spill(app, doc);
         gpu.upload_full(proxy_key, proxy_size, &premul);
-        app.playback_cache.insert_with_spill(pb_key, premul, opaque, allow_spill);
+        if cache_enabled {
+            let allow_spill = super::playback_cache::doc_effective_disk_spill(app, doc);
+            app.playback_cache.insert_with_spill(pb_key, premul, opaque, allow_spill);
+        }
         return Some((k, proxy_key, proxy_size));
     }
     gpu.has(proxy_key, proxy_size).then_some((k, proxy_key, proxy_size))
@@ -1026,6 +1034,7 @@ fn try_gpu_anim_playback_proxy(
     doc: &Document,
     raw_key: u64,
     div: u8,
+    cache_enabled: bool,
 ) -> Option<(u32, u64, [u32; 2])> {
     let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
     if div <= 1
@@ -1058,10 +1067,10 @@ fn try_gpu_anim_playback_proxy(
     let l0_key = (doc.id.0, committed_stamp, full_disp, proxy_size);
     let pb_key = (doc.id, committed_stamp, full_disp, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
-    if gpu.try_blit_cached_canvas_frame(proxy_key, l0_key) {
+    if cache_enabled && gpu.try_blit_cached_canvas_frame(proxy_key, l0_key) {
         return Some((k, proxy_key, proxy_size));
     }
-    if let Some((premul, _)) = app.playback_cache.get(pb_key) {
+    if cache_enabled && let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
         gpu.store_canvas_frame_from_doc(proxy_key, l0_key, false);
         return Some((k, proxy_key, proxy_size));
@@ -1071,7 +1080,9 @@ fn try_gpu_anim_playback_proxy(
         tl.current = cur_frame;
     }
     if gpu.composite_anim_into_key(proxy_key, &proxy_doc, encode_srgb, true).is_ok() {
-        gpu.store_canvas_frame_from_doc(proxy_key, l0_key, true);
+        if cache_enabled {
+            gpu.store_canvas_frame_from_doc(proxy_key, l0_key, true);
+        }
         return Some((k, proxy_key, proxy_size));
     }
     None
@@ -1087,13 +1098,14 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     if !app.ui.timeline.playing {
         return None;
     }
+    let cache_enabled = super::playback_cache::playback_cache_enabled(app);
     let gpu = app.gpu.clone()?;
     let (doc, raw_key) = display_doc(app, idx);
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
     if div <= 1 {
         return None;
     }
-    if let Some(proxy) = try_gpu_anim_playback_proxy(app, idx, &gpu, &doc, raw_key, div) {
+    if let Some(proxy) = try_gpu_anim_playback_proxy(app, idx, &gpu, &doc, raw_key, div, cache_enabled) {
         return Some(proxy);
     }
     if !is_plain_doc_key(raw_key) || !doc.has_video_layers() || !photocraft_engine::video_cmds::doc_has_linked_video(&doc) {
@@ -1104,7 +1116,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
     let committed_stamp = app.session.documents().get(idx)?.doc.content_stamp(cur_frame);
     if display.as_deref().is_none_or(|d| d.is_identity())
-        && let Some(proxy) = try_gpu_direct_reduced_linked_proxy(app, &gpu, &doc, committed_stamp, display_key, cur_frame, div)
+        && let Some(proxy) = try_gpu_direct_reduced_linked_proxy(app, &gpu, &doc, committed_stamp, display_key, cur_frame, div, cache_enabled)
     {
         return Some(proxy);
     }
@@ -1124,7 +1136,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let (linked_mix, linked_ready) = linked_playback_cache_state(&doc, cur_frame);
     let pb_key = (doc.id, committed_stamp, (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
-    if let Some((premul, _)) = app.playback_cache.get(pb_key) {
+    if cache_enabled && let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
         Some((k, proxy_key, proxy_size))
     } else if linked_ready {
@@ -1132,9 +1144,11 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
         let encoded = texture_buffer(display.as_deref(), &full);
         let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
         let opaque = encoded.px.iter().all(|p| p[3] >= 0.999);
-        let allow_spill = super::playback_cache::doc_effective_disk_spill(app, &doc);
         gpu.upload_full(proxy_key, proxy_size, &premul);
-        app.playback_cache.insert_with_spill(pb_key, premul, opaque, allow_spill);
+        if cache_enabled {
+            let allow_spill = super::playback_cache::doc_effective_disk_spill(app, &doc);
+            app.playback_cache.insert_with_spill(pb_key, premul, opaque, allow_spill);
+        }
         Some((k, proxy_key, proxy_size))
     } else if gpu.has(proxy_key, proxy_size) {
         Some((k, proxy_key, proxy_size))
@@ -1156,6 +1170,7 @@ struct GpuPlaybackCacheReq<'a> {
     present: bool,
     partial: bool,
     gpu_compositor_active: bool,
+    cache_enabled: bool,
 }
 
 fn gpu_playback_cache_bypass_result(gpu_compositor_active: bool, playing: bool, linked_ready: bool, present: bool) -> Option<bool> {
@@ -1189,7 +1204,8 @@ fn mark_gpu_cache_current(app: &mut PhotocraftApp, id: photocraft_doc::DocId, re
 fn try_gpu_playback_cache(app: &mut PhotocraftApp, req: GpuPlaybackCacheReq<'_>) -> bool {
     let playing = app.ui.timeline.playing;
     let pixels = u64::from(req.size[0]) * u64::from(req.size[1]);
-    let eligible = !req.partial
+    let eligible = req.cache_enabled
+        && !req.partial
         && super::playback_cache::doc_uses_playback_cache(req.doc)
         && req.gpu.format_for(req.doc.depth, req.size) == eframe::wgpu::TextureFormat::Rgba8Unorm
         && pixels <= 9_000_000;
@@ -1269,8 +1285,10 @@ fn deferred_playback_cache_key(
     display_key: u64,
     size: [u32; 2],
     partial: bool,
+    cache_enabled: bool,
 ) -> Option<super::playback_cache::PlaybackCacheKey> {
-    if partial
+    if !cache_enabled
+        || partial
         || !is_plain_doc_key(raw_key)
         || !super::playback_cache::doc_uses_playback_cache(doc)
         || gpu.format_for(doc.depth, size) != eframe::wgpu::TextureFormat::Rgba8Unorm
@@ -1408,6 +1426,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if is_anim && !gpu.is_anim_gpu_ready() {
         maybe_start_anim_gpu(&gpu, ctx, &doc);
     }
+    let cache_enabled = super::playback_cache::playback_cache_enabled(app);
     let gpu_compositor_active = gpu_compositor_active_for(&gpu, &doc);
     if is_plain_doc_key(raw_key)
         && try_gpu_playback_cache(
@@ -1425,6 +1444,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
                 present,
                 partial,
                 gpu_compositor_active,
+                cache_enabled,
             },
         )
     {
@@ -1450,7 +1470,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if r.kind == crate::gpu_canvas::REFRESH_DEFERRED {
         // Composited off the UI thread, the visible part first (#4024).
         let region = if partial { damage.unwrap_or(doc.bounds()) } else { doc.bounds() };
-        let pb_key = deferred_playback_cache_key(&gpu, &doc, &committed_doc, id, raw_key, display_key, size, partial);
+        let pb_key = deferred_playback_cache_key(&gpu, &doc, &committed_doc, id, raw_key, display_key, size, partial, cache_enabled);
         crate::background_redraw::start_with_playback_key(
             app,
             ctx,
@@ -1483,7 +1503,8 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     if r.kind.starts_with("gpu") {
         app.perf.gpu_uploads = r.uploads;
     }
-    if r.kind == "gpu-full"
+    if cache_enabled
+        && r.kind == "gpu-full"
         && !partial
         && is_plain_doc_key(raw_key)
         && !interactive_timeline_drag_active(app, id.0)
@@ -1841,6 +1862,7 @@ mod playback_proxy_tests {
                 interactive_drag: false,
                 interactive_proxy: None,
                 allow_disk_spill: false,
+                cache_enabled: true,
             },
         );
         assert!(hit, "cached linked frame must display immediately even when linked_ready == false");
@@ -1870,6 +1892,7 @@ mod playback_proxy_tests {
                 interactive_drag: false,
                 interactive_proxy: None,
                 allow_disk_spill: false,
+                cache_enabled: true,
             },
         );
         assert!(!miss, "uncached linked frame with linked_ready == false must hold previous texture");

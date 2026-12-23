@@ -555,6 +555,7 @@ fn paint_pinned_ruler(
     ctx: &mut RulerInteractionCtx<'_>,
     audio: Option<&AudioTimeline>,
     vis_len: usize,
+    cache_runs: &[timeline_ruler::CacheBarRun],
     out: &mut StudioCollect,
 ) -> Option<(usize, usize)> {
     let vis_len = vis_len.max(ctx.len).max(1);
@@ -572,9 +573,11 @@ fn paint_pinned_ruler(
             cur: ctx.cur,
             work_start: ctx.tl.work_start,
             work_end: ctx.tl.work_end,
-            draw_playhead_head: true,
+            draw_playhead_head: false,
         },
     );
+    timeline_ruler::paint_ruler_cache_bar(ui.painter(), ctx.ruler_rect, ctx.content_x0, ctx.p, cache_runs);
+    timeline_ruler::paint_ruler_playhead_head(ui.painter(), ctx.t, ctx.ruler_rect, ctx.content_x0, ctx.p, ctx.cur);
 
     let resp = ui.interact(ctx.ruler_rect, ui.make_persistent_id("audio-studio-ruler"), Sense::click_and_drag());
     let mut marker_out = AudioMenuResult::default();
@@ -1390,7 +1393,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.last_audio_studio_rect = Some(ui.clip_rect());
     app.ui.timeline.last_audio_studio_layer = Some(ui.layer_id());
     app.ui.timeline.last_audio_studio_frame = frame_nr;
-    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
+    let Some((doc, content_rev)) = app.session.active().map(|st| (st.doc.clone(), st.content_revision())) else {
         app.ui.timeline.audio_studio_lane_rect = None;
         app.ui.timeline.audio_studio_content_x0 = None;
         ui.weak(tl!("Open a document to use Audio Studio."));
@@ -1537,11 +1540,34 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let ruler_rect = Rect::from_min_size(pos2(outer.left() + header_w, outer.top()), vec2(lane_w, RULER_H));
         paint_studio_corner(ui, &t, corner_rect, audio_opt.map_or(0, |a| a.tracks.len()));
 
+        let ruler_content_x0 = ruler_rect.left() - render_scroll_x;
+        let show_cache_bar = crate::canvas::playback_cache::playback_cache_enabled(app)
+            && matches!(
+                app.ui.timeline.cache_bar_visibility,
+                crate::panels::timeline_ui::CacheBarVisibility::AudioStudioOnly
+                    | crate::panels::timeline_ui::CacheBarVisibility::TimelineAndAudioStudio
+            );
+        let cache_runs = if show_cache_bar {
+            let vis_max = vis_len.max(len).max(1);
+            let first = (((ruler_rect.left() - ruler_content_x0) / pitch).floor().max(0.0) as usize).min(vis_max - 1);
+            let last = (((ruler_rect.right() - ruler_content_x0) / pitch).ceil().max(0.0) as usize).min(vis_max - 1);
+            crate::canvas::playback_cache::collect_ruler_cache_runs(
+                app,
+                &doc,
+                content_rev,
+                first,
+                last,
+                pitch,
+                ui.ctx().pixels_per_point().max(1.0),
+            )
+        } else {
+            Vec::new()
+        };
         let mut ruler_ctx = RulerInteractionCtx {
             t: &t,
             tl,
             ruler_rect,
-            content_x0: ruler_rect.left() - render_scroll_x,
+            content_x0: ruler_content_x0,
             p: pitch,
             len,
             cur,
@@ -1550,7 +1576,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             max_sx: max_sx_now,
             ruler_scrolled: &mut ruler_scrolled,
         };
-        let preview_work = paint_pinned_ruler(ui, &mut ruler_ctx, audio_opt, vis_len, &mut out);
+        let preview_work = paint_pinned_ruler(ui, &mut ruler_ctx, audio_opt, vis_len, &cache_runs, &mut out);
         if ruler_scrolled {
             nav_changed = true;
         }

@@ -258,7 +258,7 @@ struct TrackedDoc {
     content_revision: u64,
 }
 
-type PolicyCacheKey = (u64, u64, bool, Option<bool>, Option<bool>);
+type PolicyCacheKey = (u64, u64, bool, crate::panels::timeline_ui::PlaybackCacheMode, Option<bool>);
 
 #[derive(Clone, Debug, Default)]
 struct ObservedSessionState {
@@ -270,7 +270,7 @@ struct ObservedSessionState {
     view_mode: TimelineViewMode,
     camera_view_active: bool,
     preview_divisor: u8,
-    auto_cache_raw: Option<bool>,
+    cache_mode: crate::panels::timeline_ui::PlaybackCacheMode,
     auto_cache_eff: Option<bool>,
     disk_spill_raw: Option<bool>,
     disk_spill_eff: Option<bool>,
@@ -627,6 +627,18 @@ fn view_mode_label(mode: TimelineViewMode) -> &'static str {
     }
 }
 
+fn cache_mode_label(mode: crate::panels::timeline_ui::PlaybackCacheMode, eff: Option<bool>) -> &'static str {
+    use crate::panels::timeline_ui::PlaybackCacheMode;
+    match (mode, eff) {
+        (PlaybackCacheMode::Off, _) => "off",
+        (PlaybackCacheMode::Manual, _) => "manual",
+        (PlaybackCacheMode::Auto, Some(true)) => "auto(on)",
+        (PlaybackCacheMode::Auto, Some(false)) => "auto(off)",
+        (PlaybackCacheMode::Auto, None) => "auto(-)",
+        (PlaybackCacheMode::On, _) => "on",
+    }
+}
+
 fn opt_policy_label(raw: Option<bool>, eff: Option<bool>) -> &'static str {
     match (raw, eff) {
         (None, Some(true)) => "auto(on)",
@@ -744,13 +756,13 @@ fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
     let view_mode = app.ui.timeline.view_mode;
     let camera_view_active = app.ui.timeline.camera_view_active;
     let preview_divisor = photocraft_engine::linked_seq_cache::preview_divisor();
-    let auto_cache_raw = app.ui.timeline.auto_cache_idle;
+    let cache_mode = app.ui.timeline.cache_mode;
     let disk_spill_raw = app.ui.timeline.cache_disk_spill;
     let (active_doc_id, cur_policy_key) = {
         let active_st = app.session.active();
         let id = active_st.map_or(0, |st| st.doc.id.0);
         let rev = active_st.map_or(0, |st| st.content_revision());
-        (id, (id, rev, camera_view_active, auto_cache_raw, disk_spill_raw))
+        (id, (id, rev, camera_view_active, cache_mode, disk_spill_raw))
     };
     let (auto_cache_eff, disk_spill_eff) =
         if !app.session_diag.last_state.initialized || app.session_diag.last_state.policy_cache_key != Some(cur_policy_key) {
@@ -774,7 +786,7 @@ fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
         diag.last_state.view_mode = view_mode;
         diag.last_state.camera_view_active = camera_view_active;
         diag.last_state.preview_divisor = preview_divisor;
-        diag.last_state.auto_cache_raw = auto_cache_raw;
+        diag.last_state.cache_mode = cache_mode;
         diag.last_state.auto_cache_eff = auto_cache_eff;
         diag.last_state.disk_spill_raw = disk_spill_raw;
         diag.last_state.disk_spill_eff = disk_spill_eff;
@@ -791,7 +803,7 @@ fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
         || prev.view_mode != view_mode
         || prev.camera_view_active != camera_view_active
         || prev.preview_divisor != preview_divisor
-        || prev.auto_cache_raw != auto_cache_raw
+        || prev.cache_mode != cache_mode
         || prev.auto_cache_eff != auto_cache_eff
         || prev.disk_spill_raw != disk_spill_raw
         || prev.disk_spill_eff != disk_spill_eff
@@ -811,9 +823,9 @@ fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
             None => "off".to_string(),
         };
         let detail = format!(
-            "tl_open={timeline_open} view={} look_cam={camera_view_active} div={div_label} auto_cache={} disk_spill={} playing={playing} prerender_idle={prerender_idle} prerender_wa={wa_label}",
+            "tl_open={timeline_open} view={} look_cam={camera_view_active} div={div_label} cache_mode={} disk_spill={} playing={playing} prerender_idle={prerender_idle} prerender_wa={wa_label}",
             view_mode_label(view_mode),
-            opt_policy_label(auto_cache_raw, auto_cache_eff),
+            cache_mode_label(cache_mode, auto_cache_eff),
             opt_policy_label(disk_spill_raw, disk_spill_eff),
         );
         app.session_diag.push_event(rel_ms, "MODE", detail);
@@ -822,7 +834,7 @@ fn observe_mode_transitions(app: &mut PhotocraftApp, rel_ms: f64) {
         st.view_mode = view_mode;
         st.camera_view_active = camera_view_active;
         st.preview_divisor = preview_divisor;
-        st.auto_cache_raw = auto_cache_raw;
+        st.cache_mode = cache_mode;
         st.auto_cache_eff = auto_cache_eff;
         st.disk_spill_raw = disk_spill_raw;
         st.disk_spill_eff = disk_spill_eff;
@@ -1010,11 +1022,11 @@ pub(crate) fn mark_issue(app: &mut PhotocraftApp) {
     let auto_eff = active_doc.map(|st| crate::canvas::playback_cache::doc_effective_auto_cache_idle(app, &st.doc));
     let spill_eff = active_doc.map(|st| crate::canvas::playback_cache::doc_effective_disk_spill(app, &st.doc));
     let context = format!(
-        "tabs={} active_idx={active_idx:?} active=[{active_desc}] view={} look_cam={} div={div} auto_cache={} disk_spill={} playing={} L0={} L1={} L2={} CPU_CAM={} cache_mb={:.1}",
+        "tabs={} active_idx={active_idx:?} active=[{active_desc}] view={} look_cam={} div={div} cache_mode={} disk_spill={} playing={} L0={} L1={} L2={} CPU_CAM={} cache_mb={:.1}",
         app.session.documents().len(),
         view_mode_label(app.ui.timeline.view_mode),
         app.ui.timeline.camera_view_active,
-        opt_policy_label(app.ui.timeline.auto_cache_idle, auto_eff),
+        cache_mode_label(app.ui.timeline.cache_mode, auto_eff),
         opt_policy_label(app.ui.timeline.cache_disk_spill, spill_eff),
         app.ui.timeline.playing,
         cache.l0_len,

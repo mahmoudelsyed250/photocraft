@@ -1011,6 +1011,27 @@ fn color32_to_grayscale_image(pixels: &[Color32], w: usize, h: usize) -> egui::C
     egui::ColorImage::new([w, h], out)
 }
 
+/// Canonical viewport-independent composed camera cache dimensions derived strictly from output
+/// spec, motion state, and preview divisor (ignoring panel size, aperture, and display scale).
+pub(crate) fn composed_camera_cache_dims(
+    out_spec: photocraft_geom::Size,
+    active_motion: bool,
+    preview_divisor: u8,
+) -> (u32, u32) {
+    let max_side = if active_motion { MAX_LIVE_PREVIEW_SIDE_PLAYING } else { MAX_LIVE_PREVIEW_SIDE_PAUSED };
+    let spec_w = out_spec.width.max(1);
+    let spec_h = out_spec.height.max(1);
+    let cap_scale = (f64::from(max_side) / f64::from(spec_w.max(spec_h))).min(1.0);
+    let base_w = ((f64::from(spec_w) * cap_scale).round() as u32).clamp(16, max_side);
+    let base_h = ((f64::from(spec_h) * cap_scale).round() as u32).clamp(16, max_side);
+    if active_motion && preview_divisor > 1 {
+        let div = u32::from(photocraft_engine::linked_seq_cache::normalize_divisor(preview_divisor));
+        ((base_w / div).max(16), (base_h / div).max(16))
+    } else {
+        (base_w, base_h)
+    }
+}
+
 pub(crate) fn preview_target_dims_with_quality(
     out_spec: photocraft_geom::Size,
     rect: Rect,
@@ -1315,8 +1336,8 @@ pub(crate) fn active_composed_camera_target(app: &PhotocraftApp, doc: &Document,
     let (_, st_cam) = effective_camera_view(app, doc, rect, safe_ppp, app.ui.view.display_aspect())?;
     let (cam_id, out_spec) = camera_view_needs_composed_preview(app, doc, &st_cam)?;
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let (pw, ph) = preview_target_dims_with_quality(out_spec, st_cam.aperture, safe_ppp, true, div);
-    let (qw, qh) = preview_target_dims_with_quality(out_spec, st_cam.aperture, safe_ppp, false, div);
+    let (pw, ph) = composed_camera_cache_dims(out_spec, true, div);
+    let (qw, qh) = composed_camera_cache_dims(out_spec, false, div);
     let (display, _) = super::display::canvas_display(app, doc, None);
     let encode_srgb = display.is_some_and(|d| d.encode_srgb);
     Some(ComposedCameraTarget {
@@ -1462,13 +1483,12 @@ pub(crate) fn is_camera_frame_cached(app: &PhotocraftApp, doc: &Document, frame:
         return false;
     };
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let ppp = app.ui.timeline.last_pixels_per_point.max(1.0);
     let content_rev = app
         .session
         .active()
         .filter(|s| s.doc.id == doc.id)
         .map_or(0, |s| s.content_revision());
-    let (w, h) = preview_target_dims_with_quality(cam.output_size(doc.size), app.last_canvas_rect, ppp, app.ui.timeline.playing, div);
+    let (w, h) = composed_camera_cache_dims(cam.output_size(doc.size), app.ui.timeline.playing, div);
     let encode_srgb = app.gpu.as_ref().is_some_and(|_| {
         super::display::canvas_display(app, doc, None).0.is_some_and(|d| d.encode_srgb)
     });
@@ -1552,6 +1572,7 @@ struct GpuCameraPreviewInput<'a> {
     pool_key: PreviewCacheKey,
     scene_fp: u64,
     scene_stamp: u64,
+    cache_enabled: bool,
 }
 
 /// Which backend supplied the current camera preview texture.
@@ -1568,11 +1589,14 @@ fn try_gpu_camera_preview(
 ) -> Option<(egui::TextureId, CameraPreviewSource)> {
     let slot_key = (inp.pool_key.camera_id, inp.pool_key.bucket_w, inp.pool_key.bucket_h, inp.value_check);
     let gpu_scene_fp = inp.scene_fp ^ if inp.encode_srgb { 0x9e37_79b9_7f4a_7c15 } else { 0 };
-    if let Some(tex_id) = inp.gpu.try_cached_camera_preview(slot_key, inp.doc.id.0, gpu_scene_fp, [inp.req_w, inp.req_h], inp.value_check) {
+    if inp.cache_enabled
+        && let Some(tex_id) = inp.gpu.try_cached_camera_preview(slot_key, inp.doc.id.0, gpu_scene_fp, [inp.req_w, inp.req_h], inp.value_check)
+    {
         return Some((tex_id, CameraPreviewSource::GpuCached));
     }
     let cam_pb_key = (inp.doc.id, gpu_scene_fp, crate::gpu_canvas::camera_playback_disp_key(inp.value_check), inp.req_w, inp.req_h);
-    if !inp.interactive_drag
+    if inp.cache_enabled
+        && !inp.interactive_drag
         && !inp.stroke_active
         && let Some((premul, _)) = playback_cache.get(cam_pb_key)
         && let Some(tex_id) = inp.gpu.upload_cached_camera_preview(
@@ -1617,7 +1641,7 @@ fn try_gpu_camera_preview(
         is_playing: inp.playing,
         scene_stamp: inp.scene_stamp,
     };
-    let capture_for_ram = !inp.interactive_drag && !inp.stroke_active && !playback_cache.contains(cam_pb_key);
+    let capture_for_ram = inp.cache_enabled && !inp.interactive_drag && !inp.stroke_active && !playback_cache.contains(cam_pb_key);
     inp.gpu
         .render_camera_preview(slot_key, gpu_scene_fp, &gpu_req, capture_for_ram)
         .ok()
@@ -1785,6 +1809,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
     let gpu_allowed = app.session.prefs().performance.effective_rendering_mode() != photocraft_engine::prefs::RenderingMode::Cpu;
     let gpu_opt = gpu_allowed.then(|| app.gpu.clone()).flatten();
 
+    let cache_enabled = super::playback_cache::playback_cache_enabled(app);
     let has_linked = photocraft_engine::video_cmds::doc_has_linked_video(doc);
     let no_overrides = live_hash == 0
         && wind_camera_override(doc, temp_cam.is_some(), render_cam, req.frame).is_none()
@@ -1814,7 +1839,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
             .puppet_live_preview
             .as_ref()
             .is_none_or(|p| p.doc_id != doc.id.0 || p.frame != req.frame);
-    if !interactive_drag && !stroke_active && has_linked && no_overrides {
+    if cache_enabled && !interactive_drag && !stroke_active && has_linked && no_overrides {
         let fast_encode_srgb = gpu_opt
             .as_ref()
             .is_some_and(|_| super::display::canvas_display(app, doc, None).0.is_some_and(|d| d.encode_srgb));
@@ -1923,6 +1948,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
                 pool_key,
                 scene_fp,
                 scene_stamp: content_stamp ^ linked_state_hash ^ extra_override_hash,
+                cache_enabled,
             },
         )
     {
@@ -1957,10 +1983,10 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
     };
 
     if !cache_hit && reusable_key.is_none() {
-        let mut ram_hit = (!interactive_drag && !stroke_active)
+        let mut ram_hit = (cache_enabled && !interactive_drag && !stroke_active)
             .then(|| camera_frame_cache().lock().unwrap_or_else(PoisonError::into_inner).get((scene_fp, target_w, target_h)))
             .flatten();
-        if ram_hit.is_none() && !interactive_drag && !stroke_active {
+        if cache_enabled && ram_hit.is_none() && !interactive_drag && !stroke_active {
             let cpu_pb_key = (doc_id, scene_fp, crate::gpu_canvas::camera_playback_disp_key(false), target_w, target_h);
             if let Some((premul, _)) = app.playback_cache.get(cpu_pb_key)
                 && premul.len() == (target_w as usize).saturating_mul(target_h as usize).saturating_mul(4)
@@ -2004,7 +2030,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
             let w = buf.rect.width().max(1);
             let h = buf.rect.height().max(1);
             let pixels = buffer_to_color32(&buf);
-            if !interactive_drag && !stroke_active {
+            if cache_enabled && !interactive_drag && !stroke_active {
                 camera_frame_cache()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -2131,12 +2157,15 @@ fn paint_live_camera_frame_preview(
         camera_view_needs_composed_preview(app, &st.doc, st_cam)?
     };
 
-    let ppp = ctx.pixels_per_point().max(1.0);
     let active_motion = app.ui.timeline.playing || is_camera_scrubbing(app);
     let div = photocraft_engine::linked_seq_cache::preview_divisor();
-    let (mut req_w, mut req_h) = preview_target_dims_with_quality(out_spec, aperture, ppp, active_motion, div);
-    if !active_motion && !is_preview_interactive_drag(app) && app.live_stroke.is_none() {
-        let (play_w, play_h) = preview_target_dims_with_quality(out_spec, aperture, ppp, true, div);
+    let (mut req_w, mut req_h) = composed_camera_cache_dims(out_spec, active_motion, div);
+    if super::playback_cache::playback_cache_enabled(app)
+        && !active_motion
+        && !is_preview_interactive_drag(app)
+        && app.live_stroke.is_none()
+    {
+        let (play_w, play_h) = composed_camera_cache_dims(out_spec, true, div);
         if [play_w, play_h] != [req_w, req_h]
             && let Some((doc_arc, content_rev)) = app
                 .session
@@ -3392,6 +3421,31 @@ mod tests {
         assert!(camera_frame_cache_stats_live().1 > 0);
         clear_camera_frame_cache();
         assert_eq!(camera_frame_cache_stats_live(), (0, 0));
+    }
+
+    #[test]
+    fn composed_camera_cache_dims_stay_invariant_across_panel_resizes() {
+        use photocraft_doc::{CameraMultiplane, CameraRig, CameraTrack, Timeline};
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut doc = Document::new("cam-inv", photocraft_geom::Size::new(1920, 1080), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 6, current: 0, work_start: 0, work_end: 6, ..Default::default() });
+        let cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        doc.cameras = Some(CameraRig::from_single(cam));
+        app.ui.timeline.camera_view_active = true;
+
+        app.last_canvas_rect = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 180.0));
+        let t_small = active_composed_camera_target(&app, &doc, 1.0).expect("small target");
+
+        app.last_canvas_rect = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let t_large = active_composed_camera_target(&app, &doc, 2.0).expect("large target");
+
+        assert_eq!(t_small.play_size, t_large.play_size);
+        assert_eq!(t_small.paused_size, t_large.paused_size);
     }
 
     #[test]
