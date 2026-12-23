@@ -117,6 +117,9 @@ fn invoke_early_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str,
     if id == "help.checkForUpdates" {
         return Some(crate::updates_ui::check(app, ctx, params.clone()));
     }
+    if let Some(r) = crate::session_diagnostics::menu(app, id, params) {
+        return Some(r);
+    }
     // Layer › Copy CSS: the engine writes the CSS, the clipboard is the shell's (#9372).
     if id == photocraft_engine::layer_css_cmds::ID {
         return Some(app.run(id, params.clone()).inspect(|r| {

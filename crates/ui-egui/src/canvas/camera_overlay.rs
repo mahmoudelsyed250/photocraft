@@ -1621,6 +1621,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
     app: &mut PhotocraftApp,
     req: &CameraPreviewRequest<'_>,
 ) -> Option<(egui::TextureId, CameraPreviewSource)> {
+    let diag_t0 = app.session_diag.is_tracking_camera().then(crate::gpu_canvas::now_ms);
     let stroke_active = req.throttle_stroke && app.live_stroke.is_some();
     let interactive_drag = is_preview_interactive_drag(app);
     let (doc_arc, content_stamp, revision, live_hash) = {
@@ -1733,9 +1734,18 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
             },
         )
     {
+        if let Some(t0) = diag_t0 {
+            let kind = match src {
+                CameraPreviewSource::GpuCached => crate::session_diagnostics::CameraFrameSourceKind::GpuCached,
+                CameraPreviewSource::GpuLive => crate::session_diagnostics::CameraFrameSourceKind::GpuLive,
+                CameraPreviewSource::Cpu => crate::session_diagnostics::CameraFrameSourceKind::CpuCached,
+            };
+            crate::session_diagnostics::note_camera_preview(app, crate::gpu_canvas::now_ms() - t0, kind);
+        }
         return Some((tex_id, src));
     }
 
+    let mut cpu_rendered = false;
     let half_res = stroke_active || interactive_drag;
     let target_w = if half_res { (req_w / 2).max(16) } else { req_w };
     let target_h = if half_res { (req_h / 2).max(16) } else { req_h };
@@ -1796,6 +1806,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
                 }
             };
             let _draft = if interactive_drag { Some(photocraft_compose::InteractiveDraftGuard::enter()) } else { None };
+            cpu_rendered = true;
             let buf = photocraft_compose::camera::render_camera_frame(resolved_doc, render_cam, req.frame, tl.fps, target_w, target_h);
             drop(_draft);
             let w = buf.rect.width().max(1);
@@ -1824,7 +1835,18 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
     }
 
     let cache = app.ui.timeline.camera_preview_cache.get_mut_touch(reusable_key.unwrap_or(pool_key))?;
-    resolve_preview_texture_id(cache, req.ctx, req.value_check).map(|id| (id, CameraPreviewSource::Cpu))
+    let res = resolve_preview_texture_id(cache, req.ctx, req.value_check).map(|id| (id, CameraPreviewSource::Cpu));
+    if res.is_some()
+        && let Some(t0) = diag_t0
+    {
+        let kind = if cpu_rendered {
+            crate::session_diagnostics::CameraFrameSourceKind::CpuLive
+        } else {
+            crate::session_diagnostics::CameraFrameSourceKind::CpuCached
+        };
+        crate::session_diagnostics::note_camera_preview(app, crate::gpu_canvas::now_ms() - t0, kind);
+    }
+    res
 }
 
 pub(crate) fn camera_has_composed_fx_live(

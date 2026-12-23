@@ -234,6 +234,7 @@ impl PhotocraftApp {
             jobs: Default::default(),
             playback_cache: Default::default(),
             playback_prerender: Default::default(),
+            session_diag: Default::default(),
             last_user_activity_time: 0.0,
             audio_player: Default::default(),
             #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
@@ -243,6 +244,7 @@ impl PhotocraftApp {
         prefs_ui::load(&mut app);
         layers_panel_ui::restore_options(&mut app);
         histogram_panel::restore_options(&mut app);
+        crate::session_diagnostics::restore_options(&mut app);
         // After the saved preferences, which say whether the set was already offered.
         kys_import::offer_import(&mut app);
         // File › Scripts › Script Events Manager: "Start Application".

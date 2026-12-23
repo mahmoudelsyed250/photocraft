@@ -33,6 +33,7 @@ pub fn is_live(id: &str) -> bool {
         || crate::preset_panels::handles(id)
         || crate::type_panels_ui::handles(id)
         || crate::timeline_ui::handles(id)
+        || crate::session_diagnostics::handles(id)
 }
 
 /// Commands outside the catalogue that belong right after a catalogue item: `(id, after)`.
@@ -189,11 +190,23 @@ pub fn menu_items(app: &PhotocraftApp) -> Vec<MenuItem> {
         let before = items.iter().position(|i| i.id == "help.systemInfo" || i.id == "help.about").unwrap_or(items.len());
         items.insert(before, update);
     }
-    // Help: the link items and update check, a separator, then System Info and About.
+    // Help: the link items and update check, a separator, then Session Diagnostics, System Info and About.
     if let Some(at) = items.iter().position(|i| i.id == "help.systemInfo" || i.id == "help.about") {
         items.insert(
             at,
             MenuItem { id: "---".into(), label: "---".into(), path: vec!["Help".into()], shortcut: None, enabled: false, checked: None, color: None },
+        );
+        items.insert(
+            at + 1,
+            MenuItem {
+                id: crate::session_diagnostics::MENU_ID.into(),
+                label: "Session Diagnostics…".into(),
+                path: vec!["Help".into()],
+                shortcut: None,
+                enabled: true,
+                checked: crate::session_diagnostics::checked(app, crate::session_diagnostics::MENU_ID),
+                color: None,
+            },
         );
     }
     // Window: the open documents in tab order, after a separator, the active one checked.

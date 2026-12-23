@@ -19,6 +19,7 @@ impl PhotocraftApp {
         }
         let stages = std::mem::take(&mut self.perf.stage);
         let stages = self.slow_frames.finish(stages, gpu_canvas::now_ms(), self.perf.gpu, self.perf.gpu_ms);
+        crate::session_diagnostics::record_frame(self, &stages);
         let info = &self.perf.gpu_info;
         self.stroke_trace.frame(&stages, stages.stroking, || {
             let gpu = format!("{} {}", info.backend, info.adapter).trim().to_string();

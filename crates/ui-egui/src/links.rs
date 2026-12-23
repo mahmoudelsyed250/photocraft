@@ -113,6 +113,7 @@ mod tests {
                 "help.reportIssue",
                 "help.checkForUpdates",
                 "---",
+                "help.sessionDiagnostics",
                 "help.systemInfo",
                 "help.about"
             ]

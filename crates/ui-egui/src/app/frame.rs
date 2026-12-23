@@ -119,8 +119,10 @@ impl PhotocraftApp {
                     ctx.request_repaint();
                 }
                 if self.fonts_ready {
+                    crate::session_diagnostics::handle_shortcut(self, ctx);
                     shortcuts::handle(self, ctx);
                 } else {
+                    crate::session_diagnostics::handle_shortcut(self, ctx);
                     type_tool::controls_only(self, ctx);
                 }
             }
@@ -202,10 +204,18 @@ impl PhotocraftApp {
                 self.ui.timeline.last_drag_hover_ms,
                 now_ms,
             );
+            let drop_count = dropped.len();
+            let hover_lag = if self.ui.timeline.last_drag_hover_ms > 0.0 {
+                (now_ms - self.ui.timeline.last_drag_hover_ms).max(0.0)
+            } else {
+                0.0
+            };
             self.ui.timeline.last_drag_hover_pos = None;
             self.ui.timeline.last_drag_hover_ms = 0.0;
             self.ui.timeline.hover_files_count = 0;
+            let drop_t0 = gpu_canvas::now_ms();
             self.open_dropped(ctx, dropped, at);
+            crate::session_diagnostics::record_file_drop(self, drop_count, hover_lag, gpu_canvas::now_ms() - drop_t0);
             // Files dragged in from another app's window: bring PhotoCraft forward on immediate
             // drops (#5687), or gently alert the taskbar if a delayed drop finished after the user
             // already switched away to another app.
@@ -470,6 +480,7 @@ impl PhotocraftApp {
         canvas::extra_windows(self, &ctx);
         notices::show(self, &ctx);
         updates_ui::show(self, &ctx);
+        crate::session_diagnostics::show_ui(self, &ctx);
         gpu_status::show_fallback(self, &ctx);
         kys_import::show_offer(self, &ctx);
         if self.titlebar_modal_drag(chrome) {

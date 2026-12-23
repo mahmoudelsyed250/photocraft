@@ -194,6 +194,7 @@ impl PhotocraftApp {
         self.perf.command_ms = gpu_canvas::now_ms() - t0;
         if self.run_depth == 1 {
             self.perf.stage.command(id, self.perf.command_ms);
+            crate::session_diagnostics::record_command(self, id, self.perf.command_ms, r.is_ok(), r.as_ref().err().map(String::as_str));
         }
         match &r {
             Ok(_) => {

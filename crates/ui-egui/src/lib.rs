@@ -54,6 +54,7 @@ pub mod preset_files_ui;
 pub mod proxy;
 pub mod render_path;
 pub mod screenshot;
+pub mod session_diagnostics;
 pub mod state;
 pub mod texel_guard;
 pub mod theme;
@@ -779,6 +780,7 @@ pub struct PhotocraftApp {
     pub jobs: jobs_ui::JobsUi,
     pub(crate) playback_cache: canvas::playback_cache::PlaybackCache,
     pub(crate) playback_prerender: canvas::playback_cache::PlaybackPreRender,
+    pub(crate) session_diag: session_diagnostics::SessionDiagnostics,
     pub(crate) last_user_activity_time: f64,
     pub(crate) audio_player: panels::timeline_audio::AudioPlayer,
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
