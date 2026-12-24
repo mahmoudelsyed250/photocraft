@@ -1114,6 +1114,12 @@ pub struct TimelineUi {
     /// Confirmation modal visibility before deleting the document timeline.
     #[serde(default, skip)]
     pub delete_confirm_open: bool,
+    /// Whether the user has already confirmed using a Step / Hold value > 100 in this session.
+    #[serde(default, skip)]
+    pub high_step_hold_confirmed: bool,
+    /// Pending Step / Hold (> 100) command awaiting one-time per-session confirmation.
+    #[serde(default, skip)]
+    pub(crate) pending_high_step_confirm: Option<PendingHighStepConfirm>,
     /// Playback caching policy (`Off`, `Manual`, `Auto` default, `On`).
     #[serde(default)]
     pub cache_mode: PlaybackCacheMode,
@@ -1315,6 +1321,8 @@ impl Default for TimelineUi {
             playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState::default(),
             playblast_fallback: None,
             delete_confirm_open: false,
+            high_step_hold_confirmed: false,
+            pending_high_step_confirm: None,
             cache_mode: PlaybackCacheMode::Auto,
             cache_bar_visibility: CacheBarVisibility::Hidden,
             cache_auto_range: PlaybackCacheAutoRange::NearPlayhead,
@@ -5082,6 +5090,7 @@ struct TimelineFrameCollect {
     set_cache_purge_confirm_until: Option<f64>,
     reset_cache_policy_auto: bool,
     open_delete_confirm: bool,
+    set_step_request: Option<u32>,
     toggle_cel_kind_popup: bool,
     cel_kind_btn_rect: Option<Rect>,
     toggle_capture_popup: bool,
@@ -5560,6 +5569,18 @@ struct HeaderRowState<'a> {
     collected: &'a mut TimelineFrameCollect,
 }
 
+/// Values up to this threshold apply immediately; values in `101..=500` ask once per session.
+pub(crate) const HIGH_STEP_HOLD_WARN_THRESHOLD: u32 = 100;
+
+/// Pending high Step / Hold (> 100) command awaiting one-time per-session user confirmation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingHighStepConfirm {
+    pub label: String,
+    pub value: u32,
+    pub command: &'static str,
+    pub params: Value,
+}
+
 fn render_step_control(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -5571,7 +5592,7 @@ fn render_step_control(
     let max_step = photocraft_doc::video::MAX_STEP;
     let shorter = step.saturating_sub(1).max(1);
     if shorter != step && crate::icons::button_with_icon_size(ui, "minus", 26.0, 14.5, false, tl!("Shorter drawing step")).clicked() {
-        collected.actions.push(("animation.setStep", json!({ "step": shorter })));
+        collected.set_step_request = Some(shorter);
     }
     ui.label(RichText::new(tl!("Step")).size(11.5).color(t.text_dim));
     if scene_open {
@@ -5582,17 +5603,28 @@ fn render_step_control(
             *step_input = step.to_string();
         }
         let s_resp = ui
-            .add_sized(vec2(38.0, 26.0), egui::TextEdit::singleline(step_input).id(step_id).font(egui::FontId::proportional(11.5)))
-            .on_hover_text(tl!("Drawing Step (1..=24)"));
+            .add_sized(vec2(46.0, 26.0), egui::TextEdit::singleline(step_input).id(step_id).font(egui::FontId::proportional(11.5)))
+            .on_hover_text(tl!("Drawing Step (1..=500)"));
         s_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Drawing step")));
-        let enter = s_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if s_resp.lost_focus() || enter {
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if esc && (s_resp.has_focus() || s_resp.lost_focus()) {
+            *step_input = step.to_string();
+            ui.ctx().memory_mut(|m| m.surrender_focus(step_id));
+        } else if (s_resp.has_focus() && enter) || (s_resp.lost_focus() && !esc) {
             if let Ok(n) = step_input.trim().parse::<u32>() {
                 let clamped = n.clamp(1, max_step);
                 if clamped != step {
-                    collected.actions.push(("animation.setStep", json!({ "step": clamped })));
+                    collected.set_step_request = Some(clamped);
                 }
-                *step_input = clamped.to_string();
+                if enter && clamped > HIGH_STEP_HOLD_WARN_THRESHOLD {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(step_id));
+                }
+                *step_input = if clamped > HIGH_STEP_HOLD_WARN_THRESHOLD {
+                    step.to_string()
+                } else {
+                    clamped.to_string()
+                };
             } else {
                 *step_input = step.to_string();
             }
@@ -5600,7 +5632,7 @@ fn render_step_control(
     }
     let longer = step.saturating_add(1).min(max_step);
     if longer != step && crate::icons::button_with_icon_size(ui, "plus", 26.0, 14.5, false, tl!("Longer drawing step")).clicked() {
-        collected.actions.push(("animation.setStep", json!({ "step": longer })));
+        collected.set_step_request = Some(longer);
     }
 }
 
@@ -8102,10 +8134,52 @@ fn apply_live_preview_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &
     }
 }
 
+/// Executes a Step / Hold command immediately when `value <= 100` or the user has already
+/// confirmed high values in this session; otherwise opens the one-time per-session modal.
+pub(crate) fn request_or_run_step_hold(
+    app: &mut PhotocraftApp,
+    label: &str,
+    value: u32,
+    command: &'static str,
+    params: Value,
+) {
+    if value <= HIGH_STEP_HOLD_WARN_THRESHOLD || app.ui.timeline.high_step_hold_confirmed {
+        app.ui.timeline.pending_high_step_confirm = None;
+        if let Err(e) = app.run(command, params) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+        return;
+    }
+    app.ui.timeline.anim_fx_live_preview = None;
+    app.ui.timeline.pending_high_step_confirm = Some(PendingHighStepConfirm {
+        label: label.to_owned(),
+        value,
+        command,
+        params,
+    });
+}
+
+fn apply_step_request(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, req: Option<u32>) {
+    let Some(target_step) = req else { return };
+    request_or_run_step_hold(
+        app,
+        "Timeline Step",
+        target_step,
+        "animation.setStep",
+        json!({ "step": target_step }),
+    );
+    if app.ui.timeline.pending_high_step_confirm.is_some() {
+        app.ui.timeline.step_input = tl.as_ref().map_or(1, |t| t.step).to_string();
+        ctx.request_repaint();
+    }
+}
+
 fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<photocraft_doc::Timeline>, c: TimelineFrameCollect) {
     apply_timeline_toggles(app, ctx, tl, &c);
     apply_live_preview_toggles(app, ctx, &c);
     apply_playback_toggle(app, ctx, c.stop_play, c.toggle_play, c.scrubbed_frame.is_some());
+    apply_step_request(app, ctx, tl, c.set_step_request);
     if let Some(spd) = c.set_playback_speed {
         app.ui.timeline.playback_speed = spd.clamp(0.25, 2.0);
         if app.ui.timeline.playing {
@@ -9183,6 +9257,72 @@ fn render_delete_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, t: 
     }
 }
 
+pub(crate) fn render_high_step_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, t: &Tokens) {
+    let Some(pending) = app.ui.timeline.pending_high_step_confirm.clone() else {
+        return;
+    };
+    if app.session.active().is_none() {
+        app.ui.timeline.pending_high_step_confirm = None;
+        return;
+    }
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("high-step-hold-confirm")).show(ctx, |ui| {
+        ui.set_max_width(390.0);
+        ui.label(RichText::new(tl!("High Step / Hold Value")).font(crate::theme::semibold(15.0)));
+        ui.add_space(4.0);
+        crate::widgets::hairline(ui);
+        ui.add_space(8.0);
+        ui.label(format!(
+            "Set {} to {} frames (above {})?",
+            pending.label, pending.value, HIGH_STEP_HOLD_WARN_THRESHOLD
+        ));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tl!("Values up to 500 are supported. This prompt is shown once per session."))
+                .small()
+                .color(t.text_dim),
+        );
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let ok_btn = egui::Button::new(RichText::new(tl!("Confirm")).color(t.primary_text))
+                .fill(t.accent)
+                .corner_radius(egui::CornerRadius::from(t.radius_sm))
+                .min_size(vec2(84.0, 28.0));
+            if ui.add(ok_btn).clicked() {
+                confirm = true;
+            }
+            if crate::widgets::secondary_button(ui, tl!("Cancel"), 84.0).clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if modal.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cancel = true;
+    }
+    if confirm {
+        app.ui.timeline.high_step_hold_confirmed = true;
+        app.ui.timeline.pending_high_step_confirm = None;
+        app.ui.timeline.anim_fx_live_preview = None;
+        if let Err(e) = app.run(pending.command, pending.params) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+        if let Some(step) = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map(|tl| tl.step) {
+            app.ui.timeline.step_input = step.to_string();
+        }
+        ctx.request_repaint();
+    } else if cancel {
+        app.ui.timeline.pending_high_step_confirm = None;
+        app.ui.timeline.anim_fx_live_preview = None;
+        if let Some(step) = app.session.active().and_then(|st| st.doc.timeline.as_ref()).map(|tl| tl.step) {
+            app.ui.timeline.step_input = step.to_string();
+        }
+        ctx.request_repaint();
+    }
+}
+
 fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
     if app.ui.timeline.pending_open_anim_fx {
         app.ui.timeline.pending_open_anim_fx = false;
@@ -9291,6 +9431,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         cel_kind_popup_window(app, ctx);
         capture_popup_window(app, ctx);
     }
+    render_high_step_confirm_modal(app, ctx, &t);
 
     camera_studio_window(app, ctx);
     camera_settings_window(app, ctx);
@@ -9724,6 +9865,7 @@ fn collect_linked_prefetch_target(
         doc_size: ctx.doc.size,
         target_fmt: ctx.target_fmt,
         preview_divisor: ctx.div,
+        doc_is_srgb: photocraft_engine::linked_seq_cache::doc_is_srgb(ctx.doc),
     })
 }
 
@@ -11511,5 +11653,73 @@ mod tests {
             let decoded: CacheBarVisibility = serde_json::from_str(&encoded).expect("deserialize CacheBarVisibility");
             assert_eq!(decoded, mode);
         }
+    }
+
+    #[test]
+    fn high_step_hold_confirmation_is_once_per_session_and_cancel_reverts() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 32, "height": 32})).expect("new doc");
+        app.run("timeline.create", json!({"duration": 24, "fps": 24.0})).expect("timeline");
+        app.run("layer.videoLayers.newBlankVideoLayer", json!({})).expect("video layer");
+        let lid = app.session.active().expect("doc").active_layer.expect("layer");
+
+        // Values <= 100 apply immediately without opening any confirmation modal.
+        request_or_run_step_hold(&mut app, "Timeline Step", 100, "animation.setStep", json!({ "step": 100 }));
+        assert_eq!(app.session.active().unwrap().doc.timeline.as_ref().unwrap().step, 100);
+        assert!(!app.ui.timeline.high_step_hold_confirmed);
+        assert!(app.ui.timeline.pending_high_step_confirm.is_none());
+
+        // First request > 100 queues confirmation without mutating the document.
+        request_or_run_step_hold(&mut app, "Timeline Step", 300, "animation.setStep", json!({ "step": 300 }));
+        assert_eq!(app.session.active().unwrap().doc.timeline.as_ref().unwrap().step, 100);
+        assert!(app.ui.timeline.pending_high_step_confirm.is_some());
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(640.0, 420.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    let t = Tokens::get(ui.ctx());
+                    render_high_step_confirm_modal(app, ui.ctx(), &t);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(3);
+
+        // Cancel leaves high_step_hold_confirmed = false and keeps step at 100.
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(!h.state().ui.timeline.high_step_hold_confirmed);
+        assert!(h.state().ui.timeline.pending_high_step_confirm.is_none());
+        assert_eq!(h.state().session.active().unwrap().doc.timeline.as_ref().unwrap().step, 100);
+
+        // Requesting > 100 again prompts again; Confirm applies 300 and unlocks the rest of the session.
+        request_or_run_step_hold(h.state_mut(), "Timeline Step", 300, "animation.setStep", json!({ "step": 300 }));
+        assert!(h.state().ui.timeline.pending_high_step_confirm.is_some());
+        h.run_steps(3);
+        h.get_by_label("Confirm").click();
+        h.run_steps(3);
+        assert!(h.state().ui.timeline.high_step_hold_confirmed);
+        assert!(h.state().ui.timeline.pending_high_step_confirm.is_none());
+        assert_eq!(h.state().session.active().unwrap().doc.timeline.as_ref().unwrap().step, 300);
+
+        // Subsequent values > 100 (up to 500) in Timeline or Anim FX apply immediately without prompting.
+        request_or_run_step_hold(h.state_mut(), "Timeline Step", 500, "animation.setStep", json!({ "step": 500 }));
+        assert!(h.state().ui.timeline.pending_high_step_confirm.is_none());
+        assert_eq!(h.state().session.active().unwrap().doc.timeline.as_ref().unwrap().step, 500);
+
+        request_or_run_step_hold(
+            h.state_mut(),
+            "Anim FX Timing Step",
+            250,
+            "animation.fx.set",
+            json!({ "layer": lid.0, "timing": { "stepFrames": 250 }, "lineBoil": { "enabled": true, "holdFrames": 400 } }),
+        );
+        assert!(h.state().ui.timeline.pending_high_step_confirm.is_none());
+        let fx = h.state().session.active().unwrap().doc.layer(lid).unwrap().anim_fx.as_deref().unwrap();
+        assert_eq!(fx.timing.step_frames, 250);
+        assert_eq!(fx.line_boil.hold_frames, 400);
     }
 }

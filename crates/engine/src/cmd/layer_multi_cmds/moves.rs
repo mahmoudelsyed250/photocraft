@@ -121,6 +121,7 @@ struct VideoMoveMeta {
     doc_id: u64,
     doc_size: photocraft_geom::Size,
     fmt: photocraft_color::PixelFormat,
+    doc_is_srgb: bool,
     cur: usize,
     dx: i32,
     dy: i32,
@@ -175,7 +176,7 @@ fn translate_linked_video_whole(before: &Document, l: &mut Layer, meta: VideoMov
         m.surface = move_surface(&m.surface, meta.dx, meta.dy, None);
     }
     crate::vector_cmds::translate_vectors_wrapped(before, l, f64::from(meta.dx), f64::from(meta.dy), None);
-    crate::video_cmds::sync_layer_linked_now(meta.doc_id, l, meta.cur, meta.doc_size, meta.fmt);
+    crate::video_cmds::sync_layer_linked_now(meta.doc_id, l, meta.cur, meta.doc_size, meta.fmt, meta.doc_is_srgb);
 }
 
 fn translate_cels_subset(
@@ -189,7 +190,15 @@ fn translate_cels_subset(
     for &cid in cels {
         let Some(cel) = v.cel_mut(cid) else { continue };
         if let (Some(idx), Some(seq)) = (cel.linked_index, linked.as_ref())
-            && let Ok(surf) = crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, meta.doc_size, target_fmt, 1, true)
+            && let Ok(surf) = crate::linked_seq_cache::resolve_linked_surface_with_quality_srgb(
+                seq,
+                idx,
+                meta.doc_size,
+                target_fmt,
+                1,
+                true,
+                meta.doc_is_srgb,
+            )
         {
             cel.surface = surf;
             cel.linked_index = None;
@@ -216,6 +225,7 @@ fn apply_video_moves(doc: &mut Document, ctx: &VideoMovesCtx<'_>) -> Result<()> 
         doc_id: doc.id.0,
         doc_size: doc.size,
         fmt: doc.pixel_format(),
+        doc_is_srgb: crate::linked_seq_cache::doc_is_srgb(doc),
         cur: doc.timeline.as_ref().map_or(0, |t| t.current),
         dx: ctx.dx,
         dy: ctx.dy,

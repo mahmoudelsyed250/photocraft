@@ -1097,6 +1097,7 @@ fn check_selected_cels_budget(
 struct WarpCelsCtx<'a> {
     doc_size: photocraft_geom::Size,
     fmt: PixelFormat,
+    doc_is_srgb: bool,
     sel: Option<&'a Surface>,
     h: &'a Homography,
     interp: Interp,
@@ -1153,7 +1154,15 @@ fn materialize_and_warp_cels(
         let Some(cel) = v.cel(cid) else { continue };
         let surf = if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
             let target_fmt = PixelFormat::new(ctx.fmt.mode, ctx.fmt.sample, true);
-            crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, ctx.doc_size, target_fmt, 1, true)?
+            crate::linked_seq_cache::resolve_linked_surface_with_quality_srgb(
+                seq,
+                idx,
+                ctx.doc_size,
+                target_fmt,
+                1,
+                true,
+                ctx.doc_is_srgb,
+            )?
         } else {
             cel.surface.clone()
         };
@@ -1188,8 +1197,9 @@ fn apply_frame_targets(
     let doc_id = doc.id.0;
     let doc_size = doc.size;
     let fmt = doc.pixel_format();
+    let doc_is_srgb = crate::linked_seq_cache::doc_is_srgb(doc);
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
-    let warp_ctx = WarpCelsCtx { doc_size, fmt, sel, h, interp, ctl };
+    let warp_ctx = WarpCelsCtx { doc_size, fmt, doc_is_srgb, sel, h, interp, ctl };
     let mut handled = std::collections::HashSet::new();
     for (lid, frames) in targets {
         let Some(l) = doc.layer_mut(*lid) else { continue };
@@ -1210,7 +1220,7 @@ fn apply_frame_targets(
         }
         transform_linked_masks(l, sel, h, affine, interp)?;
         if used_linked_fast {
-            crate::video_cmds::sync_layer_linked_now(doc_id, l, cur, doc_size, fmt);
+            crate::video_cmds::sync_layer_linked_now(doc_id, l, cur, doc_size, fmt, doc_is_srgb);
         }
     }
     if !handled.is_empty() {
@@ -1225,6 +1235,7 @@ struct LinkedSyncMeta {
     cur: usize,
     doc_size: photocraft_geom::Size,
     fmt: PixelFormat,
+    doc_is_srgb: bool,
 }
 
 fn transform_whole_linked_layer(
@@ -1244,7 +1255,7 @@ fn transform_whole_linked_layer(
         apply_linked_affine_transform(v, a, warp.h, warp.interp, warp.ctl)?;
     }
     transform_linked_masks(l, None, warp.h, Some(a), warp.interp)?;
-    crate::video_cmds::sync_layer_linked_now(meta.doc_id, l, meta.cur, meta.doc_size, meta.fmt);
+    crate::video_cmds::sync_layer_linked_now(meta.doc_id, l, meta.cur, meta.doc_size, meta.fmt, meta.doc_is_srgb);
     Ok(())
 }
 
@@ -1321,8 +1332,9 @@ fn transform_doc(
         cur: doc.timeline.as_ref().map_or(0, |t| t.current),
         doc_size: doc.size,
         fmt: doc.pixel_format(),
+        doc_is_srgb: crate::linked_seq_cache::doc_is_srgb(doc),
     };
-    let whole_warp = WarpCelsCtx { doc_size: meta.doc_size, fmt: meta.fmt, sel: None, h, interp, ctl };
+    let whole_warp = WarpCelsCtx { doc_size: meta.doc_size, fmt: meta.fmt, doc_is_srgb: meta.doc_is_srgb, sel: None, h, interp, ctl };
     let mut taken = Vec::new();
     for &id in ids {
         if handled_videos.contains(&id) {

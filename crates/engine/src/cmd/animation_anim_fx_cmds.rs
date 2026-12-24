@@ -189,7 +189,7 @@ struct TimingPatch {
     end_frame: Option<Option<u32>>,
     fade_in_frames: Option<u32>,
     fade_out_frames: Option<u32>,
-    step_frames: Option<u8>,
+    step_frames: Option<u32>,
 }
 
 impl TimingPatch {
@@ -215,7 +215,7 @@ impl TimingPatch {
             end_frame,
             fade_in_frames: opt_u32(cmd, o, "fadeInFrames", 0, MAX_ANIM_FX_FADE_FRAMES)?,
             fade_out_frames: opt_u32(cmd, o, "fadeOutFrames", 0, MAX_ANIM_FX_FADE_FRAMES)?,
-            step_frames: opt_u8(cmd, o, "stepFrames", 0, MAX_ANIM_FX_STEP_FRAMES)?,
+            step_frames: opt_u32(cmd, o, "stepFrames", 0, MAX_ANIM_FX_STEP_FRAMES)?,
         })
     }
 
@@ -693,7 +693,7 @@ struct LineBoilPatch {
     enabled: Option<bool>,
     amplitude_px: Option<f32>,
     scale_px: Option<f32>,
-    hold_frames: Option<u8>,
+    hold_frames: Option<u32>,
     loop_steps: Option<u8>,
     seed: Option<u32>,
 }
@@ -704,7 +704,7 @@ impl LineBoilPatch {
             enabled: opt_bool(cmd, o, "enabled")?,
             amplitude_px: opt_f32(cmd, o, "amplitudePx", 0.0, MAX_LINE_BOIL_AMPLITUDE_PX)?,
             scale_px: opt_f32(cmd, o, "scalePx", MIN_LINE_BOIL_SCALE_PX, MAX_LINE_BOIL_SCALE_PX)?,
-            hold_frames: opt_u8(cmd, o, "holdFrames", 0, MAX_LINE_BOIL_HOLD_FRAMES)?,
+            hold_frames: opt_u32(cmd, o, "holdFrames", 0, MAX_LINE_BOIL_HOLD_FRAMES)?,
             loop_steps: opt_u8(cmd, o, "loopSteps", 0, MAX_LINE_BOIL_LOOP_STEPS)?,
             seed: opt_u32(cmd, o, "seed", 0, u32::MAX)?,
         })
@@ -2017,7 +2017,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Anim FX",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?,"stepFrames":0..24?}?,"wave":{"enabled":bool?,"amplitudePx":0..600?,"wavelengthPx":8..6000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-3..3?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?,"syncCameraWind":bool?,"cameraWindResponse":0..3?}?,"turbulence":{"enabled":bool?,"strengthPx":0..600?,"scalePx":8..6000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?,"occluderLayer":id|null?,"occluderStrength":0..1?,"occluderInvert":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..300?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..350?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..150?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..64?,"scalePx":4..200?,"holdFrames":0..24?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-16000..16000?,"speedYPxS":-16000..16000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..256?,"matteLayer":id|null?,"mattePinsMotion":bool?}?}"##,
+            params: r##"{"layer":id?,"enabled":bool?,"timing":{"speed":0..10?,"phaseOffset":-100..100?,"seamlessLoop":bool?,"loopFrames":0..100000?,"startFrame":0..1000000?,"endFrame":null|0..1000000?,"fadeInFrames":0..10000?,"fadeOutFrames":0..10000?,"stepFrames":0..500?}?,"wave":{"enabled":bool?,"amplitudePx":0..600?,"wavelengthPx":8..6000?,"frequencyHz":0..10?,"angleDeg":-360..360?,"swayBias":-3..3?,"anchorMode":"none|bottom|top|left|right|center"?,"anchorSoftness":0..1?,"syncCameraWind":bool?,"cameraWindResponse":0..3?}?,"turbulence":{"enabled":bool?,"strengthPx":0..600?,"scalePx":8..6000?,"speedHz":0..10?,"octaves":1..4?,"swirlAmount":-1..1?,"seed":u32?}?,"lightRays":{"enabled":bool?,"sourceX":-1..2?,"sourceY":-1..2?,"intensity":0..3?,"length":0.05..2?,"threshold":0..1?,"samples":8..64?,"shimmerAmount":0..1?,"shimmerSpeed":0..10?,"colorRgb":[r,g,b]?,"blendAdditive":bool?,"occluderLayer":id|null?,"occluderStrength":0..1?,"occluderInvert":bool?}?,"water":{"enabled":bool?,"horizonY":0..1?,"waveAmplitudePx":0..300?,"waveFrequency":1..80?,"perspectiveScale":0..4?,"speedHz":0..10?,"shimmerStrength":0..1?,"tintRgb":[r,g,b]?,"tintOpacity":0..1?,"reflectionOpacity":0..1?,"fadeDepth":0..1?}?,"celShading":{"enabled":bool?,"lightAngleDeg":-360..360?,"shadowWidthPx":0..350?,"shadowSoftness":0..1?,"shadowColorRgb":[r,g,b]?,"shadowOpacity":0..1?,"shadowMultiply":bool?,"rimEnabled":bool?,"rimWidthPx":0..150?,"rimSoftness":0..1?,"rimIntensity":0..2?,"rimColorRgb":[r,g,b]?,"rimAdditive":bool?,"preserveLineart":0..1?}?,"lineBoil":{"enabled":bool?,"amplitudePx":0..64?,"scalePx":4..200?,"holdFrames":0..500?,"loopSteps":0..64?,"seed":u32?}?,"drift":{"enabled":bool?,"speedXPxS":-16000..16000?,"speedYPxS":-16000..16000?,"wrapX":bool?,"wrapY":bool?}?,"motionMask":{"enabled":bool?,"invert":bool?,"featherPx":0..256?,"matteLayer":id|null?,"mattePinsMotion":bool?}?}"##,
             enabled: has_layer_target,
             run: fx_set,
             journal: true,
@@ -2744,7 +2744,7 @@ mod tests {
             json!({ "lineBoil": { "amplitudePx": f32::NAN } }),
             json!({ "lineBoil": { "scalePx": 3.0 } }),
             json!({ "lineBoil": { "scalePx": 250.0 } }),
-            json!({ "lineBoil": { "holdFrames": 25 } }),
+            json!({ "lineBoil": { "holdFrames": 501 } }),
             json!({ "lineBoil": { "holdFrames": -1 } }),
             json!({ "lineBoil": { "loopSteps": 65 } }),
             json!({ "lineBoil": { "seed": -1 } }),
@@ -2836,11 +2836,28 @@ mod tests {
         assert_eq!(s.execute("edit.redo", json!({})).unwrap(), true);
         assert_eq!(s.execute("animation.fx.get", json!({ "layer": hero_id.0 })).unwrap()["motionMaskMeta"]["matteLayer"], ref_id.0);
 
+        // High stepFrames and holdFrames values (300 and 500) succeed cleanly.
+        for val in [300u32, 500] {
+            s.execute(
+                "animation.fx.set",
+                json!({
+                    "layer": hero_id.0,
+                    "timing": { "stepFrames": val },
+                    "lineBoil": { "enabled": true, "holdFrames": val },
+                }),
+            )
+            .unwrap();
+            let g_hi = s.execute("animation.fx.get", json!({ "layer": hero_id.0 })).unwrap();
+            assert_eq!(g_hi["animFx"]["timing"]["stepFrames"], val);
+            assert_eq!(g_hi["animFx"]["lineBoil"]["holdFrames"], val);
+        }
+
         // Hostile rejection without bumping revision.
         let rev_safe = s.active().unwrap().revision;
         for (cmd, params) in [
-            ("animation.fx.set", json!({ "layer": hero_id.0, "timing": { "stepFrames": 25 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "timing": { "stepFrames": 501 } })),
             ("animation.fx.set", json!({ "layer": hero_id.0, "timing": { "stepFrames": -1 } })),
+            ("animation.fx.set", json!({ "layer": hero_id.0, "lineBoil": { "holdFrames": 501 } })),
             ("animation.fx.set", json!({ "layer": hero_id.0, "wave": { "cameraWindResponse": 3.5 } })),
             ("animation.fx.set", json!({ "layer": hero_id.0, "wave": { "cameraWindResponse": -0.1 } })),
             ("animation.fx.set", json!({ "layer": hero_id.0, "lightRays": { "occluderStrength": 1.5 } })),

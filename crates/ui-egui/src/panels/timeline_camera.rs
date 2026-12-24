@@ -1129,7 +1129,7 @@ fn paint_pose_framing_tools(
                     "layer": layer_id,
                     "startFrame": sf,
                     "endFrame": ef,
-                    "step": state.tl.step.clamp(1, 24),
+                    "step": state.tl.step.clamp(1, photocraft_doc::video::MAX_STEP),
                     "smoothing": 0.45,
                     "padding": 1.20,
                     "trackZoom": false,

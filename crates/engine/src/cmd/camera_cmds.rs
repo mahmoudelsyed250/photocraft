@@ -2841,12 +2841,13 @@ fn parse_follow_layer_params(s: &Session, cmd: &str, p: &Value) -> Result<Follow
     if end_frame < start_frame {
         return Err(bad(cmd, "`endFrame` must be >= `startFrame`"));
     }
+    let max_step = photocraft_doc::video::MAX_STEP;
     let step = match p.get("step").filter(|v| !v.is_null()) {
         Some(v) => v
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| (1..=24).contains(n))
-            .ok_or_else(|| bad(cmd, "`step` must be an integer in 1..=24"))?,
+            .filter(|n| (1..=max_step).contains(n))
+            .ok_or_else(|| bad(cmd, format!("`step` must be an integer in 1..={max_step}")))?,
         None => 2,
     };
     let smoothing = opt_f32(cmd, p, "smoothing", 0.0, 0.95)?.unwrap_or(0.45);
@@ -6209,7 +6210,7 @@ mod tests {
             json!({"startFrame": 8, "endFrame": 2}),
             json!({"startFrame": 0, "endFrame": 999}),
             json!({"startFrame": 0, "endFrame": 4, "step": 0}),
-            json!({"startFrame": 0, "endFrame": 4, "step": 25}),
+            json!({"startFrame": 0, "endFrame": 4, "step": 501}),
             json!({"startFrame": 0, "endFrame": 4, "smoothing": 0.99}),
             json!({"startFrame": 0, "endFrame": 4, "padding": 0.5}),
             json!({"startFrame": 0, "endFrame": 4, "layer": 999_999}),

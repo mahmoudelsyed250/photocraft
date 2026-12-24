@@ -135,6 +135,7 @@ pub fn occludes_below(layer: &Layer, mode: photocraft_color::ColorMode) -> bool 
         && !effects::has_effects(layer)
         && !layer.has_active_anim_fx()
         && !layer.has_active_anim_motion()
+        && !layer.has_active_anim_puppet()
         && layer.excluded_channels == 0
         && !blend_if_active(layer, mode)
 }
@@ -518,8 +519,8 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         return;
     }
     let no_motion_fast = !has_spatial_motion && !has_motion_opacity;
-    if !layer.has_active_anim_fx()
-        && no_motion_fast
+    let no_anim_fast = !layer.has_active_anim_fx() && !layer.has_active_anim_puppet() && no_motion_fast;
+    if no_anim_fast
         && let Some((mut content, stroke, mask)) = shape_parts(layer, clipped, rect, cx)
     {
         advanced::composite_clipped(clipped, &mut content, scope.world_affine, cx);
@@ -531,8 +532,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         recycle_mask(mask);
         return;
     }
-    if !layer.has_active_anim_fx()
-        && no_motion_fast
+    if no_anim_fast
         && !matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_))
         && let Some(s) = layer.surface()
         && layer.blend == BlendMode::Normal
@@ -556,8 +556,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
     }
     // The row-at-a-time fast path blends like `blend_into_fill`; Transparency Shapes Layer off
     // with one of the special eight needs `blend_layer_into`'s per-pixel mask split.
-    if !layer.has_active_anim_fx()
-        && no_motion_fast
+    if no_anim_fast
         && clipped.is_empty()
         && (layer.advanced.transparency_shapes || !psblend::fill_is_special(layer.blend))
         && let Some(surf) = pixel_surface(layer)
@@ -636,7 +635,7 @@ fn shape_parts(layer: &Layer, clipped: &[Layer], rect: Rect, cx: &Ctx) -> Option
 /// the fill's interior effects beneath the vector stroke (psd-tools stroke-composite: a colour
 /// overlay leaves the stroke, the stroke effect covers it).
 fn split_parts(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<(Buffer, Buffer, Option<Vec<f32>>)> {
-    if layer.has_active_anim_fx() || layer.has_active_anim_motion() {
+    if layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
         return None;
     }
     let LayerContent::Shape(sh) = &layer.content else { return None };

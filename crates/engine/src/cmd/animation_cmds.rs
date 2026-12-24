@@ -734,10 +734,20 @@ fn reduce_layer_hold(v: &mut VideoData, frame: usize, by: usize) -> (bool, usize
     }
     if v.cel_at(frame).is_none_or(CelId::is_empty) {
         let mut removed = 0usize;
-        while removed < by && v.len() > 1 && frame < v.len() && v.cel_at(frame) == Some(VideoData::EMPTY) {
-            v.remove_frames_at(frame, 1);
-            trim_original(v, frame, 1);
-            removed += 1;
+        let mut cur = frame;
+        while removed < by && v.len() > 1 {
+            if cur < v.len() && v.cel_at(cur) == Some(VideoData::EMPTY) {
+                v.remove_frames_at(cur, 1);
+                trim_original(v, cur, 1);
+                removed += 1;
+            } else if cur > 0 && v.cel_at(cur - 1) == Some(VideoData::EMPTY) {
+                cur -= 1;
+                v.remove_frames_at(cur, 1);
+                trim_original(v, cur, 1);
+                removed += 1;
+            } else {
+                break;
+            }
         }
         return (removed > 0, removed);
     }
@@ -985,13 +995,30 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
         if active_is_group {
             return reduce_hold_group(s, cmd, p, by);
         }
-        return edit_cels(s, cmd, "Reduce Hold", p, move |v, frame, _format| {
-            in_range(cmd, v, frame)?;
-            if v.cel_at(frame).is_none_or(CelId::is_empty) {
-                return Ok(json!({"frame": frame, "reduced": false, "frames": v.len(), "cels": v.cels.len()}));
+        let requested = frame_param(cmd, p)?;
+        return s.edit("Reduce Hold", move |doc, active| {
+            crate::video_cmds::store(doc);
+            let cur = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+            let id = active.ok_or(EngineError::NoDocument)?;
+            let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+            let v = layer.video.as_mut().ok_or_else(no_cels)?;
+            in_range(cmd, v, cur)?;
+            let (changed, removed) = reduce_layer_hold(v, cur, by);
+            let frames = v.len();
+            let cels = v.cels.len();
+            if removed > 0 {
+                let max_len = crate::video_cmds::max_video_len(doc).max(1);
+                if let Some(t) = &mut doc.timeline {
+                    let old = t.duration;
+                    t.duration = max_len;
+                    if t.work_end >= old || t.work_end > t.duration {
+                        t.work_end = t.duration;
+                    }
+                    t.clamp();
+                }
             }
-            let (changed, _) = reduce_layer_hold(v, frame, by);
-            Ok(json!({"frame": frame, "reduced": changed, "frames": v.len(), "cels": v.cels.len()}))
+            crate::video_cmds::sync(doc);
+            Ok(json!({"frame": cur, "reduced": changed, "frames": frames, "cels": cels}))
         });
     }
 
@@ -1000,9 +1027,14 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
         crate::video_cmds::store(doc);
         let cur = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
         let active_id = active.ok_or(EngineError::NoDocument)?;
-        let targets = unlocked_video_layers(doc, active_id);
+        let active_is_group = doc.layer(active_id).is_some_and(|l| l.video.is_none() && l.is_group());
+        let targets: Vec<LayerId> = if active_is_group {
+            unlocked_video_layers(doc, active_id).into_iter().filter(|id| *id != active_id).collect()
+        } else {
+            unlocked_video_layers(doc, active_id)
+        };
         let mut active_removed = 0usize;
-        let mut active_reduced = false;
+        let mut any_removed = false;
         let mut updated = 0usize;
         let mut out_active = None;
 
@@ -1013,19 +1045,24 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 continue;
             };
-            if tid == active_id {
-                in_range(cmd, v, cur)?;
-                if v.cel_at(cur).is_none_or(CelId::is_empty) {
-                    out_active = Some((v.len(), v.cels.len()));
-                    break;
+            if active_is_group {
+                if cur >= v.len() {
+                    continue;
                 }
                 let (changed, removed) = reduce_layer_hold(v, cur, by);
-                active_reduced = changed;
-                active_removed = removed;
-                if active_reduced {
+                if changed {
                     updated += 1;
                 }
-                out_active = Some((v.len(), v.cels.len()));
+                any_removed |= removed > 0;
+            } else if tid == active_id {
+                in_range(cmd, v, cur)?;
+                let (changed, removed) = reduce_layer_hold(v, cur, by);
+                active_removed = removed;
+                any_removed = removed > 0;
+                if changed {
+                    updated += 1;
+                }
+                out_active = Some((changed, v.len(), v.cels.len()));
             } else if cur < v.len() && active_removed > 0 {
                 let (changed, _) = reduce_layer_hold(v, cur, active_removed);
                 if changed {
@@ -1033,11 +1070,14 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if active_removed > 0 {
+        if any_removed {
             finish_linked_timing(doc, true, None);
         }
-        let (frames, cels) = out_active.ok_or_else(no_cels)?;
-        Ok(json!({"frame": cur, "reduced": active_reduced, "frames": frames, "cels": cels, "linked": true, "layersUpdated": updated}))
+        if let Some((reduced, frames, cels)) = out_active {
+            Ok(json!({"frame": cur, "reduced": reduced, "frames": frames, "cels": cels, "linked": true, "layersUpdated": updated}))
+        } else {
+            Ok(json!({"frame": cur, "reduced": any_removed, "linked": true, "layersUpdated": updated}))
+        }
     })
 }
 
@@ -1721,8 +1761,12 @@ mod tests {
         let mut s = session();
         assert_eq!(s.execute("animation.setStep", json!({"step": 3})).unwrap()["step"], 3);
         assert_eq!(s.active().unwrap().doc.timeline.as_ref().unwrap().step, 3);
+        assert_eq!(s.execute("animation.setStep", json!({"step": 300})).unwrap()["step"], 300);
+        assert_eq!(s.active().unwrap().doc.timeline.as_ref().unwrap().step, 300);
+        assert_eq!(s.execute("animation.setStep", json!({"step": 500})).unwrap()["step"], 500);
+        assert_eq!(s.active().unwrap().doc.timeline.as_ref().unwrap().step, 500);
         assert!(s.execute("animation.setStep", json!({"step": 0})).is_err());
-        assert!(s.execute("animation.setStep", json!({"step": 25})).is_err());
+        assert!(s.execute("animation.setStep", json!({"step": 501})).is_err());
         assert!(s.execute("animation.setStep", json!({"step": "3"})).is_err());
         assert!(s.execute("animation.setStep", json!({})).is_err());
     }
@@ -1779,8 +1823,8 @@ mod tests {
         // Unlink needs a held drawing, not a lone one.
         s.execute("animation.insertCel", json!({})).unwrap();
         assert!(s.execute("animation.unlinkCel", json!({"frame": 0})).is_err());
-        // Reduce without a hold changes nothing but is not an error.
-        let r = s.execute("animation.reduceHold", json!({"frame": 1})).unwrap();
+        // Reduce on a lone non-held drawing changes nothing and is not an error.
+        let r = s.execute("animation.reduceHold", json!({"frame": 0})).unwrap();
         assert_eq!(r["reduced"], false);
     }
 
@@ -2102,5 +2146,77 @@ mod tests {
         assert!(doc_clr.layer(l2).unwrap().video.as_ref().unwrap().cel_at(0).unwrap().is_empty());
         assert!(s.undo());
         assert!(!s.active().unwrap().doc.layer(l2).unwrap().video.as_ref().unwrap().cel_at(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reduce_hold_shrinks_empty_frames_single_layer_at_start_and_end_and_preserves_unlinked_layer() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 15, "fps": 24.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        s.execute("animation.setStep", json!({"step": 3})).unwrap();
+
+        // Single animation layer with 15 empty frames: reduceHold at frame 0 with Step=3 -> 12 frames + timeline 12.
+        assert_eq!(frames(&s), 15);
+        assert_eq!(s.active().unwrap().doc.timeline.as_ref().unwrap().duration, 15);
+        let r0 = s.execute("animation.reduceHold", json!({"frame": 0, "useStep": true})).unwrap();
+        assert_eq!(r0["reduced"], true);
+        assert_eq!(frames(&s), 12);
+        let tl = s.active().unwrap().doc.timeline.as_ref().unwrap();
+        assert_eq!((tl.duration, tl.work_end), (12, 12));
+
+        // Undo back to 15 and reduce from the last empty frame (frame 14): must also shrink to 12 frames.
+        assert!(s.undo());
+        assert_eq!(frames(&s), 15);
+        let r_end = s.execute("animation.reduceHold", json!({"frame": 14, "useStep": true})).unwrap();
+        assert_eq!(r_end["reduced"], true);
+        assert_eq!(frames(&s), 12);
+        let tl_end = s.active().unwrap().doc.timeline.as_ref().unwrap();
+        assert_eq!((tl_end.duration, tl_end.work_end), (12, 12));
+
+        // Undo back to 15, add a second 15-frame video layer, and reduce only the active unlinked layer:
+        // active layer shrinks to 12 and MUST NOT be re-padded back to 15 by sync_other_video_lengths.
+        assert!(s.undo());
+        let l1 = layer_id(&s);
+        let l2 = LayerId(s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        s.execute("animation.reduceHold", json!({"frame": 14, "useStep": true})).unwrap();
+        let doc = &s.active().unwrap().doc;
+        assert_eq!(doc.layer(l1).unwrap().video.as_ref().unwrap().len(), 12);
+        assert_eq!(doc.layer(l2).unwrap().video.as_ref().unwrap().len(), 15);
+        assert_eq!(doc.timeline.as_ref().unwrap().duration, 15);
+    }
+
+    #[test]
+    fn reduce_hold_linked_shrinks_empty_frames_and_handles_active_group() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 15, "fps": 24.0})).unwrap();
+        let l1 = LayerId(s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap()["layer"].as_u64().unwrap());
+        let l2 = LayerId(s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("animation.setStep", json!({"step": 3})).unwrap();
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+
+        let r = s.execute("animation.reduceHold", json!({"frame": 14, "useStep": true, "linked": true})).unwrap();
+        assert_eq!(r["reduced"], true);
+        assert_eq!(r["linked"], true);
+        assert_eq!(r["layersUpdated"], 2);
+        let doc = &s.active().unwrap().doc;
+        assert_eq!(doc.layer(l1).unwrap().video.as_ref().unwrap().len(), 12);
+        assert_eq!(doc.layer(l2).unwrap().video.as_ref().unwrap().len(), 12);
+        assert_eq!(doc.timeline.as_ref().unwrap().duration, 12);
+
+        // Linked reduceHold when the active layer is a Group skips the group itself and shrinks unlocked video layers.
+        s.execute("layer.select", json!({"layer": l1.0})).unwrap();
+        let group = LayerId(s.execute("layer.groupLayers", json!({"name": "G"})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("layer.select", json!({"layer": group.0})).unwrap();
+        let rg = s.execute("animation.reduceHold", json!({"frame": 11, "useStep": true, "linked": true})).unwrap();
+        assert_eq!(rg["reduced"], true);
+        assert_eq!(rg["linked"], true);
+        assert_eq!(rg["layersUpdated"], 2);
+        let doc_g = &s.active().unwrap().doc;
+        assert_eq!(doc_g.layer(l1).unwrap().video.as_ref().unwrap().len(), 9);
+        assert_eq!(doc_g.layer(l2).unwrap().video.as_ref().unwrap().len(), 9);
+        assert_eq!(doc_g.timeline.as_ref().unwrap().duration, 9);
     }
 }

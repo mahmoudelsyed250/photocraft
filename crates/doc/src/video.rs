@@ -787,8 +787,8 @@ impl Default for Timeline {
     }
 }
 
-/// Largest drawing step the x-sheet accepts ("on 24s").
-pub const MAX_STEP: u32 = 24;
+/// Largest drawing step the x-sheet accepts ("on 500s").
+pub const MAX_STEP: u32 = 500;
 
 /// A timing note on the x-sheet: a comment, a beat, a cut, or a user marker.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -839,6 +839,15 @@ mod tests {
         assert_eq!(t.current, 23);
         assert_eq!(t.work_end, 24);
         assert_eq!(t.step, 1);
+        t.step = 300;
+        t.clamp();
+        assert_eq!(t.step, 300);
+        t.step = 500;
+        t.clamp();
+        assert_eq!(t.step, 500);
+        t.step = 501;
+        t.clamp();
+        assert_eq!(t.step, MAX_STEP);
         assert!((t.time() - 23.0 / 24.0).abs() < 1e-6);
     }
 

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
 use photocraft_algo::transform::{Homography, Interp, warp_surface, warp_surface_clipped};
 use photocraft_color::PixelFormat;
@@ -23,6 +23,56 @@ pub const LINKED_CACHE_MAX_BYTES: usize = 384 * 1024 * 1024;
 
 /// Maximum number of per-layer synced-surface entries tracked to avoid false Copy-on-Write.
 const MAX_SYNCED_RECORDS: usize = 256;
+
+/// Maximum number of distinct non-builtin ICC profiles cached by [`is_srgb_icc_bytes`].
+const MAX_SRGB_ICC_CACHE_ENTRIES: usize = 128;
+
+fn builtin_srgb_icc_bytes() -> &'static [u8] {
+    static SRGB_BYTES: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    SRGB_BYTES.get_or_init(|| craft_cms::Builtin::Srgb.profile().to_bytes()).as_slice()
+}
+
+fn srgb_icc_cache() -> &'static RwLock<HashMap<[u8; 32], bool>> {
+    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Returns `true` when `bytes` encodes an RGB ICC profile colorimetrically equivalent to standard
+/// sRGB (covering PhotoCraft, Photoshop, Clip Studio Paint, and After Effects sRGB profiles).
+///
+/// Uses a zero-allocation byte comparison for the built-in sRGB profile and a small bounded hash
+/// cache for other profiles so sequences avoid re-parsing ICC profiles per frame.
+pub fn is_srgb_icc_bytes(bytes: &[u8]) -> bool {
+    if bytes == builtin_srgb_icc_bytes() {
+        return true;
+    }
+    let key = *blake3::hash(bytes).as_bytes();
+    if let Some(&cached) = srgb_icc_cache().read().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return cached;
+    }
+    let ok = craft_cms::Profile::parse(bytes)
+        .is_ok_and(|p| p.color_space == craft_cms::ColorSpace::Rgb && p.same_colors(craft_cms::Builtin::Srgb.profile()));
+    let mut guard = srgb_icc_cache().write().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= MAX_SRGB_ICC_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(key, ok);
+    ok
+}
+
+/// Returns `true` when `doc` operates in standard RGB sRGB (untagged or an sRGB-equivalent ICC profile).
+pub fn doc_is_srgb(doc: &photocraft_doc::Document) -> bool {
+    doc.mode == photocraft_color::ColorMode::Rgb
+        && doc.icc_profile.as_deref().is_none_or(|icc| is_srgb_icc_bytes(icc))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn icc_allows_fast_srgb(icc: Option<&[u8]>, doc_is_srgb: bool) -> bool {
+    match icc {
+        None => true,
+        Some(bytes) => doc_is_srgb && is_srgb_icc_bytes(bytes),
+    }
+}
 
 /// Preview downsampling level for linked-sequence playback and scrubbing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -817,6 +867,7 @@ struct FastDecodeSpec {
     target_fmt: PixelFormat,
     div: u8,
     high_quality: bool,
+    doc_is_srgb: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1144,7 +1195,7 @@ fn has_skipped_fast_ext(path: &Path) -> bool {
 
 /// Decodes a linked image directly into a flat RGBA8 frame buffer without allocating or tiling a
 /// `Surface`, when `seq.transform` is an integer-aligned pure translation, the extension is not
-/// `tga`/`tif`/`tiff`, and no embedded ICC profile is present.
+/// `tga`/`tif`/`tiff`, and any embedded ICC profile matches an sRGB document.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode_linked_flat_rgba8_from_bytes(
     bytes: &[u8],
@@ -1152,6 +1203,7 @@ pub(crate) fn decode_linked_flat_rgba8_from_bytes(
     seq: &LinkedSequence,
     doc_size: Size,
     div: u8,
+    doc_is_srgb: bool,
 ) -> Result<Option<FlatRgba8Frame>> {
     let Some((tx, ty)) = is_pure_translation(seq.transform) else {
         return Ok(None);
@@ -1162,7 +1214,7 @@ pub(crate) fn decode_linked_flat_rgba8_from_bytes(
     let Ok(img) = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()) else {
         return Ok(None);
     };
-    if img.icc.is_some() {
+    if !icc_allows_fast_srgb(img.icc.as_deref(), doc_is_srgb) {
         return Ok(None);
     }
     let (w, h) = img.dimensions();
@@ -1204,7 +1256,7 @@ fn decode_linked_fast_rgba8(
     let Ok(img) = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()) else {
         return Ok(None);
     };
-    if img.icc.is_some() {
+    if !icc_allows_fast_srgb(img.icc.as_deref(), spec.doc_is_srgb) {
         return Ok(None);
     }
     let (w, h) = img.dimensions();
@@ -1290,7 +1342,7 @@ fn decode_linked_reduced_rgba8(
     let Ok(img) = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()) else {
         return Ok(None);
     };
-    if img.icc.is_some() {
+    if !icc_allows_fast_srgb(img.icc.as_deref(), spec.doc_is_srgb) {
         return Ok(None);
     }
     let (w, h) = img.dimensions();
@@ -1335,6 +1387,7 @@ fn resolve_and_cache_linked(
     doc_size: Size,
     target_fmt: PixelFormat,
     preview_divisor: u8,
+    doc_is_srgb: bool,
 ) -> Result<()> {
     let div = normalize_divisor(preview_divisor);
     let key = LinkedFrameKey::from_seq(seq, file_index, doc_size, target_fmt, div);
@@ -1348,7 +1401,7 @@ fn resolve_and_cache_linked(
     let path = resolve_linked_path(&seq.base_dir, rel);
     let bytes = crate::allocation::read_file_within(&path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
         .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
-    let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality: false };
+    let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality: false, doc_is_srgb };
     if let Some(reduced) = decode_linked_reduced_rgba8(&bytes, &path, seq, spec)? {
         global_cache().insert_reduced(key, reduced);
         return Ok(());
@@ -1553,7 +1606,27 @@ pub fn resolve_linked_surface(
     target_fmt: PixelFormat,
     preview_divisor: u8,
 ) -> Result<Surface> {
-    resolve_linked_surface_with_quality(seq, file_index, doc_size, target_fmt, preview_divisor, false)
+    resolve_linked_surface_with_quality_srgb(
+        seq,
+        file_index,
+        doc_size,
+        target_fmt,
+        preview_divisor,
+        false,
+        target_fmt.mode == photocraft_color::ColorMode::Rgb,
+    )
+}
+
+/// Like [`resolve_linked_surface`], passing whether the target document uses standard sRGB.
+pub(crate) fn resolve_linked_surface_srgb(
+    seq: &LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+    doc_is_srgb: bool,
+) -> Result<Surface> {
+    resolve_linked_surface_with_quality_srgb(seq, file_index, doc_size, target_fmt, preview_divisor, false, doc_is_srgb)
 }
 
 /// Like [`resolve_linked_surface`], using `Interp::Bicubic` and unclipped bounds when
@@ -1566,6 +1639,27 @@ pub fn resolve_linked_surface_with_quality(
     target_fmt: PixelFormat,
     preview_divisor: u8,
     high_quality: bool,
+) -> Result<Surface> {
+    resolve_linked_surface_with_quality_srgb(
+        seq,
+        file_index,
+        doc_size,
+        target_fmt,
+        preview_divisor,
+        high_quality,
+        target_fmt.mode == photocraft_color::ColorMode::Rgb,
+    )
+}
+
+/// Like [`resolve_linked_surface_with_quality`], passing whether the target document uses standard sRGB.
+pub(crate) fn resolve_linked_surface_with_quality_srgb(
+    seq: &LinkedSequence,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+    high_quality: bool,
+    doc_is_srgb: bool,
 ) -> Result<Surface> {
     let div = if high_quality { 1 } else { normalize_divisor(preview_divisor) };
     let hq_key = high_quality && div == 1 && has_non_identity_transform(seq) && is_pure_translation(seq.transform).is_none();
@@ -1583,7 +1677,7 @@ pub fn resolve_linked_surface_with_quality(
     {
         let bytes = crate::allocation::read_file_within(&path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
             .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))?;
-        let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality };
+        let spec = FastDecodeSpec { doc_size, target_fmt, div, high_quality, doc_is_srgb };
         let surface = decode_linked_bytes(&bytes, &path, seq, spec)?;
         global_cache().insert(key, surface.clone());
         Ok(surface)
@@ -1591,7 +1685,7 @@ pub fn resolve_linked_surface_with_quality(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = path;
+        let _ = (path, doc_is_srgb);
         Err(EngineError::Other("reading linked image sequences from disk is unavailable on the web".into()))
     }
 }
@@ -1604,6 +1698,7 @@ pub(crate) struct ExportSurfaceOpts {
     pub target_fmt: PixelFormat,
     pub preview_divisor: u8,
     pub high_quality: bool,
+    pub doc_is_srgb: bool,
 }
 
 /// Like [`resolve_linked_surface_for_export`], reading encoded bytes via `read_bytes` (e.g. from an
@@ -1633,7 +1728,13 @@ where
     let path = linked_frame_path(seq, file_index)
         .ok_or_else(|| EngineError::Other(format!("linked frame index {file_index} out of bounds")))?;
     let bytes = read_bytes(&path)?;
-    let spec = FastDecodeSpec { doc_size: opts.doc_size, target_fmt: opts.target_fmt, div, high_quality: opts.high_quality };
+    let spec = FastDecodeSpec {
+        doc_size: opts.doc_size,
+        target_fmt: opts.target_fmt,
+        div,
+        high_quality: opts.high_quality,
+        doc_is_srgb: opts.doc_is_srgb,
+    };
     decode_linked_bytes(&bytes, &path, seq, spec)
 }
 
@@ -1652,7 +1753,13 @@ pub fn resolve_linked_surface_for_export(
 ) -> Result<Surface> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let opts = ExportSurfaceOpts { doc_size, target_fmt, preview_divisor, high_quality };
+        let opts = ExportSurfaceOpts {
+            doc_size,
+            target_fmt,
+            preview_divisor,
+            high_quality,
+            doc_is_srgb: target_fmt.mode == photocraft_color::ColorMode::Rgb,
+        };
         resolve_linked_surface_for_export_with(seq, file_index, opts, |path| {
             crate::allocation::read_file_within(path, crate::animation_sequence_cmds::MAX_SINGLE_FILE_BYTES)
                 .map_err(|e| EngineError::Other(format!("read `{}`: {e}", path.display())))
@@ -1677,6 +1784,7 @@ pub struct LinkedPrefetchTarget {
     pub doc_size: Size,
     pub target_fmt: PixelFormat,
     pub preview_divisor: u8,
+    pub doc_is_srgb: bool,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -1688,6 +1796,7 @@ struct DecodeWorkItem {
     doc_size: Size,
     target_fmt: PixelFormat,
     preview_divisor: u8,
+    doc_is_srgb: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1771,6 +1880,7 @@ fn interleave_prefetch_targets(
                     doc_size: t.doc_size,
                     target_fmt: t.target_fmt,
                     preview_divisor: div,
+                    doc_is_srgb: t.doc_is_srgb,
                 });
             }
         }
@@ -1795,6 +1905,7 @@ fn interleave_prefetch_targets(
                 doc_size: t.doc_size,
                 target_fmt: t.target_fmt,
                 preview_divisor: div,
+                doc_is_srgb: t.doc_is_srgb,
             });
             lookahead_added += 1;
             if lookahead_added >= total_lookahead_cap {
@@ -1897,7 +2008,16 @@ impl LinkedSeqStreamer {
         if self.is_stale(job_gen) || global_cache().contains(&item.key) {
             return false;
         }
-        if resolve_and_cache_linked(&item.seq, item.file_index, item.doc_size, item.target_fmt, item.preview_divisor).is_ok() {
+        if resolve_and_cache_linked(
+            &item.seq,
+            item.file_index,
+            item.doc_size,
+            item.target_fmt,
+            item.preview_divisor,
+            item.doc_is_srgb,
+        )
+        .is_ok()
+        {
             self.mark_frame_ready();
             return true;
         }
@@ -1964,6 +2084,7 @@ impl LinkedSeqStreamer {
             doc_size: target.doc_size,
             target_fmt: target.target_fmt,
             preview_divisor: div,
+            doc_is_srgb: target.doc_is_srgb,
         };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if playing && let Some(pending) = state.pending.as_mut() {
@@ -2044,6 +2165,25 @@ pub fn request_frame(
     target_fmt: PixelFormat,
     preview_divisor: u8,
 ) {
+    request_frame_srgb(
+        seq,
+        file_index,
+        doc_size,
+        target_fmt,
+        preview_divisor,
+        target_fmt.mode == photocraft_color::ColorMode::Rgb,
+    );
+}
+
+/// Like [`request_frame`], passing whether the target document uses standard sRGB.
+pub(crate) fn request_frame_srgb(
+    seq: Arc<LinkedSequence>,
+    file_index: u32,
+    doc_size: Size,
+    target_fmt: PixelFormat,
+    preview_divisor: u8,
+    doc_is_srgb: bool,
+) {
     #[cfg(not(target_arch = "wasm32"))]
     global_streamer().enqueue_single_urgent(LinkedPrefetchTarget {
         seq,
@@ -2052,9 +2192,10 @@ pub fn request_frame(
         doc_size,
         target_fmt,
         preview_divisor,
+        doc_is_srgb,
     });
     #[cfg(target_arch = "wasm32")]
-    let _ = (seq, file_index, doc_size, target_fmt, preview_divisor);
+    let _ = (seq, file_index, doc_size, target_fmt, preview_divisor, doc_is_srgb);
 }
 
 /// Enqueues one interleaved multi-layer prefetch batch across all visible linked layers so
@@ -2084,6 +2225,7 @@ pub fn request_lookahead(
             doc_size,
             target_fmt,
             preview_divisor,
+            doc_is_srgb: target_fmt.mode == photocraft_color::ColorMode::Rgb,
         }],
         playing,
     );
@@ -2530,7 +2672,7 @@ mod tests {
 
         let doc_sz = Size::new(64, 48);
         let bytes = std::fs::read(&path).unwrap();
-        let flat = decode_linked_flat_rgba8_from_bytes(&bytes, &path, &seq, doc_sz, 1)
+        let flat = decode_linked_flat_rgba8_from_bytes(&bytes, &path, &seq, doc_sz, 1, true)
             .unwrap()
             .expect("pure translation must decode flat RGBA8");
         let surf = resolve_linked_surface_for_export(&seq, 0, doc_sz, PixelFormat::RGBA8, 1, false).unwrap();
@@ -2542,7 +2684,7 @@ mod tests {
         let ref_u8: Vec<u8> = ref_f32.iter().map(|&v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
         assert_eq!(flat.pixels, ref_u8);
 
-        let flat_half = decode_linked_flat_rgba8_from_bytes(&bytes, &path, &seq, doc_sz, 2)
+        let flat_half = decode_linked_flat_rgba8_from_bytes(&bytes, &path, &seq, doc_sz, 2, true)
             .unwrap()
             .expect("div=2 pure translation must decode reduced flat RGBA8");
         assert_eq!((flat_half.width, flat_half.height), (4, 4));
@@ -2551,11 +2693,11 @@ mod tests {
 
         let mut rotated = seq.clone();
         rotated.transform = [0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
-        assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &rotated, doc_sz, 1).unwrap().is_none());
+        assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &rotated, doc_sz, 1, true).unwrap().is_none());
 
         let mut scaled = seq;
         scaled.transform = [1.5, 0.0, 0.0, 1.5, 0.0, 0.0];
-        assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &scaled, doc_sz, 1).unwrap().is_none());
+        assert!(decode_linked_flat_rgba8_from_bytes(&bytes, &path, &scaled, doc_sz, 1, true).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2581,6 +2723,7 @@ mod tests {
                 doc_size: Size::new(32, 32),
                 target_fmt: PixelFormat::RGBA8,
                 preview_divisor: 1,
+                doc_is_srgb: true,
             },
             LinkedPrefetchTarget {
                 seq: Arc::clone(&b),
@@ -2589,6 +2732,7 @@ mod tests {
                 doc_size: Size::new(32, 32),
                 target_fmt: PixelFormat::RGBA8,
                 preview_divisor: 1,
+                doc_is_srgb: true,
             },
         ];
         let (work, primary_count, _) = interleave_prefetch_targets(&targets, true, |_| false);
@@ -2625,7 +2769,7 @@ mod tests {
         });
         let doc_sz = Size::new(8, 8);
         clear_cache();
-        resolve_and_cache_linked(&seq, 0, doc_sz, PixelFormat::RGBA8, 4).unwrap();
+        resolve_and_cache_linked(&seq, 0, doc_sz, PixelFormat::RGBA8, 4, true).unwrap();
         let rf = lookup_cached_reduced(&seq, 0, doc_sz, PixelFormat::RGBA8, 4).expect("div=4 must cache compact reduced frame");
         assert_eq!((rf.width, rf.height, rf.rgba8.len()), (2, 2, 2 * 2 * 4));
 
@@ -2699,5 +2843,87 @@ mod tests {
         let g2 = lookup_cached(&seq, 0, doc_sz, PixelFormat::RGBA8, 2).expect("global second lookup reuses");
         assert!(same_surface_tiles(&g1, &g2));
         assert!(cached_surface_matches(&seq, 0, doc_sz, PixelFormat::RGBA8, 2, &g1));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fast_decode_paths_accept_srgb_icc_and_reject_wide_gamut_or_non_srgb_doc() {
+        let make_png = |icc: Option<Arc<Vec<u8>>>| -> Vec<u8> {
+            let mut doc = Document::new("icc-png", Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+            doc.icc_profile = icc;
+            let mut layer = Layer::raster("L", PixelFormat::RGBA8);
+            if let Some(s) = layer.surface_mut() {
+                s.fill_rect(Rect::new(0, 0, 8, 8), &[0.2, 0.6, 0.9, 1.0]);
+            }
+            doc.layers.push(layer);
+            let opts = photocraft_io::ExportOptions::default();
+            let bytes = photocraft_io::export(&doc, "frame.png", &opts).unwrap().bytes;
+            let decoded = photocraft_codecs::decode_with(&bytes, &photocraft_codecs::DecodeOptions::default()).unwrap();
+            assert_eq!(decoded.icc.is_some(), doc.icc_profile.is_some(), "test PNG must preserve embedded ICC chunk");
+            bytes
+        };
+
+        let builtin_srgb = craft_cms::Builtin::Srgb.profile().to_bytes();
+        let mut custom_profile = craft_cms::Builtin::Srgb.profile().clone();
+        custom_profile.description = "Clip Studio Paint sRGB".into();
+        let custom_srgb = custom_profile.with_encoded_bytes().to_bytes();
+        assert_ne!(custom_srgb, builtin_srgb);
+
+        let p3 = craft_cms::Builtin::DisplayP3.profile().to_bytes();
+        let adobe = craft_cms::Builtin::AdobeRgbCompat.profile().to_bytes();
+
+        assert!(is_srgb_icc_bytes(&builtin_srgb));
+        assert!(is_srgb_icc_bytes(&custom_srgb));
+        assert!(is_srgb_icc_bytes(&custom_srgb), "cached second lookup remains true");
+        assert!(!is_srgb_icc_bytes(&p3));
+        assert!(!is_srgb_icc_bytes(&adobe));
+
+        let mut doc = Document::new("d", Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+        assert!(doc_is_srgb(&doc));
+        doc.icc_profile = Some(Arc::clone(&builtin_srgb));
+        assert!(doc_is_srgb(&doc));
+        doc.icc_profile = Some(Arc::clone(&custom_srgb));
+        assert!(doc_is_srgb(&doc));
+        doc.icc_profile = Some(Arc::clone(&p3));
+        assert!(!doc_is_srgb(&doc));
+        let gray_doc = Document::new("g", Size::new(8, 8), ColorMode::Grayscale, SampleType::U8);
+        assert!(!doc_is_srgb(&gray_doc));
+
+        let png_srgb = make_png(Some(builtin_srgb));
+        let png_custom = make_png(Some(custom_srgb));
+        let png_p3 = make_png(Some(p3));
+        let png_adobe = make_png(Some(adobe));
+
+        let seq = LinkedSequence {
+            base_dir: String::new(),
+            files: vec!["frame.png".into()],
+            center_align: false,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        };
+        let path = Path::new("frame.png");
+        let doc_sz = Size::new(8, 8);
+        let spec_full_srgb = FastDecodeSpec { doc_size: doc_sz, target_fmt: PixelFormat::RGBA8, div: 1, high_quality: false, doc_is_srgb: true };
+        let spec_red_srgb = FastDecodeSpec { doc_size: doc_sz, target_fmt: PixelFormat::RGBA8, div: 2, high_quality: false, doc_is_srgb: true };
+        let spec_full_p3 = FastDecodeSpec { doc_is_srgb: false, ..spec_full_srgb };
+        let spec_red_p3 = FastDecodeSpec { doc_is_srgb: false, ..spec_red_srgb };
+
+        // Standard sRGB and modified-description sRGB enter all three fast paths when doc is sRGB.
+        for png in [&png_srgb, &png_custom] {
+            assert!(decode_linked_fast_rgba8(png, path, &seq, spec_full_srgb).unwrap().is_some());
+            assert!(decode_linked_reduced_rgba8(png, path, &seq, spec_red_srgb).unwrap().is_some());
+            assert!(decode_linked_flat_rgba8_from_bytes(png, path, &seq, doc_sz, 1, true).unwrap().is_some());
+            // Non-sRGB document (e.g. Display P3) rejects fast path for ICC-tagged PNGs.
+            assert!(decode_linked_fast_rgba8(png, path, &seq, spec_full_p3).unwrap().is_none());
+            assert!(decode_linked_reduced_rgba8(png, path, &seq, spec_red_p3).unwrap().is_none());
+            assert!(decode_linked_flat_rgba8_from_bytes(png, path, &seq, doc_sz, 1, false).unwrap().is_none());
+        }
+
+        // Display P3 and Adobe RGB PNGs reject all three fast paths even when doc is sRGB.
+        for png in [&png_p3, &png_adobe] {
+            assert!(decode_linked_fast_rgba8(png, path, &seq, spec_full_srgb).unwrap().is_none());
+            assert!(decode_linked_reduced_rgba8(png, path, &seq, spec_red_srgb).unwrap().is_none());
+            assert!(decode_linked_flat_rgba8_from_bytes(png, path, &seq, doc_sz, 1, true).unwrap().is_none());
+        }
     }
 }

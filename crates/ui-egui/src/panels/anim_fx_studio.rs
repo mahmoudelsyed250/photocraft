@@ -185,6 +185,7 @@ struct AnimFxSnapshot {
     scene_duration: usize,
     timeline_step: u32,
     auto_key: bool,
+    high_step_hold_confirmed: bool,
 }
 
 #[derive(Default)]
@@ -201,6 +202,7 @@ struct AnimFxCollect {
     set_live_preview: Option<Option<AnimFxLivePreview>>,
     set_motion_live_preview: Option<Option<LayerMotionLivePreview>>,
     open_graph: Option<(LayerId, AnimChannelId)>,
+    pending_high_step: Option<crate::panels::timeline_ui::PendingHighStepConfirm>,
     commands: Vec<(&'static str, Value)>,
 }
 
@@ -284,6 +286,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         scene_duration,
         timeline_step,
         auto_key: app.ui.timeline.layer_motion_ui.auto_key,
+        high_step_hold_confirmed: app.ui.timeline.high_step_hold_confirmed,
     })
 }
 
@@ -745,6 +748,48 @@ fn apply_fx_u32_drag_result(
     } else if let Some(v) = res.committed {
         out.set_live_preview = Some(None);
         out.commands.push(commit_fn(v));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_fx_step_hold_drag_result(
+    snap: &AnimFxSnapshot,
+    layer: &ActiveLayerFxSnap,
+    label: &str,
+    res: &DragU32Result,
+    out: &mut AnimFxCollect,
+    preview_fn: impl FnOnce(&mut LayerAnimFx, u32),
+    commit_fn: impl FnOnce(u32) -> (&'static str, Value),
+) {
+    if res.dragging {
+        let preview_v = if snap.high_step_hold_confirmed {
+            res.value
+        } else {
+            res.value.min(crate::panels::timeline_ui::HIGH_STEP_HOLD_WARN_THRESHOLD)
+        };
+        let mut fx = layer.fx.clone();
+        preview_fn(&mut fx, preview_v);
+        fx.sanitize();
+        out.set_live_preview = Some(Some(AnimFxLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: layer.id.0,
+            fx,
+        }));
+    } else if res.cancelled {
+        out.set_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        out.set_live_preview = Some(None);
+        let (command, params) = commit_fn(v);
+        if v > crate::panels::timeline_ui::HIGH_STEP_HOLD_WARN_THRESHOLD && !snap.high_step_hold_confirmed {
+            out.pending_high_step = Some(crate::panels::timeline_ui::PendingHighStepConfirm {
+                label: label.to_owned(),
+                value: v,
+                command,
+                params,
+            });
+        } else {
+            out.commands.push((command, params));
+        }
     }
 }
 
@@ -1376,9 +1421,9 @@ fn draw_line_boil_hold_row(
             .on_hover_text(match_tip)
             .clicked()
         {
-            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": 0u8 } })));
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": 0u32 } })));
         }
-        for (lbl, h) in [("1s", 1u8), ("2s", 2u8), ("3s", 3u8), ("4s", 4u8)] {
+        for (lbl, h) in [("1s", 1u32), ("2s", 2u32), ("3s", 3u32), ("4s", 4u32)] {
             if compact_pill_button(ui, t, lbl, fx_active && lb.hold_frames == h).clicked() {
                 out.commands.push(("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": h } })));
             }
@@ -1386,12 +1431,12 @@ fn draw_line_boil_hold_row(
         let hold = drag_u32_control(
             ui,
             egui::Id::unique(("afx-boil-hold", lid)),
-            u32::from(lb.hold_frames),
+            lb.hold_frames,
             0.1,
-            0..=u32::from(MAX_LINE_BOIL_HOLD_FRAMES),
+            0..=MAX_LINE_BOIL_HOLD_FRAMES,
             " f",
         );
-        apply_fx_u32_drag_result(snap, layer, &hold, out, |fx, v| fx.line_boil.hold_frames = v as u8, |v| {
+        apply_fx_step_hold_drag_result(snap, layer, "Line Boil Hold", &hold, out, |fx, v| fx.line_boil.hold_frames = v, |v| {
             ("animation.fx.set", json!({ "layer": lid, "lineBoil": { "holdFrames": v } }))
         });
     });
@@ -2773,9 +2818,9 @@ fn draw_timing_step_row(
         ui.label(RichText::new(tl!("Step")).size(10.5).color(t.text_dim));
         let match_tip = format!("Match Timeline Step ({})", snap.timeline_step);
         if compact_pill_button(ui, t, tl!("Match"), step_frames == 0).on_hover_text(match_tip).clicked() {
-            out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": 0u8 } })));
+            out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": 0u32 } })));
         }
-        for (lbl, st) in [("1s", 1u8), ("2s", 2u8), ("3s", 3u8), ("4s", 4u8)] {
+        for (lbl, st) in [("1s", 1u32), ("2s", 2u32), ("3s", 3u32), ("4s", 4u32)] {
             if compact_pill_button(ui, t, lbl, step_frames == st).clicked() {
                 out.commands.push(("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": st } })));
             }
@@ -2783,12 +2828,12 @@ fn draw_timing_step_row(
         let drag = drag_u32_control(
             ui,
             egui::Id::unique(("afx-tm-step", tab, lid)),
-            u32::from(step_frames),
+            step_frames,
             0.1,
-            0..=u32::from(MAX_ANIM_FX_STEP_FRAMES),
+            0..=MAX_ANIM_FX_STEP_FRAMES,
             " f",
         );
-        apply_fx_u32_drag_result(snap, layer, &drag, out, |fx, v| fx.timing.step_frames = v as u8, |v| {
+        apply_fx_step_hold_drag_result(snap, layer, "Anim FX Step", &drag, out, |fx, v| fx.timing.step_frames = v, |v| {
             ("animation.fx.set", json!({ "layer": lid, "timing": { "stepFrames": v } }))
         });
     });
@@ -3053,6 +3098,10 @@ fn apply_anim_fx_collect(app: &mut PhotocraftApp, ctx: &egui::Context, collect: 
     }
     if let Some((lid, ch)) = collect.open_graph {
         crate::panels::timeline_ui::focus_layer_graph(app, ctx, lid, Some(ch));
+    }
+    if let Some(req) = collect.pending_high_step {
+        crate::panels::timeline_ui::request_or_run_step_hold(app, &req.label, req.value, req.command, req.params);
+        repaint = true;
     }
     if repaint {
         ctx.request_repaint();
@@ -4439,5 +4488,54 @@ mod tests {
             assert!(wave.sync_camera_wind);
             assert!(wave.angle_deg.abs() < 1e-4, "Left anchor must keep angle 0.0, got {}", wave.angle_deg);
         }
+    }
+
+    #[test]
+    fn anim_fx_step_hold_drag_clamps_unconfirmed_preview_at_100_and_defers_commit_until_confirmed() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 32, "height": 32 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        let snap = build_snapshot(&app).expect("snap");
+        let layer = snap.active_layer.as_ref().expect("layer");
+
+        // Dragging above 100 before session confirmation clamps live preview to 100.
+        let mut out = AnimFxCollect::default();
+        let drag = DragU32Result { value: 320, dragging: true, cancelled: false, committed: None };
+        apply_fx_step_hold_drag_result(&snap, layer, "Anim FX Step", &drag, &mut out, |fx, v| fx.timing.step_frames = v, |v| {
+            ("animation.fx.set", json!({ "layer": layer.id.0, "timing": { "stepFrames": v } }))
+        });
+        let preview = out.set_live_preview.flatten().expect("preview set");
+        assert_eq!(preview.fx.timing.step_frames, 100);
+        assert!(out.commands.is_empty());
+
+        // Committing > 100 before session confirmation defers via pending_high_step instead of sending command.
+        let mut out_commit = AnimFxCollect::default();
+        let commit = DragU32Result { value: 320, dragging: false, cancelled: false, committed: Some(320) };
+        apply_fx_step_hold_drag_result(&snap, layer, "Line Boil Hold", &commit, &mut out_commit, |fx, v| fx.line_boil.hold_frames = v, |v| {
+            ("animation.fx.set", json!({ "layer": layer.id.0, "lineBoil": { "holdFrames": v } }))
+        });
+        assert!(out_commit.commands.is_empty());
+        let pending = out_commit.pending_high_step.expect("pending confirmation");
+        assert_eq!(pending.value, 320);
+
+        // Once confirmed for the session, dragging previews full 450 and committing pushes the command directly.
+        app.ui.timeline.high_step_hold_confirmed = true;
+        let snap_ok = build_snapshot(&app).expect("snap ok");
+        let layer_ok = snap_ok.active_layer.as_ref().expect("layer ok");
+        let mut out_ok = AnimFxCollect::default();
+        let drag_ok = DragU32Result { value: 450, dragging: true, cancelled: false, committed: None };
+        apply_fx_step_hold_drag_result(&snap_ok, layer_ok, "Anim FX Step", &drag_ok, &mut out_ok, |fx, v| fx.timing.step_frames = v, |v| {
+            ("animation.fx.set", json!({ "layer": layer_ok.id.0, "timing": { "stepFrames": v } }))
+        });
+        assert_eq!(out_ok.set_live_preview.flatten().expect("preview").fx.timing.step_frames, 450);
+
+        let mut out_commit_ok = AnimFxCollect::default();
+        let commit_ok = DragU32Result { value: 500, dragging: false, cancelled: false, committed: Some(500) };
+        apply_fx_step_hold_drag_result(&snap_ok, layer_ok, "Line Boil Hold", &commit_ok, &mut out_commit_ok, |fx, v| fx.line_boil.hold_frames = v, |v| {
+            ("animation.fx.set", json!({ "layer": layer_ok.id.0, "lineBoil": { "holdFrames": v } }))
+        });
+        assert!(out_commit_ok.pending_high_step.is_none());
+        assert_eq!(out_commit_ok.commands.len(), 1);
+        assert_eq!(out_commit_ok.commands[0].1["lineBoil"]["holdFrames"], 500);
     }
 }

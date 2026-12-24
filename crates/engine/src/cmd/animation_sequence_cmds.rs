@@ -448,6 +448,7 @@ pub(crate) fn center_offset(w: u32, h: u32, doc_size: photocraft_geom::Size, cen
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn decode_fast_rgba8(
     bytes: &[u8],
     path: &Path,
@@ -456,6 +457,7 @@ fn decode_fast_rgba8(
     center_align: bool,
     scale: f64,
     hash_content: bool,
+    doc_is_srgb: bool,
 ) -> Option<DecodedFrame> {
     if target_fmt != PixelFormat::RGBA8 {
         return None;
@@ -467,7 +469,7 @@ fn decode_fast_rgba8(
         return None;
     }
     let img = photocraft_codecs::decode_with(bytes, &photocraft_codecs::DecodeOptions::default()).ok()?;
-    if img.icc.is_some() {
+    if !crate::linked_seq_cache::icc_allows_fast_srgb(img.icc.as_deref(), doc_is_srgb) {
         return None;
     }
     let (w, h) = img.dimensions();
@@ -567,6 +569,7 @@ struct LoadSeqSpec {
     center_align: bool,
     scale: f64,
     hash_content: bool,
+    doc_is_srgb: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -602,6 +605,7 @@ fn load_sequence_surfaces_job(
                     spec.center_align,
                     spec.scale,
                     spec.hash_content,
+                    spec.doc_is_srgb,
                 ) {
                     return Ok(fast);
                 }
@@ -698,6 +702,7 @@ struct LinkedImportArgs {
     layer_name: Option<String>,
     target_fmt: PixelFormat,
     doc_size: photocraft_geom::Size,
+    doc_is_srgb: bool,
     initial_timeline_cur: usize,
 }
 
@@ -730,6 +735,7 @@ fn import_linked_layer_sequence(s: &mut Session, cmd: &'static str, args: Linked
     let scale = args.scale;
     let doc_size = args.doc_size;
     let target_fmt = args.target_fmt;
+    let doc_is_srgb = args.doc_is_srgb;
     let initial_timeline_cur = args.initial_timeline_cur;
     let auto_extend = args.auto_extend;
     let custom_name = args.layer_name;
@@ -763,7 +769,8 @@ fn import_linked_layer_sequence(s: &mut Session, cmd: &'static str, args: Linked
             } else {
                 0
             };
-            let _first_surface = crate::linked_seq_cache::resolve_linked_surface(&arc_seq, initial_idx, doc_size, target_fmt, 1)?;
+            let _first_surface =
+                crate::linked_seq_cache::resolve_linked_surface_srgb(&arc_seq, initial_idx, doc_size, target_fmt, 1, doc_is_srgb)?;
             ctx.progress(1.0, "Ready");
             Ok(PreparedLinkedSequence { arc_seq, image_count, added_frames, total_frames, folder_hint })
         },
@@ -937,12 +944,18 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let center_align = parse_center_align(cmd, p)?;
     let custom_name = parse_optional_name(cmd, p)?;
 
-    let (target_fmt, doc_size, timeline_step, timeline_cur) = {
+    let (target_fmt, doc_size, doc_is_srgb, timeline_step, timeline_cur) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let f = st.doc.pixel_format();
         let step = st.doc.timeline.as_ref().map_or(1, |t| t.step);
         let cur = st.doc.timeline.as_ref().map_or(0, |t| t.current);
-        (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step, cur)
+        (
+            PixelFormat::new(f.mode, f.sample, true),
+            st.doc.size,
+            crate::linked_seq_cache::doc_is_srgb(&st.doc),
+            step,
+            cur,
+        )
     };
     let step = parse_step_mode(cmd, p, timeline_step)?;
     let at = requested_at.unwrap_or(0);
@@ -962,13 +975,14 @@ fn import_layer_sequence(s: &mut Session, p: &Value) -> Result<Value> {
                 layer_name: custom_name,
                 target_fmt,
                 doc_size,
+                doc_is_srgb,
                 initial_timeline_cur: timeline_cur,
             },
         );
     }
 
     let opts = crate::jobs::import_options(s.prefs());
-    let spec = LoadSeqSpec { target_fmt, doc_size, center_align, scale, hash_content: auto_hold };
+    let spec = LoadSeqSpec { target_fmt, doc_size, center_align, scale, hash_content: auto_hold, doc_is_srgb };
     crate::jobs::run(
         s,
         "Import Image Sequence Layer",
@@ -1090,7 +1104,7 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let scale = parse_scale_opt(cmd, p)?;
 
     let center_align = parse_center_align(cmd, p)?;
-    let (target_fmt, doc_size, timeline_step, at, v_len) = {
+    let (target_fmt, doc_size, doc_is_srgb, timeline_step, at, v_len) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let active_id = st.active_layer.ok_or_else(|| bad(cmd, "select an animation layer"))?;
         let layer = st.doc.layer(active_id).ok_or(EngineError::NoLayer(active_id))?;
@@ -1099,7 +1113,14 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         let at = requested_at.unwrap_or(cur);
         let f = st.doc.pixel_format();
         let step = st.doc.timeline.as_ref().map_or(1, |t| t.step);
-        (PixelFormat::new(f.mode, f.sample, true), st.doc.size, step, at, v.len())
+        (
+            PixelFormat::new(f.mode, f.sample, true),
+            st.doc.size,
+            crate::linked_seq_cache::doc_is_srgb(&st.doc),
+            step,
+            at,
+            v.len(),
+        )
     };
 
     let step = parse_step_mode(cmd, p, timeline_step)?;
@@ -1121,7 +1142,7 @@ fn import_cel_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let opts = crate::jobs::import_options(s.prefs());
-    let spec = LoadSeqSpec { target_fmt, doc_size, center_align, scale, hash_content: auto_hold };
+    let spec = LoadSeqSpec { target_fmt, doc_size, center_align, scale, hash_content: auto_hold, doc_is_srgb };
     let apply_args = EmbeddedCelApplyArgs {
         at,
         total_added,
@@ -1544,5 +1565,40 @@ mod tests {
         assert_eq!(s.active().unwrap().doc.layers.len(), before_layers);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decode_fast_rgba8_accepts_srgb_icc_and_rejects_non_srgb_icc_or_doc() {
+        let mk_png = |icc: Option<Arc<Vec<u8>>>| -> Vec<u8> {
+            let mut doc = photocraft_doc::Document::new("icc", photocraft_geom::Size::new(8, 8), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+            doc.icc_profile = icc;
+            let mut layer = photocraft_doc::Layer::raster("L", PixelFormat::RGBA8);
+            if let Some(s) = layer.surface_mut() {
+                s.fill_rect(Rect::new(0, 0, 8, 8), &[0.25, 0.5, 0.75, 1.0]);
+            }
+            doc.layers.push(layer);
+            let opts = photocraft_io::ExportOptions::default();
+            photocraft_io::export(&doc, "frame.png", &opts).unwrap().bytes
+        };
+
+        let builtin_srgb = craft_cms::Builtin::Srgb.profile().to_bytes();
+        let mut alt_srgb = craft_cms::Builtin::Srgb.profile().clone();
+        alt_srgb.description = "Photoshop sRGB IEC61966-2.1".into();
+        let custom_srgb = alt_srgb.with_encoded_bytes().to_bytes();
+        assert_ne!(custom_srgb, builtin_srgb);
+
+        let png_srgb = mk_png(Some(builtin_srgb));
+        let png_custom_srgb = mk_png(Some(custom_srgb));
+        let png_p3 = mk_png(Some(craft_cms::Builtin::DisplayP3.profile().to_bytes()));
+        let png_adobe = mk_png(Some(craft_cms::Builtin::AdobeRgbCompat.profile().to_bytes()));
+
+        let path = Path::new("frame.png");
+        let sz = photocraft_geom::Size::new(8, 8);
+        assert!(decode_fast_rgba8(&png_srgb, path, PixelFormat::RGBA8, sz, false, 1.0, false, true).is_some());
+        assert!(decode_fast_rgba8(&png_custom_srgb, path, PixelFormat::RGBA8, sz, false, 1.0, false, true).is_some());
+        assert!(decode_fast_rgba8(&png_srgb, path, PixelFormat::RGBA8, sz, false, 1.0, false, false).is_none());
+        assert!(decode_fast_rgba8(&png_p3, path, PixelFormat::RGBA8, sz, false, 1.0, false, true).is_none());
+        assert!(decode_fast_rgba8(&png_adobe, path, PixelFormat::RGBA8, sz, false, 1.0, false, true).is_none());
     }
 }

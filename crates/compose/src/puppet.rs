@@ -829,4 +829,61 @@ mod tests {
 
         purge_puppet_cache();
     }
+
+    #[test]
+    fn puppet_only_raster_deforms_over_transparent_and_opaque_backdrops() {
+        let _guard = puppet_test_guard();
+        purge_puppet_cache();
+
+        let mut rig = LayerPuppet::default();
+        let _root = rig.add_pin([28.0, 64.0], Some("Anchor".into())).expect("anchor");
+        let tip = rig.add_pin([100.0, 64.0], Some("Tip".into())).expect("tip");
+        if let Some(t) = rig.pin_mut(tip) {
+            t.dy.set_key(ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            t.dy.set_key(ScalarKey { frame: 8, value: -26.0, interp: CameraInterp::Linear, breakdown: false }, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+        }
+
+        // Case 1: plain Raster layer with active anim_puppet ONLY (no anim_fx, no anim_motion)
+        // over a completely transparent backdrop (guards the `read_rgba_into` fast path).
+        let mut transparent_doc = bar_doc();
+        transparent_doc.layers[0].anim_puppet = Some(Box::new(rig.clone()));
+        assert!(!transparent_doc.layers[0].has_active_anim_fx());
+        assert!(!transparent_doc.layers[0].has_active_anim_motion());
+        assert!(transparent_doc.layers[0].has_active_anim_puppet());
+
+        let tr_rest = render_at_frame(&transparent_doc, transparent_doc.bounds(), 0);
+        let tr_warped = render_at_frame(&transparent_doc, transparent_doc.bounds(), 8);
+        assert_ne!(tr_rest.px, tr_warped.px, "puppet-only raster over transparent backdrop must deform");
+        assert!(tr_warped.get(100, 38)[3] > 0.75, "lifted tip reaches (100, 38) over transparent backdrop");
+        assert!(tr_warped.get(100, 64)[3] < 0.2, "old tip (100, 64) becomes transparent after warp");
+
+        // Case 2: same puppet-only Raster layer over an opaque background layer
+        // (guards the `composite_pixel_layer` fast path).
+        let mut opaque_doc = bar_doc();
+        let mut bg = Layer::raster("Background", PixelFormat::RGBA8);
+        if let Some(s) = bg.surface_mut() {
+            s.fill_rect(Rect::new(0, 0, 128, 128), &[0.1, 0.2, 0.9, 1.0]);
+        }
+        opaque_doc.layers[0].anim_puppet = Some(Box::new(rig.clone()));
+        opaque_doc.layers.insert(0, bg);
+
+        let op_rest = render_at_frame(&opaque_doc, opaque_doc.bounds(), 0);
+        let op_warped = render_at_frame(&opaque_doc, opaque_doc.bounds(), 8);
+        assert_ne!(op_rest.px, op_warped.px, "puppet-only raster over opaque background must deform");
+        let lifted_px = op_warped.get(100, 38);
+        assert!(lifted_px[0] > 0.75 && lifted_px[2] < 0.3, "lifted tip shows orange bar over blue background: {lifted_px:?}");
+        let vacated_px = op_warped.get(100, 64);
+        assert!(vacated_px[2] > 0.75 && vacated_px[0] < 0.3, "old tip reveals blue background after warp: {vacated_px:?}");
+
+        // `occludes_below` must return false when anim_puppet is active on an opaque fill layer.
+        let mut fill_layer = Layer::new(
+            "OpaqueFill",
+            photocraft_doc::LayerContent::Fill(photocraft_doc::Fill::Solid(Color::rgba(1.0, 0.0, 0.0, 1.0))),
+        );
+        assert!(crate::composite::occludes_below(&fill_layer, ColorMode::Rgb));
+        fill_layer.anim_puppet = Some(Box::new(rig));
+        assert!(!crate::composite::occludes_below(&fill_layer, ColorMode::Rgb));
+
+        purge_puppet_cache();
+    }
 }

@@ -1705,4 +1705,31 @@ mod tests {
         assert_eq!(legacy.light_rays.occluder_layer, None);
         assert_eq!(legacy.motion_mask.expect("mm").matte_layer, None);
     }
+
+    #[test]
+    fn high_step_and_hold_values_up_to_500_roundtrip_in_pcraft() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{AnimFxLineBoil, AnimFxTiming, LayerAnimFx, Timeline};
+        use photocraft_geom::Size;
+
+        let mut doc = Document::new("high-step", Size::new(16, 16), ColorMode::Rgb, SampleType::U8);
+        let mut tl = Timeline::new(24, 24.0);
+        tl.step = 500;
+        doc.timeline = Some(tl);
+        let mut layer = photocraft_doc::Layer::raster("Hero", PixelFormat::RGBA8);
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            timing: AnimFxTiming { step_frames: 300, ..Default::default() },
+            line_boil: AnimFxLineBoil { enabled: true, hold_frames: 500, ..Default::default() },
+            ..Default::default()
+        }));
+        doc.layers.push(layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save high step");
+        let loaded = crate::load_from_bytes(&bytes).expect("load high step");
+        assert_eq!(loaded.timeline.as_ref().expect("tl").step, 500);
+        let fx = loaded.layers[0].anim_fx.as_deref().expect("fx");
+        assert_eq!(fx.timing.step_frames, 300);
+        assert_eq!(fx.line_boil.hold_frames, 500);
+    }
 }

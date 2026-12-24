@@ -187,6 +187,26 @@ pub fn resolve_video_frame_surface(
     preview_divisor: u8,
     blocking: bool,
 ) -> Option<Surface> {
+    resolve_video_frame_surface_srgb(
+        v,
+        frame,
+        doc_size,
+        fmt,
+        preview_divisor,
+        blocking,
+        fmt.mode == photocraft_color::ColorMode::Rgb,
+    )
+}
+
+pub(crate) fn resolve_video_frame_surface_srgb(
+    v: &VideoData,
+    frame: usize,
+    doc_size: photocraft_geom::Size,
+    fmt: photocraft_color::PixelFormat,
+    preview_divisor: u8,
+    blocking: bool,
+    doc_is_srgb: bool,
+) -> Option<Surface> {
     if v.is_empty() {
         return None;
     }
@@ -203,10 +223,26 @@ pub fn resolve_video_frame_surface(
             return Some(hit);
         }
         if blocking {
-            return crate::linked_seq_cache::resolve_linked_surface_with_quality(seq, idx, doc_size, target_fmt, 1, true).ok();
+            return crate::linked_seq_cache::resolve_linked_surface_with_quality_srgb(
+                seq,
+                idx,
+                doc_size,
+                target_fmt,
+                1,
+                true,
+                doc_is_srgb,
+            )
+            .ok();
         }
         if !crate::linked_seq_cache::async_decode_suppressed() {
-            crate::linked_seq_cache::request_frame(std::sync::Arc::clone(seq), idx, doc_size, target_fmt, eff_div);
+            crate::linked_seq_cache::request_frame_srgb(
+                std::sync::Arc::clone(seq),
+                idx,
+                doc_size,
+                target_fmt,
+                eff_div,
+                doc_is_srgb,
+            );
         }
         return None;
     }
@@ -218,6 +254,7 @@ struct SyncCtx {
     doc_id: u64,
     doc_size: photocraft_geom::Size,
     fmt: photocraft_color::PixelFormat,
+    doc_is_srgb: bool,
     cur: usize,
     preview_divisor: u8,
     blocking: bool,
@@ -234,6 +271,7 @@ fn direct_reduced_active(doc: &Document) -> bool {
 pub fn sync(doc: &mut Document) {
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
     let div = crate::linked_seq_cache::preview_divisor();
+    let doc_is_srgb = crate::linked_seq_cache::doc_is_srgb(doc);
     if direct_reduced_active(doc) {
         crate::linked_seq_cache::mark_direct_reduced_stale(doc.id.0);
         // Direct reduced-resolution playback composites from compact `ReducedLinkedFrame` cache
@@ -253,7 +291,14 @@ pub fn sync(doc: &mut Document) {
                     if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
                         && !crate::linked_seq_cache::is_cached(seq, idx, doc.size, target_fmt, div)
                     {
-                        crate::linked_seq_cache::request_frame(std::sync::Arc::clone(seq), idx, doc.size, target_fmt, div);
+                        crate::linked_seq_cache::request_frame_srgb(
+                            std::sync::Arc::clone(seq),
+                            idx,
+                            doc.size,
+                            target_fmt,
+                            div,
+                            doc_is_srgb,
+                        );
                     }
                 }
             }
@@ -265,6 +310,7 @@ pub fn sync(doc: &mut Document) {
         doc_id: doc.id.0,
         doc_size: doc.size,
         fmt: doc.pixel_format(),
+        doc_is_srgb,
         cur,
         preview_divisor: div,
         blocking: false,
@@ -280,6 +326,7 @@ pub(crate) fn sync_blocking(doc: &mut Document) {
         doc_id: doc.id.0,
         doc_size: doc.size,
         fmt: doc.pixel_format(),
+        doc_is_srgb: crate::linked_seq_cache::doc_is_srgb(doc),
         cur,
         preview_divisor: 1,
         blocking: true,
@@ -294,6 +341,7 @@ pub(crate) fn sync_layer_linked_now(
     cur: usize,
     doc_size: photocraft_geom::Size,
     fmt: photocraft_color::PixelFormat,
+    doc_is_srgb: bool,
 ) {
     let Some(v) = &l.video else { return };
     if v.is_empty() {
@@ -305,7 +353,7 @@ pub(crate) fn sync_layer_linked_now(
     let resolved = if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
         let target_fmt = photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true);
         let div = crate::linked_seq_cache::preview_divisor();
-        crate::linked_seq_cache::resolve_linked_surface(seq, idx, doc_size, target_fmt, div).ok()
+        crate::linked_seq_cache::resolve_linked_surface_srgb(seq, idx, doc_size, target_fmt, div, doc_is_srgb).ok()
     } else {
         Some(cel.surface.clone())
     };
@@ -327,6 +375,7 @@ pub(crate) fn resolve_linked_layers_at_blocking(doc: &mut Document, frame: usize
         frame: usize,
         doc_size: photocraft_geom::Size,
         fmt: photocraft_color::PixelFormat,
+        doc_is_srgb: bool,
         depth: usize,
     ) {
         if depth > photocraft_doc::MAX_GROUP_DEPTH {
@@ -340,20 +389,21 @@ pub(crate) fn resolve_linked_layers_at_blocking(doc: &mut Document, frame: usize
                 let at = frame.min(v.len().saturating_sub(1));
                 let is_linked_cel = v.cel_at(at).and_then(|cid| v.cel(cid)).is_some_and(|c| c.linked_index.is_some());
                 if is_linked_cel
-                    && let Some(surf) = resolve_video_frame_surface(v, frame, doc_size, fmt, 1, true)
+                    && let Some(surf) = resolve_video_frame_surface_srgb(v, frame, doc_size, fmt, 1, true, doc_is_srgb)
                     && let LayerContent::Raster(s) = &mut l.content
                 {
                     *s = surf;
                 }
             }
             if let Some(ch) = l.children_mut() {
-                walk(ch, frame, doc_size, fmt, depth + 1);
+                walk(ch, frame, doc_size, fmt, doc_is_srgb, depth + 1);
             }
         }
     }
     let doc_size = doc.size;
     let fmt = doc.pixel_format();
-    walk(&mut doc.layers, frame, doc_size, fmt, 0);
+    let doc_is_srgb = crate::linked_seq_cache::doc_is_srgb(doc);
+    walk(&mut doc.layers, frame, doc_size, fmt, doc_is_srgb, 0);
 }
 
 #[derive(Clone, Copy)]
@@ -363,6 +413,7 @@ struct ExportResolveCtx {
     target_fmt: photocraft_color::PixelFormat,
     divisor: u8,
     high_quality: bool,
+    doc_is_srgb: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -387,6 +438,7 @@ where
             target_fmt: ctx.target_fmt,
             preview_divisor: ctx.divisor,
             high_quality: ctx.high_quality,
+            doc_is_srgb: ctx.doc_is_srgb,
         };
         crate::linked_seq_cache::resolve_linked_surface_for_export_with(seq, idx, opts, read_bytes).ok()
     };
@@ -435,6 +487,7 @@ pub(crate) fn resolve_linked_layers_for_export_with_reader<F>(
         target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
         divisor: crate::linked_seq_cache::normalize_divisor(divisor),
         high_quality,
+        doc_is_srgb: crate::linked_seq_cache::doc_is_srgb(doc),
     };
     resolve_linked_layers_for_export_walk_with(&mut doc.layers, ctx, 0, read_bytes);
 }
@@ -505,6 +558,7 @@ pub(crate) fn resolve_linked_layers_for_export(doc: &mut Document, frame: usize,
             target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
             divisor: crate::linked_seq_cache::normalize_divisor(divisor),
             high_quality,
+            doc_is_srgb: crate::linked_seq_cache::doc_is_srgb(doc),
         };
         resolve_linked_layers_for_export_walk(&mut doc.layers, ctx, 0);
     }
@@ -641,15 +695,16 @@ fn sync_target_subtree_linked_now(
     cur: usize,
     doc_size: photocraft_geom::Size,
     fmt: photocraft_color::PixelFormat,
+    doc_is_srgb: bool,
     depth: usize,
 ) {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return;
     }
-    sync_layer_linked_now(doc_id, l, cur, doc_size, fmt);
+    sync_layer_linked_now(doc_id, l, cur, doc_size, fmt, doc_is_srgb);
     if let Some(ch) = l.children_mut() {
         for c in ch.iter_mut() {
-            sync_target_subtree_linked_now(doc_id, c, cur, doc_size, fmt, depth + 1);
+            sync_target_subtree_linked_now(doc_id, c, cur, doc_size, fmt, doc_is_srgb, depth + 1);
         }
     }
 }
@@ -679,10 +734,11 @@ pub fn sync_linked_targets_now(s: &mut Session, ids: &[photocraft_doc::LayerId])
     let doc_id = doc.id.0;
     let doc_size = doc.size;
     let fmt = doc.pixel_format();
+    let doc_is_srgb = crate::linked_seq_cache::doc_is_srgb(&doc);
     let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
     for &id in ids {
         if let Some(l) = doc.layer_mut(id) {
-            sync_target_subtree_linked_now(doc_id, l, cur, doc_size, fmt, 0);
+            sync_target_subtree_linked_now(doc_id, l, cur, doc_size, fmt, doc_is_srgb, 0);
         }
     }
     st.doc = std::sync::Arc::new(doc);
@@ -824,7 +880,15 @@ pub fn resync_linked_after_quality_change(s: &mut Session) {
 fn sync_layers(layers: &mut [Layer], ctx: SyncCtx) {
     for l in layers.iter_mut() {
         if let Some(v) = l.video.as_ref()
-            && let Some(surf) = resolve_video_frame_surface(v, ctx.cur, ctx.doc_size, ctx.fmt, ctx.preview_divisor, ctx.blocking)
+            && let Some(surf) = resolve_video_frame_surface_srgb(
+                v,
+                ctx.cur,
+                ctx.doc_size,
+                ctx.fmt,
+                ctx.preview_divisor,
+                ctx.blocking,
+                ctx.doc_is_srgb,
+            )
             && let LayerContent::Raster(s) = &mut l.content
         {
             if v.linked.is_some() {

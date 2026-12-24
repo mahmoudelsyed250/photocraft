@@ -1286,6 +1286,7 @@ fn composite_linked_flat_layer(
     seq: &photocraft_doc::LinkedSequence,
     file_index: u32,
     doc_size: Size,
+    doc_is_srgb: bool,
     eff_op: f32,
     prefetcher: Option<&LinkedFilePrefetcher>,
 ) -> bool {
@@ -1299,7 +1300,7 @@ fn composite_linked_flat_layer(
     let Ok(bytes) = bytes_res else {
         return false;
     };
-    let Ok(Some(flat)) = crate::linked_seq_cache::decode_linked_flat_rgba8_from_bytes(&bytes, &path, seq, doc_size, 1) else {
+    let Ok(Some(flat)) = crate::linked_seq_cache::decode_linked_flat_rgba8_from_bytes(&bytes, &path, seq, doc_size, 1, doc_is_srgb) else {
         return false;
     };
     composite_flat_rgba8_frame(canvas, &flat, eff_op);
@@ -1312,6 +1313,7 @@ fn composite_fast_layer(
     doc: &Document,
     layer: &photocraft_doc::Layer,
     frame: usize,
+    #[cfg(not(target_arch = "wasm32"))] doc_is_srgb: bool,
     #[cfg(not(target_arch = "wasm32"))] prefetcher: Option<&LinkedFilePrefetcher>,
 ) -> bool {
     let props = doc.props_at(layer, frame);
@@ -1338,7 +1340,15 @@ fn composite_fast_layer(
         };
         if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
             #[cfg(not(target_arch = "wasm32"))]
-            return composite_linked_flat_layer(canvas, seq, idx, doc.size, eff_op, prefetcher);
+            return composite_linked_flat_layer(
+                canvas,
+                seq,
+                idx,
+                doc.size,
+                doc_is_srgb,
+                eff_op,
+                prefetcher,
+            );
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = (idx, seq);
@@ -1372,9 +1382,11 @@ fn try_composite_fast_rgba8(
         doc_w: i32::try_from(doc.size.width).ok()?,
         doc_h: i32::try_from(doc.size.height).ok()?,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let doc_is_srgb = crate::linked_seq_cache::doc_is_srgb(doc);
     for layer in &doc.layers {
         #[cfg(not(target_arch = "wasm32"))]
-        let ok = composite_fast_layer(&mut canvas, doc, layer, frame, prefetcher);
+        let ok = composite_fast_layer(&mut canvas, doc, layer, frame, doc_is_srgb, prefetcher);
         #[cfg(target_arch = "wasm32")]
         let ok = composite_fast_layer(&mut canvas, doc, layer, frame);
         if !ok {

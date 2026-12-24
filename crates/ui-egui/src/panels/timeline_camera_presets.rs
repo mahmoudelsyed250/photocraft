@@ -194,7 +194,7 @@ impl PresetStepMode {
             Self::Off => 1,
             Self::On2s => 2,
             Self::On3s => 3,
-            Self::MatchTimelineStep => timeline_step.clamp(1, 24),
+            Self::MatchTimelineStep => timeline_step.clamp(1, photocraft_doc::video::MAX_STEP),
         }
     }
 }

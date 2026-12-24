@@ -54,11 +54,11 @@ pub const MIN_LINE_BOIL_SCALE_PX: f32 = 4.0;
 /// Longest stepped line-boil noise feature scale, in document pixels.
 pub const MAX_LINE_BOIL_SCALE_PX: f32 = 200.0;
 /// Maximum frames held per line-boil step (`0` = Match Timeline Step).
-pub const MAX_LINE_BOIL_HOLD_FRAMES: u8 = 24;
+pub const MAX_LINE_BOIL_HOLD_FRAMES: u32 = 500;
 /// Maximum distinct drawings in a cyclic line-boil loop (`0` = Free non-repeating).
 pub const MAX_LINE_BOIL_LOOP_STEPS: u8 = 64;
 /// Maximum frames held per shared continuous Anim FX timing step (`0` = Match Timeline Step).
-pub const MAX_ANIM_FX_STEP_FRAMES: u8 = 24;
+pub const MAX_ANIM_FX_STEP_FRAMES: u32 = 500;
 /// Highest camera wind sync response multiplier on Wave / Wind Sway.
 pub const MAX_CAMERA_WIND_RESPONSE: f32 = 3.0;
 /// Largest absolute drift / scroll speed along either axis, in document pixels per second.
@@ -114,8 +114,8 @@ pub struct AnimFxTiming {
     pub fade_in_frames: u32,
     /// Frames ramping the envelope down to `end_frame` (only with an `end_frame`).
     pub fade_out_frames: u32,
-    /// Hold cadence for continuous Anim FX (`0` = Match Timeline Step, `1` = smooth 1s, `2..=24` = hold N frames).
-    pub step_frames: u8,
+    /// Hold cadence for continuous Anim FX (`0` = Match Timeline Step, `1` = smooth 1s, `2..=500` = hold N frames).
+    pub step_frames: u32,
 }
 
 impl Default for AnimFxTiming {
@@ -161,9 +161,9 @@ impl AnimFxTiming {
     /// Quantizes `frame` onto the shared continuous Anim FX step cadence (`0` = Match Timeline Step).
     pub fn quantized_frame(&self, frame: usize, timeline_step: u32) -> usize {
         let step = if self.step_frames == 0 {
-            timeline_step.clamp(1, u32::from(MAX_ANIM_FX_STEP_FRAMES)) as usize
+            timeline_step.clamp(1, MAX_ANIM_FX_STEP_FRAMES) as usize
         } else {
-            usize::from(self.step_frames.clamp(1, MAX_ANIM_FX_STEP_FRAMES))
+            self.step_frames.clamp(1, MAX_ANIM_FX_STEP_FRAMES) as usize
         };
         if step <= 1 { frame } else { (frame / step) * step }
     }
@@ -708,8 +708,8 @@ pub struct AnimFxLineBoil {
     pub enabled: bool,
     pub amplitude_px: f32,
     pub scale_px: f32,
-    /// Frames held per boil step (`0` = Match Timeline Step; `1..=24` = hold N frames).
-    pub hold_frames: u8,
+    /// Frames held per boil step (`0` = Match Timeline Step; `1..=500` = hold N frames).
+    pub hold_frames: u32,
     /// Distinct drawings in the boil cycle (`0` = Free non-repeating; `1..=64` = cycle of K drawings).
     pub loop_steps: u8,
     pub seed: u32,
@@ -742,9 +742,9 @@ impl AnimFxLineBoil {
     /// Deterministic per-step noise seed, completely independent of [`AnimFxTiming::speed`] and Wave.
     pub fn eval_step_seed(&self, frame: usize, timeline_step: u32) -> u32 {
         let hold = if self.hold_frames == 0 {
-            timeline_step.clamp(1, u32::from(MAX_LINE_BOIL_HOLD_FRAMES)) as usize
+            timeline_step.clamp(1, MAX_LINE_BOIL_HOLD_FRAMES) as usize
         } else {
-            usize::from(self.hold_frames.clamp(1, MAX_LINE_BOIL_HOLD_FRAMES))
+            self.hold_frames.clamp(1, MAX_LINE_BOIL_HOLD_FRAMES) as usize
         };
         let raw_step = frame / hold;
         let step_idx = if self.loop_steps > 0 {
@@ -1053,7 +1053,7 @@ mod tests {
             end_frame: Some(3),
             fade_in_frames: u32::MAX,
             fade_out_frames: u32::MAX,
-            step_frames: 255,
+            step_frames: 999,
         };
         let wave = AnimFxWave {
             enabled: true,
@@ -1117,7 +1117,7 @@ mod tests {
             enabled: true,
             amplitude_px: 1e6,
             scale_px: f32::NAN,
-            hold_frames: 255,
+            hold_frames: 999,
             loop_steps: 255,
             seed: 9,
         };
@@ -1351,7 +1351,7 @@ mod tests {
             enabled: true,
             amplitude_px: -5.0,
             scale_px: 0.5,
-            hold_frames: 99,
+            hold_frames: 999,
             loop_steps: 200,
             seed: 42,
         };
@@ -1360,6 +1360,27 @@ mod tests {
         assert_eq!(bad_boil.scale_px, MIN_LINE_BOIL_SCALE_PX);
         assert_eq!(bad_boil.hold_frames, MAX_LINE_BOIL_HOLD_FRAMES);
         assert_eq!(bad_boil.loop_steps, MAX_LINE_BOIL_LOOP_STEPS);
+
+        // High step/hold values up to 500 are preserved while 501 clamps to 500.
+        for valid in [300u32, 500] {
+            let mut t = AnimFxTiming { step_frames: valid, ..Default::default() };
+            t.sanitize();
+            assert_eq!(t.step_frames, valid);
+            assert_eq!(t.quantized_frame(valid as usize - 1, 1), 0);
+            assert_eq!(t.quantized_frame(valid as usize, 1), valid as usize);
+
+            let mut b = AnimFxLineBoil { enabled: true, hold_frames: valid, loop_steps: 0, ..Default::default() };
+            b.sanitize();
+            assert_eq!(b.hold_frames, valid);
+            assert_eq!(b.eval_step_seed(0, 1), b.eval_step_seed(valid as usize - 1, 1));
+            assert_ne!(b.eval_step_seed(0, 1), b.eval_step_seed(valid as usize, 1));
+        }
+        let mut over_t = AnimFxTiming { step_frames: 501, ..Default::default() };
+        over_t.sanitize();
+        assert_eq!(over_t.step_frames, 500);
+        let mut over_b = AnimFxLineBoil { hold_frames: 501, ..Default::default() };
+        over_b.sanitize();
+        assert_eq!(over_b.hold_frames, 500);
 
         let mut bad_drift = AnimFxDrift {
             enabled: true,
