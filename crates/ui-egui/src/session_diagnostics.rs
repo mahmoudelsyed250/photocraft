@@ -193,10 +193,14 @@ impl PlaybackAccumulator {
             CameraFrameSourceKind::CpuLive => self.cam_cpu_live += 1,
             CameraFrameSourceKind::None => {}
         }
-        if s.path == "cpu" || s.cam_source.is_cpu() {
-            self.cpu_hits += 1;
-        } else if s.refresh.contains("cache") || s.cam_source == CameraFrameSourceKind::GpuCached {
+        let is_gpu_cache = !s.cam_source.is_cpu()
+            && (s.cam_source == CameraFrameSourceKind::GpuCached
+                || s.refresh == "gpu-cache"
+                || (s.refresh.contains("cache") && s.path != "cpu"));
+        if is_gpu_cache {
             self.gpu_cached += 1;
+        } else if s.path == "cpu" || s.cam_source.is_cpu() {
+            self.cpu_hits += 1;
         } else if !s.refresh.is_empty() || s.cam_source == CameraFrameSourceKind::GpuLive {
             self.gpu_live += 1;
         } else {
@@ -1819,6 +1823,39 @@ mod tests {
 
         let report = format_report(&app);
         assert!(report.contains("mix=(gpu_c:1 gpu_l:1 cpu:1 idle:2)"), "{report}");
+    }
+
+    #[test]
+    fn playback_summary_counts_gpu_cache_hits_under_gpu_c_not_cpu() {
+        let mut accum = PlaybackAccumulator::new(0.0);
+
+        let mut gpu_cache = FrameSample { path: "gpu", refresh: "gpu-cache", ..Default::default() };
+        accum.record(&gpu_cache);
+
+        gpu_cache.path = "cpu";
+        accum.record(&gpu_cache);
+
+        let cache_gpu_path = FrameSample { path: "gpu", refresh: "cache", ..Default::default() };
+        accum.record(&cache_gpu_path);
+
+        let cam_gpu_cached = FrameSample {
+            path: "cpu",
+            refresh: "",
+            cam_source: CameraFrameSourceKind::GpuCached,
+            ..Default::default()
+        };
+        accum.record(&cam_gpu_cached);
+
+        let cpu_full = FrameSample { path: "cpu", refresh: "cpu-full", ..Default::default() };
+        accum.record(&cpu_full);
+
+        let cpu_plain_full = FrameSample { path: "cpu", refresh: "full", ..Default::default() };
+        accum.record(&cpu_plain_full);
+
+        assert_eq!(accum.gpu_cached, 4, "GPU cache hits must increment gpu_c");
+        assert_eq!(accum.cpu_hits, 2, "only genuine CPU full frames must increment cpu");
+        assert_eq!(accum.gpu_live, 0);
+        assert_eq!(accum.idle_repaints, 0);
     }
 
     #[test]

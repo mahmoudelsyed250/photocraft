@@ -969,13 +969,16 @@ pub fn snapshot_for_write(doc: &Document) -> Document {
 }
 
 fn store_layers(layers: &mut [Layer], ctx: StoreCtx) {
+    // Skip stale pre-playback surfaces on all video layers while direct reduced playback skipped `sync_layers`.
+    let stale_direct_reduced = crate::linked_seq_cache::is_direct_reduced_stale(ctx.doc_id);
+    if stale_direct_reduced {
+        return;
+    }
     for l in layers.iter_mut() {
         if let (Some(v), LayerContent::Raster(s)) = (&mut l.video, &l.content) {
-            // Skip stale pre-playback surfaces while direct reduced playback skipped `sync_layers`.
-            let stale_linked = v.linked.is_some() && crate::linked_seq_cache::is_direct_reduced_stale(ctx.doc_id);
             // When showing the original, the layer's displayed surface is a preview,
             // not an edit to write over the altered frame (#3060).
-            if !stale_linked && (v.show_altered || v.original_frames.is_none()) {
+            if v.show_altered || v.original_frames.is_none() {
                 // A playhead past the last drawing edits the last one, as the frame stack did.
                 let at = ctx.cur.min(v.len().saturating_sub(1));
                 store_layer_frame(v, l.id.0, at, s, ctx);

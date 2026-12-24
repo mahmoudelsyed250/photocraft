@@ -1411,9 +1411,30 @@ fn resolve_and_cache_linked(
     Ok(())
 }
 
-/// Returns `true` when `doc` can composite directly at reduced `1/2` or `1/4` resolution from
-/// compact [`ReducedLinkedFrame`] entries during playback without full-resolution CPU expansion.
-pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
+fn surface_is_empty_transparent(s: &Surface) -> bool {
+    s.tile_count() == 0 && s.format().alpha && s.default_bytes().iter().all(|&b| b == 0)
+}
+
+fn non_linked_video_empty_at(v: &photocraft_doc::VideoData, frame: usize) -> bool {
+    if v.is_empty() {
+        return true;
+    }
+    let at = frame.min(v.len().saturating_sub(1));
+    if !v.show_altered
+        && let Some(orig) = &v.original_frames
+    {
+        return orig.get(at).is_none_or(surface_is_empty_transparent);
+    }
+    let Some(cid) = v.cel_at(at) else {
+        return true;
+    };
+    if cid.is_empty() {
+        return true;
+    }
+    v.cel(cid).is_none_or(|c| surface_is_empty_transparent(&c.surface))
+}
+
+fn can_use_direct_reduced_playback_at(doc: &photocraft_doc::Document, cur: usize) -> bool {
     use photocraft_doc::{AdvancedBlending, BlendIf, BlendMode, ColorMode, LayerContent, SampleType};
 
     if doc.mode != ColorMode::Rgb
@@ -1424,10 +1445,13 @@ pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
     {
         return false;
     }
-    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
     let mut saw_linked = false;
     for l in &doc.layers {
         if !l.visible {
+            continue;
+        }
+        let props = doc.props_at(l, cur);
+        if !props.visible || props.opacity <= 0.0 {
             continue;
         }
         let plain_style = l.blend == BlendMode::Normal
@@ -1443,7 +1467,12 @@ pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
             return false;
         }
         if let Some(v) = &l.video {
-            let Some(seq) = &v.linked else { return false };
+            let Some(seq) = &v.linked else {
+                if non_linked_video_empty_at(v, cur) {
+                    continue;
+                }
+                return false;
+            };
             if v.is_empty() || is_pure_translation(seq.transform).is_none() || (!v.show_altered && v.original_frames.is_some()) {
                 return false;
             }
@@ -1455,11 +1484,18 @@ pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
             continue;
         }
         match &l.content {
-            LayerContent::Raster(s) if doc.is_background(l.id) && s.tile_count() == 0 => {}
+            LayerContent::Raster(s) if (doc.is_background(l.id) && s.tile_count() == 0) || surface_is_empty_transparent(s) => {}
             _ => return false,
         }
     }
     saw_linked
+}
+
+/// Returns `true` when `doc` can composite directly at reduced `1/2` or `1/4` resolution from
+/// compact [`ReducedLinkedFrame`] entries during playback without full-resolution CPU expansion.
+pub fn can_use_direct_reduced_playback(doc: &photocraft_doc::Document) -> bool {
+    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+    can_use_direct_reduced_playback_at(doc, cur)
 }
 
 fn fill_premul_bg(buf: &mut [u8], default_bytes: &[u8], opacity: f32) -> bool {
@@ -1541,7 +1577,7 @@ pub fn compose_direct_reduced_playback_rgba8(
     div: u8,
 ) -> Option<(u32, u32, Vec<u8>, bool)> {
     let div = normalize_divisor(div);
-    if div <= 1 || !can_use_direct_reduced_playback(doc) {
+    if div <= 1 || !can_use_direct_reduced_playback_at(doc, frame) {
         return None;
     }
     let pw = doc.size.width.div_ceil(u32::from(div)).max(1);
@@ -1560,9 +1596,10 @@ pub fn compose_direct_reduced_playback_rgba8(
         if !props.visible || props.opacity <= 0.0 {
             continue;
         }
-        if let Some(v) = &l.video
-            && let Some(seq) = &v.linked
-        {
+        if let Some(v) = &l.video {
+            let Some(seq) = &v.linked else {
+                continue;
+            };
             let at = frame.min(v.len().saturating_sub(1));
             let Some(cid) = v.cel_at(at) else { continue };
             let Some(cel) = v.cel(cid) else { continue };
@@ -1570,7 +1607,9 @@ pub fn compose_direct_reduced_playback_rgba8(
                 let reduced = lookup_cached_reduced(seq, idx, doc.size, target_fmt, div)?;
                 resolved_layers.push((ReducedLayerSource::Linked(reduced), props.opacity));
             }
-        } else if let photocraft_doc::LayerContent::Raster(s) = &l.content {
+        } else if let photocraft_doc::LayerContent::Raster(s) = &l.content
+            && s.default_bytes().get(3).copied().unwrap_or(255) > 0
+        {
             resolved_layers.push((ReducedLayerSource::Bg(s.default_bytes()), props.opacity));
         }
     }
@@ -2925,5 +2964,82 @@ mod tests {
             assert!(decode_linked_reduced_rgba8(png, path, &seq, spec_red_srgb).unwrap().is_none());
             assert!(decode_linked_flat_rgba8_from_bytes(png, path, &seq, doc_sz, 1, true).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn direct_reduced_playback_allows_empty_animation_and_empty_raster_layers_but_rejects_drawn_layers() {
+        let doc_sz = Size::new(8, 8);
+        let seq = Arc::new(LinkedSequence {
+            base_dir: format!("__test_direct_reduced_empty_layers_{}", std::process::id()),
+            files: vec!["f0.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        });
+        let key = LinkedFrameKey::from_seq(&seq, 0, doc_sz, PixelFormat::RGBA8, 2);
+        insert_cached_reduced(
+            key,
+            ReducedLinkedFrame {
+                width: 4,
+                height: 4,
+                ox: 0,
+                oy: 0,
+                full_w: 8,
+                full_h: 8,
+                div: 2,
+                has_alpha: false,
+                rgba8: Arc::new([210, 120, 40, 255].repeat(4 * 4)),
+            },
+        );
+
+        let mut doc = Document::new("direct-reduced-empty", doc_sz, ColorMode::Rgb, SampleType::U8);
+        assert!(doc.is_background(doc.layers[0].id));
+
+        let mut linked_layer = Layer::raster("LinkedSeq", PixelFormat::RGBA8);
+        let linked_cel = photocraft_doc::Cel {
+            surface: Surface::new(PixelFormat::RGBA8),
+            kind: photocraft_doc::CelKind::Key,
+            linked_index: Some(0),
+            label: photocraft_doc::LabelColor::default(),
+        };
+        let mut linked_video = photocraft_doc::VideoData::from_cels(vec![linked_cel], vec![photocraft_doc::CelId(1)], 24.0);
+        linked_video.linked = Some(Arc::clone(&seq));
+        linked_video.show_altered = true;
+        linked_layer.video = Some(linked_video);
+        doc.layers.push(linked_layer);
+
+        let mut empty_anim = Layer::raster("EmptyAnim", PixelFormat::RGBA8);
+        empty_anim.video = Some(photocraft_doc::VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0));
+        doc.layers.push(empty_anim);
+
+        let empty_raster = Layer::raster("EmptyRaster", PixelFormat::RGBA8);
+        doc.layers.push(empty_raster);
+
+        assert!(can_use_direct_reduced_playback(&doc));
+        let (pw, ph, premul, opaque) = compose_direct_reduced_playback_rgba8(&doc, 0, 2).expect("direct reduced compose");
+        assert_eq!((pw, ph, premul.len(), opaque), (4, 4, 4 * 4 * 4, true));
+        assert_eq!(&premul[..4], &[210, 120, 40, 255]);
+
+        // Painting a pixel on the non-linked animation layer's cel disables direct reduced playback.
+        if let Some(v) = doc.layers[2].video.as_mut()
+            && let Some(cid) = v.cel_at(0)
+            && let Some(cel) = v.cel_mut(cid)
+        {
+            cel.surface.write_pixel(1, 1, &[1.0, 0.0, 0.0, 1.0]);
+        }
+        assert!(!can_use_direct_reduced_playback(&doc));
+
+        // Reset non-linked animation cel to empty, then paint on the transparent raster layer.
+        if let Some(v) = doc.layers[2].video.as_mut()
+            && let Some(cid) = v.cel_at(0)
+            && let Some(cel) = v.cel_mut(cid)
+        {
+            cel.surface = Surface::new(PixelFormat::RGBA8);
+        }
+        assert!(can_use_direct_reduced_playback(&doc));
+        if let Some(s) = doc.layers[3].surface_mut() {
+            s.write_pixel(2, 2, &[0.0, 1.0, 0.0, 1.0]);
+        }
+        assert!(!can_use_direct_reduced_playback(&doc));
     }
 }

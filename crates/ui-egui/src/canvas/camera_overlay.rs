@@ -1801,6 +1801,30 @@ fn try_fast_linked_camera_cache_hit(
     Some((tex_id, CameraPreviewSource::Cpu))
 }
 
+/// While `CameraGpuRenderer` is actively compiling on its background thread for a GPU-supported
+/// scene, avoid running a synchronous CPU `render_camera_frame` fallback; schedule a repaint and
+/// return an already-cached pool texture if present (or `None` to keep the base canvas visible).
+fn pending_camera_gpu_preview(
+    preview_cache: &mut CameraPreviewCachePool,
+    req: &CameraPreviewRequest<'_>,
+    gpu_opt: Option<&crate::gpu_canvas::GpuCanvas>,
+    fp_doc: &Document,
+    render_cam: &CameraTrack,
+    size: [u32; 2],
+    pool_key: PreviewCacheKey,
+) -> Option<Option<(egui::TextureId, CameraPreviewSource)>> {
+    let gpu = gpu_opt?;
+    if !gpu.is_camera_gpu_building() || !gpu.supports_camera_gpu(fp_doc, render_cam, size[0], size[1]) {
+        return None;
+    }
+    req.ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    let cached = preview_cache
+        .get_mut_touch(pool_key)
+        .and_then(|cache| resolve_preview_texture_id(cache, req.ctx, req.value_check))
+        .map(|id| (id, CameraPreviewSource::Cpu));
+    Some(cached)
+}
+
 /// Like [`ensure_camera_preview_texture`], also returning which backend produced the preview texture.
 pub(crate) fn ensure_camera_preview_texture_with_source(
     app: &mut PhotocraftApp,
@@ -1996,6 +2020,18 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
             crate::session_diagnostics::note_camera_preview(app, crate::gpu_canvas::now_ms() - t0, kind);
         }
         return Some((tex_id, src));
+    }
+
+    if let Some(pending) = pending_camera_gpu_preview(
+        &mut app.ui.timeline.camera_preview_cache,
+        req,
+        gpu_opt.as_ref(),
+        fp_doc,
+        render_cam,
+        [req_w, req_h],
+        pool_key,
+    ) {
+        return pending;
     }
 
     let mut cpu_rendered = false;

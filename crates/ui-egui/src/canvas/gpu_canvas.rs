@@ -934,6 +934,11 @@ impl GpuCanvas {
         matches!(self.camera_gpu.get(), Some(Some(_)))
     }
 
+    /// Whether [`photocraft_gpu::CameraGpuRenderer`] is currently compiling on a background thread.
+    pub fn is_camera_gpu_building(&self) -> bool {
+        self.camera_gpu_started.load(Ordering::Acquire) && self.camera_gpu.get().is_none()
+    }
+
     /// Starts building [`photocraft_gpu::CameraGpuRenderer`] once on a background thread and
     /// requests a repaint when ready.
     pub fn start_camera_gpu(&self, ctx: &egui::Context) {

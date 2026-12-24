@@ -1413,6 +1413,17 @@ pub(crate) fn doc_effective_auto_cache_idle(app: &crate::PhotocraftApp, doc: &ph
     }
 }
 
+/// Effective live-playback L0/L1 cache write policy governed by `cache_mode`
+/// (`Auto` skips pure linked sequences; `Manual` and `Off` never auto-write during live playback).
+pub(crate) fn doc_effective_live_playback_cache_write(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document) -> bool {
+    use crate::panels::timeline_ui::PlaybackCacheMode;
+    match app.ui.timeline.cache_mode {
+        PlaybackCacheMode::Off | PlaybackCacheMode::Manual => false,
+        PlaybackCacheMode::Auto => !doc_is_pure_linked_sequence(app, doc),
+        PlaybackCacheMode::On => true,
+    }
+}
+
 /// Effective L2 temp disk spill policy (`None` enables only for heavy scenes; `Off` always disables).
 pub(crate) fn doc_effective_disk_spill(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document) -> bool {
     if !playback_cache_enabled(app) {
@@ -4106,5 +4117,79 @@ mod tests {
         let reopened_key = (doc2_id, stamp_reopened, 1, 4, 4);
         assert_eq!(app2.playback_cache.tier_of(reopened_key), FrameCacheTier::Disk);
         assert_eq!(app2.playback_cache.get(reopened_key), Some((&bytes[..], true)));
+    }
+
+    #[test]
+    fn live_playback_cache_write_policy_respects_auto_manual_off_and_on() {
+        use std::sync::Arc;
+        use photocraft_doc::{AnimFxWave, CameraRig, CameraTrack, LayerAnimFx, LinkedSequence, Timeline};
+        use crate::panels::timeline_ui::PlaybackCacheMode;
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+
+        // 1) Pure linked sequence document.
+        let mut linked_doc = Document::new("pure-linked", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        linked_doc.timeline = Some(Timeline { fps: 24.0, duration: 8, current: 0, work_start: 0, work_end: 8, ..Default::default() });
+        let mut linked_layer = Layer::raster("LinkedSeq", PixelFormat::RGBA8);
+        let mut linked_v = VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0);
+        linked_v.linked = Some(Arc::new(LinkedSequence {
+            files: ["f0.png".to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        linked_layer.video = Some(linked_v);
+        linked_doc.layers.push(linked_layer);
+
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        assert!(!doc_effective_live_playback_cache_write(&app, &linked_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Manual;
+        assert!(!doc_effective_live_playback_cache_write(&app, &linked_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Off;
+        assert!(!doc_effective_live_playback_cache_write(&app, &linked_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::On;
+        assert!(doc_effective_live_playback_cache_write(&app, &linked_doc));
+
+        // 2) Heavy scene: Anim FX on linked sequence.
+        let mut fx_doc = linked_doc.clone();
+        fx_doc.layers[1].anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        assert!(doc_effective_live_playback_cache_write(&app, &fx_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Manual;
+        assert!(!doc_effective_live_playback_cache_write(&app, &fx_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Off;
+        assert!(!doc_effective_live_playback_cache_write(&app, &fx_doc));
+
+        // 3) Heavy scene: composed Look Through Camera on linked sequence.
+        let mut cam_doc = linked_doc.clone();
+        let mut cam = CameraTrack { enabled: true, ..CameraTrack::default() };
+        cam.multiplane.enabled = true;
+        cam_doc.cameras = Some(CameraRig::from_single(cam));
+        app.ui.timeline.camera_view_active = true;
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        assert!(doc_effective_live_playback_cache_write(&app, &cam_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Manual;
+        assert!(!doc_effective_live_playback_cache_write(&app, &cam_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Off;
+        assert!(!doc_effective_live_playback_cache_write(&app, &cam_doc));
+        app.ui.timeline.camera_view_active = false;
+
+        // 4) Plain drawn animation (non-linked video layer).
+        let mut drawn_doc = Document::new("drawn-anim", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        drawn_doc.timeline = Some(Timeline { fps: 24.0, duration: 8, current: 0, work_start: 0, work_end: 8, ..Default::default() });
+        let mut drawn_layer = Layer::raster("DrawnAnim", PixelFormat::RGBA8);
+        drawn_layer.video = Some(VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0));
+        drawn_doc.layers.push(drawn_layer);
+
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        assert!(doc_effective_live_playback_cache_write(&app, &drawn_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Manual;
+        assert!(!doc_effective_live_playback_cache_write(&app, &drawn_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Off;
+        assert!(!doc_effective_live_playback_cache_write(&app, &drawn_doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::On;
+        assert!(doc_effective_live_playback_cache_write(&app, &drawn_doc));
     }
 }
