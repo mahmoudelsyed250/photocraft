@@ -1271,6 +1271,7 @@ impl GpuCanvas {
         slot_key: (u64, u32, u32, bool),
         scene_fp: u64,
         req: &photocraft_gpu::CameraGpuRequest<'_>,
+        store_vram_cache: bool,
         capture_for_ram: bool,
     ) -> Result<egui::TextureId, photocraft_gpu::Unsupported> {
         if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() {
@@ -1331,7 +1332,7 @@ impl GpuCanvas {
         }
         result?;
 
-        if !req.is_interactive_draft {
+        if !req.is_interactive_draft && store_vram_cache {
             self.store_camera_frame_cache(req.doc.id.0, scene_fp, target_size, req.value_check, &target_tex, capture_for_ram);
         }
 

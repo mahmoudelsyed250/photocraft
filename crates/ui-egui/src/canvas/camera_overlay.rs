@@ -1604,6 +1604,7 @@ struct GpuCameraPreviewInput<'a> {
     scene_fp: u64,
     scene_stamp: u64,
     cache_enabled: bool,
+    allow_live_cache_write: bool,
 }
 
 /// Which backend supplied the current camera preview texture.
@@ -1672,9 +1673,10 @@ fn try_gpu_camera_preview(
         is_playing: inp.playing,
         scene_stamp: inp.scene_stamp,
     };
-    let capture_for_ram = inp.cache_enabled && !inp.interactive_drag && !inp.stroke_active && !playback_cache.contains(cam_pb_key);
+    let store_vram_cache = inp.allow_live_cache_write && !inp.interactive_drag && !inp.stroke_active;
+    let capture_for_ram = store_vram_cache && !playback_cache.contains(cam_pb_key);
     inp.gpu
-        .render_camera_preview(slot_key, gpu_scene_fp, &gpu_req, capture_for_ram)
+        .render_camera_preview(slot_key, gpu_scene_fp, &gpu_req, store_vram_cache, capture_for_ram)
         .ok()
         .map(|tex_id| (tex_id, CameraPreviewSource::GpuLive))
 }
@@ -1979,6 +1981,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
 
     let doc_id = doc.id;
     let playing = app.ui.timeline.playing;
+    let allow_live_cache_write = super::playback_cache::doc_effective_live_playback_cache_write(app, doc);
     let allow_disk_spill = super::playback_cache::doc_effective_disk_spill(app, doc);
     let encode_srgb = gpu_opt
         .as_ref()
@@ -2008,6 +2011,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
                 scene_fp,
                 scene_stamp: content_stamp ^ linked_state_hash ^ extra_override_hash,
                 cache_enabled,
+                allow_live_cache_write,
             },
         )
     {
@@ -2101,7 +2105,7 @@ pub(crate) fn ensure_camera_preview_texture_with_source(
             let w = buf.rect.width().max(1);
             let h = buf.rect.height().max(1);
             let pixels = buffer_to_color32(&buf);
-            if cache_enabled && !interactive_drag && !stroke_active {
+            if allow_live_cache_write && !interactive_drag && !stroke_active {
                 camera_frame_cache()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -3615,5 +3619,108 @@ mod tests {
             },
         );
         assert!(matches!(hit, Some((_, CameraPreviewSource::Cpu))));
+    }
+
+    #[test]
+    fn camera_live_cache_write_respects_off_manual_and_auto_modes() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{CameraKey, CameraMultiplane, CameraRig, CameraTrack, Layer, Timeline};
+        use super::super::playback_cache::doc_effective_live_playback_cache_write;
+        use crate::timeline_ui::PlaybackCacheMode;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut doc = Document::new("cam-cache-mode", photocraft_geom::Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 4, current: 0, work_start: 0, work_end: 4, ..Default::default() });
+        let mut layer = Layer::raster("Plane", PixelFormat::RGBA8);
+        layer.z_depth = 20.0;
+        doc.layers.push(layer);
+        let mut cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        cam.set_key(CameraKey { frame: 0, x: 0.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..Default::default() });
+        cam.set_key(CameraKey { frame: 1, x: 10.0, y: 0.0, zoom: 1.0, rotation: 0.0, ..Default::default() });
+        let cam_id = cam.id;
+        doc.cameras = Some(CameraRig::from_single(cam));
+        app.ui.timeline.camera_view_active = true;
+
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Off;
+        assert!(!doc_effective_live_playback_cache_write(&app, &doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Manual;
+        assert!(!doc_effective_live_playback_cache_write(&app, &doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Auto;
+        assert!(doc_effective_live_playback_cache_write(&app, &doc));
+        app.ui.timeline.cache_mode = PlaybackCacheMode::On;
+        assert!(doc_effective_live_playback_cache_write(&app, &doc));
+
+        // In Manual mode, rendering an uncached frame does not populate PlaybackCache or camera_frame_cache().
+        app.ui.timeline.cache_mode = PlaybackCacheMode::Manual;
+        let doc_id = doc.id;
+        app.session.open_document(doc, None);
+        let ctx = egui::Context::default();
+        assert!(
+            ensure_camera_preview_texture(
+                &mut app,
+                &CameraPreviewRequest {
+                    ctx: &ctx,
+                    idx: 0,
+                    cam_id,
+                    frame: 0,
+                    req_w: 64,
+                    req_h: 64,
+                    value_check: false,
+                    throttle_stroke: false,
+                },
+            )
+            .is_some()
+        );
+        assert_eq!(app.playback_cache.len(), 0);
+        assert!(
+            !camera_frame_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .keys()
+                .any(|&(id, _, _, _)| id == doc_id),
+            "Manual mode must not insert live camera frames into camera_frame_cache()"
+        );
+
+        // Pre-populating frame 1 in PlaybackCache still hits in Manual mode without inserting extra entries.
+        let (scene_fp_1, disp_key) = {
+            let st = app.session.active().expect("active doc");
+            let cam_ref = active_camera_for_preview(&st.doc, 1).expect("cam");
+            let div = photocraft_engine::linked_seq_cache::preview_divisor();
+            let (fp, _, _) = camera_frame_fingerprints(&app, &st.doc, st.content_revision(), 1, cam_ref, div, false, 0);
+            (fp, crate::gpu_canvas::camera_playback_disp_key(false))
+        };
+        let pb_key_1 = (doc_id, scene_fp_1, disp_key, 64, 64);
+        app.playback_cache
+            .insert_with_spill(pb_key_1, [12u8, 34, 56, 255].repeat(64 * 64), true, false);
+        assert_eq!(app.playback_cache.len(), 1);
+
+        assert!(
+            ensure_camera_preview_texture(
+                &mut app,
+                &CameraPreviewRequest {
+                    ctx: &ctx,
+                    idx: 0,
+                    cam_id,
+                    frame: 1,
+                    req_w: 64,
+                    req_h: 64,
+                    value_check: false,
+                    throttle_stroke: false,
+                },
+            )
+            .is_some()
+        );
+        assert_eq!(app.playback_cache.len(), 1);
+        let hit_px = camera_frame_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get((doc_id, scene_fp_1, 64, 64))
+            .expect("pre-populated PlaybackCache entry must be hit in Manual mode");
+        assert_eq!(hit_px[0], Color32::from_rgba_premultiplied(12, 34, 56, 255));
     }
 }

@@ -33,6 +33,7 @@ const DEFAULT_COLOR_AFTER: [u8; 3] = [55, 145, 245];
 pub const SHIFT_OFFSET_MAX: f32 = 100_000.0;
 pub const SHIFT_SCALE_MIN: f32 = 0.05;
 pub const SHIFT_SCALE_MAX: f32 = 20.0;
+pub const MAX_ONION_PINNED_FRAMES: usize = 3;
 
 pub fn sanitize_shift_offset(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-SHIFT_OFFSET_MAX, SHIFT_OFFSET_MAX) } else { 0.0 }
@@ -40,6 +41,10 @@ pub fn sanitize_shift_offset(v: f32) -> f32 {
 
 pub fn sanitize_shift_scale(v: f32) -> f32 {
     if v.is_finite() { v.clamp(SHIFT_SCALE_MIN, SHIFT_SCALE_MAX) } else { 1.0 }
+}
+
+pub fn sanitize_master_opacity(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
 }
 
 fn default_shift_scale() -> f32 {
@@ -134,12 +139,29 @@ fn default_color_after() -> [u8; 3] {
 }
 
 /// Stepping rule used by the Light Table (Onion Skin) to locate before/after cels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OnionStepMode {
     #[default]
     Instances,
     Frames,
     KeysOnly,
+}
+
+/// Color rendering mode used by the Light Table (Onion Skin) for neighbor and pinned cels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OnionDisplayMode {
+    #[default]
+    SmartTint,
+    Original,
+    DropWhite,
+}
+
+/// Persistent Light Table reference frame pinned independently of the playhead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OnionPinnedFrame {
+    pub frame: usize,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// Persistent Light Table (10..1 | 0 | 1..10 Onion Skin) & Shift & Trace state.
@@ -164,11 +186,25 @@ pub struct OnionSkinSettings {
     #[serde(default)]
     pub mode: OnionStepMode,
     #[serde(default)]
+    pub display_mode: OnionDisplayMode,
+    #[serde(default = "default_true")]
+    pub hide_on_play: bool,
+    #[serde(default = "default_one_f32")]
+    pub master_opacity: f32,
+    #[serde(default)]
+    pub active_layer_only: bool,
+    #[serde(default)]
+    pub pinned_frames: Vec<OnionPinnedFrame>,
+    #[serde(default)]
     pub muted_layers: BTreeSet<u64>,
     #[serde(default)]
     pub shift_trace_enabled: bool,
     #[serde(default, skip)]
     pub shift_trace_editing: bool,
+    #[serde(default, skip)]
+    pub shift_trace_open: bool,
+    #[serde(default, skip)]
+    pub layers_section_open: bool,
     #[serde(default)]
     pub shift_offset: [f32; 2],
     #[serde(default)]
@@ -195,9 +231,16 @@ impl Default for OnionSkinSettings {
             color_before: default_color_before(),
             color_after: default_color_after(),
             mode: OnionStepMode::Instances,
+            display_mode: OnionDisplayMode::SmartTint,
+            hide_on_play: true,
+            master_opacity: 1.0,
+            active_layer_only: false,
+            pinned_frames: Vec::new(),
             muted_layers: BTreeSet::new(),
             shift_trace_enabled: false,
             shift_trace_editing: false,
+            shift_trace_open: false,
+            layers_section_open: false,
             shift_offset: [0.0, 0.0],
             shift_rotation_deg: 0.0,
             pinned: false,
@@ -222,6 +265,29 @@ impl OnionSkinSettings {
         self.shift_scale = 1.0;
         self.shift_flip_h = false;
         self.shift_flip_v = false;
+    }
+
+    /// Toggles `frame` in `pinned_frames` (toggles `enabled` if already pinned; otherwise inserts up to 3 unique pins).
+    pub fn toggle_pin_frame(&mut self, frame: usize) {
+        if let Some(existing) = self.pinned_frames.iter_mut().find(|p| p.frame == frame) {
+            existing.enabled = !existing.enabled;
+            return;
+        }
+        if self.pinned_frames.len() < MAX_ONION_PINNED_FRAMES {
+            self.pinned_frames.push(OnionPinnedFrame { frame, enabled: true });
+        }
+    }
+
+    /// Removes `frame` from `pinned_frames` if present.
+    pub fn remove_pin_frame(&mut self, frame: usize) {
+        self.pinned_frames.retain(|p| p.frame != frame);
+    }
+
+    /// Prunes out-of-range or duplicate pinned frames and caps to `MAX_ONION_PINNED_FRAMES`.
+    pub(crate) fn prune_pinned_frames(&mut self, duration: usize) {
+        let mut seen = BTreeSet::new();
+        self.pinned_frames.retain(|p| p.frame < duration && seen.insert(p.frame));
+        self.pinned_frames.truncate(MAX_ONION_PINNED_FRAMES);
     }
 }
 
@@ -743,9 +809,9 @@ pub struct TimelineUi {
     /// Last `(doc_id, frame)` sent to the background spill pre-fetch worker.
     #[serde(default, skip)]
     pub last_prefetch_key: Option<(photocraft_doc::DocId, usize)>,
-    /// Last `(doc_id, frame, playing, preview_divisor)` dispatched to the linked sequence streamer.
+    /// Last `(doc_id, frame, playing, preview_divisor, onion_sig)` dispatched to the linked sequence streamer.
     #[serde(default, skip)]
-    pub last_linked_prefetch_key: Option<(photocraft_doc::DocId, usize, bool, u8)>,
+    pub last_linked_prefetch_key: Option<(photocraft_doc::DocId, usize, bool, u8, u64)>,
     /// Whether `linked_seq_cache::set_repaint_notifier` has been registered with the egui context.
     #[serde(default, skip)]
     pub linked_notifier_registered: bool,
@@ -2144,6 +2210,82 @@ fn apply_eq_column(onion: &mut OnionSkinSettings, col: usize, opacity: f32) {
     }
 }
 
+struct LightTableSlotFrames {
+    before: [Option<usize>; 10],
+    after: [Option<usize>; 10],
+    cur_frame: usize,
+}
+
+fn fill_light_table_slot_frames(
+    out: &mut LightTableSlotFrames,
+    video: &photocraft_doc::VideoData,
+    cur: usize,
+    mode: OnionStepMode,
+) {
+    for (slot, frame, _) in crate::canvas::onion_skin::resolve_steps_with_frames(video, cur, mode, false, 10) {
+        if let Some(entry) = out.before.get_mut(slot) {
+            entry.get_or_insert(frame);
+        }
+    }
+    for (slot, frame, _) in crate::canvas::onion_skin::resolve_steps_with_frames(video, cur, mode, true, 10) {
+        if let Some(entry) = out.after.get_mut(slot) {
+            entry.get_or_insert(frame);
+        }
+    }
+}
+
+fn resolve_light_table_slot_frames(st: &photocraft_engine::DocState, cur: usize, onion: &OnionSkinSettings) -> LightTableSlotFrames {
+    let mut out = LightTableSlotFrames { before: [None; 10], after: [None; 10], cur_frame: cur };
+    if let Some(id) = st.active_layer
+        && !onion.muted_layers.contains(&id.0)
+        && st.doc.path_of(id).is_some_and(|p| st.doc.shown_at(&p))
+        && let Some(video) = st.doc.layer(id).and_then(|l| l.video.as_ref()).filter(|v| !v.is_empty())
+    {
+        fill_light_table_slot_frames(&mut out, video, cur, onion.mode);
+    }
+    if onion.active_layer_only {
+        return out;
+    }
+    for (path, _, l) in st.doc.walk() {
+        if Some(l.id) == st.active_layer || onion.muted_layers.contains(&l.id.0) || !st.doc.shown_at(&path) {
+            continue;
+        }
+        let Some(video) = l.video.as_ref().filter(|v| !v.is_empty()) else { continue };
+        fill_light_table_slot_frames(&mut out, video, cur, onion.mode);
+        if out.before.iter().all(Option::is_some) && out.after.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    out
+}
+
+fn light_table_slot_tooltip(col: usize, onion: &OnionSkinSettings, slots: &LightTableSlotFrames) -> String {
+    if col == 10 {
+        return format!("0 · Frame {}", slots.cur_frame + 1);
+    }
+    let (sign, slot, target, opacity) = if col < 10 {
+        let slot = 9 - col;
+        ("-", slot, slots.before[slot], onion.before_opacity[slot])
+    } else {
+        let slot = col - 11;
+        ("+", slot, slots.after[slot], onion.after_opacity[slot])
+    };
+    let pct = (opacity.clamp(0.0, 1.0) * 100.0).round() as i32;
+    match target {
+        Some(f) => format!("{sign}{} · Frame {} ({pct}%)", slot + 1, f + 1),
+        None => format!("{sign}{} · None", slot + 1),
+    }
+}
+
+fn light_table_seg_button(ui: &mut egui::Ui, t: &Tokens, selected: bool, label: &str) -> bool {
+    let (fill, stroke, fg) = if selected {
+        (t.accent_soft, Stroke::new(1.0, t.accent_border), t.accent_text)
+    } else {
+        (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
+    };
+    ui.add(egui::Button::new(RichText::new(label).color(fg)).fill(fill).stroke(stroke)).clicked()
+}
+
 fn light_table_controls_header(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinSettings) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(tl!("Step by")).color(t.text_dim));
@@ -2152,15 +2294,21 @@ fn light_table_controls_header(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionS
             (OnionStepMode::Frames, tl!("Frames")),
             (OnionStepMode::KeysOnly, tl!("Keys")),
         ] {
-            let selected = onion.mode == mode;
-            let (fill, stroke, fg) = if selected {
-                (t.accent_soft, Stroke::new(1.0, t.accent_border), t.accent_text)
-            } else {
-                (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
-            };
-            let btn = egui::Button::new(RichText::new(label).color(fg)).fill(fill).stroke(stroke);
-            if ui.add(btn).clicked() {
+            if light_table_seg_button(ui, t, onion.mode == mode, label) {
                 onion.mode = mode;
+            }
+        }
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tl!("Mode")).color(t.text_dim));
+        for (dmode, label) in [
+            (OnionDisplayMode::SmartTint, tl!("Smart Tint")),
+            (OnionDisplayMode::Original, tl!("Original")),
+            (OnionDisplayMode::DropWhite, tl!("Drop White")),
+        ] {
+            if light_table_seg_button(ui, t, onion.display_mode == dmode, label) {
+                onion.display_mode = dmode;
             }
         }
     });
@@ -2228,13 +2376,20 @@ fn paint_equalizer_columns(painter: &egui::Painter, t: &Tokens, eq_rect: Rect, c
     painter.rect_stroke(eq_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
 }
 
-fn light_table_eq_toggles(ui: &mut egui::Ui, t: &Tokens, col_w: f32, onion: &mut OnionSkinSettings) {
+fn light_table_eq_toggles(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    col_w: f32,
+    onion: &mut OnionSkinSettings,
+    slots: &LightTableSlotFrames,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for col in 0..21usize {
             if col == 10 {
-                let (rect, _) = ui.allocate_exact_size(vec2(col_w, 18.0), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(vec2(col_w, 18.0), Sense::hover());
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "0", egui::FontId::monospace(10.0), t.accent_text);
+                resp.on_hover_text(light_table_slot_tooltip(col, onion, slots));
                 continue;
             }
             let (is_before, slot) = if col < 10 { (true, 9 - col) } else { (false, col - 11) };
@@ -2258,7 +2413,9 @@ fn light_table_eq_toggles(ui: &mut egui::Ui, t: &Tokens, col_w: f32, onion: &mut
                 let access = if is_before { format!("Before slot {}", slot + 1) } else { format!("After slot {}", slot + 1) };
                 egui::WidgetInfo::labeled(egui::Role::Button, true, access)
             });
-            if resp.clicked() {
+            let clicked = resp.clicked();
+            resp.on_hover_text(light_table_slot_tooltip(col, onion, slots));
+            if clicked {
                 if is_before {
                     if let Some(flag) = onion.before_on.get_mut(slot) {
                         *flag = !*flag;
@@ -2271,15 +2428,33 @@ fn light_table_eq_toggles(ui: &mut egui::Ui, t: &Tokens, col_w: f32, onion: &mut
     });
 }
 
-fn light_table_equalizer(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinSettings, eq_last_col: &mut Option<usize>) {
+fn light_table_equalizer(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    onion: &mut OnionSkinSettings,
+    eq_last_col: &mut Option<usize>,
+    slots: &LightTableSlotFrames,
+) {
     const COL_W: f32 = 16.0;
     const EQ_H: f32 = 72.0;
-    light_table_eq_toggles(ui, t, COL_W, onion);
+    light_table_eq_toggles(ui, t, COL_W, onion, slots);
     ui.add_space(2.0);
 
     // ONE shared click-and-drag rect across all 20 bars so horizontal swipe paints smoothly.
     let (eq_rect, eq_resp) = ui.allocate_exact_size(vec2(COL_W * 21.0, EQ_H), Sense::click_and_drag());
-    let eq_resp = eq_resp.on_hover_text(tl!("Click or swipe across columns to sculpt frame opacities"));
+    let hover_tip = eq_resp
+        .hovered()
+        .then(|| ui.input(|i| i.pointer.hover_pos()))
+        .flatten()
+        .map_or_else(
+            || tl!("Click or swipe across columns to sculpt frame opacities").to_string(),
+            |pos| {
+                let rel_x = (pos.x - eq_rect.left()).clamp(0.0, (eq_rect.width() - 0.01).max(0.0));
+                let col = ((rel_x / COL_W) as usize).min(20);
+                light_table_slot_tooltip(col, onion, slots)
+            },
+        );
+    let eq_resp = eq_resp.on_hover_text(hover_tip);
     eq_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, tl!("Onion skin opacity equalizer")));
     if (eq_resp.clicked() || eq_resp.dragged())
         && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
@@ -2303,15 +2478,71 @@ fn light_table_equalizer(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinSet
         if crate::widgets::secondary_button(ui, tl!("Auto Falloff"), 0.0).clicked() {
             onion.apply_auto_falloff();
         }
-        if crate::widgets::secondary_button(ui, tl!("Reset Shift"), 0.0).clicked() {
-            onion.reset_shift_trace();
+        ui.add_space(4.0);
+        ui.label(RichText::new(tl!("Master")).color(t.text_dim));
+        let mut master_pct = sanitize_master_opacity(onion.master_opacity) * 100.0;
+        let slider = ui.add(egui::Slider::new(&mut master_pct, 0.0..=100.0).fixed_decimals(0).suffix("%"));
+        if slider.changed() {
+            onion.master_opacity = sanitize_master_opacity(master_pct / 100.0);
         }
     });
 }
 
+fn light_table_pinned_frames(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinSettings, cur_frame: usize) {
+    let already_pinned = onion.pinned_frames.iter().any(|p| p.frame == cur_frame);
+    let can_pin = !already_pinned && onion.pinned_frames.len() < MAX_ONION_PINNED_FRAMES;
+    let mut toggle_frame: Option<usize> = None;
+    let mut remove_frame: Option<usize> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        let pin_fg = if can_pin { t.text } else { t.text_dim };
+        let pin_btn = egui::Button::image_and_text(
+            crate::icons::image("pin", 12.0, pin_fg),
+            RichText::new(tl!("+ Pin Frame")).color(pin_fg),
+        )
+        .fill(t.field)
+        .stroke(Stroke::new(1.0, t.field_border));
+        if ui.add_enabled(can_pin, pin_btn).clicked() {
+            onion.toggle_pin_frame(cur_frame);
+        }
+
+        for pin in &onion.pinned_frames {
+            let emerald = egui::Color32::from_rgb(46, 204, 113);
+            let (fill, stroke, fg) = if pin.enabled {
+                (egui::Color32::from_rgba_unmultiplied(46, 204, 113, 45), Stroke::new(1.0, emerald), t.text)
+            } else {
+                (t.field, Stroke::new(1.0, t.field_border), t.text_dim)
+            };
+            let chip_label = format!("F{}", pin.frame + 1);
+            let chip = egui::Button::new(RichText::new(chip_label).color(fg)).fill(fill).stroke(stroke);
+            if ui.add(chip).clicked() {
+                toggle_frame = Some(pin.frame);
+            }
+            let rm_label = format!("Unpin F{}", pin.frame + 1);
+            if crate::icons::button(ui, "x", 18.0, false, &rm_label).clicked() {
+                remove_frame = Some(pin.frame);
+            }
+        }
+    });
+
+    if let Some(frame) = remove_frame {
+        onion.remove_pin_frame(frame);
+    } else if let Some(frame) = toggle_frame {
+        onion.toggle_pin_frame(frame);
+    }
+}
+
 fn light_table_shift_trace(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinSettings) {
     ui.horizontal(|ui| {
+        let chevron = if onion.shift_trace_open { "chevron-down" } else { "chevron-right" };
+        if crate::icons::button(ui, chevron, 18.0, false, tl!("Toggle Shift & Trace Controls")).clicked() {
+            onion.shift_trace_open = !onion.shift_trace_open;
+        }
+        let was_enabled = onion.shift_trace_enabled;
         ui.checkbox(&mut onion.shift_trace_enabled, tl!("Shift & Trace (Out-of-Pegs)"));
+        if !was_enabled && onion.shift_trace_enabled {
+            onion.shift_trace_open = true;
+        }
         if !onion.shift_trace_enabled {
             onion.shift_trace_editing = false;
         }
@@ -2329,6 +2560,9 @@ fn light_table_shift_trace(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinS
             onion.shift_trace_editing = !onion.shift_trace_editing;
         }
     });
+    if !onion.shift_trace_open {
+        return;
+    }
     ui.add_enabled_ui(onion.shift_trace_enabled, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tl!("X")).color(t.text_dim));
@@ -2355,18 +2589,32 @@ fn light_table_layer_mutes(ui: &mut egui::Ui, t: &Tokens, onion: &mut OnionSkinS
         return;
     }
     ui.separator();
-    ui.label(RichText::new(tl!("Active Onion Layers")).color(t.text_dim));
-    ui.horizontal_wrapped(|ui| {
-        for (layer_id, name) in video_layers {
-            let mut active = !onion.muted_layers.contains(layer_id);
-            if ui.checkbox(&mut active, name).clicked() {
-                if active {
-                    onion.muted_layers.remove(layer_id);
-                } else {
-                    onion.muted_layers.insert(*layer_id);
+    ui.horizontal(|ui| {
+        let chevron = if onion.layers_section_open { "chevron-down" } else { "chevron-right" };
+        if crate::icons::button(ui, chevron, 18.0, false, tl!("Toggle Active Onion Layers")).clicked() {
+            onion.layers_section_open = !onion.layers_section_open;
+        }
+        ui.label(RichText::new(tl!("Layers")).color(t.text_dim));
+        if light_table_seg_button(ui, t, onion.active_layer_only, tl!("Active Only")) {
+            onion.active_layer_only = !onion.active_layer_only;
+        }
+    });
+    if !onion.layers_section_open {
+        return;
+    }
+    ui.add_enabled_ui(!onion.active_layer_only, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (layer_id, name) in video_layers {
+                let mut active = !onion.muted_layers.contains(layer_id);
+                if ui.checkbox(&mut active, name).clicked() {
+                    if active {
+                        onion.muted_layers.remove(layer_id);
+                    } else {
+                        onion.muted_layers.insert(*layer_id);
+                    }
                 }
             }
-        }
+        });
     });
 }
 
@@ -3006,21 +3254,23 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if !app.ui.timeline.open || !app.ui.timeline.onion.popup_open {
         return;
     }
-    let Some(video_layers): Option<Vec<(u64, String)>> = app.session.active().and_then(|st| {
-        st.doc.timeline.as_ref()?;
-        Some(
-            st.doc
-                .walk()
-                .into_iter()
-                .filter_map(|(_, _, l)| l.video.as_ref().map(|_| (l.id.0, l.name.clone())))
-                .collect(),
-        )
+    let Some((video_layers, cur_frame, duration, slots)) = app.session.active().and_then(|st| {
+        let tl = st.doc.timeline.as_ref()?;
+        let layers: Vec<(u64, String)> = st
+            .doc
+            .walk()
+            .into_iter()
+            .filter_map(|(_, _, l)| l.video.as_ref().map(|_| (l.id.0, l.name.clone())))
+            .collect();
+        let slots = resolve_light_table_slot_frames(st, tl.current, &app.ui.timeline.onion);
+        Some((layers, tl.current, tl.duration, slots))
     }) else {
         return;
     };
 
     let t = Tokens::get(ctx);
     let mut onion = app.ui.timeline.onion.clone();
+    onion.prune_pinned_frames(duration);
     let was_shift_trace_editing = onion.shift_trace_editing;
     let mut eq_last_col = app.ui.timeline.eq_last_col;
     let default_anchor = app
@@ -3041,10 +3291,11 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         pin_label: tl!("Pin Light Table"),
         close_label: tl!("Close Light Table"),
         fallback_anchor: default_anchor,
-        default_width: 348.0,
+        default_width: 364.0,
         suppress_outside_close: onion.shift_trace_editing,
     };
     let mut onion_enabled = onion.enabled;
+    let mut hide_on_play = onion.hide_on_play;
     crate::panels::timeline_popup::show_pinnable_toolbar_popup(
         ctx,
         &t,
@@ -3052,19 +3303,24 @@ fn light_table_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         &mut pop,
         |ui| {
             ui.checkbox(&mut onion_enabled, tl!("Enable Light Table"));
+            ui.checkbox(&mut hide_on_play, tl!("Hide on Play"));
         },
         |ui| {
             light_table_controls_header(ui, &t, &mut onion);
             ui.separator();
             light_table_colors(ui, &t, &mut onion);
             ui.add_space(4.0);
-            light_table_equalizer(ui, &t, &mut onion, &mut eq_last_col);
+            light_table_equalizer(ui, &t, &mut onion, &mut eq_last_col, &slots);
+            ui.add_space(4.0);
+            light_table_pinned_frames(ui, &t, &mut onion, cur_frame);
             ui.separator();
             light_table_shift_trace(ui, &t, &mut onion);
             light_table_layer_mutes(ui, &t, &mut onion, &video_layers);
         },
     );
     onion.enabled = onion_enabled;
+    onion.hide_on_play = hide_on_play;
+    onion.master_opacity = sanitize_master_opacity(onion.master_opacity);
 
     onion.shift_offset[0] = sanitize_shift_offset(onion.shift_offset[0]);
     onion.shift_offset[1] = sanitize_shift_offset(onion.shift_offset[1]);
@@ -9768,10 +10024,11 @@ fn poll_linked_sequence_updates(app: &mut PhotocraftApp, ctx: &egui::Context) {
             repaint_ctx.request_repaint();
         }));
     }
-    if photocraft_engine::linked_seq_cache::poll_completed()
-        && photocraft_engine::video_cmds::refresh_ready_linked_frames(&mut app.session)
-    {
-        ctx.request_repaint();
+    if photocraft_engine::linked_seq_cache::poll_completed() {
+        let refreshed = photocraft_engine::video_cmds::refresh_ready_linked_frames(&mut app.session);
+        if refreshed || app.ui.timeline.onion.enabled {
+            ctx.request_repaint();
+        }
     }
     let waiting_current = app
         .session
@@ -9790,14 +10047,86 @@ struct LinkedPrefetchCtx<'a> {
     app: &'a PhotocraftApp,
     doc: &'a Document,
     tl: &'a photocraft_doc::Timeline,
+    active_layer: Option<LayerId>,
     target_fmt: photocraft_color::PixelFormat,
     div: u8,
     playing: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn onion_prefetch_signature(app: &PhotocraftApp, active_layer: Option<LayerId>, playing: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let onion = &app.ui.timeline.onion;
+    if playing || !onion.enabled {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    onion.before_on.hash(&mut h);
+    onion.after_on.hash(&mut h);
+    onion.mode.hash(&mut h);
+    onion.active_layer_only.hash(&mut h);
+    onion.muted_layers.hash(&mut h);
+    onion.pinned_frames.hash(&mut h);
+    active_layer.map(|id| id.0).hash(&mut h);
+    h.finish() | 1
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_onion_linked_indices(
+    ctx: &LinkedPrefetchCtx<'_>,
+    layer_id: LayerId,
+    v: &photocraft_doc::VideoData,
+    seen: &mut BTreeSet<u32>,
+    lookahead: &mut Vec<u32>,
+) {
+    const MAX_ONION_INDICES: usize = 23;
+    let onion = &ctx.app.ui.timeline.onion;
+    if ctx.playing
+        || !onion.enabled
+        || onion.muted_layers.contains(&layer_id.0)
+        || (onion.active_layer_only && ctx.active_layer != Some(layer_id))
+    {
+        return;
+    }
+    let cur = ctx.tl.current.min(v.len().saturating_sub(1));
+    let mut added = 0usize;
+    for (forward, flags) in [(false, &onion.before_on), (true, &onion.after_on)] {
+        for (slot, _, cid) in crate::canvas::onion_skin::resolve_steps_with_frames(v, cur, onion.mode, forward, 10) {
+            if added >= MAX_ONION_INDICES {
+                return;
+            }
+            if !flags.get(slot).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(idx) = v.cel(cid).and_then(|c| c.linked_index)
+                && seen.insert(idx)
+            {
+                lookahead.push(idx);
+                added += 1;
+            }
+        }
+    }
+    for pin in &onion.pinned_frames {
+        if added >= MAX_ONION_INDICES {
+            return;
+        }
+        if !pin.enabled || pin.frame >= v.len() {
+            continue;
+        }
+        if let Some(idx) = v.cel_at(pin.frame).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+            && seen.insert(idx)
+        {
+            lookahead.push(idx);
+            added += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_linked_lookahead_indices(
     ctx: &LinkedPrefetchCtx<'_>,
+    layer_id: LayerId,
     v: &photocraft_doc::VideoData,
     seen: &mut BTreeSet<u32>,
 ) -> Vec<u32> {
@@ -9829,6 +10158,7 @@ fn collect_linked_lookahead_indices(
                 lookahead.push(idx);
             }
         }
+        append_onion_linked_indices(ctx, layer_id, v, seen, &mut lookahead);
     }
     lookahead
 }
@@ -9854,7 +10184,7 @@ fn collect_linked_prefetch_target(
     } else {
         raw_primary
     };
-    let lookahead_indices = collect_linked_lookahead_indices(ctx, v, &mut seen);
+    let lookahead_indices = collect_linked_lookahead_indices(ctx, layer.id, v, &mut seen);
     if primary_index.is_none() && lookahead_indices.is_empty() {
         return None;
     }
@@ -9879,7 +10209,8 @@ fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
             return;
         }
         let Some(tl) = &st.doc.timeline else { return };
-        (st.doc.id, tl.current, playing, div)
+        let onion_sig = onion_prefetch_signature(app, st.active_layer, playing);
+        (st.doc.id, tl.current, playing, div, onion_sig)
     };
     if app.ui.timeline.last_linked_prefetch_key == Some(key) {
         return;
@@ -9893,6 +10224,7 @@ fn maybe_prefetch_linked_frames(app: &mut PhotocraftApp) {
         app,
         doc: &st.doc,
         tl,
+        active_layer: st.active_layer,
         target_fmt: photocraft_color::PixelFormat::new(f.mode, f.sample, true),
         div,
         playing,
@@ -10619,6 +10951,64 @@ mod tests {
         h.run_steps(2);
         assert!(!h.state().ui.timeline.onion.popup_open);
         assert!(!h.state().ui.timeline.onion.shift_trace_editing);
+    }
+
+    #[test]
+    fn light_table_new_controls_display_mode_master_opacity_pins_and_collapsible_sections() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+        app.run("timeline.create", json!({"duration": 6, "fps": 12.0})).unwrap();
+        app.run("layer.new.layer", json!({"name": "AnimA"})).unwrap();
+        app.run("layer.new.layer", json!({"name": "AnimB"})).unwrap();
+        let mut h = harness(app);
+
+        h.get_by_label("Light Table").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.popup_open);
+        assert_eq!(h.state().ui.timeline.onion.display_mode, OnionDisplayMode::SmartTint);
+        assert!(h.state().ui.timeline.onion.hide_on_play);
+        assert!(!h.state().ui.timeline.onion.shift_trace_open);
+
+        // Switch Display Mode across Original, Drop White, and Smart Tint.
+        h.get_by_label("Original").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.onion.display_mode, OnionDisplayMode::Original);
+        h.get_by_label("Drop White").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.onion.display_mode, OnionDisplayMode::DropWhite);
+        h.get_by_label("Smart Tint").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.onion.display_mode, OnionDisplayMode::SmartTint);
+
+        // Toggle Hide on Play and Active Only.
+        h.get_by_label("Hide on Play").click();
+        h.run_steps(2);
+        assert!(!h.state().ui.timeline.onion.hide_on_play);
+        h.get_by_label("Active Only").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.active_layer_only);
+
+        // Pin current frame, toggle chip, then remove it.
+        h.get_by_label("+ Pin Frame").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.onion.pinned_frames, [OnionPinnedFrame { frame: 0, enabled: true }]);
+        h.get_by_label("F1").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.onion.pinned_frames, [OnionPinnedFrame { frame: 0, enabled: false }]);
+        h.get_by_label("Unpin F1").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.pinned_frames.is_empty());
+
+        // Checking Shift & Trace auto-expands the collapsible section and Reset clears offsets.
+        h.get_by_label("Shift & Trace (Out-of-Pegs)").click();
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.onion.shift_trace_enabled);
+        assert!(h.state().ui.timeline.onion.shift_trace_open);
+
+        h.state_mut().ui.timeline.onion.shift_offset = [18.0, -9.0];
+        h.get_by_label("Reset Shift & Trace").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.timeline.onion.shift_offset, [0.0, 0.0]);
     }
 
     #[test]
@@ -11721,5 +12111,49 @@ mod tests {
         let fx = h.state().session.active().unwrap().doc.layer(lid).unwrap().anim_fx.as_deref().unwrap();
         assert_eq!(fx.timing.step_frames, 250);
         assert_eq!(fx.line_boil.hold_frames, 400);
+    }
+
+    #[test]
+    fn light_table_slot_frames_falls_back_to_visible_unmuted_layer_and_respects_active_only_and_mute() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{Cel, CelId, Document, Layer, Surface, Timeline, VideoData};
+
+        let mut doc = Document::new("lt-slots", photocraft_geom::Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 12.0, duration: 3, current: 1, work_start: 0, work_end: 3, ..Default::default() });
+
+        let mut lower = Layer::raster("LowerAnim", PixelFormat::RGBA8);
+        lower.video = Some(VideoData::new(
+            vec![Surface::new(PixelFormat::RGBA8), Surface::new(PixelFormat::RGBA8), Surface::new(PixelFormat::RGBA8)],
+            12.0,
+        ));
+        let lower_id = lower.id;
+
+        let mut upper_empty = Layer::raster("EmptyActiveAnim", PixelFormat::RGBA8);
+        upper_empty.video = Some(VideoData::from_cels(vec![Cel::blank(PixelFormat::RGBA8)], vec![CelId::EMPTY; 3], 12.0));
+        let upper_id = upper_empty.id;
+
+        doc.layers.push(lower);
+        doc.layers.push(upper_empty);
+
+        let mut session = photocraft_engine::Session::new();
+        session.open_document(doc, None);
+        session.active_mut().expect("active doc").active_layer = Some(upper_id);
+        let st = session.active().expect("active doc");
+
+        let mut onion = OnionSkinSettings { active_layer_only: false, ..Default::default() };
+        let slots = resolve_light_table_slot_frames(st, 1, &onion);
+        assert_eq!(slots.before[0], Some(0));
+        assert_eq!(slots.after[0], Some(2));
+
+        onion.active_layer_only = true;
+        let active_only_slots = resolve_light_table_slot_frames(st, 1, &onion);
+        assert_eq!(active_only_slots.before, [None; 10]);
+        assert_eq!(active_only_slots.after, [None; 10]);
+
+        onion.active_layer_only = false;
+        onion.muted_layers.insert(lower_id.0);
+        let muted_slots = resolve_light_table_slot_frames(st, 1, &onion);
+        assert_eq!(muted_slots.before, [None; 10]);
+        assert_eq!(muted_slots.after, [None; 10]);
     }
 }

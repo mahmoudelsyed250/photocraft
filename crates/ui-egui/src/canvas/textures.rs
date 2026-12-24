@@ -949,8 +949,38 @@ fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Op
     let encoded = texture_buffer(display.as_deref(), &full);
     let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
     gpu.upload_full(proxy_key, proxy_size, &premul);
+    clear_direct_reduced_proxy_memo();
     set_interactive_proxy_uploaded(committed_doc.id.0, revision, cur_frame, k, upload_tag);
     Some((k, proxy_key, proxy_size))
+}
+
+type DirectReducedProxyMemoEntry = (u64, super::playback_cache::PlaybackCacheKey);
+
+fn direct_reduced_proxy_upload_memo() -> &'static std::sync::Mutex<Option<DirectReducedProxyMemoEntry>> {
+    static DIRECT_REDUCED_PROXY_UPLOAD_MEMO: std::sync::OnceLock<std::sync::Mutex<Option<DirectReducedProxyMemoEntry>>> =
+        std::sync::OnceLock::new();
+    DIRECT_REDUCED_PROXY_UPLOAD_MEMO.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn direct_reduced_proxy_is_uploaded(proxy_key: u64, pb_key: super::playback_cache::PlaybackCacheKey) -> bool {
+    let guard = direct_reduced_proxy_upload_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard == Some((proxy_key, pb_key))
+}
+
+fn set_direct_reduced_proxy_uploaded(proxy_key: u64, pb_key: super::playback_cache::PlaybackCacheKey) {
+    let mut guard = direct_reduced_proxy_upload_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((proxy_key, pb_key));
+}
+
+fn clear_direct_reduced_proxy_memo() {
+    let mut guard = direct_reduced_proxy_upload_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = None;
 }
 
 /// Whether the active GPU compositor can render `doc` directly without falling back to CPU.
@@ -989,8 +1019,12 @@ fn try_gpu_direct_reduced_linked_proxy(
     let linked_mix = u64::from(div).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let pb_key = (doc.id, committed_stamp, (display_key ^ (1u64 << 63)) ^ linked_mix, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
+    if direct_reduced_proxy_is_uploaded(proxy_key, pb_key) && gpu.has(proxy_key, proxy_size) {
+        return Some((k, proxy_key, proxy_size));
+    }
     if cache_enabled && let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
+        set_direct_reduced_proxy_uploaded(proxy_key, pb_key);
         return Some((k, proxy_key, proxy_size));
     }
     if let Some((cw, ch, premul, opaque)) = photocraft_engine::linked_seq_cache::compose_direct_reduced_playback_rgba8(doc, cur_frame, div)
@@ -998,6 +1032,7 @@ fn try_gpu_direct_reduced_linked_proxy(
         && ch == ph
     {
         gpu.upload_full(proxy_key, proxy_size, &premul);
+        set_direct_reduced_proxy_uploaded(proxy_key, pb_key);
         if allow_live_cache_write {
             let allow_spill = super::playback_cache::doc_effective_disk_spill(app, doc);
             app.playback_cache.insert_with_spill(pb_key, premul, opaque, allow_spill);
@@ -1083,10 +1118,12 @@ fn try_gpu_anim_playback_proxy(
     let pb_key = (doc.id, committed_stamp, full_disp, pw, ph);
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
     if cache_enabled && gpu.try_blit_cached_canvas_frame(proxy_key, l0_key) {
+        clear_direct_reduced_proxy_memo();
         return Some((k, proxy_key, proxy_size));
     }
     if cache_enabled && let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
+        clear_direct_reduced_proxy_memo();
         gpu.store_canvas_frame_from_doc(proxy_key, l0_key, false);
         return Some((k, proxy_key, proxy_size));
     }
@@ -1096,6 +1133,7 @@ fn try_gpu_anim_playback_proxy(
     }
     let allow_live_cache_write = super::playback_cache::doc_effective_live_playback_cache_write(app, &committed_doc);
     if gpu.composite_anim_into_key(proxy_key, &proxy_doc, encode_srgb, true).is_ok() {
+        clear_direct_reduced_proxy_memo();
         if allow_live_cache_write {
             gpu.store_canvas_frame_from_doc(proxy_key, l0_key, true);
         }
@@ -1166,6 +1204,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
     let proxy_key = playback_proxy_gpu_key(doc.id.0);
     if cache_enabled && let Some((premul, _)) = app.playback_cache.get(pb_key) {
         gpu.upload_full(proxy_key, proxy_size, premul);
+        clear_direct_reduced_proxy_memo();
         Some((k, proxy_key, proxy_size))
     } else if linked_ready {
         let full = photocraft_compose::render_reduced(&doc, pw, ph);
@@ -1173,6 +1212,7 @@ pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> 
         let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
         let opaque = encoded.px.iter().all(|p| p[3] >= 0.999);
         gpu.upload_full(proxy_key, proxy_size, &premul);
+        clear_direct_reduced_proxy_memo();
         if allow_live_cache_write {
             let allow_spill = super::playback_cache::doc_effective_disk_spill(app, &doc);
             app.playback_cache.insert_with_spill(pb_key, premul, opaque, allow_spill);
@@ -2079,5 +2119,23 @@ mod playback_proxy_tests {
             1,
             "rendering uncached frame with allow_cache_write = false must not insert into PlaybackCache"
         );
+    }
+
+    #[test]
+    fn direct_reduced_proxy_memo_tracks_and_clears_uploaded_key() {
+        let proxy_key = playback_proxy_gpu_key(7);
+        let pb_key_a = (photocraft_doc::DocId(7), 111, 222, 640, 360);
+        let pb_key_b = (photocraft_doc::DocId(7), 112, 222, 640, 360);
+
+        super::clear_direct_reduced_proxy_memo();
+        assert!(!super::direct_reduced_proxy_is_uploaded(proxy_key, pb_key_a));
+
+        super::set_direct_reduced_proxy_uploaded(proxy_key, pb_key_a);
+        assert!(super::direct_reduced_proxy_is_uploaded(proxy_key, pb_key_a));
+        assert!(!super::direct_reduced_proxy_is_uploaded(proxy_key, pb_key_b));
+        assert!(!super::direct_reduced_proxy_is_uploaded(proxy_key ^ 1, pb_key_a));
+
+        super::clear_direct_reduced_proxy_memo();
+        assert!(!super::direct_reduced_proxy_is_uploaded(proxy_key, pb_key_a));
     }
 }

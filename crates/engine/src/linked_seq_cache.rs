@@ -1447,14 +1447,11 @@ fn can_use_direct_reduced_playback_at(doc: &photocraft_doc::Document, cur: usize
     }
     let mut saw_linked = false;
     for l in &doc.layers {
-        if !l.visible {
-            continue;
-        }
         let props = doc.props_at(l, cur);
         if !props.visible || props.opacity <= 0.0 {
             continue;
         }
-        let plain_style = l.blend == BlendMode::Normal
+        let plain_style = props.blend == BlendMode::Normal
             && !l.clipped
             && l.mask.is_none()
             && l.vector_mask.is_none()
@@ -1897,7 +1894,17 @@ fn interleave_prefetch_targets(
     playing: bool,
     mut is_cached_fn: impl FnMut(&LinkedFrameKey) -> bool,
 ) -> (Vec<DecodeWorkItem>, usize, Vec<LinkedFrameKey>) {
-    let per_layer_cap = if playing { MAX_LOOKAHEAD_PLAYING } else { MAX_LOOKAHEAD_IDLE };
+    const MAX_LOOKAHEAD_IDLE_EXTENDED: usize = MAX_LOOKAHEAD_IDLE + 23;
+    let per_layer_cap = if playing {
+        MAX_LOOKAHEAD_PLAYING
+    } else {
+        targets
+            .iter()
+            .map(|t| t.lookahead_indices.len())
+            .max()
+            .unwrap_or(0)
+            .clamp(MAX_LOOKAHEAD_IDLE, MAX_LOOKAHEAD_IDLE_EXTENDED)
+    };
     let total_lookahead_cap = per_layer_cap.saturating_mul(targets.len().clamp(1, 4));
     let mut out = Vec::new();
     let mut seen: Vec<LinkedFrameKey> = Vec::new();
@@ -3041,5 +3048,108 @@ mod tests {
             s.write_pixel(2, 2, &[0.0, 1.0, 0.0, 1.0]);
         }
         assert!(!can_use_direct_reduced_playback(&doc));
+    }
+
+    #[test]
+    fn direct_reduced_playback_respects_per_frame_visibility_and_blend_overrides() {
+        let doc_sz = Size::new(8, 8);
+        let seq = Arc::new(LinkedSequence {
+            base_dir: format!("__test_direct_reduced_overrides_{}", std::process::id()),
+            files: vec!["f0.png".into(), "f1.png".into()],
+            center_align: true,
+            scale: 1.0,
+            transform: LinkedSequence::IDENTITY_TRANSFORM,
+        });
+        for idx in 0..2u32 {
+            let key = LinkedFrameKey::from_seq(&seq, idx, doc_sz, PixelFormat::RGBA8, 2);
+            insert_cached_reduced(
+                key,
+                ReducedLinkedFrame {
+                    width: 4,
+                    height: 4,
+                    ox: 0,
+                    oy: 0,
+                    full_w: 8,
+                    full_h: 8,
+                    div: 2,
+                    has_alpha: false,
+                    rgba8: Arc::new([180, 90, 40, 255].repeat(4 * 4)),
+                },
+            );
+        }
+
+        let mut doc = Document::new("direct-reduced-overrides", doc_sz, ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline {
+            fps: 24.0,
+            duration: 2,
+            current: 0,
+            work_start: 0,
+            work_end: 2,
+            ..Default::default()
+        });
+
+        let mut linked_layer = Layer::raster("LinkedSeq", PixelFormat::RGBA8);
+        let cel0 = photocraft_doc::Cel {
+            surface: Surface::new(PixelFormat::RGBA8),
+            kind: photocraft_doc::CelKind::Key,
+            linked_index: Some(0),
+            label: photocraft_doc::LabelColor::default(),
+        };
+        let cel1 = photocraft_doc::Cel {
+            surface: Surface::new(PixelFormat::RGBA8),
+            kind: photocraft_doc::CelKind::Key,
+            linked_index: Some(1),
+            label: photocraft_doc::LabelColor::default(),
+        };
+        let mut linked_video = photocraft_doc::VideoData::from_cels(
+            vec![cel0, cel1],
+            vec![photocraft_doc::CelId(1), photocraft_doc::CelId(2)],
+            24.0,
+        );
+        linked_video.linked = Some(Arc::clone(&seq));
+        linked_video.show_altered = true;
+        linked_layer.video = Some(linked_video);
+        doc.layers.push(linked_layer);
+
+        // Hidden non-linked drawn layer with per-frame `visible: Some(true)` override on frame 1.
+        let mut hidden_drawn = Layer::raster("HiddenDrawn", PixelFormat::RGBA8);
+        hidden_drawn.visible = false;
+        let mut drawn_surf = Surface::new(PixelFormat::RGBA8);
+        drawn_surf.write_pixel(1, 1, &[1.0, 0.0, 0.0, 1.0]);
+        let mut hidden_video = photocraft_doc::VideoData::new(vec![drawn_surf], 24.0);
+        hidden_video.extend_hold_by(0, 1);
+        hidden_video.overrides.set(
+            1,
+            photocraft_doc::FrameOverride { visible: Some(true), ..Default::default() },
+        );
+        hidden_drawn.video = Some(hidden_video);
+        doc.layers.push(hidden_drawn);
+
+        assert!(can_use_direct_reduced_playback_at(&doc, 0));
+        assert!(compose_direct_reduced_playback_rgba8(&doc, 0, 2).is_some());
+        assert!(
+            !can_use_direct_reduced_playback_at(&doc, 1),
+            "per-frame visible=Some(true) on a hidden drawn layer must disable direct reduced playback on frame 1"
+        );
+        assert!(compose_direct_reduced_playback_rgba8(&doc, 1, 2).is_none());
+
+        // Clear hidden layer override, then add a per-frame non-Normal blend override on frame 1.
+        doc.layers.pop();
+        if let Some(v) = doc.layers[1].video.as_mut() {
+            v.overrides.set(
+                1,
+                photocraft_doc::FrameOverride {
+                    blend: Some(photocraft_doc::BlendMode::Multiply),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(can_use_direct_reduced_playback_at(&doc, 0));
+        assert!(compose_direct_reduced_playback_rgba8(&doc, 0, 2).is_some());
+        assert!(
+            !can_use_direct_reduced_playback_at(&doc, 1),
+            "per-frame non-Normal blend override must disable direct reduced playback on frame 1"
+        );
+        assert!(compose_direct_reduced_playback_rgba8(&doc, 1, 2).is_none());
     }
 }

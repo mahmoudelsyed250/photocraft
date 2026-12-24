@@ -14,10 +14,12 @@ use photocraft_geom::Rect as DRect;
 use super::view_xform::ViewXform;
 use crate::PhotocraftApp;
 use crate::theme::Tokens;
-use crate::timeline_ui::{OnionSkinSettings, OnionStepMode};
+use crate::timeline_ui::{OnionDisplayMode, OnionSkinSettings, OnionStepMode};
 
 const MAX_CACHE_ENTRIES: usize = 128;
 const MAX_ONION_TEX_SIDE: usize = 2048;
+const PINNED_TINT: [u8; 3] = [46, 204, 113];
+const PINNED_OPACITY: f32 = 0.38;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct OnionCacheKey {
@@ -25,6 +27,7 @@ struct OnionCacheKey {
     cel_id: u32,
     cel_hash: u64,
     tint: [u8; 3],
+    display_mode: OnionDisplayMode,
 }
 
 enum CachedCelTexture {
@@ -80,15 +83,15 @@ pub fn shift_trace_editing_active(app: &PhotocraftApp) -> bool {
         && app.session.active().is_some_and(|st| st.doc.timeline.is_some())
 }
 
-/// Resolves up to `max_steps` `(slot_index, CelId)` targets before or after `current` according
-/// to `mode`. `slot_index` is in `0..max_steps` (`0` = step 1 closest to current).
-pub(crate) fn resolve_steps(
+/// Resolves up to `max_steps` `(slot_index, frame_index, CelId)` targets before or after `current`
+/// according to `mode`. `slot_index` is in `0..max_steps` (`0` = step 1 closest to current).
+pub(crate) fn resolve_steps_with_frames(
     video: &VideoData,
     current: usize,
     mode: OnionStepMode,
     forward: bool,
     max_steps: usize,
-) -> Vec<(usize, CelId)> {
+) -> Vec<(usize, usize, CelId)> {
     let len = video.len();
     let limit = max_steps.min(10);
     if len == 0 || limit == 0 {
@@ -102,7 +105,22 @@ pub(crate) fn resolve_steps(
     }
 }
 
-fn resolve_frame_steps(video: &VideoData, cur: usize, len: usize, forward: bool, limit: usize) -> Vec<(usize, CelId)> {
+/// Resolves up to `max_steps` `(slot_index, CelId)` targets before or after `current` according
+/// to `mode`. `slot_index` is in `0..max_steps` (`0` = step 1 closest to current).
+pub(crate) fn resolve_steps(
+    video: &VideoData,
+    current: usize,
+    mode: OnionStepMode,
+    forward: bool,
+    max_steps: usize,
+) -> Vec<(usize, CelId)> {
+    resolve_steps_with_frames(video, current, mode, forward, max_steps)
+        .into_iter()
+        .map(|(slot, _, cid)| (slot, cid))
+        .collect()
+}
+
+fn resolve_frame_steps(video: &VideoData, cur: usize, len: usize, forward: bool, limit: usize) -> Vec<(usize, usize, CelId)> {
     let mut out = Vec::with_capacity(limit);
     for step in 1..=limit {
         let target = if forward {
@@ -114,13 +132,13 @@ fn resolve_frame_steps(video: &VideoData, cur: usize, len: usize, forward: bool,
         if let Some(cid) = video.cel_at(frame)
             && !cid.is_empty()
         {
-            out.push((step - 1, cid));
+            out.push((step - 1, frame, cid));
         }
     }
     out
 }
 
-fn resolve_cel_steps(video: &VideoData, cur: usize, len: usize, forward: bool, limit: usize, keys_only: bool) -> Vec<(usize, CelId)> {
+fn resolve_cel_steps(video: &VideoData, cur: usize, len: usize, forward: bool, limit: usize, keys_only: bool) -> Vec<(usize, usize, CelId)> {
     let mut out = Vec::with_capacity(limit);
     let cur_cid = video.cel_at(cur).unwrap_or(CelId::EMPTY);
     let mut in_current_hold = !cur_cid.is_empty();
@@ -152,7 +170,7 @@ fn resolve_cel_steps(video: &VideoData, cur: usize, len: usize, forward: bool, l
         if keys_only && !video.cel(cid).is_some_and(|cel| cel.kind == CelKind::Key) {
             continue;
         }
-        out.push((out.len(), cid));
+        out.push((out.len(), frame, cid));
     }
     out
 }
@@ -175,7 +193,50 @@ fn shift_trace_point(x: f32, y: f32, doc: &Document, onion: &OnionSkinSettings) 
     (cx + dx * c - dy * s + ox, cy + dx * s + dy * c + oy)
 }
 
-fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egui::ColorImage> {
+#[inline]
+fn shade_onion_pixel(sample: &[f32], ch: usize, has_alpha: bool, tint: [u8; 3], display_mode: OnionDisplayMode) -> Color32 {
+    let alpha_f = if has_alpha { sample.get(ch - 1).copied().unwrap_or(0.0) } else { 1.0 };
+    let a = if alpha_f.is_finite() { alpha_f.clamp(0.0, 1.0) } else { 0.0 };
+    if a <= 0.0 {
+        return Color32::TRANSPARENT;
+    }
+    let color_ch = if has_alpha { ch.saturating_sub(1) } else { ch };
+    let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let r = clamp01(sample.first().copied().unwrap_or(0.0));
+    let (g, b, luma) = if color_ch >= 3 {
+        let g = clamp01(sample.get(1).copied().unwrap_or(r));
+        let b = clamp01(sample.get(2).copied().unwrap_or(r));
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+        (g, b, luma)
+    } else {
+        (r, r, r)
+    };
+    match display_mode {
+        OnionDisplayMode::SmartTint => {
+            let lift = luma * 0.88;
+            let inv = 1.0 - lift;
+            let out_r = (f32::from(tint[0]) * inv + 255.0 * lift + 0.5).clamp(0.0, 255.0) as u8;
+            let out_g = (f32::from(tint[1]) * inv + 255.0 * lift + 0.5).clamp(0.0, 255.0) as u8;
+            let out_b = (f32::from(tint[2]) * inv + 255.0 * lift + 0.5).clamp(0.0, 255.0) as u8;
+            let out_a = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(out_r, out_g, out_b, out_a)
+        }
+        OnionDisplayMode::Original => {
+            let out_r = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let out_g = (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let out_b = (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let out_a = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(out_r, out_g, out_b, out_a)
+        }
+        OnionDisplayMode::DropWhite => {
+            let eff_a = (a * (1.0 - luma)).clamp(0.0, 1.0);
+            let out_a = (eff_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], out_a)
+        }
+    }
+}
+
+fn build_onion_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3], display_mode: OnionDisplayMode) -> Option<egui::ColorImage> {
     let w = bounds.width();
     let h = bounds.height();
     if w == 0 || h == 0 {
@@ -201,12 +262,13 @@ fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egu
     }
 
     let region = cel.surface.read_region(bounds);
-    let mut pixels = Vec::with_capacity(pixel_count);
+    let mut pixels = vec![Color32::TRANSPARENT; pixel_count];
     let scale_x = w as f32 / tex_w as f32;
     let scale_y = h as f32 / tex_h as f32;
     let w_usize = w as usize;
+    let has_alpha = fmt.alpha;
 
-    for ty in 0..tex_h {
+    let fill_row = |(ty, row): (usize, &mut [Color32])| {
         let dy = if tex_h == h as usize {
             i32::try_from(ty).unwrap_or(max_y)
         } else {
@@ -214,7 +276,7 @@ fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egu
         }
         .clamp(0, max_y);
         let row_base = (dy as usize) * w_usize;
-        for tx in 0..tex_w {
+        for (tx, dst) in row.iter_mut().enumerate() {
             let dx = if tex_w == w as usize {
                 i32::try_from(tx).unwrap_or(max_x)
             } else {
@@ -222,11 +284,21 @@ fn build_tinted_cel_image(cel: &Cel, bounds: DRect, tint: [u8; 3]) -> Option<egu
             }
             .clamp(0, max_x);
             let base = (row_base + dx as usize) * ch;
-            let alpha_f = if fmt.alpha { region.get(base + ch - 1).copied().unwrap_or(0.0) } else { 1.0 };
-            let alpha = if alpha_f.is_finite() { (alpha_f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 } else { 0 };
-            pixels.push(Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], alpha));
+            let sample = region.get(base..base + ch).unwrap_or(&[]);
+            *dst = shade_onion_pixel(sample, ch, has_alpha, tint, display_mode);
         }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        pixels.par_chunks_mut(tex_w).enumerate().for_each(fill_row);
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        pixels.chunks_mut(tex_w).enumerate().for_each(fill_row);
+    }
+
     Some(egui::ColorImage::new([tex_w, tex_h], pixels))
 }
 
@@ -242,9 +314,11 @@ fn get_or_upload_cel_texture(
     cel_id: CelId,
     cel: &Cel,
     tint: [u8; 3],
+    display_mode: OnionDisplayMode,
 ) -> Option<(DRect, egui::TextureId)> {
     let cel_hash = crate::surface_fingerprint(&cel.surface);
-    let key = OnionCacheKey { layer_id: layer_id.0, cel_id: cel_id.0, cel_hash, tint };
+    let cache_tint = if display_mode == OnionDisplayMode::Original { [0, 0, 0] } else { tint };
+    let key = OnionCacheKey { layer_id: layer_id.0, cel_id: cel_id.0, cel_hash, tint: cache_tint, display_mode };
     let cache = cache_handle(ctx);
 
     {
@@ -257,8 +331,16 @@ fn get_or_upload_cel_texture(
     let bounds = cel.surface.content_bounds().intersect(&doc.bounds());
     let payload = if bounds.is_empty() {
         CachedCelTexture::Empty
-    } else if let Some(image) = build_tinted_cel_image(cel, bounds, tint) {
-        let name = format!("onion-{}-{}-{:x}-{:02x}{:02x}{:02x}", layer_id.0, cel_id.0, cel_hash, tint[0], tint[1], tint[2]);
+    } else if let Some(image) = build_onion_cel_image(cel, bounds, tint, display_mode) {
+        let mode_tag = match display_mode {
+            OnionDisplayMode::SmartTint => "st",
+            OnionDisplayMode::Original => "orig",
+            OnionDisplayMode::DropWhite => "dw",
+        };
+        let name = format!(
+            "onion-{}-{}-{:x}-{}-{:02x}{:02x}{:02x}",
+            layer_id.0, cel_id.0, cel_hash, mode_tag, cache_tint[0], cache_tint[1], cache_tint[2]
+        );
         let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
         CachedCelTexture::Ready { bounds, texture }
     } else {
@@ -300,6 +382,63 @@ fn paint_cel_quad(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+enum EffectiveCel<'a> {
+    Borrowed(&'a Cel),
+    Owned(Cel),
+}
+
+impl EffectiveCel<'_> {
+    fn as_cel(&self) -> &Cel {
+        match self {
+            Self::Borrowed(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
+}
+
+fn resolve_effective_cel<'a>(doc: &Document, video: &'a VideoData, cid: CelId) -> Option<EffectiveCel<'a>> {
+    let cel = video.cel(cid)?;
+    if let (Some(idx), Some(seq)) = (cel.linked_index, video.linked.as_ref()) {
+        let f = doc.pixel_format();
+        let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
+        let div = photocraft_engine::linked_seq_cache::preview_divisor();
+        let surface = photocraft_engine::linked_seq_cache::lookup_cached(seq, idx, doc.size, target_fmt, div)?;
+        return Some(EffectiveCel::Owned(Cel { surface, label: cel.label, kind: cel.kind, linked_index: None }));
+    }
+    Some(EffectiveCel::Borrowed(cel))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pinned_frames(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    doc: &Document,
+    onion: &OnionSkinSettings,
+    layer_id: LayerId,
+    video: &VideoData,
+    cur_cid: CelId,
+    master: f32,
+) {
+    let eff_opacity = PINNED_OPACITY * master;
+    if !eff_opacity.is_finite() || eff_opacity <= 0.005 {
+        return;
+    }
+    for pin in &onion.pinned_frames {
+        if !pin.enabled || pin.frame >= video.len() {
+            continue;
+        }
+        let Some(cid) = video.cel_at(pin.frame) else { continue };
+        if cid.is_empty() || (cid == cur_cid && !onion.shift_trace_enabled) {
+            continue;
+        }
+        let Some(effective_cel) = resolve_effective_cel(doc, video, cid) else { continue };
+        if let Some((bounds, tex)) = get_or_upload_cel_texture(ctx, doc, layer_id, cid, effective_cel.as_cel(), PINNED_TINT, onion.display_mode) {
+            paint_cel_quad(painter, xf, doc, onion, bounds, tex, eff_opacity);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_direction(
     ctx: &egui::Context,
@@ -312,6 +451,7 @@ fn paint_direction(
     cur_frame: usize,
     cur_cid: CelId,
     forward: bool,
+    master: f32,
 ) {
     let (on_flags, opacities, tint) = if forward {
         (&onion.after_on, &onion.after_opacity, onion.color_after)
@@ -323,27 +463,16 @@ fn paint_direction(
     for (slot, cid) in steps.into_iter().rev() {
         let Some(&slot_on) = on_flags.get(slot) else { continue };
         let Some(&opacity) = opacities.get(slot) else { continue };
-        if !slot_on || !opacity.is_finite() || opacity <= 0.01 {
+        let eff_opacity = opacity * master;
+        if !slot_on || !opacity.is_finite() || opacity <= 0.01 || !eff_opacity.is_finite() || eff_opacity <= 0.005 {
             continue;
         }
         if cid == cur_cid && !onion.shift_trace_enabled {
             continue;
         }
-        let Some(cel) = video.cel(cid) else { continue };
-        let linked_temp: Option<Cel> = if let (Some(idx), Some(seq)) = (cel.linked_index, video.linked.as_ref()) {
-            let f = doc.pixel_format();
-            let target_fmt = photocraft_color::PixelFormat::new(f.mode, f.sample, true);
-            let div = photocraft_engine::linked_seq_cache::preview_divisor();
-            let Some(surface) = photocraft_engine::linked_seq_cache::lookup_cached(seq, idx, doc.size, target_fmt, div) else {
-                continue;
-            };
-            Some(Cel { surface, label: cel.label, kind: cel.kind, linked_index: None })
-        } else {
-            None
-        };
-        let effective_cel = linked_temp.as_ref().unwrap_or(cel);
-        if let Some((bounds, tex)) = get_or_upload_cel_texture(ctx, doc, layer_id, cid, effective_cel, tint) {
-            paint_cel_quad(painter, xf, doc, onion, bounds, tex, opacity);
+        let Some(effective_cel) = resolve_effective_cel(doc, video, cid) else { continue };
+        if let Some((bounds, tex)) = get_or_upload_cel_texture(ctx, doc, layer_id, cid, effective_cel.as_cel(), tint, onion.display_mode) {
+            paint_cel_quad(painter, xf, doc, onion, bounds, tex, eff_opacity);
         }
     }
 }
@@ -376,20 +505,36 @@ fn paint_shift_trace_guide(painter: &egui::Painter, ctx: &egui::Context, xf: &Vi
 /// Paints active before/after onion skins over the canvas composite for both CPU and GPU pipelines.
 pub fn paint(app: &PhotocraftApp, ctx: &egui::Context, painter: &egui::Painter, xf: &ViewXform, doc: &Document, _shown_area: DRect) {
     let onion = &app.ui.timeline.onion;
-    if !onion.enabled {
+    if !onion.enabled || (app.ui.timeline.playing && onion.hide_on_play) {
         return;
     }
     let Some(tl) = &doc.timeline else { return };
+    let master = crate::timeline_ui::sanitize_master_opacity(onion.master_opacity);
+    if master <= 0.005 {
+        if onion.shift_trace_enabled && onion.shift_trace_editing {
+            paint_shift_trace_guide(painter, ctx, xf, doc, onion);
+        }
+        return;
+    }
+    let active_layer_id = if onion.active_layer_only {
+        app.session.active().and_then(|st| st.active_layer)
+    } else {
+        None
+    };
 
     for (path, _, layer) in doc.walk() {
         let Some(video) = &layer.video else { continue };
         if video.is_empty() || !doc.shown_at(&path) || onion.muted_layers.contains(&layer.id.0) {
             continue;
         }
+        if onion.active_layer_only && active_layer_id != Some(layer.id) {
+            continue;
+        }
         let cur_frame = tl.current.min(video.len() - 1);
         let cur_cid = video.cel_at(cur_frame).unwrap_or(CelId::EMPTY);
-        paint_direction(ctx, painter, xf, doc, onion, layer.id, video, cur_frame, cur_cid, false);
-        paint_direction(ctx, painter, xf, doc, onion, layer.id, video, cur_frame, cur_cid, true);
+        paint_pinned_frames(ctx, painter, xf, doc, onion, layer.id, video, cur_cid, master);
+        paint_direction(ctx, painter, xf, doc, onion, layer.id, video, cur_frame, cur_cid, false, master);
+        paint_direction(ctx, painter, xf, doc, onion, layer.id, video, cur_frame, cur_cid, true, master);
     }
 
     if onion.shift_trace_enabled && onion.shift_trace_editing {
@@ -522,5 +667,103 @@ mod tests {
         // scale 0.0 clamps to 0.05 -> 50 + 20 * 0.05 = 51.0; Inf offset clamps to 100_000.0.
         assert!((gx - 51.0).abs() < 1e-4);
         assert!((gy - (50.0 + crate::timeline_ui::SHIFT_OFFSET_MAX)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn onion_display_modes_preserve_detail_on_opaque_cels_and_drop_white_paper() {
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.write_pixel(0, 0, &[0.0, 0.0, 0.0, 1.0]);
+        surf.write_pixel(1, 0, &[128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0]);
+        surf.write_pixel(2, 0, &[1.0, 1.0, 1.0, 1.0]);
+        let cel = Cel::from_surface(surf);
+        let bounds = DRect::new(0, 0, 3, 1);
+        let tint = [235, 65, 55];
+
+        let smart = build_onion_cel_image(&cel, bounds, tint, OnionDisplayMode::SmartTint).expect("smart tint image");
+        let [s_ink, s_mid, s_white] = [smart.pixels[0], smart.pixels[1], smart.pixels[2]];
+        assert_eq!(s_ink, Color32::from_rgba_unmultiplied(235, 65, 55, 255));
+        assert_eq!(s_mid.a(), 255);
+        assert_eq!(s_white.a(), 255);
+        assert!(s_mid.g() > s_ink.g() && s_mid.b() > s_ink.b(), "mid-gray must lift above dark ink");
+        assert!(s_white.g() > s_mid.g() && s_white.b() > s_mid.b(), "white must lift above mid-gray");
+        assert_ne!(s_ink, s_white, "SmartTint must preserve tonal detail on opaque cels");
+
+        let orig = build_onion_cel_image(&cel, bounds, tint, OnionDisplayMode::Original).expect("original image");
+        assert_eq!(orig.pixels[0], Color32::from_rgba_unmultiplied(0, 0, 0, 255));
+        assert_eq!(orig.pixels[1], Color32::from_rgba_unmultiplied(128, 128, 128, 255));
+        assert_eq!(orig.pixels[2], Color32::from_rgba_unmultiplied(255, 255, 255, 255));
+
+        let drop_w = build_onion_cel_image(&cel, bounds, tint, OnionDisplayMode::DropWhite).expect("drop white image");
+        assert_eq!(drop_w.pixels[0], Color32::from_rgba_unmultiplied(235, 65, 55, 255));
+        assert!(drop_w.pixels[1].a() > 0 && drop_w.pixels[1].a() < 255);
+        assert_eq!(drop_w.pixels[2].a(), 0, "pure white paper must become fully transparent in DropWhite mode");
+    }
+
+    #[test]
+    fn resolve_steps_with_frames_returns_exact_frame_indices_and_pinned_frames_dedup() {
+        let fmt = PixelFormat::RGBA8;
+        let mut c1 = Cel::blank(fmt);
+        c1.kind = CelKind::Key;
+        let mut c2 = Cel::blank(fmt);
+        c2.kind = CelKind::InBetween;
+        let mut c3 = Cel::blank(fmt);
+        c3.kind = CelKind::Breakdown;
+        let mut c4 = Cel::blank(fmt);
+        c4.kind = CelKind::Key;
+
+        let (id1, id2, id3, id4) = (CelId(1), CelId(2), CelId(3), CelId(4));
+        let exposure = vec![id1, id1, id2, CelId::EMPTY, id3, id3, id4, id4, CelId::EMPTY, CelId::EMPTY];
+        let video = VideoData::from_cels(vec![Cel::blank(fmt), c1, c2, c3, c4], exposure, 12.0);
+
+        assert_eq!(
+            resolve_steps_with_frames(&video, 4, OnionStepMode::Instances, false, 10),
+            [(0, 2, id2), (1, 1, id1)]
+        );
+        assert_eq!(
+            resolve_steps_with_frames(&video, 4, OnionStepMode::Instances, true, 10),
+            [(0, 6, id4)]
+        );
+        assert_eq!(
+            resolve_steps_with_frames(&video, 4, OnionStepMode::Frames, false, 10),
+            [(1, 2, id2), (2, 1, id1), (3, 0, id1)]
+        );
+        assert_eq!(
+            resolve_steps_with_frames(&video, 4, OnionStepMode::KeysOnly, false, 10),
+            [(0, 1, id1)]
+        );
+        assert_eq!(
+            resolve_steps_with_frames(&video, 4, OnionStepMode::KeysOnly, true, 10),
+            [(0, 6, id4)]
+        );
+
+        let mut onion = OnionSkinSettings::default();
+        assert_eq!(onion.display_mode, OnionDisplayMode::SmartTint);
+        assert!(onion.hide_on_play);
+        assert!((onion.master_opacity - 1.0).abs() < 1e-6);
+        assert_eq!(crate::timeline_ui::sanitize_master_opacity(f32::NAN), 1.0);
+        assert_eq!(crate::timeline_ui::sanitize_master_opacity(-0.5), 0.0);
+        assert_eq!(crate::timeline_ui::sanitize_master_opacity(2.5), 1.0);
+        assert!((crate::timeline_ui::sanitize_master_opacity(0.65) - 0.65).abs() < 1e-6);
+
+        onion.toggle_pin_frame(1);
+        onion.toggle_pin_frame(4);
+        onion.toggle_pin_frame(9);
+        onion.toggle_pin_frame(12);
+        assert_eq!(onion.pinned_frames.len(), 3, "pinned_frames must cap at 3 unique pins");
+        assert_eq!(
+            onion.pinned_frames.iter().map(|p| (p.frame, p.enabled)).collect::<Vec<_>>(),
+            [(1, true), (4, true), (9, true)]
+        );
+
+        onion.toggle_pin_frame(4);
+        assert_eq!(onion.pinned_frames.len(), 3, "re-toggling existing pin must not duplicate");
+        assert!(!onion.pinned_frames[1].enabled);
+
+        onion.remove_pin_frame(4);
+        onion.toggle_pin_frame(12);
+        assert_eq!(
+            onion.pinned_frames.iter().map(|p| (p.frame, p.enabled)).collect::<Vec<_>>(),
+            [(1, true), (9, true), (12, true)]
+        );
     }
 }
