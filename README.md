@@ -56,7 +56,7 @@ Pre-built Windows binaries are available on the **[Releases](https://github.com/
 git clone -b frame-by-frame-animation [https://github.com/mahmoudelsyed250/photocraft.git](https://github.com/mahmoudelsyed250/photocraft.git)
 cd photocraft
 cargo run --release -p photocraft
-
+```
 Want to build, tweak, or continue development? Everything is organized for you:
 
 Contributor & Setup Guide: ANIMATION_GUIDE_EN.md · ANIMATION_GUIDE_AR.md (عربي)
