@@ -57,11 +57,19 @@ git clone -b frame-by-frame-animation [https://github.com/mahmoudelsyed250/photo
 cd photocraft
 cargo run --release -p photocraft
 ```
+
+## 📚 Guides & Documentation
+
 Want to build, tweak, or continue development? Everything is organized for you:
 
-Contributor & Setup Guide: ANIMATION_GUIDE_EN.md · ANIMATION_GUIDE_AR.md (عربي)
-Drop-in AI Assistant Prompt: DROP_TO_AI_EN.md · DROP_TO_AI_AR.md (ارميه لأي نموذج ذكاء اصطناعي وهيفهم المشروع فوراً بدون هدر كريديت)
-Architecture & Branch Status: AGENTS.md · ROADMAP.md
-📜 License & Credits
+- **Contributor & Setup Guide:** `ANIMATION_GUIDE_EN.md` · `ANIMATION_GUIDE_AR.md` (عربي)
+- **Drop-in AI Assistant Prompt:** `DROP_TO_AI_EN.md` · `DROP_TO_AI_AR.md`
+- **Architecture & Branch Status:** `AGENTS.md` · `ROADMAP.md`
+
+---
+
+## 📜 License & Credits
+
 PhotoCraft is dual-licensed under MIT or Apache-2.0, at your option. Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors. See NOTICE and ATTRIBUTION.md.
+
 Official ArtCraft trademarks and brand logos (docs/brand/) have been removed from this unofficial fork in accordance with upstream trademark guidelines.
