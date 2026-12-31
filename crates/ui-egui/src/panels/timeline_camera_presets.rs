@@ -1751,9 +1751,10 @@ fn capture_custom_preset_from_track(track: &CameraTrack, range: ResolvedTargetRa
     let base_z = start_pose.zoom.max(MIN_CAMERA_ZOOM);
     let span = (range.end.saturating_sub(range.start) as f32).max(1.0);
     let mut keys: Vec<CustomCameraPresetKey> = track
-        .keys
-        .iter()
-        .filter(|k| (range.start..=range.end).contains(&k.frame))
+        .all_transform_key_frames()
+        .into_iter()
+        .filter(|f| (range.start..=range.end).contains(f))
+        .filter_map(|f| track.synthesized_key_at(f))
         .map(|k| CustomCameraPresetKey {
             t: if range.end > range.start { ((k.frame - range.start) as f32 / span).clamp(0.0, 1.0) } else { 0.0 },
             dx: k.x - start_pose.x,
@@ -3603,5 +3604,38 @@ mod tests {
         assert!((beat1_end.cam_z - 300.0).abs() < 1e-2);
         assert!((beat2_start.cam_z - beat1_end.cam_z).abs() < 1e-2, "beat 2 must continue from beat 1 end cam_z");
         assert!((beat2_end.cam_z - 600.0).abs() < 1e-2, "beat 2 must advance +300 from beat 1 end cam_z");
+    }
+
+    #[test]
+    fn capture_custom_preset_preserves_intermediate_per_channel_keys() {
+        use photocraft_doc::{CameraTransformChannelId, ScalarKey};
+
+        let mut track = CameraTrack::default();
+        track.set_channel_key(
+            CameraTransformChannelId::X,
+            ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        track.set_channel_key(
+            CameraTransformChannelId::X,
+            ScalarKey { frame: 6, value: 120.0, interp: CameraInterp::EaseOut, breakdown: false },
+        );
+        track.set_channel_key(
+            CameraTransformChannelId::X,
+            ScalarKey { frame: 12, value: 240.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        track.set_channel_key(
+            CameraTransformChannelId::Zoom,
+            ScalarKey { frame: 12, value: 1.5, interp: CameraInterp::Linear, breakdown: false },
+        );
+        assert!(track.keys.is_empty(), "per-channel camera must leave legacy track.keys empty");
+
+        let range = ResolvedTargetRange { start: 0, end: 12, source_label: "Custom" };
+        let preset = capture_custom_preset_from_track(&track, range, 24.0, "PerChannel".into(), 1);
+        assert_eq!(preset.keys.len(), 3);
+        assert!((preset.keys[1].t - 0.5).abs() < 1e-3);
+        assert!((preset.keys[1].dx - 120.0).abs() < 1e-3);
+        assert_eq!(preset.keys[1].interp, CameraInterp::EaseOut);
+        assert!((preset.keys[2].dx - 240.0).abs() < 1e-3);
+        assert!((preset.keys[2].zoom_ratio - 1.5).abs() < 1e-3);
     }
 }

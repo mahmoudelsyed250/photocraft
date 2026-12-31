@@ -646,3 +646,130 @@ fn no_duplicate_shortcuts() {
         }
     }
 }
+
+#[test]
+fn graph_editor_focused_owns_ctrl_a_delete_and_i_when_pointer_leaves_panel() {
+    use crate::panels::timeline_layer_graph::GraphTargetMode;
+    use crate::state::Tool;
+    use crate::timeline_ui::TimelineFilterTab;
+    use photocraft_doc::CameraTransformChannelId;
+    use photocraft_doc::motion::AnimChannelId;
+
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 64, "height": 64, "background": "transparent"})).unwrap();
+    app.run("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+    app.run("layer.new.layer", json!({"name": "Hero"})).unwrap();
+    let hero_lid = app.session.active().unwrap().active_layer.unwrap();
+
+    // Paint a drawing cel at frame 0 so we can assert Delete never destroys it.
+    app.run("select.rect", json!({"x": 4, "y": 4, "width": 12, "height": 12})).unwrap();
+    app.run("edit.fill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.deselect", json!({})).unwrap();
+    let initial_layer_count = app.session.active().unwrap().doc.layers.len();
+    let initial_cel = app
+        .session
+        .active()
+        .unwrap()
+        .doc
+        .layer(hero_lid)
+        .unwrap()
+        .video
+        .as_ref()
+        .unwrap()
+        .cel_at(0);
+    assert!(initial_cel.is_some());
+
+    // Key Layer PosX at F0 and F10.
+    app.run("animation.motion.setKey", json!({"layer": hero_lid.0, "frame": 0, "channels": { "posX": 0.0 }})).unwrap();
+    app.run("animation.motion.setKey", json!({"layer": hero_lid.0, "frame": 10, "channels": { "posX": 40.0 }})).unwrap();
+
+    // Enable camera and key X at F0 and F10.
+    app.run("animation.camera.enable", json!({"enabled": true})).unwrap();
+    app.run("animation.camera.setKey", json!({"frame": 0, "x": 0.0})).unwrap();
+    app.run("animation.camera.setKey", json!({"frame": 10, "x": 80.0})).unwrap();
+
+    app.ui.timeline.open = true;
+    app.ui.timeline.filter_tab = TimelineFilterTab::CameraGraph;
+    app.ui.timeline.last_rect = Some(egui::Rect::from_min_max(egui::pos2(0.0, 500.0), egui::pos2(800.0, 700.0)));
+    app.ui.timeline.focused = false;
+    app.ui.timeline.camera_graph.has_focus = true;
+    app.ui.tool = Tool::Brush;
+
+    let ctx = egui::Context::default();
+    let press_outside = |app: &mut PhotocraftApp, key: Key, modifiers: Modifiers| {
+        let raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(100.0, 100.0)),
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+            ],
+            ..Default::default()
+        };
+        ctx.begin_pass(raw);
+        handle(app, &ctx);
+        ctx.end_pass().textures_delta.clear();
+    };
+
+    // (1) Ctrl+A selects visible graph keys without creating a canvas pixel selection.
+    press_outside(&mut app, Key::A, Modifiers::COMMAND | Modifiers::CTRL);
+    assert!(
+        !app.ui.timeline.camera_graph.selected_cam_keys.is_empty(),
+        "Ctrl+A must select visible camera graph keys while pointer is outside panel"
+    );
+    assert!(
+        app.session.active().unwrap().doc.selection.is_none(),
+        "Ctrl+A must not create a canvas pixel selection"
+    );
+
+    // (2) Plain I at frame 5 inserts a key on the active camera channel without switching away from Brush.
+    app.run("timeline.setFrame", json!({"frame": 5})).unwrap();
+    press_outside(&mut app, Key::I, Modifiers::NONE);
+    assert_eq!(app.ui.tool, Tool::Brush, "plain I in focused Graph Editor must not switch to Eyedropper");
+    let has_cam_x_f5 = {
+        let doc = &app.session.active().unwrap().doc;
+        crate::canvas::camera_overlay::active_camera_for_edit(doc)
+            .or_else(|| doc.timeline.as_ref().and_then(|t| t.camera.as_ref()))
+            .and_then(|c| c.channel_track(CameraTransformChannelId::X))
+            .and_then(|tr| tr.key_at(5))
+            .is_some()
+    };
+    assert!(has_cam_x_f5, "plain I must insert a key at frame 5 on active camera X channel");
+
+    // (3) Selecting a Layer Motion key and pressing Delete outside the panel deletes only that motion key,
+    // preserving both the layer and its drawing cel at frame 0.
+    app.run("timeline.setFrame", json!({"frame": 0})).unwrap();
+    app.ui.timeline.selection.clear();
+    app.ui.timeline.camera_graph.target_mode = GraphTargetMode::Layer;
+    app.ui.timeline.camera_graph.layer_graph.active_layer = Some(hero_lid);
+    app.ui.timeline.camera_graph.layer_graph.active_channel = Some(AnimChannelId::PosX);
+    app.ui.timeline.camera_graph.layer_graph.selected_keys.clear();
+    app.ui.timeline.camera_graph.layer_graph.selected_keys.insert((AnimChannelId::PosX, 10));
+    press_outside(&mut app, Key::Delete, Modifiers::NONE);
+    {
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.layers.len(), initial_layer_count, "Delete must not delete the layer");
+        let hero = doc.layer(hero_lid).expect("hero layer must remain");
+        assert_eq!(
+            hero.video.as_ref().unwrap().cel_at(0),
+            initial_cel,
+            "Delete in Layer Graph mode must not delete the drawing cel"
+        );
+        let pos_x_track = hero
+            .anim_motion
+            .as_deref()
+            .and_then(|m| m.track(AnimChannelId::PosX))
+            .expect("PosX track must still exist for F0 key");
+        assert!(pos_x_track.key_at(10).is_none(), "selected F10 PosX key must be deleted");
+        assert!(pos_x_track.key_at(0).is_some(), "unselected F0 PosX key must remain");
+    }
+
+    // (4) Switching filter_tab away from CameraGraph immediately releases focus so I picks Eyedropper.
+    app.ui.timeline.filter_tab = TimelineFilterTab::All;
+    press_outside(&mut app, Key::I, Modifiers::NONE);
+    assert!(
+        !crate::shortcut_dispatch::camera_graph_has_focus(&app, &ctx),
+        "switching away from CameraGraph tab must release camera_graph_has_focus"
+    );
+    assert_eq!(app.ui.tool, Tool::Eyedropper, "plain I must return to Tool::Eyedropper once Graph Editor closes");
+}

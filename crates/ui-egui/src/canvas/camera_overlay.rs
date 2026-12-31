@@ -494,23 +494,23 @@ fn camera_track_with_depth_preview(
     preview_depth: photocraft_doc::CameraDepthPose,
 ) -> CameraTrack {
     let mut tmp = cam.clone();
+    tmp.multiplane.ensure_depth_migrated();
     let cam_z = photocraft_doc::camera::clamp_depth_z(preview_depth.cam_z);
     let focus_z = photocraft_doc::camera::clamp_depth_z(preview_depth.focus_z);
     tmp.multiplane.cam_z = cam_z;
     tmp.multiplane.dof.focus_z = focus_z;
     if tmp.multiplane.has_any_depth_keys() {
         let f = frame.min(u32::MAX as usize) as u32;
-        if tmp.channel_track(photocraft_doc::CameraTransformChannelId::CamZ).is_some() {
-            tmp.set_channel_key(
-                photocraft_doc::CameraTransformChannelId::CamZ,
-                photocraft_doc::ScalarKey { frame: f, value: cam_z, interp: photocraft_doc::CameraInterp::Linear, breakdown: false },
-            );
-        }
-        if tmp.channel_track(photocraft_doc::CameraTransformChannelId::FocusZ).is_some() {
-            tmp.set_channel_key(
-                photocraft_doc::CameraTransformChannelId::FocusZ,
-                photocraft_doc::ScalarKey { frame: f, value: focus_z, interp: photocraft_doc::CameraInterp::Linear, breakdown: false },
-            );
+        for (ch, val) in [
+            (photocraft_doc::CameraTransformChannelId::CamZ, cam_z),
+            (photocraft_doc::CameraTransformChannelId::FocusZ, focus_z),
+        ] {
+            if let Some(tr) = tmp.channel_track(ch) {
+                let (interp, breakdown) = tr
+                    .key_at(f)
+                    .map_or((photocraft_doc::CameraInterp::Linear, false), |k| (k.interp, k.breakdown));
+                tmp.set_channel_key(ch, photocraft_doc::ScalarKey { frame: f, value: val, interp, breakdown });
+            }
         }
     }
     tmp
@@ -584,15 +584,22 @@ pub(crate) fn effective_preview_pose(app: &PhotocraftApp, cam: &CameraTrack, fra
 
 fn camera_track_with_preview(cam: &CameraTrack, frame: usize, preview_base: CameraPose) -> CameraTrack {
     let mut tmp = cam.clone();
-    let mut key = tmp.key_at(frame as u32).cloned().unwrap_or_else(|| photocraft_doc::CameraKey {
-        frame: frame as u32,
-        ..photocraft_doc::CameraKey::default()
-    });
-    key.x = preview_base.x;
-    key.y = preview_base.y;
-    key.zoom = preview_base.zoom;
-    key.rotation = preview_base.rotation;
-    tmp.set_key(key);
+    tmp.ensure_migrated();
+    tmp.base_pose = preview_base;
+    let f = frame.min(u32::MAX as usize) as u32;
+    for (ch, val) in [
+        (photocraft_doc::CameraTransformChannelId::X, preview_base.x),
+        (photocraft_doc::CameraTransformChannelId::Y, preview_base.y),
+        (photocraft_doc::CameraTransformChannelId::Zoom, preview_base.zoom),
+        (photocraft_doc::CameraTransformChannelId::Rotation, preview_base.rotation),
+    ] {
+        if let Some(tr) = tmp.channel_track(ch) {
+            let (interp, breakdown) = tr
+                .key_at(f)
+                .map_or((photocraft_doc::CameraInterp::Linear, false), |k| (k.interp, k.breakdown));
+            tmp.set_channel_key(ch, photocraft_doc::ScalarKey { frame: f, value: val, interp, breakdown });
+        }
+    }
     tmp
 }
 
@@ -3721,5 +3728,60 @@ mod tests {
             .get((doc_id, scene_fp_1, 64, 64))
             .expect("pre-populated PlaybackCache entry must be hit in Manual mode");
         assert_eq!(hit_px[0], Color32::from_rgba_premultiplied(12, 34, 56, 255));
+    }
+
+    #[test]
+    fn camera_preview_preserves_channel_tangents_and_does_not_create_unkeyed_tracks() {
+        use photocraft_doc::{
+            CameraDepthPose, CameraInterp, CameraMultiplane, CameraPose, CameraTrack,
+            CameraTransformChannelId, ScalarKey,
+        };
+
+        let mut cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        cam.set_channel_key(
+            CameraTransformChannelId::X,
+            ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::EaseInOut, breakdown: true },
+        );
+        cam.set_channel_key(
+            CameraTransformChannelId::X,
+            ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        cam.set_channel_key(
+            CameraTransformChannelId::CamZ,
+            ScalarKey { frame: 0, value: 25.0, interp: CameraInterp::EaseOut, breakdown: false },
+        );
+
+        let preview_pose = CameraPose { x: 42.0, y: -15.0, zoom: 1.25, rotation: 0.3 };
+        let previewed = camera_track_with_preview(&cam, 0, preview_pose);
+        let x_key = previewed
+            .channel_track(CameraTransformChannelId::X)
+            .and_then(|tr| tr.key_at(0))
+            .expect("X key at frame 0");
+        assert!((x_key.value - 42.0).abs() < 1e-3);
+        assert_eq!(x_key.interp, CameraInterp::EaseInOut);
+        assert!(x_key.breakdown);
+        assert!(previewed.channel_track(CameraTransformChannelId::Y).is_none());
+        assert!(previewed.channel_track(CameraTransformChannelId::Zoom).is_none());
+        assert!(previewed.channel_track(CameraTransformChannelId::Rotation).is_none());
+        assert!((previewed.base_pose.y - (-15.0)).abs() < 1e-3);
+        assert!((previewed.base_pose.zoom - 1.25).abs() < 1e-3);
+        assert!((previewed.base_pose.rotation - 0.3).abs() < 1e-3);
+
+        let depth_previewed = camera_track_with_depth_preview(
+            &cam,
+            0,
+            CameraDepthPose { cam_z: 180.0, focus_z: 320.0 },
+        );
+        let cam_z_key = depth_previewed
+            .channel_track(CameraTransformChannelId::CamZ)
+            .and_then(|tr| tr.key_at(0))
+            .expect("CamZ key at frame 0");
+        assert!((cam_z_key.value - 180.0).abs() < 1e-3);
+        assert_eq!(cam_z_key.interp, CameraInterp::EaseOut);
+        assert!(depth_previewed.channel_track(CameraTransformChannelId::FocusZ).is_none());
     }
 }

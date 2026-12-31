@@ -804,8 +804,39 @@ fn consume_plain_key(ctx: &egui::Context, target_key: Key) -> bool {
     })
 }
 
+fn handle_camera_graph_context_keys(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    focus: crate::shortcut_dispatch::Focus,
+) -> bool {
+    if !crate::shortcut_dispatch::camera_graph_has_focus(app, ctx) {
+        return false;
+    }
+    if consume_plain_key(ctx, Key::I) {
+        crate::shortcut_dispatch::dispatch_camera_graph_insert_key(app, ctx);
+        return true;
+    }
+    if focus != crate::shortcut_dispatch::Focus::None {
+        return false;
+    }
+    if consume_plain_key(ctx, Key::F) {
+        crate::timeline_ui::trigger_camera_graph_frame_fit(app, ctx);
+        return true;
+    }
+    if consume_plain_key(ctx, Key::ArrowLeft) {
+        crate::shortcut_dispatch::dispatch(app, ctx, "timeline.previousFrame");
+        return true;
+    }
+    if consume_plain_key(ctx, Key::ArrowRight) {
+        crate::shortcut_dispatch::dispatch(app, ctx, "timeline.nextFrame");
+        return true;
+    }
+    false
+}
+
 /// Handles Timeline-specific keys that are contextually gated from Canvas:
 /// - Plain Space (non-repeat) toggles Play/Pause when Timeline owns Space, consuming the key so Hand/Pan never activates.
+/// - Plain `I` inserts a key in the focused Camera & Graph Editor without switching to Eyedropper.
 /// - Plain `F` over Camera & Graph fits selected keys (or all keys) without toggling Screen Mode.
 /// - Plain `Left` / `Right` arrows over Camera & Graph step frames instead of nudging canvas layers.
 /// - Shift+Delete / Shift+Backspace deletes selected frame slots / camera keys when Timeline has focus.
@@ -836,19 +867,8 @@ fn handle_timeline_context_keys(app: &mut PhotocraftApp, ctx: &egui::Context, fo
             return true;
         }
     }
-    if focus == crate::shortcut_dispatch::Focus::None && crate::shortcut_dispatch::pointer_over_camera_graph(app, ctx) {
-        if consume_plain_key(ctx, Key::F) {
-            crate::timeline_ui::trigger_camera_graph_frame_fit(app, ctx);
-            return true;
-        }
-        if consume_plain_key(ctx, Key::ArrowLeft) {
-            crate::shortcut_dispatch::dispatch(app, ctx, "timeline.previousFrame");
-            return true;
-        }
-        if consume_plain_key(ctx, Key::ArrowRight) {
-            crate::shortcut_dispatch::dispatch(app, ctx, "timeline.nextFrame");
-            return true;
-        }
+    if handle_camera_graph_context_keys(app, ctx, focus) {
+        return true;
     }
     if !crate::shortcut_dispatch::timeline_has_focus(app, ctx) {
         return false;

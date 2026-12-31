@@ -4548,7 +4548,7 @@ fn handle_global_graph_shortcuts(
         return;
     }
     let cur = params.tl.current.min(params.tl.duration.max(1) - 1) as u32;
-    if ui.input(|i| !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::I)) {
+    if !ui.input(|i| i.modifiers.any()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::I)) {
         if graph.target_mode == GraphTargetMode::Layer {
             timeline_layer_graph::emit_layer_insert_key_at(params.doc, cur, graph, res);
         } else if let Some(c) = params.cam {

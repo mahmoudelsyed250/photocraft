@@ -783,7 +783,11 @@ mod tests {
         let tl = st.doc.timeline.as_ref().unwrap();
         assert_eq!(tl.duration, 12);
         assert_eq!(tl.markers.len(), 2);
-        assert!(tl.camera.as_ref().is_some_and(|c| c.keys.len() == 2));
+        assert!(tl.camera.as_ref().is_some_and(|c| c.all_transform_key_frames().len() == 2));
+        assert!(tl.camera.as_ref().is_some_and(|c| {
+            let p = c.eval_base_at(11, 12.0);
+            (p.x - 18.0).abs() < 1e-3 && (p.zoom - 1.12).abs() < 1e-3
+        }));
         let main = st.doc.layer(LayerId(res["layer"].as_u64().unwrap())).unwrap();
         let v = main.video.as_ref().unwrap();
         // Frame 3 was interpolated cleanly between frame 0 and frame 5 poses!
