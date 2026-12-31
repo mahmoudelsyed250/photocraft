@@ -340,6 +340,22 @@ impl ScalarTrack {
         self.eval_at_f64(frame as f64, fallback, min, max)
     }
 
+    /// Resolves a live [`CameraInterp::Auto`] segment `(seg_idx -> seg_idx + 1)` into its exact
+    /// pre-mutation [`CameraInterp::Bezier`] control points using adjacent keyframes.
+    fn auto_segment_bezier(&self, seg_idx: usize, to_space: &impl Fn(f32) -> f64) -> Option<CameraInterp> {
+        let cur = self.keys.get(seg_idx)?;
+        let next = self.keys.get(seg_idx + 1)?;
+        let prev = seg_idx.checked_sub(1).and_then(|p| self.keys.get(p)).map(|k| (f64::from(k.frame), to_space(k.value)));
+        let next2 = self.keys.get(seg_idx + 2).map(|k| (f64::from(k.frame), to_space(k.value)));
+        let (cp1, cp2) = crate::camera::compute_auto_bezier_cps(
+            prev,
+            (f64::from(cur.frame), to_space(cur.value)),
+            (f64::from(next.frame), to_space(next.value)),
+            next2,
+        );
+        Some(CameraInterp::Bezier { cp1, cp2 })
+    }
+
     /// Inserts a key at `frame` preserving the exact curve shape via De Casteljau subdivision.
     /// Returns `false` if a key already exists at `frame` or the track is at capacity.
     #[allow(clippy::too_many_arguments)]
@@ -369,22 +385,28 @@ impl ScalarTrack {
                     let c = finite_clamp(v, fallback, min, max);
                     if log_space { f64::from(c.max(1e-6)).ln() } else { f64::from(c) }
                 };
+                let prev_frozen = pos
+                    .checked_sub(2)
+                    .filter(|&i| self.keys.get(i).is_some_and(|k| k.interp == CameraInterp::Auto))
+                    .and_then(|i| self.auto_segment_bezier(i, &to_space));
+                let next_frozen = (pos + 1 < self.keys.len())
+                    .then_some(pos)
+                    .filter(|&i| self.keys.get(i).is_some_and(|k| k.interp == CameraInterp::Auto))
+                    .and_then(|i| self.auto_segment_bezier(i, &to_space));
                 let effective = if a.interp == CameraInterp::Auto {
-                    let prev = pos.checked_sub(2).and_then(|p| self.keys.get(p)).map(|k| (f64::from(k.frame), to_space(k.value)));
-                    let next2 = self.keys.get(pos + 1).map(|k| (f64::from(k.frame), to_space(k.value)));
-                    let (cp1, cp2) = crate::camera::compute_auto_bezier_cps(
-                        prev,
-                        (f64::from(a.frame), to_space(a.value)),
-                        (f64::from(b.frame), to_space(b.value)),
-                        next2,
-                    );
-                    CameraInterp::Bezier { cp1, cp2 }
+                    self.auto_segment_bezier(pos - 1, &to_space).unwrap_or(a.interp)
                 } else {
                     a.interp
                 };
                 let (left_interp, right_interp) = effective.split_at(raw_t);
+                if let Some((interp, prev2_mut)) = prev_frozen.zip(pos.checked_sub(2).and_then(|i| self.keys.get_mut(i))) {
+                    prev2_mut.interp = interp;
+                }
                 if let Some(prev_mut) = self.keys.get_mut(pos - 1) {
                     prev_mut.interp = left_interp;
+                }
+                if let Some((interp, next_mut)) = next_frozen.zip(self.keys.get_mut(pos)) {
+                    next_mut.interp = interp;
                 }
                 let mut new_key = ScalarKey { frame, value: val, interp: right_interp, breakdown: false };
                 new_key.sanitize_with(default, min, max);
@@ -1281,16 +1303,18 @@ mod tests {
                 ScalarKey { frame: 12, value: 80.0, interp, breakdown: false },
                 ScalarKey { frame: 24, value: 200.0, interp, breakdown: false },
             ]);
-            let mut split = orig.clone();
-            assert!(split.insert_key_preserving_curve(5, 0.0, 0.0, -500.0, 500.0, false, CameraInterp::Auto));
-            assert!(!split.insert_key_preserving_curve(5, 0.0, 0.0, -500.0, 500.0, false, CameraInterp::Auto));
-            for f in 0..=24 {
-                let a = orig.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
-                let b = split.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
-                assert!(
-                    (a - b).abs() < 1e-2,
-                    "curve-preserving insert drifted at F{f} for {interp:?}: orig={a}, split={b}"
-                );
+            for insert_frame in [5, 18] {
+                let mut split = orig.clone();
+                assert!(split.insert_key_preserving_curve(insert_frame, 0.0, 0.0, -500.0, 500.0, false, CameraInterp::Auto));
+                assert!(!split.insert_key_preserving_curve(insert_frame, 0.0, 0.0, -500.0, 500.0, false, CameraInterp::Auto));
+                for f in 0..=24 {
+                    let a = orig.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
+                    let b = split.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
+                    assert!(
+                        (a - b).abs() < 1e-2,
+                        "curve-preserving insert at F{insert_frame} drifted at F{f} for {interp:?}: orig={a}, split={b}"
+                    );
+                }
             }
         }
     }
