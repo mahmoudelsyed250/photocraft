@@ -4,7 +4,7 @@
 //! channel thumbnails, histograms, file previews), where a full-resolution composite of a 200 MP
 //! document would cost seconds and gigabytes.
 
-use photocraft_doc::{AnimChannelId, Document, Layer, LayerAnimFx, LayerContent, LayerMotion, LayerPuppet, Size, SmartObject};
+use photocraft_doc::{AnimChannelId, Document, Effect, Effects, Layer, LayerAnimFx, LayerContent, LayerMotion, LayerPuppet, Size, SmartObject};
 use photocraft_geom::{Affine, Rect};
 use photocraft_raster::Surface;
 
@@ -267,6 +267,67 @@ pub fn interactive_proxy_document(doc: &Document, k: u32) -> Document {
     }
     for l in &mut p.layers {
         scale_interactive_layer(l, k);
+    }
+    p
+}
+
+/// Scales pixel-unit Layer Style parameters in `effects` by `1 / k` for a `k`-downsampled draft
+/// proxy document (clamping non-zero Stroke sizes to at least `1.0` so thin strokes stay visible).
+pub fn scale_layer_effects_for_proxy(effects: &mut Effects, k: u32) {
+    if k <= 1 {
+        return;
+    }
+    let inv = 1.0 / k as f32;
+    let inv64 = 1.0 / f64::from(k);
+    for item in &mut effects.items {
+        match item {
+            Effect::DropShadow(s) | Effect::InnerShadow(s) => {
+                s.distance *= inv;
+                s.size *= inv;
+            }
+            Effect::OuterGlow(g) | Effect::InnerGlow(g) => {
+                g.size *= inv;
+            }
+            Effect::Stroke(st) => {
+                if st.size > 0.0 {
+                    st.size = (st.size * inv).max(1.0);
+                }
+            }
+            Effect::BevelEmboss(b) => {
+                b.size *= inv;
+                b.soften *= inv;
+            }
+            Effect::Satin(s) => {
+                s.distance *= inv;
+                s.size *= inv;
+            }
+            Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::PatternOverlay { .. } => {}
+        }
+    }
+    if let Some((rx, ry)) = &mut effects.reference {
+        *rx *= inv64;
+        *ry *= inv64;
+    }
+}
+
+fn scale_layer_tree_effects_for_proxy(l: &mut Layer, k: u32) {
+    scale_layer_effects_for_proxy(&mut l.effects, k);
+    if let LayerContent::Group(g) = &mut l.content {
+        for c in &mut g.children {
+            scale_layer_tree_effects_for_proxy(c, k);
+        }
+    }
+}
+
+/// Builds a `k`-downsampled interactive proxy of `doc` with Layer Effects pixel-unit parameters
+/// scaled alongside Anim FX, Layer Motion, Puppet Warp, and raster masks.
+pub fn layer_style_proxy_document(doc: &Document, k: u32) -> Document {
+    let mut p = interactive_proxy_document(doc, k);
+    if k <= 1 {
+        return p;
+    }
+    for l in &mut p.layers {
+        scale_layer_tree_effects_for_proxy(l, k);
     }
     p
 }
@@ -672,5 +733,113 @@ mod tests {
         vm.enabled = false;
         doc.layers[1].vector_mask = Some(vm);
         assert!(interactive_proxy_eligible(&doc));
+    }
+
+    #[test]
+    fn layer_style_proxy_scales_effect_pixel_params_without_changing_proxy_faithful() {
+        use photocraft_color::BlendMode;
+        use photocraft_doc::{Bevel, FxCommon, FxPaint, Glow, Shadow, StrokeFx, StrokePosition};
+
+        let mut doc = two_colors(Size::new(200, 120), SampleType::U8);
+        let l = &mut doc.layers[1];
+        l.effects.enabled = true;
+        l.effects.reference = Some((20.0, 40.0));
+        l.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Multiply, 0.75),
+            color: Color::BLACK,
+            angle: 120.0,
+            use_global_light: false,
+            distance: 10.0,
+            spread: 0.2,
+            size: 16.0,
+            contour: Default::default(),
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        l.effects.items.push(Effect::OuterGlow(Glow {
+            common: FxCommon::new(BlendMode::Screen, 0.8),
+            paint: FxPaint::Color(Color::WHITE),
+            technique: Default::default(),
+            spread: 0.1,
+            size: 12.0,
+            contour: Default::default(),
+            anti_alias: false,
+            range: 0.5,
+            jitter: 0.0,
+            noise: 0.0,
+            source: Default::default(),
+        }));
+        l.effects.items.push(Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 8.0,
+            position: StrokePosition::Outside,
+            paint: FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)),
+            overprint: false,
+        }));
+        l.effects.items.push(Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 1.0,
+            position: StrokePosition::Inside,
+            paint: FxPaint::Color(Color::rgb(0.0, 1.0, 0.0)),
+            overprint: false,
+        }));
+        l.effects.items.push(Effect::BevelEmboss(Bevel {
+            enabled: true,
+            style: Default::default(),
+            technique: Default::default(),
+            depth: 1.0,
+            up: true,
+            size: 14.0,
+            soften: 6.0,
+            angle: 120.0,
+            altitude: 30.0,
+            use_global_light: false,
+            gloss_contour: Default::default(),
+            gloss_anti_alias: false,
+            highlight: FxCommon::new(BlendMode::Screen, 0.75),
+            highlight_color: Color::WHITE,
+            shadow: FxCommon::new(BlendMode::Multiply, 0.75),
+            shadow_color: Color::BLACK,
+            contour: None,
+            texture: None,
+        }));
+
+        assert!(!proxy_faithful(&doc));
+        assert!(!interactive_proxy_eligible(&doc));
+
+        let proxy = layer_style_proxy_document(&doc, 2);
+        assert_eq!((proxy.size.width, proxy.size.height), (100, 60));
+        assert!(!proxy_faithful(&doc));
+        assert!(!interactive_proxy_eligible(&doc));
+
+        let fx = &proxy.layers[1].effects;
+        assert_eq!(fx.reference, Some((10.0, 20.0)));
+        match &fx.items[0] {
+            Effect::DropShadow(s) => {
+                assert_eq!(s.distance, 5.0);
+                assert_eq!(s.size, 8.0);
+            }
+            other => panic!("expected DropShadow, got {other:?}"),
+        }
+        match &fx.items[1] {
+            Effect::OuterGlow(g) => assert_eq!(g.size, 6.0),
+            other => panic!("expected OuterGlow, got {other:?}"),
+        }
+        match &fx.items[2] {
+            Effect::Stroke(st) => assert_eq!(st.size, 4.0),
+            other => panic!("expected Stroke, got {other:?}"),
+        }
+        match &fx.items[3] {
+            Effect::Stroke(st) => assert_eq!(st.size, 1.0, "non-zero stroke must clamp >= 1.0"),
+            other => panic!("expected thin Stroke, got {other:?}"),
+        }
+        match &fx.items[4] {
+            Effect::BevelEmboss(b) => {
+                assert_eq!(b.size, 7.0);
+                assert_eq!(b.soften, 3.0);
+            }
+            other => panic!("expected BevelEmboss, got {other:?}"),
+        }
     }
 }

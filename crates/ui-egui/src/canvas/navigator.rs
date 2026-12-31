@@ -88,7 +88,7 @@ pub fn navigator_texture(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         return Some(t.id());
     }
     if let Some((_, _, _, t)) = &cached
-        && navigator_waits_for_drag(app, idx)
+        && (navigator_waits_for_drag(app, idx) || super::textures::interactive_layer_style_drag_active(app, ctx, id.0))
     {
         return Some(t.id());
     }

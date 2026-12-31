@@ -15,7 +15,7 @@ use photocraft_color::{BlendMode, ColorMode, PixelFormat, SampleType};
 use photocraft_compose::anim_fx::{
     anim_fx_bounds_for_doc_at, compute_wave_anchor_rect, effect_theta, effective_anim_fx, eval_drift_axis_offset,
 };
-use photocraft_compose::motion::{layer_effective_z, layer_local_affine, layer_local_pose, layer_world_affine};
+use photocraft_compose::motion::{layer_effective_z, layer_local_affine, layer_local_pose, layer_world_affine, transform_rect_bounds};
 use photocraft_compose::puppet::solve_puppet_mesh_at;
 use photocraft_doc::anim_fx::{
     MAX_ANIM_FX_AMPLITUDE_PX, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX, MAX_CEL_SHADOW_WIDTH_PX,
@@ -24,8 +24,9 @@ use photocraft_doc::anim_fx::{
     MIN_TURBULENCE_OCTAVES, MIN_WAVELENGTH_PX, effective_wave_wind_params, eval_camera_wind_at,
 };
 use photocraft_doc::{
-    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxWater, BevelStyle, DocId, Document, Effect, Fill, Layer, LayerAnimFx,
-    LayerContent, LayerId, LayerMask, MAX_GROUP_DEPTH, MotionAnchorMode,
+    AnimFxCelShading, AnimFxLightRays, AnimFxMask, AnimFxWater, BevelStyle, Contour, DocId, Document, Effect, Fill, FxPaint,
+    Glow, GlowSource, GlowTechnique, Layer, LayerAnimFx, LayerContent, LayerId, LayerMask, MAX_GROUP_DEPTH,
+    MotionAnchorMode, Shadow, StrokeFx,
 };
 use photocraft_geom::{Affine, Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile};
@@ -59,6 +60,14 @@ const CF_ATOP: u32 = 64;
 const CF_HDR: u32 = 128;
 const CF_PASSTHROUGH_MIX: u32 = 256;
 const CF_BLIT_MASKED: u32 = 512;
+
+// Style uniform bitflags (must match `anim_gpu.wgsl`).
+const SF_HDR: u32 = 1;
+const SF_SEED_FROM_R: u32 = 1;
+const SF_CENTER_INVERT: u32 = 2;
+const SF_PREMERGE: u32 = 4;
+const SF_BLEND_INTERIOR: u32 = 8;
+const SF_MUL_SHAPE_ALPHA: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CachedTexRole {
@@ -201,6 +210,7 @@ struct Pipelines {
     emit_bgl: wgpu::BindGroupLayout,
     rays_bgl: wgpu::BindGroupLayout,
     compose_bgl: wgpu::BindGroupLayout,
+    style_bgl: wgpu::BindGroupLayout,
     puppet_rgba: wgpu::RenderPipeline,
     puppet_mask_r8: wgpu::RenderPipeline,
     puppet_mask_r16f: Option<wgpu::RenderPipeline>,
@@ -215,6 +225,11 @@ struct Pipelines {
     anim_emit: wgpu::RenderPipeline,
     anim_rays: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
+    style_jfa_seed: wgpu::RenderPipeline,
+    style_jfa_step: wgpu::RenderPipeline,
+    style_extract_alpha_r8: wgpu::RenderPipeline,
+    style_extract_alpha_r16f: Option<wgpu::RenderPipeline>,
+    style_apply: wgpu::RenderPipeline,
 }
 
 /// Self-contained wgpu animation compositor for LayerPuppet, LayerAnimFx, and LayerMotion.
@@ -267,6 +282,12 @@ impl AnimGpuRenderer {
     #[allow(dead_code)]
     pub(crate) fn formats(&self) -> AnimGpuFormats {
         self.formats
+    }
+
+    /// Returns `true` when `doc` should route through [`AnimGpuRenderer`] (active Anim FX,
+    /// Layer Motion, Puppet Warp, or a timeline document containing styled frame-by-frame video).
+    pub fn uses_anim_gpu(doc: &Document) -> bool {
+        uses_anim_gpu(doc)
     }
 
     /// Checks whether `doc` can be composited on GPU by [`AnimGpuRenderer`] on a device whose
@@ -2129,8 +2150,11 @@ impl AnimGpuRenderer {
             return Ok(backdrop);
         }
 
+        let native_fx = layer_effects_native_gpu(layer);
         let source = self.prepare_layer_source(rctx, encoder, layer, dst_rect, &world_affine, stats)?;
-        let out = if has_clipped {
+        let out = if native_fx {
+            self.render_native_styled_layer_unit(rctx, encoder, layer, &source, clipped, backdrop, dst_rect, world_affine, ancestor_affine, eff_opacity, stats)?
+        } else if has_clipped {
             self.render_clipping_unit(rctx, encoder, layer, &source, clipped, backdrop, dst_rect, world_affine, ancestor_affine, eff_opacity, stats)?
         } else {
             let next = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
@@ -2158,6 +2182,765 @@ impl AnimGpuRenderer {
             self.release_scratch(sw, sh, sf, st);
         }
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_style_pass(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        kind: StylePassKind,
+        tex_a: &wgpu::TextureView,
+        tex_b: &wgpu::TextureView,
+        tex_c: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+        params: StyleUniformParams,
+        stats: &mut Stats,
+    ) {
+        let mut bytes = Vec::with_capacity(96);
+        write_f32s(
+            &mut bytes,
+            &[
+                params.fx_rect.x0 as f32,
+                params.fx_rect.y0 as f32,
+                params.fx_rect.width() as f32,
+                params.fx_rect.height() as f32,
+                params.dst_origin[0] as f32,
+                params.dst_origin[1] as f32,
+                params.shift[0],
+                params.shift[1],
+                params.color[0],
+                params.color[1],
+                params.color[2],
+                params.opacity,
+                params.fill_opacity,
+                params.range_inv,
+                params.noise_amount,
+                params.see_through,
+                params.width_px,
+                params.step_px,
+                0.0,
+                0.0,
+            ],
+        );
+        write_u32s(&mut bytes, &[mode_index(params.blend) as u32, params.style_op, params.bitflags, params.jfa_invert]);
+        let ubuf = self.acquire_uniform_buf(rctx, "pc_anim_style_u", &bytes);
+        let bg = rctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pc_anim_style_bg"),
+            layout: &self.pipes.style_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex_a) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tex_b) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(tex_c) },
+                wgpu::BindGroupEntry { binding: 12, resource: ubuf.as_entire_binding() },
+            ],
+        });
+        let pipe = match kind {
+            StylePassKind::JfaSeed => &self.pipes.style_jfa_seed,
+            StylePassKind::JfaStep => &self.pipes.style_jfa_step,
+            StylePassKind::ExtractAlpha => {
+                if self.formats.map == wgpu::TextureFormat::R8Unorm {
+                    &self.pipes.style_extract_alpha_r8
+                } else {
+                    self.pipes.style_extract_alpha_r16f.as_ref().unwrap_or(&self.pipes.style_extract_alpha_r8)
+                }
+            }
+            StylePassKind::Apply => &self.pipes.style_apply,
+        };
+        draw_fullscreen(encoder, dst_view, pipe, &bg, "pc_anim_style");
+        stats.passes += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_style_jfa(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        fx_rect: Rect,
+        max_radius: f32,
+        from_r: bool,
+        invert: bool,
+        stats: &mut Stats,
+    ) -> Tex {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let dummy = self.dummy_rgba.view.clone();
+        let mut a = self.acquire_scratch(rctx.device, fw, fh, wgpu::TextureFormat::Rgba8Unorm);
+        let mut b = self.acquire_scratch(rctx.device, fw, fh, wgpu::TextureFormat::Rgba8Unorm);
+        self.dispatch_style_pass(
+            rctx,
+            encoder,
+            StylePassKind::JfaSeed,
+            src_view,
+            &dummy,
+            &dummy,
+            &a.view,
+            StyleUniformParams {
+                fx_rect,
+                bitflags: if from_r { SF_SEED_FROM_R } else { 0 },
+                jfa_invert: u32::from(invert),
+                ..StyleUniformParams::default()
+            },
+            stats,
+        );
+        let mut step = (max_radius.ceil().max(1.0) as u32).next_power_of_two().clamp(1, 64);
+        while step >= 1 {
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::JfaStep,
+                &a.view,
+                &dummy,
+                &dummy,
+                &b.view,
+                StyleUniformParams { fx_rect, step_px: step as f32, ..StyleUniformParams::default() },
+                stats,
+            );
+            std::mem::swap(&mut a, &mut b);
+            step /= 2;
+        }
+        self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, b);
+        a
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_style_extract_alpha(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        tex_a: &wgpu::TextureView,
+        tex_b: &wgpu::TextureView,
+        fx_rect: Rect,
+        extract_mode: u32,
+        shift: [f32; 2],
+        radius: f32,
+        from_r: bool,
+        stats: &mut Stats,
+    ) -> Tex {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let dst = self.acquire_scratch(rctx.device, fw, fh, self.formats.map);
+        let dummy = self.dummy_rgba.view.clone();
+        self.dispatch_style_pass(
+            rctx,
+            encoder,
+            StylePassKind::ExtractAlpha,
+            tex_a,
+            tex_b,
+            &dummy,
+            &dst.view,
+            StyleUniformParams {
+                fx_rect,
+                shift,
+                width_px: radius,
+                style_op: extract_mode,
+                bitflags: if from_r { SF_SEED_FROM_R } else { 0 },
+                ..StyleUniformParams::default()
+            },
+            stats,
+        );
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_style_layer_tex(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &LayerSource,
+        clipped: &[Layer],
+        fx_rect: Rect,
+        world_affine: Affine,
+        ancestor_affine: Affine,
+        stats: &mut Stats,
+    ) -> Result<Tex, Unsupported> {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let mut combined = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+        let dummy = self.dummy_rgba.view.clone();
+        self.dispatch_compose_pass(
+            rctx,
+            encoder,
+            &dummy,
+            &combined.view,
+            fx_rect,
+            source.solid,
+            source.tex.as_ref(),
+            source.mask.as_ref(),
+            world_affine,
+            BlendMode::Normal,
+            1.0,
+            1.0,
+            CF_BLIT_MASKED,
+            stats,
+        );
+        for sib in clipped.iter().filter(|c| c.visible) {
+            let pose = layer_local_pose(sib, rctx.frame);
+            let sib_op = (sib.opacity * pose.opacity).clamp(0.0, 1.0);
+            if sib_op <= 0.0 {
+                continue;
+            }
+            let sib_world = layer_local_affine(sib, rctx.canvas, rctx.frame).then(&ancestor_affine);
+            if !affine_is_identity(&sib_world) && sib_world.inverse().is_none() {
+                continue;
+            }
+            if let LayerContent::Adjustment(adj) = &sib.content {
+                combined = self.apply_adjustment_layer(rctx, encoder, sib, adj, combined, fx_rect, sib_world, sib_op, stats)?;
+                continue;
+            }
+            let sib_src = self.prepare_layer_source(rctx, encoder, sib, fx_rect, &sib_world, stats)?;
+            let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let sib_fill = if sib_src.baked_fill_opacity { 1.0 } else { sib.fill_opacity };
+            self.dispatch_compose_pass(
+                rctx,
+                encoder,
+                &combined.view,
+                &next.view,
+                fx_rect,
+                sib_src.solid,
+                sib_src.tex.as_ref(),
+                sib_src.mask.as_ref(),
+                sib_world,
+                effective_blend(sib),
+                sib_op,
+                sib_fill,
+                CF_ATOP,
+                stats,
+            );
+            for (sw, sh, sf, st) in sib_src.scratch_returns {
+                self.release_scratch(sw, sh, sf, st);
+            }
+            self.release_scratch(fw, fh, self.formats.acc, combined);
+            combined = next;
+        }
+        Ok(combined)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_drop_shadow_map(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer_tex: &Tex,
+        s: &Shadow,
+        fx_rect: Rect,
+        stats: &mut Stats,
+    ) -> Tex {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let angle = if s.use_global_light { rctx.doc.global_light.angle } else { s.angle };
+        let rad = angle.to_radians();
+        let dx = (-rad.cos() * s.distance).round();
+        let dy = (rad.sin() * s.distance).round();
+        let (r, bw) = photocraft_compose::effects::spread_split(s.size, s.spread);
+        if dx == 0.0 && dy == 0.0 && r <= 0.0 && bw > 1.0 {
+            return self.run_blur_gpu(rctx, encoder, &layer_tex.view, fw, fh, self.formats.map, true, bw * 0.816, true, stats);
+        }
+        let dummy = self.dummy_rgba.view.clone();
+        let mut map = self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &dummy, fx_rect, 0, [dx, dy], 0.0, false, stats);
+        if r > 0.0 {
+            let jfa = self.run_style_jfa(rctx, encoder, &map.view, fx_rect, r, true, false, stats);
+            let dil = self.run_style_extract_alpha(rctx, encoder, &map.view, &jfa.view, fx_rect, 2, [0.0, 0.0], r, true, stats);
+            self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, jfa);
+            self.release_scratch(fw, fh, self.formats.map, map);
+            map = dil;
+        }
+        if bw > 1.0 {
+            let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, bw * 0.816, true, stats);
+            self.release_scratch(fw, fh, self.formats.map, map);
+            map = blurred;
+        }
+        map
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_outer_glow_map(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer_tex: &Tex,
+        outside_jfa: Option<&Tex>,
+        g: &Glow,
+        fx_rect: Rect,
+        stats: &mut Stats,
+    ) -> Tex {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let (r, bw) = photocraft_compose::effects::spread_split(g.size, g.spread);
+        if r > 0.0
+            && let Some(jfa) = outside_jfa
+        {
+            let mut map = self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &jfa.view, fx_rect, 2, [0.0, 0.0], r, false, stats);
+            if bw > 1.0 {
+                let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, bw * 0.816, true, stats);
+                self.release_scratch(fw, fh, self.formats.map, map);
+                map = blurred;
+            }
+            return map;
+        }
+        if bw > 1.0 {
+            return self.run_blur_gpu(rctx, encoder, &layer_tex.view, fw, fh, self.formats.map, true, bw * 0.816, true, stats);
+        }
+        let dummy = self.dummy_rgba.view.clone();
+        self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &dummy, fx_rect, 0, [0.0, 0.0], 0.0, false, stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner_glow_map(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer_tex: &Tex,
+        g: &Glow,
+        fx_rect: Rect,
+        stats: &mut Stats,
+    ) -> Tex {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let (r, bw) = photocraft_compose::effects::spread_split(g.size, g.spread);
+        let dummy = self.dummy_rgba.view.clone();
+        let mut map = self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &dummy, fx_rect, 1, [0.0, 0.0], 0.0, false, stats);
+        if r > 0.0 {
+            let jfa = self.run_style_jfa(rctx, encoder, &map.view, fx_rect, r, true, false, stats);
+            let dil = self.run_style_extract_alpha(rctx, encoder, &map.view, &jfa.view, fx_rect, 2, [0.0, 0.0], r, true, stats);
+            self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, jfa);
+            self.release_scratch(fw, fh, self.formats.map, map);
+            map = dil;
+        }
+        if bw > 1.0 {
+            let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, bw * 0.816, true, stats);
+            self.release_scratch(fw, fh, self.formats.map, map);
+            map = blurred;
+        }
+        map
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_style_exterior_passes(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        items: &[&Effect],
+        layer_tex: &Tex,
+        mut work: Tex,
+        fx_rect: Rect,
+        outside_jfa: Option<&Tex>,
+        stats: &mut Stats,
+    ) -> Tex {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let hdr_flag = if rctx.hdr { SF_HDR } else { 0 };
+        for e in items.iter().rev().copied() {
+            if let Effect::DropShadow(s) = e {
+                let map = self.build_drop_shadow_map(rctx, encoder, layer_tex, s, fx_rect, stats);
+                let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                let see_through = if s.knocks_out { photocraft_compose::effects::shadow_see_through(layer) } else { 0.0 };
+                self.dispatch_style_pass(
+                    rctx,
+                    encoder,
+                    StylePassKind::Apply,
+                    &work.view,
+                    &layer_tex.view,
+                    &map.view,
+                    &next.view,
+                    StyleUniformParams {
+                        fx_rect,
+                        color: s.color.to_rgb(),
+                        opacity: s.common.opacity.clamp(0.0, 1.0),
+                        range_inv: 1.0,
+                        noise_amount: finite_clamp(s.noise, 0.0, 0.0, 1.0),
+                        see_through,
+                        blend: s.common.blend,
+                        style_op: 0,
+                        bitflags: hdr_flag,
+                        ..StyleUniformParams::default()
+                    },
+                    stats,
+                );
+                self.release_scratch(fw, fh, self.formats.map, map);
+                self.release_scratch(fw, fh, self.formats.acc, work);
+                work = next;
+            }
+        }
+        for e in items.iter().rev().copied() {
+            if let Effect::OuterGlow(g) = e
+                && let FxPaint::Color(c) = &g.paint
+            {
+                let map = self.build_outer_glow_map(rctx, encoder, layer_tex, outside_jfa, g, fx_rect, stats);
+                let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                let range_inv = 1.0 / finite_clamp(g.range, 1.0, 0.01, 1.0);
+                let see_through = 1.0 - layer.fill_opacity.clamp(0.0, 1.0);
+                self.dispatch_style_pass(
+                    rctx,
+                    encoder,
+                    StylePassKind::Apply,
+                    &work.view,
+                    &layer_tex.view,
+                    &map.view,
+                    &next.view,
+                    StyleUniformParams {
+                        fx_rect,
+                        color: c.to_rgb(),
+                        opacity: g.common.opacity.clamp(0.0, 1.0),
+                        range_inv,
+                        noise_amount: finite_clamp(g.noise, 0.0, 0.0, 1.0),
+                        see_through,
+                        blend: g.common.blend,
+                        style_op: 0,
+                        bitflags: hdr_flag,
+                        ..StyleUniformParams::default()
+                    },
+                    stats,
+                );
+                self.release_scratch(fw, fh, self.formats.map, map);
+                self.release_scratch(fw, fh, self.formats.acc, work);
+                work = next;
+            }
+        }
+        work
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_style_interior_passes(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        items: &[&Effect],
+        strokes: &[&StrokeFx],
+        layer_tex: &Tex,
+        work: &Tex,
+        fx_rect: Rect,
+        premerge: bool,
+        interior_group: bool,
+        stats: &mut Stats,
+    ) -> (Tex, bool) {
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let hdr_flag = if rctx.hdr { SF_HDR } else { 0 };
+        let dummy = self.dummy_rgba.view.clone();
+
+        let mut lay = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+        let prep_flags = hdr_flag | if premerge { SF_PREMERGE } else { 0 } | if interior_group { SF_BLEND_INTERIOR } else { 0 };
+        self.dispatch_style_pass(
+            rctx,
+            encoder,
+            StylePassKind::Apply,
+            &work.view,
+            &layer_tex.view,
+            &dummy,
+            &lay.view,
+            StyleUniformParams {
+                fx_rect,
+                fill_opacity: layer.fill_opacity.clamp(0.0, 1.0),
+                blend: effective_blend(layer),
+                style_op: 5,
+                bitflags: prep_flags,
+                jfa_invert: 0,
+                ..StyleUniformParams::default()
+            },
+            stats,
+        );
+
+        for e in items.iter().rev().copied() {
+            if let Effect::ColorOverlay { common, color } = e {
+                let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                self.dispatch_style_pass(
+                    rctx,
+                    encoder,
+                    StylePassKind::Apply,
+                    &lay.view,
+                    &layer_tex.view,
+                    &dummy,
+                    &next.view,
+                    StyleUniformParams {
+                        fx_rect,
+                        color: color.to_rgb(),
+                        opacity: common.opacity.clamp(0.0, 1.0),
+                        blend: common.blend,
+                        style_op: 1,
+                        bitflags: hdr_flag,
+                        ..StyleUniformParams::default()
+                    },
+                    stats,
+                );
+                self.release_scratch(fw, fh, self.formats.acc, lay);
+                lay = next;
+            }
+        }
+
+        for e in items.iter().rev().copied() {
+            if let Effect::InnerGlow(g) = e
+                && let FxPaint::Color(c) = &g.paint
+            {
+                let map = self.build_inner_glow_map(rctx, encoder, layer_tex, g, fx_rect, stats);
+                let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                let range_inv = 1.0 / finite_clamp(g.range, 1.0, 0.01, 1.0);
+                let bf = hdr_flag | if g.source == GlowSource::Center { SF_CENTER_INVERT } else { 0 };
+                self.dispatch_style_pass(
+                    rctx,
+                    encoder,
+                    StylePassKind::Apply,
+                    &lay.view,
+                    &layer_tex.view,
+                    &map.view,
+                    &next.view,
+                    StyleUniformParams {
+                        fx_rect,
+                        color: c.to_rgb(),
+                        opacity: g.common.opacity.clamp(0.0, 1.0),
+                        range_inv,
+                        noise_amount: finite_clamp(g.noise, 0.0, 0.0, 1.0),
+                        blend: g.common.blend,
+                        style_op: 2,
+                        bitflags: bf,
+                        ..StyleUniformParams::default()
+                    },
+                    stats,
+                );
+                self.release_scratch(fw, fh, self.formats.map, map);
+                self.release_scratch(fw, fh, self.formats.acc, lay);
+                lay = next;
+            }
+        }
+
+        let max_in_w = strokes.iter().map(|st| stroke_widths(st).0).fold(0.0f32, f32::max);
+        let mut interior_scaled = false;
+        if max_in_w > 0.0 {
+            if interior_group {
+                let scaled = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                self.dispatch_style_pass(
+                    rctx,
+                    encoder,
+                    StylePassKind::Apply,
+                    &lay.view,
+                    &layer_tex.view,
+                    &dummy,
+                    &scaled.view,
+                    StyleUniformParams {
+                        fx_rect,
+                        fill_opacity: layer.fill_opacity.clamp(0.0, 1.0),
+                        style_op: 5,
+                        bitflags: hdr_flag | SF_BLEND_INTERIOR,
+                        jfa_invert: 1,
+                        ..StyleUniformParams::default()
+                    },
+                    stats,
+                );
+                self.release_scratch(fw, fh, self.formats.acc, lay);
+                lay = scaled;
+                interior_scaled = true;
+            }
+            let inside_jfa = self.run_style_jfa(rctx, encoder, &layer_tex.view, fx_rect, max_in_w, false, true, stats);
+            for st in strokes.iter().rev().copied() {
+                let (in_w, _) = stroke_widths(st);
+                if in_w <= 0.0 {
+                    continue;
+                }
+                if let FxPaint::Color(c) = &st.paint {
+                    let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                    self.dispatch_style_pass(
+                        rctx,
+                        encoder,
+                        StylePassKind::Apply,
+                        &lay.view,
+                        &layer_tex.view,
+                        &inside_jfa.view,
+                        &next.view,
+                        StyleUniformParams {
+                            fx_rect,
+                            color: c.to_rgb(),
+                            opacity: st.common.opacity.clamp(0.0, 1.0),
+                            width_px: in_w,
+                            blend: st.common.blend,
+                            style_op: 3,
+                            bitflags: hdr_flag,
+                            ..StyleUniformParams::default()
+                        },
+                        stats,
+                    );
+                    self.release_scratch(fw, fh, self.formats.acc, lay);
+                    lay = next;
+                }
+            }
+            self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, inside_jfa);
+        }
+        (lay, interior_scaled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_native_styled_layer_unit(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        source: &LayerSource,
+        clipped: &[Layer],
+        backdrop: Tex,
+        dst_rect: Rect,
+        world_affine: Affine,
+        ancestor_affine: Affine,
+        eff_opacity: f32,
+        stats: &mut Stats,
+    ) -> Result<Tex, Unsupported> {
+        let fx_rect = compute_native_style_fx_rect(layer, source, &world_affine, dst_rect);
+        if fx_rect.is_empty() {
+            return Ok(backdrop);
+        }
+        let (fw, fh) = (fx_rect.width(), fx_rect.height());
+        let ox = (fx_rect.x0 - dst_rect.x0) as u32;
+        let oy = (fx_rect.y0 - dst_rect.y0) as u32;
+        let extent = wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 };
+        let hdr_flag = if rctx.hdr { SF_HDR } else { 0 };
+        let dummy = self.dummy_rgba.view.clone();
+
+        let layer_tex = self.build_style_layer_tex(rctx, encoder, source, clipped, fx_rect, world_affine, ancestor_affine, stats)?;
+        let before_crop = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+        let work_init = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+        let backdrop_sub = wgpu::TexelCopyTextureInfo {
+            texture: &backdrop.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        encoder.copy_texture_to_texture(backdrop_sub, before_crop.texture.as_image_copy(), extent);
+        encoder.copy_texture_to_texture(backdrop_sub, work_init.texture.as_image_copy(), extent);
+
+        let items: Vec<&Effect> = layer.effects.items.iter().filter(|e| e.enabled()).collect();
+        let strokes: Vec<&StrokeFx> = items.iter().filter_map(|e| if let Effect::Stroke(s) = e { Some(s) } else { None }).collect();
+        let max_outer_glow_r = items
+            .iter()
+            .filter_map(|e| if let Effect::OuterGlow(g) = e { Some(photocraft_compose::effects::spread_split(g.size, g.spread).0) } else { None })
+            .fold(0.0f32, f32::max);
+        let max_out_stroke_w = strokes.iter().map(|st| stroke_widths(st).1).fold(0.0f32, f32::max);
+        let max_outside_r = max_outer_glow_r.max(max_out_stroke_w);
+        let outside_jfa = (max_outside_r > 0.0).then(|| self.run_style_jfa(rctx, encoder, &layer_tex.view, fx_rect, max_outside_r, false, false, stats));
+
+        let mut work = self.apply_style_exterior_passes(rctx, encoder, layer, &items, &layer_tex, work_init, fx_rect, outside_jfa.as_ref(), stats);
+        let premerge = photocraft_compose::effects::premerges_layer(layer);
+        let interior_group = layer.advanced.blend_interior && layer.fill_opacity < 1.0;
+        let (mut lay, interior_scaled) =
+            self.apply_style_interior_passes(rctx, encoder, layer, &items, &strokes, &layer_tex, &work, fx_rect, premerge, interior_group, stats);
+
+        let need_fill_scale = interior_group && !interior_scaled;
+        let final_mode = if premerge || layer.blend == BlendMode::PassThrough { BlendMode::Normal } else { layer.blend };
+        if max_out_stroke_w > 0.0 {
+            let shaped = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let scale_bf = hdr_flag | SF_MUL_SHAPE_ALPHA | if need_fill_scale { SF_BLEND_INTERIOR } else { 0 };
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::Apply,
+                &lay.view,
+                &layer_tex.view,
+                &dummy,
+                &shaped.view,
+                StyleUniformParams {
+                    fx_rect,
+                    fill_opacity: layer.fill_opacity.clamp(0.0, 1.0),
+                    style_op: 5,
+                    bitflags: scale_bf,
+                    jfa_invert: 1,
+                    ..StyleUniformParams::default()
+                },
+                stats,
+            );
+            self.release_scratch(fw, fh, self.formats.acc, lay);
+            lay = shaped;
+            if let Some(jfa) = outside_jfa.as_ref() {
+                for st in strokes.iter().rev().copied() {
+                    let (_, out_w) = stroke_widths(st);
+                    if out_w <= 0.0 {
+                        continue;
+                    }
+                    if let FxPaint::Color(c) = &st.paint {
+                        let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+                        self.dispatch_style_pass(
+                            rctx,
+                            encoder,
+                            StylePassKind::Apply,
+                            &work.view,
+                            &lay.view,
+                            &jfa.view,
+                            &next.view,
+                            StyleUniformParams {
+                                fx_rect,
+                                color: c.to_rgb(),
+                                opacity: st.common.opacity.clamp(0.0, 1.0),
+                                width_px: out_w,
+                                blend: st.common.blend,
+                                style_op: 4,
+                                bitflags: hdr_flag,
+                                ..StyleUniformParams::default()
+                            },
+                            stats,
+                        );
+                        self.release_scratch(fw, fh, self.formats.acc, work);
+                        work = next;
+                    }
+                }
+            }
+            let merged = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::Apply,
+                &work.view,
+                &lay.view,
+                &dummy,
+                &merged.view,
+                StyleUniformParams { fx_rect, blend: final_mode, style_op: 5, bitflags: hdr_flag, jfa_invert: 2, ..StyleUniformParams::default() },
+                stats,
+            );
+            self.release_scratch(fw, fh, self.formats.acc, work);
+            work = merged;
+        } else {
+            let merged = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let merge_bf = hdr_flag | SF_MUL_SHAPE_ALPHA | if need_fill_scale { SF_BLEND_INTERIOR } else { 0 };
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::Apply,
+                &work.view,
+                &lay.view,
+                &layer_tex.view,
+                &merged.view,
+                StyleUniformParams {
+                    fx_rect,
+                    fill_opacity: layer.fill_opacity.clamp(0.0, 1.0),
+                    blend: final_mode,
+                    style_op: 5,
+                    bitflags: merge_bf,
+                    jfa_invert: 2,
+                    ..StyleUniformParams::default()
+                },
+                stats,
+            );
+            self.release_scratch(fw, fh, self.formats.acc, work);
+            work = merged;
+        }
+
+        self.release_scratch(fw, fh, self.formats.acc, lay);
+        self.release_scratch(fw, fh, self.formats.acc, layer_tex);
+        if let Some(jfa) = outside_jfa {
+            self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, jfa);
+        }
+
+        if eff_opacity < 1.0 - 1e-6 {
+            let written = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::Apply,
+                &before_crop.view,
+                &work.view,
+                &dummy,
+                &written.view,
+                StyleUniformParams { fx_rect, opacity: eff_opacity, style_op: 6, bitflags: hdr_flag, ..StyleUniformParams::default() },
+                stats,
+            );
+            encoder.copy_texture_to_texture(written.texture.as_image_copy(), backdrop_sub, extent);
+            self.release_scratch(fw, fh, self.formats.acc, written);
+        } else {
+            encoder.copy_texture_to_texture(work.texture.as_image_copy(), backdrop_sub, extent);
+        }
+        self.release_scratch(fw, fh, self.formats.acc, before_crop);
+        self.release_scratch(fw, fh, self.formats.acc, work);
+        Ok(backdrop)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2368,7 +3151,7 @@ impl AnimGpuRenderer {
     ) -> Result<LayerSource, Unsupported> {
         let has_fx = photocraft_compose::effects::has_effects(layer);
         let region = if has_fx {
-            crate::bounds::effect_region(layer, rctx.canvas).intersect(&rctx.canvas)
+            tight_effect_region_for_layer(rctx.doc, layer, rctx.canvas, rctx.frame)
         } else {
             rctx.canvas
         };
@@ -2489,7 +3272,7 @@ impl AnimGpuRenderer {
         stats: &mut Stats,
     ) -> Result<LayerSource, Unsupported> {
         if !matches!(layer.content, LayerContent::Group(_) | LayerContent::Adjustment(_))
-            && (photocraft_compose::effects::has_effects(layer) || layer.frame.is_some())
+            && ((photocraft_compose::effects::has_effects(layer) && !layer_effects_native_gpu(layer)) || layer.frame.is_some())
         {
             return self.bake_hybrid_effects_layer(rctx, layer, stats);
         }
@@ -2774,9 +3557,202 @@ fn layer_has_non_normal_passthrough_descendant(layer: &Layer, frame: usize, dept
     false
 }
 
+#[derive(Clone, Copy)]
+enum StylePassKind {
+    JfaSeed,
+    JfaStep,
+    ExtractAlpha,
+    Apply,
+}
+
+#[derive(Clone, Copy)]
+struct StyleUniformParams {
+    fx_rect: Rect,
+    dst_origin: [i32; 2],
+    shift: [f32; 2],
+    color: [f32; 3],
+    opacity: f32,
+    fill_opacity: f32,
+    range_inv: f32,
+    noise_amount: f32,
+    see_through: f32,
+    width_px: f32,
+    step_px: f32,
+    blend: BlendMode,
+    style_op: u32,
+    bitflags: u32,
+    jfa_invert: u32,
+}
+
+impl Default for StyleUniformParams {
+    fn default() -> Self {
+        Self {
+            fx_rect: Rect::EMPTY,
+            dst_origin: [0, 0],
+            shift: [0.0, 0.0],
+            color: [0.0; 3],
+            opacity: 1.0,
+            fill_opacity: 1.0,
+            range_inv: 1.0,
+            noise_amount: 0.0,
+            see_through: 0.0,
+            width_px: 0.0,
+            step_px: 1.0,
+            blend: BlendMode::Normal,
+            style_op: 0,
+            bitflags: 0,
+            jfa_invert: 0,
+        }
+    }
+}
+
+fn join_rect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() {
+        b
+    } else if b.is_empty() {
+        a
+    } else {
+        a.union(&b)
+    }
+}
+
+fn compute_native_style_fx_rect(layer: &Layer, source: &LayerSource, world_affine: &Affine, dst_rect: Rect) -> Rect {
+    let m = photocraft_compose::effects::margin(layer);
+    let base = if source.solid.is_some() {
+        if let Some(mask) = &source.mask
+            && mask.default_val <= 0.0
+            && let Some(mt) = &mask.tex
+        {
+            let r = Rect::new(mt.origin[0], mt.origin[1], mt.origin[0] + mt.size[0] as i32, mt.origin[1] + mt.size[1] as i32);
+            if mask.linked && !affine_is_identity(world_affine) {
+                transform_rect_bounds(r, world_affine)
+            } else {
+                r
+            }
+        } else {
+            dst_rect
+        }
+    } else if let Some(tr) = &source.tex {
+        if tr.default_pixel[3] > 0.0 {
+            dst_rect
+        } else {
+            let r = Rect::new(tr.origin[0], tr.origin[1], tr.origin[0] + tr.size[0] as i32, tr.origin[1] + tr.size[1] as i32);
+            if affine_is_identity(world_affine) {
+                r
+            } else {
+                transform_rect_bounds(r, world_affine)
+            }
+        }
+    } else {
+        Rect::EMPTY
+    };
+    if base.is_empty() {
+        Rect::EMPTY
+    } else {
+        base.inflate(m).intersect(&dst_rect)
+    }
+}
+
+fn tight_effect_region_for_layer(doc: &Document, layer: &Layer, canvas: Rect, frame: usize) -> Rect {
+    let m = photocraft_compose::effects::margin(layer);
+    if !layer.advanced.transparency_shapes || matches!(layer.content, LayerContent::Fill(_)) {
+        return canvas;
+    }
+    let unbounded = Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
+    let mut base = if layer.frame.is_some() {
+        photocraft_compose::layer_bounds(layer, canvas)
+    } else {
+        photocraft_compose::layer_bounds(layer, unbounded)
+    };
+    if layer.has_active_anim_puppet()
+        && let Some(solved) = solve_puppet_mesh_at(layer, frame)
+        && let Some(pb) = deformed_mesh_rect(&solved.deformed_verts, u32::MAX)
+    {
+        base = join_rect(base, pb);
+    }
+    if layer.has_active_anim_fx() {
+        let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
+        base = join_rect(base, anim_fx_bounds_for_doc_at(Some(doc), layer, canvas, frame, fps));
+    }
+    if base.is_empty() {
+        Rect::EMPTY
+    } else {
+        base.inflate(m).intersect(&canvas)
+    }
+}
+
+fn effect_is_native_gpu(e: &Effect) -> bool {
+    match e {
+        Effect::DropShadow(s) => {
+            s.contour == Contour::Linear
+                && s.common.blend != BlendMode::Dissolve
+                && photocraft_compose::effects::spread_split(s.size, s.spread).0 <= 64.0
+        }
+        Effect::OuterGlow(g) | Effect::InnerGlow(g) => {
+            matches!(g.paint, FxPaint::Color(_))
+                && g.technique == GlowTechnique::Softer
+                && g.contour == Contour::Linear
+                && g.common.blend != BlendMode::Dissolve
+                && photocraft_compose::effects::spread_split(g.size, g.spread).0 <= 64.0
+        }
+        Effect::Stroke(st) => {
+            matches!(st.paint, FxPaint::Color(_))
+                && st.common.blend != BlendMode::Dissolve
+                && st.size.is_finite()
+                && st.size <= 64.0
+        }
+        Effect::ColorOverlay { common, .. } => common.blend != BlendMode::Dissolve,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `layer`'s active Layer Effects can execute natively on GPU in
+/// [`AnimGpuRenderer`] (Drop Shadow, Outer Glow, Inner Glow, solid Stroke <= 64px, and Color
+/// Overlay with non-Dissolve blend modes, linear contours, and standard transparency shape).
+pub fn layer_effects_native_gpu(layer: &Layer) -> bool {
+    photocraft_compose::effects::has_effects(layer)
+        && layer.frame.is_none()
+        && layer.vector_mask.as_ref().is_none_or(|v| !v.enabled || v.path.is_empty())
+        && !layer.advanced.layer_mask_hides_effects
+        && !layer.advanced.vector_mask_hides_effects
+        && layer.advanced.transparency_shapes
+        && layer.blend != BlendMode::Dissolve
+        && photocraft_compose::effect_outline(layer).is_none()
+        && layer.effects.items.iter().filter(|e| e.enabled()).all(effect_is_native_gpu)
+}
+
+fn layers_have_styled_video(layers: &[Layer], ancestor_styled: bool, depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    for l in layers.iter().filter(|l| l.visible) {
+        let styled = ancestor_styled || layer_effects_native_gpu(l);
+        if styled && l.video.is_some() {
+            return true;
+        }
+        if let LayerContent::Group(g) = &l.content
+            && layers_have_styled_video(&g.children, styled, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `doc` has a timeline and a visible frame-by-frame video layer (or one of
+/// its ancestor groups) carries native-GPU-compatible Layer Effects.
+pub fn doc_has_styled_video_layer(doc: &Document) -> bool {
+    doc.timeline.is_some() && layers_have_styled_video(&doc.layers, false, 0)
+}
+
+/// Returns `true` when `doc` should route through [`AnimGpuRenderer`].
+pub fn uses_anim_gpu(doc: &Document) -> bool {
+    doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet() || doc_has_styled_video_layer(doc)
+}
+
 fn layer_unit_normal_isolated(base: &Layer, clipped: &[Layer], frame: usize) -> bool {
     let has_clipped = clipped.iter().any(|c| c.visible);
-    if effective_blend(base) != BlendMode::Normal {
+    if photocraft_compose::effects::has_effects(base) || effective_blend(base) != BlendMode::Normal {
         return false;
     }
     if let LayerContent::Group(g) = &base.content
@@ -2911,10 +3887,10 @@ fn validate_document_inner(
     if doc.size.width > max_dim || doc.size.height > max_dim {
         return Err(Unsupported(format!("anim-gpu: document {}x{} exceeds max texture side {max_dim}", doc.size.width, doc.size.height)));
     }
-    if require_active_anim && !(doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet()) {
+    if require_active_anim && !AnimGpuRenderer::uses_anim_gpu(doc) {
         return Err(Unsupported("anim-gpu: no active animation features".into()));
     }
-    validate_layers(&doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)?;
+    validate_layers(doc, &doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)?;
     validate_anim_fx_ref_layers(doc, frame, max_dim, supports_r32f_lut, supports_rgba16f_sample)
 }
 
@@ -2943,7 +3919,7 @@ fn collect_active_ref_layers_in_tree(doc: &Document, layers: &[Layer], frame: us
             let ids: Vec<LayerId> = [matte, occluder].into_iter().flatten().filter(|id| *id != l.id).collect();
             if !ids.is_empty() {
                 let hybrid = !matches!(l.content, LayerContent::Group(_) | LayerContent::Adjustment(_))
-                    && (photocraft_compose::effects::has_effects(l) || l.frame.is_some());
+                    && ((photocraft_compose::effects::has_effects(l) && !layer_effects_native_gpu(l)) || l.frame.is_some());
                 if hybrid && !affine_is_identity(&layer_world_affine(doc, l.id, frame)) {
                     return Err(Unsupported("anim-gpu: transformed hybrid layer with Anim FX reference layer".into()));
                 }
@@ -2990,7 +3966,7 @@ fn validate_anim_fx_ref_layers(
         cloned.clipped = false;
         strip_anim_fx_recursive(&mut cloned, 0);
         let iso_depth = usize::from(matches!(cloned.content, LayerContent::Group(_)));
-        validate_layer(&cloned, false, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
+        validate_layer(doc, &cloned, false, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
         if !supports_rgba16f_sample && layer_tree_has_high_bit_surface(&cloned, 0) {
             return Err(Unsupported("anim-gpu: U16/F32 Anim FX reference layer requires Rgba16Float sampling".into()));
         }
@@ -3020,6 +3996,7 @@ fn validate_document_with_formats(
 
 #[allow(clippy::too_many_arguments)]
 fn validate_layers(
+    doc: &Document,
     layers: &[Layer],
     canvas: Rect,
     depth: SampleType,
@@ -3042,10 +4019,10 @@ fn validate_layers(
         let clipped = &layers[i + 1..j];
         if base.visible {
             let has_clipped = clipped.iter().any(|c| c.visible);
-            validate_layer(base, has_clipped, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth, iso_depth)?;
+            validate_layer(doc, base, has_clipped, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth, iso_depth)?;
             for sib in clipped {
                 if sib.visible {
-                    validate_layer(sib, false, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth, iso_depth)?;
+                    validate_layer(doc, sib, false, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth, iso_depth)?;
                 }
             }
         }
@@ -3101,6 +4078,7 @@ fn effects_are_hybrid_compatible(l: &Layer) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn validate_layer(
+    doc: &Document,
     l: &Layer,
     has_clipped: bool,
     canvas: Rect,
@@ -3141,14 +4119,14 @@ fn validate_layer(
         return Ok(());
     }
 
-    if has_fx {
+    if has_fx && !layer_effects_native_gpu(l) {
         if is_group {
             return Err(Unsupported("anim-gpu: group layer effects not supported".into()));
         }
         if !effects_are_hybrid_compatible(l) {
             return Err(Unsupported("anim-gpu: incompatible exterior layer effect blend mode".into()));
         }
-        let region = crate::bounds::effect_region(l, canvas).intersect(&canvas);
+        let region = tight_effect_region_for_layer(doc, l, canvas, frame);
         if region.width() > max_dim || region.height() > max_dim {
             return Err(Unsupported(format!("anim-gpu: effect region {}x{} exceeds max texture side {max_dim}", region.width(), region.height())));
         }
@@ -3166,7 +4144,7 @@ fn validate_layer(
         if next_iso > MAX_ISOLATED_GROUP_DEPTH {
             return Err(Unsupported(format!("anim-gpu: isolated group nesting depth exceeds {MAX_ISOLATED_GROUP_DEPTH}")));
         }
-        validate_layers(&g.children, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth + 1, next_iso)?;
+        validate_layers(doc, &g.children, canvas, depth, frame, max_dim, supports_r32f_lut, group_depth + 1, next_iso)?;
     }
     Ok(())
 }
@@ -3220,7 +4198,12 @@ fn is_isolated_group(layer: &Layer, has_clipped: bool, world_affine: &Affine, fr
     let has_mask = layer.mask.as_ref().is_some_and(|m| m.enabled) || layer.vector_mask.as_ref().is_some_and(|v| v.enabled);
     let has_fx = effective_anim_fx(layer, frame).is_some_and(|f| f.is_active());
     let has_spatial = !affine_is_identity(world_affine);
-    layer.blend != BlendMode::PassThrough || layer.fill_opacity < 1.0 || has_fx || has_clipped || (has_spatial && has_mask)
+    layer.blend != BlendMode::PassThrough
+        || layer.fill_opacity < 1.0
+        || has_fx
+        || has_clipped
+        || (has_spatial && has_mask)
+        || photocraft_compose::effects::has_effects(layer)
 }
 
 fn effective_blend(layer: &Layer) -> BlendMode {
@@ -4149,6 +5132,10 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, formats: 
         label: Some("pc_anim_compose_bgl"),
         entries: &[tex_bgl_entry(0), tex_bgl_entry(1), tex_bgl_entry(2), uniform_bgl_entry(10, 128, frag)],
     });
+    let style_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("pc_anim_style_bgl"),
+        entries: &[tex_bgl_entry(0), tex_bgl_entry(1), tex_bgl_entry(2), uniform_bgl_entry(12, 96, frag)],
+    });
 
     Pipelines {
         puppet_rgba: make_puppet_pipeline(device, module, &puppet_bgl, "fs_puppet", acc_format, "pc_anim_puppet"),
@@ -4169,6 +5156,13 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, formats: 
         anim_emit: make_fullscreen_pipeline(device, module, &emit_bgl, "fs_anim_emit", map_format, "pc_anim_emit"),
         anim_rays: make_fullscreen_pipeline(device, module, &rays_bgl, "fs_anim_rays", acc_format, "pc_anim_rays"),
         compose: make_fullscreen_pipeline(device, module, &compose_bgl, "fs_compose", acc_format, "pc_anim_compose"),
+        style_jfa_seed: make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_jfa_seed", wgpu::TextureFormat::Rgba8Unorm, "pc_anim_style_jfa_seed"),
+        style_jfa_step: make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_jfa_step", wgpu::TextureFormat::Rgba8Unorm, "pc_anim_style_jfa_step"),
+        style_extract_alpha_r8: make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_extract_alpha", wgpu::TextureFormat::R8Unorm, "pc_anim_style_extract_r8"),
+        style_extract_alpha_r16f: has_r16f.then(|| {
+            make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_extract_alpha", wgpu::TextureFormat::R16Float, "pc_anim_style_extract_r16f")
+        }),
+        style_apply: make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_apply", acc_format, "pc_anim_style_apply"),
         puppet_bgl,
         blur_bgl,
         drift_bgl,
@@ -4179,6 +5173,7 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, formats: 
         emit_bgl,
         rays_bgl,
         compose_bgl,
+        style_bgl,
     }
 }
 
@@ -4232,21 +5227,21 @@ mod tests {
         cmyk.mode = ColorMode::Cmyk;
         assert!(matches!(AnimGpuRenderer::supports(&cmyk, 4096), Err(Unsupported(_))));
 
-        // 3. Rejects incompatible exterior LayerEffects (e.g. ColorDodge DropShadow on Normal layer).
+        // 3. Rejects incompatible non-native hybrid exterior LayerEffects (e.g. Gradient OuterGlow with ColorDodge on Normal layer).
         let mut with_incompat_fx = animated_rgb_doc();
         with_incompat_fx.layers[0].effects.enabled = true;
-        with_incompat_fx.layers[0].effects.items.push(Effect::DropShadow(Shadow {
+        with_incompat_fx.layers[0].effects.items.push(Effect::OuterGlow(Glow {
             common: FxCommon { enabled: true, blend: BlendMode::ColorDodge, opacity: 1.0 },
-            color: Color::rgb(0.8, 0.2, 0.2),
-            angle: 135.0,
-            use_global_light: false,
-            distance: 4.0,
+            paint: FxPaint::Gradient(photocraft_doc::Gradient::default()),
+            technique: GlowTechnique::Softer,
             spread: 0.0,
-            size: 2.0,
+            size: 6.0,
             contour: Default::default(),
             anti_alias: false,
+            range: 0.5,
+            jitter: 0.0,
             noise: 0.0,
-            knocks_out: true,
+            source: GlowSource::Edge,
         }));
         assert!(matches!(AnimGpuRenderer::supports(&with_incompat_fx, 4096), Err(Unsupported(_))));
 
@@ -4324,7 +5319,26 @@ mod tests {
 
             let mut group = Layer::group("RefGroup", vec![Layer::raster("Child", PixelFormat::RGBA8)]);
             group.effects.enabled = true;
-            group.effects.items.push(Effect::default_drop_shadow());
+            group.effects.items.push(Effect::BevelEmboss(photocraft_doc::Bevel {
+                enabled: true,
+                style: BevelStyle::InnerBevel,
+                technique: Default::default(),
+                depth: 1.0,
+                up: true,
+                size: 5.0,
+                soften: 0.0,
+                angle: 120.0,
+                altitude: 30.0,
+                use_global_light: false,
+                gloss_contour: Default::default(),
+                gloss_anti_alias: false,
+                highlight: FxCommon::new(BlendMode::Screen, 0.75),
+                highlight_color: Color::WHITE,
+                shadow: FxCommon::new(BlendMode::Multiply, 0.75),
+                shadow_color: Color::BLACK,
+                contour: None,
+                texture: None,
+            }));
             let doc = build(group, use_occluder);
             assert!(matches!(AnimGpuRenderer::supports_with_formats(&doc, 4096, modern), Err(Unsupported(_))));
 
@@ -4343,7 +5357,26 @@ mod tests {
             let mut doc = build(Layer::raster("Ref", PixelFormat::RGBA8), use_occluder);
             if let Some(target) = doc.layers.get_mut(1) {
                 target.effects.enabled = true;
-                target.effects.items.push(Effect::default_drop_shadow());
+                target.effects.items.push(Effect::BevelEmboss(photocraft_doc::Bevel {
+                    enabled: true,
+                    style: BevelStyle::InnerBevel,
+                    technique: Default::default(),
+                    depth: 1.0,
+                    up: true,
+                    size: 5.0,
+                    soften: 0.0,
+                    angle: 120.0,
+                    altitude: 30.0,
+                    use_global_light: false,
+                    gloss_contour: Default::default(),
+                    gloss_anti_alias: false,
+                    highlight: FxCommon::new(BlendMode::Screen, 0.75),
+                    highlight_color: Color::WHITE,
+                    shadow: FxCommon::new(BlendMode::Multiply, 0.75),
+                    shadow_color: Color::BLACK,
+                    contour: None,
+                    texture: None,
+                }));
                 let mut motion = LayerMotion { enabled: true, ..Default::default() };
                 motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 12.0, interp: CameraInterp::Hold, breakdown: false });
                 target.anim_motion = Some(Box::new(motion));
@@ -4615,5 +5648,142 @@ mod tests {
             pins_before.iter().any(|w| w.strong_count() == 0),
             "mutating CoW tile must drop at least one Weak<Tile> pin"
         );
+    }
+
+    #[test]
+    fn anim_gpu_wgsl_style_entry_points_validate_with_empty_capabilities() {
+        let module = wgpu::naga::front::wgsl::parse_str(ANIM_GPU_SHADER)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(ANIM_GPU_SHADER)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+
+        for ep in ["fs_style_jfa_seed", "fs_style_jfa_step", "fs_style_extract_alpha", "fs_style_apply"] {
+            assert!(module.entry_points.iter().any(|entry| entry.name == ep), "missing style entry point {ep}");
+        }
+    }
+
+    #[test]
+    fn native_gpu_layer_styles_accept_common_effects_groups_and_styled_video_layers() {
+        use photocraft_doc::{Bevel, StrokePosition, Timeline, VideoData};
+
+        let mut layer = Layer::raster("Styled", PixelFormat::RGBA8);
+        layer.effects.enabled = true;
+        layer.effects.items = vec![
+            Effect::OuterGlow(Glow {
+                common: FxCommon::new(BlendMode::Screen, 0.8),
+                paint: FxPaint::Color(Color::rgb(1.0, 0.9, 0.4)),
+                technique: GlowTechnique::Softer,
+                spread: 0.2,
+                size: 10.0,
+                contour: Contour::Linear,
+                anti_alias: false,
+                range: 0.5,
+                jitter: 0.0,
+                noise: 0.0,
+                source: GlowSource::Edge,
+            }),
+            Effect::DropShadow(Shadow {
+                common: FxCommon::new(BlendMode::ColorDodge, 0.7),
+                color: Color::rgb(0.8, 0.2, 0.2),
+                angle: 135.0,
+                use_global_light: false,
+                distance: 8.0,
+                spread: 0.1,
+                size: 12.0,
+                contour: Contour::Linear,
+                anti_alias: false,
+                noise: 0.0,
+                knocks_out: true,
+            }),
+            Effect::InnerGlow(Glow {
+                common: FxCommon::new(BlendMode::LinearDodge, 0.6),
+                paint: FxPaint::Color(Color::WHITE),
+                technique: GlowTechnique::Softer,
+                spread: 0.0,
+                size: 8.0,
+                contour: Contour::Linear,
+                anti_alias: false,
+                range: 0.5,
+                jitter: 0.0,
+                noise: 0.0,
+                source: GlowSource::Center,
+            }),
+            Effect::Stroke(StrokeFx {
+                common: FxCommon::new(BlendMode::Multiply, 0.9),
+                size: 12.0,
+                position: StrokePosition::Center,
+                paint: FxPaint::Color(Color::rgb(0.1, 0.1, 0.1)),
+                overprint: false,
+            }),
+            Effect::ColorOverlay {
+                common: FxCommon::new(BlendMode::Overlay, 0.5),
+                color: Color::rgb(0.2, 0.4, 0.9),
+            },
+        ];
+        assert!(layer_effects_native_gpu(&layer));
+        assert!(!layer_unit_normal_isolated(&layer, &[], 0));
+
+        // Styled PassThrough group must isolate and stay native-GPU-compatible.
+        let mut group = Layer::group("StyledGroup", vec![Layer::raster("Child", PixelFormat::RGBA8)]);
+        group.blend = BlendMode::PassThrough;
+        group.effects = layer.effects.clone();
+        assert!(layer_effects_native_gpu(&group));
+        assert!(is_isolated_group(&group, false, &Affine::IDENTITY, 0));
+        assert!(!layer_unit_normal_isolated(&group, &[], 0));
+
+        let mut anim_doc = animated_rgb_doc();
+        anim_doc.layers.push(layer.clone());
+        anim_doc.layers.push(group);
+        assert!(AnimGpuRenderer::supports(&anim_doc, 4096).is_ok());
+
+        // Styled frame-by-frame video layer WITHOUT Anim FX routes onto AnimGpuRenderer.
+        let mut video_doc = Document::new("styled-video", Size::new(128, 128), ColorMode::Rgb, SampleType::U8);
+        video_doc.timeline = Some(Timeline { fps: 24.0, duration: 12, current: 0, work_start: 0, work_end: 12, ..Default::default() });
+        let mut vlayer = layer.clone();
+        vlayer.video = Some(VideoData::new(vec![Surface::new(PixelFormat::RGBA8)], 24.0));
+        video_doc.layers.push(vlayer);
+        assert!(doc_has_styled_video_layer(&video_doc));
+        assert!(AnimGpuRenderer::uses_anim_gpu(&video_doc));
+        assert!(AnimGpuRenderer::supports(&video_doc, 4096).is_ok());
+
+        // Rejects non-native BevelEmboss and Stroke > 64px from layer_effects_native_gpu.
+        let mut bevel_layer = Layer::raster("Bevel", PixelFormat::RGBA8);
+        bevel_layer.effects.enabled = true;
+        bevel_layer.effects.items.push(Effect::BevelEmboss(Bevel {
+            enabled: true,
+            style: BevelStyle::InnerBevel,
+            technique: Default::default(),
+            depth: 1.0,
+            up: true,
+            size: 5.0,
+            soften: 0.0,
+            angle: 120.0,
+            altitude: 30.0,
+            use_global_light: false,
+            gloss_contour: Default::default(),
+            gloss_anti_alias: false,
+            highlight: FxCommon::new(BlendMode::Screen, 0.75),
+            highlight_color: Color::WHITE,
+            shadow: FxCommon::new(BlendMode::Multiply, 0.75),
+            shadow_color: Color::BLACK,
+            contour: None,
+            texture: None,
+        }));
+        assert!(!layer_effects_native_gpu(&bevel_layer));
+
+        let mut wide_stroke = Layer::raster("WideStroke", PixelFormat::RGBA8);
+        wide_stroke.effects.enabled = true;
+        wide_stroke.effects.items.push(Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 65.0,
+            position: StrokePosition::Outside,
+            paint: FxPaint::Color(Color::BLACK),
+            overprint: false,
+        }));
+        assert!(!layer_effects_native_gpu(&wide_stroke));
     }
 }

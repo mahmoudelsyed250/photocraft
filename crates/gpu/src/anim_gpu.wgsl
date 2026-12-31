@@ -30,6 +30,14 @@ const CF_BLIT_MASKED: u32 = 512u;
 
 const M_NORMAL: u32 = 1u;
 
+// Style uniform bitflags (match anim_gpu.rs)
+const SF_HDR: u32 = 1u;
+const SF_SEED_FROM_R: u32 = 1u;
+const SF_CENTER_INVERT: u32 = 2u;
+const SF_PREMERGE: u32 = 4u;
+const SF_BLEND_INTERIOR: u32 = 8u;
+const SF_MUL_SHAPE_ALPHA: u32 = 16u;
+
 struct PuppetUniform {
     target_rect: vec4<f32>,   // origin.x, origin.y, size.x, size.y
     src_info: vec4<f32>,      // src_size.x, src_size.y, has_src, is_mask
@@ -104,6 +112,15 @@ struct ComposeUniform {
     mode_flags: vec4<u32>,       // mode_index, flags, 0, 0
 };
 
+struct StyleUniform {
+    rect_info: vec4<f32>,   // fx_x0, fx_y0, fx_w, fx_h
+    dst_offset: vec4<f32>,  // dst_x0, dst_y0, shift_x, shift_y
+    color_a: vec4<f32>,     // r, g, b, opacity
+    params_a: vec4<f32>,    // fill_opacity, range_inv, noise_amount, see_through
+    params_b: vec4<f32>,    // width_px, step_px, extra_0, extra_1
+    flags: vec4<u32>,       // mode_index, style_op, bitflags, jfa_invert
+};
+
 @group(0) @binding(0) var tex_a: texture_2d<f32>;
 @group(0) @binding(1) var tex_b: texture_2d<f32>;
 @group(0) @binding(2) var tex_c: texture_2d<f32>;
@@ -116,6 +133,7 @@ struct ComposeUniform {
 @group(0) @binding(9) var<uniform> u_rays: RaysUniform;
 @group(0) @binding(10) var<uniform> u_compose: ComposeUniform;
 @group(0) @binding(11) var<uniform> u_mask_combine: MaskCombineUniform;
+@group(0) @binding(12) var<uniform> u_style: StyleUniform;
 
 // ---- Common Helpers ------------------------------------------------------------------------
 
@@ -1051,4 +1069,272 @@ fn fs_compose(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     return composite_fill(mode, b, s, u_compose.params.x, u_compose.params.y, hdr);
+}
+
+// ---- Pass 5: Native GPU Layer Styles (JFA + DropShadow/OuterGlow/InnerGlow/Stroke/ColorOverlay) ----
+
+fn style_hash_noise(x: i32, y: i32) -> f32 {
+    var h = (bitcast<u32>(x) * 0x8da6b343u) ^ (bitcast<u32>(y) * 0xd8163841u) ^ 0x9e3779b9u;
+    h = h ^ (h >> 15u);
+    h = h * 0x2c1b3c6du;
+    h = h ^ (h >> 12u);
+    return f32(h & 0xffffu) / 65536.0;
+}
+
+fn apply_style_noise(v: f32, amount: f32, doc_p: vec2<i32>) -> f32 {
+    if (amount <= 0.0 || v <= 0.0) {
+        return v;
+    }
+    let n = style_hash_noise(doc_p.x, doc_p.y);
+    return clamp(v * (1.0 + (n - 0.5) * 2.0 * amount), 0.0, 1.0);
+}
+
+fn sample_a_bilinear_oob(t: texture_2d<f32>, sz: vec2<i32>, coord: vec2<f32>, def_val: f32) -> f32 {
+    if (sz.x <= 0 || sz.y <= 0) {
+        return def_val;
+    }
+    let f = floor(coord);
+    let ix = i32(f.x);
+    let iy = i32(f.y);
+    let fx = coord.x - f.x;
+    let fy = coord.y - f.y;
+    let v00 = select(def_val, textureLoad(t, vec2<i32>(ix, iy), 0).a, inside_i32(vec2<i32>(ix, iy), sz));
+    let v10 = select(def_val, textureLoad(t, vec2<i32>(ix + 1, iy), 0).a, inside_i32(vec2<i32>(ix + 1, iy), sz));
+    let v01 = select(def_val, textureLoad(t, vec2<i32>(ix, iy + 1), 0).a, inside_i32(vec2<i32>(ix, iy + 1), sz));
+    let v11 = select(def_val, textureLoad(t, vec2<i32>(ix + 1, iy + 1), 0).a, inside_i32(vec2<i32>(ix + 1, iy + 1), sz));
+    let top = mix(v00, v10, fx);
+    let bot = mix(v01, v11, fx);
+    return clamp(mix(top, bot, fy), 0.0, 1.0);
+}
+
+fn jfa_distance(t: texture_2d<f32>, gp: vec2<i32>) -> f32 {
+    let c = textureLoad(t, gp, 0);
+    if (c.b <= 0.5) {
+        return 1000.0;
+    }
+    let dx = round(c.r * 255.0) - 128.0;
+    let dy = round(c.g * 255.0) - 128.0;
+    return length(vec2<f32>(dx, dy)) + c.a;
+}
+
+@fragment
+fn fs_style_jfa_seed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let gp = vec2<i32>(floor(pos.xy));
+    let px = textureLoad(tex_a, gp, 0);
+    let a = clamp(select(px.a, px.r, (u_style.flags.z & SF_SEED_FROM_R) != 0u), 0.0, 1.0);
+    let zero_enc = 128.0 / 255.0;
+    var out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (u_style.flags.w == 0u) {
+        if (a > 0.5 / 255.0) {
+            out = vec4<f32>(zero_enc, zero_enc, 1.0, clamp(1.0 - a, 0.0, 1.0));
+        }
+    } else if (a <= 0.5 / 255.0) {
+        out = vec4<f32>(zero_enc, zero_enc, 1.0, clamp(a, 0.0, 1.0));
+    }
+    return out;
+}
+
+@fragment
+fn fs_style_jfa_step(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let gp = vec2<i32>(floor(pos.xy));
+    let sz = vec2<i32>(i32(u_style.rect_info.z), i32(u_style.rect_info.w));
+    let step = max(i32(u_style.params_b.y), 1);
+    var best_dist = 1e9;
+    var best_dx = 0.0;
+    var best_dy = 0.0;
+    var best_sub = 1.0;
+    var found = false;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let off = vec2<i32>(ox * step, oy * step);
+            let np = gp + off;
+            if (inside_i32(np, sz)) {
+                let c = textureLoad(tex_a, np, 0);
+                if (c.b > 0.5) {
+                    let cdx = round(c.r * 255.0) - 128.0 + f32(off.x);
+                    let cdy = round(c.g * 255.0) - 128.0 + f32(off.y);
+                    if (abs(cdx) <= 127.0 && abs(cdy) <= 127.0) {
+                        let dist = length(vec2<f32>(cdx, cdy)) + c.a;
+                        if (dist < best_dist) {
+                            best_dist = dist;
+                            best_dx = cdx;
+                            best_dy = cdy;
+                            best_sub = c.a;
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (found) {
+        return vec4<f32>((best_dx + 128.0) / 255.0, (best_dy + 128.0) / 255.0, 1.0, best_sub);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_style_extract_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let gp = vec2<i32>(floor(pos.xy));
+    let sz = vec2<i32>(i32(u_style.rect_info.z), i32(u_style.rect_info.w));
+    var v = 0.0;
+    switch u_style.flags.y {
+        case 0u: {
+            // Shifted alpha from RGBA source (DropShadow / unshifted extract), OOB = 0.0.
+            let coord = vec2<f32>(f32(gp.x) - u_style.dst_offset.z, f32(gp.y) - u_style.dst_offset.w);
+            v = sample_a_bilinear_oob(tex_a, sz, coord, 0.0);
+        }
+        case 1u: {
+            // Inverted alpha (InnerGlow), OOB = 1.0.
+            let a = select(0.0, clamp(textureLoad(tex_a, gp, 0).a, 0.0, 1.0), inside_i32(gp, sz));
+            v = 1.0 - a;
+        }
+        case 2u: {
+            // Smooth JFA dilation (matches effects/blur.rs::dilate).
+            let px = textureLoad(tex_a, gp, 0);
+            let a = clamp(select(px.a, px.r, (u_style.flags.z & SF_SEED_FROM_R) != 0u), 0.0, 1.0);
+            let r = max(u_style.params_b.x, 0.0);
+            if (a > 0.5 / 255.0) {
+                v = min(a + r, 1.0);
+            } else {
+                let d = jfa_distance(tex_b, gp);
+                v = max(a, clamp(r + 0.5 - d, 0.0, 1.0));
+            }
+        }
+        default: {
+            v = clamp(textureLoad(tex_a, gp, 0).a, 0.0, 1.0);
+        }
+    }
+    return vec4<f32>(clamp(v, 0.0, 1.0), 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_style_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let gp = vec2<i32>(floor(pos.xy));
+    let doc_p = gp + vec2<i32>(i32(u_style.rect_info.x), i32(u_style.rect_info.y));
+    let mode = u_style.flags.x;
+    let op = u_style.flags.y;
+    let bf = u_style.flags.z;
+    let hdr = (bf & SF_HDR) != 0u;
+    var out = textureLoad(tex_a, gp, 0);
+    switch op {
+        case 0u: {
+            // DropShadow / OuterGlow onto work (tex_a = work, tex_b = layer_tex, tex_c = map).
+            let shape_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+            var m = clamp(textureLoad(tex_c, gp, 0).r * u_style.params_a.y, 0.0, 1.0);
+            m = apply_style_noise(m, u_style.params_a.z, doc_p);
+            m = m * (1.0 - shape_a * clamp(u_style.params_a.w, 0.0, 1.0));
+            out = composite_fill(mode, out, vec4<f32>(u_style.color_a.rgb, m), u_style.color_a.a, 1.0, hdr);
+        }
+        case 1u: {
+            // ColorOverlay onto lay (tex_a = lay, tex_b = layer_tex).
+            let shape_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+            if (shape_a > 0.5 / 255.0) {
+                out = composite_fill(mode, out, vec4<f32>(u_style.color_a.rgb, 1.0), u_style.color_a.a, 1.0, hdr);
+            }
+        }
+        case 2u: {
+            // InnerGlow onto lay (tex_a = lay, tex_b = layer_tex, tex_c = blurred inverted map).
+            let shape_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+            if (shape_a > 0.5 / 255.0) {
+                var v = clamp(textureLoad(tex_c, gp, 0).r * u_style.params_a.y, 0.0, 1.0);
+                if ((bf & SF_CENTER_INVERT) != 0u) {
+                    v = 1.0 - v;
+                }
+                v = apply_style_noise(v, u_style.params_a.z, doc_p);
+                out = composite_fill(mode, out, vec4<f32>(u_style.color_a.rgb, v), u_style.color_a.a, 1.0, hdr);
+            }
+        }
+        case 3u: {
+            // Stroke inside onto lay (tex_a = lay, tex_b = layer_tex, tex_c = inside JFA).
+            let shape_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+            let d = jfa_distance(tex_c, gp);
+            let cov = select(0.0, clamp(u_style.params_b.x + 0.5 - d, 0.0, 1.0), shape_a > 0.5 / 255.0);
+            if (cov > 0.0) {
+                if (mode == M_NORMAL) {
+                    let sa = clamp(cov * u_style.color_a.a, 0.0, 1.0);
+                    if (sa > 0.0) {
+                        let kept = out.a * (1.0 - cov);
+                        let alpha = kept + sa;
+                        if (alpha > 0.0) {
+                            out = vec4<f32>((out.rgb * kept + u_style.color_a.rgb * sa) / alpha, min(alpha, 1.0));
+                        }
+                    }
+                } else {
+                    out = composite_fill(mode, out, vec4<f32>(u_style.color_a.rgb, cov), u_style.color_a.a, 1.0, hdr);
+                }
+            }
+        }
+        case 4u: {
+            // Stroke outside onto work (tex_a = work, tex_b = lay after shape_a, tex_c = outside JFA).
+            let lay_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+            let jfa = textureLoad(tex_c, gp, 0);
+            let jdx = round(jfa.r * 255.0) - 128.0;
+            let jdy = round(jfa.g * 255.0) - 128.0;
+            let is_seed = jfa.b > 0.5 && jdx == 0.0 && jdy == 0.0;
+            let d = select(jfa_distance(tex_c, gp), 0.0, is_seed);
+            let band = clamp(u_style.params_b.x + 0.5 - d, 0.0, 1.0);
+            var k = band;
+            if (is_seed) {
+                let outside = clamp(jfa.a, 0.0, 1.0);
+                if (outside <= 1e-6) {
+                    k = 0.0;
+                } else {
+                    let rest = 1.0 - lay_a;
+                    let oshare = select(min(outside / rest, 1.0), 1.0, rest <= 1e-6);
+                    k = band * oshare;
+                }
+            }
+            if (k > 0.0) {
+                out = composite_fill(mode, out, vec4<f32>(u_style.color_a.rgb, k), u_style.color_a.a, 1.0, hdr);
+            }
+        }
+        case 5u: {
+            // Layer interior prep / fill+shape scaling / final lay -> work composite.
+            let sub_op = u_style.flags.w;
+            if (sub_op == 0u) {
+                let content = textureLoad(tex_b, gp, 0);
+                let shape_a = clamp(content.a, 0.0, 1.0);
+                let content_fill = select(clamp(u_style.params_a.x, 0.0, 1.0), 1.0, (bf & SF_BLEND_INTERIOR) != 0u);
+                var lay = vec4<f32>(content.rgb, select(0.0, content_fill, shape_a > 0.5 / 255.0));
+                if ((bf & SF_PREMERGE) != 0u) {
+                    lay = composite_fill(mode, out, lay, 1.0, 1.0, hdr);
+                }
+                out = lay;
+            } else if (sub_op == 1u) {
+                var lay = out;
+                if ((bf & SF_BLEND_INTERIOR) != 0u) {
+                    lay.a = lay.a * max(u_style.params_a.x, 0.0);
+                }
+                if ((bf & SF_MUL_SHAPE_ALPHA) != 0u) {
+                    lay.a = lay.a * clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+                }
+                out = lay;
+            } else {
+                var lay = textureLoad(tex_b, gp, 0);
+                if ((bf & SF_BLEND_INTERIOR) != 0u) {
+                    lay.a = lay.a * max(u_style.params_a.x, 0.0);
+                }
+                if ((bf & SF_MUL_SHAPE_ALPHA) != 0u) {
+                    lay.a = lay.a * clamp(textureLoad(tex_c, gp, 0).a, 0.0, 1.0);
+                }
+                if (lay.a > 0.0) {
+                    out = composite_fill(mode, out, lay, 1.0, 1.0, hdr);
+                }
+            }
+        }
+        case 6u: {
+            // Write-back mix_premul(before, work, eff_opacity) over fx_rect.
+            let b = textureLoad(tex_b, gp, 0);
+            let k = clamp(u_style.color_a.a, 0.0, 1.0);
+            let alpha = out.a + (b.a - out.a) * k;
+            if (alpha <= 0.0) {
+                out = vec4<f32>(0.0);
+            } else {
+                out = vec4<f32>((out.rgb * out.a + (b.rgb * b.a - out.rgb * out.a) * k) / alpha, alpha);
+            }
+        }
+        default: {}
+    }
+    return out;
 }

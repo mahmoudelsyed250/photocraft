@@ -231,7 +231,7 @@ pub(crate) fn effect_region(layer: &Layer, rect: Rect, cx: &Ctx) -> (Rect, bool)
 pub(crate) fn effect_region_with_motion(layer: &Layer, rect: Rect, world_affine: Affine, cx: &Ctx) -> (Rect, bool) {
     let m = effects::margin(layer);
     let has_spatial = !affine_is_identity(&world_affine);
-    let region = if has_spatial || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
+    let region = if has_spatial || layer.has_active_anim_motion() || layer.has_active_anim_puppet() || layer.has_active_anim_fx() {
         let base = tight_untransformed_effect_source_bounds(layer, cx);
         let moved = if has_spatial { transform_rect_bounds(base, &world_affine) } else { base };
         if moved.is_empty() { Rect::EMPTY } else { moved.inflate(m).intersect(&cx.canvas.inflate(m)) }
@@ -537,4 +537,61 @@ fn cached_effect_maps(layer: &Layer, region: Rect, world_affine: Affine, key: u6
     // Evict the oldest entries over budget (never the one just used).
     evict_fx_cache_over_budget(key);
     maps
+}
+
+#[cfg(test)]
+mod tests {
+    use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::{AnimFxWave, Document, Effect, FxCommon, Layer, LayerAnimFx, Shadow, Size, Timeline};
+    use photocraft_geom::{Affine, Rect};
+    use photocraft_raster::Surface;
+
+    use super::*;
+    use crate::pattern::{PREPARED_PATTERN_BYTES, PreparedPatterns};
+
+    #[test]
+    fn anim_fx_with_layer_style_keeps_tight_effect_region_and_matches_single_tile() {
+        let mut doc = Document::new("anim-fx-style-tight", Size::new(512, 512), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline { fps: 24.0, duration: 24, current: 5, work_start: 0, work_end: 24, ..Default::default() });
+        let mut surf = Surface::new(PixelFormat::RGBA8);
+        surf.fill_rect(Rect::new(200, 200, 240, 240), &[0.2, 0.7, 0.9, 1.0]);
+        let mut layer = Layer::new("WaveStyled", LayerContent::Raster(surf));
+        layer.anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            wave: AnimFxWave { enabled: true, amplitude_px: 8.0, wavelength_px: 40.0, ..Default::default() },
+            ..Default::default()
+        }));
+        layer.effects.enabled = true;
+        layer.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon { enabled: true, blend: BlendMode::Multiply, opacity: 0.75 },
+            color: Color::BLACK,
+            angle: 135.0,
+            use_global_light: false,
+            distance: 6.0,
+            spread: 0.0,
+            size: 6.0,
+            contour: Default::default(),
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        doc.layers.push(layer);
+
+        let patterns = PreparedPatterns::new(&doc.patterns, PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
+        let cx = Ctx::for_doc_at_frame(&doc, &patterns, 5);
+        let (region, _) = effect_region_with_motion(&doc.layers[0], doc.bounds(), Affine::IDENTITY, &cx);
+        assert!(!region.is_empty(), "effect region must cover the painted wave layer");
+        assert!(
+            region.width() < doc.size.width && region.height() < doc.size.height,
+            "Anim FX + Layer Style effect region {region:?} must stay strictly smaller than full 512x512 canvas"
+        );
+
+        let multi = crate::render_tiled_at_frame(&doc, doc.bounds(), 128, 5);
+        let single = crate::render_tiled_at_frame(&doc, doc.bounds(), 512, 5);
+        assert_eq!(multi.rect, single.rect);
+        assert_eq!(multi.px.len(), single.px.len());
+        for (a, b) in multi.px.iter().zip(&single.px) {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-5), "multi-tile {a:?} != single-tile {b:?}");
+        }
+    }
 }

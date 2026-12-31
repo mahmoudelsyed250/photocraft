@@ -9,6 +9,9 @@ use super::{CanvasCache, CpuTextures, DRect, DetailTexture, Document, InView, La
 /// view added at the screen's resolution when zoomed in (`detail_plan`).
 pub const MAX_TEXTURE: u32 = 4096;
 
+/// Preview-key bit folded in while dragging a Layer Style control so release snaps back cleanly.
+const STYLE_DRAFT_KEY_BIT: u64 = 1u64 << 46;
+
 /// The largest texture side to upload on this device: [`MAX_TEXTURE`], or less where the GPU
 /// allows less (2048 on some older or low-end GPUs and WebGL contexts). Past the device's limit
 /// egui asserts and the backend fails to create the texture.
@@ -147,9 +150,16 @@ pub(crate) fn ensure_texture_in_view(
     }
     // Detail textures and partial redraws work in the document's own pixels.
     let reduced = reduced || bounds != committed;
-    let interactive_drag = !reduced && interactive_timeline_drag_active(app, id.0);
+    let style_preview_active = !reduced && layer_style_preview_active(app, preview_key);
+    let style_drag = style_preview_active && interactive_layer_style_drag_active(app, ctx, id.0);
+    if style_drag {
+        preview_key |= STYLE_DRAFT_KEY_BIT;
+    }
+    let timeline_drag = !reduced && interactive_timeline_drag_active(app, id.0);
+    let interactive_drag = timeline_drag || style_drag;
     let side = texture_side(ctx);
-    let interactive_cpu_proxy = cpu_interactive_proxy_target(&committed_doc, side, interactive_drag);
+    let interactive_cpu_proxy = cpu_interactive_proxy_target(&committed_doc, side, timeline_drag)
+        .or_else(|| cpu_layer_style_proxy_target(&doc, side, style_drag));
     let view = view.filter(|_| !reduced && interactive_cpu_proxy.is_none());
     // A flipped view draws a GPU machine's canvas through here: an adjustment dialog's preview of
     // a large document (taken by the GPU path) would cost a full-size CPU composite per change.
@@ -190,8 +200,12 @@ pub(crate) fn ensure_texture_in_view(
         })
     };
     let interactive_proxy = if needs_upload && let Some((k, _, _)) = interactive_cpu_proxy {
-        let (base_proxy, _) = get_or_build_interactive_proxy(&committed_doc, revision, cur_frame, k);
-        Some((k, patch_interactive_proxy_doc(app, &base_proxy, id.0, cur_frame, k)))
+        if style_drag && !timeline_drag {
+            Some((k, photocraft_compose::proxy::layer_style_proxy_document(&doc, k)))
+        } else {
+            let (base_proxy, _) = get_or_build_interactive_proxy(&committed_doc, revision, cur_frame, k);
+            Some((k, patch_interactive_proxy_doc(app, &base_proxy, id.0, cur_frame, k)))
+        }
     } else {
         None
     };
@@ -303,6 +317,52 @@ fn expected_cpu_texture_size(doc: &Document, w: u32, h: u32, preview_key: u64, d
     } else {
         (w, h)
     }
+}
+
+/// Returns the fields map of an open Layer Style dialog targeting `doc_id` with Preview enabled.
+fn open_layer_style_dialog(app: &PhotocraftApp, doc_id: u64) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    app.ui
+        .dialogs
+        .iter()
+        .find(|d| {
+            d.kind == crate::state::DialogKind::LayerStyle
+                && d.fields.get("__document").and_then(serde_json::Value::as_u64) == Some(doc_id)
+                && d.fields.get("preview").and_then(serde_json::Value::as_bool).unwrap_or(true)
+        })
+        .map(|d| &d.fields)
+}
+
+/// Returns `true` when an open Layer Style dialog targets `doc_id` with Preview enabled and the
+/// pointer is currently pressed (dragging a style slider or on-canvas shadow/gradient).
+pub(super) fn interactive_layer_style_drag_active(app: &PhotocraftApp, ctx: &egui::Context, doc_id: u64) -> bool {
+    open_layer_style_dialog(app, doc_id).is_some() && ctx.input(|i| i.pointer.any_down())
+}
+
+fn interactive_layer_style_drag_from_dialog(app: &PhotocraftApp, doc_id: u64) -> bool {
+    open_layer_style_dialog(app, doc_id)
+        .is_some_and(|f| f.get("__stylePointerDown").and_then(serde_json::Value::as_bool).unwrap_or(false))
+}
+
+fn layer_style_preview_active(app: &PhotocraftApp, raw_key: u64) -> bool {
+    app.style_preview.as_ref().is_some_and(|(k, r)| *k == raw_key && r.is_ok())
+}
+
+fn layer_style_proxy_factor(doc: &Document) -> Option<u32> {
+    let max_side = doc.size.width.max(doc.size.height);
+    if max_side < 768 {
+        return None;
+    }
+    Some(if max_side >= 2560 { 4 } else { 2 })
+}
+
+fn cpu_layer_style_proxy_target(doc: &Document, max_side: u32, style_drag: bool) -> Option<(u32, u32, u32)> {
+    if !style_drag {
+        return None;
+    }
+    let k = layer_style_proxy_factor(doc)?;
+    let pw = doc.size.width.div_ceil(k).max(1);
+    let ph = doc.size.height.div_ceil(k).max(1);
+    (pw <= max_side && ph <= max_side).then_some((k, pw, ph))
 }
 
 /// Returns `true` when an interactive Anim FX, Layer Motion, or Puppet Warp slider/gizmo drag is
@@ -950,7 +1010,74 @@ fn try_gpu_interactive_timeline_proxy(app: &mut PhotocraftApp, idx: usize) -> Op
     let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
     gpu.upload_full(proxy_key, proxy_size, &premul);
     clear_direct_reduced_proxy_memo();
+    clear_layer_style_proxy_memo();
     set_interactive_proxy_uploaded(committed_doc.id.0, revision, cur_frame, k, upload_tag);
+    Some((k, proxy_key, proxy_size))
+}
+
+type LayerStyleProxyMemoEntry = (u64, u64, u64, u32);
+
+fn layer_style_proxy_upload_memo() -> &'static std::sync::Mutex<Option<LayerStyleProxyMemoEntry>> {
+    static LAYER_STYLE_PROXY_UPLOAD_MEMO: std::sync::OnceLock<std::sync::Mutex<Option<LayerStyleProxyMemoEntry>>> =
+        std::sync::OnceLock::new();
+    LAYER_STYLE_PROXY_UPLOAD_MEMO.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn clear_layer_style_proxy_memo() {
+    let mut guard = layer_style_proxy_upload_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = None;
+}
+
+fn try_gpu_interactive_layer_style_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
+    let gpu = app.gpu.clone()?;
+    let doc_id = app.session.documents().get(idx)?.doc.id.0;
+    if !interactive_layer_style_drag_from_dialog(app, doc_id) {
+        return None;
+    }
+    let (doc, raw_key) = display_doc(app, idx);
+    if !layer_style_preview_active(app, raw_key) || gpu_compositor_active_for(&gpu, &doc) {
+        return None;
+    }
+    let k = layer_style_proxy_factor(&doc)?;
+    let pw = doc.size.width.div_ceil(k).max(1);
+    let ph = doc.size.height.div_ceil(k).max(1);
+    let proxy_size = [pw, ph];
+    if gpu.format_for(doc.depth, proxy_size) != eframe::wgpu::TextureFormat::Rgba8Unorm
+        || u64::from(pw).saturating_mul(u64::from(ph)) > 9_000_000
+    {
+        return None;
+    }
+    let (display, _) = canvas_display(app, &doc, None);
+    let display_key = texture_key(display.as_deref(), &doc);
+    let proxy_key = playback_proxy_gpu_key(doc.id.0);
+    let memo_tag = (doc.id.0, raw_key, display_key, k);
+    {
+        let guard = layer_style_proxy_upload_memo()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == Some(memo_tag) && gpu.has(proxy_key, proxy_size) {
+            return Some((k, proxy_key, proxy_size));
+        }
+    }
+    crate::background_redraw::cancel(app, doc.id);
+    let cur_frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let proxy_doc = photocraft_compose::proxy::layer_style_proxy_document(&doc, k);
+    let full = {
+        let _draft = photocraft_compose::InteractiveDraftGuard::enter();
+        photocraft_compose::render_at_frame(&proxy_doc, proxy_doc.bounds(), cur_frame)
+    };
+    let encoded = texture_buffer(display.as_deref(), &full);
+    let premul = crate::gpu_canvas::premultiply_rgba8(&encoded.px);
+    gpu.upload_full(proxy_key, proxy_size, &premul);
+    clear_direct_reduced_proxy_memo();
+    {
+        let mut guard = layer_style_proxy_upload_memo()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(memo_tag);
+    }
     Some((k, proxy_key, proxy_size))
 }
 
@@ -985,8 +1112,7 @@ fn clear_direct_reduced_proxy_memo() {
 
 /// Whether the active GPU compositor can render `doc` directly without falling back to CPU.
 fn gpu_compositor_active_for(gpu: &crate::gpu_canvas::GpuCanvas, doc: &Document) -> bool {
-    let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
-    if is_anim {
+    if gpu.uses_anim_gpu(doc) {
         gpu.is_anim_gpu_ready() && gpu.supports_anim_gpu(doc)
     } else {
         gpu.is_compositor_ready_for(doc)
@@ -1086,11 +1212,10 @@ fn try_gpu_anim_playback_proxy(
     div: u8,
     cache_enabled: bool,
 ) -> Option<(u32, u64, [u32; 2])> {
-    let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
     if div <= 1
         || !is_plain_doc_key(raw_key)
         || doc.has_video_layers()
-        || !is_anim
+        || !gpu.uses_anim_gpu(doc)
         || !gpu.is_anim_gpu_ready()
         || !gpu.supports_anim_gpu(doc)
         || !photocraft_compose::proxy::interactive_proxy_eligible(doc)
@@ -1147,6 +1272,9 @@ fn try_gpu_anim_playback_proxy(
 /// primary full-resolution GPU canvas texture untouched for instant snap-back on release or pause.
 pub(super) fn ensure_gpu_playback_proxy(app: &mut PhotocraftApp, idx: usize) -> Option<(u32, u64, [u32; 2])> {
     if let Some(proxy) = try_gpu_interactive_timeline_proxy(app, idx) {
+        return Some(proxy);
+    }
+    if let Some(proxy) = try_gpu_interactive_layer_style_proxy(app, idx) {
         return Some(proxy);
     }
     if !app.ui.timeline.playing {
@@ -1436,10 +1564,13 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     {
         damage = Some(crate::adjust_preview::live_switch_damage(app, raw_key, r, visible));
     }
-    let preview_key = raw_key ^ display_key;
-    // The Navigator may draw this texture while it holds the plain document or a drag preview
-    // that updates the full texture (not an adjustment preview composited only where the view is).
-    if is_plain_doc_key(raw_key) || navigator_waits_for_drag(app, idx) {
+    let style_preview_active = layer_style_preview_active(app, raw_key);
+    let style_drag = style_preview_active && interactive_layer_style_drag_active(app, ctx, id.0);
+    let preview_key = raw_key ^ display_key ^ if style_drag { STYLE_DRAFT_KEY_BIT } else { 0 };
+    // The Navigator may draw this texture while it holds the plain document, a Layer Style live
+    // preview, or a drag preview that updates the full texture (not an adjustment preview
+    // composited only where the view is).
+    if is_plain_doc_key(raw_key) || navigator_waits_for_drag(app, idx) || style_preview_active {
         app.navigator_plain.insert(id);
     } else {
         app.navigator_plain.remove(&id);
@@ -1505,7 +1636,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
         return false;
     }
     let partial = present && damage.is_some();
-    let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
+    let is_anim = gpu.uses_anim_gpu(&doc);
     if is_anim && !gpu.is_anim_gpu_ready() {
         maybe_start_anim_gpu(&gpu, ctx, &doc);
     }
@@ -1540,7 +1671,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     gpu_budget(app, &gpu, idx, partial, visible);
     app.perf.stage.damage_ms += crate::gpu_canvas::now_ms() - budget_start;
     let defer = crate::background_redraw::enabled(app);
-    let _draft_guard = interactive_timeline_drag_active(app, id.0).then(photocraft_compose::InteractiveDraftGuard::enter);
+    let _draft_guard = (interactive_timeline_drag_active(app, id.0) || style_drag).then(photocraft_compose::InteractiveDraftGuard::enter);
     let r = gpu.refresh_with(id.0, &doc, if partial { damage } else { None }, display.as_deref(), defer);
     drop(_draft_guard);
     app.perf.gpu_layer_fit = gpu.layer_fit();
@@ -2137,5 +2268,51 @@ mod playback_proxy_tests {
 
         super::clear_direct_reduced_proxy_memo();
         assert!(!super::direct_reduced_proxy_is_uploaded(proxy_key, pb_key_a));
+    }
+
+    #[test]
+    fn layer_style_drag_sets_draft_key_bit_and_clears_on_release() {
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 32, "height": 32 })).expect("new doc");
+        let doc_id = app.session.active().expect("active doc").doc.id.0;
+
+        let ctx = egui::Context::default();
+        let press = |pressed: bool| {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(12.0, 12.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run_ui(raw, |_| {});
+        };
+
+        // No dialog open: false even when pointer is down.
+        press(true);
+        assert!(ctx.input(|i| i.pointer.any_down()));
+        assert!(!super::interactive_layer_style_drag_active(&app, &ctx, doc_id));
+
+        // Open Layer Style dialog with preview enabled (default true): true while pointer down.
+        let _ = crate::layer_style::open(&mut app, None).expect("open layer style");
+        assert!(super::interactive_layer_style_drag_active(&app, &ctx, doc_id));
+        assert!(!super::interactive_layer_style_drag_active(&app, &ctx, doc_id.wrapping_add(1)));
+
+        let base_key = 0x1234u64;
+        let drag_key = base_key ^ if super::interactive_layer_style_drag_active(&app, &ctx, doc_id) { super::STYLE_DRAFT_KEY_BIT } else { 0 };
+        assert_ne!(drag_key & super::STYLE_DRAFT_KEY_BIT, 0);
+
+        // Preview disabled: false even while pointer stays down.
+        app.ui.dialogs[0].fields.insert("preview".into(), serde_json::json!(false));
+        assert!(!super::interactive_layer_style_drag_active(&app, &ctx, doc_id));
+
+        // Re-enable preview, then release pointer: flips back to false and clears draft bit.
+        app.ui.dialogs[0].fields.insert("preview".into(), serde_json::json!(true));
+        assert!(super::interactive_layer_style_drag_active(&app, &ctx, doc_id));
+        press(false);
+        assert!(!ctx.input(|i| i.pointer.any_down()));
+        assert!(!super::interactive_layer_style_drag_active(&app, &ctx, doc_id));
+        let release_key = base_key ^ if super::interactive_layer_style_drag_active(&app, &ctx, doc_id) { super::STYLE_DRAFT_KEY_BIT } else { 0 };
+        assert_eq!(release_key & super::STYLE_DRAFT_KEY_BIT, 0);
     }
 }

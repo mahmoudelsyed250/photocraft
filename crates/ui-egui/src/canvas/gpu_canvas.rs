@@ -2242,6 +2242,11 @@ impl GpuCanvas {
         self.refresh_with(key, doc, damage, display, false)
     }
 
+    /// Returns `true` when `doc` should route through [`photocraft_gpu::AnimGpuRenderer`].
+    pub fn uses_anim_gpu(&self, doc: &photocraft_doc::Document) -> bool {
+        photocraft_gpu::AnimGpuRenderer::uses_anim_gpu(doc)
+    }
+
     /// [`GpuCanvas::refresh`], except that with `defer`, a refresh of at least [`DEFER_PX`] the
     /// CPU compositor would draw is left to the caller (`background_redraw`): the texture is made
     /// ready (keeping what it shows when it already fits) and the kind is [`REFRESH_DEFERRED`].
@@ -2279,7 +2284,7 @@ impl GpuCanvas {
         }
         let region = damage.unwrap_or(bounds);
         let encode_srgb = display.is_some_and(|d| d.encode_srgb);
-        let is_anim = doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet();
+        let is_anim = photocraft_gpu::AnimGpuRenderer::uses_anim_gpu(doc);
         let gpu = if key != doc.id.0 {
             Err(photocraft_gpu::Unsupported("preview texture".into()))
         } else if is_anim {

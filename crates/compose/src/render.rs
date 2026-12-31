@@ -81,16 +81,17 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
             buf
         });
     }
-    // Animated Puppet Warp is evaluated once per active layer before Layer Effects and Anim FX.
+    // Animated Puppet Warp is evaluated once per active layer before Anim FX and Layer Effects.
     prepare_puppet(&doc.layers, rect, cx, |f| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
+    });
+    // Cross-tile procedural Anim FX are evaluated once per active layer before Layer Effects
+    // so `effect_shape_with_motion` reads already-populated `cx.anim_fx_buffers`.
+    prepare_anim_fx(&doc.layers, rect, cx, |f| {
         photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
     });
     // Effect maps are built once, here, before any tile needs them (#276).
     prepare_effects(&doc.layers, rect, cx, |f| {
-        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
-    });
-    // Cross-tile procedural Anim FX are evaluated once per active layer before parallel tiling.
-    prepare_anim_fx(&doc.layers, rect, cx, |f| {
         photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
     });
     let run = |t: Rect| {

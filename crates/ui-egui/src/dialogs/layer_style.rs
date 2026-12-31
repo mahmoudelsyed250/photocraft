@@ -679,9 +679,18 @@ pub fn open(app: &mut PhotocraftApp, select: Option<&str>) -> Option<u64> {
     let mut f = initial_fields_with(&layer, select, light, user);
     // Channels and Blend If list the document's own colour channels.
     set_blending_fields(&mut f, &layer, mode);
+    if select.is_none() || matches!(select, Some(STYLES_PAGE | BLENDING)) {
+        f.insert("__baselineHash".into(), json!(preview_hash(&f)));
+    }
     f.insert("__document".into(), json!(st.doc.id));
     f.insert("patternList".into(), pattern_list(app));
     Some(app.ui.open_dialog(crate::state::DialogKind::LayerStyle, f))
+}
+
+/// Returns `true` when the dialog fields still match the exact style snapshot captured at `open`,
+/// allowing the canvas to keep the committed document key without cloning or redrawing on open.
+pub fn is_unchanged_from_open(f: &Map<String, Value>) -> bool {
+    f.get("__baselineHash").and_then(Value::as_u64) == Some(preview_hash(f))
 }
 
 /// Double-click on an effect row of the Layers panel: open Layer Style for that row's layer. A
@@ -827,14 +836,113 @@ pub fn preview_hash(f: &Map<String, Value>) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
-/// `doc` with the dialog's style applied, run on a scratch session (no history) for the live preview.
+fn value_mentions_pattern(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.iter().any(|(k, val)| {
+            k == "Pattern"
+                || k == "PatternOverlay"
+                || (k == "texture" && !val.is_null() && val.as_str().is_none_or(|s| !s.is_empty()))
+                || value_mentions_pattern(val)
+        }),
+        Value::Array(arr) => arr.iter().any(value_mentions_pattern),
+        _ => false,
+    }
+}
+
+fn effects_need_patterns(f: &Map<String, Value>) -> bool {
+    effects_of(f).iter().any(|e| {
+        let kind = e.get("kind").and_then(Value::as_str);
+        if kind == Some("patternOverlay") {
+            return true;
+        }
+        if kind == Some("bevelEmboss")
+            && let Some(params) = e.get("params").and_then(Value::as_object)
+            && params.get("texture").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        {
+            return true;
+        }
+        e.get("fx").is_some_and(value_mentions_pattern)
+    })
+}
+
+fn stub_layer_for_style_preview(layer: &Layer, doc_fmt: photocraft_color::PixelFormat) -> Layer {
+    let content = if layer.is_group() {
+        photocraft_doc::LayerContent::Group(photocraft_doc::Group { children: Vec::new(), expanded: false, artboard: None, frame_stroke: None })
+    } else {
+        let fmt = layer.surface().map_or(doc_fmt, photocraft_raster::Surface::format);
+        photocraft_doc::LayerContent::Raster(photocraft_raster::Surface::new(fmt))
+    };
+    let mut stub = Layer::new(&layer.name, content);
+    stub.id = layer.id;
+    stub.visible = layer.visible;
+    stub.locks = layer.locks;
+    stub.blend = layer.blend;
+    stub.opacity = layer.opacity;
+    stub.fill_opacity = layer.fill_opacity;
+    stub.excluded_channels = layer.excluded_channels;
+    stub.advanced = layer.advanced;
+    stub.blend_if = layer.blend_if.clone();
+    stub.effects = layer.effects.clone();
+    stub
+}
+
+/// `doc` with the dialog's style applied, run on a lightweight 1-layer scratch stub (no history)
+/// before copying the resulting style fields once onto the preview document.
 pub fn preview_document(
     doc: &photocraft_doc::Document,
     patterns: &photocraft_engine::pattern_cmds::PatternLibrary,
     f: &Map<String, Value>,
 ) -> Result<photocraft_doc::Document, String> {
+    let need_patterns = effects_need_patterns(f);
+    if let Some(target_id) = f.get("layer").and_then(Value::as_u64).map(photocraft_doc::LayerId)
+        && let Some(orig) = doc.layer(target_id)
+    {
+        let mut scratch = photocraft_doc::Document::new("__style_preview", doc.size, doc.mode, doc.depth);
+        scratch.global_light = doc.global_light;
+        if need_patterns {
+            scratch.patterns = doc.patterns.clone();
+        }
+        if !doc.is_background(target_id) {
+            scratch.layers.push(Layer::raster("__bg_guard", doc.pixel_format()));
+        }
+        scratch.layers.push(stub_layer_for_style_preview(orig, doc.pixel_format()));
+
+        let mut s = photocraft_engine::Session::new();
+        if need_patterns {
+            s.patterns = patterns.clone();
+        }
+        s.add_document(scratch, None);
+        apply(f, |id, p| s.execute(id, p).map_err(|e| e.to_string()))?;
+        let res_doc = s.active().map(|d| d.doc.clone()).ok_or_else(|| "no preview document".to_string())?;
+        let res_layer = res_doc.layer(target_id).ok_or_else(|| "no preview layer".to_string())?;
+
+        let mut out = doc.clone();
+        if let Some(dst) = out.layer_mut(target_id) {
+            dst.blend = res_layer.blend;
+            dst.opacity = res_layer.opacity;
+            dst.fill_opacity = res_layer.fill_opacity;
+            dst.excluded_channels = res_layer.excluded_channels;
+            dst.advanced = res_layer.advanced;
+            dst.blend_if = res_layer.blend_if.clone();
+            dst.effects = res_layer.effects.clone();
+            dst.name.clone_from(&res_layer.name);
+            dst.locks = res_layer.locks;
+        }
+        out.global_light = res_doc.global_light;
+        if need_patterns {
+            for pat in &res_doc.patterns {
+                if !out.patterns.iter().any(|existing| existing.id == pat.id) {
+                    out.patterns.push(pat.clone());
+                }
+            }
+        }
+        return Ok(out);
+    }
+
     let mut s = photocraft_engine::Session::new();
-    s.patterns = patterns.clone();
+    if need_patterns {
+        s.patterns = patterns.clone();
+    }
     s.add_document(doc.clone(), None);
     apply(f, |id, p| s.execute(id, p).map_err(|e| e.to_string()))?;
     s.active().map(|d| (*d.doc).clone()).ok_or_else(|| "no preview document".into())
@@ -928,6 +1036,14 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
 /// bar, the selected page, and a column with OK, Cancel, New Style…, Preview and the preview
 /// swatch. Returns OK (true) or Cancel (false) once chosen; Enter is OK.
 pub fn body_with_response(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, interactive: bool) -> Option<bool> {
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+    let prev_down = f.get("__stylePointerDown").and_then(Value::as_bool).unwrap_or(false);
+    if pointer_down != prev_down {
+        f.insert("__stylePointerDown".into(), json!(pointer_down));
+        if !pointer_down {
+            ui.ctx().request_repaint();
+        }
+    }
     let selected = f.get("selected").and_then(Value::as_str).unwrap_or("dropShadow").to_string();
     let mut style_click: Option<String> = None;
     let mut new_style = false;
@@ -1821,19 +1937,23 @@ fn preview_swatch(app: &PhotocraftApp, ui: &mut egui::Ui, f: &Map<String, Value>
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
     ui.painter().rect_filled(rect, t.radius_sm, t.field);
-    // At point size while a drag (a slider) changes it every frame, a quarter of the work on a
-    // 2x screen; at the screen's resolution once it settles.
-    let scale = if ui.input(|i| i.pointer.any_down()) { 1.0 } else { ui.ctx().pixels_per_point() };
-    let px = (size * scale).round().clamp(8.0, 256.0) as u32;
-    let key = (preview_hash(f), px);
+    let hash = preview_hash(f);
+    let any_down = ui.input(|i| i.pointer.any_down());
+    let full_scale = ui.ctx().pixels_per_point();
+    let full_px = (size * full_scale).round().clamp(8.0, 256.0) as u32;
     let id = egui::Id::unique("layer-style-swatch");
-    let cached = ui.data(|d| d.get_temp::<(u64, u32, egui::TextureHandle)>(id)).filter(|c| (c.0, c.1) == key).map(|c| c.2);
-    let tex = cached.or_else(|| {
+    let cached = ui.data(|d| d.get_temp::<(u64, u32, egui::TextureHandle)>(id));
+    let reused = cached.as_ref().filter(|c| c.0 == hash && (any_down || c.1 == full_px)).map(|c| c.2.clone());
+    let tex = reused.or_else(|| {
+        // At point size while a drag changes the style every frame, a quarter of the work on a
+        // 2x screen; upgraded back to `pixels_per_point()` once released.
+        let scale = if any_down { 1.0 } else { full_scale };
+        let px = (size * scale).round().clamp(8.0, 256.0) as u32;
         let rgba = photocraft_engine::presets::styles::thumbnail(&app.session, &pending_style(app, f)?, px);
         let side = px as usize;
         (rgba.len() == side * side * 4).then(|| {
             let tex = ui.ctx().load_texture("layer-style-swatch", egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba), egui::TextureOptions::LINEAR);
-            ui.data_mut(|d| d.insert_temp(id, (key.0, key.1, tex.clone())));
+            ui.data_mut(|d| d.insert_temp(id, (hash, px, tex.clone())));
             tex
         })
     });
@@ -1847,7 +1967,9 @@ fn preview_swatch(app: &PhotocraftApp, ui: &mut egui::Ui, f: &Map<String, Value>
 /// builds it on the real one (instance snapshots, blending options and patterns all apply).
 fn pending_style(app: &PhotocraftApp, f: &Map<String, Value>) -> Option<photocraft_engine::presets::styles::StylePreset> {
     let mut s = photocraft_engine::Session::new();
-    s.patterns = app.session.patterns.clone();
+    if effects_need_patterns(f) {
+        s.patterns = app.session.patterns.clone();
+    }
     s.execute("file.new", json!({"width": 8, "height": 8})).ok()?;
     let layer = s.execute("layer.new.layer", json!({})).ok()?.get("layer")?.as_u64()?;
     let mut f = f.clone();
@@ -1861,4 +1983,87 @@ fn pending_style(app: &PhotocraftApp, f: &Map<String, Value>) -> Option<photocra
         opacity: Some(l.opacity),
         fill_opacity: Some(l.fill_opacity),
     })
+}
+
+#[cfg(test)]
+mod preview_perf_tests {
+    use super::*;
+    use photocraft_color::{BlendMode, Color, PixelFormat};
+    use photocraft_doc::{Effect, FxCommon, Shadow, Timeline, VideoData};
+    use photocraft_raster::Surface;
+
+    #[test]
+    fn layer_style_open_unchanged_skips_preview_until_edited_and_stub_preview_matches_apply() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("layer.new.layer", json!({ "name": "VideoStyled" })).expect("new layer");
+        let layer_id = {
+            let st = app.session.active_mut().expect("active doc");
+            let doc = std::sync::Arc::make_mut(&mut st.doc);
+            doc.timeline = Some(Timeline { fps: 24.0, duration: 8, current: 0, work_start: 0, work_end: 8, ..Default::default() });
+            let l = &mut doc.layers[1];
+            let mut s0 = Surface::new(PixelFormat::RGBA8);
+            s0.write_pixel(8, 8, &[1.0, 0.3, 0.2, 1.0]);
+            l.video = Some(VideoData::new(vec![s0], 24.0));
+            l.effects.enabled = true;
+            l.effects.items.push(Effect::DropShadow(Shadow {
+                common: FxCommon::new(BlendMode::Multiply, 0.7),
+                color: Color::BLACK,
+                angle: 120.0,
+                use_global_light: true,
+                distance: 5.0,
+                spread: 0.0,
+                size: 6.0,
+                contour: Default::default(),
+                anti_alias: false,
+                noise: 0.0,
+                knocks_out: true,
+            }));
+            l.id
+        };
+        app.run("layer.select", json!({ "layer": layer_id.0 })).expect("select");
+
+        // Opening with select = None or Some("blendingOptions") starts unchanged from open.
+        for sel in [None, Some(BLENDING)] {
+            app.ui.dialogs.clear();
+            let _ = open(&mut app, sel).expect("open dialog");
+            let fields = &app.ui.dialogs[0].fields;
+            assert!(is_unchanged_from_open(fields), "open({sel:?}) must report unchanged");
+        }
+
+        // Editing a parameter flips is_unchanged_from_open to false.
+        let mut edited = app.ui.dialogs[0].fields.clone();
+        set_param(&mut edited, BLENDING, "opacity", json!(65.0));
+        set_param(&mut edited, BLENDING, "fillOpacity", json!(40.0));
+        set_param(&mut edited, BLENDING, "blend", json!("Screen"));
+        if let Some(arr) = edited.get_mut("effects").and_then(Value::as_array_mut)
+            && let Some(first) = arr.first_mut()
+            && let Some(params) = first.get_mut("params").and_then(Value::as_object_mut)
+        {
+            params.insert("distance".into(), json!(12.0));
+            params.insert("angle".into(), json!(45.0));
+        }
+        assert!(!is_unchanged_from_open(&edited), "editing fields must flip unchanged to false");
+
+        let source_doc = (*app.session.active().expect("active").doc).clone();
+        let source_before = source_doc.clone();
+        let stub_preview = preview_document(&source_doc, &app.session.patterns, &edited).expect("stub preview");
+        assert_eq!(source_doc, source_before, "preview_document must not mutate source doc");
+
+        // Compare against full scratch Session::execute(apply(...)) reference.
+        let mut ref_session = photocraft_engine::Session::new();
+        ref_session.patterns = app.session.patterns.clone();
+        ref_session.add_document(source_doc, None);
+        apply(&edited, |id, p| ref_session.execute(id, p).map_err(|e| e.to_string())).expect("ref apply");
+        let ref_doc = ref_session.active().expect("ref active").doc.clone();
+
+        let stub_l = stub_preview.layer(layer_id).expect("stub layer");
+        let ref_l = ref_doc.layer(layer_id).expect("ref layer");
+        assert_eq!(stub_l.effects, ref_l.effects);
+        assert_eq!(stub_l.blend, ref_l.blend);
+        assert_eq!(stub_l.opacity, ref_l.opacity);
+        assert_eq!(stub_l.fill_opacity, ref_l.fill_opacity);
+        assert_eq!(stub_preview.global_light, ref_doc.global_light);
+        assert!(stub_l.video.is_some(), "timeline VideoData must remain intact on preview doc");
+    }
 }
