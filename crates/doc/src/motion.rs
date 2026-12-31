@@ -86,15 +86,70 @@ impl ScalarKey {
     }
 }
 
+/// Curve extrapolation mode before the first key or after the last key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InfinityMode {
+    #[default]
+    Constant,
+    Cycle,
+    CycleOffset,
+    Oscillate,
+}
+
+impl InfinityMode {
+    pub const ALL: [Self; 4] = [Self::Constant, Self::Cycle, Self::CycleOffset, Self::Oscillate];
+
+    pub const fn is_constant(&self) -> bool {
+        matches!(self, Self::Constant)
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Constant => "constant",
+            Self::Cycle => "cycle",
+            Self::CycleOffset => "cycleOffset",
+            Self::Oscillate => "oscillate",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "constant" | "Constant" => Some(Self::Constant),
+            "cycle" | "Cycle" => Some(Self::Cycle),
+            "cycleOffset" | "cycle_offset" | "CycleOffset" => Some(Self::CycleOffset),
+            "oscillate" | "Oscillate" => Some(Self::Oscillate),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Constant => "Constant",
+            Self::Cycle => "Cycle",
+            Self::CycleOffset => "Cycle + Offset",
+            Self::Oscillate => "Oscillate",
+        }
+    }
+}
+
 /// Chronologically ordered list of [`ScalarKey`] entries for one animated scalar channel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScalarTrack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<ScalarKey>,
+    #[serde(default, skip_serializing_if = "InfinityMode::is_constant")]
+    pub pre_infinity: InfinityMode,
+    #[serde(default, skip_serializing_if = "InfinityMode::is_constant")]
+    pub post_infinity: InfinityMode,
 }
 
 impl ScalarTrack {
+    pub fn from_keys(keys: Vec<ScalarKey>) -> Self {
+        Self { keys, ..Self::default() }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
@@ -165,38 +220,180 @@ impl ScalarTrack {
         self.keys.get(idx).map(|k| k.frame)
     }
 
-    /// Evaluates the curve at fractional `frame`, clamping before the first key, after the last
-    /// key, and to `min..=max`.
-    pub fn eval_at_f64(&self, frame: f64, fallback: f32, min: f32, max: f32) -> f32 {
-        if self.keys.is_empty() {
-            return finite_clamp(fallback, fallback, min, max);
-        }
-        let f = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
+    /// Evaluates one interior segment `[first..=last]` in linear or `ln(v)` space, resolving
+    /// [`CameraInterp::Auto`] dynamically from adjacent keys.
+    fn eval_in_range_space(&self, f: f64, fallback: f32, min: f32, max: f32, log_space: bool) -> f64 {
+        let to_space = |v: f32| -> f64 {
+            let c = finite_clamp(v, fallback, min, max);
+            if log_space { f64::from(c.max(1e-6)).ln() } else { f64::from(c) }
+        };
         let idx = self.keys.partition_point(|k| f64::from(k.frame) <= f);
         if idx == 0 {
-            return self.keys.first().map_or_else(|| finite_clamp(fallback, fallback, min, max), |k| finite_clamp(k.value, fallback, min, max));
+            return self.keys.first().map_or_else(|| to_space(fallback), |k| to_space(k.value));
         }
         if idx >= self.keys.len() {
-            return self.keys.last().map_or_else(|| finite_clamp(fallback, fallback, min, max), |k| finite_clamp(k.value, fallback, min, max));
+            return self.keys.last().map_or_else(|| to_space(fallback), |k| to_space(k.value));
         }
         let (Some(a), Some(b)) = (self.keys.get(idx - 1), self.keys.get(idx)) else {
-            return finite_clamp(fallback, fallback, min, max);
+            return to_space(fallback);
         };
-        let va = finite_clamp(a.value, fallback, min, max);
-        let vb = finite_clamp(b.value, fallback, min, max);
+        let va = to_space(a.value);
+        let vb = to_space(b.value);
         let span = b.frame.saturating_sub(a.frame);
         if span == 0 {
             return va;
         }
         let raw_t = ((f - f64::from(a.frame)) / f64::from(span)).clamp(0.0, 1.0);
-        let u = a.interp.eval_f64(raw_t);
-        let val = f64::from(va) + (f64::from(vb) - f64::from(va)) * u;
-        finite_clamp(val as f32, va, min, max)
+        let u = if a.interp == CameraInterp::Auto {
+            let prev = idx.checked_sub(2).and_then(|p| self.keys.get(p)).map(|k| (f64::from(k.frame), to_space(k.value)));
+            let next2 = self.keys.get(idx + 1).map(|k| (f64::from(k.frame), to_space(k.value)));
+            let (cp1, cp2) = crate::camera::compute_auto_bezier_cps(
+                prev,
+                (f64::from(a.frame), va),
+                (f64::from(b.frame), vb),
+                next2,
+            );
+            CameraInterp::Bezier { cp1, cp2 }.eval_f64(raw_t)
+        } else {
+            a.interp.eval_f64(raw_t)
+        };
+        va + (vb - va) * u
+    }
+
+    fn eval_internal(&self, frame: f64, fallback: f32, min: f32, max: f32, log_space: bool) -> f32 {
+        if self.keys.is_empty() {
+            return finite_clamp(fallback, fallback, min, max);
+        }
+        let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
+            return finite_clamp(fallback, fallback, min, max);
+        };
+        let f = if frame.is_finite() { frame } else { 0.0 };
+        let f_first = f64::from(first.frame);
+        let f_last = f64::from(last.frame);
+        let span = f_last - f_first;
+
+        let space_val = if self.keys.len() == 1 || span <= 0.0 {
+            let v = finite_clamp(first.value, fallback, min, max);
+            if log_space { f64::from(v.max(1e-6)).ln() } else { f64::from(v) }
+        } else if f < f_first {
+            match self.pre_infinity {
+                InfinityMode::Constant => self.eval_in_range_space(f_first, fallback, min, max, log_space),
+                InfinityMode::Cycle => {
+                    let wrapped = (f - f_first).rem_euclid(span);
+                    self.eval_in_range_space(f_first + wrapped, fallback, min, max, log_space)
+                }
+                InfinityMode::CycleOffset => {
+                    let cycles = ((f - f_first) / span).floor();
+                    let wrapped = (f - f_first).rem_euclid(span);
+                    let v0 = self.eval_in_range_space(f_first, fallback, min, max, log_space);
+                    let v1 = self.eval_in_range_space(f_last, fallback, min, max, log_space);
+                    self.eval_in_range_space(f_first + wrapped, fallback, min, max, log_space) + cycles * (v1 - v0)
+                }
+                InfinityMode::Oscillate => {
+                    let period = 2.0 * span;
+                    let phase = (f - f_first).rem_euclid(period);
+                    let folded = if phase <= span { phase } else { period - phase };
+                    self.eval_in_range_space(f_first + folded, fallback, min, max, log_space)
+                }
+            }
+        } else if f > f_last {
+            match self.post_infinity {
+                InfinityMode::Constant => self.eval_in_range_space(f_last, fallback, min, max, log_space),
+                InfinityMode::Cycle => {
+                    let wrapped = (f - f_first).rem_euclid(span);
+                    self.eval_in_range_space(f_first + wrapped, fallback, min, max, log_space)
+                }
+                InfinityMode::CycleOffset => {
+                    let cycles = ((f - f_first) / span).floor();
+                    let wrapped = (f - f_first).rem_euclid(span);
+                    let v0 = self.eval_in_range_space(f_first, fallback, min, max, log_space);
+                    let v1 = self.eval_in_range_space(f_last, fallback, min, max, log_space);
+                    self.eval_in_range_space(f_first + wrapped, fallback, min, max, log_space) + cycles * (v1 - v0)
+                }
+                InfinityMode::Oscillate => {
+                    let period = 2.0 * span;
+                    let phase = (f - f_first).rem_euclid(period);
+                    let folded = if phase <= span { phase } else { period - phase };
+                    self.eval_in_range_space(f_first + folded, fallback, min, max, log_space)
+                }
+            }
+        } else {
+            self.eval_in_range_space(f, fallback, min, max, log_space)
+        };
+
+        let out = if log_space { space_val.exp() } else { space_val };
+        finite_clamp(out as f32, fallback, min, max)
+    }
+
+    /// Evaluates the curve at fractional `frame`, honoring [`InfinityMode`] and clamping to `min..=max`.
+    pub fn eval_at_f64(&self, frame: f64, fallback: f32, min: f32, max: f32) -> f32 {
+        self.eval_internal(frame, fallback, min, max, false)
+    }
+
+    /// Evaluates the curve in log space (`ln(v)` / `exp(...)`), used for perceptually uniform Zoom.
+    pub fn eval_log_at_f64(&self, frame: f64, fallback: f32, min: f32, max: f32) -> f32 {
+        self.eval_internal(frame, fallback, min, max, true)
     }
 
     /// Evaluates the curve at integer `frame`.
     pub fn eval_at(&self, frame: usize, fallback: f32, min: f32, max: f32) -> f32 {
         self.eval_at_f64(frame as f64, fallback, min, max)
+    }
+
+    /// Inserts a key at `frame` preserving the exact curve shape via De Casteljau subdivision.
+    /// Returns `false` if a key already exists at `frame` or the track is at capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_key_preserving_curve(
+        &mut self,
+        frame: u32,
+        fallback: f32,
+        default: f32,
+        min: f32,
+        max: f32,
+        log_space: bool,
+        default_interp: CameraInterp,
+    ) -> bool {
+        if self.key_at(frame).is_some() || self.keys.len() >= MAX_SCALAR_KEYS {
+            return false;
+        }
+        let val = self.eval_internal(f64::from(frame), fallback, min, max, log_space);
+        let pos = self.keys.partition_point(|k| k.frame < frame);
+        if pos > 0 && pos < self.keys.len() {
+            let (Some(a), Some(b)) = (self.keys.get(pos - 1).copied(), self.keys.get(pos).copied()) else {
+                return false;
+            };
+            let span = b.frame.saturating_sub(a.frame);
+            if span > 0 {
+                let raw_t = (f64::from(frame - a.frame) / f64::from(span)).clamp(0.0, 1.0);
+                let to_space = |v: f32| -> f64 {
+                    let c = finite_clamp(v, fallback, min, max);
+                    if log_space { f64::from(c.max(1e-6)).ln() } else { f64::from(c) }
+                };
+                let effective = if a.interp == CameraInterp::Auto {
+                    let prev = pos.checked_sub(2).and_then(|p| self.keys.get(p)).map(|k| (f64::from(k.frame), to_space(k.value)));
+                    let next2 = self.keys.get(pos + 1).map(|k| (f64::from(k.frame), to_space(k.value)));
+                    let (cp1, cp2) = crate::camera::compute_auto_bezier_cps(
+                        prev,
+                        (f64::from(a.frame), to_space(a.value)),
+                        (f64::from(b.frame), to_space(b.value)),
+                        next2,
+                    );
+                    CameraInterp::Bezier { cp1, cp2 }
+                } else {
+                    a.interp
+                };
+                let (left_interp, right_interp) = effective.split_at(raw_t);
+                if let Some(prev_mut) = self.keys.get_mut(pos - 1) {
+                    prev_mut.interp = left_interp;
+                }
+                let mut new_key = ScalarKey { frame, value: val, interp: right_interp, breakdown: false };
+                new_key.sanitize_with(default, min, max);
+                self.keys.insert(pos, new_key);
+                return true;
+            }
+        }
+        self.set_key(ScalarKey { frame, value: val, interp: default_interp, breakdown: false }, default, min, max);
+        true
     }
 
     /// Reverses keyframes inside `start_frame..=end_frame`, inverting segment interpolation curves
@@ -243,6 +440,8 @@ impl ScalarTrack {
 
     /// Feeds the entire track into a hasher.
     pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.pre_infinity.hash(h);
+        self.post_infinity.hash(h);
         self.keys.len().hash(h);
         for k in &self.keys {
             k.hash_into(h);
@@ -883,41 +1082,33 @@ mod tests {
         let mut motion = LayerMotion { enabled: true, pivot: Some([f32::NAN, 10.0]), tracks: BTreeMap::new() };
         motion.tracks.insert(
             AnimChannelId::PosX,
-            ScalarTrack {
-                keys: vec![
-                    ScalarKey { frame: 10, value: f32::INFINITY, interp: CameraInterp::Linear, breakdown: false },
-                    ScalarKey { frame: 2, value: -1e9, interp: CameraInterp::Bezier { cp1: [-5.0, 99.0], cp2: [5.0, f32::NAN] }, breakdown: false },
-                    ScalarKey { frame: 2, value: 250_000.0, interp: CameraInterp::EaseOut, breakdown: true },
-                ],
-            },
+            ScalarTrack::from_keys(vec![
+                ScalarKey { frame: 10, value: f32::INFINITY, interp: CameraInterp::Linear, breakdown: false },
+                ScalarKey { frame: 2, value: -1e9, interp: CameraInterp::Bezier { cp1: [-5.0, 99.0], cp2: [5.0, f32::NAN] }, breakdown: false },
+                ScalarKey { frame: 2, value: 250_000.0, interp: CameraInterp::EaseOut, breakdown: true },
+            ]),
         );
         motion.tracks.insert(
             AnimChannelId::ScaleX,
-            ScalarTrack {
-                keys: vec![
-                    ScalarKey { frame: 0, value: -5.0, interp: CameraInterp::Linear, breakdown: false },
-                    ScalarKey { frame: 5, value: 500.0, interp: CameraInterp::Linear, breakdown: false },
-                ],
-            },
+            ScalarTrack::from_keys(vec![
+                ScalarKey { frame: 0, value: -5.0, interp: CameraInterp::Linear, breakdown: false },
+                ScalarKey { frame: 5, value: 500.0, interp: CameraInterp::Linear, breakdown: false },
+            ]),
         );
-        motion.tracks.insert(AnimChannelId::Opacity, ScalarTrack { keys: Vec::new() });
+        motion.tracks.insert(AnimChannelId::Opacity, ScalarTrack::default());
         motion.tracks.insert(
             AnimChannelId::FxCelShadowWidth,
-            ScalarTrack {
-                keys: vec![
-                    ScalarKey { frame: 0, value: f32::NAN, interp: CameraInterp::Linear, breakdown: false },
-                    ScalarKey { frame: 4, value: 999.0, interp: CameraInterp::Linear, breakdown: false },
-                ],
-            },
+            ScalarTrack::from_keys(vec![
+                ScalarKey { frame: 0, value: f32::NAN, interp: CameraInterp::Linear, breakdown: false },
+                ScalarKey { frame: 4, value: 999.0, interp: CameraInterp::Linear, breakdown: false },
+            ]),
         );
         motion.tracks.insert(
             AnimChannelId::FxCelRimIntensity,
-            ScalarTrack {
-                keys: vec![
-                    ScalarKey { frame: 0, value: -3.0, interp: CameraInterp::Linear, breakdown: false },
-                    ScalarKey { frame: 4, value: 50.0, interp: CameraInterp::Linear, breakdown: false },
-                ],
-            },
+            ScalarTrack::from_keys(vec![
+                ScalarKey { frame: 0, value: -3.0, interp: CameraInterp::Linear, breakdown: false },
+                ScalarKey { frame: 4, value: 50.0, interp: CameraInterp::Linear, breakdown: false },
+            ]),
         );
 
         motion.sanitize();
@@ -1027,5 +1218,80 @@ mod tests {
         assert_eq!(eval_fx.cel_shading.rim_width_px, 8.0);
         assert_eq!(eval_fx.cel_shading.rim_intensity, 1.4);
         assert_eq!(eval_fx.cel_shading.preserve_lineart, 0.92, "unkeyed cel shading field preserved");
+    }
+
+    #[test]
+    fn scalar_track_live_auto_infinity_modes_and_curve_preserving_insert() {
+        // 1. Live Auto updates dynamically when neighbor moves, with zero overshoot.
+        let mut auto_tr = ScalarTrack::from_keys(vec![
+            ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Auto, breakdown: false },
+            ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::Auto, breakdown: false },
+            ScalarKey { frame: 20, value: 100.0, interp: CameraInterp::Auto, breakdown: false },
+        ]);
+        let mid_flat_neighbor = auto_tr.eval_at_f64(5.0, 0.0, -500.0, 500.0);
+        for f in 0..=10 {
+            let v = auto_tr.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
+            assert!((0.0..=100.0).contains(&v), "Auto must not overshoot at F{f}: {v}");
+        }
+        auto_tr.set_key(ScalarKey { frame: 20, value: 300.0, interp: CameraInterp::Auto, breakdown: false }, 0.0, -500.0, 500.0);
+        let mid_rising_neighbor = auto_tr.eval_at_f64(5.0, 0.0, -500.0, 500.0);
+        assert!(
+            (mid_rising_neighbor - mid_flat_neighbor).abs() > 1.0,
+            "Auto tangent must update live when neighbor moves: before={mid_flat_neighbor}, after={mid_rising_neighbor}"
+        );
+
+        // 2. Infinity modes: Cycle, CycleOffset, Oscillate (linear and log space).
+        let mut cyc = ScalarTrack::from_keys(vec![
+            ScalarKey { frame: 10, value: 10.0, interp: CameraInterp::Linear, breakdown: false },
+            ScalarKey { frame: 20, value: 20.0, interp: CameraInterp::Linear, breakdown: false },
+        ]);
+        cyc.pre_infinity = InfinityMode::Cycle;
+        cyc.post_infinity = InfinityMode::Cycle;
+        assert!((cyc.eval_at_f64(5.0, 0.0, -1000.0, 1000.0) - 15.0).abs() < 1e-4);
+        assert!((cyc.eval_at_f64(25.0, 0.0, -1000.0, 1000.0) - 15.0).abs() < 1e-4);
+
+        cyc.pre_infinity = InfinityMode::CycleOffset;
+        cyc.post_infinity = InfinityMode::CycleOffset;
+        assert!((cyc.eval_at_f64(5.0, 0.0, -1000.0, 1000.0) - 5.0).abs() < 1e-4);
+        assert!((cyc.eval_at_f64(25.0, 0.0, -1000.0, 1000.0) - 25.0).abs() < 1e-4);
+
+        cyc.pre_infinity = InfinityMode::Oscillate;
+        cyc.post_infinity = InfinityMode::Oscillate;
+        assert!((cyc.eval_at_f64(5.0, 0.0, -1000.0, 1000.0) - 15.0).abs() < 1e-4);
+        assert!((cyc.eval_at_f64(0.0, 0.0, -1000.0, 1000.0) - 20.0).abs() < 1e-4);
+        assert!((cyc.eval_at_f64(25.0, 0.0, -1000.0, 1000.0) - 15.0).abs() < 1e-4);
+        assert!((cyc.eval_at_f64(30.0, 0.0, -1000.0, 1000.0) - 10.0).abs() < 1e-4);
+
+        // Log-space CycleOffset doubles per cycle (1 -> 2 -> 4).
+        let mut log_tr = ScalarTrack::from_keys(vec![
+            ScalarKey { frame: 0, value: 1.0, interp: CameraInterp::Linear, breakdown: false },
+            ScalarKey { frame: 10, value: 2.0, interp: CameraInterp::Linear, breakdown: false },
+        ]);
+        log_tr.post_infinity = InfinityMode::CycleOffset;
+        assert!((log_tr.eval_log_at_f64(20.0, 1.0, 0.05, 32.0) - 4.0).abs() < 1e-3);
+
+        // 3. Curve-preserving insert on EaseInOut, Auto, and custom Bezier (< 1e-2 error everywhere).
+        for interp in [
+            CameraInterp::EaseInOut,
+            CameraInterp::Auto,
+            CameraInterp::Bezier { cp1: [0.2, 1.25], cp2: [0.75, 0.85] },
+        ] {
+            let orig = ScalarTrack::from_keys(vec![
+                ScalarKey { frame: 0, value: 0.0, interp, breakdown: false },
+                ScalarKey { frame: 12, value: 80.0, interp, breakdown: false },
+                ScalarKey { frame: 24, value: 200.0, interp, breakdown: false },
+            ]);
+            let mut split = orig.clone();
+            assert!(split.insert_key_preserving_curve(5, 0.0, 0.0, -500.0, 500.0, false, CameraInterp::Auto));
+            assert!(!split.insert_key_preserving_curve(5, 0.0, 0.0, -500.0, 500.0, false, CameraInterp::Auto));
+            for f in 0..=24 {
+                let a = orig.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
+                let b = split.eval_at_f64(f as f64, 0.0, -500.0, 500.0);
+                assert!(
+                    (a - b).abs() < 1e-2,
+                    "curve-preserving insert drifted at F{f} for {interp:?}: orig={a}, split={b}"
+                );
+            }
+        }
     }
 }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::camera::{CameraInterp, MAX_BEZIER_Y};
-use photocraft_doc::motion::{AnimChannelId, LayerMotion, ScalarKey};
+use photocraft_doc::motion::{AnimChannelId, InfinityMode, LayerMotion, ScalarKey};
 use photocraft_doc::{Document, LayerId, Timeline};
 use serde_json::{Value, json};
 
@@ -17,10 +17,14 @@ use crate::panels::layer_motion_panel::{LayerMotionLivePreview, sanitize_ascii_t
 use crate::panels::timeline_camera::{CameraMenuResult, interp_key_str};
 use crate::panels::timeline_camera_graph::{
     BREAKDOWN_GREEN, BezierHandleVisual, CURVE_SUBSTEPS, CameraGraphParams, CameraGraphState, ChannelPoint, ChannelScale,
-    GRAPH_PAD_Y, GraphChannel, GraphFitRequest, GraphRulerScroll, HANDLE_HIT_PX, KEY_HIT_PX, KeyDragAxisLock,
-    PLAYHEAD_HIT_PX, PLAYHEAD_YELLOW, canonical_bezier_cps, compute_auto_tangent_points, paint_bezier_handles,
-    paint_key_marker,
+    GRAPH_PAD_Y, GraphFitRequest, GraphRulerScroll, HANDLE_HIT_PX, KEY_HIT_PX, KeyDragAxisLock,
+    PLAYHEAD_HIT_PX, PLAYHEAD_YELLOW, QUICK_EASE_PRESETS, RetimeBoxDrag, RetimePreviewCtx,
+    compute_retime_frame, compute_retime_val, extend_extrema_with_bezier_handles, format_graph_axis_val,
+    hit_test_retime_box_edge, paint_bezier_handles, paint_default_tangent_combo, paint_infinity_dashed_preview,
+    paint_key_marker, paint_retime_box_overlay, resolve_segment_bezier_cps,
 };
+#[cfg(test)]
+use crate::panels::timeline_camera_graph::{GraphChannel, compute_auto_tangent_points};
 use crate::panels::timeline_ruler;
 use crate::theme::Tokens;
 
@@ -37,7 +41,7 @@ pub(crate) struct LayerGraphKeyDrag {
     pub layer_id: LayerId,
     pub channel: AnimChannelId,
     pub grab_frame: u32,
-    pub frames: Vec<u32>,
+    pub items: Vec<(AnimChannelId, u32)>,
     pub start_pos: Pos2,
     pub start_val: f32,
     pub locked_scale: (f32, f32),
@@ -67,8 +71,8 @@ pub(crate) struct LayerGraphState {
     pub visible_channels: BTreeSet<AnimChannelId>,
     pub outliner_anchor: Option<AnimChannelId>,
     pub collapsed_layers: BTreeSet<u64>,
-    pub selected_keys: BTreeSet<u32>,
-    pub key_anchor: Option<u32>,
+    pub selected_keys: BTreeSet<(AnimChannelId, u32)>,
+    pub key_anchor: Option<(AnimChannelId, u32)>,
     pub key_drag: Option<LayerGraphKeyDrag>,
     pub bezier_drag: Option<LayerBezierHandleDrag>,
     pub box_select: Option<(Pos2, Pos2)>,
@@ -443,12 +447,13 @@ pub(crate) fn sanitize_layer_graph_state(doc: Option<&Document>, has_cam: bool, 
         lg.outliner_anchor = lg.active_channel;
     }
 
-    if let (Some(lid), Some(ch)) = (lg.active_layer, lg.active_channel)
-        && let Some(track) = doc.layer(lid).and_then(|l| l.anim_motion.as_deref()).and_then(|m| m.track(ch))
+    if let Some(lid) = lg.active_layer
+        && let Some(motion) = doc.layer(lid).and_then(|l| l.anim_motion.as_deref())
     {
-        lg.selected_keys.retain(|&f| track.key_at(f).is_some());
-        if let Some(anc) = lg.key_anchor
-            && track.key_at(anc).is_none()
+        lg.selected_keys
+            .retain(|&(ch, f)| motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()));
+        if let Some((ach, af)) = lg.key_anchor
+            && !motion.track(ach).is_some_and(|tr| tr.key_at(af).is_some())
         {
             lg.key_anchor = None;
         }
@@ -526,9 +531,15 @@ pub(crate) fn apply_layer_outliner_channel_click(
     }
 
     if lg.active_channel != prev_ch {
-        lg.selected_keys.clear();
-        lg.key_anchor = None;
+        lg.selected_keys.retain(|&(c, _)| lg.visible_channels.contains(&c));
         lg.cancel_drag();
+        if graph.auto_fit_on_select
+            && let Some(ach) = lg.active_channel
+        {
+            let key = CameraGraphState::layer_y_view_key(layer_id.0, ach);
+            graph.reset_y_view(&key);
+            graph.y_frame_selected = false;
+        }
     }
 }
 
@@ -561,6 +572,7 @@ pub(crate) fn apply_layer_outliner_layer_click(
 }
 
 /// Fritsch-Carlson zero-overshoot auto tangent over `ScalarKey` segments.
+#[cfg(test)]
 pub(crate) fn compute_auto_tangent_scalar_track(keys: &[ScalarKey], seg_idx: usize) -> CameraInterp {
     let pts: Vec<ChannelPoint> = keys
         .iter()
@@ -576,9 +588,11 @@ pub(crate) fn compute_auto_tangent_scalar_track(keys: &[ScalarKey], seg_idx: usi
 
 // ---------- Outliner rendering ----------
 
+#[allow(clippy::too_many_arguments)]
 fn paint_outliner_layer_row(
     ui: &mut egui::Ui,
     t: &Tokens,
+    doc: &Document,
     summary: &KeyedLayerSummary,
     is_active_layer: bool,
     collapsed: bool,
@@ -649,13 +663,39 @@ fn paint_outliner_layer_row(
         apply_layer_outliner_layer_click(graph, summary.id, &summary.channels);
         res.actions.push(("layer.select", json!({ "layer": summary.id.0 })));
     }
+    name_resp.context_menu(|ui| {
+        if ui.button("Select All Layer Keys").clicked() {
+            apply_layer_outliner_layer_click(graph, summary.id, &summary.channels);
+            graph.layer_graph.selected_keys.clear();
+            if let Some(motion) = doc.layer(summary.id).and_then(|l| l.anim_motion.as_deref()) {
+                for &ch in &summary.channels {
+                    if let Some(tr) = motion.track(ch) {
+                        for k in &tr.keys {
+                            graph.layer_graph.selected_keys.insert((ch, k.frame));
+                        }
+                    }
+                }
+            }
+            graph.layer_graph.key_anchor = graph.layer_graph.selected_keys.iter().next_back().copied();
+            ui.close();
+        }
+        if ui.add_enabled(!summary.locked, egui::Button::new("Clear All Layer Keys")).clicked() {
+            res.stop = true;
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push(("animation.motion.clearTrack", json!({ "layer": summary.id.0, "scope": "all" })));
+            ui.close();
+        }
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_outliner_layer_channel_row(
     ui: &mut egui::Ui,
     t: &Tokens,
+    doc: &Document,
     summary: &KeyedLayerSummary,
     ch: AnimChannelId,
+    cur: u32,
     is_active_layer: bool,
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
@@ -671,7 +711,7 @@ fn paint_outliner_layer_channel_row(
     let hit_rect = Rect::from_min_max(pos2(row_rect.left() + 14.0, row_rect.top()), row_rect.max);
     let resp = ui
         .interact(hit_rect, egui::Id::unique(("lg-ch-row", summary.id.0, ch)), Sense::click())
-        .on_hover_text("Click: Isolate | Ctrl+Click: Toggle | Shift+Click: Range");
+        .on_hover_text("Click: Isolate | Ctrl+Click: Toggle | Shift+Click: Range | Right-click: Menu");
     let ch_access = format!("{} - {}", summary.name, ch.label());
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, ch_access.clone()));
     let col = layer_channel_color(ch);
@@ -689,6 +729,62 @@ fn paint_outliner_layer_channel_row(
         apply_layer_outliner_channel_click(graph, summary.id, &summary.channels, ch, ctrl, shift);
         res.actions.push(("layer.select", json!({ "layer": summary.id.0 })));
     }
+    resp.context_menu(|ui| {
+        if ui.button("Select All Keys").clicked() {
+            apply_layer_outliner_channel_click(graph, summary.id, &summary.channels, ch, false, false);
+            graph.layer_graph.selected_keys.clear();
+            if let Some(tr) = doc.layer(summary.id).and_then(|l| l.anim_motion.as_deref()).and_then(|m| m.track(ch)) {
+                for k in &tr.keys {
+                    graph.layer_graph.selected_keys.insert((ch, k.frame));
+                }
+            }
+            graph.layer_graph.key_anchor = graph.layer_graph.selected_keys.iter().next_back().copied();
+            ui.close();
+        }
+        if ui.add_enabled(!summary.locked, egui::Button::new("Insert Key at Playhead")).clicked() {
+            res.stop = true;
+            res.actions.push((
+                "animation.motion.insertKey",
+                json!({
+                    "layer": summary.id.0,
+                    "channel": ch.id(),
+                    "frame": cur,
+                    "defaultInterp": motion_interp_json_val(graph.default_tangent),
+                }),
+            ));
+            ui.close();
+        }
+        if ui.add_enabled(!summary.locked, egui::Button::new("Clear Channel")).clicked() {
+            res.stop = true;
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push(("animation.motion.clearTrack", json!({ "layer": summary.id.0, "channel": ch.id() })));
+            ui.close();
+        }
+        ui.separator();
+        let (pre_inf, post_inf) = doc
+            .layer(summary.id)
+            .and_then(|l| l.anim_motion.as_deref())
+            .and_then(|m| m.track(ch))
+            .map_or((InfinityMode::Constant, InfinityMode::Constant), |tr| (tr.pre_infinity, tr.post_infinity));
+        ui.menu_button("Pre-Infinity", |ui| {
+            for mode in InfinityMode::ALL {
+                if ui.selectable_label(pre_inf == mode, mode.label()).clicked() && !summary.locked {
+                    res.stop = true;
+                    res.actions.push(("animation.motion.setInfinity", json!({ "layer": summary.id.0, "channel": ch.id(), "pre": mode.id() })));
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Post-Infinity", |ui| {
+            for mode in InfinityMode::ALL {
+                if ui.selectable_label(post_inf == mode, mode.label()).clicked() && !summary.locked {
+                    res.stop = true;
+                    res.actions.push(("animation.motion.setInfinity", json!({ "layer": summary.id.0, "channel": ch.id(), "post": mode.id() })));
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 /// Renders the compact `LAYERS` section inside the shared Graph Outliner scroll area.
@@ -696,6 +792,7 @@ pub(crate) fn paint_layers_outliner_section(
     ui: &mut egui::Ui,
     t: &Tokens,
     doc: Option<&Document>,
+    cur: u32,
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) -> bool {
@@ -712,10 +809,10 @@ pub(crate) fn paint_layers_outliner_section(
     for summary in &keyed {
         let is_active = in_layer_mode && graph.layer_graph.active_layer == Some(summary.id);
         let collapsed = graph.layer_graph.collapsed_layers.contains(&summary.id.0);
-        paint_outliner_layer_row(ui, t, summary, is_active, collapsed, graph, res);
+        paint_outliner_layer_row(ui, t, doc, summary, is_active, collapsed, graph, res);
         if !collapsed {
             for &ch in &summary.channels {
-                paint_outliner_layer_channel_row(ui, t, summary, ch, is_active, graph, res);
+                paint_outliner_layer_channel_row(ui, t, doc, summary, ch, cur, is_active, graph, res);
             }
         }
     }
@@ -750,8 +847,8 @@ fn active_layer_context<'a>(doc: Option<&'a Document>, graph: &CameraGraphState)
     })
 }
 
-fn primary_selected_scalar_key(keys: &[ScalarKey], cur: u32, selected: &BTreeSet<u32>) -> Option<ScalarKey> {
-    if let Some(&last_f) = selected.iter().next_back()
+fn primary_selected_scalar_key(keys: &[ScalarKey], ch: AnimChannelId, cur: u32, selected: &BTreeSet<(AnimChannelId, u32)>) -> Option<ScalarKey> {
+    if let Some(&(_, last_f)) = selected.iter().rev().find(|&&(c, _)| c == ch)
         && let Some(k) = keys.iter().find(|k| k.frame == last_f)
     {
         return Some(*k);
@@ -759,26 +856,86 @@ fn primary_selected_scalar_key(keys: &[ScalarKey], cur: u32, selected: &BTreeSet
     keys.iter().find(|k| k.frame == cur).copied()
 }
 
-fn target_frames_for_channel(keys: &[ScalarKey], cur: u32, selected: &BTreeSet<u32>, use_selected: bool) -> Vec<u32> {
-    let mut frames: Vec<u32> = if use_selected {
-        selected
-            .iter()
-            .copied()
-            .filter(|&f| keys.iter().any(|k| k.frame == f))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if frames.is_empty()
-        && let Some(k) = keys
-            .iter()
-            .find(|k| k.frame == cur)
-            .or_else(|| keys.iter().rfind(|k| k.frame <= cur))
-            .or_else(|| keys.first())
-    {
-        frames.push(k.frame);
+fn collect_layer_tangent_targets(
+    ctx: &ActiveLayerContext<'_>,
+    cur: u32,
+    graph: &CameraGraphState,
+) -> BTreeMap<AnimChannelId, Vec<u32>> {
+    let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
+    if !graph.layer_graph.selected_keys.is_empty() {
+        for &(ch, f) in &graph.layer_graph.selected_keys {
+            if ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
+                by_ch.entry(ch).or_default().push(f);
+            }
+        }
+        return by_ch;
     }
-    frames
+    for &ch in &graph.layer_graph.visible_channels {
+        if let Some(tr) = ctx.motion.track(ch)
+            && tr.key_at(cur).is_some()
+        {
+            by_ch.entry(ch).or_default().push(cur);
+        }
+    }
+    if by_ch.is_empty()
+        && let Some(tr) = ctx.motion.track(ctx.channel)
+        && let Some(k) = tr.keys.iter().rfind(|k| k.frame <= cur).or_else(|| tr.keys.first())
+    {
+        by_ch.entry(ctx.channel).or_default().push(k.frame);
+    }
+    by_ch
+}
+
+pub(crate) fn emit_layer_insert_key_at(
+    doc: Option<&Document>,
+    frame: u32,
+    graph: &CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    let Some(ctx) = active_layer_context(doc, graph) else { return };
+    if ctx.locked {
+        return;
+    }
+    res.stop = true;
+    res.set_layer_motion_preview = Some(None);
+    res.actions.push((
+        "animation.motion.insertKey",
+        json!({
+            "layer": ctx.layer_id.0,
+            "channel": ctx.channel.id(),
+            "frame": frame,
+            "defaultInterp": motion_interp_json_val(graph.default_tangent),
+        }),
+    ));
+}
+
+pub(crate) fn emit_layer_batch_delete_from_doc(
+    doc: Option<&Document>,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
+) {
+    let Some(ctx) = active_layer_context(doc, graph) else { return };
+    if ctx.locked || graph.layer_graph.selected_keys.is_empty() {
+        return;
+    }
+    let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
+    for &(ch, f) in &graph.layer_graph.selected_keys {
+        if ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
+            by_ch.entry(ch).or_default().push(f);
+        }
+    }
+    let items: Vec<Value> = by_ch
+        .into_iter()
+        .map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames }))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    graph.layer_graph.selected_keys.clear();
+    graph.layer_graph.key_anchor = None;
+    res.stop = true;
+    res.set_layer_motion_preview = Some(None);
+    res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
 }
 
 fn eval_channel_at_frame(motion: &LayerMotion, z_depth: f32, ch: AnimChannelId, frame: usize) -> f32 {
@@ -820,18 +977,26 @@ pub(crate) fn compute_layer_fit_bounds(
 ) -> Option<(usize, usize)> {
     let len = tl.duration.max(1);
     if use_sel
-        && let (Some(&a), Some(&b)) = (
-            graph.layer_graph.selected_keys.iter().next(),
-            graph.layer_graph.selected_keys.iter().next_back(),
+        && let (Some(a), Some(b)) = (
+            graph.layer_graph.selected_keys.iter().map(|&(_, f)| f).min(),
+            graph.layer_graph.selected_keys.iter().map(|&(_, f)| f).max(),
         )
     {
         return Some((a as usize, (b as usize).max(a as usize + 1)));
     }
     if let Some(ctx) = active_layer_context(doc, graph) {
-        if let Some(tr) = ctx.motion.track(ctx.channel)
-            && let (Some(a), Some(b)) = (tr.keys.first(), tr.keys.last())
-        {
-            return Some((a.frame as usize, (b.frame as usize).max(a.frame as usize + 1)));
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        for &ch in &graph.layer_graph.visible_channels {
+            if let Some(tr) = ctx.motion.track(ch)
+                && let (Some(a), Some(b)) = (tr.keys.first(), tr.keys.last())
+            {
+                lo = lo.min(a.frame as usize);
+                hi = hi.max(b.frame as usize);
+            }
+        }
+        if lo != usize::MAX {
+            return Some((lo, hi.max(lo + 1)));
         }
         let all = ctx.motion.all_key_frames();
         if let (Some(&a), Some(&b)) = (all.first(), all.last()) {
@@ -852,14 +1017,44 @@ enum LayerTangentPreset {
     Spline,
 }
 
-fn preset_interp_for_key(preset: LayerTangentPreset, keys: &[ScalarKey], idx: Option<usize>) -> CameraInterp {
+fn preset_interp_val(preset: LayerTangentPreset) -> CameraInterp {
     match preset {
-        LayerTangentPreset::Auto => idx.map_or(CameraInterp::EaseInOut, |i| compute_auto_tangent_scalar_track(keys, i)),
+        LayerTangentPreset::Auto => CameraInterp::Auto,
         LayerTangentPreset::Flat => CameraInterp::Bezier { cp1: [0.33, 0.0], cp2: [0.67, 1.0] },
         LayerTangentPreset::Linear => CameraInterp::Linear,
         LayerTangentPreset::Stepped => CameraInterp::Hold,
         LayerTangentPreset::Spline => CameraInterp::EaseInOut,
     }
+}
+
+fn apply_layer_interp_to_targets(
+    ctx: &ActiveLayerContext<'_>,
+    cur: u32,
+    graph: &CameraGraphState,
+    interp: CameraInterp,
+    res: &mut CameraMenuResult,
+) {
+    if ctx.locked {
+        return;
+    }
+    let by_ch = collect_layer_tangent_targets(ctx, cur, graph);
+    if by_ch.is_empty() {
+        return;
+    }
+    let iv = motion_interp_json_val(interp);
+    let items: Vec<Value> = by_ch
+        .into_iter()
+        .map(|(ch, frames)| {
+            let edits: Vec<Value> = frames
+                .into_iter()
+                .map(|f| json!({ "origFrame": f, "newFrame": f, "interp": iv }))
+                .collect();
+            json!({ "channel": ch.id(), "edits": edits })
+        })
+        .collect();
+    res.stop = true;
+    res.set_layer_motion_preview = Some(None);
+    res.actions.push(("animation.motion.batchEditKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
 }
 
 fn apply_layer_tangent_preset(
@@ -869,63 +1064,29 @@ fn apply_layer_tangent_preset(
     preset: LayerTangentPreset,
     res: &mut CameraMenuResult,
 ) {
-    if ctx.locked {
-        return;
-    }
-    let target_channels: Vec<AnimChannelId> = if graph.apply_all_channels {
-        graph
-            .layer_graph
-            .visible_channels
-            .iter()
-            .copied()
-            .filter(|ch| ctx.motion.track(*ch).is_some_and(|t| !t.is_empty()))
-            .collect()
-    } else {
-        vec![ctx.channel]
-    };
-    for ch in target_channels {
-        let Some(track) = ctx.motion.track(ch) else { continue };
-        let use_sel = ch == ctx.channel && !graph.layer_graph.selected_keys.is_empty();
-        let frames = target_frames_for_channel(&track.keys, cur, &graph.layer_graph.selected_keys, use_sel);
-        if frames.is_empty() {
-            continue;
-        }
-        let edits: Vec<Value> = frames
-            .into_iter()
-            .map(|f| {
-                let idx = track.keys.iter().position(|k| k.frame == f);
-                let interp = preset_interp_for_key(preset, &track.keys, idx);
-                json!({ "origFrame": f, "newFrame": f, "interp": motion_interp_json_val(interp) })
-            })
-            .collect();
-        res.stop = true;
-        res.set_layer_motion_preview = Some(None);
-        res.actions.push((
-            "animation.motion.editKeys",
-            json!({ "layer": ctx.layer_id.0, "channel": ch.id(), "edits": edits }),
-        ));
-    }
+    apply_layer_interp_to_targets(ctx, cur, graph, preset_interp_val(preset), res);
 }
 
 fn toggle_layer_breakdown(ctx: &ActiveLayerContext<'_>, cur: u32, graph: &CameraGraphState, next_bd: bool, res: &mut CameraMenuResult) {
     if ctx.locked {
         return;
     }
-    let Some(track) = ctx.motion.track(ctx.channel) else { return };
-    let frames = target_frames_for_channel(&track.keys, cur, &graph.layer_graph.selected_keys, true);
-    if frames.is_empty() {
-        return;
-    }
-    let edits: Vec<Value> = frames
+    let by_ch = collect_layer_tangent_targets(ctx, cur, graph);
+    let items: Vec<Value> = by_ch
         .into_iter()
-        .map(|f| json!({ "origFrame": f, "newFrame": f, "breakdown": next_bd }))
+        .map(|(ch, frames)| {
+            let edits: Vec<Value> = frames
+                .into_iter()
+                .map(|f| json!({ "origFrame": f, "newFrame": f, "breakdown": next_bd }))
+                .collect();
+            json!({ "channel": ch.id(), "edits": edits })
+        })
         .collect();
-    res.stop = true;
-    res.set_layer_motion_preview = Some(None);
-    res.actions.push((
-        "animation.motion.editKeys",
-        json!({ "layer": ctx.layer_id.0, "channel": ctx.channel.id(), "edits": edits }),
-    ));
+    if !items.is_empty() {
+        res.stop = true;
+        res.set_layer_motion_preview = Some(None);
+        res.actions.push(("animation.motion.batchEditKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -987,8 +1148,8 @@ fn paint_layer_frame_field(
             }),
         ));
         graph.layer_graph.selected_keys.clear();
-        graph.layer_graph.selected_keys.insert(nf);
-        graph.layer_graph.key_anchor = Some(nf);
+        graph.layer_graph.selected_keys.insert((ch, nf));
+        graph.layer_graph.key_anchor = Some((ch, nf));
         ui.ctx().data_mut(|d| d.remove::<u32>(f_draft_id));
     } else if !f_resp.has_focus() && !f_resp.dragged() {
         ui.ctx().data_mut(|d| d.remove::<u32>(f_draft_id));
@@ -1006,6 +1167,7 @@ fn paint_layer_value_field(
     orig_frame: u32,
     has_key: bool,
     base_val: f32,
+    default_tangent: CameraInterp,
     esc_pressed: bool,
     res: &mut CameraMenuResult,
 ) {
@@ -1063,7 +1225,13 @@ fn paint_layer_value_field(
             res.set_layer_motion_preview = Some(None);
             res.actions.push((
                 "animation.motion.setKey",
-                json!({ "layer": ctx.layer_id.0, "frame": orig_frame, "channel": ch.id(), "value": clean }),
+                json!({
+                    "layer": ctx.layer_id.0,
+                    "frame": orig_frame,
+                    "channel": ch.id(),
+                    "value": clean,
+                    "interp": motion_interp_json_val(default_tangent),
+                }),
             ));
         } else {
             let preview_keys = preview_keys_with_value(keys, orig_frame, clean);
@@ -1103,7 +1271,7 @@ fn paint_layer_frame_value_fields(
     let cur = tl.current.min(tl.duration.max(1) - 1) as u32;
     let ch = ctx.channel;
     let keys = ctx.motion.track(ch).map_or(&[][..], |tr| tr.keys.as_slice());
-    let sel_key = primary_selected_scalar_key(keys, cur, &graph.layer_graph.selected_keys);
+    let sel_key = primary_selected_scalar_key(keys, ch, cur, &graph.layer_graph.selected_keys);
     let has_key = sel_key.is_some();
     let orig_frame = sel_key.map_or(cur, |k| k.frame);
     let active_preview = params
@@ -1122,7 +1290,20 @@ fn paint_layer_frame_value_fields(
     let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
     paint_layer_frame_field(ui, t, ctx, tl, orig_frame, has_key, esc_pressed, graph, res);
-    paint_layer_value_field(ui, ctx, params, keys, effective_motion, cur, orig_frame, has_key, base_val, esc_pressed, res);
+    paint_layer_value_field(
+        ui,
+        ctx,
+        params,
+        keys,
+        effective_motion,
+        cur,
+        orig_frame,
+        has_key,
+        base_val,
+        graph.default_tangent,
+        esc_pressed,
+        res,
+    );
 }
 
 fn paint_layer_tangent_buttons(
@@ -1132,11 +1313,9 @@ fn paint_layer_tangent_buttons(
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
-    ui.checkbox(&mut graph.apply_all_channels, RichText::new("All").small())
-        .on_hover_text("Apply tangent preset to all visible channels on this layer or active channel only");
     ui.add_enabled_ui(!ctx.locked, |ui| {
         for (preset, lbl, tip) in [
-            (LayerTangentPreset::Auto, "Auto", "Auto tangent (smooth, flat peaks/valleys, zero overshoot)"),
+            (LayerTangentPreset::Auto, "Auto", "Live Auto tangent (smooth, flat peaks/valleys, zero overshoot)"),
             (LayerTangentPreset::Flat, "Flat", "Flat horizontal tangent"),
             (LayerTangentPreset::Linear, "Linear", "Linear interpolation"),
             (LayerTangentPreset::Stepped, "Stepped", "Stepped / Hold interpolation"),
@@ -1146,6 +1325,14 @@ fn paint_layer_tangent_buttons(
                 apply_layer_tangent_preset(ctx, cur, graph, preset, res);
             }
         }
+        ui.menu_button(RichText::new("Ease").small(), |ui| {
+            for (lbl, cp1, cp2) in QUICK_EASE_PRESETS {
+                if ui.button(lbl).clicked() {
+                    apply_layer_interp_to_targets(ctx, cur, graph, CameraInterp::Bezier { cp1, cp2 }, res);
+                    ui.close();
+                }
+            }
+        });
     });
     ui.separator();
     ui.toggle_value(&mut graph.weighted_tangents, RichText::new("Weighted").small())
@@ -1153,7 +1340,7 @@ fn paint_layer_tangent_buttons(
     ui.toggle_value(&mut graph.unified_tangents, RichText::new("Unified").small())
         .on_hover_text("Unified tangents mirror slope across opposite handles of a key");
     let keys = ctx.motion.track(ctx.channel).map_or(&[][..], |tr| tr.keys.as_slice());
-    let sel_is_bd = primary_selected_scalar_key(keys, cur, &graph.layer_graph.selected_keys).is_some_and(|k| k.breakdown);
+    let sel_is_bd = primary_selected_scalar_key(keys, ctx.channel, cur, &graph.layer_graph.selected_keys).is_some_and(|k| k.breakdown);
     let bd_btn = egui::Button::new(RichText::new("Breakdown").small().color(if sel_is_bd { Color32::BLACK } else { BREAKDOWN_GREEN }))
         .fill(if sel_is_bd { BREAKDOWN_GREEN } else { Color32::TRANSPARENT })
         .stroke(Stroke::new(1.0, BREAKDOWN_GREEN.gamma_multiply(0.7)));
@@ -1191,14 +1378,17 @@ pub(crate) fn paint_layer_toolbar_primary_row(
     {
         graph.pending_fit = Some(GraphFitRequest::Selected);
     }
+    ui.toggle_value(&mut graph.auto_fit_on_select, RichText::new("Auto-Fit").small())
+        .on_hover_text("Auto-fit vertical view when isolating or switching channels");
     ui.separator();
     paint_layer_tangent_buttons(ui, &ctx, cur, graph, res);
 }
 
 pub(crate) fn paint_layer_toolbar_secondary_row(
     ui: &mut egui::Ui,
+    t: &Tokens,
     params: &CameraGraphParams<'_>,
-    graph: &CameraGraphState,
+    graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
     let cur = params.tl.current.min(params.tl.duration.max(1) - 1) as u32;
@@ -1232,11 +1422,31 @@ pub(crate) fn paint_layer_toolbar_secondary_row(
             let val = eval_channel_at_frame(ctx.motion, ctx.z_depth, ctx.channel, cur as usize);
             res.stop = true;
             res.set_layer_motion_preview = Some(None);
-            res.actions.push((
-                "animation.motion.setKey",
-                json!({ "layer": ctx.layer_id.0, "frame": cur, "channel": ctx.channel.id(), "value": val }),
-            ));
+            let mut obj = serde_json::Map::new();
+            obj.insert("layer".into(), json!(ctx.layer_id.0));
+            obj.insert("frame".into(), json!(cur));
+            obj.insert("channel".into(), json!(ctx.channel.id()));
+            obj.insert("value".into(), json!(val));
+            if track.is_none_or(|tr| tr.key_at(cur).is_none()) {
+                obj.insert("interp".into(), motion_interp_json_val(graph.default_tangent));
+            }
+            res.actions.push(("animation.motion.setKey", Value::Object(obj)));
         }
+        if ui
+            .add_enabled(!ctx.locked, egui::Button::new(RichText::new("Ins Key").small()))
+            .on_hover_text("Insert Key at Playhead preserving curve shape (I or Alt+Click on curve)")
+            .clicked()
+        {
+            emit_layer_insert_key_at(params.doc, cur, graph, res);
+        }
+        let can_del = !ctx.locked && !graph.layer_graph.selected_keys.is_empty();
+        let del_resp = ui
+            .add_enabled_ui(can_del, |ui| crate::icons::button(ui, "trash", 20.0, false, "Delete selected keys (Del / Backspace)"))
+            .inner;
+        if can_del && del_resp.clicked() {
+            emit_layer_batch_delete_from_doc(params.doc, graph, res);
+        }
+        paint_default_tangent_combo(ui, t, graph);
         let mut ak = params.layer_auto_key;
         if ui
             .checkbox(&mut ak, RichText::new("Auto-Key").small())
@@ -1251,27 +1461,53 @@ pub(crate) fn paint_layer_toolbar_secondary_row(
 
 // ---------- Plot rendering & interaction ----------
 
+fn unique_drag_frames(items: &[(AnimChannelId, u32)]) -> Vec<u32> {
+    let set: BTreeSet<u32> = items.iter().map(|&(_, f)| f).collect();
+    set.into_iter().collect()
+}
+
 fn build_preview_scalar_keys(
     base_keys: &[ScalarKey],
     layer_id: LayerId,
     ch: AnimChannelId,
     drag: Option<&LayerGraphKeyDrag>,
+    retime: Option<(&RetimePreviewCtx<'_>, &BTreeSet<(AnimChannelId, u32)>)>,
     len: usize,
 ) -> Vec<ScalarKey> {
     let mut out = base_keys.to_vec();
-    let Some(kd) = drag.filter(|d| d.layer_id == layer_id && d.channel == ch && (d.frame_delta != 0 || d.value_delta.abs() > 1e-5)) else {
-        return out;
-    };
     let max_f = (len.max(1) - 1) as u32;
-    let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, kd.frame_delta, max_f);
-    for k in &mut out {
-        if !kd.frames.contains(&k.frame) {
-            continue;
+    if let Some(kd) = drag.filter(|d| d.layer_id == layer_id && (d.frame_delta != 0 || d.value_delta.abs() > 1e-5)) {
+        if !kd.items.iter().any(|&(ich, _)| ich == ch) {
+            return out;
         }
-        k.frame = (i64::from(k.frame) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32;
-        k.value = clamp_channel_val(ch, k.value + kd.value_delta);
+        let all_frames = unique_drag_frames(&kd.items);
+        let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&all_frames, kd.frame_delta, max_f);
+        for k in &mut out {
+            if !kd.items.contains(&(ch, k.frame)) {
+                continue;
+            }
+            k.frame = (i64::from(k.frame) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32;
+            if kd.channel == ch {
+                k.value = clamp_channel_val(ch, k.value + kd.value_delta);
+            }
+        }
+        out.sort_by_key(|k| k.frame);
+        return out;
     }
-    out.sort_by_key(|k| k.frame);
+    if let Some((rctx, selected)) = retime
+        && !rctx.locked
+    {
+        let (_, lo, hi) = ch.bounds();
+        for k in &mut out {
+            if selected.contains(&(ch, k.frame)) {
+                k.frame = compute_retime_frame(k.frame, rctx.drag, rctx.content_x0, rctx.p, max_f);
+                if rctx.drag.single_channel {
+                    k.value = compute_retime_val(k.value, rctx.drag, rctx.scale, lo, hi);
+                }
+            }
+        }
+        out.sort_by_key(|k| k.frame);
+    }
     out
 }
 
@@ -1287,6 +1523,7 @@ fn channel_points_from_scalar(keys: &[ScalarKey]) -> Vec<ChannelPoint> {
 }
 
 fn layer_channel_scale(
+    layer_id: LayerId,
     ch: AnimChannelId,
     pts: &[ChannelPoint],
     graph: &CameraGraphState,
@@ -1297,11 +1534,19 @@ fn layer_channel_scale(
     {
         return ChannelScale { min_v: kd.locked_scale.0, max_v: kd.locked_scale.1, rect };
     }
+    if let Some(rb) = &graph.retime_box_drag
+        && rb.single_channel
+        && let Some((min_v, max_v)) = rb.locked_scale
+        && graph.layer_graph.selected_keys.iter().any(|&(c, _)| c == ch)
+    {
+        return ChannelScale { min_v, max_v, rect };
+    }
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
-    let use_sel = graph.y_frame_selected && !graph.layer_graph.selected_keys.is_empty();
+    let has_sel_for_ch = graph.layer_graph.selected_keys.iter().any(|&(c, _)| c == ch);
+    let use_sel = graph.y_frame_selected && has_sel_for_ch;
     for pt in pts {
-        if use_sel && !graph.layer_graph.selected_keys.contains(&pt.frame) {
+        if use_sel && !graph.layer_graph.selected_keys.contains(&(ch, pt.frame)) {
             continue;
         }
         lo = lo.min(pt.val);
@@ -1313,6 +1558,9 @@ fn layer_channel_scale(
             hi = hi.max(pt.val);
         }
     }
+    if lo.is_finite() && hi.is_finite() && !graph.y_frame_selected {
+        extend_extrema_with_bezier_handles(pts, false, &mut lo, &mut hi);
+    }
     let (base_lo, base_hi) = if !lo.is_finite() || !hi.is_finite() {
         let half = layer_channel_default_half_span(ch);
         let center = ch.bounds().0;
@@ -1321,11 +1569,13 @@ fn layer_channel_scale(
         let half = layer_channel_default_half_span(ch);
         (lo - half, hi + half)
     } else {
-        let pad = (hi - lo) * 0.16;
+        let pad = (hi - lo) * 0.18;
         (lo - pad, hi + pad)
     };
-    let yz = graph.y_zoom.clamp(0.1, 20.0);
-    let mid = 0.5 * (base_lo + base_hi) + graph.y_pan * (base_hi - base_lo);
+    let view_key = CameraGraphState::layer_y_view_key(layer_id.0, ch);
+    let (yz_raw, yp) = graph.y_view_for(&view_key);
+    let yz = yz_raw.clamp(0.1, 20.0);
+    let mid = 0.5 * (base_lo + base_hi) + yp * (base_hi - base_lo);
     let half_scaled = 0.5 * (base_hi - base_lo) / yz;
     ChannelScale { min_v: mid - half_scaled, max_v: mid + half_scaled, rect }
 }
@@ -1350,21 +1600,25 @@ fn effective_layer_point_interp(
     pt.interp
 }
 
-fn is_layer_key_selected(
-    kf: u32,
-    layer_id: LayerId,
-    ch: AnimChannelId,
-    len: usize,
-    lg: &LayerGraphState,
-) -> bool {
-    if let Some(kd) = lg.key_drag.as_ref().filter(|d| d.layer_id == layer_id && d.channel == ch && d.frame_delta != 0) {
-        let max_f = (len.max(1) - 1) as u32;
-        let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, kd.frame_delta, max_f);
-        if kd.frames.iter().any(|&orig| (i64::from(orig) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32 == kf) {
+fn is_layer_key_selected(kf: u32, ch: AnimChannelId, cctx: &LayerCurvePaintCtx<'_>) -> bool {
+    let max_f = (cctx.len.max(1) - 1) as u32;
+    if let Some(rb) = cctx.retime_drag.filter(|_| !cctx.locked) {
+        return cctx
+            .lg
+            .selected_keys
+            .iter()
+            .any(|&(c, orig)| c == ch && compute_retime_frame(orig, rb, cctx.content_x0, cctx.p, max_f) == kf);
+    }
+    if let Some(kd) = cctx.lg.key_drag.as_ref().filter(|d| d.layer_id == cctx.layer_id && d.frame_delta != 0) {
+        let all_frames = unique_drag_frames(&kd.items);
+        let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&all_frames, kd.frame_delta, max_f);
+        if kd.items.iter().any(|&(ich, orig)| {
+            ich == ch && (i64::from(orig) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32 == kf
+        }) {
             return true;
         }
     }
-    lg.active_channel == Some(ch) && lg.selected_keys.contains(&kf)
+    cctx.lg.selected_keys.contains(&(ch, kf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1382,14 +1636,14 @@ fn paint_layer_grid_and_axes(
 ) {
     painter.rect_filled(plot_rect, CornerRadius::ZERO, t.chrome);
     let grid_stroke = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
-    let dec = layer_channel_decimals(ch);
     let unit = layer_channel_unit(ch);
+    let step_val = (scale.max_v - scale.min_v).abs() * 0.25;
     for step in 0..=4 {
         let frac = step as f32 / 4.0;
         let y = plot_rect.top() + GRAPH_PAD_Y + frac * (plot_rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
         painter.line_segment([pos2(plot_rect.left(), y), pos2(plot_rect.right(), y)], grid_stroke);
         let val = scale.val_of(y);
-        let txt = format!("{val:.dec$}{unit}");
+        let txt = format_graph_axis_val(val, step_val, unit);
         painter.text(pos2(plot_rect.left() + 4.0, y - 2.0), Align2::LEFT_BOTTOM, txt, FontId::monospace(9.0), t.text_dim);
     }
     timeline_ruler::paint_adaptive_grid(painter, t, plot_rect, content_x0, p, fps, 0..=len.saturating_sub(1));
@@ -1402,12 +1656,15 @@ fn paint_layer_grid_and_axes(
 struct LayerCurvePaintCtx<'a> {
     t: &'a Tokens,
     layer_id: LayerId,
+    locked: bool,
+    motion: &'a LayerMotion,
     content_x0: f32,
     p: f32,
     first_vis: usize,
     last_vis: usize,
     len: usize,
     lg: &'a LayerGraphState,
+    retime_drag: Option<&'a RetimeBoxDrag>,
 }
 
 fn paint_layer_channel_curve(
@@ -1422,7 +1679,21 @@ fn paint_layer_channel_curve(
     let base_col = layer_channel_color(ch);
     let col = if active { base_col } else { base_col.gamma_multiply(0.58) };
     let width = if active { 2.0 } else { 1.35 };
-    for win in pts.windows(2) {
+    if let Some(tr) = cctx.motion.track(ch) {
+        paint_infinity_dashed_preview(
+            painter,
+            tr,
+            scale,
+            cctx.content_x0,
+            cctx.p,
+            cctx.first_vis,
+            cctx.last_vis,
+            ch.bounds(),
+            false,
+            col,
+        );
+    }
+    for (seg_idx, win) in pts.windows(2).enumerate() {
         let [a, b] = [win[0], win[1]];
         if (b.frame as usize) < cctx.first_vis || (a.frame as usize) > cctx.last_vis {
             continue;
@@ -1437,10 +1708,16 @@ fn paint_layer_channel_curve(
             painter.line_segment([pos2(x1, ya), pos2(x1, yb)], Stroke::new(1.0, col.gamma_multiply(0.65)));
             continue;
         }
+        let eval_interp = if interp == CameraInterp::Auto {
+            resolve_segment_bezier_cps(pts, seg_idx, interp, false)
+                .map_or(CameraInterp::EaseInOut, |(cp1, cp2)| CameraInterp::Bezier { cp1, cp2 })
+        } else {
+            interp
+        };
         pts_scratch.clear();
         for s in 0..=CURVE_SUBSTEPS {
             let t_norm = s as f64 / CURVE_SUBSTEPS as f64;
-            let u = interp.eval_f64(t_norm);
+            let u = eval_interp.eval_f64(t_norm);
             let val = (f64::from(a.val) + (f64::from(b.val) - f64::from(a.val)) * u) as f32;
             pts_scratch.push(pos2(x0 + (x1 - x0) * (t_norm as f32), scale.y_of(val)));
         }
@@ -1452,7 +1729,7 @@ fn paint_layer_channel_curve(
             continue;
         }
         let center = pos2(cctx.content_x0 + (kf as f32 + 0.5) * cctx.p, scale.y_of(pt.val));
-        let sel = is_layer_key_selected(pt.frame, cctx.layer_id, ch, cctx.len, cctx.lg);
+        let sel = is_layer_key_selected(pt.frame, ch, cctx);
         paint_key_marker(painter, cctx.t, center, sel, active, pt.breakdown, col);
     }
 }
@@ -1469,11 +1746,11 @@ fn collect_layer_bezier_handles(
     let layer_id = ctx.layer_id;
     let ch = ctx.channel;
     let mut out = Vec::new();
-    let has_sel = !lg.selected_keys.is_empty();
+    let has_sel = lg.selected_keys.iter().any(|&(c, _)| c == ch);
     for (seg_idx, win) in pts.windows(2).enumerate() {
         let [a, b] = [win[0], win[1]];
         let show = if has_sel {
-            lg.selected_keys.contains(&a.frame) || lg.selected_keys.contains(&b.frame)
+            lg.selected_keys.contains(&(ch, a.frame)) || lg.selected_keys.contains(&(ch, b.frame))
         } else {
             (a.frame as usize..=b.frame as usize).contains(&cur)
         };
@@ -1484,18 +1761,21 @@ fn collect_layer_bezier_handles(
             continue;
         }
         let interp = effective_layer_point_interp(layer_id, a, ch, lg.bezier_drag);
-        let Some((cp1, cp2)) = canonical_bezier_cps(interp) else { continue };
+        let Some((cp1, cp2)) = resolve_segment_bezier_cps(pts, seg_idx, interp, false) else { continue };
         let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
         let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
         let y0 = scale.y_of(a.val);
-        let mut y1 = scale.y_of(b.val);
-        if (y1 - y0).abs() < 2.0 {
-            y1 = y0 - 24.0;
-        }
+        let y1 = scale.y_of(b.val);
         let p0 = pos2(x0, y0);
         let p1 = pos2(x1, y1);
-        let h1 = pos2(x0 + (x1 - x0) * cp1[0], y0 + (y1 - y0) * cp1[1]);
-        let h2 = pos2(x0 + (x1 - x0) * cp2[0], y0 + (y1 - y0) * cp2[1]);
+        let (h1, h2) = if (y1 - y0).abs() < 2.0 {
+            (pos2(x0 + (x1 - x0) * cp1[0], y0), pos2(x0 + (x1 - x0) * cp2[0], y0))
+        } else {
+            (
+                pos2(x0 + (x1 - x0) * cp1[0], y0 + (y1 - y0) * cp1[1]),
+                pos2(x0 + (x1 - x0) * cp2[0], y0 + (y1 - y0) * cp2[1]),
+            )
+        };
         out.push(BezierHandleVisual { seg_idx, key_frame: a.frame, cp1, cp2, p0, p1, h1, h2 });
     }
     out
@@ -1509,11 +1789,15 @@ fn build_layer_bezier_drag(
     handle_idx: u8,
 ) -> LayerBezierHandleDrag {
     let paired = if handle_idx == 1 && hv.seg_idx > 0 {
-        pts.get(hv.seg_idx - 1)
-            .and_then(|prev| canonical_bezier_cps(prev.interp).map(|(cp1, cp2)| (prev.frame, cp1, cp2)))
+        pts.get(hv.seg_idx - 1).and_then(|prev| {
+            resolve_segment_bezier_cps(pts, hv.seg_idx - 1, prev.interp, false)
+                .map(|(cp1, cp2)| (prev.frame, cp1, cp2))
+        })
     } else if handle_idx == 2 && hv.seg_idx + 2 < pts.len() {
-        pts.get(hv.seg_idx + 1)
-            .and_then(|next_k| canonical_bezier_cps(next_k.interp).map(|(cp1, cp2)| (next_k.frame, cp1, cp2)))
+        pts.get(hv.seg_idx + 1).and_then(|next_k| {
+            resolve_segment_bezier_cps(pts, hv.seg_idx + 1, next_k.interp, false)
+                .map(|(cp1, cp2)| (next_k.frame, cp1, cp2))
+        })
     } else {
         None
     };
@@ -1547,10 +1831,7 @@ fn paired_layer_segment_endpoints(
     let x0 = content_x0 + (a.frame as f32 + 0.5) * p;
     let x1 = content_x0 + (b.frame as f32 + 0.5) * p;
     let y0 = scale.y_of(a.val);
-    let mut y1 = scale.y_of(b.val);
-    if (y1 - y0).abs() < 2.0 {
-        y1 = y0 - 24.0;
-    }
+    let y1 = scale.y_of(b.val);
     Some((pos2(x0, y0), pos2(x1, y1)))
 }
 
@@ -1566,11 +1847,21 @@ fn update_layer_bezier_drag(
     let Some(mut bd) = graph.layer_graph.bezier_drag else { return };
     let Some(hv) = handles.iter().find(|h| h.key_frame == bd.key_frame) else { return };
     let dx = (hv.p1.x - hv.p0.x).max(1.0);
-    let dy = if (hv.p1.y - hv.p0.y).abs() < 2.0 { -24.0 } else { hv.p1.y - hv.p0.y };
+    let is_flat = (hv.p1.y - hv.p0.y).abs() < 2.0;
     let mut nx = ((pos.x - hv.p0.x) / dx).clamp(0.0, 1.0);
     if !graph.weighted_tangents {
         nx = if bd.handle_idx == 1 { 0.33 } else { 0.67 };
     }
+    if is_flat {
+        if bd.handle_idx == 1 {
+            bd.cp1[0] = nx;
+        } else {
+            bd.cp2[0] = nx;
+        }
+        graph.layer_graph.bezier_drag = Some(bd);
+        return;
+    }
+    let dy = hv.p1.y - hv.p0.y;
     let ny = ((pos.y - hv.p0.y) / dy).clamp(-MAX_BEZIER_Y, MAX_BEZIER_Y);
     if bd.handle_idx == 1 {
         bd.cp1 = [nx, ny];
@@ -1580,9 +1871,10 @@ fn update_layer_bezier_drag(
     if graph.unified_tangents
         && let Some(pf) = bd.paired_key_frame
         && let Some((pp0, pp1)) = paired_layer_segment_endpoints(pf, handles, pts, scale, content_x0, p)
+        && (pp1.y - pp0.y).abs() >= 2.0
     {
         let p_dx = (pp1.x - pp0.x).max(1.0);
-        let p_dy = if (pp1.y - pp0.y).abs() < 2.0 { -24.0 } else { pp1.y - pp0.y };
+        let p_dy = pp1.y - pp0.y;
         if bd.handle_idx == 1 {
             let hx = hv.p0.x + dx * bd.cp1[0];
             let hy = hv.p0.y + dy * bd.cp1[1];
@@ -1637,6 +1929,87 @@ struct LayerPlotInteractCtx<'a> {
     scales: &'a BTreeMap<AnimChannelId, ChannelScale>,
     handles: &'a [BezierHandleVisual],
     active_pts: &'a [ChannelPoint],
+    sel_box: Option<(Rect, bool, f32, f32, f32, f32)>,
+}
+
+fn layer_selection_screen_box(
+    ctx: &ActiveLayerContext<'_>,
+    scales: &BTreeMap<AnimChannelId, ChannelScale>,
+    content_x0: f32,
+    p: f32,
+    lg: &LayerGraphState,
+) -> Option<(Rect, bool, f32, f32, f32, f32)> {
+    if lg.selected_keys.len() < 2 {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_f = f32::INFINITY;
+    let mut max_f = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut chs = BTreeSet::new();
+    for &(ch, f) in &lg.selected_keys {
+        let Some(&sc) = scales.get(&ch) else { continue };
+        let Some(k) = ctx.motion.track(ch).and_then(|tr| tr.key_at(f)) else { continue };
+        let x = content_x0 + (f as f32 + 0.5) * p;
+        let y = sc.y_of(k.value);
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        min_f = min_f.min(f as f32);
+        max_f = max_f.max(f as f32);
+        min_v = min_v.min(k.value);
+        max_v = max_v.max(k.value);
+        chs.insert(ch);
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    let r = Rect::from_min_max(pos2(min_x - 6.0, min_y - 6.0), pos2(max_x + 6.0, max_y + 6.0));
+    Some((r, chs.len() == 1, min_f, max_f, min_v, max_v))
+}
+
+fn commit_layer_retime_box(
+    drag: RetimeBoxDrag,
+    ictx: &LayerPlotInteractCtx<'_>,
+    lg: &mut LayerGraphState,
+    res: &mut CameraMenuResult,
+) {
+    if ictx.ctx.locked {
+        return;
+    }
+    let max_f = ictx.len.saturating_sub(1) as u32;
+    let mut by_ch: BTreeMap<AnimChannelId, Vec<Value>> = BTreeMap::new();
+    let mut new_sel = BTreeSet::new();
+    for &(ch, f) in &lg.selected_keys {
+        let Some(k) = ictx.ctx.motion.track(ch).and_then(|tr| tr.key_at(f)) else { continue };
+        let nf = compute_retime_frame(f, &drag, ictx.content_x0, ictx.p, max_f);
+        let (_, lo, hi) = ch.bounds();
+        let nv = if drag.single_channel
+            && let Some(&sc) = ictx.scales.get(&ch)
+        {
+            compute_retime_val(k.value, &drag, sc, lo, hi)
+        } else {
+            k.value
+        };
+        new_sel.insert((ch, nf));
+        by_ch.entry(ch).or_default().push(json!({ "origFrame": f, "newFrame": nf, "value": nv }));
+    }
+    let items: Vec<Value> = by_ch.into_iter().map(|(c, edits)| json!({ "channel": c.id(), "edits": edits })).collect();
+    if !items.is_empty() {
+        res.stop = true;
+        res.set_layer_motion_preview = Some(None);
+        lg.selected_keys = new_sel;
+        lg.key_anchor = lg.selected_keys.iter().next_back().copied();
+        res.actions.push((
+            "animation.motion.batchEditKeys",
+            json!({ "layer": ictx.ctx.layer_id.0, "items": items, "slideBreakdowns": true }),
+        ));
+    }
 }
 
 fn handle_layer_drag_start(
@@ -1671,30 +2044,24 @@ fn handle_layer_drag_start(
             }
         }
         if let Some((kf, ch)) = find_hit_layer_key(pos, ictx.ctx, ictx.scales, ictx.content_x0, ictx.p, &graph.layer_graph) {
-            let ch_changed = graph.layer_graph.active_channel != Some(ch);
             graph.layer_graph.active_channel = Some(ch);
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            if ch_changed {
-                graph.layer_graph.selected_keys.clear();
-                graph.layer_graph.selected_keys.insert(kf);
-                graph.layer_graph.key_anchor = Some(kf);
-            } else if !graph.layer_graph.selected_keys.contains(&kf) {
+            if !graph.layer_graph.selected_keys.contains(&(ch, kf)) {
                 if !ctrl {
                     graph.layer_graph.selected_keys.clear();
                 }
-                graph.layer_graph.selected_keys.insert(kf);
-                graph.layer_graph.key_anchor = Some(kf);
+                graph.layer_graph.selected_keys.insert((ch, kf));
+                graph.layer_graph.key_anchor = Some((ch, kf));
             }
-            let track = ictx.ctx.motion.track(ch);
-            let frames: Vec<u32> = graph
+            let items: Vec<(AnimChannelId, u32)> = graph
                 .layer_graph
                 .selected_keys
                 .iter()
                 .copied()
-                .filter(|&f| track.is_some_and(|t| t.key_at(f).is_some()))
+                .filter(|&(c, f)| ictx.ctx.motion.track(c).is_some_and(|t| t.key_at(f).is_some()))
                 .collect();
-            let frames = if frames.is_empty() { vec![kf] } else { frames };
-            let start_val = track.and_then(|t| t.key_at(kf)).map_or(0.0, |k| k.value);
+            let items = if items.is_empty() { vec![(ch, kf)] } else { items };
+            let start_val = ictx.ctx.motion.track(ch).and_then(|t| t.key_at(kf)).map_or(0.0, |k| k.value);
             let ch_scale = ictx.scales.get(&ch).copied().unwrap_or(ChannelScale {
                 min_v: -1.0,
                 max_v: 1.0,
@@ -1704,7 +2071,7 @@ fn handle_layer_drag_start(
                 layer_id: ictx.ctx.layer_id,
                 channel: ch,
                 grab_frame: kf,
-                frames,
+                items,
                 start_pos: pos,
                 start_val,
                 locked_scale: (ch_scale.min_v, ch_scale.max_v),
@@ -1712,6 +2079,38 @@ fn handle_layer_drag_start(
                 value_delta: 0.0,
                 axis_lock: KeyDragAxisLock::Free,
                 moved: false,
+            });
+            graph.layer_graph.box_select = None;
+            return;
+        }
+        if let Some((sr, single, min_f, max_f, min_v, max_v)) = ictx.sel_box
+            && let Some(edge) = hit_test_retime_box_edge(pos, sr, single)
+        {
+            let locked_scale = single.then(|| {
+                let target_ch = graph
+                    .layer_graph
+                    .selected_keys
+                    .iter()
+                    .next()
+                    .map_or(ictx.ctx.channel, |&(c, _)| c);
+                let sc = ictx.scales.get(&target_ch).copied().unwrap_or(ChannelScale {
+                    min_v: -1.0,
+                    max_v: 1.0,
+                    rect: ictx.plot_rect,
+                });
+                (sc.min_v, sc.max_v)
+            });
+            graph.retime_box_drag = Some(RetimeBoxDrag {
+                edge,
+                start_pos: pos,
+                orig_rect: sr,
+                orig_min_f: min_f,
+                orig_max_f: max_f,
+                orig_min_v: min_v,
+                orig_max_v: max_v,
+                current_pos: pos,
+                single_channel: single,
+                locked_scale,
             });
             graph.layer_graph.box_select = None;
             return;
@@ -1724,6 +2123,35 @@ fn handle_layer_drag_start(
         return;
     }
     graph.layer_graph.box_select = Some((pos, pos));
+}
+
+fn build_multi_channel_layer_motion_preview(
+    doc_id: u64,
+    layer_id: LayerId,
+    frame: usize,
+    base: &LayerMotion,
+    kd: &LayerGraphKeyDrag,
+    len: usize,
+) -> LayerMotionLivePreview {
+    let mut motion = base.clone();
+    let channels: BTreeSet<AnimChannelId> = kd.items.iter().map(|&(c, _)| c).collect();
+    for ch in channels {
+        if let Some(base_tr) = base.track(ch) {
+            let preview_keys = build_preview_scalar_keys(&base_tr.keys, layer_id, ch, Some(kd), None, len);
+            let (def, min, max) = ch.bounds();
+            let track = motion.tracks.entry(ch).or_default();
+            track.keys = preview_keys;
+            track.normalize(def, min, max);
+        }
+    }
+    motion.sanitize();
+    LayerMotionLivePreview {
+        doc_id,
+        layer_id: layer_id.0,
+        frame,
+        motion,
+        dragging: true,
+    }
 }
 
 fn update_layer_key_drag(
@@ -1743,11 +2171,12 @@ fn update_layer_key_drag(
         kd.axis_lock = KeyDragAxisLock::Free;
     }
     let max_f = (ictx.len.max(1) - 1) as u32;
+    let all_frames = unique_drag_frames(&kd.items);
     kd.frame_delta = if kd.axis_lock == KeyDragAxisLock::Vertical {
         0
     } else {
         let raw_delta = (delta.x / ictx.p).round() as i32;
-        crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, raw_delta, max_f)
+        crate::panels::timeline_motion_row::clamp_motion_drag_delta(&all_frames, raw_delta, max_f)
     };
     let scale = ChannelScale { min_v: kd.locked_scale.0, max_v: kd.locked_scale.1, rect: ictx.plot_rect };
     let plot_h = (scale.rect.height() - 2.0 * GRAPH_PAD_Y).max(1.0);
@@ -1772,16 +2201,14 @@ fn update_layer_key_drag(
         PLAYHEAD_YELLOW,
     );
 
-    if let Some(track) = ictx.ctx.motion.track(kd.channel) {
-        let preview_keys = build_preview_scalar_keys(&track.keys, kd.layer_id, kd.channel, Some(&kd), ictx.len);
-        res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
+    if !kd.items.is_empty() {
+        res.set_layer_motion_preview = Some(Some(build_multi_channel_layer_motion_preview(
             ictx.ctx.doc_id,
             kd.layer_id,
             ictx.cur,
             ictx.ctx.motion,
-            kd.channel,
-            &preview_keys,
-            true,
+            &kd,
+            ictx.len,
         )));
     }
     graph.layer_graph.key_drag = Some(kd);
@@ -1795,44 +2222,62 @@ fn commit_layer_key_drag(
     res: &mut CameraMenuResult,
 ) {
     res.set_layer_motion_preview = Some(None);
-    if !kd.moved || ctx.locked {
+    if !kd.moved || ctx.locked || kd.items.is_empty() {
         return;
     }
-    let Some(track) = ctx.motion.track(kd.channel) else { return };
     let max_f = (len.max(1) - 1) as u32;
-    let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&kd.frames, kd.frame_delta, max_f);
+    let all_frames = unique_drag_frames(&kd.items);
+    let clamped_delta = crate::panels::timeline_motion_row::clamp_motion_drag_delta(&all_frames, kd.frame_delta, max_f);
     if clamped_delta == 0 && kd.value_delta.abs() <= 1e-5 {
         return;
     }
-    let mut edits = Vec::with_capacity(kd.frames.len());
+    let mut by_ch: BTreeMap<AnimChannelId, Vec<Value>> = BTreeMap::new();
     let mut new_sel = BTreeSet::new();
-    for orig_f in kd.frames {
-        let Some(src) = track.key_at(orig_f) else { continue };
+    for (ich, orig_f) in kd.items {
+        let Some(src) = ctx.motion.track(ich).and_then(|tr| tr.key_at(orig_f)) else { continue };
         let nf = (i64::from(orig_f) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32;
         let mut obj = serde_json::Map::new();
         obj.insert("origFrame".into(), json!(orig_f));
         obj.insert("newFrame".into(), json!(nf));
-        if kd.value_delta.abs() > 1e-5 {
-            let nv = clamp_channel_val(kd.channel, src.value + kd.value_delta);
+        if ich == kd.channel && kd.value_delta.abs() > 1e-5 {
+            let nv = clamp_channel_val(ich, src.value + kd.value_delta);
             obj.insert("value".into(), json!(nv));
         }
-        edits.push(Value::Object(obj));
-        new_sel.insert(nf);
+        by_ch.entry(ich).or_default().push(Value::Object(obj));
+        new_sel.insert((ich, nf));
     }
-    if !edits.is_empty() {
-        res.stop = true;
+    if by_ch.is_empty() {
+        return;
+    }
+    res.stop = true;
+    if by_ch.len() == 1 {
+        if let Some((ich, edits)) = by_ch.into_iter().next() {
+            res.actions.push((
+                "animation.motion.editKeys",
+                json!({
+                    "layer": kd.layer_id.0,
+                    "channel": ich.id(),
+                    "edits": edits,
+                    "slideBreakdowns": true,
+                }),
+            ));
+        }
+    } else {
+        let items: Vec<Value> = by_ch
+            .into_iter()
+            .map(|(ich, edits)| json!({ "channel": ich.id(), "edits": edits }))
+            .collect();
         res.actions.push((
-            "animation.motion.editKeys",
+            "animation.motion.batchEditKeys",
             json!({
                 "layer": kd.layer_id.0,
-                "channel": kd.channel.id(),
-                "edits": edits,
+                "items": items,
                 "slideBreakdowns": true,
             }),
         ));
-        lg.selected_keys = new_sel;
-        lg.key_anchor = lg.selected_keys.iter().next_back().copied();
     }
+    lg.selected_keys = new_sel;
+    lg.key_anchor = lg.selected_keys.iter().next_back().copied();
 }
 
 fn apply_layer_box_select(
@@ -1841,27 +2286,28 @@ fn apply_layer_box_select(
     ictx: &LayerPlotInteractCtx<'_>,
     lg: &mut LayerGraphState,
 ) {
-    let ch = ictx.ctx.channel;
-    let mut hit_frames = BTreeSet::new();
-    if let (Some(&scale), Some(track)) = (ictx.scales.get(&ch), ictx.ctx.motion.track(ch)) {
-        for k in &track.keys {
-            let pt = pos2(ictx.content_x0 + (k.frame as f32 + 0.5) * ictx.p, scale.y_of(k.value));
-            if box_rect.contains(pt) {
-                hit_frames.insert(k.frame);
+    let mut hit_keys = BTreeSet::new();
+    for &ch in &lg.visible_channels {
+        if let (Some(&scale), Some(track)) = (ictx.scales.get(&ch), ictx.ctx.motion.track(ch)) {
+            for k in &track.keys {
+                let pt = pos2(ictx.content_x0 + (k.frame as f32 + 0.5) * ictx.p, scale.y_of(k.value));
+                if box_rect.contains(pt) {
+                    hit_keys.insert((ch, k.frame));
+                }
             }
         }
     }
     let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
     if shift {
-        lg.selected_keys.extend(hit_frames);
+        lg.selected_keys.extend(hit_keys);
     } else if ctrl {
-        for f in hit_frames {
-            if !lg.selected_keys.remove(&f) {
-                lg.selected_keys.insert(f);
+        for item in hit_keys {
+            if !lg.selected_keys.remove(&item) {
+                lg.selected_keys.insert(item);
             }
         }
     } else {
-        lg.selected_keys = hit_frames;
+        lg.selected_keys = hit_keys;
     }
     lg.key_anchor = lg.selected_keys.iter().next_back().copied();
 }
@@ -1872,7 +2318,9 @@ fn handle_layer_drag_stop(
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
-    if let Some(kd) = graph.layer_graph.key_drag.take() {
+    if let Some(rb) = graph.retime_box_drag.take() {
+        commit_layer_retime_box(rb, ictx, &mut graph.layer_graph, res);
+    } else if let Some(kd) = graph.layer_graph.key_drag.take() {
         commit_layer_key_drag(kd, ictx.ctx, ictx.len, &mut graph.layer_graph, res);
     } else if let Some(bd) = graph.layer_graph.bezier_drag.take() {
         res.set_layer_motion_preview = Some(None);
@@ -1909,8 +2357,29 @@ fn handle_layer_click(
     ui: &egui::Ui,
     pos: Pos2,
     ictx: &LayerPlotInteractCtx<'_>,
-    lg: &mut LayerGraphState,
+    graph: &mut CameraGraphState,
+    res: &mut CameraMenuResult,
 ) {
+    if ui.input(|i| i.modifiers.alt) {
+        if !ictx.ctx.locked {
+            let f = ((pos.x - ictx.content_x0) / ictx.p.max(1.0) - 0.5)
+                .round()
+                .clamp(0.0, ictx.len.saturating_sub(1) as f32) as u32;
+            res.stop = true;
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push((
+                "animation.motion.insertKey",
+                json!({
+                    "layer": ictx.ctx.layer_id.0,
+                    "channel": ictx.ctx.channel.id(),
+                    "frame": f,
+                    "defaultInterp": motion_interp_json_val(graph.default_tangent),
+                }),
+            ));
+        }
+        return;
+    }
+    let lg = &mut graph.layer_graph;
     let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
     let Some((kf, ch)) = find_hit_layer_key(pos, ictx.ctx, ictx.scales, ictx.content_x0, ictx.p, lg) else {
         if !ctrl {
@@ -1919,14 +2388,9 @@ fn handle_layer_click(
         }
         return;
     };
-    let ch_changed = lg.active_channel != Some(ch);
     lg.active_channel = Some(ch);
-    if ch_changed {
-        lg.selected_keys.clear();
-        lg.key_anchor = None;
-    }
     if shift {
-        let anchor = lg.key_anchor.unwrap_or(kf);
+        let anchor = lg.key_anchor.filter(|&(c, _)| c == ch).map_or(kf, |(_, f)| f);
         let (lo, hi) = (anchor.min(kf), anchor.max(kf));
         if !ctrl {
             lg.selected_keys.clear();
@@ -1934,20 +2398,20 @@ fn handle_layer_click(
         if let Some(track) = ictx.ctx.motion.track(ch) {
             for k in &track.keys {
                 if (lo..=hi).contains(&k.frame) {
-                    lg.selected_keys.insert(k.frame);
+                    lg.selected_keys.insert((ch, k.frame));
                 }
             }
         }
-        lg.selected_keys.insert(kf);
+        lg.selected_keys.insert((ch, kf));
     } else if ctrl {
-        if !lg.selected_keys.remove(&kf) {
-            lg.selected_keys.insert(kf);
+        if !lg.selected_keys.remove(&(ch, kf)) {
+            lg.selected_keys.insert((ch, kf));
         }
-        lg.key_anchor = Some(kf);
+        lg.key_anchor = Some((ch, kf));
     } else {
         lg.selected_keys.clear();
-        lg.selected_keys.insert(kf);
-        lg.key_anchor = Some(kf);
+        lg.selected_keys.insert((ch, kf));
+        lg.key_anchor = Some((ch, kf));
     }
 }
 
@@ -1955,32 +2419,32 @@ fn handle_layer_delete_key(
     ui: &egui::Ui,
     resp: &egui::Response,
     ctx: &ActiveLayerContext<'_>,
-    lg: &mut LayerGraphState,
+    graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
     let text_focus = crate::shortcut_dispatch::Focus::of(ui.ctx()) == crate::shortcut_dispatch::Focus::Text;
-    if ctx.locked || text_focus || !(resp.hovered() || resp.has_focus()) {
+    if ctx.locked || text_focus || !(resp.hovered() || resp.has_focus() || graph.has_focus) || graph.layer_graph.selected_keys.is_empty() {
         return;
     }
     if !ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
         return;
     }
-    let Some(track) = ctx.motion.track(ctx.channel) else { return };
-    let del_frames: Vec<u32> = lg
-        .selected_keys
-        .iter()
-        .copied()
-        .filter(|&f| track.key_at(f).is_some())
+    let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
+    for &(ch, f) in &graph.layer_graph.selected_keys {
+        if ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
+            by_ch.entry(ch).or_default().push(f);
+        }
+    }
+    let items: Vec<Value> = by_ch
+        .into_iter()
+        .map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames }))
         .collect();
-    if !del_frames.is_empty() {
+    if !items.is_empty() {
         res.stop = true;
         res.set_layer_motion_preview = Some(None);
-        res.actions.push((
-            "animation.motion.deleteKey",
-            json!({ "layer": ctx.layer_id.0, "channel": ctx.channel.id(), "frames": del_frames }),
-        ));
-        lg.selected_keys.clear();
-        lg.key_anchor = None;
+        res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
+        graph.layer_graph.selected_keys.clear();
+        graph.layer_graph.key_anchor = None;
     }
 }
 
@@ -2031,10 +2495,11 @@ fn handle_layer_plot_interaction(
     graph: &mut CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
-    if (graph.layer_graph.has_active_drag() || graph.playhead_drag)
+    if (graph.layer_graph.has_active_drag() || graph.playhead_drag || graph.retime_box_drag.is_some())
         && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
     {
         graph.layer_graph.cancel_drag();
+        graph.retime_box_drag = None;
         graph.playhead_drag = false;
         res.set_layer_motion_preview = Some(None);
         return;
@@ -2043,7 +2508,9 @@ fn handle_layer_plot_interaction(
     let resp = ui.interact(ictx.plot_rect, egui::Id::unique("tl-layer-graph-plot"), Sense::click_and_drag());
     let ph_x = ictx.content_x0 + (ictx.cur as f32 + 0.5) * ictx.p;
     if graph.playhead_drag
-        || (!graph.layer_graph.has_active_drag() && resp.hover_pos().is_some_and(|hp| (hp.x - ph_x).abs() <= PLAYHEAD_HIT_PX))
+        || (!graph.layer_graph.has_active_drag()
+            && graph.retime_box_drag.is_none()
+            && resp.hover_pos().is_some_and(|hp| (hp.x - ph_x).abs() <= PLAYHEAD_HIT_PX))
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
@@ -2058,7 +2525,9 @@ fn handle_layer_plot_interaction(
     if resp.dragged_by(egui::PointerButton::Primary)
         && let Some(pos) = pointer
     {
-        if graph.layer_graph.bezier_drag.is_some() {
+        if let Some(rb) = &mut graph.retime_box_drag {
+            rb.current_pos = pos;
+        } else if graph.layer_graph.bezier_drag.is_some() {
             if let Some(&active_scale) = ictx.scales.get(&ictx.ctx.channel) {
                 update_layer_bezier_drag(pos, ictx.handles, ictx.active_pts, active_scale, ictx.content_x0, ictx.p, graph);
                 emit_layer_bezier_drag_preview(ictx, graph, res);
@@ -2107,9 +2576,75 @@ fn handle_layer_plot_interaction(
     if resp.clicked()
         && let Some(pos) = pointer
     {
-        handle_layer_click(ui, pos, ictx, &mut graph.layer_graph);
+        handle_layer_click(ui, pos, ictx, graph, res);
     }
-    handle_layer_delete_key(ui, &resp, ictx.ctx, &mut graph.layer_graph, res);
+    let ctx_f_id = egui::Id::unique("lg-plot-ctx-frame");
+    if resp.secondary_clicked()
+        && let Some(pos) = pointer
+    {
+        let f = ((pos.x - ictx.content_x0) / ictx.p.max(1.0) - 0.5)
+            .round()
+            .clamp(0.0, ictx.len.saturating_sub(1) as f32) as u32;
+        ui.ctx().data_mut(|d| d.insert_temp(ctx_f_id, f));
+    }
+    resp.context_menu(|ui| {
+        let ctx_f = ui.ctx().data(|d| d.get_temp::<u32>(ctx_f_id)).unwrap_or(ictx.cur as u32);
+        if ui.add_enabled(!ictx.ctx.locked, egui::Button::new("Insert Key Here")).clicked() {
+            res.stop = true;
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push((
+                "animation.motion.insertKey",
+                json!({
+                    "layer": ictx.ctx.layer_id.0,
+                    "channel": ictx.ctx.channel.id(),
+                    "frame": ctx_f,
+                    "defaultInterp": motion_interp_json_val(graph.default_tangent),
+                }),
+            ));
+            ui.close();
+        }
+        if ui.add_enabled(!ictx.ctx.locked && !graph.layer_graph.selected_keys.is_empty(), egui::Button::new("Delete Selected Key(s)")).clicked() {
+            let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
+            for &(ch, f) in &graph.layer_graph.selected_keys {
+                if ictx.ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
+                    by_ch.entry(ch).or_default().push(f);
+                }
+            }
+            let items: Vec<Value> = by_ch.into_iter().map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames })).collect();
+            if !items.is_empty() {
+                res.stop = true;
+                res.set_layer_motion_preview = Some(None);
+                res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ictx.ctx.layer_id.0, "items": items })));
+                graph.layer_graph.selected_keys.clear();
+                graph.layer_graph.key_anchor = None;
+            }
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("Tangent", |ui| {
+            for (lbl, preset) in [
+                ("Auto", LayerTangentPreset::Auto),
+                ("Flat", LayerTangentPreset::Flat),
+                ("Linear", LayerTangentPreset::Linear),
+                ("Stepped", LayerTangentPreset::Stepped),
+                ("Spline", LayerTangentPreset::Spline),
+            ] {
+                if ui.button(lbl).clicked() {
+                    apply_layer_tangent_preset(ictx.ctx, ictx.cur as u32, graph, preset, res);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Quick Ease", |ui| {
+            for (lbl, cp1, cp2) in QUICK_EASE_PRESETS {
+                if ui.button(lbl).clicked() {
+                    apply_layer_interp_to_targets(ictx.ctx, ictx.cur as u32, graph, CameraInterp::Bezier { cp1, cp2 }, res);
+                    ui.close();
+                }
+            }
+        });
+    });
+    handle_layer_delete_key(ui, &resp, ictx.ctx, graph, res);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2149,20 +2684,30 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
             .and_then(|m| m.track(ch))
             .or_else(|| ctx.motion.track(ch))
             .map_or(&[][..], |tr| tr.keys.as_slice());
-        let pkeys = build_preview_scalar_keys(base_keys, ctx.layer_id, ch, graph.layer_graph.key_drag.as_ref(), len);
-        let pts = channel_points_from_scalar(&pkeys);
-        let scale_pts = if graph.layer_graph.key_drag.is_some() {
-            channel_points_from_scalar(base_keys)
-        } else {
-            pts.clone()
-        };
-        scales.insert(ch, layer_channel_scale(ch, &scale_pts, graph, plot_rect));
-        preview_pts.insert(ch, pts);
+        let base_pts = channel_points_from_scalar(base_keys);
+        let sc = layer_channel_scale(ctx.layer_id, ch, &base_pts, graph, plot_rect);
+        let rctx = graph.retime_box_drag.as_ref().map(|drag| RetimePreviewCtx {
+            drag,
+            scale: sc,
+            content_x0,
+            p,
+            locked: ctx.locked,
+        });
+        let pkeys = build_preview_scalar_keys(
+            base_keys,
+            ctx.layer_id,
+            ch,
+            graph.layer_graph.key_drag.as_ref(),
+            rctx.as_ref().map(|r| (r, &graph.layer_graph.selected_keys)),
+            len,
+        );
+        scales.insert(ch, sc);
+        preview_pts.insert(ch, channel_points_from_scalar(&pkeys));
     }
     let active_scale = scales
         .get(&active_ch)
         .copied()
-        .unwrap_or_else(|| layer_channel_scale(active_ch, &[], graph, plot_rect));
+        .unwrap_or_else(|| layer_channel_scale(ctx.layer_id, active_ch, &[], graph, plot_rect));
 
     paint_layer_grid_and_axes(&painter, t, plot_rect, active_scale, active_ch, content_x0, p, params.tl.fps, len, cur);
 
@@ -2170,12 +2715,15 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
     let curve_ctx = LayerCurvePaintCtx {
         t,
         layer_id: ctx.layer_id,
+        locked: ctx.locked,
+        motion: preview_motion.unwrap_or(ctx.motion),
         content_x0,
         p,
         first_vis,
         last_vis,
         len,
         lg: &graph.layer_graph,
+        retime_drag: graph.retime_box_drag.as_ref(),
     };
     for (&ch, pts) in &preview_pts {
         if ch == active_ch {
@@ -2198,6 +2746,11 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
     };
     paint_bezier_handles(&painter, t, layer_channel_color(active_ch), &handles);
 
+    let sel_box = layer_selection_screen_box(&ctx, &scales, content_x0, p, &graph.layer_graph);
+    if let Some((sr, single, _, _, _, _)) = sel_box {
+        paint_retime_box_overlay(&painter, t, sr, single, graph.retime_box_drag.as_ref());
+    }
+
     let ictx = LayerPlotInteractCtx {
         plot_rect,
         ctx: &ctx,
@@ -2208,6 +2761,7 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
         scales: &scales,
         handles: &handles,
         active_pts: &active_pts,
+        sel_box,
     };
     let mut interact_scroll = GraphRulerScroll {
         scroll_x: params.scroll_x,
@@ -2382,7 +2936,7 @@ mod tests {
             json!({ "layer": hero_lid.0, "frame": 10, "channels": { "posX": 80.0, "fxWaveAmplitude": 18.0 } }),
         )
         .expect("key F10");
-        app.ui.timeline.camera_graph.layer_graph.selected_keys.insert(0);
+        app.ui.timeline.camera_graph.layer_graph.selected_keys.insert((AnimChannelId::PosX, 0));
 
         let mut h = egui_kittest::Harness::builder()
             .with_size(vec2(1080.0, 420.0))
@@ -2439,7 +2993,7 @@ mod tests {
             layer_id: hero_lid,
             channel: AnimChannelId::PosX,
             grab_frame: 0,
-            frames: vec![0],
+            items: vec![(AnimChannelId::PosX, 0)],
             start_pos: pos2(200.0, 200.0),
             start_val: 0.0,
             locked_scale: (-10.0, 100.0),
@@ -2481,7 +3035,7 @@ mod tests {
             layer_id: lid,
             channel: ch,
             grab_frame: 10,
-            frames: vec![0, 10],
+            items: vec![(ch, 0), (ch, 10)],
             start_pos: pos2(100.0, 100.0),
             start_val: 100.0,
             locked_scale: (0.0, 120.0),
@@ -2491,7 +3045,7 @@ mod tests {
             moved: true,
         };
         // Dragging [0, 10] left by -5 clamps rigidly to delta 0 -> spacing [0, 10] preserved and no key deleted.
-        let preview_0_10 = build_preview_scalar_keys(&keys_0_10, lid, ch, Some(&drag_at_zero), 24);
+        let preview_0_10 = build_preview_scalar_keys(&keys_0_10, lid, ch, Some(&drag_at_zero), None, 24);
         assert_eq!(preview_0_10.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![0, 10]);
 
         let mut motion_0_10 = LayerMotion::default();
@@ -2513,7 +3067,7 @@ mod tests {
             layer_id: lid,
             channel: ch,
             grab_frame: 10,
-            frames: vec![5, 10],
+            items: vec![(ch, 5), (ch, 10)],
             start_pos: pos2(100.0, 100.0),
             start_val: 100.0,
             locked_scale: (0.0, 120.0),
@@ -2522,7 +3076,7 @@ mod tests {
             axis_lock: KeyDragAxisLock::Horizontal,
             moved: true,
         };
-        let preview_5_10 = build_preview_scalar_keys(&keys_5_10, lid, ch, Some(&drag_5_10), 24);
+        let preview_5_10 = build_preview_scalar_keys(&keys_5_10, lid, ch, Some(&drag_5_10), None, 24);
         assert_eq!(preview_5_10.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![0, 5]);
 
         let mut motion_5_10 = LayerMotion::default();
@@ -2569,6 +3123,7 @@ mod tests {
             scales: &scales,
             handles: &[],
             active_pts: &[],
+            sel_box: None,
         };
         let mut bez_res = CameraMenuResult::default();
         emit_layer_bezier_drag_preview(&ictx, &graph, &mut bez_res);
@@ -2626,5 +3181,94 @@ mod tests {
         assert_eq!(layer_channel_unit(AnimChannelId::FxLineBoilScale), "px");
         assert_eq!(layer_channel_unit(AnimChannelId::FxDriftSpeedX), "px/s");
         assert_eq!(layer_channel_unit(AnimChannelId::FxDriftSpeedY), "px/s");
+    }
+
+    #[test]
+    fn layer_graph_multi_channel_key_drag_and_retime_box_live_preview() {
+        let lid = LayerId(12);
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 10.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 110.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: -5.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 10, value: 45.0, interp: CameraInterp::Linear, breakdown: false });
+
+        let ctx = ActiveLayerContext {
+            doc_id: 1,
+            layer_id: lid,
+            locked: false,
+            z_depth: 0.0,
+            motion: &motion,
+            channel: AnimChannelId::PosX,
+        };
+        let mut lg = LayerGraphState::default();
+        lg.selected_keys.insert((AnimChannelId::PosX, 0));
+        lg.selected_keys.insert((AnimChannelId::PosY, 0));
+
+        let drag = LayerGraphKeyDrag {
+            layer_id: lid,
+            channel: AnimChannelId::PosX,
+            grab_frame: 0,
+            items: vec![(AnimChannelId::PosX, 0), (AnimChannelId::PosY, 0)],
+            start_pos: pos2(100.0, 100.0),
+            start_val: 10.0,
+            locked_scale: (0.0, 120.0),
+            frame_delta: 4,
+            value_delta: 0.0,
+            axis_lock: KeyDragAxisLock::Horizontal,
+            moved: true,
+        };
+
+        // Preview shifts both PosX and PosY live before commit.
+        let px_prev = build_preview_scalar_keys(&motion.track(AnimChannelId::PosX).unwrap().keys, lid, AnimChannelId::PosX, Some(&drag), None, 24);
+        let py_prev = build_preview_scalar_keys(&motion.track(AnimChannelId::PosY).unwrap().keys, lid, AnimChannelId::PosY, Some(&drag), None, 24);
+        assert_eq!(px_prev.iter().map(|k| k.frame).collect::<Vec<_>>(), [4, 10]);
+        assert_eq!(py_prev.iter().map(|k| k.frame).collect::<Vec<_>>(), [4, 10]);
+
+        let mut res = CameraMenuResult::default();
+        commit_layer_key_drag(drag, &ctx, 24, &mut lg, &mut res);
+        assert_eq!(res.actions.len(), 1);
+        assert_eq!(res.actions[0].0, "animation.motion.batchEditKeys");
+        let items = res.actions[0].1["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 2);
+        let ch_names: BTreeSet<&str> = items.iter().filter_map(|it| it["channel"].as_str()).collect();
+        assert!(ch_names.contains("posX") && ch_names.contains("posY"));
+        for it in items {
+            assert_eq!(it["edits"][0]["origFrame"], 0);
+            assert_eq!(it["edits"][0]["newFrame"], 4);
+        }
+        assert!(lg.selected_keys.contains(&(AnimChannelId::PosX, 4)));
+        assert!(lg.selected_keys.contains(&(AnimChannelId::PosY, 4)));
+
+        // Active RetimeBoxDrag shifts preview key frames live before release.
+        let scale = ChannelScale {
+            min_v: 0.0,
+            max_v: 120.0,
+            rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(240.0, 120.0)),
+        };
+        let p = 10.0_f32;
+        let content_x0 = 0.0_f32;
+        let retime_drag = RetimeBoxDrag {
+            edge: crate::panels::timeline_camera_graph::RetimeBoxEdge::Right,
+            start_pos: pos2(105.0, 50.0),
+            orig_rect: Rect::from_min_max(pos2(5.0, 10.0), pos2(105.0, 110.0)),
+            orig_min_f: 0.0,
+            orig_max_f: 10.0,
+            orig_min_v: 10.0,
+            orig_max_v: 110.0,
+            current_pos: pos2(205.0, 50.0), // frame 20
+            single_channel: true,
+            locked_scale: Some((0.0, 120.0)),
+        };
+        let rctx = RetimePreviewCtx { drag: &retime_drag, scale, content_x0, p, locked: false };
+        let sel: BTreeSet<(AnimChannelId, u32)> = [(AnimChannelId::PosX, 0), (AnimChannelId::PosX, 10)].into_iter().collect();
+        let retimed = build_preview_scalar_keys(
+            &motion.track(AnimChannelId::PosX).unwrap().keys,
+            lid,
+            AnimChannelId::PosX,
+            None,
+            Some((&rctx, &sel)),
+            24,
+        );
+        assert_eq!(retimed.iter().map(|k| k.frame).collect::<Vec<_>>(), [0, 20]);
     }
 }

@@ -21,7 +21,8 @@ pub(crate) const MOTION_ROW_H: f32 = 20.0;
 /// Height of the collapsed Motion Keys toggle bar in Single-Row View.
 pub(crate) const MOTION_COLLAPSED_BAR_H: f32 = 14.0;
 
-const INTERP_MENU_CHOICES: [(CameraInterp, &str, &str); 5] = [
+const INTERP_MENU_CHOICES: [(CameraInterp, &str, &str); 6] = [
+    (CameraInterp::Auto, "Auto", "auto"),
     (CameraInterp::Hold, "Hold", "hold"),
     (CameraInterp::Linear, "Linear", "linear"),
     (CameraInterp::EaseIn, "Ease In", "easeIn"),
@@ -162,6 +163,7 @@ fn uniform_interp_at(motion: &LayerMotion, frame: u32) -> Option<CameraInterp> {
 
 fn interp_label(interp: CameraInterp) -> &'static str {
     match interp {
+        CameraInterp::Auto => "Auto",
         CameraInterp::Hold => "Hold",
         CameraInterp::Linear => "Linear",
         CameraInterp::EaseIn => "Ease In",

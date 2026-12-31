@@ -1175,6 +1175,7 @@ mod tests {
                 dof: CameraDof { enabled: true, focus_z: -100.0, focus_band: 40.0, aperture: 50.0, max_blur_radius: 18.0 },
                 haze: CameraHaze { enabled: true, start_z: 150.0, end_z: 900.0, density: 0.45, color_rgb: [0.7, 0.8, 0.9] },
                 depth_keys: Vec::new(),
+                ..CameraMultiplane::default()
             };
             mp.set_depth_key(CameraDepthKey {
                 frame: 0,
@@ -1195,6 +1196,7 @@ mod tests {
             track.multiplane = mp;
         }
         rig.active_camera_id = Some(cam_id);
+        rig.normalize();
         doc.cameras = Some(rig);
         doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
         doc.sync_legacy_timeline_camera();

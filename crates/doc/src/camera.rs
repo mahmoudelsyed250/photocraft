@@ -211,6 +211,7 @@ pub enum CameraInterp {
         cp1: [f32; 2],
         cp2: [f32; 2],
     },
+    Auto,
 }
 
 impl PartialEq for CameraInterp {
@@ -220,7 +221,8 @@ impl PartialEq for CameraInterp {
             | (Self::Linear, Self::Linear)
             | (Self::EaseIn, Self::EaseIn)
             | (Self::EaseOut, Self::EaseOut)
-            | (Self::EaseInOut, Self::EaseInOut) => true,
+            | (Self::EaseInOut, Self::EaseInOut)
+            | (Self::Auto, Self::Auto) => true,
             (Self::Bezier { cp1: a1, cp2: a2 }, Self::Bezier { cp1: b1, cp2: b2 }) => {
                 canon_bits(a1[0]) == canon_bits(b1[0])
                     && canon_bits(a1[1]) == canon_bits(b1[1])
@@ -249,6 +251,7 @@ impl Hash for CameraInterp {
                 canon_bits(cp2[0]).hash(state);
                 canon_bits(cp2[1]).hash(state);
             }
+            Self::Auto => 6u8.hash(state),
         }
     }
 }
@@ -287,7 +290,7 @@ impl CameraInterp {
             Self::Linear => x,
             Self::EaseIn => cubic_bezier_eval(0.42, 0.0, 1.0, 1.0, x),
             Self::EaseOut => cubic_bezier_eval(0.0, 0.0, 0.58, 1.0, x),
-            Self::EaseInOut => x * x * (3.0 - 2.0 * x),
+            Self::EaseInOut | Self::Auto => x * x * (3.0 - 2.0 * x),
             Self::Bezier { .. } => {
                 let Self::Bezier { cp1, cp2 } = self.sanitized() else {
                     return x;
@@ -296,6 +299,165 @@ impl CameraInterp {
             }
         }
     }
+
+    /// Subdivides this segment curve at normalized horizontal coordinate `raw_t` in `(0, 1)` via
+    /// exact De Casteljau subdivision so both sub-segments match the original curve identically.
+    pub fn split_at(self, raw_t: f64) -> (Self, Self) {
+        let t = if raw_t.is_finite() { raw_t.clamp(0.0, 1.0) } else { 0.5 };
+        let (cp1, cp2) = match self {
+            Self::Hold => return (Self::Hold, Self::Hold),
+            Self::Linear => return (Self::Linear, Self::Linear),
+            Self::Auto => return (Self::Auto, Self::Auto),
+            Self::EaseIn => ([0.42_f64, 0.0], [1.0, 1.0]),
+            Self::EaseOut => ([0.0_f64, 0.0], [0.58, 1.0]),
+            Self::EaseInOut => ([1.0 / 3.0, 0.0], [2.0 / 3.0, 1.0]),
+            Self::Bezier { .. } => {
+                let Self::Bezier { cp1, cp2 } = self.sanitized() else {
+                    return (Self::Linear, Self::Linear);
+                };
+                ([f64::from(cp1[0]), f64::from(cp1[1])], [f64::from(cp2[0]), f64::from(cp2[1])])
+            }
+        };
+        let u = solve_cubic_bezier_u(cp1[0], cp2[0], t);
+        let lerp2 = |a: [f64; 2], b: [f64; 2], k: f64| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+        let p0 = [0.0, 0.0];
+        let p3 = [1.0, 1.0];
+        let q0 = lerp2(p0, cp1, u);
+        let q1 = lerp2(cp1, cp2, u);
+        let q2 = lerp2(cp2, p3, u);
+        let r0 = lerp2(q0, q1, u);
+        let r1 = lerp2(q1, q2, u);
+        let s = lerp2(r0, r1, u);
+
+        let left = if s[0].abs() < 1e-6 || s[1].abs() < 1e-6 {
+            Self::Linear
+        } else {
+            Self::Bezier {
+                cp1: [(q0[0] / s[0]) as f32, (q0[1] / s[1]) as f32],
+                cp2: [(r0[0] / s[0]) as f32, (r0[1] / s[1]) as f32],
+            }
+            .sanitized()
+        };
+        let rx = 1.0 - s[0];
+        let ry = 1.0 - s[1];
+        let right = if rx.abs() < 1e-6 || ry.abs() < 1e-6 {
+            Self::Linear
+        } else {
+            Self::Bezier {
+                cp1: [((r1[0] - s[0]) / rx) as f32, ((r1[1] - s[1]) / ry) as f32],
+                cp2: [((q2[0] - s[0]) / rx) as f32, ((q2[1] - s[1]) / ry) as f32],
+            }
+            .sanitized()
+        };
+        (left, right)
+    }
+}
+
+/// Computes monotone-clamped Catmull-Rom / Fritsch-Carlson cubic Bezier control points
+/// `([cp1_x, cp1_y], [cp2_x, cp2_y])` for a live [`CameraInterp::Auto`] segment `(cur -> next)`
+/// with optional neighbors `prev` and `next2`. Guarantees zero overshoot and flat endpoints/extrema.
+pub fn compute_auto_bezier_cps(
+    prev: Option<(f64, f64)>,
+    cur: (f64, f64),
+    next: (f64, f64),
+    next2: Option<(f64, f64)>,
+) -> ([f32; 2], [f32; 2]) {
+    let flat = ([0.33_f32, 0.0], [0.67_f32, 1.0]);
+    let dx = next.0 - cur.0;
+    let dv = next.1 - cur.1;
+    if !dx.is_finite() || dx <= 1e-9 || !dv.is_finite() || dv.abs() < 1e-6 {
+        return flat;
+    }
+    let sec = dv / dx;
+    let m0 = match prev {
+        Some(p) if cur.0 - p.0 > 1e-9 && p.0.is_finite() && p.1.is_finite() => {
+            let d0 = cur.0 - p.0;
+            let sec_prev = (cur.1 - p.1) / d0;
+            if sec_prev * sec <= 0.0 {
+                0.0
+            } else {
+                let w1 = 2.0 * dx + d0;
+                let w2 = dx + 2.0 * d0;
+                (w1 + w2) / (w1 / sec_prev + w2 / sec)
+            }
+        }
+        _ => 0.0,
+    };
+    let m1 = match next2 {
+        Some(n2) if n2.0 - next.0 > 1e-9 && n2.0.is_finite() && n2.1.is_finite() => {
+            let d1 = n2.0 - next.0;
+            let sec_next = (n2.1 - next.1) / d1;
+            if sec * sec_next <= 0.0 {
+                0.0
+            } else {
+                let w1 = 2.0 * d1 + dx;
+                let w2 = d1 + 2.0 * dx;
+                (w1 + w2) / (w1 / sec + w2 / sec_next)
+            }
+        }
+        _ => 0.0,
+    };
+    let mut alpha = (m0 / sec).clamp(0.0, 3.0);
+    let mut beta = (m1 / sec).clamp(0.0, 3.0);
+    let r2 = alpha * alpha + beta * beta;
+    if r2 > 9.0 {
+        let scale = 3.0 / r2.sqrt();
+        alpha *= scale;
+        beta *= scale;
+    }
+    let y1 = finite_clamp((alpha / 3.0) as f32, 0.0, -MAX_BEZIER_Y, MAX_BEZIER_Y);
+    let y2 = finite_clamp((1.0 - beta / 3.0) as f32, 1.0, -MAX_BEZIER_Y, MAX_BEZIER_Y);
+    ([1.0_f32 / 3.0, y1], [2.0_f32 / 3.0, y2])
+}
+
+fn solve_cubic_bezier_u(x1: f64, x2: f64, target_x: f64) -> f64 {
+    if target_x <= 0.0 {
+        return 0.0;
+    }
+    if target_x >= 1.0 {
+        return 1.0;
+    }
+    let ax = 3.0 * x1 - 3.0 * x2 + 1.0;
+    let bx = 3.0 * x2 - 6.0 * x1;
+    let cx = 3.0 * x1;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let mut u = target_x;
+    for _ in 0..8 {
+        let x = ((ax * u + bx) * u + cx) * u;
+        let err = x - target_x;
+        if err.abs() < 1e-10 {
+            return u;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = (3.0 * ax * u + 2.0 * bx) * u + cx;
+        if dx.abs() > 1e-7 {
+            let next = u - err / dx;
+            if next > lo && next < hi {
+                u = next;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
+    }
+    for _ in 0..24 {
+        let x = ((ax * u + bx) * u + cx) * u;
+        let err = x - target_x;
+        if err.abs() < 1e-10 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    u
 }
 
 /// Evaluates `Y(t)` of a `[0, 1]` cubic Bezier curve at horizontal coordinate `target_x`.
@@ -624,8 +786,87 @@ impl CameraMotionBlur {
     }
 }
 
+/// Independent animatable camera transform and 2.5D depth channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CameraTransformChannelId {
+    X,
+    Y,
+    Zoom,
+    Rotation,
+    CamZ,
+    FocusZ,
+}
+
+impl CameraTransformChannelId {
+    pub const ALL: [Self; 6] = [Self::X, Self::Y, Self::Zoom, Self::Rotation, Self::CamZ, Self::FocusZ];
+    pub const TWO_D: [Self; 4] = [Self::X, Self::Y, Self::Zoom, Self::Rotation];
+    pub const DEPTH: [Self; 2] = [Self::CamZ, Self::FocusZ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Zoom => "zoom",
+            Self::Rotation => "rotation",
+            Self::CamZ => "camZ",
+            Self::FocusZ => "focusZ",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "x" | "X" => Some(Self::X),
+            "y" | "Y" => Some(Self::Y),
+            "zoom" | "Zoom" => Some(Self::Zoom),
+            "rotation" | "rot" | "Rotation" | "Rot" => Some(Self::Rotation),
+            "camZ" | "cam_z" | "CamZ" => Some(Self::CamZ),
+            "focusZ" | "focus_z" | "FocusZ" => Some(Self::FocusZ),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Zoom => "Zoom",
+            Self::Rotation => "Rotation",
+            Self::CamZ => "Camera Z",
+            Self::FocusZ => "Focus Z",
+        }
+    }
+
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::X | Self::Y | Self::CamZ | Self::FocusZ => "px",
+            Self::Zoom => "x",
+            Self::Rotation => "deg",
+        }
+    }
+
+    /// Returns `(default, min, max)` bounds for this channel.
+    pub const fn bounds(self) -> (f32, f32, f32) {
+        match self {
+            Self::X | Self::Y => (0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            Self::Zoom => (1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
+            Self::Rotation => (0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+            Self::CamZ | Self::FocusZ => (0.0, -MAX_DEPTH_Z, MAX_DEPTH_Z),
+        }
+    }
+
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Self::CamZ | Self::FocusZ)
+    }
+
+    pub const fn is_log_space(self) -> bool {
+        matches!(self, Self::Zoom)
+    }
+}
+
 /// Evaluated 2D camera transform on one frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct CameraPose {
     pub x: f32,
     pub y: f32,
@@ -643,6 +884,19 @@ impl CameraPose {
     /// True when the pose matches the unmodified full-canvas camera within numerical tolerance.
     pub fn is_identity(self) -> bool {
         self.x.abs() < 1e-4 && self.y.abs() < 1e-4 && (self.zoom - 1.0).abs() < 1e-4 && self.rotation.abs() < 1e-4
+    }
+
+    /// Serde helper so identity `base_pose` is omitted from serialized `.pcraft` JSON.
+    pub fn is_default_serde(&self) -> bool {
+        self.is_identity()
+    }
+
+    /// Clamps finite fields and replaces non-finite values with neutral defaults.
+    pub fn sanitize(&mut self) {
+        self.x = finite_clamp(self.x, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
+        self.y = finite_clamp(self.y, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET);
+        self.zoom = finite_clamp(self.zoom, 1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM);
+        self.rotation = finite_clamp(self.rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION);
     }
 
     /// Feeds canonicalized bit representations into a frame content stamp hasher.
@@ -943,7 +1197,12 @@ pub struct CameraMultiplane {
     pub cam_z: f32,
     pub dof: CameraDof,
     pub haze: CameraHaze,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depth_keys: Vec<CameraDepthKey>,
+    #[serde(default, skip_serializing_if = "ScalarTrack::is_empty")]
+    pub cam_z_track: ScalarTrack,
+    #[serde(default, skip_serializing_if = "ScalarTrack::is_empty")]
+    pub focus_z_track: ScalarTrack,
 }
 
 impl Default for CameraMultiplane {
@@ -956,6 +1215,8 @@ impl Default for CameraMultiplane {
             dof: CameraDof::default(),
             haze: CameraHaze::default(),
             depth_keys: Vec::new(),
+            cam_z_track: ScalarTrack::default(),
+            focus_z_track: ScalarTrack::default(),
         }
     }
 }
@@ -970,9 +1231,57 @@ impl CameraMultiplane {
             && self.dof.is_default()
             && self.haze.is_default()
             && self.depth_keys.is_empty()
+            && self.cam_z_track.is_empty()
+            && self.focus_z_track.is_empty()
     }
 
-    /// Sanitizes all fields, sorts `depth_keys` chronologically, deduplicates same-frame keys keeping the last one.
+    /// Migrates legacy coupled `depth_keys` into independent `cam_z_track` and `focus_z_track`.
+    pub fn ensure_depth_migrated(&mut self) {
+        if self.cam_z_track.is_empty() && self.focus_z_track.is_empty() && !self.depth_keys.is_empty() {
+            for key in &self.depth_keys {
+                let mut k = key.clone();
+                k.sanitize();
+                let f = (k.frame.min(u32::MAX as usize)) as u32;
+                self.cam_z_track.set_key(
+                    ScalarKey { frame: f, value: k.cam_z, interp: k.effective_interp_cam_z(), breakdown: false },
+                    0.0,
+                    -MAX_DEPTH_Z,
+                    MAX_DEPTH_Z,
+                );
+                self.focus_z_track.set_key(
+                    ScalarKey { frame: f, value: k.focus_z, interp: k.effective_interp_focus_z(), breakdown: false },
+                    0.0,
+                    -MAX_DEPTH_Z,
+                    MAX_DEPTH_Z,
+                );
+            }
+            self.depth_keys.clear();
+        }
+    }
+
+    /// True when either independent depth track or unmigrated legacy depth keys contain a keyframe.
+    pub fn has_any_depth_keys(&self) -> bool {
+        !self.cam_z_track.is_empty() || !self.focus_z_track.is_empty() || !self.depth_keys.is_empty()
+    }
+
+    /// Sorted deduplicated union of all depth keyframe numbers.
+    pub fn all_depth_key_frames(&self) -> Vec<u32> {
+        let mut frames = Vec::new();
+        for k in &self.cam_z_track.keys {
+            frames.push(k.frame);
+        }
+        for k in &self.focus_z_track.keys {
+            frames.push(k.frame);
+        }
+        for k in &self.depth_keys {
+            frames.push(k.frame.min(u32::MAX as usize) as u32);
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
+
+    /// Sanitizes all fields, migrates legacy `depth_keys`, and normalizes independent depth tracks.
     pub fn normalize(&mut self) {
         self.focal_length_mm = finite_clamp(self.focal_length_mm, DEFAULT_FOCAL_LENGTH_MM, MIN_FOCAL_LENGTH_MM, MAX_FOCAL_LENGTH_MM);
         self.near_clip = finite_clamp(self.near_clip, DEFAULT_NEAR_CLIP, MIN_NEAR_CLIP, MAX_NEAR_CLIP);
@@ -994,6 +1303,9 @@ impl CameraMultiplane {
             }
         }
         self.depth_keys = deduped;
+        self.ensure_depth_migrated();
+        self.cam_z_track.normalize(0.0, -MAX_DEPTH_Z, MAX_DEPTH_Z);
+        self.focus_z_track.normalize(0.0, -MAX_DEPTH_Z, MAX_DEPTH_Z);
     }
 
     /// Feeds canonicalized multiplane settings into a frame content stamp hasher.
@@ -1009,29 +1321,56 @@ impl CameraMultiplane {
             for key in &self.depth_keys {
                 key.hash_into(h);
             }
+            self.cam_z_track.hash_into(h);
+            self.focus_z_track.hash_into(h);
         }
     }
 
-    /// Inserts or replaces the depth keyframe at `key.frame`, maintaining sorted invariant.
+    /// Inserts or replaces a coupled depth keyframe on both independent depth tracks.
     pub fn set_depth_key(&mut self, mut key: CameraDepthKey) {
         key.sanitize();
-        if let Some(existing) = self.depth_keys.iter_mut().find(|k| k.frame == key.frame) {
-            *existing = key;
-        } else if self.depth_keys.len() < MAX_CAMERA_KEYS {
-            let pos = self.depth_keys.partition_point(|k| k.frame < key.frame);
-            self.depth_keys.insert(pos, key);
-        }
+        self.ensure_depth_migrated();
+        let f = key.frame.min(u32::MAX as usize) as u32;
+        self.cam_z_track.set_key(
+            ScalarKey { frame: f, value: key.cam_z, interp: key.effective_interp_cam_z(), breakdown: false },
+            0.0,
+            -MAX_DEPTH_Z,
+            MAX_DEPTH_Z,
+        );
+        self.focus_z_track.set_key(
+            ScalarKey { frame: f, value: key.focus_z, interp: key.effective_interp_focus_z(), breakdown: false },
+            0.0,
+            -MAX_DEPTH_Z,
+            MAX_DEPTH_Z,
+        );
     }
 
-    /// Removes the depth keyframe at `frame`, returning true when a keyframe was present.
+    /// Removes the depth keyframe at `frame` from both depth tracks, returning true if present.
     pub fn remove_depth_key(&mut self, frame: usize) -> bool {
+        self.ensure_depth_migrated();
+        let f = frame.min(u32::MAX as usize) as u32;
+        let a = self.cam_z_track.delete_key(f);
+        let b = self.focus_z_track.delete_key(f);
         let before = self.depth_keys.len();
         self.depth_keys.retain(|k| k.frame != frame);
-        self.depth_keys.len() != before
+        a || b || self.depth_keys.len() != before
     }
 
     /// Evaluates the interpolated 2.5D depth pose (`cam_z`, `focus_z`) at fractional `frame`.
     pub fn eval_depth_at_f64(&self, frame: f64) -> CameraDepthPose {
+        if !self.cam_z_track.is_empty() || !self.focus_z_track.is_empty() {
+            let cam_z = if self.cam_z_track.is_empty() {
+                clamp_depth_z(self.cam_z)
+            } else {
+                self.cam_z_track.eval_at_f64(frame, self.cam_z, -MAX_DEPTH_Z, MAX_DEPTH_Z)
+            };
+            let focus_z = if self.focus_z_track.is_empty() {
+                clamp_depth_z(self.dof.focus_z)
+            } else {
+                self.focus_z_track.eval_at_f64(frame, self.dof.focus_z, -MAX_DEPTH_Z, MAX_DEPTH_Z)
+            };
+            return CameraDepthPose { cam_z: clamp_depth_z(cam_z), focus_z: clamp_depth_z(focus_z) };
+        }
         if self.depth_keys.is_empty() {
             return CameraDepthPose { cam_z: clamp_depth_z(self.cam_z), focus_z: clamp_depth_z(self.dof.focus_z) };
         }
@@ -1853,6 +2192,11 @@ pub struct CameraTrack {
     pub color: LabelColor,
     pub aspect_preset: CameraAspectPreset,
     pub safe_guides: CameraSafeGuides,
+    #[serde(default, skip_serializing_if = "CameraPose::is_default_serde")]
+    pub base_pose: CameraPose,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_tracks: BTreeMap<CameraTransformChannelId, ScalarTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<CameraKey>,
     pub handheld: HandheldShake,
     pub impact_shakes: Vec<ImpactShake>,
@@ -1879,6 +2223,8 @@ impl Default for CameraTrack {
             color: LabelColor::Blue,
             aspect_preset: CameraAspectPreset::MatchCanvas,
             safe_guides: CameraSafeGuides::default(),
+            base_pose: CameraPose::default(),
+            channel_tracks: BTreeMap::new(),
             keys: Vec::new(),
             handheld: HandheldShake::default(),
             impact_shakes: Vec::new(),
@@ -2104,7 +2450,277 @@ impl CameraTrack {
         }
     }
 
-    /// Sanitizes values, sorts keyframes chronologically, removes duplicate frames, and caps count.
+    /// Migrates legacy coupled `keys` and `multiplane.depth_keys` into independent tracks.
+    pub fn ensure_migrated(&mut self) {
+        if self.channel_tracks.is_empty() && !self.keys.is_empty() {
+            for key in &self.keys {
+                let mut k = key.clone();
+                k.sanitize();
+                let entries = [
+                    (CameraTransformChannelId::X, k.x, k.effective_interp_x()),
+                    (CameraTransformChannelId::Y, k.y, k.effective_interp_y()),
+                    (CameraTransformChannelId::Zoom, k.zoom, k.effective_interp_zoom()),
+                    (CameraTransformChannelId::Rotation, k.rotation, k.effective_interp_rot()),
+                ];
+                for (ch, val, interp) in entries {
+                    let (def, lo, hi) = ch.bounds();
+                    self.channel_tracks.entry(ch).or_default().set_key(
+                        ScalarKey { frame: k.frame, value: val, interp, breakdown: k.breakdown },
+                        def,
+                        lo,
+                        hi,
+                    );
+                }
+            }
+            self.keys.clear();
+        }
+        self.multiplane.ensure_depth_migrated();
+    }
+
+    /// Returns the non-empty scalar track for transform or depth channel `ch`, if any.
+    pub fn channel_track(&self, ch: CameraTransformChannelId) -> Option<&ScalarTrack> {
+        match ch {
+            CameraTransformChannelId::CamZ => (!self.multiplane.cam_z_track.is_empty()).then_some(&self.multiplane.cam_z_track),
+            CameraTransformChannelId::FocusZ => (!self.multiplane.focus_z_track.is_empty()).then_some(&self.multiplane.focus_z_track),
+            _ => self.channel_tracks.get(&ch).filter(|t| !t.is_empty()),
+        }
+    }
+
+    /// Returns a mutable reference to an existing non-empty scalar track for `ch`, if any.
+    pub fn channel_track_mut(&mut self, ch: CameraTransformChannelId) -> Option<&mut ScalarTrack> {
+        match ch {
+            CameraTransformChannelId::CamZ => (!self.multiplane.cam_z_track.is_empty()).then_some(&mut self.multiplane.cam_z_track),
+            CameraTransformChannelId::FocusZ => (!self.multiplane.focus_z_track.is_empty()).then_some(&mut self.multiplane.focus_z_track),
+            _ => self.channel_tracks.get_mut(&ch).filter(|t| !t.is_empty()),
+        }
+    }
+
+    /// Returns the static base value for `ch` used when the channel has no keyframes.
+    pub fn base_channel_value(&self, ch: CameraTransformChannelId) -> f32 {
+        match ch {
+            CameraTransformChannelId::X => self.base_pose.x,
+            CameraTransformChannelId::Y => self.base_pose.y,
+            CameraTransformChannelId::Zoom => self.base_pose.zoom,
+            CameraTransformChannelId::Rotation => self.base_pose.rotation,
+            CameraTransformChannelId::CamZ => self.multiplane.cam_z,
+            CameraTransformChannelId::FocusZ => self.multiplane.dof.focus_z,
+        }
+    }
+
+    /// Sets the static base value for `ch` (sanitized to channel bounds).
+    pub fn set_base_channel_value(&mut self, ch: CameraTransformChannelId, value: f32) {
+        let (def, lo, hi) = ch.bounds();
+        let v = finite_clamp(value, def, lo, hi);
+        match ch {
+            CameraTransformChannelId::X => self.base_pose.x = v,
+            CameraTransformChannelId::Y => self.base_pose.y = v,
+            CameraTransformChannelId::Zoom => self.base_pose.zoom = v,
+            CameraTransformChannelId::Rotation => self.base_pose.rotation = v,
+            CameraTransformChannelId::CamZ => self.multiplane.cam_z = v,
+            CameraTransformChannelId::FocusZ => self.multiplane.dof.focus_z = v,
+        }
+    }
+
+    /// Evaluates one transform or depth channel at fractional `frame` (log-space for `Zoom`).
+    pub fn eval_channel_at_f64(&self, ch: CameraTransformChannelId, frame: f64) -> f32 {
+        if ch.is_depth() {
+            let dp = self.multiplane.eval_depth_at_f64(frame);
+            return match ch {
+                CameraTransformChannelId::CamZ => dp.cam_z,
+                CameraTransformChannelId::FocusZ => dp.focus_z,
+                _ => 0.0,
+            };
+        }
+        let pose = self.eval_base_at_f64(frame, 24.0);
+        match ch {
+            CameraTransformChannelId::X => pose.x,
+            CameraTransformChannelId::Y => pose.y,
+            CameraTransformChannelId::Zoom => pose.zoom,
+            CameraTransformChannelId::Rotation => pose.rotation,
+            _ => 0.0,
+        }
+    }
+
+    /// Inserts or replaces a keyframe on one independent transform or depth channel.
+    pub fn set_channel_key(&mut self, ch: CameraTransformChannelId, key: ScalarKey) {
+        self.ensure_migrated();
+        let (def, lo, hi) = ch.bounds();
+        match ch {
+            CameraTransformChannelId::CamZ => self.multiplane.cam_z_track.set_key(key, def, lo, hi),
+            CameraTransformChannelId::FocusZ => self.multiplane.focus_z_track.set_key(key, def, lo, hi),
+            _ => self.channel_tracks.entry(ch).or_default().set_key(key, def, lo, hi),
+        }
+    }
+
+    /// Deletes a keyframe on `ch` at `frame`, pruning empty 2D channel entries.
+    pub fn delete_channel_key(&mut self, ch: CameraTransformChannelId, frame: u32) -> bool {
+        self.ensure_migrated();
+        match ch {
+            CameraTransformChannelId::CamZ => self.multiplane.cam_z_track.delete_key(frame),
+            CameraTransformChannelId::FocusZ => self.multiplane.focus_z_track.delete_key(frame),
+            _ => {
+                let Some(track) = self.channel_tracks.get_mut(&ch) else {
+                    return false;
+                };
+                let removed = track.delete_key(frame);
+                if track.is_empty() {
+                    self.channel_tracks.remove(&ch);
+                }
+                removed
+            }
+        }
+    }
+
+    /// Clears all keyframes on `ch`, returning true when any key was removed.
+    pub fn clear_channel(&mut self, ch: CameraTransformChannelId) -> bool {
+        self.ensure_migrated();
+        match ch {
+            CameraTransformChannelId::CamZ => {
+                let had = !self.multiplane.cam_z_track.is_empty();
+                self.multiplane.cam_z_track = ScalarTrack::default();
+                had
+            }
+            CameraTransformChannelId::FocusZ => {
+                let had = !self.multiplane.focus_z_track.is_empty();
+                self.multiplane.focus_z_track = ScalarTrack::default();
+                had
+            }
+            _ => self.channel_tracks.remove(&ch).is_some_and(|t| !t.is_empty()),
+        }
+    }
+
+    /// Updates `pre_infinity` and/or `post_infinity` on an existing track for `ch`.
+    pub fn set_channel_infinity(
+        &mut self,
+        ch: CameraTransformChannelId,
+        pre: Option<crate::motion::InfinityMode>,
+        post: Option<crate::motion::InfinityMode>,
+    ) -> bool {
+        self.ensure_migrated();
+        let Some(track) = self.channel_track_mut(ch) else {
+            return false;
+        };
+        if let Some(p) = pre {
+            track.pre_infinity = p;
+        }
+        if let Some(p) = post {
+            track.post_infinity = p;
+        }
+        true
+    }
+
+    /// Inserts a keyframe on `ch` at `frame` preserving the exact evaluated curve shape.
+    pub fn insert_channel_key_preserving_curve(
+        &mut self,
+        ch: CameraTransformChannelId,
+        frame: u32,
+        default_interp: CameraInterp,
+    ) -> bool {
+        self.ensure_migrated();
+        let (def, lo, hi) = ch.bounds();
+        let fallback = self.base_channel_value(ch);
+        let log_space = ch.is_log_space();
+        match ch {
+            CameraTransformChannelId::CamZ => {
+                self.multiplane.cam_z_track.insert_key_preserving_curve(frame, fallback, def, lo, hi, false, default_interp)
+            }
+            CameraTransformChannelId::FocusZ => {
+                self.multiplane.focus_z_track.insert_key_preserving_curve(frame, fallback, def, lo, hi, false, default_interp)
+            }
+            _ => self
+                .channel_tracks
+                .entry(ch)
+                .or_default()
+                .insert_key_preserving_curve(frame, fallback, def, lo, hi, log_space, default_interp),
+        }
+    }
+
+    /// True when at least one 2D transform channel (or unmigrated legacy key) is keyed.
+    pub fn has_any_transform_keys(&self) -> bool {
+        self.channel_tracks.values().any(|t| !t.is_empty()) || !self.keys.is_empty()
+    }
+
+    /// True when at least one depth channel (or unmigrated legacy depth key) is keyed.
+    pub fn has_any_depth_keys(&self) -> bool {
+        self.multiplane.has_any_depth_keys()
+    }
+
+    /// Sorted deduplicated union of all 2D transform keyframe numbers.
+    pub fn all_transform_key_frames(&self) -> Vec<u32> {
+        let mut frames = Vec::new();
+        for ch in CameraTransformChannelId::TWO_D {
+            if let Some(tr) = self.channel_tracks.get(&ch) {
+                for k in &tr.keys {
+                    frames.push(k.frame);
+                }
+            }
+        }
+        for k in &self.keys {
+            frames.push(k.frame);
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
+
+    /// Sorted deduplicated union of all depth keyframe numbers.
+    pub fn all_depth_key_frames(&self) -> Vec<u32> {
+        self.multiplane.all_depth_key_frames()
+    }
+
+    /// True when any 2D transform channel has a keyframe directly at `frame`.
+    pub fn has_any_key_at(&self, frame: u32) -> bool {
+        CameraTransformChannelId::TWO_D
+            .iter()
+            .any(|&ch| self.channel_tracks.get(&ch).is_some_and(|t| t.key_at(frame).is_some()))
+            || self.keys.binary_search_by_key(&frame, |k| k.frame).is_ok()
+    }
+
+    /// Synthesizes a legacy `CameraKey` snapshot at `frame` when any 2D transform channel is keyed there.
+    pub fn synthesized_key_at(&self, frame: u32) -> Option<CameraKey> {
+        if !self.has_any_key_at(frame) {
+            return None;
+        }
+        if self.channel_tracks.is_empty()
+            && let Some(k) = self.key_at(frame)
+        {
+            return Some(k.clone());
+        }
+        let pose = self.eval_base_at(frame as usize, 24.0);
+        let kx = self.channel_tracks.get(&CameraTransformChannelId::X).and_then(|t| t.key_at(frame));
+        let ky = self.channel_tracks.get(&CameraTransformChannelId::Y).and_then(|t| t.key_at(frame));
+        let kz = self.channel_tracks.get(&CameraTransformChannelId::Zoom).and_then(|t| t.key_at(frame));
+        let kr = self.channel_tracks.get(&CameraTransformChannelId::Rotation).and_then(|t| t.key_at(frame));
+        let primary_interp = kx.or(ky).or(kz).or(kr).map_or(CameraInterp::Linear, |k| k.interp);
+        let breakdown = [kx, ky, kz, kr].into_iter().flatten().any(|k| k.breakdown);
+        Some(CameraKey {
+            frame,
+            x: pose.x,
+            y: pose.y,
+            zoom: pose.zoom,
+            rotation: pose.rotation,
+            interp: primary_interp,
+            interp_x: kx.map(|k| k.interp),
+            interp_y: ky.map(|k| k.interp),
+            interp_zoom: kz.map(|k| k.interp),
+            interp_rot: kr.map(|k| k.interp),
+            breakdown,
+        })
+    }
+
+    /// Hashes `base_pose` and independent 2D transform tracks for frame cache invalidation.
+    pub fn hash_transform_tracks(&self, h: &mut impl Hasher) {
+        self.base_pose.hash_into(h);
+        self.channel_tracks.len().hash(h);
+        for (&ch, tr) in &self.channel_tracks {
+            if !tr.is_empty() {
+                ch.id().hash(h);
+                tr.hash_into(h);
+            }
+        }
+    }
+
+    /// Sanitizes values, migrates legacy keys into independent channel tracks, and caps counts.
     pub fn normalize(&mut self) {
         if self.id.0 == 0 {
             self.id = CameraId::default();
@@ -2112,6 +2728,7 @@ impl CameraTrack {
         if self.name.trim().is_empty() {
             self.name = format!("Camera {}", self.id.0);
         }
+        self.base_pose.sanitize();
         self.safe_guides.sanitize();
         self.handheld.sanitize();
         self.motion_blur.sanitize();
@@ -2154,12 +2771,49 @@ impl CameraTrack {
             }
         }
         self.keys = deduped;
+        self.ensure_migrated();
+        let mut clean_ch = BTreeMap::new();
+        for (ch, mut track) in std::mem::take(&mut self.channel_tracks) {
+            if ch.is_depth() {
+                continue;
+            }
+            let (def, lo, hi) = ch.bounds();
+            track.normalize(def, lo, hi);
+            if !track.is_empty() {
+                clean_ch.insert(ch, track);
+            }
+        }
+        self.channel_tracks = clean_ch;
     }
 
     /// Evaluates the interpolated base camera pose at fractional `frame` WITHOUT shake.
     pub fn eval_base_at_f64(&self, frame: f64, _fps: f32) -> CameraPose {
-        if !self.enabled || self.keys.is_empty() {
+        if !self.enabled {
             return CameraPose::default();
+        }
+        if !self.channel_tracks.is_empty() {
+            let x = self.channel_tracks.get(&CameraTransformChannelId::X).filter(|t| !t.is_empty()).map_or(
+                finite_clamp(self.base_pose.x, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+                |t| t.eval_at_f64(frame, self.base_pose.x, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            );
+            let y = self.channel_tracks.get(&CameraTransformChannelId::Y).filter(|t| !t.is_empty()).map_or(
+                finite_clamp(self.base_pose.y, 0.0, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+                |t| t.eval_at_f64(frame, self.base_pose.y, -MAX_CAMERA_OFFSET, MAX_CAMERA_OFFSET),
+            );
+            let zoom = self.channel_tracks.get(&CameraTransformChannelId::Zoom).filter(|t| !t.is_empty()).map_or(
+                finite_clamp(self.base_pose.zoom, 1.0, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
+                |t| t.eval_log_at_f64(frame, self.base_pose.zoom, MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM),
+            );
+            let rotation = self.channel_tracks.get(&CameraTransformChannelId::Rotation).filter(|t| !t.is_empty()).map_or(
+                finite_clamp(self.base_pose.rotation, 0.0, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+                |t| t.eval_at_f64(frame, self.base_pose.rotation, -MAX_CAMERA_ROTATION, MAX_CAMERA_ROTATION),
+            );
+            return CameraPose { x, y, zoom, rotation };
+        }
+        if self.keys.is_empty() {
+            let mut p = self.base_pose;
+            p.sanitize();
+            return p;
         }
         let f = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
         let idx = self.keys.partition_point(|k| f64::from(k.frame) <= f);
@@ -2256,68 +2910,58 @@ impl CameraTrack {
         out
     }
 
-    /// Inserts or replaces the keyframe at `key.frame`, maintaining sorted invariant.
+    /// Inserts or replaces all 4 2D transform channels at `key.frame`, maintaining sorted invariants.
     pub fn set_key(&mut self, mut key: CameraKey) {
         key.sanitize();
-        if let Some(existing) = self.keys.iter_mut().find(|k| k.frame == key.frame) {
-            *existing = key;
-        } else if self.keys.len() < MAX_CAMERA_KEYS {
-            let pos = self.keys.partition_point(|k| k.frame < key.frame);
-            self.keys.insert(pos, key);
-        }
+        self.ensure_migrated();
+        self.set_channel_key(
+            CameraTransformChannelId::X,
+            ScalarKey { frame: key.frame, value: key.x, interp: key.effective_interp_x(), breakdown: key.breakdown },
+        );
+        self.set_channel_key(
+            CameraTransformChannelId::Y,
+            ScalarKey { frame: key.frame, value: key.y, interp: key.effective_interp_y(), breakdown: key.breakdown },
+        );
+        self.set_channel_key(
+            CameraTransformChannelId::Zoom,
+            ScalarKey { frame: key.frame, value: key.zoom, interp: key.effective_interp_zoom(), breakdown: key.breakdown },
+        );
+        self.set_channel_key(
+            CameraTransformChannelId::Rotation,
+            ScalarKey { frame: key.frame, value: key.rotation, interp: key.effective_interp_rot(), breakdown: key.breakdown },
+        );
     }
 
-    /// Removes the keyframe at `frame`, returning true when a keyframe was present.
+    /// Removes keyframes at `frame` across all 2D transform channels, returning true when any existed.
     pub fn delete_key(&mut self, frame: u32) -> bool {
+        self.ensure_migrated();
+        let mut removed = false;
+        for ch in CameraTransformChannelId::TWO_D {
+            removed |= self.delete_channel_key(ch, frame);
+        }
         let before = self.keys.len();
         self.keys.retain(|k| k.frame != frame);
-        self.keys.len() != before
+        removed || self.keys.len() != before
     }
 
-    /// Returns the keyframe authored directly on `frame`, if any.
+    /// Returns the legacy keyframe authored directly on `frame`, if unmigrated.
     pub fn key_at(&self, frame: u32) -> Option<&CameraKey> {
         self.keys.binary_search_by_key(&frame, |k| k.frame).ok().and_then(|i| self.keys.get(i))
     }
 
-    /// Reverses keyframes inside `[start_frame..=end_frame]` while inverting easing curves cleanly.
+    /// Reverses keyframes inside `[start_frame..=end_frame]` across all 2D transform tracks.
     pub fn reverse_range(&mut self, start_frame: u32, end_frame: u32) -> usize {
         if end_frame <= start_frame {
             return 0;
         }
-        let mut inside: Vec<CameraKey> = self.keys.iter().filter(|k| (start_frame..=end_frame).contains(&k.frame)).cloned().collect();
-        if inside.len() < 2 {
-            return 0;
-        }
-        let n = inside.len();
-        let orig_frames: Vec<u32> = inside.iter().map(|k| k.frame).collect();
-        let mut new_keys = Vec::with_capacity(n);
-        for i in 0..n {
-            let src = &inside[n - 1 - i];
-            let mut k = src.clone();
-            k.frame = start_frame + (end_frame - orig_frames[n - 1 - i]);
-            if i + 1 < n {
-                let seg_src = &inside[n - 2 - i];
-                k.interp = seg_src.interp.reversed();
-                k.interp_x = seg_src.interp_x.map(CameraInterp::reversed);
-                k.interp_y = seg_src.interp_y.map(CameraInterp::reversed);
-                k.interp_zoom = seg_src.interp_zoom.map(CameraInterp::reversed);
-                k.interp_rot = seg_src.interp_rot.map(CameraInterp::reversed);
-            } else {
-                k.interp = inside[n - 1].interp;
-                k.interp_x = inside[n - 1].interp_x;
-                k.interp_y = inside[n - 1].interp_y;
-                k.interp_zoom = inside[n - 1].interp_zoom;
-                k.interp_rot = inside[n - 1].interp_rot;
+        self.ensure_migrated();
+        let mut max_count = 0;
+        for ch in CameraTransformChannelId::TWO_D {
+            if let Some(tr) = self.channel_tracks.get_mut(&ch) {
+                max_count = max_count.max(tr.reverse_range(start_frame, end_frame));
             }
-            new_keys.push(k);
         }
-        inside.clear();
-        self.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
-        let count = new_keys.len();
-        for k in new_keys {
-            self.set_key(k);
-        }
-        count
+        max_count
     }
 
     /// Time-stretches keyframes inside `[start_frame..=end_frame]` relative to `start_frame`.
@@ -2325,33 +2969,40 @@ impl CameraTrack {
         if end_frame <= start_frame || !factor.is_finite() || factor <= 0.0 {
             return 0;
         }
-        let mut inside: Vec<CameraKey> = self.keys.iter().filter(|k| (start_frame..=end_frame).contains(&k.frame)).cloned().collect();
-        if inside.is_empty() {
-            return 0;
+        self.ensure_migrated();
+        let mut max_count = 0;
+        for ch in CameraTransformChannelId::TWO_D {
+            let (def, lo, hi) = ch.bounds();
+            let Some(tr) = self.channel_tracks.get_mut(&ch) else {
+                continue;
+            };
+            let inside: Vec<ScalarKey> = tr.keys.iter().copied().filter(|k| (start_frame..=end_frame).contains(&k.frame)).collect();
+            if inside.is_empty() {
+                continue;
+            }
+            max_count = max_count.max(inside.len());
+            tr.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
+            for mut k in inside {
+                let rel = f64::from(k.frame - start_frame) * factor;
+                k.frame = (f64::from(start_frame) + rel).round().clamp(0.0, f64::from(max_frame)) as u32;
+                tr.set_key(k, def, lo, hi);
+            }
         }
-        self.keys.retain(|k| !(start_frame..=end_frame).contains(&k.frame));
-        let count = inside.len();
-        for k in &mut inside {
-            let rel = f64::from(k.frame - start_frame) * factor;
-            let mapped = (f64::from(start_frame) + rel).round().clamp(0.0, f64::from(max_frame)) as u32;
-            k.frame = mapped;
-            self.set_key(k.clone());
-        }
-        count
+        max_count
     }
 
-    /// Copies keyframes inside `[start_frame..=end_frame]` with `frame` shifted relative to `start_frame`.
+    /// Copies synthesized keyframes inside `[start_frame..=end_frame]` shifted relative to `start_frame`.
     pub fn copy_range(&self, start_frame: u32, end_frame: u32) -> Vec<CameraKey> {
         if end_frame < start_frame {
             return Vec::new();
         }
-        self.keys
-            .iter()
-            .filter(|k| (start_frame..=end_frame).contains(&k.frame))
-            .map(|k| {
-                let mut c = k.clone();
-                c.frame -= start_frame;
-                c
+        self.all_transform_key_frames()
+            .into_iter()
+            .filter(|f| (start_frame..=end_frame).contains(f))
+            .filter_map(|f| {
+                let mut k = self.synthesized_key_at(f)?;
+                k.frame -= start_frame;
+                Some(k)
             })
             .collect()
     }
@@ -2826,6 +3477,7 @@ mod tests {
             dof: CameraDof { enabled: true, focus_z: -50.0, focus_band: 10.0, aperture: 80.0, max_blur_radius: 40.0 },
             haze: CameraHaze { enabled: true, start_z: 0.0, end_z: 200.0, density: 0.8, color_rgb: [0.5, 0.6, 0.7] },
             depth_keys: Vec::new(),
+            ..CameraMultiplane::default()
         };
         let proj = mp.project_layer(1920.0, 500.0, false, CameraDepthPose { cam_z: 400.0, focus_z: -50.0 });
         assert!(proj.visible);
@@ -2940,6 +3592,7 @@ mod tests {
             dof: CameraDof { enabled: true, focus_z: 25.0, ..CameraDof::default() },
             haze: CameraHaze { enabled: true, density: 0.5, ..CameraHaze::default() },
             depth_keys: Vec::new(),
+            ..CameraMultiplane::default()
         };
         // Empty depth_keys falls back to mp.cam_z and mp.dof.focus_z.
         let fallback = mp.eval_depth_at(5);
@@ -2979,7 +3632,8 @@ mod tests {
 
         assert!(track.multiplane.remove_depth_key(0));
         assert!(!track.multiplane.remove_depth_key(999));
-        assert_eq!(track.multiplane.depth_keys.len(), 1);
+        assert_eq!(track.multiplane.cam_z_track.len(), 1);
+        assert_eq!(track.multiplane.focus_z_track.len(), 1);
     }
 
     #[test]
@@ -3178,15 +3832,15 @@ mod tests {
         }
         track.fx_tracks.insert(
             CameraFxChannelId::ParticleOpacity(ParticleLayerSlot::L1),
-            ScalarTrack { keys: vec![ScalarKey { frame: 0, value: f32::NAN, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 9.0, ..ScalarKey::default() }] },
+            ScalarTrack::from_keys(vec![ScalarKey { frame: 0, value: f32::NAN, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 9.0, ..ScalarKey::default() }]),
         );
         track.fx_tracks.insert(
             CameraFxChannelId::ParticleCount(ParticleLayerSlot::L2),
-            ScalarTrack { keys: vec![ScalarKey { frame: 0, value: -5.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 99_999.0, ..ScalarKey::default() }] },
+            ScalarTrack::from_keys(vec![ScalarKey { frame: 0, value: -5.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 99_999.0, ..ScalarKey::default() }]),
         );
-        track.fx_tracks.insert(CameraFxChannelId::HazeDensity, ScalarTrack { keys: vec![ScalarKey { frame: 0, value: 0.2, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 0.8, ..ScalarKey::default() }] });
-        track.fx_tracks.insert(CameraFxChannelId::BloomIntensity, ScalarTrack { keys: vec![ScalarKey { frame: 0, value: 1.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 3.0, ..ScalarKey::default() }] });
-        track.fx_tracks.insert(CameraFxChannelId::HandheldXAmp, ScalarTrack { keys: vec![ScalarKey { frame: 0, value: 4.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 20.0, ..ScalarKey::default() }] });
+        track.fx_tracks.insert(CameraFxChannelId::HazeDensity, ScalarTrack::from_keys(vec![ScalarKey { frame: 0, value: 0.2, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 0.8, ..ScalarKey::default() }]));
+        track.fx_tracks.insert(CameraFxChannelId::BloomIntensity, ScalarTrack::from_keys(vec![ScalarKey { frame: 0, value: 1.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 3.0, ..ScalarKey::default() }]));
+        track.fx_tracks.insert(CameraFxChannelId::HandheldXAmp, ScalarTrack::from_keys(vec![ScalarKey { frame: 0, value: 4.0, ..ScalarKey::default() }, ScalarKey { frame: 10, value: 20.0, ..ScalarKey::default() }]));
         track.normalize();
         assert_eq!(track.particle_layer_count(), MAX_PARTICLE_LAYERS);
 
@@ -3229,5 +3883,64 @@ mod tests {
         assert!(track.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L1)).is_some());
         assert!(track.fx_track(CameraFxChannelId::ParticleWind(ParticleLayerSlot::L3)).is_some());
         assert!(track.fx_track(CameraFxChannelId::BloomIntensity).is_some());
+    }
+
+    #[test]
+    fn per_channel_camera_migration_independent_keys_and_log_zoom() {
+        let legacy_json = r#"{
+            "enabled": true,
+            "keys": [
+                {"frame": 0, "x": 0.0, "y": 10.0, "zoom": 1.0, "rotation": 0.0, "interp": "linear", "interpX": "easeIn"},
+                {"frame": 10, "x": 100.0, "y": 30.0, "zoom": 4.0, "rotation": 40.0, "interp": "hold"}
+            ],
+            "multiplane": {
+                "enabled": true,
+                "depthKeys": [
+                    {"frame": 0, "camZ": 0.0, "focusZ": 100.0, "interp": "linear", "interpCamZ": "hold"},
+                    {"frame": 10, "camZ": 200.0, "focusZ": 300.0, "interp": "linear"}
+                ]
+            }
+        }"#;
+        let unmigrated: CameraTrack = serde_json::from_str(legacy_json).expect("legacy json");
+        let before_pose = unmigrated.eval_base_at_f64(5.0, 24.0);
+        let before_depth = unmigrated.multiplane.eval_depth_at_f64(5.0);
+
+        let mut migrated = unmigrated.clone();
+        migrated.normalize();
+        assert!(migrated.keys.is_empty(), "legacy keys cleared after migration");
+        assert!(migrated.multiplane.depth_keys.is_empty(), "legacy depth_keys cleared after migration");
+        let after_pose = migrated.eval_base_at_f64(5.0, 24.0);
+        let after_depth = migrated.multiplane.eval_depth_at_f64(5.0);
+
+        assert!((before_pose.x - after_pose.x).abs() < 1e-4);
+        assert!((before_pose.y - after_pose.y).abs() < 1e-4);
+        assert!((before_pose.zoom - after_pose.zoom).abs() < 1e-4);
+        assert!((after_pose.zoom - 2.0).abs() < 1e-4, "log-space zoom midpoint of 1.0..4.0 must be 2.0, got {}", after_pose.zoom);
+        assert!((before_pose.rotation - after_pose.rotation).abs() < 1e-4);
+        assert!((before_depth.cam_z - after_depth.cam_z).abs() < 1e-4);
+        assert!((before_depth.focus_z - after_depth.focus_z).abs() < 1e-4);
+
+        // Independent keying of Zoom leaves X/Y/Rotation unkeyed; CamZ leaves FocusZ unkeyed.
+        let mut fresh = CameraTrack::default();
+        fresh.set_channel_key(
+            CameraTransformChannelId::Zoom,
+            ScalarKey { frame: 0, value: 1.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        fresh.set_channel_key(
+            CameraTransformChannelId::Zoom,
+            ScalarKey { frame: 10, value: 4.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        assert!(fresh.channel_track(CameraTransformChannelId::Zoom).is_some());
+        assert!(fresh.channel_track(CameraTransformChannelId::X).is_none());
+        assert!(fresh.channel_track(CameraTransformChannelId::Y).is_none());
+        assert!(fresh.channel_track(CameraTransformChannelId::Rotation).is_none());
+        assert!((fresh.eval_base_at_f64(5.0, 24.0).zoom - 2.0).abs() < 1e-4);
+
+        fresh.set_channel_key(
+            CameraTransformChannelId::CamZ,
+            ScalarKey { frame: 0, value: 50.0, interp: CameraInterp::Linear, breakdown: false },
+        );
+        assert!(fresh.channel_track(CameraTransformChannelId::CamZ).is_some());
+        assert!(fresh.channel_track(CameraTransformChannelId::FocusZ).is_none());
     }
 }

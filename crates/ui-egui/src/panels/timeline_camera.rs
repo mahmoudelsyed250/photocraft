@@ -87,6 +87,7 @@ pub(crate) struct CameraMenuResult {
     pub set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
     pub set_camera_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraFxLivePreview>>,
     pub open_camera_fx_graph: Option<(u64, photocraft_doc::CameraFxChannelId)>,
+    pub open_camera_channel_graph: Option<(u64, photocraft_doc::CameraTransformChannelId)>,
 }
 
 pub(crate) struct CameraDropdownState<'a> {
@@ -97,6 +98,7 @@ pub(crate) struct CameraDropdownState<'a> {
     pub camera_overlay_visible: bool,
     pub camera_edit_on_canvas: bool,
     pub camera_auto_key: bool,
+    pub default_tangent: CameraInterp,
     pub free_preview: Option<(u64, usize, CameraPose)>,
     pub camera_popup_open: bool,
     pub active_layer: Option<(u64, bool, Option<photocraft_geom::Rect>)>,
@@ -259,12 +261,21 @@ pub(crate) fn clamp_pose_inside_canvas(
 
 pub(crate) fn interp_key_str(interp: CameraInterp) -> &'static str {
     match interp {
+        CameraInterp::Auto => "auto",
         CameraInterp::Hold => "hold",
         CameraInterp::Linear => "linear",
         CameraInterp::EaseIn => "easeIn",
         CameraInterp::EaseOut => "easeOut",
         CameraInterp::EaseInOut => "easeInOut",
         CameraInterp::Bezier { .. } => "bezier",
+    }
+}
+
+/// Encodes [`CameraInterp`] in the JSON schema accepted by `animation.camera.*` commands.
+pub(crate) fn camera_interp_json(interp: CameraInterp) -> Value {
+    match interp.sanitized() {
+        CameraInterp::Bezier { cp1, cp2 } => json!({ "bezier": { "cp1": cp1, "cp2": cp2 } }),
+        other => json!(interp_key_str(other)),
     }
 }
 
@@ -287,7 +298,7 @@ pub(crate) fn camera_interp_set_key_action(camera_id: u64, frame: usize, val: Ca
         json!({
             "cameraId": camera_id,
             "frame": frame,
-            "interp": interp_key_str(val),
+            "interp": camera_interp_json(val),
             "clearChannelInterps": true,
         }),
     )
@@ -409,45 +420,101 @@ where
     (stored, DragAction::Idle)
 }
 
+/// Returns the subset of `[X, Y, Zoom, Rotation]` channels that differ between `prev` and `next`.
+pub(crate) fn changed_pose_channels(prev: CameraPose, next: CameraPose) -> Vec<(photocraft_doc::CameraTransformChannelId, f32)> {
+    use photocraft_doc::CameraTransformChannelId as Ch;
+    let mut out = Vec::with_capacity(4);
+    if (next.x - prev.x).abs() > 1e-4 {
+        out.push((Ch::X, next.x));
+    }
+    if (next.y - prev.y).abs() > 1e-4 {
+        out.push((Ch::Y, next.y));
+    }
+    if (next.zoom - prev.zoom).abs() > 1e-4 {
+        out.push((Ch::Zoom, next.zoom));
+    }
+    if (next.rotation - prev.rotation).abs() > 1e-4 {
+        out.push((Ch::Rotation, next.rotation));
+    }
+    out
+}
+
 /// Unified pose-update path shared by canvas gizmos and numeric controls.
 pub(crate) fn apply_pose_update_action(
     cam: &CameraTrack,
     cur: usize,
+    fps: f32,
     auto_key: bool,
+    default_tangent: CameraInterp,
     pose: CameraPose,
 ) -> Result<(&'static str, Value), (u64, usize, CameraPose)> {
-    if auto_key {
-        Ok((
-            "animation.camera.setKey",
+    let committed = cam.eval_base_at(cur, fps);
+    let changed = changed_pose_channels(committed, pose);
+    if changed.is_empty() {
+        return Err((cam.id.0, cur, pose));
+    }
+    let all_keyed = changed.iter().all(|&(ch, _)| camera_channel_key_state(cam, ch, cur) == ChannelKeyState::Keyed);
+    if auto_key || all_keyed {
+        let mut ch_map = serde_json::Map::new();
+        for &(ch, v) in &changed {
+            ch_map.insert(ch.id().to_owned(), json!(v));
+        }
+        return Ok((
+            "animation.camera.setChannelKey",
             json!({
                 "cameraId": cam.id.0,
-                "frame": cur,
-                "x": pose.x,
-                "y": pose.y,
-                "zoom": pose.zoom,
-                "rotation": pose.rotation,
+                "frame": cur as u32,
+                "channels": ch_map,
+                "interp": camera_interp_json(default_tangent),
+                "interpNewOnly": true,
             }),
-        ))
-    } else {
-        Err((cam.id.0, cur, pose))
+        ));
     }
+    let all_static = changed.iter().all(|&(ch, _)| camera_channel_key_state(cam, ch, cur) == ChannelKeyState::Static);
+    if all_static {
+        let mut obj = serde_json::Map::new();
+        obj.insert("cameraId".into(), json!(cam.id.0));
+        for &(ch, v) in &changed {
+            obj.insert(ch.id().to_owned(), json!(v));
+        }
+        return Ok(("animation.camera.setStaticPose", Value::Object(obj)));
+    }
+    Err((cam.id.0, cur, pose))
 }
 
-fn push_pose_update(cam: &CameraTrack, cur: usize, auto_key: bool, pose: CameraPose, res: &mut CameraMenuResult) {
+fn push_pose_update(
+    cam: &CameraTrack,
+    cur: usize,
+    fps: f32,
+    auto_key: bool,
+    default_tangent: CameraInterp,
+    pose: CameraPose,
+    res: &mut CameraMenuResult,
+) {
     res.stop = true;
-    match apply_pose_update_action(cam, cur, auto_key, pose) {
-        Ok(action) => res.actions.push(action),
+    if changed_pose_channels(cam.eval_base_at(cur, fps), pose).is_empty() {
+        res.discard_free_preview = true;
+        return;
+    }
+    match apply_pose_update_action(cam, cur, fps, auto_key, default_tangent, pose) {
+        Ok(action) => {
+            res.discard_free_preview = true;
+            res.actions.push(action);
+        }
         Err(fp) => res.set_free_preview = Some(fp),
     }
 }
 
 /// Renders an inline Dirty Warning banner with 1-click `Key Now` / `Update Key Now` and `Discard`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_camera_dirty_banner(
     ui: &mut egui::Ui,
     t: &Tokens,
     cam: &CameraTrack,
     cur: usize,
+    fps: f32,
     auto_key: bool,
+    default_tangent: CameraInterp,
     free_preview: Option<(u64, usize, CameraPose)>,
     res: &mut CameraMenuResult,
 ) {
@@ -458,7 +525,7 @@ pub(crate) fn paint_camera_dirty_banner(
     if cid != cam.id.0 || f != cur {
         return;
     }
-    let has_key = cam.key_at(cur as u32).is_some();
+    let has_key = cam.has_any_key_at(cur as u32);
     let msg = if has_key {
         format!("Key F{} modified (Auto-Key OFF)", cur + 1)
     } else {
@@ -476,15 +543,23 @@ pub(crate) fn paint_camera_dirty_banner(
                 if ui.small_button(key_lbl).clicked() {
                     res.stop = true;
                     res.discard_free_preview = true;
+                    let mut changed = changed_pose_channels(cam.eval_base_at(cur, fps), pose);
+                    if changed.is_empty() {
+                        use photocraft_doc::CameraTransformChannelId as Ch;
+                        changed = vec![(Ch::X, pose.x), (Ch::Y, pose.y), (Ch::Zoom, pose.zoom), (Ch::Rotation, pose.rotation)];
+                    }
+                    let mut ch_map = serde_json::Map::new();
+                    for (ch, v) in changed {
+                        ch_map.insert(ch.id().to_owned(), json!(v));
+                    }
                     res.actions.push((
-                        "animation.camera.setKey",
+                        "animation.camera.setChannelKey",
                         json!({
                             "cameraId": cam.id.0,
-                            "frame": cur,
-                            "x": pose.x,
-                            "y": pose.y,
-                            "zoom": pose.zoom,
-                            "rotation": pose.rotation,
+                            "frame": cur as u32,
+                            "channels": ch_map,
+                            "interp": camera_interp_json(default_tangent),
+                            "interpNewOnly": true,
                         }),
                     ));
                 }
@@ -502,9 +577,10 @@ fn paint_camera_status_bar(
     cur: usize,
     selected_range: Option<(usize, usize)>,
 ) {
-    let key_state = if cam.key_at(cur as u32).is_some() { "Keyed" } else { "Interp" };
+    let key_state = if cam.has_any_key_at(cur as u32) { "Keyed" } else if cam.has_any_transform_keys() { "Interp" } else { "Static" };
+    let key_count = cam.all_transform_key_frames().len();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("F{} | {key_state} | {} Keys", cur + 1, cam.keys.len())).small().monospace().color(t.text_dim));
+        ui.label(RichText::new(format!("F{} | {key_state} | {key_count} Keys", cur + 1)).small().monospace().color(t.text_dim));
         if cam.locked {
             egui::Frame::NONE
                 .fill(t.warning.gamma_multiply(0.18))
@@ -709,9 +785,12 @@ fn camera_reset_buttons(
     cur: usize,
     pose: CameraPose,
     locks: CameraChannelLocks,
-    auto_key: bool,
+    state: &CameraDropdownState<'_>,
     res: &mut CameraMenuResult,
 ) {
+    let fps = state.tl.fps;
+    let auto_key = state.camera_auto_key;
+    let def_t = state.default_tangent;
     ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(!(locks.x && locks.y), egui::Button::new(tl!("Reset Pos"))).clicked() {
             let mut next = pose;
@@ -721,13 +800,13 @@ fn camera_reset_buttons(
             if !locks.y {
                 next.y = 0.0;
             }
-            push_pose_update(cam, cur, auto_key, next, res);
+            push_pose_update(cam, cur, fps, auto_key, def_t, next, res);
         }
         if ui.add_enabled(!locks.zoom, egui::Button::new(tl!("Reset Zoom"))).clicked() {
-            push_pose_update(cam, cur, auto_key, CameraPose { zoom: 1.0, ..pose }, res);
+            push_pose_update(cam, cur, fps, auto_key, def_t, CameraPose { zoom: 1.0, ..pose }, res);
         }
         if ui.add_enabled(!locks.rotation, egui::Button::new(tl!("Reset Rot"))).clicked() {
-            push_pose_update(cam, cur, auto_key, CameraPose { rotation: 0.0, ..pose }, res);
+            push_pose_update(cam, cur, fps, auto_key, def_t, CameraPose { rotation: 0.0, ..pose }, res);
         }
         if ui.button(tl!("Reset Pivot")).clicked() {
             res.reset_pivot = true;
@@ -747,12 +826,13 @@ fn camera_reset_buttons(
                 next.rotation = 0.0;
             }
             res.reset_pivot = true;
-            push_pose_update(cam, cur, auto_key, next, res);
+            push_pose_update(cam, cur, fps, auto_key, def_t, next, res);
         }
     });
 }
 
 struct PoseChannelSpec {
+    ch: photocraft_doc::CameraTransformChannelId,
     salt: &'static str,
     lock_field: &'static str,
     lock_label: &'static str,
@@ -764,14 +844,155 @@ struct PoseChannelSpec {
     suffix: &'static str,
 }
 
-fn camera_pose_key_state(cam: &CameraTrack, cur: usize) -> ChannelKeyState {
-    if cam.key_at(cur as u32).is_some() {
+fn camera_channel_key_state(cam: &CameraTrack, ch: photocraft_doc::CameraTransformChannelId, cur: usize) -> ChannelKeyState {
+    let Some(tr) = cam.channel_track(ch) else {
+        return ChannelKeyState::Static;
+    };
+    if tr.key_at(cur as u32).is_some() {
         ChannelKeyState::Keyed
-    } else if !cam.keys.is_empty() {
-        ChannelKeyState::InBetween
     } else {
-        ChannelKeyState::Static
+        ChannelKeyState::InBetween
     }
+}
+
+fn pose_channel_diamond_tooltip(ch: photocraft_doc::CameraTransformChannelId, state: ChannelKeyState, cur: usize) -> String {
+    match state {
+        ChannelKeyState::Static => format!("{} static - Click to set key at F{}", ch.label(), cur + 1),
+        ChannelKeyState::InBetween => format!("{} interpolated at F{} - Click to set key here", ch.label(), cur + 1),
+        ChannelKeyState::Keyed => format!("{} keyed at F{} - Click to delete key", ch.label(), cur + 1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_camera_channel_context_menu(
+    resp: &egui::Response,
+    cam: &CameraTrack,
+    ch: photocraft_doc::CameraTransformChannelId,
+    cur: usize,
+    cur_val: f32,
+    locked: bool,
+    default_tangent: CameraInterp,
+    res: &mut CameraMenuResult,
+) {
+    let tr = cam.channel_track(ch);
+    let key = tr.and_then(|t| t.key_at(cur as u32)).copied();
+    let has_track = tr.is_some();
+    let has_key = key.is_some();
+    let prev_key = tr.and_then(|t| t.prev_key_frame(cur as u32));
+    let next_key = tr.and_then(|t| t.next_key_frame(cur as u32));
+    let editable = !cam.locked && !locked;
+    resp.context_menu(|ui| {
+        ui.label(RichText::new(ch.label()).small().strong());
+        ui.separator();
+        if ui.add_enabled(editable, egui::Button::new(tl!("Set Key"))).clicked() {
+            res.stop = true;
+            res.discard_free_preview = true;
+            let mut m = serde_json::Map::new();
+            m.insert("cameraId".into(), json!(cam.id.0));
+            m.insert("frame".into(), json!(cur as u32));
+            m.insert("channel".into(), json!(ch.id()));
+            m.insert("value".into(), json!(cur_val));
+            if !has_key {
+                m.insert("interp".into(), camera_interp_json(default_tangent));
+            }
+            res.actions.push(("animation.camera.setChannelKey", Value::Object(m)));
+            ui.close();
+        }
+        if ui.add_enabled(editable && has_track && !has_key, egui::Button::new(tl!("Insert Key (Preserve Curve)"))).clicked() {
+            res.stop = true;
+            res.discard_free_preview = true;
+            res.actions.push((
+                "animation.camera.insertChannelKey",
+                json!({ "cameraId": cam.id.0, "channel": ch.id(), "frame": cur as u32, "defaultInterp": camera_interp_json(default_tangent) }),
+            ));
+            ui.close();
+        }
+        if ui.add_enabled(editable && has_key, egui::Button::new(tl!("Delete Key"))).clicked() {
+            res.stop = true;
+            res.actions.push((
+                "animation.camera.deleteChannelKeys",
+                json!({ "cameraId": cam.id.0, "items": [{ "channel": ch.id(), "frames": [cur as u32] }] }),
+            ));
+            ui.close();
+        }
+        ui.add_enabled_ui(editable && has_key, |ui| {
+            ui.menu_button(tl!("Interpolation"), |ui| {
+                for (interp, key_str, label) in [
+                    (CameraInterp::Auto, "auto", "Auto"),
+                    (CameraInterp::Hold, "hold", "Hold"),
+                    (CameraInterp::Linear, "linear", "Linear"),
+                    (CameraInterp::EaseIn, "easeIn", "Ease In"),
+                    (CameraInterp::EaseOut, "easeOut", "Ease Out"),
+                    (CameraInterp::EaseInOut, "easeInOut", "Ease In-Out"),
+                ] {
+                    if ui.selectable_label(key.is_some_and(|k| k.interp == interp), label).clicked() {
+                        res.stop = true;
+                        res.actions.push((
+                            "animation.camera.setChannelKey",
+                            json!({ "cameraId": cam.id.0, "frame": cur as u32, "channel": ch.id(), "interp": key_str }),
+                        ));
+                        ui.close();
+                    }
+                }
+            });
+            let is_bd = key.is_some_and(|k| k.breakdown);
+            if ui.selectable_label(is_bd, tl!("Toggle Breakdown")).clicked() {
+                res.stop = true;
+                res.actions.push((
+                    "animation.camera.setChannelKey",
+                    json!({ "cameraId": cam.id.0, "frame": cur as u32, "channel": ch.id(), "breakdown": !is_bd }),
+                ));
+                ui.close();
+            }
+        });
+        ui.separator();
+        if ui.add_enabled(prev_key.is_some(), egui::Button::new(tl!("Prev Key"))).clicked()
+            && let Some(pf) = prev_key
+        {
+            res.stop = true;
+            res.actions.push(("timeline.setFrame", json!({ "frame": pf })));
+            ui.close();
+        }
+        if ui.add_enabled(next_key.is_some(), egui::Button::new(tl!("Next Key"))).clicked()
+            && let Some(nf) = next_key
+        {
+            res.stop = true;
+            res.actions.push(("timeline.setFrame", json!({ "frame": nf })));
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(!cam.locked && has_track, egui::Button::new(tl!("Clear Channel"))).clicked() {
+            res.stop = true;
+            res.actions.push(("animation.camera.clearChannel", json!({ "cameraId": cam.id.0, "channel": ch.id() })));
+            ui.close();
+        }
+        if ui.add_enabled(has_track, egui::Button::new(tl!("Open in Graph Editor"))).clicked() {
+            res.open_camera_channel_graph = Some((cam.id.0, ch));
+            ui.close();
+        }
+        if ui.add_enabled(editable, egui::Button::new(tl!("Reset Value"))).clicked() {
+            let def = ch.bounds().0;
+            res.stop = true;
+            res.discard_free_preview = true;
+            if has_track {
+                let mut m = serde_json::Map::new();
+                m.insert("cameraId".into(), json!(cam.id.0));
+                m.insert("frame".into(), json!(cur as u32));
+                m.insert("channel".into(), json!(ch.id()));
+                m.insert("value".into(), json!(def));
+                if !has_key {
+                    m.insert("interp".into(), camera_interp_json(default_tangent));
+                }
+                res.actions.push(("animation.camera.setChannelKey", Value::Object(m)));
+            } else {
+                res.actions.push((
+                    "animation.camera.setStaticPose",
+                    json!({ "cameraId": cam.id.0, ch.id(): def }),
+                ));
+            }
+            ui.close();
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,23 +1000,25 @@ fn paint_pose_channel_field(
     ui: &mut egui::Ui,
     t: &Tokens,
     scope_id: egui::Id,
-    cam_id: u64,
+    cam: &CameraTrack,
     cur: usize,
     spec: PoseChannelSpec,
-    key_state: ChannelKeyState,
+    default_tangent: CameraInterp,
     res: &mut CameraMenuResult,
-) -> (f32, DragAction<f32>) {
+) -> (f32, DragAction<f32>, bool) {
+    let key_state = camera_channel_key_state(cam, spec.ch, cur);
     if lock_icon_button(ui, t, spec.lock_label, spec.locked) {
-        res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam_id, spec.lock_field: !spec.locked })));
+        res.actions.push(("animation.camera.setLocks", json!({ "cameraId": cam.id.0, spec.lock_field: !spec.locked })));
     }
     ui.label(RichText::new(spec.label).color(t.text_dim));
-    let draft_id = egui::Id::unique(("cam-pose-dv", scope_id, cam_id, cur, spec.salt));
+    let draft_id = egui::Id::unique(("cam-pose-dv", scope_id, cam.id.0, cur, spec.salt));
     let style = channel_field_style(t, key_state);
-    drag_value_step(
+    let mut w_resp: Option<egui::Response> = None;
+    let (val, action) = drag_value_step(
         ui,
         draft_id,
         spec.stored,
-        !spec.locked,
+        !spec.locked && !cam.locked,
         |a, b| (a - b).abs() > 1e-4,
         |ui, v| {
             ui.scope(|ui| {
@@ -807,11 +1030,27 @@ fn paint_pose_channel_field(
                 w.hovered.weak_bg_fill = style.0;
                 w.hovered.bg_stroke = style.1;
                 w.active.bg_stroke = style.1;
-                ui.add(egui::DragValue::new(v).speed(spec.speed).range(spec.range).suffix(spec.suffix))
+                let r = ui.add(egui::DragValue::new(v).speed(spec.speed).range(spec.range).suffix(spec.suffix));
+                w_resp = Some(r.clone());
+                r
             })
             .inner
         },
+    );
+    if let Some(resp) = &w_resp {
+        paint_camera_channel_context_menu(resp, cam, spec.ch, cur, val, spec.locked, default_tangent, res);
+    }
+    let d_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
+        ui,
+        t,
+        key_state,
+        16.0,
+        !spec.locked && !cam.locked,
+        format!("Key {}", spec.ch.label()),
+        pose_channel_diamond_tooltip(spec.ch, key_state, cur),
     )
+    .clicked();
+    (val, action, d_clicked)
 }
 
 fn paint_pose_interp_row(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: usize, existing: Option<&photocraft_doc::CameraKey>, res: &mut CameraMenuResult) {
@@ -830,6 +1069,7 @@ fn paint_pose_interp_row(ui: &mut egui::Ui, t: &Tokens, cam: &CameraTrack, cur: 
                 });
         }
         for (val, label) in [
+            (CameraInterp::Auto, "Auto"),
             (CameraInterp::Hold, "Hold"),
             (CameraInterp::Linear, "Linear"),
             (CameraInterp::EaseIn, "Ease In"),
@@ -850,23 +1090,24 @@ fn paint_pose_key_buttons(
     cur: usize,
     pose: CameraPose,
     has_existing: bool,
+    default_tangent: CameraInterp,
     res: &mut CameraMenuResult,
 ) {
     ui.horizontal_wrapped(|ui| {
-        if ui.button(tl!("Set Key")).clicked() {
+        if ui.button(tl!("Key All")).clicked() {
             res.stop = true;
             res.discard_free_preview = true;
-            res.actions.push((
-                "animation.camera.setKey",
-                json!({
-                    "cameraId": cam.id.0,
-                    "frame": cur,
-                    "x": pose.x,
-                    "y": pose.y,
-                    "zoom": pose.zoom,
-                    "rotation": pose.rotation,
-                }),
-            ));
+            let mut m = serde_json::Map::new();
+            m.insert("cameraId".into(), json!(cam.id.0));
+            m.insert("frame".into(), json!(cur));
+            m.insert("x".into(), json!(pose.x));
+            m.insert("y".into(), json!(pose.y));
+            m.insert("zoom".into(), json!(pose.zoom));
+            m.insert("rotation".into(), json!(pose.rotation));
+            if !has_existing {
+                m.insert("interp".into(), camera_interp_json(default_tangent));
+            }
+            res.actions.push(("animation.camera.setKey", Value::Object(m)));
         }
         if ui.add_enabled(has_existing, egui::Button::new(tl!("Delete Key"))).clicked() {
             res.stop = true;
@@ -892,21 +1133,83 @@ fn apply_pose_drag_outcomes(
     cam: &CameraTrack,
     cur: usize,
     auto_key: bool,
+    default_tangent: CameraInterp,
     stored_pose: CameraPose,
     next_pose: CameraPose,
     actions: [DragAction<f32>; 4],
+    diamond_clicks: [bool; 4],
     res: &mut CameraMenuResult,
 ) {
+    use photocraft_doc::CameraTransformChannelId as Ch;
+    let channels = [Ch::X, Ch::Y, Ch::Zoom, Ch::Rotation];
+    let vals = [next_pose.x, next_pose.y, next_pose.zoom, next_pose.rotation];
+
+    // Handle per-channel diamond clicks first.
+    let mut handled_diamond = false;
+    for idx in 0..4 {
+        if !diamond_clicks[idx] {
+            continue;
+        }
+        handled_diamond = true;
+        let ch = channels[idx];
+        let kstate = camera_channel_key_state(cam, ch, cur);
+        res.stop = true;
+        res.discard_free_preview = true;
+        if kstate == ChannelKeyState::Keyed {
+            res.actions.push((
+                "animation.camera.deleteChannelKeys",
+                json!({ "cameraId": cam.id.0, "items": [{ "channel": ch.id(), "frames": [cur as u32] }] }),
+            ));
+        } else {
+            res.actions.push((
+                "animation.camera.setChannelKey",
+                json!({
+                    "cameraId": cam.id.0,
+                    "frame": cur as u32,
+                    "channel": ch.id(),
+                    "value": vals[idx],
+                    "interp": camera_interp_json(default_tangent),
+                }),
+            ));
+        }
+    }
+    if handled_diamond {
+        ctx.data_mut(|d| d.remove::<PoseDraftAnchor>(anchor_id));
+        return;
+    }
+
     let any_committed = actions.iter().any(|a| matches!(a, DragAction::Committed(_)));
     let any_drafting = actions.iter().any(|a| matches!(a, DragAction::Drafting(_)));
     let any_cancelled = actions.iter().any(|a| matches!(a, DragAction::Cancelled));
 
     if any_committed {
         ctx.data_mut(|d| d.remove::<PoseDraftAnchor>(anchor_id));
-        if auto_key {
-            res.discard_free_preview = true;
-            push_pose_update(cam, cur, true, next_pose, res);
-        } else {
+        let mut need_preview = false;
+        for idx in 0..4 {
+            let DragAction::Committed(v) = actions[idx] else { continue };
+            let ch = channels[idx];
+            let kstate = camera_channel_key_state(cam, ch, cur);
+            if auto_key || kstate == ChannelKeyState::Keyed {
+                res.stop = true;
+                res.discard_free_preview = true;
+                let mut m = serde_json::Map::new();
+                m.insert("cameraId".into(), json!(cam.id.0));
+                m.insert("frame".into(), json!(cur as u32));
+                m.insert("channel".into(), json!(ch.id()));
+                m.insert("value".into(), json!(v));
+                if kstate != ChannelKeyState::Keyed {
+                    m.insert("interp".into(), camera_interp_json(default_tangent));
+                }
+                res.actions.push(("animation.camera.setChannelKey", Value::Object(m)));
+            } else if kstate == ChannelKeyState::Static {
+                res.stop = true;
+                res.discard_free_preview = true;
+                res.actions.push(("animation.camera.setStaticPose", json!({ "cameraId": cam.id.0, ch.id(): v })));
+            } else {
+                need_preview = true;
+            }
+        }
+        if need_preview {
             res.stop = true;
             res.set_free_preview = Some((cam.id.0, cur, next_pose));
         }
@@ -953,6 +1256,7 @@ fn camera_pose_controls(
     let narrow = ui.available_width() < 260.0;
 
     let x_spec = PoseChannelSpec {
+        ch: photocraft_doc::CameraTransformChannelId::X,
         salt: "x",
         lock_field: "lockX",
         lock_label: tl!("Lock X"),
@@ -964,6 +1268,7 @@ fn camera_pose_controls(
         suffix: " px",
     };
     let y_spec = PoseChannelSpec {
+        ch: photocraft_doc::CameraTransformChannelId::Y,
         salt: "y",
         lock_field: "lockY",
         lock_label: tl!("Lock Y"),
@@ -975,6 +1280,7 @@ fn camera_pose_controls(
         suffix: " px",
     };
     let z_spec = PoseChannelSpec {
+        ch: photocraft_doc::CameraTransformChannelId::Zoom,
         salt: "zoom",
         lock_field: "lockZoom",
         lock_label: tl!("Lock Zoom"),
@@ -986,6 +1292,7 @@ fn camera_pose_controls(
         suffix: "x",
     };
     let r_spec = PoseChannelSpec {
+        ch: photocraft_doc::CameraTransformChannelId::Rotation,
         salt: "rot",
         lock_field: "lockRot",
         lock_label: tl!("Lock Rotation"),
@@ -997,29 +1304,29 @@ fn camera_pose_controls(
         suffix: " deg",
     };
 
-    let key_state = camera_pose_key_state(cam, cur);
-    let (x, ax, y, ay, zoom, az, rot, ar) = if narrow {
-        let (x, ax) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, key_state, res)).inner;
-        let (y, ay) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, key_state, res)).inner;
-        let (zoom, az) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, key_state, res)).inner;
-        let (rot, ar) = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, key_state, res)).inner;
-        (x, ax, y, ay, zoom, az, rot, ar)
+    let def_t = state.default_tangent;
+    let ((x, ax, dx), (y, ay, dy), (zoom, az, dz), (rot, ar, dr)) = if narrow {
+        let rx = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam, cur, x_spec, def_t, res)).inner;
+        let ry = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam, cur, y_spec, def_t, res)).inner;
+        let rz = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam, cur, z_spec, def_t, res)).inner;
+        let rr = ui.horizontal(|ui| paint_pose_channel_field(ui, t, scope_id, cam, cur, r_spec, def_t, res)).inner;
+        (rx, ry, rz, rr)
     } else {
-        let ((x, ax), (y, ay)) = ui
+        let (rx, ry) = ui
             .horizontal(|ui| {
-                let rx = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, x_spec, key_state, res);
-                let ry = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, y_spec, key_state, res);
+                let rx = paint_pose_channel_field(ui, t, scope_id, cam, cur, x_spec, def_t, res);
+                let ry = paint_pose_channel_field(ui, t, scope_id, cam, cur, y_spec, def_t, res);
                 (rx, ry)
             })
             .inner;
-        let ((zoom, az), (rot, ar)) = ui
+        let (rz, rr) = ui
             .horizontal(|ui| {
-                let rz = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, z_spec, key_state, res);
-                let rr = paint_pose_channel_field(ui, t, scope_id, cam.id.0, cur, r_spec, key_state, res);
+                let rz = paint_pose_channel_field(ui, t, scope_id, cam, cur, z_spec, def_t, res);
+                let rr = paint_pose_channel_field(ui, t, scope_id, cam, cur, r_spec, def_t, res);
                 (rz, rr)
             })
             .inner;
-        (x, ax, y, ay, zoom, az, rot, ar)
+        (rx, ry, rz, rr)
     };
 
     let next_pose = CameraPose {
@@ -1036,19 +1343,21 @@ fn camera_pose_controls(
         cam,
         cur,
         state.camera_auto_key,
+        def_t,
         stored_pose,
         next_pose,
         [ax, ay, az, ar],
+        [dx, dy, dz, dr],
         res,
     );
 
-    camera_reset_buttons(ui, cam, cur, current_pose, locks, state.camera_auto_key, res);
+    camera_reset_buttons(ui, cam, cur, current_pose, locks, state, res);
     paint_pose_framing_tools(ui, cam, cur, current_pose, state, res);
     paint_outside_canvas_warning(ui, t, cam, cur, current_pose, state, res);
 
-    let existing = cam.key_at(cur as u32);
-    paint_pose_interp_row(ui, t, cam, cur, existing, res);
-    paint_pose_key_buttons(ui, cam, cur, current_pose, existing.is_some(), res);
+    let existing = cam.synthesized_key_at(cur as u32);
+    paint_pose_interp_row(ui, t, cam, cur, existing.as_ref(), res);
+    paint_pose_key_buttons(ui, cam, cur, current_pose, existing.is_some(), def_t, res);
     paint_camera_range_ops(ui, t, cam, current_pose, state, res);
 }
 
@@ -1079,7 +1388,7 @@ fn paint_pose_framing_tools(
                 zoom: if state.locks.zoom { current_pose.zoom } else { cb.zoom },
                 rotation: if state.locks.rotation { current_pose.rotation } else { cb.rotation },
             };
-            push_pose_update(cam, cur, state.camera_auto_key, next, res);
+            push_pose_update(cam, cur, state.tl.fps, state.camera_auto_key, state.default_tangent, next, res);
         }
         if ui
             .add_enabled(can_frame, egui::Button::new("Frame Layer").small())
@@ -1095,7 +1404,7 @@ fn paint_pose_framing_tools(
                 state.locks,
             )
         {
-            push_pose_update(cam, cur, state.camera_auto_key, framed, res);
+            push_pose_update(cam, cur, state.tl.fps, state.camera_auto_key, state.default_tangent, framed, res);
         }
         let dtf_resp = ui
             .add_enabled_ui(!cam.locked, |ui| ui.selectable_label(state.drag_to_frame, "Drag-to-Frame"))
@@ -1167,7 +1476,7 @@ fn paint_outside_canvas_warning(
                     .clicked()
                 {
                     let clamped = clamp_pose_inside_canvas(current_pose, doc.size, cam.aspect_preset, state.locks);
-                    push_pose_update(cam, cur, state.camera_auto_key, clamped, res);
+                    push_pose_update(cam, cur, state.tl.fps, state.camera_auto_key, state.default_tangent, clamped, res);
                 }
             });
         });
@@ -1187,7 +1496,7 @@ fn paint_camera_range_ops(
         (we > ws.saturating_add(1)).then_some((ws, we.saturating_sub(1)))
     });
     let Some((sf, ef)) = target_range else { return };
-    let range_frames: Vec<u32> = cam.keys.iter().map(|k| k.frame).filter(|&f| (sf as u32..=ef as u32).contains(&f)).collect();
+    let range_frames: Vec<u32> = cam.all_transform_key_frames().into_iter().filter(|f| (sf as u32..=ef as u32).contains(f)).collect();
     let unlocked = !cam.locked;
     let has_two = unlocked && range_frames.len() >= 2 && ef > sf;
 
@@ -1510,16 +1819,6 @@ fn apply_handheld_keyable_axis(
     let kstate = camera_fx_key_state(cam, ch, fx_ctx.cur as u32);
     let (bg, stroke) = crate::panels::layer_motion_panel::channel_field_style(t, kstate);
     let cur_val = fx_ctx.override_val(cam.id.0, ch, stored);
-    let d_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
-        ui,
-        t,
-        kstate,
-        16.0,
-        enabled && !cam.locked,
-        format!("Key {}", ch.label()),
-        fx_diamond_tooltip(ch, kstate, fx_ctx.cur),
-    )
-    .clicked();
     ui.label(RichText::new(label).small().color(t.text_dim));
     let id = egui::Id::unique(("cam-hh-amp", scope_id, cam.id.0, ch.id()));
     let mut w_resp: Option<egui::Response> = None;
@@ -1535,6 +1834,16 @@ fn apply_handheld_keyable_axis(
             })
         })
         .inner;
+    let d_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
+        ui,
+        t,
+        kstate,
+        16.0,
+        enabled && !cam.locked,
+        format!("Key {}", ch.label()),
+        fx_diamond_tooltip(ch, kstate, fx_ctx.cur),
+    )
+    .clicked();
     let field_key = if ch == photocraft_doc::CameraFxChannelId::HandheldXAmp { "xAmp" } else { "yAmp" };
     let mspec = build_fx_menu_spec(
         cam,
@@ -1542,6 +1851,7 @@ fn apply_handheld_keyable_axis(
         fx_ctx.cur,
         cur_val,
         ch.bounds().0,
+        fx_ctx.default_tangent,
         Some(("animation.camera.shake.setHandheld", json!({ "cameraId": cam.id.0, field_key: ch.bounds().0 }))),
     );
     let mut mact = FxChannelMenuActions::default();
@@ -1555,10 +1865,15 @@ fn apply_handheld_keyable_axis(
     if d_clicked {
         res.set_camera_fx_preview = Some(None);
         if let DragAction::Committed(v) = action {
-            res.actions.push((
-                "animation.camera.fx.setKey",
-                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
-            ));
+            let mut m = serde_json::Map::new();
+            m.insert("cameraId".into(), json!(cam.id.0));
+            m.insert("frame".into(), json!(fx_ctx.cur));
+            m.insert("channel".into(), json!(ch.id()));
+            m.insert("value".into(), json!(v));
+            if kstate != ChannelKeyState::Keyed {
+                m.insert("interp".into(), camera_interp_json(fx_ctx.default_tangent));
+            }
+            res.actions.push(("animation.camera.fx.setKey", Value::Object(m)));
             return DragAction::Idle;
         }
         if kstate == ChannelKeyState::Keyed {
@@ -1569,7 +1884,13 @@ fn apply_handheld_keyable_axis(
         } else {
             res.actions.push((
                 "animation.camera.fx.setKey",
-                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": cur_val }),
+                json!({
+                    "cameraId": cam.id.0,
+                    "frame": fx_ctx.cur,
+                    "channel": ch.id(),
+                    "value": cur_val,
+                    "interp": camera_interp_json(fx_ctx.default_tangent),
+                }),
             ));
         }
         return DragAction::Idle;
@@ -1665,10 +1986,15 @@ fn commit_handheld_axis_value(
         if !*wrote_resting_preview {
             res.set_camera_fx_preview = Some(None);
         }
-        res.actions.push((
-            "animation.camera.fx.setKey",
-            json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
-        ));
+        let mut m = serde_json::Map::new();
+        m.insert("cameraId".into(), json!(cam.id.0));
+        m.insert("frame".into(), json!(fx_ctx.cur));
+        m.insert("channel".into(), json!(ch.id()));
+        m.insert("value".into(), json!(v));
+        if st != ChannelKeyState::Keyed {
+            m.insert("interp".into(), camera_interp_json(fx_ctx.default_tangent));
+        }
+        res.actions.push(("animation.camera.fx.setKey", Value::Object(m)));
     } else {
         *wrote_resting_preview = true;
         res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
@@ -2148,6 +2474,7 @@ pub(crate) struct FxChannelMenuSpec {
     pub prev_key: Option<u32>,
     pub next_key: Option<u32>,
     pub locked: bool,
+    pub default_tangent: CameraInterp,
     pub reset_static: Option<(&'static str, Value)>,
     pub default_value: f32,
 }
@@ -2164,6 +2491,7 @@ pub(crate) fn build_fx_menu_spec(
     frame: usize,
     cur_value: f32,
     default_value: f32,
+    default_tangent: CameraInterp,
     reset_static: Option<(&'static str, Value)>,
 ) -> FxChannelMenuSpec {
     let f = frame as u32;
@@ -2180,6 +2508,7 @@ pub(crate) fn build_fx_menu_spec(
         prev_key: tr.and_then(|t| t.prev_key_frame(f)),
         next_key: tr.and_then(|t| t.next_key_frame(f)),
         locked: cam.locked,
+        default_tangent,
         reset_static,
         default_value,
     }
@@ -2194,9 +2523,29 @@ pub(crate) fn paint_camera_fx_context_menu(
         ui.label(RichText::new(spec.ch.label()).small().strong());
         ui.separator();
         if ui.add_enabled(!spec.locked, egui::Button::new(tl!("Set Key"))).clicked() {
+            let mut m = serde_json::Map::new();
+            m.insert("cameraId".into(), json!(spec.cam_id));
+            m.insert("frame".into(), json!(spec.frame));
+            m.insert("channel".into(), json!(spec.ch.id()));
+            m.insert("value".into(), json!(spec.cur_value));
+            if !spec.has_key {
+                m.insert("interp".into(), camera_interp_json(spec.default_tangent));
+            }
+            out.cmds.push(("animation.camera.fx.setKey", Value::Object(m)));
+            ui.close();
+        }
+        if ui
+            .add_enabled(!spec.locked && spec.has_track && !spec.has_key, egui::Button::new(tl!("Insert Key (Preserve Curve)")))
+            .clicked()
+        {
             out.cmds.push((
-                "animation.camera.fx.setKey",
-                json!({ "cameraId": spec.cam_id, "frame": spec.frame, "channel": spec.ch.id(), "value": spec.cur_value }),
+                "animation.camera.fx.insertKey",
+                json!({
+                    "cameraId": spec.cam_id,
+                    "frame": spec.frame,
+                    "channel": spec.ch.id(),
+                    "defaultInterp": camera_interp_json(spec.default_tangent),
+                }),
             ));
             ui.close();
         }
@@ -2210,6 +2559,7 @@ pub(crate) fn paint_camera_fx_context_menu(
         ui.add_enabled_ui(!spec.locked && spec.has_key, |ui| {
             ui.menu_button(tl!("Interpolation"), |ui| {
                 for (interp, key, label) in [
+                    (CameraInterp::Auto, "auto", "Auto"),
                     (CameraInterp::Hold, "hold", "Hold"),
                     (CameraInterp::Linear, "linear", "Linear"),
                     (CameraInterp::EaseIn, "easeIn", "Ease In"),
@@ -2254,10 +2604,15 @@ pub(crate) fn paint_camera_fx_context_menu(
         }
         if ui.add_enabled(!spec.locked, egui::Button::new(tl!("Reset Value"))).clicked() {
             if spec.has_track {
-                out.cmds.push((
-                    "animation.camera.fx.setKey",
-                    json!({ "cameraId": spec.cam_id, "frame": spec.frame, "channel": spec.ch.id(), "value": spec.default_value }),
-                ));
+                let mut m = serde_json::Map::new();
+                m.insert("cameraId".into(), json!(spec.cam_id));
+                m.insert("frame".into(), json!(spec.frame));
+                m.insert("channel".into(), json!(spec.ch.id()));
+                m.insert("value".into(), json!(spec.default_value));
+                if !spec.has_key {
+                    m.insert("interp".into(), camera_interp_json(spec.default_tangent));
+                }
+                out.cmds.push(("animation.camera.fx.setKey", Value::Object(m)));
             } else if let Some((cmd, payload)) = &spec.reset_static {
                 out.cmds.push((*cmd, payload.clone()));
             }
@@ -2298,10 +2653,15 @@ fn apply_fx_diamond_and_action(
         if let DragAction::Committed(v) = action {
             res.set_camera_fx_preview = Some(None);
             res.set_post_fx_preview = Some(None);
-            res.actions.push((
-                "animation.camera.fx.setKey",
-                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
-            ));
+            let mut m = serde_json::Map::new();
+            m.insert("cameraId".into(), json!(cam.id.0));
+            m.insert("frame".into(), json!(fx_ctx.cur));
+            m.insert("channel".into(), json!(ch.id()));
+            m.insert("value".into(), json!(v));
+            if key_state != ChannelKeyState::Keyed {
+                m.insert("interp".into(), camera_interp_json(fx_ctx.default_tangent));
+            }
+            res.actions.push(("animation.camera.fx.setKey", Value::Object(m)));
             return;
         }
         res.set_camera_fx_preview = Some(None);
@@ -2313,7 +2673,13 @@ fn apply_fx_diamond_and_action(
         } else {
             res.actions.push((
                 "animation.camera.fx.setKey",
-                json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": eff_val }),
+                json!({
+                    "cameraId": cam.id.0,
+                    "frame": fx_ctx.cur,
+                    "channel": ch.id(),
+                    "value": eff_val,
+                    "interp": camera_interp_json(fx_ctx.default_tangent),
+                }),
             ));
         }
         return;
@@ -2339,10 +2705,15 @@ fn apply_fx_diamond_and_action(
         DragAction::Committed(v) => {
             if fx_ctx.auto_key || key_state == ChannelKeyState::Keyed {
                 res.set_camera_fx_preview = Some(None);
-                res.actions.push((
-                    "animation.camera.fx.setKey",
-                    json!({ "cameraId": cam.id.0, "frame": fx_ctx.cur, "channel": ch.id(), "value": v }),
-                ));
+                let mut m = serde_json::Map::new();
+                m.insert("cameraId".into(), json!(cam.id.0));
+                m.insert("frame".into(), json!(fx_ctx.cur));
+                m.insert("channel".into(), json!(ch.id()));
+                m.insert("value".into(), json!(v));
+                if key_state != ChannelKeyState::Keyed {
+                    m.insert("interp".into(), camera_interp_json(fx_ctx.default_tangent));
+                }
+                res.actions.push(("animation.camera.fx.setKey", Value::Object(m)));
             } else {
                 res.set_camera_fx_preview = Some(Some(crate::canvas::camera_overlay::CameraFxLivePreview {
                     camera_id: cam.id.0,
@@ -2360,6 +2731,7 @@ fn apply_fx_diamond_and_action(
 struct FxUiCtx {
     cur: usize,
     auto_key: bool,
+    pub default_tangent: CameraInterp,
     fx_live: Option<crate::canvas::camera_overlay::CameraFxLivePreview>,
 }
 
@@ -2368,6 +2740,7 @@ impl FxUiCtx {
         Self {
             cur,
             auto_key: state.camera_auto_key,
+            default_tangent: state.default_tangent,
             fx_live: state.camera_fx_live_preview.copied(),
         }
     }
@@ -2405,16 +2778,6 @@ fn post_fx_keyable_f32_field(
     let cur_val = fx_ctx.override_val(cam.id.0, ch, spec.stored);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        let diamond_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
-            ui,
-            t,
-            kstate,
-            16.0,
-            enabled && !cam.locked,
-            format!("Key {}", ch.label()),
-            fx_diamond_tooltip(ch, kstate, fx_ctx.cur),
-        )
-        .clicked();
         ui.label(RichText::new(spec.label).small().color(t.text_dim));
         let id = egui::Id::unique(("cam-pfx-dv", scope_id, cam.id.0, spec.salt));
         let mut w_resp: Option<egui::Response> = None;
@@ -2434,12 +2797,23 @@ fn post_fx_keyable_f32_field(
                 })
             })
             .inner;
+        let diamond_clicked = crate::panels::layer_motion_panel::paint_key_diamond_button(
+            ui,
+            t,
+            kstate,
+            16.0,
+            enabled && !cam.locked,
+            format!("Key {}", ch.label()),
+            fx_diamond_tooltip(ch, kstate, fx_ctx.cur),
+        )
+        .clicked();
         let mspec = build_fx_menu_spec(
             cam,
             ch,
             fx_ctx.cur,
             cur_val,
             ch.bounds().0,
+            fx_ctx.default_tangent,
             Some(("animation.camera.setPostFx", static_reset)),
         );
         let mut mact = FxChannelMenuActions::default();
@@ -2924,7 +3298,7 @@ pub(crate) fn paint_camera_full_settings(
         scroll.show(ui, |ui| {
             paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
             paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
-            paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
+            paint_camera_dirty_banner(ui, t, cam, cur, state.tl.fps, state.camera_auto_key, state.default_tangent, state.free_preview, res);
             ui.separator();
 
             let fx_ctx = FxUiCtx::from_state(state, cur);
@@ -2970,7 +3344,7 @@ pub(crate) fn paint_camera_transform_tab(
     let cur = state.tl.current.min(state.tl.duration.saturating_sub(1));
     paint_camera_rig_switcher(ui, t, state, cam, rename_buf, false, res);
     paint_camera_status_bar(ui, t, cam, cur, state.selected_frame_range);
-    paint_camera_dirty_banner(ui, t, cam, cur, state.camera_auto_key, state.free_preview, res);
+    paint_camera_dirty_banner(ui, t, cam, cur, state.tl.fps, state.camera_auto_key, state.default_tangent, state.free_preview, res);
     ui.separator();
     camera_mode_toggles(ui, cam, state, res);
     ui.add_space(4.0);
@@ -3159,12 +3533,17 @@ fn clip_auto_label(keys: &[photocraft_doc::CameraKey], is_hold: bool) -> String 
 
 /// Dynamically groups adjacent camera keyframes into contiguous motion clips and hold spans.
 pub(crate) fn extract_camera_clips(cam: &CameraTrack) -> Vec<CameraClipSpan> {
-    if cam.keys.len() < 2 {
+    let synth: Vec<photocraft_doc::CameraKey> = cam
+        .all_transform_key_frames()
+        .into_iter()
+        .filter_map(|f| cam.synthesized_key_at(f))
+        .collect();
+    if synth.len() < 2 {
         return Vec::new();
     }
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
-    for i in 0..cam.keys.len() - 1 {
-        let is_hold = segment_is_hold(&cam.keys[i], &cam.keys[i + 1]);
+    for i in 0..synth.len() - 1 {
+        let is_hold = segment_is_hold(&synth[i], &synth[i + 1]);
         if let Some(last) = spans.last_mut()
             && last.2 == is_hold
         {
@@ -3176,7 +3555,7 @@ pub(crate) fn extract_camera_clips(cam: &CameraTrack) -> Vec<CameraClipSpan> {
     spans
         .into_iter()
         .filter_map(|(i0, i1, is_hold)| {
-            let slice = cam.keys.get(i0..=i1)?;
+            let slice = synth.get(i0..=i1)?;
             let first = slice.first()?;
             let last = slice.last()?;
             Some(CameraClipSpan {
@@ -3225,11 +3604,11 @@ fn diamond_points(center: Pos2, r: f32) -> Vec<Pos2> {
 fn hit_key_at_pointer(cam: &CameraTrack, content_x0: f32, p: f32, pos: Pos2) -> Option<usize> {
     let hit_r = (p * 0.30).clamp(4.5, 6.5);
     let mut best: Option<(usize, f32)> = None;
-    for k in &cam.keys {
-        let cx = content_x0 + (k.frame as f32 + 0.5) * p;
+    for f in cam.all_transform_key_frames() {
+        let cx = content_x0 + (f as f32 + 0.5) * p;
         let d = (pos.x - cx).abs();
         if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
-            best = Some((k.frame as usize, d));
+            best = Some((f as usize, d));
         }
     }
     best.map(|(f, _)| f)
@@ -3279,10 +3658,9 @@ fn clip_at_frame(clips: &[CameraClipSpan], frame: u32) -> Option<&CameraClipSpan
 }
 
 fn clip_key_frames(cam: &CameraTrack, start_frame: u32, end_frame: u32) -> Vec<usize> {
-    cam.keys
-        .iter()
-        .map(|k| k.frame)
-        .filter(|&f| (start_frame..=end_frame).contains(&f))
+    cam.all_transform_key_frames()
+        .into_iter()
+        .filter(|f| (start_frame..=end_frame).contains(f))
         .map(|f| f as usize)
         .collect()
 }
@@ -3305,9 +3683,9 @@ fn paint_camera_clips(
             }
             let r = clip_bar_rect(clip, geom);
             let any_sel = cam
-                .keys
-                .iter()
-                .any(|k| (clip.start_frame..=clip.end_frame).contains(&k.frame) && selection.contains_camera_frame(k.frame as usize));
+                .all_transform_key_frames()
+                .into_iter()
+                .any(|f| (clip.start_frame..=clip.end_frame).contains(&f) && selection.contains_camera_frame(f as usize));
             let (fill, stroke, text_col) = if clip.is_hold {
                 (t.field.gamma_multiply(0.75), Stroke::new(1.0, t.field_border), t.text_dim)
             } else if cam.enabled {
@@ -3425,8 +3803,8 @@ fn paint_camera_keys_and_ghosts(
         painter.rect_filled(cur_rect, CornerRadius::from(2.0), t.accent_soft);
     }
 
-    for k in &cam.keys {
-        let kf = k.frame as usize;
+    for f in cam.all_transform_key_frames() {
+        let kf = f as usize;
         if !(geom.first_vis..=geom.last_vis).contains(&kf) {
             continue;
         }
@@ -3459,10 +3837,9 @@ fn paint_clip_context_actions(
     res: &mut CameraMenuResult,
 ) {
     let clip_frames: Vec<u32> = cam
-        .keys
-        .iter()
-        .map(|k| k.frame)
-        .filter(|&f| (clip.start_frame..=clip.end_frame).contains(&f))
+        .all_transform_key_frames()
+        .into_iter()
+        .filter(|f| (clip.start_frame..=clip.end_frame).contains(f))
         .collect();
     let unlocked = !cam.locked;
     let can_rev = unlocked && clip_frames.len() >= 2 && clip.end_frame > clip.start_frame;
@@ -3509,7 +3886,7 @@ fn camera_track_context_menu(
 ) {
     let cam = args.cam;
     let ctx_frame = args.ctx_frame;
-    let has_here = cam.key_at(ctx_frame as u32).is_some();
+    let has_here = cam.has_any_key_at(ctx_frame as u32);
     let sel_frames: Vec<usize> = args.selection.camera_frames().map(|s| s.iter().copied().collect()).unwrap_or_default();
     let active_frames: Vec<usize> = if !sel_frames.is_empty() {
         sel_frames.clone()
@@ -3518,10 +3895,13 @@ fn camera_track_context_menu(
     } else {
         Vec::new()
     };
+    let all_tf = cam.all_transform_key_frames();
     let range_opt = if sel_frames.len() >= 2 {
         Some((sel_frames[0] as u32, sel_frames[sel_frames.len() - 1] as u32))
-    } else if cam.keys.len() >= 2 {
-        Some((cam.keys[0].frame, cam.keys[cam.keys.len() - 1].frame))
+    } else if let (Some(&first), Some(&last)) = (all_tf.first(), all_tf.last())
+        && all_tf.len() >= 2
+    {
+        Some((first, last))
     } else {
         None
     };
@@ -3836,7 +4216,7 @@ fn handle_camera_track_click(
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         if ui.input(|i| i.modifiers.shift) {
             let anchor = key_anchor.unwrap_or(hit_kf);
-            let all_frames: Vec<usize> = click.cam.keys.iter().map(|k| k.frame as usize).collect();
+            let all_frames: Vec<usize> = click.cam.all_transform_key_frames().into_iter().map(|f| f as usize).collect();
             selection.select_camera_range(&all_frames, anchor, hit_kf, ctrl);
         } else {
             selection.select_camera_frame(hit_kf, ctrl);
@@ -4066,14 +4446,14 @@ mod tests {
             interp_y: Some(CameraInterp::Hold),
             ..CameraKey::default()
         });
-        assert_eq!(uniform_key_interp(cam.key_at(0)), None);
+        assert_eq!(uniform_key_interp(cam.synthesized_key_at(0).as_ref()), None);
 
         cam.set_key(CameraKey {
             frame: 2,
             interp: CameraInterp::EaseOut,
             ..CameraKey::default()
         });
-        assert_eq!(uniform_key_interp(cam.key_at(2)), Some(CameraInterp::EaseOut));
+        assert_eq!(uniform_key_interp(cam.synthesized_key_at(2).as_ref()), Some(CameraInterp::EaseOut));
 
         let tl = Timeline { duration: 12, fps: 24.0, current: 0, camera: Some(cam), ..Timeline::default() };
 
@@ -4111,6 +4491,7 @@ mod tests {
                         stretch_factor: 1.5,
                         post_fx_live_preview: None,
                         camera_fx_live_preview: None,
+                        default_tangent: CameraInterp::Auto,
                     };
                     let mut res = CameraMenuResult::default();
                     paint_camera_transform_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
@@ -4278,6 +4659,7 @@ mod tests {
                         stretch_factor: 1.5,
                         post_fx_live_preview: None,
                         camera_fx_live_preview: None,
+                        default_tangent: CameraInterp::Auto,
                     };
                     let mut res = CameraMenuResult::default();
                     paint_camera_post_fx_tab(ui, &t, &state, &mut st.rename_buf, &mut res);
@@ -4367,6 +4749,7 @@ mod tests {
         let fx_ctx = FxUiCtx {
             cur: 5,
             auto_key: false,
+            default_tangent: CameraInterp::Auto,
             fx_live: Some(crate::canvas::camera_overlay::CameraFxLivePreview {
                 camera_id: cam.id.0,
                 frame: 5,
@@ -4410,7 +4793,7 @@ mod tests {
             smooth: DragAction::Idle,
             seed: DragAction::Idle,
         };
-        let hh_ctx = FxUiCtx { cur: 0, auto_key: true, fx_live: None };
+        let hh_ctx = FxUiCtx { cur: 0, auto_key: true, default_tangent: CameraInterp::Auto, fx_live: None };
         let mut hh_res = CameraMenuResult::default();
         assert!(!apply_handheld_xy_actions(&hh_cam, hh_ctx, &eval_hh, &mut draft_static, act_freq.x_amp, act_freq.y_amp, false, &mut hh_res));
         assert!(apply_handheld_field_commits(&mut draft_static, &act_freq));
@@ -4438,5 +4821,56 @@ mod tests {
         assert_eq!(link_res.actions[0].0, "animation.camera.fx.setKey");
         assert_eq!(link_res.actions[0].1["channel"], "handheldXAmp");
         assert!((link_res.actions[0].1["value"].as_f64().unwrap() - 80.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn static_camera_and_flat_default_tangent_update_only_changed_channels() {
+        let flat = CameraInterp::Bezier { cp1: [0.33, 0.0], cp2: [0.67, 1.0] };
+        let flat_json = camera_interp_json(flat);
+        assert_eq!(flat_json, json!({ "bezier": { "cp1": [0.33_f32, 0.0_f32], "cp2": [0.67_f32, 1.0_f32] } }));
+
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 320, "height": 180 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("animation.camera.enable", json!({ "enabled": true })).expect("camera");
+
+        let static_cam = app.session.active().unwrap().doc.active_camera().unwrap().clone();
+
+        // (b) Static camera + Auto-Key OFF: changed X/Y routes to animation.camera.setStaticPose (not Err preview).
+        let pan_pose = CameraPose { x: 25.0, y: -15.0, zoom: 1.0, rotation: 0.0 };
+        let (cmd_static, params_static) =
+            apply_pose_update_action(&static_cam, 0, 24.0, false, flat, pan_pose).expect("static camera must update base pose");
+        assert_eq!(cmd_static, "animation.camera.setStaticPose");
+        let obj_s = params_static.as_object().expect("object");
+        assert!(obj_s.contains_key("x") && obj_s.contains_key("y"));
+        assert!(!obj_s.contains_key("zoom") && !obj_s.contains_key("rotation"));
+        app.run(cmd_static, params_static).expect("setStaticPose executes cleanly");
+
+        // (c) Auto-Key ON: changed Zoom ONLY routes to animation.camera.setChannelKey with channels:{zoom} + Flat Bezier.
+        let cam_after_pan = app.session.active().unwrap().doc.active_camera().unwrap().clone();
+        let zoom_pose = CameraPose { zoom: 1.75, ..pan_pose };
+        let (cmd_key, params_key) =
+            apply_pose_update_action(&cam_after_pan, 3, 24.0, true, flat, zoom_pose).expect("auto-key must emit setChannelKey");
+        assert_eq!(cmd_key, "animation.camera.setChannelKey");
+        let chs = params_key["channels"].as_object().expect("channels map");
+        assert_eq!(chs.len(), 1);
+        assert!(chs.contains_key("zoom"));
+        assert_eq!(params_key["interp"], flat_json);
+        assert_eq!(params_key["interpNewOnly"], true);
+
+        // (a) Execute through engine and verify Flat Bezier is stored on Zoom only without touching X/Y/Rotation.
+        app.run(cmd_key, params_key).expect("setChannelKey accepts Flat Bezier JSON");
+        let cam_final = app.session.active().unwrap().doc.active_camera().unwrap();
+        let kz = cam_final
+            .channel_track(photocraft_doc::CameraTransformChannelId::Zoom)
+            .expect("zoom track")
+            .key_at(3)
+            .copied()
+            .expect("zoom key at F3");
+        assert!((kz.value - 1.75).abs() < 1e-4);
+        assert_eq!(kz.interp, flat);
+        assert!(cam_final.channel_track(photocraft_doc::CameraTransformChannelId::X).is_none());
+        assert!(cam_final.channel_track(photocraft_doc::CameraTransformChannelId::Y).is_none());
+        assert!(cam_final.channel_track(photocraft_doc::CameraTransformChannelId::Rotation).is_none());
     }
 }

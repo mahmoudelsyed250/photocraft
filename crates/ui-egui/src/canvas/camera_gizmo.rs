@@ -275,7 +275,11 @@ fn paint_camera_dirty_overlay_strip(
     cam: &CameraTrack,
     t: &Tokens,
 ) {
-    let cur = app.session.active().and_then(|s| s.doc.timeline.as_ref()).map_or(0, |tl| tl.current);
+    let (cur, fps) = app
+        .session
+        .active()
+        .and_then(|s| s.doc.timeline.as_ref())
+        .map_or((0, 24.0), |tl| (tl.current, tl.fps));
     if app.ui.timeline.camera_auto_key {
         return;
     }
@@ -295,8 +299,10 @@ fn paint_camera_dirty_overlay_strip(
     if pose_prev.is_none() && depth_prev.is_none() {
         return;
     }
-    let has_key = (pose_prev.is_some() && cam.key_at(cur as u32).is_some())
-        || (depth_prev.is_some() && cam.multiplane.depth_keys.iter().any(|k| k.frame == cur));
+    let has_key = (pose_prev.is_some() && cam.has_any_key_at(cur as u32))
+        || (depth_prev.is_some()
+            && (cam.multiplane.cam_z_track.key_at(cur as u32).is_some()
+                || cam.multiplane.focus_z_track.key_at(cur as u32).is_some()));
     let warn_msg = if has_key {
         format!("Modified key F{} (Auto-Key OFF)", cur + 1)
     } else if pose_prev.is_none() {
@@ -322,28 +328,55 @@ fn paint_camera_dirty_overlay_strip(
     painter.rect_stroke(key_rect, CornerRadius::from(3.0), Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
     painter.text(key_rect.center(), egui::Align2::CENTER_CENTER, key_lbl, egui::FontId::monospace(9.0), t.text);
     if key_resp.clicked() {
+        let def_t = crate::panels::timeline_camera::camera_interp_json(app.ui.timeline.camera_graph.default_tangent);
         if let Some(fp_pose) = pose_prev {
+            let mut changed = crate::panels::timeline_camera::changed_pose_channels(cam.eval_base_at(cur, fps), fp_pose);
+            if changed.is_empty() {
+                use photocraft_doc::CameraTransformChannelId as Ch;
+                changed = vec![
+                    (Ch::X, fp_pose.x),
+                    (Ch::Y, fp_pose.y),
+                    (Ch::Zoom, fp_pose.zoom),
+                    (Ch::Rotation, fp_pose.rotation),
+                ];
+            }
+            let mut ch_map = serde_json::Map::new();
+            for (ch, v) in changed {
+                ch_map.insert(ch.id().to_owned(), json!(v));
+            }
             let _ = app.run(
-                "animation.camera.setKey",
+                "animation.camera.setChannelKey",
                 json!({
                     "cameraId": cid,
-                    "frame": cur,
-                    "x": fp_pose.x,
-                    "y": fp_pose.y,
-                    "zoom": fp_pose.zoom,
-                    "rotation": fp_pose.rotation,
+                    "frame": cur as u32,
+                    "channels": ch_map,
+                    "interp": def_t.clone(),
+                    "interpNewOnly": true,
                 }),
             );
             app.ui.timeline.camera_free_preview = None;
         }
         if let Some(dp) = depth_prev {
+            let cur_d = cam.multiplane.eval_depth_at(cur);
+            let mut d_map = serde_json::Map::new();
+            if (dp.cam_z - cur_d.cam_z).abs() > 1e-4 {
+                d_map.insert("camZ".into(), json!(dp.cam_z));
+            }
+            if (dp.focus_z - cur_d.focus_z).abs() > 1e-4 {
+                d_map.insert("focusZ".into(), json!(dp.focus_z));
+            }
+            if d_map.is_empty() {
+                d_map.insert("camZ".into(), json!(dp.cam_z));
+                d_map.insert("focusZ".into(), json!(dp.focus_z));
+            }
             let _ = app.run(
-                "animation.camera.setDepthKey",
+                "animation.camera.setChannelKey",
                 json!({
                     "cameraId": cid,
-                    "frame": cur,
-                    "camZ": dp.cam_z,
-                    "focusZ": dp.focus_z,
+                    "frame": cur as u32,
+                    "channels": d_map,
+                    "interp": def_t,
+                    "interpNewOnly": true,
                 }),
             );
             app.ui.timeline.camera_depth_free_preview = None;
@@ -487,6 +520,53 @@ fn paint_hold_jump_marker(painter: &egui::Painter, pa: Pos2, pb: Pos2, col: Colo
     painter.line_segment([mid + vec2(-2.6, 2.6), mid + vec2(2.6, -2.6)], Stroke::new(1.2, col));
 }
 
+fn motion_path_key_frames(cam: &CameraTrack) -> Vec<u32> {
+    use photocraft_doc::CameraTransformChannelId as Ch;
+    let tx = cam.channel_track(Ch::X);
+    let ty = cam.channel_track(Ch::Y);
+    if tx.is_none() && ty.is_none() {
+        return cam.keys.iter().map(|k| k.frame).collect();
+    }
+    let mut set = std::collections::BTreeSet::new();
+    if let Some(t) = tx {
+        set.extend(t.keys.iter().map(|k| k.frame));
+    }
+    if let Some(t) = ty {
+        set.extend(t.keys.iter().map(|k| k.frame));
+    }
+    set.into_iter().collect()
+}
+
+fn axis_is_hold_at(cam: &CameraTrack, ch: photocraft_doc::CameraTransformChannelId, sf: u32) -> bool {
+    if let Some(tr) = cam.channel_track(ch) {
+        return tr.keys.iter().rfind(|k| k.frame <= sf).is_some_and(|k| k.interp == CameraInterp::Hold);
+    }
+    cam.keys.iter().rfind(|k| k.frame <= sf).is_some_and(|k| match ch {
+        photocraft_doc::CameraTransformChannelId::X => k.effective_interp_x() == CameraInterp::Hold,
+        photocraft_doc::CameraTransformChannelId::Y => k.effective_interp_y() == CameraInterp::Hold,
+        _ => k.interp == CameraInterp::Hold,
+    })
+}
+
+fn apply_motion_path_drag_preview(cam: &CameraTrack, drag: &CameraDragSnapshot) -> CameraTrack {
+    use photocraft_doc::CameraTransformChannelId as Ch;
+    let mut c = cam.clone();
+    let f = drag.frame as u32;
+    for (ch, val) in [(Ch::X, drag.current_pose.x), (Ch::Y, drag.current_pose.y)] {
+        let ex = c.channel_track(ch).and_then(|tr| tr.key_at(f)).copied();
+        c.set_channel_key(
+            ch,
+            photocraft_doc::motion::ScalarKey {
+                frame: f,
+                value: val,
+                interp: ex.map_or(CameraInterp::Linear, |k| k.interp),
+                breakdown: ex.is_some_and(|k| k.breakdown),
+            },
+        );
+    }
+    c
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_motion_path(
     app: &PhotocraftApp,
@@ -500,48 +580,51 @@ fn paint_motion_path(
     edit_mode: bool,
     t: &Tokens,
 ) {
-    if cam.keys.len() < 2 {
+    let frames = motion_path_key_frames(cam);
+    if frames.len() < 2 {
         return;
     }
-    let mut owned_cam: Option<CameraTrack> = None;
-    if let Some(drag) = &app.ui.timeline.camera_drag
-        && drag.camera_id == cam.id.0
-        && matches!(drag.handle, CameraGizmoHandle::MotionPathKey(_))
-    {
-        let mut c = cam.clone();
-        if let Some(k) = c.keys.iter_mut().find(|k| k.frame as usize == drag.frame) {
-            k.x = drag.current_pose.x;
-            k.y = drag.current_pose.y;
-        }
-        owned_cam = Some(c);
-    }
+    let owned_cam = app
+        .ui
+        .timeline
+        .camera_drag
+        .as_ref()
+        .filter(|drag| drag.camera_id == cam.id.0 && matches!(drag.handle, CameraGizmoHandle::MotionPathKey(_)))
+        .map(|drag| apply_motion_path_drag_preview(cam, drag));
     let path_cam = owned_cam.as_ref().unwrap_or(cam);
     let doc_cx = doc.size.width as f32 * 0.5;
     let doc_cy = doc.size.height as f32 * 0.5;
     let bounds = rect.expand(16.0);
     let path_col = if edit_mode { t.accent_text } else { t.accent.gamma_multiply(0.85) };
-    let total_span = path_cam.keys.last().map_or(0, |k| k.frame).saturating_sub(path_cam.keys[0].frame) as usize;
+    let total_span = frames.last().copied().unwrap_or(0).saturating_sub(frames.first().copied().unwrap_or(0)) as usize;
     let step = (total_span / 1_500).max(1);
 
-    for win in path_cam.keys.windows(2) {
-        let [a, b] = [&win[0], &win[1]];
-        let pa = xf.to_screen(doc_cx + a.x, doc_cy + a.y);
-        let pb = xf.to_screen(doc_cx + b.x, doc_cy + b.y);
-        if a.effective_interp_x() == CameraInterp::Hold && a.effective_interp_y() == CameraInterp::Hold {
+    for win in frames.windows(2) {
+        let [sf, ef] = [win[0], win[1]];
+        let a_pose = path_cam.eval_base_at(sf as usize, fps);
+        let b_pose = path_cam.eval_base_at(ef as usize, fps);
+        let pa = xf.to_screen(doc_cx + a_pose.x, doc_cy + a_pose.y);
+        let pb = xf.to_screen(doc_cx + b_pose.x, doc_cy + b_pose.y);
+        let dx = (b_pose.x - a_pose.x).abs();
+        let dy = (b_pose.y - a_pose.y).abs();
+        let x_hold = axis_is_hold_at(path_cam, photocraft_doc::CameraTransformChannelId::X, sf);
+        let y_hold = axis_is_hold_at(path_cam, photocraft_doc::CameraTransformChannelId::Y, sf);
+        let x_held = x_hold || dx < 1e-4;
+        let y_held = y_hold || dy < 1e-4;
+        if x_held && y_held && (x_hold || y_hold) && (dx > 1e-4 || dy > 1e-4) {
             paint_hold_jump_marker(painter, pa, pb, t.warning, t.card);
             continue;
         }
-        let sf = a.frame as usize;
-        let ef = b.frame as usize;
-        let mut pts = Vec::with_capacity(((ef - sf) / step) + 2);
-        let mut f = sf;
-        while f < ef {
+        let sf_u = sf as usize;
+        let ef_u = ef as usize;
+        let mut pts = Vec::with_capacity(((ef_u - sf_u) / step) + 2);
+        let mut f = sf_u;
+        while f < ef_u {
             let pose = path_cam.eval_base_at(f, fps);
             pts.push(xf.to_screen(doc_cx + pose.x, doc_cy + pose.y));
             f = f.saturating_add(step);
         }
-        let end_pose = path_cam.eval_base_at(ef, fps);
-        pts.push(xf.to_screen(doc_cx + end_pose.x, doc_cy + end_pose.y));
+        pts.push(pb);
 
         if pts.len() >= 2 {
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, path_col.gamma_multiply(0.85))));
@@ -554,25 +637,27 @@ fn paint_motion_path(
         }
     }
 
-    for k in &path_cam.keys {
-        let pt = xf.to_screen(doc_cx + k.x, doc_cy + k.y);
+    for &kf in &frames {
+        let k_pose = path_cam.eval_base_at(kf as usize, fps);
+        let pt = xf.to_screen(doc_cx + k_pose.x, doc_cy + k_pose.y);
         if !bounds.contains(pt) {
             continue;
         }
-        let is_cur = k.frame as usize == cur;
-        let is_sel = app.ui.timeline.selection.contains_camera_frame(k.frame as usize);
+        let is_cur = kf as usize == cur;
+        let is_sel = app.ui.timeline.selection.contains_camera_frame(kf as usize);
         let r = if edit_mode { if is_cur || is_sel { 5.4 } else { 4.5 } } else { 3.2 };
         let fill = if is_sel { t.warning } else if is_cur { t.accent_text } else { t.card };
         painter.circle_filled(pt, r, fill);
         painter.circle_stroke(pt, r, Stroke::new(1.4, path_col));
         if edit_mode {
-            painter.text(pt + vec2(7.0, -7.0), egui::Align2::LEFT_BOTTOM, format!("F{}", k.frame + 1), egui::FontId::monospace(9.0), path_col);
+            painter.text(pt + vec2(7.0, -7.0), egui::Align2::LEFT_BOTTOM, format!("F{}", kf + 1), egui::FontId::monospace(9.0), path_col);
         }
     }
 }
 
-struct GhostFrameSpec<'a> {
-    key: &'a photocraft_doc::CameraKey,
+struct GhostFrameSpec {
+    frame: u32,
+    pose: CameraPose,
     color: Color32,
     prefix: &'static str,
 }
@@ -582,19 +667,18 @@ fn paint_ghost_frame(
     xf: &ViewXform,
     doc_size: photocraft_geom::Size,
     out_size: photocraft_geom::Size,
-    spec: GhostFrameSpec<'_>,
+    spec: GhostFrameSpec,
     t: &Tokens,
 ) {
     let gpts: [Pos2; 4] = spec
-        .key
-        .pose()
+        .pose
         .viewport_corners_for_output(doc_size, out_size)
         .map(|[x, y]| xf.to_screen(x as f32, y as f32));
     let stroke = Stroke::new(1.2, spec.color);
     for i in 0..4 {
         paint_dashed_line(painter, gpts[i], gpts[(i + 1) % 4], stroke);
     }
-    let tag = format!("{} F{}", spec.prefix, spec.key.frame + 1);
+    let tag = format!("{} F{}", spec.prefix, spec.frame + 1);
     let g = painter.layout_no_wrap(tag, egui::FontId::monospace(8.5), spec.color);
     let chip_w = (g.size().x + 8.0).max(40.0);
     let chip = Rect::from_min_size(gpts[0] + vec2(4.0, -16.0), vec2(chip_w, 13.0));
@@ -609,26 +693,33 @@ fn paint_camera_ghost_frames(
     doc: &Document,
     cam: &CameraTrack,
     cur: usize,
+    fps: f32,
     t: &Tokens,
 ) {
     let out_size = cam.output_size(doc.size);
-    if let Some(prev) = cam.keys.iter().rev().find(|k| (k.frame as usize) < cur) {
+    let mut frames = cam.all_transform_key_frames();
+    if frames.is_empty() {
+        frames = cam.keys.iter().map(|k| k.frame).collect();
+    }
+    if let Some(prev_f) = frames.iter().rev().copied().find(|&f| (f as usize) < cur) {
+        let pose = cam.eval_base_at(prev_f as usize, fps);
         paint_ghost_frame(
             painter,
             xf,
             doc.size,
             out_size,
-            GhostFrameSpec { key: prev, color: t.warning.gamma_multiply(0.55), prefix: "Prev" },
+            GhostFrameSpec { frame: prev_f, pose, color: t.warning.gamma_multiply(0.55), prefix: "Prev" },
             t,
         );
     }
-    if let Some(next) = cam.keys.iter().find(|k| (k.frame as usize) > cur) {
+    if let Some(next_f) = frames.iter().copied().find(|&f| (f as usize) > cur) {
+        let pose = cam.eval_base_at(next_f as usize, fps);
         paint_ghost_frame(
             painter,
             xf,
             doc.size,
             out_size,
-            GhostFrameSpec { key: next, color: t.accent.gamma_multiply(0.55), prefix: "Next" },
+            GhostFrameSpec { frame: next_f, pose, color: t.accent.gamma_multiply(0.55), prefix: "Next" },
             t,
         );
     }
@@ -886,7 +977,7 @@ pub(crate) fn paint_viewfinder_overlay(
         paint_viewfinder_matte(painter, pts, rect, matte_opacity);
 
         if app.ui.timeline.camera_ghost_frames {
-            paint_camera_ghost_frames(painter, xf, doc, cam, tl.current, t);
+            paint_camera_ghost_frames(painter, xf, doc, cam, tl.current, tl.fps, t);
         }
 
         let stroke_col = if edit_mode { t.accent_text } else { t.accent };
@@ -964,15 +1055,16 @@ fn cursor_for_handle(handle: CameraGizmoHandle, locks: CameraChannelLocks, dragg
     }
 }
 
-fn hit_test_motion_path_key(pointer_scr: Pos2, doc: &Document, cam: &CameraTrack, xf: &ViewXform) -> Option<(u32, CameraPose)> {
+fn hit_test_motion_path_key(pointer_scr: Pos2, doc: &Document, cam: &CameraTrack, fps: f32, xf: &ViewXform) -> Option<(u32, CameraPose)> {
     let doc_cx = doc.size.width as f32 * 0.5;
     let doc_cy = doc.size.height as f32 * 0.5;
     let mut best: Option<(u32, CameraPose, f32)> = None;
-    for k in &cam.keys {
-        let pt = xf.to_screen(doc_cx + k.x, doc_cy + k.y);
+    for f in motion_path_key_frames(cam) {
+        let pose = cam.eval_base_at(f as usize, fps);
+        let pt = xf.to_screen(doc_cx + pose.x, doc_cy + pose.y);
         let d = pointer_scr.distance(pt);
         if d <= MOTION_KEY_HIT_PX && best.is_none_or(|(_, _, bd)| d < bd) {
-            best = Some((k.frame, k.pose(), d));
+            best = Some((f, pose, d));
         }
     }
     best.map(|(f, p, _)| (f, p))
@@ -1060,21 +1152,35 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
     if snap.handle == CameraGizmoHandle::Pivot || !snap.moved {
         return;
     }
+    let default_tangent = app.ui.timeline.camera_graph.default_tangent;
+    let def_t = crate::panels::timeline_camera::camera_interp_json(default_tangent);
     if snap.handle == CameraGizmoHandle::DollyZ {
-        let has_depth_key = app.session.active().is_some_and(|st| {
+        let cam_z_tr = app.session.active().and_then(|st| {
             st.doc
                 .cameras
                 .as_ref()
                 .and_then(|r| r.camera(photocraft_doc::CameraId(snap.camera_id)))
                 .or_else(|| active_camera_for_edit(&st.doc))
-                .is_some_and(|c| c.multiplane.depth_keys.iter().any(|k| k.frame == snap.frame))
+                .and_then(|c| c.channel_track(photocraft_doc::CameraTransformChannelId::CamZ))
+                .cloned()
         });
+        let has_depth_key = cam_z_tr.as_ref().is_some_and(|t| t.key_at(snap.frame as u32).is_some());
         if app.ui.timeline.camera_auto_key || has_depth_key {
+            let mut m = serde_json::Map::new();
+            m.insert("cameraId".into(), json!(snap.camera_id));
+            m.insert("frame".into(), json!(snap.frame as u32));
+            m.insert("channel".into(), json!("camZ"));
+            m.insert("value".into(), json!(snap.current_depth_pose.cam_z));
+            if !has_depth_key {
+                m.insert("interp".into(), def_t);
+            }
+            let _ = app.run("animation.camera.setChannelKey", serde_json::Value::Object(m));
+            app.ui.timeline.camera_depth_free_preview = None;
+        } else if cam_z_tr.is_none() {
             let _ = app.run(
-                "animation.camera.setDepthKey",
+                "animation.camera.setMultiplane",
                 json!({
                     "cameraId": snap.camera_id,
-                    "frame": snap.frame,
                     "camZ": snap.current_depth_pose.cam_z,
                 }),
             );
@@ -1087,26 +1193,41 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
     let p = snap.current_pose;
     if matches!(snap.handle, CameraGizmoHandle::MotionPathKey(_)) {
         let _ = app.run(
-            "animation.camera.setKey",
+            "animation.camera.setChannelKey",
             json!({
                 "cameraId": snap.camera_id,
-                "frame": snap.frame,
-                "x": p.x,
-                "y": p.y,
+                "frame": snap.frame as u32,
+                "channels": { "x": p.x, "y": p.y },
+                "interp": def_t,
+                "interpNewOnly": true,
             }),
         );
         return;
     }
-    let cam_opt = app.session.active().and_then(|st| {
-        st.doc
+    let cam_fps_opt = app.session.active().and_then(|st| {
+        let fps = st.doc.timeline.as_ref().map_or(24.0, |tl| tl.fps);
+        let cam = st
+            .doc
             .cameras
             .as_ref()
             .and_then(|r| r.camera(photocraft_doc::CameraId(snap.camera_id)))
             .or_else(|| active_camera_for_edit(&st.doc))
-            .cloned()
+            .cloned()?;
+        Some((cam, fps))
     });
-    if let Some(cam) = cam_opt {
-        match crate::panels::timeline_camera::apply_pose_update_action(&cam, snap.frame, app.ui.timeline.camera_auto_key, p) {
+    if let Some((cam, fps)) = cam_fps_opt {
+        if crate::panels::timeline_camera::changed_pose_channels(cam.eval_base_at(snap.frame, fps), p).is_empty() {
+            app.ui.timeline.camera_free_preview = None;
+            return;
+        }
+        match crate::panels::timeline_camera::apply_pose_update_action(
+            &cam,
+            snap.frame,
+            fps,
+            app.ui.timeline.camera_auto_key,
+            default_tangent,
+            p,
+        ) {
             Ok((cmd, params)) => {
                 let _ = app.run(cmd, params);
                 app.ui.timeline.camera_free_preview = None;
@@ -1121,6 +1242,7 @@ fn commit_camera_drag(app: &mut PhotocraftApp, snap: CameraDragSnapshot) {
 struct DragFrameInput<'a> {
     doc: &'a Document,
     cur: usize,
+    fps: f32,
     cam: &'a CameraTrack,
     base_pose: CameraPose,
     locks: CameraChannelLocks,
@@ -1180,13 +1302,24 @@ fn handle_drag_to_frame_interaction(
             inp.base_pose,
             inp.locks,
         ) {
-            match crate::panels::timeline_camera::apply_pose_update_action(inp.cam, inp.cur, app.ui.timeline.camera_auto_key, framed) {
-                Ok((cmd, params)) => {
-                    let _ = app.run(cmd, params);
-                    app.ui.timeline.camera_free_preview = None;
-                }
-                Err(fp) => {
-                    app.ui.timeline.camera_free_preview = Some(fp);
+            if crate::panels::timeline_camera::changed_pose_channels(inp.cam.eval_base_at(inp.cur, inp.fps), framed).is_empty() {
+                app.ui.timeline.camera_free_preview = None;
+            } else {
+                match crate::panels::timeline_camera::apply_pose_update_action(
+                    inp.cam,
+                    inp.cur,
+                    inp.fps,
+                    app.ui.timeline.camera_auto_key,
+                    app.ui.timeline.camera_graph.default_tangent,
+                    framed,
+                ) {
+                    Ok((cmd, params)) => {
+                        let _ = app.run(cmd, params);
+                        app.ui.timeline.camera_free_preview = None;
+                    }
+                    Err(fp) => {
+                        app.ui.timeline.camera_free_preview = Some(fp);
+                    }
                 }
             }
         }
@@ -1200,6 +1333,7 @@ struct GizmoHitCtx<'a> {
     doc: &'a Document,
     cam: &'a CameraTrack,
     cur: usize,
+    fps: f32,
     base_pose: CameraPose,
     base_depth_pose: photocraft_doc::CameraDepthPose,
     locks: CameraChannelLocks,
@@ -1234,7 +1368,7 @@ fn begin_camera_canvas_drag(
     }
     let gizmo_hit = hit_test_gizmo(start_scr, hctx.corners_scr, hctx.piv_scr);
     let motion_hit = (!matches!(gizmo_hit, Some(CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))))
-        .then(|| hit_test_motion_path_key(start_scr, hctx.doc, hctx.cam, xf))
+        .then(|| hit_test_motion_path_key(start_scr, hctx.doc, hctx.cam, hctx.fps, xf))
         .flatten();
     if let Some((kf, key_pose)) = motion_hit {
         return Some(CameraDragSnapshot {
@@ -1301,7 +1435,7 @@ fn update_camera_hover_cursor(ctx: &egui::Context, p: Pos2, xf: &ViewXform, hctx
     let gizmo_hit = hit_test_gizmo(p, hctx.corners_scr, hctx.piv_scr);
     if let Some(handle @ (CameraGizmoHandle::Pivot | CameraGizmoHandle::CornerZoom(_))) = gizmo_hit {
         ctx.set_cursor_icon(cursor_for_handle(handle, hctx.locks, false));
-    } else if let Some((kf, _)) = hit_test_motion_path_key(p, hctx.doc, hctx.cam, xf) {
+    } else if let Some((kf, _)) = hit_test_motion_path_key(p, hctx.doc, hctx.cam, hctx.fps, xf) {
         ctx.set_cursor_icon(cursor_for_handle(CameraGizmoHandle::MotionPathKey(kf), hctx.locks, false));
     } else if let Some(handle) = gizmo_hit {
         ctx.set_cursor_icon(cursor_for_handle(handle, hctx.locks, false));
@@ -1325,14 +1459,14 @@ pub(crate) fn handle_camera_canvas_drag(
         app.ui.timeline.camera_frame_box_drag = None;
         return false;
     }
-    let Some((doc, cur, cam, locks, base_pose, base_depth_pose, out_size)) = app.session.active().and_then(|st| {
+    let Some((doc, cur, fps, cam, locks, base_pose, base_depth_pose, out_size)) = app.session.active().and_then(|st| {
         let tl = st.doc.timeline.as_ref()?;
         let cam = active_camera_for_edit(&st.doc)?.clone();
         let locks = app.session.camera_channel_locks(st.doc.id, cam.id);
         let pose = effective_edit_pose(app, &cam, tl.current, tl.fps);
         let depth_pose = effective_depth_pose(app, &cam, tl.current);
         let out_size = cam.output_size(st.doc.size);
-        Some((st.doc.clone(), tl.current, cam, locks, pose, depth_pose, out_size))
+        Some((st.doc.clone(), tl.current, tl.fps, cam, locks, pose, depth_pose, out_size))
     }) else {
         app.ui.timeline.camera_drag = None;
         app.ui.timeline.camera_drag_to_frame = false;
@@ -1340,14 +1474,14 @@ pub(crate) fn handle_camera_canvas_drag(
         return false;
     };
     if app.ui.timeline.camera_drag_to_frame {
-        let inp = DragFrameInput { doc: &doc, cur, cam: &cam, base_pose, locks };
+        let inp = DragFrameInput { doc: &doc, cur, fps, cam: &cam, base_pose, locks };
         return handle_drag_to_frame_interaction(app, ctx, response, xf, &inp);
     }
 
     let corners_scr: [Pos2; 4] = base_pose.viewport_corners_for_output(doc.size, out_size).map(|[x, y]| xf.to_screen(x as f32, y as f32));
     let piv_doc = app.ui.timeline.camera_pivot_doc.unwrap_or_else(|| default_pivot_doc(&doc, base_pose));
     let piv_scr = xf.to_screen(piv_doc[0] as f32, piv_doc[1] as f32);
-    let hctx = GizmoHitCtx { doc: &doc, cam: &cam, cur, base_pose, base_depth_pose, locks, corners_scr, piv_doc, piv_scr };
+    let hctx = GizmoHitCtx { doc: &doc, cam: &cam, cur, fps, base_pose, base_depth_pose, locks, corners_scr, piv_doc, piv_scr };
 
     if response.double_clicked()
         && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
@@ -1580,6 +1714,7 @@ mod tests {
             doc: &doc,
             cam: &cam,
             cur,
+            fps: 24.0,
             base_pose,
             base_depth_pose,
             locks: CameraChannelLocks::default(),
@@ -1596,5 +1731,44 @@ mod tests {
             drag.start_depth_pose.cam_z
         );
         assert!((drag.current_depth_pose.cam_z - 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn motion_path_and_ghost_frames_read_per_channel_tracks() {
+        use photocraft_doc::CameraTransformChannelId as Ch;
+        use photocraft_doc::motion::ScalarKey;
+
+        let doc = Document::new(
+            "cam-tracks",
+            photocraft_geom::Size::new(320, 240),
+            photocraft_color::ColorMode::Rgb,
+            photocraft_color::SampleType::U8,
+        );
+        let mut cam = CameraTrack::default();
+        cam.set_channel_key(Ch::X, ScalarKey { frame: 0, value: -50.0, interp: CameraInterp::Linear, breakdown: false });
+        cam.set_channel_key(Ch::X, ScalarKey { frame: 10, value: 80.0, interp: CameraInterp::Linear, breakdown: false });
+        cam.set_channel_key(Ch::Zoom, ScalarKey { frame: 5, value: 1.5, interp: CameraInterp::Linear, breakdown: false });
+        assert!(cam.keys.is_empty(), "legacy cam.keys must stay empty");
+
+        assert_eq!(motion_path_key_frames(&cam), [0, 10]);
+        assert_eq!(cam.all_transform_key_frames(), [0, 5, 10]);
+
+        let xf = ViewXform {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            zoom: 1.0,
+            center: [160.0, 120.0],
+            flip: false,
+            rotation: 0.0,
+            aspect: 1.0,
+        };
+        let p0 = xf.to_screen(160.0 - 50.0, 120.0);
+        let p10 = xf.to_screen(160.0 + 80.0, 120.0);
+        let (hit0_f, hit0_pose) = hit_test_motion_path_key(p0, &doc, &cam, 24.0, &xf).expect("F0 motion path key must hit");
+        assert_eq!(hit0_f, 0);
+        assert!((hit0_pose.x - (-50.0)).abs() < 1e-4);
+
+        let (hit10_f, hit10_pose) = hit_test_motion_path_key(p10, &doc, &cam, 24.0, &xf).expect("F10 motion path key must hit");
+        assert_eq!(hit10_f, 10);
+        assert!((hit10_pose.x - 80.0).abs() < 1e-4);
     }
 }

@@ -185,6 +185,7 @@ struct AnimFxSnapshot {
     scene_duration: usize,
     timeline_step: u32,
     auto_key: bool,
+    default_tangent: photocraft_doc::CameraInterp,
     high_step_hold_confirmed: bool,
 }
 
@@ -286,6 +287,7 @@ fn build_snapshot(app: &PhotocraftApp) -> Option<AnimFxSnapshot> {
         scene_duration,
         timeline_step,
         auto_key: app.ui.timeline.layer_motion_ui.auto_key,
+        default_tangent: app.ui.timeline.camera_graph.default_tangent,
         high_step_hold_confirmed: app.ui.timeline.high_step_hold_confirmed,
     })
 }
@@ -574,10 +576,18 @@ fn apply_keyable_fx_drag_result(
     } else if let Some(v) = res.committed {
         if snap.auto_key || key_state == ChannelKeyState::Keyed {
             out.set_motion_live_preview = Some(None);
-            out.commands.push((
-                "animation.motion.setKey",
-                json!({ "layer": layer.id.0, "frame": snap.frame as u32, "channel": ch.id(), "value": v }),
-            ));
+            let mut m = serde_json::Map::new();
+            m.insert("layer".into(), json!(layer.id.0));
+            m.insert("frame".into(), json!(snap.frame as u32));
+            m.insert("channel".into(), json!(ch.id()));
+            m.insert("value".into(), json!(v));
+            if key_state != ChannelKeyState::Keyed {
+                m.insert(
+                    "interp".into(),
+                    crate::panels::timeline_layer_graph::motion_interp_json_val(snap.default_tangent),
+                );
+            }
+            out.commands.push(("animation.motion.setKey", Value::Object(m)));
         } else {
             out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
                 snap.doc_id,
@@ -639,6 +649,7 @@ fn keyable_fx_drag_control(
         has_timeline: ctx.snap.has_timeline,
         locked: ctx.layer.locked,
         auto_key: ctx.snap.auto_key,
+        default_tangent: ctx.snap.default_tangent,
         committed: &ctx.layer.committed_motion,
         effective: &ctx.layer.effective_motion,
         ch: spec.ch,
@@ -687,7 +698,13 @@ fn keyable_fx_drag_control(
                 out.set_motion_live_preview = Some(None);
                 out.commands.push((
                     "animation.motion.setKey",
-                    json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id(), "value": effective_raw }),
+                    json!({
+                        "layer": ctx.layer.id.0,
+                        "frame": frame_u32,
+                        "channel": spec.ch.id(),
+                        "value": effective_raw,
+                        "interp": crate::panels::timeline_layer_graph::motion_interp_json_val(ctx.snap.default_tangent),
+                    }),
                 ));
             }
             ChannelKeyState::InBetween => {
@@ -703,7 +720,13 @@ fn keyable_fx_drag_control(
                         out.set_motion_live_preview = Some(None);
                         out.commands.push((
                             "animation.motion.setKey",
-                            json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id(), "value": effective_raw }),
+                            json!({
+                                "layer": ctx.layer.id.0,
+                                "frame": frame_u32,
+                                "channel": spec.ch.id(),
+                                "value": effective_raw,
+                                "interp": crate::panels::timeline_layer_graph::motion_interp_json_val(ctx.snap.default_tangent),
+                            }),
                         ));
                     }
                 }
@@ -721,7 +744,13 @@ fn keyable_fx_drag_control(
     } else {
         out.commands.push((
             "animation.motion.setKey",
-            json!({ "layer": ctx.layer.id.0, "frame": frame_u32, "channel": spec.ch.id(), "value": effective_raw }),
+            json!({
+                "layer": ctx.layer.id.0,
+                "frame": frame_u32,
+                "channel": spec.ch.id(),
+                "value": effective_raw,
+                "interp": crate::panels::timeline_layer_graph::motion_interp_json_val(ctx.snap.default_tangent),
+            }),
         ));
     }
 }
@@ -1888,10 +1917,17 @@ fn apply_light_rays_origin_preset(
         for &(ch, val) in &non_static {
             channels.insert(ch.id().to_owned(), json!(val));
         }
-        out.commands.push((
-            "animation.motion.setKey",
-            json!({ "layer": lid, "frame": frame, "channels": channels }),
-        ));
+        let mut body = serde_json::Map::new();
+        body.insert("layer".into(), json!(lid));
+        body.insert("frame".into(), json!(frame));
+        body.insert("channels".into(), Value::Object(channels));
+        if !any_keyed {
+            body.insert(
+                "interp".into(),
+                crate::panels::timeline_layer_graph::motion_interp_json_val(snap.default_tangent),
+            );
+        }
+        out.commands.push(("animation.motion.setKey", Value::Object(body)));
     } else {
         out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
             snap.doc_id,
@@ -2371,10 +2407,18 @@ fn apply_cel_light_angle_preset(
     }
     if snap.auto_key || key_state == ChannelKeyState::Keyed {
         out.set_motion_live_preview = Some(None);
-        out.commands.push((
-            "animation.motion.setKey",
-            json!({ "layer": lid, "frame": frame, "channel": AnimChannelId::FxCelLightAngle.id(), "value": angle }),
-        ));
+        let mut body = serde_json::Map::new();
+        body.insert("layer".into(), json!(lid));
+        body.insert("frame".into(), json!(frame));
+        body.insert("channel".into(), json!(AnimChannelId::FxCelLightAngle.id()));
+        body.insert("value".into(), json!(angle));
+        if key_state != ChannelKeyState::Keyed {
+            body.insert(
+                "interp".into(),
+                crate::panels::timeline_layer_graph::motion_interp_json_val(snap.default_tangent),
+            );
+        }
+        out.commands.push(("animation.motion.setKey", Value::Object(body)));
     } else {
         out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
             snap.doc_id,
@@ -2431,10 +2475,18 @@ fn apply_cel_light_angle_drag(
         let angle = v.rem_euclid(360.0);
         if snap.auto_key || key_state == ChannelKeyState::Keyed {
             out.set_motion_live_preview = Some(None);
-            out.commands.push((
-                "animation.motion.setKey",
-                json!({ "layer": lid, "frame": frame, "channel": AnimChannelId::FxCelLightAngle.id(), "value": angle }),
-            ));
+            let mut body = serde_json::Map::new();
+            body.insert("layer".into(), json!(lid));
+            body.insert("frame".into(), json!(frame));
+            body.insert("channel".into(), json!(AnimChannelId::FxCelLightAngle.id()));
+            body.insert("value".into(), json!(angle));
+            if key_state != ChannelKeyState::Keyed {
+                body.insert(
+                    "interp".into(),
+                    crate::panels::timeline_layer_graph::motion_interp_json_val(snap.default_tangent),
+                );
+            }
+            out.commands.push(("animation.motion.setKey", Value::Object(body)));
         } else {
             out.set_motion_live_preview = Some(Some(preview_motion_with_channels(
                 snap.doc_id,

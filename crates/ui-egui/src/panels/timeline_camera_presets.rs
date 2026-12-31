@@ -833,7 +833,7 @@ fn ease_mini(interp: CameraInterp, u: f32) -> f32 {
         CameraInterp::Linear => u,
         CameraInterp::EaseIn => u * u,
         CameraInterp::EaseOut => 1.0 - (1.0 - u) * (1.0 - u),
-        CameraInterp::EaseInOut | CameraInterp::Bezier { .. } => u * u * (3.0 - 2.0 * u),
+        CameraInterp::EaseInOut | CameraInterp::Auto | CameraInterp::Bezier { .. } => u * u * (3.0 - 2.0 * u),
     }
 }
 
@@ -1491,7 +1491,11 @@ fn eval_track_preview_pose(track: &CameraTrack, f_cont: f64, fps: f32, stepped: 
     let f1 = f0.saturating_add(1);
     let frac = (f_cont - f0 as f64).clamp(0.0, 1.0) as f32;
     let p0 = track.eval_base_at(f0, fps);
-    let hold_seg = track.keys.iter().rev().find(|k| (k.frame as usize) <= f0).is_some_and(|k| k.interp == CameraInterp::Hold);
+    let hold_seg = track
+        .channel_track(photocraft_doc::CameraTransformChannelId::X)
+        .and_then(|t| t.keys.iter().rev().find(|k| (k.frame as usize) <= f0))
+        .is_some_and(|k| k.interp == CameraInterp::Hold)
+        || track.keys.iter().rev().find(|k| (k.frame as usize) <= f0).is_some_and(|k| k.interp == CameraInterp::Hold);
     let base = if hold_seg || frac <= 1e-4 {
         p0
     } else {
@@ -1598,6 +1602,7 @@ fn build_cached_preview_track(
 
 fn interp_to_json(i: CameraInterp) -> Value {
     match i {
+        CameraInterp::Auto => json!("auto"),
         CameraInterp::Hold => json!("hold"),
         CameraInterp::Linear => json!("linear"),
         CameraInterp::EaseIn => json!("easeIn"),

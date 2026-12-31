@@ -50,8 +50,8 @@ pub use blend_if::{BlendIf, BlendRange};
 pub use camera::{
     CameraAspectPreset, CameraBloom, CameraChromaticAberration, CameraCut, CameraCutTrack, CameraDepthKey, CameraDepthPose, CameraDof,
     CameraFilmGrain, CameraFxChannelId, CameraHaze, CameraId, CameraInterp, CameraKey, CameraLetterbox, CameraMotionBlur, CameraMultiplane,
-    CameraParticles, CameraPose, CameraPostFx, CameraRig, CameraSafeGuides, CameraTrack, CameraVignette, HandheldPreset, HandheldShake,
-    ImpactShake, LayerDepthProjection, MAX_CAMERA_FX_CHANNELS, MAX_PARTICLE_LAYERS, ParticleKind, ParticleLayerSlot, clamp_depth_z,
+    CameraParticles, CameraPose, CameraPostFx, CameraRig, CameraSafeGuides, CameraTrack, CameraTransformChannelId, CameraVignette, HandheldPreset,
+    HandheldShake, ImpactShake, LayerDepthProjection, MAX_CAMERA_FX_CHANNELS, MAX_PARTICLE_LAYERS, ParticleKind, ParticleLayerSlot, clamp_depth_z,
     pivot_zoom_rotate_offset,
 };
 pub use comps::{Artboard, ArtboardBackground, CompAppearance, CompLayerState, LayerComp};
@@ -62,7 +62,7 @@ pub use effects::{
 pub use frame::Frame;
 pub use frame_at::{FrameAt, FrameProps};
 pub use mode::{ColorTable, Duotone, DuotoneInk, StackMode};
-pub use motion::{AnimChannelId, LayerMotion, LayerTransformPose, ScalarKey, ScalarTrack};
+pub use motion::{AnimChannelId, InfinityMode, LayerMotion, LayerTransformPose, ScalarKey, ScalarTrack};
 pub use pattern::Pattern;
 pub use puppet::{AnimPuppetDensity, AnimPuppetMode, EvaluatedPuppetPin, LayerPuppet, PuppetPinId, PuppetPinTrack};
 pub use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};

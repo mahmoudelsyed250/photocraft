@@ -529,11 +529,17 @@ pub(crate) fn commit_layer_motion_gizmo_drag(app: &mut PhotocraftApp, snap: Laye
         for (ch, val) in channels {
             map.insert(ch.id().to_owned(), json!(val));
         }
-        let payload = json!({
-            "layer": snap.layer_id,
-            "frame": frame_u32,
-            "channels": map,
-        });
+        let mut body = Map::new();
+        body.insert("layer".into(), json!(snap.layer_id));
+        body.insert("frame".into(), json!(frame_u32));
+        body.insert("channels".into(), Value::Object(map));
+        if !committed_has_key {
+            body.insert(
+                "interp".into(),
+                crate::panels::timeline_layer_graph::motion_interp_json_val(app.ui.timeline.camera_graph.default_tangent),
+            );
+        }
+        let payload = Value::Object(body);
         if let Err(err) = app.run("animation.motion.setKey", payload) {
             app.ui.status = err;
             app.ui.status_error = true;
@@ -850,12 +856,28 @@ fn commit_unkeyed_preview_key_now(app: &mut PhotocraftApp, doc_id: u64, layer_id
         map.insert("scaleY".to_owned(), json!(pose.scale_y));
         map.insert("rotation".to_owned(), json!(pose.rotation));
     }
+    let any_committed_key = app
+        .session
+        .active()
+        .and_then(|st| st.doc.layer(layer_id))
+        .and_then(|l| l.anim_motion.as_deref())
+        .is_some_and(|m| {
+            map.keys()
+                .filter_map(|k| AnimChannelId::from_id(k))
+                .any(|ch| m.track(ch).and_then(|tr| tr.key_at(frame_u32)).is_some())
+        });
     app.ui.timeline.layer_motion_live_preview = None;
-    let payload = json!({
-        "layer": layer_id.0,
-        "frame": frame_u32,
-        "channels": map,
-    });
+    let mut body = Map::new();
+    body.insert("layer".into(), json!(layer_id.0));
+    body.insert("frame".into(), json!(frame_u32));
+    body.insert("channels".into(), Value::Object(map));
+    if !any_committed_key {
+        body.insert(
+            "interp".into(),
+            crate::panels::timeline_layer_graph::motion_interp_json_val(app.ui.timeline.camera_graph.default_tangent),
+        );
+    }
+    let payload = Value::Object(body);
     if let Err(err) = app.run("animation.motion.setKey", payload) {
         app.ui.status = err;
         app.ui.status_error = true;

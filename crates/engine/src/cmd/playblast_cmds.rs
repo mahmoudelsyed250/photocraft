@@ -961,9 +961,14 @@ fn camera_track_is_trivial_always(track: &photocraft_doc::CameraTrack) -> bool {
     {
         return false;
     }
-    track.keys.iter().all(|k| {
-        k.x.abs() < 1e-4 && k.y.abs() < 1e-4 && (k.zoom - 1.0).abs() < 1e-4 && k.rotation.abs() < 1e-4
-    })
+    track.base_pose.is_identity()
+        && track.keys.iter().all(|k| {
+            k.x.abs() < 1e-4 && k.y.abs() < 1e-4 && (k.zoom - 1.0).abs() < 1e-4 && k.rotation.abs() < 1e-4
+        })
+        && track.channel_tracks.iter().all(|(&ch, tr)| {
+            let (def, _, _) = ch.bounds();
+            tr.keys.iter().all(|k| (k.value - def).abs() < 1e-4)
+        })
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]

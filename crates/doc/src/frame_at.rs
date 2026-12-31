@@ -126,6 +126,7 @@ impl Document {
             1u8.hash(&mut h);
             cam.id.hash(&mut h);
             cam.aspect_preset.hash(&mut h);
+            cam.hash_transform_tracks(&mut h);
             cam.eval_final_at(frame, fps).hash_into(&mut h);
             cam.motion_blur.hash_into(&mut h);
             cam.multiplane.hash_into(&mut h);

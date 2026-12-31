@@ -1814,8 +1814,8 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
 pub(crate) fn kind_fill(t: &Tokens, kind: CelKind) -> egui::Color32 {
     match kind {
         CelKind::Key => t.accent,
-        CelKind::Breakdown => t.accent_soft,
-        CelKind::InBetween => t.accent_border,
+        CelKind::Breakdown => egui::Color32::from_rgb(38, 154, 114),
+        CelKind::InBetween => egui::Color32::from_rgb(120, 128, 148),
     }
 }
 
@@ -2646,7 +2646,33 @@ pub(crate) fn focus_layer_graph(
 ) {
     app.ui.timeline.camera_graph.target_mode = crate::panels::timeline_layer_graph::GraphTargetMode::Layer;
     app.ui.timeline.camera_graph.layer_graph.focus(layer_id, ch);
+    app.ui.timeline.camera_graph.has_focus = true;
     app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::All);
+    queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
+}
+
+/// Opens Camera & Graph Studio focused on a specific camera transform or depth channel curve.
+pub(crate) fn focus_camera_channel_graph(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    cam_id: u64,
+    ch: photocraft_doc::CameraTransformChannelId,
+) {
+    let g = &mut app.ui.timeline.camera_graph;
+    g.target_mode = crate::panels::timeline_layer_graph::GraphTargetMode::Camera;
+    g.fx_graph.clear_active();
+    g.collapsed_cameras.remove(&cam_id);
+    let gch = crate::panels::timeline_camera_graph::GraphChannel::from_transform_channel(ch);
+    g.visible = [false; 6];
+    g.visible[gch as usize] = true;
+    g.active_channel = gch;
+    g.outliner_anchor_channel = Some(gch);
+    if g.auto_fit_on_select {
+        let key = crate::panels::timeline_camera_graph::CameraGraphState::cam_y_view_key(cam_id, gch);
+        g.reset_y_view(&key);
+    }
+    g.has_focus = true;
+    g.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::All);
     queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
 }
 
@@ -2660,6 +2686,11 @@ pub(crate) fn focus_camera_fx_graph(
     app.ui.timeline.camera_graph.target_mode = crate::panels::timeline_layer_graph::GraphTargetMode::Camera;
     app.ui.timeline.camera_graph.collapsed_cameras.remove(&cam_id);
     app.ui.timeline.camera_graph.fx_graph.focus(ch);
+    if app.ui.timeline.camera_graph.auto_fit_on_select {
+        let key = crate::panels::timeline_camera_graph::CameraGraphState::fx_y_view_key(cam_id, ch);
+        app.ui.timeline.camera_graph.reset_y_view(&key);
+    }
+    app.ui.timeline.camera_graph.has_focus = true;
     app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::All);
     queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
 }
@@ -2673,10 +2704,19 @@ pub(crate) fn trigger_camera_graph_frame_fit(app: &mut PhotocraftApp, ctx: &egui
             if app.ui.timeline.camera_graph.fx_graph.active_channel.is_some() {
                 !app.ui.timeline.camera_graph.fx_graph.selected_keys.is_empty()
             } else {
-                app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty())
+                !app.ui.timeline.camera_graph.selected_cam_keys.is_empty()
+                    || app.ui.timeline.selection.camera_frames().is_some_and(|s| !s.is_empty())
             }
         }
     };
+    let active_cam_id = app.session.active().and_then(|st| {
+        crate::canvas::camera_overlay::active_camera_for_edit(&st.doc)
+            .or_else(|| st.doc.timeline.as_ref().and_then(|t| t.camera.as_ref()))
+            .map(|c| c.id.0)
+    });
+    if let Some(key) = app.ui.timeline.camera_graph.active_y_view_key(active_cam_id) {
+        app.ui.timeline.camera_graph.reset_y_view(&key);
+    }
     app.ui.timeline.camera_graph.pending_fit = Some(crate::panels::timeline_camera_graph::GraphFitRequest::Auto);
     app.ui.timeline.camera_graph.y_frame_selected = has_sel;
     app.ui.timeline.camera_graph.y_zoom = 1.0;
@@ -2871,6 +2911,9 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
     if let Some(prev) = res.set_camera_fx_preview {
         app.ui.timeline.camera_fx_live_preview = prev;
         ctx.request_repaint();
+    }
+    if let Some((cid, ch)) = res.open_camera_channel_graph {
+        focus_camera_channel_graph(app, ctx, cid, ch);
     }
     if let Some((cid, ch)) = res.open_camera_fx_graph {
         focus_camera_fx_graph(app, ctx, cid, ch);
@@ -3084,6 +3127,7 @@ fn build_camera_dropdown_state<'a>(
         stretch_factor: app.ui.timeline.camera_stretch_factor,
         post_fx_live_preview: app.ui.timeline.post_fx_live_preview.as_ref(),
         camera_fx_live_preview: app.ui.timeline.camera_fx_live_preview.as_ref(),
+        default_tangent: app.ui.timeline.camera_graph.default_tangent,
     }
 }
 
@@ -7017,6 +7061,13 @@ fn render_cel_kind_controls(
         };
         ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
         ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+        if !active_k {
+            let strip = Rect::from_min_max(
+                pos2(rect.left() + 3.0, rect.bottom() - 3.5),
+                pos2(rect.right() - 3.0, rect.bottom() - 1.5),
+            );
+            ui.painter().rect_filled(strip, egui::CornerRadius::from(1.0), kind_fill(t, kind_val));
+        }
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), fg);
         let resp = resp.on_hover_text(tip);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), access_label));
@@ -12155,5 +12206,39 @@ mod tests {
         let muted_slots = resolve_light_table_slot_frames(st, 1, &onion);
         assert_eq!(muted_slots.before, [None; 10]);
         assert_eq!(muted_slots.after, [None; 10]);
+    }
+
+    #[test]
+    fn cel_kind_fills_are_distinct_across_all_themes() {
+        let rgb_dist = |a: egui::Color32, b: egui::Color32| -> f32 {
+            let dr = f32::from(a.r()) - f32::from(b.r());
+            let dg = f32::from(a.g()) - f32::from(b.g());
+            let db = f32::from(a.b()) - f32::from(b.b());
+            (dr * dr + dg * dg + db * db).sqrt()
+        };
+        for theme in crate::theme::ThemeKind::ALL {
+            let t = Tokens::for_kind(theme);
+            let k = kind_fill(&t, CelKind::Key);
+            let b = kind_fill(&t, CelKind::Breakdown);
+            let i = kind_fill(&t, CelKind::InBetween);
+            assert!(
+                rgb_dist(k, b) >= 60.0,
+                "Theme {:?}: Key vs Breakdown RGB distance too small ({})",
+                theme,
+                rgb_dist(k, b)
+            );
+            assert!(
+                rgb_dist(k, i) >= 60.0,
+                "Theme {:?}: Key vs InBetween RGB distance too small ({})",
+                theme,
+                rgb_dist(k, i)
+            );
+            assert!(
+                rgb_dist(b, i) >= 60.0,
+                "Theme {:?}: Breakdown vs InBetween RGB distance too small ({})",
+                theme,
+                rgb_dist(b, i)
+            );
+        }
     }
 }

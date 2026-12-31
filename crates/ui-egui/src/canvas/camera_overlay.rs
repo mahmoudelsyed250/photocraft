@@ -494,26 +494,25 @@ fn camera_track_with_depth_preview(
     preview_depth: photocraft_doc::CameraDepthPose,
 ) -> CameraTrack {
     let mut tmp = cam.clone();
-    let was_empty = tmp.multiplane.depth_keys.is_empty();
     let cam_z = photocraft_doc::camera::clamp_depth_z(preview_depth.cam_z);
     let focus_z = photocraft_doc::camera::clamp_depth_z(preview_depth.focus_z);
-    let mut key = tmp
-        .multiplane
-        .depth_keys
-        .iter()
-        .find(|k| k.frame == frame)
-        .cloned()
-        .unwrap_or_else(|| photocraft_doc::CameraDepthKey {
-            frame,
-            ..photocraft_doc::CameraDepthKey::default()
-        });
-    key.cam_z = cam_z;
-    key.focus_z = focus_z;
-    if was_empty {
-        tmp.multiplane.cam_z = cam_z;
-        tmp.multiplane.dof.focus_z = focus_z;
+    tmp.multiplane.cam_z = cam_z;
+    tmp.multiplane.dof.focus_z = focus_z;
+    if tmp.multiplane.has_any_depth_keys() {
+        let f = frame.min(u32::MAX as usize) as u32;
+        if tmp.channel_track(photocraft_doc::CameraTransformChannelId::CamZ).is_some() {
+            tmp.set_channel_key(
+                photocraft_doc::CameraTransformChannelId::CamZ,
+                photocraft_doc::ScalarKey { frame: f, value: cam_z, interp: photocraft_doc::CameraInterp::Linear, breakdown: false },
+            );
+        }
+        if tmp.channel_track(photocraft_doc::CameraTransformChannelId::FocusZ).is_some() {
+            tmp.set_channel_key(
+                photocraft_doc::CameraTransformChannelId::FocusZ,
+                photocraft_doc::ScalarKey { frame: f, value: focus_z, interp: photocraft_doc::CameraInterp::Linear, breakdown: false },
+            );
+        }
     }
-    tmp.multiplane.set_depth_key(key);
     tmp
 }
 

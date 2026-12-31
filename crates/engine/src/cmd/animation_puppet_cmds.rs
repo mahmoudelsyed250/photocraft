@@ -262,12 +262,13 @@ fn parse_channels_or_all(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<
 fn parse_interp(cmd: &str, v: &Value) -> Result<CameraInterp> {
     if let Some(s) = v.as_str() {
         return match s {
+            "auto" => Ok(CameraInterp::Auto),
             "hold" => Ok(CameraInterp::Hold),
             "linear" => Ok(CameraInterp::Linear),
             "easeIn" => Ok(CameraInterp::EaseIn),
             "easeOut" => Ok(CameraInterp::EaseOut),
             "easeInOut" => Ok(CameraInterp::EaseInOut),
-            _ => Err(bad(cmd, format!("unknown `interp` {s:?} (hold|linear|easeIn|easeOut|easeInOut|{{\"bezier\":[x1,y1,x2,y2]}})",))),
+            _ => Err(bad(cmd, format!("unknown `interp` {s:?} (auto|hold|linear|easeIn|easeOut|easeInOut|{{\"bezier\":[x1,y1,x2,y2]}})",))),
         };
     }
     if let Some(obj) = v.as_object()

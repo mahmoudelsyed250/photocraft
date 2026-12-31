@@ -165,12 +165,13 @@ fn parse_opt_channels(cmd: &str, obj: Option<&Map<String, Value>>) -> Result<Opt
 fn parse_interp(cmd: &str, v: &Value) -> Result<CameraInterp> {
     if let Some(s) = v.as_str() {
         return match s {
+            "auto" => Ok(CameraInterp::Auto),
             "hold" => Ok(CameraInterp::Hold),
             "linear" => Ok(CameraInterp::Linear),
             "easeIn" => Ok(CameraInterp::EaseIn),
             "easeOut" => Ok(CameraInterp::EaseOut),
             "easeInOut" => Ok(CameraInterp::EaseInOut),
-            _ => Err(bad(cmd, format!("unknown `interp` {s:?} (hold|linear|easeIn|easeOut|easeInOut|{{\"bezier\":[x1,y1,x2,y2]}})",))),
+            _ => Err(bad(cmd, format!("unknown `interp` {s:?} (auto|hold|linear|easeIn|easeOut|easeInOut|{{\"bezier\":[x1,y1,x2,y2]}})",))),
         };
     }
     if let Some(obj) = v.as_object()
@@ -184,7 +185,7 @@ fn parse_interp(cmd: &str, v: &Value) -> Result<CameraInterp> {
         let y2 = parse_f32_in_range(cmd, "interp.bezier[3]", v_y2, -MAX_BEZIER_Y, MAX_BEZIER_Y)?;
         return Ok(CameraInterp::Bezier { cp1: [x1, y1], cp2: [x2, y2] });
     }
-    Err(bad(cmd, r#"`interp` must be "hold"|"linear"|"easeIn"|"easeOut"|"easeInOut" or {"bezier":[x1,y1,x2,y2]}"#))
+    Err(bad(cmd, r#"`interp` must be "auto"|"hold"|"linear"|"easeIn"|"easeOut"|"easeInOut" or {"bezier":[x1,y1,x2,y2]}"#))
 }
 
 fn opt_interp(cmd: &str, obj: &Map<String, Value>) -> Result<Option<CameraInterp>> {
@@ -589,8 +590,10 @@ fn parse_motion_key_edit(cmd: &str, ch: AnimChannelId, item: &Value) -> Result<M
     let obj = item.as_object().ok_or_else(|| bad(cmd, "`edits[]` entries must be JSON objects"))?;
     let orig_v = obj.get("origFrame").ok_or_else(|| bad(cmd, "missing `edits[].origFrame`"))?;
     let orig_frame = parse_u32_frame(cmd, orig_v, "edits[].origFrame")?;
-    let new_v = obj.get("newFrame").ok_or_else(|| bad(cmd, "missing `edits[].newFrame`"))?;
-    let new_frame = parse_u32_frame(cmd, new_v, "edits[].newFrame")?;
+    let new_frame = match obj.get("newFrame") {
+        Some(v) if !v.is_null() => parse_u32_frame(cmd, v, "edits[].newFrame")?,
+        _ => orig_frame,
+    };
     let value = match obj.get("value") {
         None => None,
         Some(v) => Some(parse_channel_value(cmd, ch, v)?),
@@ -731,6 +734,190 @@ fn motion_edit_keys(s: &mut Session, p: &Value) -> Result<Value> {
             "channel": ch.id(),
             "updated": updated,
         }))
+    })
+}
+
+fn parse_opt_infinity(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<photocraft_doc::InfinityMode>> {
+    let Some(v) = obj.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let s = v.as_str().ok_or_else(|| bad(cmd, format!("`{key}` must be a string, got {v}")))?;
+    photocraft_doc::InfinityMode::from_id(s)
+        .map(Some)
+        .ok_or_else(|| bad(cmd, format!("unknown infinity mode `{s}` (constant|cycle|cycleOffset|oscillate)")))
+}
+
+fn motion_insert_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.insertKey";
+    let obj = object_param(cmd, p)?;
+    let ch_s = obj.get("channel").and_then(Value::as_str).ok_or_else(|| bad(cmd, "missing string `channel`"))?;
+    let ch = parse_channel_id(cmd, ch_s)?;
+    let default_interp = match obj.get("defaultInterp").filter(|v| !v.is_null()) {
+        Some(v) => parse_interp(cmd, v)?,
+        None => CameraInterp::Auto,
+    };
+    let id = layer_param(s, p)?;
+    let frame = match opt_frame(cmd, Some(obj), "frame")? {
+        Some(f) => f,
+        None => default_frame(&s.active().ok_or(EngineError::NoDocument)?.doc),
+    };
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+    }
+
+    s.edit("Insert Motion Keyframe", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let (def, lo, hi) = ch.bounds();
+        let fallback = if ch == AnimChannelId::DepthZ { layer.z_depth } else { def };
+        let motion = layer.anim_motion.get_or_insert_with(|| Box::new(LayerMotion::default()));
+        motion.enabled = true;
+        let inserted = motion
+            .tracks
+            .entry(ch)
+            .or_default()
+            .insert_key_preserving_curve(frame, fallback, def, lo, hi, false, default_interp);
+        let value = motion.track(ch).and_then(|t| t.key_at(frame)).map_or(fallback, |k| k.value);
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({ "layer": id.0, "channel": ch.id(), "frame": frame, "inserted": inserted, "value": value }))
+    })
+}
+
+fn motion_set_infinity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setInfinity";
+    let obj = object_param(cmd, p)?;
+    let ch_s = obj.get("channel").and_then(Value::as_str).ok_or_else(|| bad(cmd, "missing string `channel`"))?;
+    let ch = parse_channel_id(cmd, ch_s)?;
+    let pre = parse_opt_infinity(cmd, obj, "pre")?;
+    let post = parse_opt_infinity(cmd, obj, "post")?;
+    if pre.is_none() && post.is_none() {
+        return Err(bad(cmd, "provide at least one of `pre` or `post`"));
+    }
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+    }
+
+    s.edit("Set Motion Channel Infinity", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let updated = if let Some(track) = layer.anim_motion.as_deref_mut().and_then(|m| m.tracks.get_mut(&ch)) {
+            if let Some(m) = pre {
+                track.pre_infinity = m;
+            }
+            if let Some(m) = post {
+                track.post_infinity = m;
+            }
+            true
+        } else {
+            false
+        };
+        Ok(json!({ "layer": id.0, "channel": ch.id(), "updated": updated }))
+    })
+}
+
+fn parse_batch_edit_items(cmd: &str, obj: &Map<String, Value>) -> Result<Vec<(AnimChannelId, Vec<MotionKeyEdit>)>> {
+    let arr = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= 64)
+        .ok_or_else(|| bad(cmd, "`items` must be a non-empty array of at most 64 channel edit objects"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let item_obj = item.as_object().ok_or_else(|| bad(cmd, "`items[]` must be objects"))?;
+        let ch_s = item_obj.get("channel").and_then(Value::as_str).ok_or_else(|| bad(cmd, "missing `items[].channel`"))?;
+        let ch = parse_channel_id(cmd, ch_s)?;
+        let edits_arr = item_obj
+            .get("edits")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && a.len() <= MAX_FRAME_LIST)
+            .ok_or_else(|| bad(cmd, "`items[].edits` must be a non-empty array"))?;
+        let mut seen = BTreeSet::new();
+        let mut edits = Vec::with_capacity(edits_arr.len());
+        for ev in edits_arr {
+            let e = parse_motion_key_edit(cmd, ch, ev)?;
+            if !seen.insert(e.orig_frame) {
+                return Err(bad(cmd, format!("duplicate `origFrame` {} in `items[].edits`", e.orig_frame)));
+            }
+            edits.push(e);
+        }
+        out.push((ch, edits));
+    }
+    Ok(out)
+}
+
+fn motion_batch_edit_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.batchEditKeys";
+    let obj = object_param(cmd, p)?;
+    let items = parse_batch_edit_items(cmd, obj)?;
+    let slide_breakdowns = opt_bool(cmd, obj, "slideBreakdowns")?.unwrap_or(false);
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "updated": 0 }));
+        };
+        let mut preview = before.clone();
+        let mut updated = 0usize;
+        for (ch, edits) in &items {
+            updated += apply_edit_keys(&mut preview, *ch, edits, slide_breakdowns);
+        }
+        if updated == 0 && &preview == before {
+            return Ok(json!({ "layer": id.0, "updated": 0 }));
+        }
+    }
+
+    s.edit("Batch Edit Motion Keyframes", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let mut updated = 0usize;
+        if let Some(m) = layer.anim_motion.as_deref_mut() {
+            for (ch, edits) in &items {
+                updated += apply_edit_keys(m, *ch, edits, slide_breakdowns);
+            }
+        }
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({ "layer": id.0, "updated": updated }))
+    })
+}
+
+fn motion_batch_delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.batchDeleteKeys";
+    let obj = object_param(cmd, p)?;
+    let arr = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= 64)
+        .ok_or_else(|| bad(cmd, "`items` must be a non-empty array of at most 64 channel delete objects"))?;
+    let mut items = Vec::with_capacity(arr.len());
+    for item in arr {
+        let item_obj = item.as_object().ok_or_else(|| bad(cmd, "`items[]` must be objects"))?;
+        let ch_s = item_obj.get("channel").and_then(Value::as_str).ok_or_else(|| bad(cmd, "missing `items[].channel`"))?;
+        let ch = parse_channel_id(cmd, ch_s)?;
+        let frames_v = item_obj.get("frames").ok_or_else(|| bad(cmd, "missing `items[].frames`"))?;
+        let frames = parse_frames_array(cmd, frames_v)?;
+        items.push((ch, frames));
+    }
+    let id = layer_param(s, p)?;
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+    }
+
+    s.edit("Batch Delete Motion Keyframes", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let mut deleted = 0usize;
+        if let Some(m) = layer.anim_motion.as_deref_mut() {
+            for (ch, frames) in &items {
+                deleted += apply_delete_keys(m, frames, Some(&[*ch]));
+            }
+        }
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({ "layer": id.0, "deleted": deleted }))
     })
 }
 
@@ -1022,9 +1209,49 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Edit Motion Keyframes",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"channel":str,"edits":[{"origFrame":u32,"newFrame":u32,"value":f32?,"interp":"hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?}],"slideBreakdowns":bool=false}"##,
+            params: r##"{"layer":id?,"channel":str,"edits":[{"origFrame":u32,"newFrame":u32?,"value":f32?,"interp":"auto|hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?}],"slideBreakdowns":bool=false}"##,
             enabled: has_layer_target,
             run: motion_edit_keys,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.insertKey",
+            label: "Insert Motion Keyframe (Preserve Curve)",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"channel":str,"frame":u32?,"defaultInterp":...}"##,
+            enabled: has_layer_target,
+            run: motion_insert_key,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.setInfinity",
+            label: "Set Motion Channel Infinity",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"channel":str,"pre":"constant|cycle|cycleOffset|oscillate"?,"post":"constant|cycle|cycleOffset|oscillate"?}"##,
+            enabled: has_layer_target,
+            run: motion_set_infinity,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.batchEditKeys",
+            label: "Batch Edit Motion Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"items":[{"channel":str,"edits":[{"origFrame":u32,"newFrame":u32?,"value":f32?,"interp":...,"breakdown":bool?}]}],"slideBreakdowns":bool=false}"##,
+            enabled: has_layer_target,
+            run: motion_batch_edit_keys,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.batchDeleteKeys",
+            label: "Batch Delete Motion Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"items":[{"channel":str,"frames":[u32]}]}"##,
+            enabled: has_layer_target,
+            run: motion_batch_delete_keys,
             journal: true,
         },
         CommandSpec {
@@ -1597,5 +1824,78 @@ mod tests {
             .is_err()
         );
         assert_eq!(s.active().unwrap().revision, rev_locked);
+    }
+
+    #[test]
+    fn motion_insert_key_infinity_and_multi_channel_batch_edit_delete() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "duration": 32, "fps": 24.0 })).unwrap();
+        let id = active_layer_id(&s);
+
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 0, "channel": "posX", "value": 0.0, "interp": "easeInOut" })).unwrap();
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 12, "channel": "posX", "value": 120.0, "interp": "easeInOut" })).unwrap();
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 0, "channel": "posY", "value": 10.0, "interp": "linear" })).unwrap();
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 12, "channel": "posY", "value": 50.0, "interp": "linear" })).unwrap();
+
+        let before_f6 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap().eval_transform_at(6, 0.0).pos_x;
+        let hist0 = s.active().unwrap().history.entries().len();
+        let ins = s.execute("animation.motion.insertKey", json!({ "layer": id.0, "channel": "posX", "frame": 6 })).unwrap();
+        assert_eq!(ins["inserted"], true);
+        assert_eq!(s.active().unwrap().history.entries().len(), hist0 + 1);
+        let after_f6 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap().eval_transform_at(6, 0.0).pos_x;
+        assert!((before_f6 - after_f6).abs() < 1e-2);
+
+        // setInfinity + Undo roundtrip
+        s.execute("animation.motion.setInfinity", json!({ "layer": id.0, "channel": "posX", "pre": "oscillate", "post": "cycleOffset" })).unwrap();
+        let tr = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap().track(AnimChannelId::PosX).unwrap();
+        assert_eq!(tr.pre_infinity, photocraft_doc::InfinityMode::Oscillate);
+        assert_eq!(tr.post_infinity, photocraft_doc::InfinityMode::CycleOffset);
+
+        // batchEditKeys across PosX + PosY in 1 atomic Undo step
+        let hist_be = s.active().unwrap().history.entries().len();
+        s.execute(
+            "animation.motion.batchEditKeys",
+            json!({
+                "layer": id.0,
+                "items": [
+                    { "channel": "posX", "edits": [{ "origFrame": 0, "interp": "auto" }, { "origFrame": 12, "interp": "auto" }] },
+                    { "channel": "posY", "edits": [{ "origFrame": 0, "interp": "auto" }, { "origFrame": 12, "interp": "auto" }] }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().history.entries().len(), hist_be + 1);
+        let m = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert_eq!(m.track(AnimChannelId::PosX).unwrap().key_at(12).unwrap().interp, CameraInterp::Auto);
+        assert_eq!(m.track(AnimChannelId::PosY).unwrap().key_at(12).unwrap().interp, CameraInterp::Auto);
+
+        // batchDeleteKeys across PosX + PosY in 1 atomic Undo step
+        let hist_bd = s.active().unwrap().history.entries().len();
+        let del = s
+            .execute(
+                "animation.motion.batchDeleteKeys",
+                json!({
+                    "layer": id.0,
+                    "items": [
+                        { "channel": "posX", "frames": [6] },
+                        { "channel": "posY", "frames": [12] }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(del["deleted"], 2);
+        assert_eq!(s.active().unwrap().history.entries().len(), hist_bd + 1);
+        s.execute("edit.undo", json!({})).unwrap();
+        let m2 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(m2.track(AnimChannelId::PosX).unwrap().key_at(6).is_some());
+        assert!(m2.track(AnimChannelId::PosY).unwrap().key_at(12).is_some());
+
+        // Hostile params and locked layer rejected.
+        assert!(s.execute("animation.motion.setInfinity", json!({ "channel": "posX" })).is_err());
+        assert!(s.execute("animation.motion.setInfinity", json!({ "channel": "posX", "pre": "bogus" })).is_err());
+        assert!(s.execute("animation.motion.batchEditKeys", json!({ "items": [] })).is_err());
+        assert!(s.execute("animation.motion.batchDeleteKeys", json!({ "items": [] })).is_err());
+        s.execute("layer.setProps", json!({ "layer": id.0, "locks": { "pixels": true } })).unwrap();
+        assert!(s.execute("animation.motion.insertKey", json!({ "layer": id.0, "channel": "posX", "frame": 3 })).is_err());
     }
 }

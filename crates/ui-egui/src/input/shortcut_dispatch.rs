@@ -626,6 +626,76 @@ fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Contex
     }
     match id {
         "edit.clear" => {
+            if pointer_over_camera_graph(app, ctx) || app.ui.timeline.camera_graph.has_focus {
+                let g = &mut app.ui.timeline.camera_graph;
+                if g.target_mode == crate::panels::timeline_layer_graph::GraphTargetMode::Layer {
+                    if let Some(lid) = g.layer_graph.active_layer
+                        && !g.layer_graph.selected_keys.is_empty()
+                    {
+                        let mut by_ch: std::collections::BTreeMap<photocraft_doc::motion::AnimChannelId, Vec<u32>> =
+                            std::collections::BTreeMap::new();
+                        for &(ch, f) in &g.layer_graph.selected_keys {
+                            by_ch.entry(ch).or_default().push(f);
+                        }
+                        let items: Vec<serde_json::Value> = by_ch
+                            .into_iter()
+                            .map(|(ch, fs)| json!({ "channel": ch.id(), "frames": fs }))
+                            .collect();
+                        g.layer_graph.selected_keys.clear();
+                        g.layer_graph.key_anchor = None;
+                        run_timeline_cmd(app, ctx, "animation.motion.batchDeleteKeys", json!({ "layer": lid.0, "items": items }), true);
+                    }
+                    return true;
+                }
+                if g.fx_graph.active_channel.is_some() {
+                    if let Some(cid) = cam_id
+                        && !g.fx_graph.selected_keys.is_empty()
+                    {
+                        let mut by_ch: std::collections::BTreeMap<photocraft_doc::CameraFxChannelId, Vec<u32>> =
+                            std::collections::BTreeMap::new();
+                        for &(ch, f) in &g.fx_graph.selected_keys {
+                            by_ch.entry(ch).or_default().push(f);
+                        }
+                        let items: Vec<serde_json::Value> = by_ch
+                            .into_iter()
+                            .map(|(ch, fs)| json!({ "channel": ch.id(), "frames": fs }))
+                            .collect();
+                        g.fx_graph.selected_keys.clear();
+                        g.fx_graph.key_anchor = None;
+                        run_timeline_cmd(
+                            app,
+                            ctx,
+                            "animation.camera.fx.batchDeleteKeys",
+                            json!({ "cameraId": cid, "items": items }),
+                            true,
+                        );
+                    }
+                    return true;
+                }
+                if let Some(cid) = cam_id
+                    && !g.selected_cam_keys.is_empty()
+                {
+                    let mut by_ch: std::collections::BTreeMap<photocraft_doc::CameraTransformChannelId, Vec<u32>> =
+                        std::collections::BTreeMap::new();
+                    for &(ch, f) in &g.selected_cam_keys {
+                        by_ch.entry(ch).or_default().push(f);
+                    }
+                    let items: Vec<serde_json::Value> = by_ch
+                        .into_iter()
+                        .map(|(ch, fs)| json!({ "channel": ch.id(), "frames": fs }))
+                        .collect();
+                    g.selected_cam_keys.clear();
+                    app.ui.timeline.selection.clear();
+                    run_timeline_cmd(
+                        app,
+                        ctx,
+                        "animation.camera.deleteChannelKeys",
+                        json!({ "cameraId": cid, "items": items }),
+                        true,
+                    );
+                    return true;
+                }
+            }
             if !frames.is_empty() {
                 let mut p = base_params;
                 p.insert("frames".into(), json!(frames));
@@ -699,14 +769,23 @@ fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, al
     let over_aud_studio = pointer_over_audio_studio(app, ctx);
     let hover_aud_track = ctx.input(|i| i.pointer.hover_pos()).and_then(|pos| app.ui.timeline.audio_track_at(pos));
 
-    if over_cam_graph || matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
+    if over_cam_graph || app.ui.timeline.camera_graph.has_focus {
+        let doc_clone = st.doc.clone();
+        let cam_opt = crate::canvas::camera_overlay::active_camera_for_edit(&doc_clone)
+            .or_else(|| doc_clone.timeline.as_ref().and_then(|t| t.camera.as_ref()));
+        crate::panels::timeline_camera_graph::select_all_visible_graph_keys(
+            Some(&doc_clone),
+            cam_opt,
+            &mut app.ui.timeline.camera_graph,
+            &mut app.ui.timeline.selection,
+        );
+        return true;
+    }
+    if matches!(app.ui.timeline.selection, TimelineSelection::Camera(_)) {
         if let Some(cam) = crate::canvas::camera_overlay::active_camera_for_edit(&st.doc).or(tl.camera.as_ref()) {
-            if active_camera_edits_depth(app, ctx) {
-                if !cam.multiplane.depth_keys.is_empty() {
-                    app.ui.timeline.selection = TimelineSelection::Camera(cam.multiplane.depth_keys.iter().map(|k| k.frame).collect());
-                }
-            } else if !cam.keys.is_empty() {
-                app.ui.timeline.selection = TimelineSelection::Camera(cam.keys.iter().map(|k| k.frame as usize).collect());
+            let tframes = cam.all_transform_key_frames();
+            if !tframes.is_empty() {
+                app.ui.timeline.selection = TimelineSelection::Camera(tframes.into_iter().map(|f| f as usize).collect());
             }
         }
         return true;
