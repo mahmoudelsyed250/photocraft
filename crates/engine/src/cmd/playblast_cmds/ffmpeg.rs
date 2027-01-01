@@ -3,7 +3,75 @@
 
 use std::path::{Path, PathBuf};
 
-use super::PlayblastVideoPreset;
+use super::{PlayblastFormat, PlayblastVideoPreset};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaVideoCodec {
+    ProRes4444,
+    Vp9Alpha,
+}
+
+impl AlphaVideoCodec {
+    pub fn codec_name(self) -> &'static str {
+        match self {
+            Self::ProRes4444 => "prores_ks",
+            Self::Vp9Alpha => "libvpx-vp9",
+        }
+    }
+}
+
+/// Returns FFmpeg encoder CLI arguments for alpha-capable video codecs.
+pub fn ffmpeg_alpha_video_encoder_args(codec: AlphaVideoCodec, preset: PlayblastVideoPreset) -> Vec<String> {
+    match codec {
+        AlphaVideoCodec::ProRes4444 => [
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-pix_fmt",
+            "yuva444p10le",
+            "-alpha_bits",
+            "16",
+            "-vendor",
+            "apl0",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        AlphaVideoCodec::Vp9Alpha => {
+            let (crf, speed) = match preset {
+                PlayblastVideoPreset::Fast => ("32", "4"),
+                PlayblastVideoPreset::Balanced => ("26", "2"),
+                PlayblastVideoPreset::High => ("18", "1"),
+            };
+            [
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-auto-alt-ref",
+                "0",
+                "-b:v",
+                "0",
+                "-crf",
+                crf,
+                "-deadline",
+                "good",
+                "-cpu-used",
+                speed,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoStreamFormat {
+    H264Nv12(ResolvedVideoEncoder),
+    AlphaRgba(AlphaVideoCodec),
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoEncoderChoice {
@@ -217,7 +285,8 @@ pub(super) mod native {
     use std::time::{Duration, Instant};
 
     use super::{
-        PlayblastVideoPreset, ResolvedVideoEncoder, VideoEncoderChoice, ffmpeg_video_encoder_args,
+        AlphaVideoCodec, PlayblastFormat, PlayblastVideoPreset, ResolvedVideoEncoder, VideoEncoderChoice,
+        VideoStreamFormat, ffmpeg_alpha_video_encoder_args, ffmpeg_video_encoder_args,
         hw_encoder_dimensions_supported,
     };
     use crate::jobs::JobCtx;
@@ -393,6 +462,30 @@ pub(super) mod native {
         let y_len = w.checked_mul(h)?;
         let uv_len = (w / 2).checked_mul(h / 2)?.checked_mul(2)?;
         y_len.checked_add(uv_len)
+    }
+
+    fn rgba_frame_byte_len(width: u32, height: u32) -> Option<usize> {
+        let w = usize::try_from(width).ok()?;
+        let h = usize::try_from(height).ok()?;
+        w.checked_mul(h)?.checked_mul(4)
+    }
+
+    fn expected_stream_frame_len(stream_format: VideoStreamFormat, width: u32, height: u32) -> Result<usize> {
+        match stream_format {
+            VideoStreamFormat::H264Nv12(_) => {
+                if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+                    return Err(EngineError::Other(format!(
+                        "playblast NV12 requires even dimensions, got {width}x{height}"
+                    )));
+                }
+                nv12_frame_byte_len(width, height).ok_or_else(|| {
+                    EngineError::Other(format!("playblast NV12 frame size overflow for {width}x{height}"))
+                })
+            }
+            VideoStreamFormat::AlphaRgba(_) => rgba_frame_byte_len(width, height).ok_or_else(|| {
+                EngineError::Other(format!("playblast RGBA frame size overflow for {width}x{height}"))
+            }),
+        }
     }
 
     fn build_probe_nv12_black_frame() -> Vec<u8> {
@@ -574,7 +667,7 @@ pub(super) mod native {
         pub height: u32,
         pub fps_num: u32,
         pub fps_den: u32,
-        pub encoder: ResolvedVideoEncoder,
+        pub stream_format: VideoStreamFormat,
         pub video_preset: PlayblastVideoPreset,
         pub total_frames: usize,
         pub progress: Option<EncodeProgressRange>,
@@ -587,23 +680,45 @@ pub(super) mod native {
         } else {
             format!("{}/{}", spec.fps_num, spec.fps_den)
         };
-        cmd.arg("-y")
-            .args(["-f", "rawvideo"])
-            .args(["-pix_fmt", "nv12"])
-            .args(BT709_COLOR_ARGS)
-            .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
+        cmd.arg("-y").args(["-f", "rawvideo"]);
+        match spec.stream_format {
+            VideoStreamFormat::H264Nv12(_) => {
+                cmd.args(["-pix_fmt", "nv12"]).args(BT709_COLOR_ARGS);
+            }
+            VideoStreamFormat::AlphaRgba(_) => {
+                cmd.args(["-pix_fmt", "rgba"]);
+            }
+        }
+        cmd.args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
             .args(["-framerate", &fps_arg])
             .args(["-i", "pipe:0"]);
         if let Some(wav) = spec.wav_path {
             cmd.arg("-i").arg(wav);
         }
-        cmd.args(ffmpeg_video_encoder_args(spec.encoder, spec.video_preset))
-            .args(["-movflags", "+faststart"]);
-        if spec.wav_path.is_some() {
-            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        match spec.stream_format {
+            VideoStreamFormat::H264Nv12(encoder) => {
+                cmd.args(ffmpeg_video_encoder_args(encoder, spec.video_preset))
+                    .args(["-movflags", "+faststart"]);
+                if spec.wav_path.is_some() {
+                    cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+                }
+                cmd.args(BT709_COLOR_ARGS);
+            }
+            VideoStreamFormat::AlphaRgba(AlphaVideoCodec::ProRes4444) => {
+                cmd.args(ffmpeg_alpha_video_encoder_args(AlphaVideoCodec::ProRes4444, spec.video_preset))
+                    .args(["-movflags", "+faststart"]);
+                if spec.wav_path.is_some() {
+                    cmd.args(["-c:a", "pcm_s16le", "-shortest"]);
+                }
+            }
+            VideoStreamFormat::AlphaRgba(AlphaVideoCodec::Vp9Alpha) => {
+                cmd.args(ffmpeg_alpha_video_encoder_args(AlphaVideoCodec::Vp9Alpha, spec.video_preset));
+                if spec.wav_path.is_some() {
+                    cmd.args(["-c:a", "libopus", "-b:a", "160k", "-shortest"]);
+                }
+            }
         }
-        cmd.args(BT709_COLOR_ARGS)
-            .arg(spec.out_path)
+        cmd.arg(spec.out_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -729,21 +844,13 @@ pub(super) mod native {
         render_handle: JoinHandle<()>,
         ctx: &JobCtx,
     ) -> Result<()> {
-        if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
-            drop(rx);
-            let _ = render_handle.join();
-            return Err(EngineError::Other(format!(
-                "playblast NV12 requires even dimensions, got {}x{}",
-                spec.width, spec.height
-            )));
-        }
-        let Some(expected_nv12_len) = nv12_frame_byte_len(spec.width, spec.height) else {
-            drop(rx);
-            let _ = render_handle.join();
-            return Err(EngineError::Other(format!(
-                "playblast NV12 frame size overflow for {}x{}",
-                spec.width, spec.height
-            )));
+        let expected_frame_len = match expected_stream_frame_len(spec.stream_format, spec.width, spec.height) {
+            Ok(len) => len,
+            Err(err) => {
+                drop(rx);
+                let _ = render_handle.join();
+                return Err(err);
+            }
         };
         if let Some(parent) = spec.out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| EngineError::Other(format!("mkdir `{}`: {e}", parent.display())))?;
@@ -773,11 +880,15 @@ pub(super) mod native {
                     return Err(err);
                 }
             };
-            if bytes.len() != expected_nv12_len {
+            if bytes.len() != expected_frame_len {
+                let kind = match spec.stream_format {
+                    VideoStreamFormat::H264Nv12(_) => "NV12",
+                    VideoStreamFormat::AlphaRgba(_) => "RGBA",
+                };
                 let err_msg = format!(
-                    "playblast NV12 frame size mismatch: got {} bytes, expected {} ({}x{} NV12)",
+                    "playblast {kind} frame size mismatch: got {} bytes, expected {} ({}x{} {kind})",
                     bytes.len(),
-                    expected_nv12_len,
+                    expected_frame_len,
                     spec.width,
                     spec.height
                 );
@@ -865,12 +976,13 @@ pub(super) mod native {
     }
 
     /// Stream-copies ordered video chunks into `out_path` via FFmpeg's concat demuxer without
-    /// re-encoding video, optionally muxing `wav_path` into AAC audio.
+    /// re-encoding video, optionally muxing `wav_path` with format-appropriate audio.
     pub(in crate::cmd::playblast_cmds) fn concat_video_chunks(
         ffmpeg_exe: &Path,
         chunk_paths: &[PathBuf],
         wav_path: Option<&Path>,
         out_path: &Path,
+        fmt: PlayblastFormat,
         ctx: &JobCtx,
     ) -> Result<()> {
         if chunk_paths.is_empty() {
@@ -891,11 +1003,26 @@ pub(super) mod native {
             cmd.arg("-i").arg(wav);
         }
         cmd.args(["-c:v", "copy"]);
-        if wav_path.is_some() {
-            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        match fmt {
+            PlayblastFormat::WebmVp9Alpha => {
+                if wav_path.is_some() {
+                    cmd.args(["-c:a", "libopus", "-b:a", "160k", "-shortest"]);
+                }
+            }
+            PlayblastFormat::MovProRes4444 => {
+                if wav_path.is_some() {
+                    cmd.args(["-c:a", "pcm_s16le", "-shortest"]);
+                }
+                cmd.args(["-movflags", "+faststart"]);
+            }
+            _ => {
+                if wav_path.is_some() {
+                    cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+                }
+                cmd.args(["-movflags", "+faststart"]);
+            }
         }
-        cmd.args(["-movflags", "+faststart"])
-            .arg(out_path)
+        cmd.arg(out_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -1064,6 +1191,50 @@ mod tests {
         assert_eq!(
             format_ffmpeg_concat_entry(unix_path),
             "file '/tmp/renders/chunk 0002.mp4'"
+        );
+    }
+
+    #[test]
+    fn alpha_video_encoder_args_prores4444_and_vp9_alpha_presets() {
+        assert_eq!(AlphaVideoCodec::ProRes4444.codec_name(), "prores_ks");
+        assert_eq!(AlphaVideoCodec::Vp9Alpha.codec_name(), "libvpx-vp9");
+
+        let expected_prores = s(&[
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-pix_fmt",
+            "yuva444p10le",
+            "-alpha_bits",
+            "16",
+            "-vendor",
+            "apl0",
+        ]);
+        for preset in [PlayblastVideoPreset::Fast, PlayblastVideoPreset::Balanced, PlayblastVideoPreset::High] {
+            assert_eq!(ffmpeg_alpha_video_encoder_args(AlphaVideoCodec::ProRes4444, preset), expected_prores);
+        }
+
+        assert_eq!(
+            ffmpeg_alpha_video_encoder_args(AlphaVideoCodec::Vp9Alpha, PlayblastVideoPreset::Fast),
+            s(&[
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+                "-b:v", "0", "-crf", "32", "-deadline", "good", "-cpu-used", "4"
+            ])
+        );
+        assert_eq!(
+            ffmpeg_alpha_video_encoder_args(AlphaVideoCodec::Vp9Alpha, PlayblastVideoPreset::Balanced),
+            s(&[
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+                "-b:v", "0", "-crf", "26", "-deadline", "good", "-cpu-used", "2"
+            ])
+        );
+        assert_eq!(
+            ffmpeg_alpha_video_encoder_args(AlphaVideoCodec::Vp9Alpha, PlayblastVideoPreset::High),
+            s(&[
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+                "-b:v", "0", "-crf", "18", "-deadline", "good", "-cpu-used", "1"
+            ])
         );
     }
 }

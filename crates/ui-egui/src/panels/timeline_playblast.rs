@@ -4,8 +4,11 @@
 use egui::{Color32, RichText, Sense, vec2};
 use photocraft_engine::jobs::{JobId, JobInfo};
 use photocraft_engine::playblast_cmds::{
-    PlayblastQuality, ResumablePlayblastInfo, build_ffmpeg_fallback_command, discard_resumable_export,
-    inspect_resumable_export, playblast_output_dimensions, rational_fps, resolve_ffmpeg_path,
+    BurnInConfig, BurnInFrameMeta, BurnInPlacement, BurnInPreset, BurnInSize, BurnInSlot, PlayblastQuality,
+    ResumablePlayblastInfo, SpriteSheetConfig, SpriteSheetJsonFormat, SpriteSheetLayout, SpriteSheetPivotPreset,
+    SpriteSheetPreview, build_ffmpeg_fallback_command, burn_in_output_dimensions, discard_resumable_export,
+    estimate_sprite_sheet_preview, format_slot_text, inspect_resumable_export, playblast_output_dimensions,
+    rational_fps, resolve_ffmpeg_path, today_date_string,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,19 +22,33 @@ pub enum PlayblastFormatChoice {
     #[default]
     Mp4,
     Mov,
+    MovProRes4444,
+    WebmVp9Alpha,
     Gif,
     PngSequence,
+    SpriteSheet,
 }
 
 impl PlayblastFormatChoice {
-    const ALL: [Self; 4] = [Self::Mp4, Self::Mov, Self::Gif, Self::PngSequence];
+    const ALL: [Self; 7] = [
+        Self::Mp4,
+        Self::Mov,
+        Self::MovProRes4444,
+        Self::WebmVp9Alpha,
+        Self::Gif,
+        Self::PngSequence,
+        Self::SpriteSheet,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Mp4 => "MP4 (H.264 + Audio)",
             Self::Mov => "MOV (H.264 + Audio)",
+            Self::MovProRes4444 => "MOV (ProRes 4444 + Alpha)",
+            Self::WebmVp9Alpha => "WebM (VP9 + Alpha)",
             Self::Gif => "Animated GIF",
             Self::PngSequence => "PNG Sequence (+ WAV)",
+            Self::SpriteSheet => "Sprite Sheet (PNG + JSON)",
         }
     }
 
@@ -39,13 +56,32 @@ impl PlayblastFormatChoice {
         match self {
             Self::Mp4 => "mp4",
             Self::Mov => "mov",
+            Self::MovProRes4444 => "mov_prores4444",
+            Self::WebmVp9Alpha => "webm_vp9",
             Self::Gif => "gif",
             Self::PngSequence => "png",
+            Self::SpriteSheet => "spritesheet",
         }
     }
 
-    fn is_video(self) -> bool {
+    fn is_h264_video(self) -> bool {
         matches!(self, Self::Mp4 | Self::Mov)
+    }
+
+    fn is_alpha_video(self) -> bool {
+        matches!(self, Self::MovProRes4444 | Self::WebmVp9Alpha)
+    }
+
+    fn is_video(self) -> bool {
+        self.is_h264_video() || self.is_alpha_video()
+    }
+
+    fn is_sprite_sheet(self) -> bool {
+        self == Self::SpriteSheet
+    }
+
+    fn allows_transparent_bg(self) -> bool {
+        !self.is_h264_video()
     }
 }
 
@@ -187,7 +223,7 @@ fn default_one_usize() -> usize {
     1
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayblastDialogState {
     #[serde(default, skip)]
@@ -204,6 +240,12 @@ pub struct PlayblastDialogState {
     pub use_camera: bool,
     pub include_audio: bool,
     pub transparent_bg: bool,
+    #[serde(default)]
+    pub burn_in: BurnInConfig,
+    #[serde(default, skip)]
+    pub burn_in_modal_open: bool,
+    #[serde(default)]
+    pub sprite_sheet: SpriteSheetConfig,
     #[serde(default)]
     pub last_export_path: Option<String>,
     #[serde(default, skip)]
@@ -232,6 +274,9 @@ impl Default for PlayblastDialogState {
             use_camera: true,
             include_audio: true,
             transparent_bg: false,
+            burn_in: BurnInConfig::default(),
+            burn_in_modal_open: false,
+            sprite_sheet: SpriteSheetConfig::default(),
             last_export_path: None,
             ffmpeg_input: String::new(),
             cached_ffmpeg: None,
@@ -286,6 +331,7 @@ pub struct PlayblastFallbackNotice {
 struct ExportPreviewInfo {
     doc_id: Option<photocraft_doc::DocId>,
     stem: String,
+    camera_name: String,
     has_doc: bool,
     has_audio: bool,
     has_camera: bool,
@@ -295,10 +341,14 @@ struct ExportPreviewInfo {
     effective_range: PlayblastRangeChoice,
     selection_missing: bool,
     work_cropped: bool,
+    content_w: u32,
+    content_h: u32,
     out_w: u32,
     out_h: u32,
+    fps: f32,
     fps_num: u32,
     fps_den: u32,
+    sprite_preview: Option<SpriteSheetPreview>,
     running_job: Option<JobInfo>,
     configured_ffmpeg: String,
 }
@@ -406,6 +456,7 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
         return ExportPreviewInfo {
             doc_id: None,
             stem: "playblast".into(),
+            camera_name: "No Camera".into(),
             has_doc: false,
             has_audio: false,
             has_camera: false,
@@ -415,10 +466,14 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
             effective_range: dlg.range,
             selection_missing: false,
             work_cropped: false,
+            content_w: 0,
+            content_h: 0,
             out_w: 0,
             out_h: 0,
+            fps: 24.0,
             fps_num: 24,
             fps_den: 1,
+            sprite_preview: None,
             running_job,
             configured_ffmpeg,
         };
@@ -445,15 +500,31 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
             custom_to_1: dlg.custom_to_1,
         },
     );
-    let (out_w, out_h) = playblast_output_dimensions(doc, resolved.from, dlg.use_camera, dlg.quality.to_engine_quality(), dlg.format.is_video());
+    let (content_w, content_h) = playblast_output_dimensions(doc, resolved.from, dlg.use_camera, dlg.quality.to_engine_quality(), dlg.format.is_video());
+    let (out_w, out_h) = if dlg.format.is_sprite_sheet() {
+        (content_w, content_h)
+    } else {
+        burn_in_output_dimensions(content_w, content_h, &dlg.burn_in, dlg.format.is_video())
+    };
     let fps = doc.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(24.0);
     let (fps_num, fps_den) = rational_fps(fps);
     let has_audio = doc.audio.as_ref().is_some_and(|a| !a.is_empty());
-    let has_camera = doc.active_camera_at(resolved.from).is_some_and(|c| c.enabled)
+    let active_cam = doc.active_camera_at(resolved.from).filter(|c| c.enabled);
+    let camera_name = if dlg.use_camera {
+        active_cam.map_or_else(|| "No Camera".into(), |c| c.name.clone())
+    } else {
+        "Canvas".into()
+    };
+    let has_camera = active_cam.is_some()
         || doc.cameras.as_ref().is_some_and(|rig| rig.tracks.iter().any(|c| c.enabled));
+    let sprite_preview = dlg
+        .format
+        .is_sprite_sheet()
+        .then(|| estimate_sprite_sheet_preview(doc, resolved.from, resolved.to, content_w, content_h, &dlg.sprite_sheet));
     ExportPreviewInfo {
         doc_id: Some(doc.id),
         stem,
+        camera_name,
         has_doc: true,
         has_audio,
         has_camera,
@@ -463,10 +534,14 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
         effective_range: resolved.effective,
         selection_missing: resolved.selection_missing,
         work_cropped: resolved.work_cropped,
+        content_w,
+        content_h,
         out_w,
         out_h,
+        fps,
         fps_num,
         fps_den,
+        sprite_preview,
         running_job,
         configured_ffmpeg,
     }
@@ -516,30 +591,154 @@ fn draw_range_selector_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDia
 }
 
 fn draw_video_dropdown_rows(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState) {
-    ui.label(RichText::new(tl!("Video Quality")).color(t.text_dim));
-    craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-video-preset"))
-        .selected_text(tl!(dlg.video_preset.label()))
-        .width(240.0)
-        .show_ui(ui, |ui| {
-            for preset in PlayblastVideoPresetChoice::ALL {
-                ui.selectable_value(&mut dlg.video_preset, preset, tl!(preset.label()));
-            }
-        });
-    ui.end_row();
+    if dlg.format.is_h264_video() || dlg.format == PlayblastFormatChoice::WebmVp9Alpha {
+        ui.label(RichText::new(tl!("Video Quality")).color(t.text_dim));
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-video-preset"))
+            .selected_text(tl!(dlg.video_preset.label()))
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for preset in PlayblastVideoPresetChoice::ALL {
+                    ui.selectable_value(&mut dlg.video_preset, preset, tl!(preset.label()));
+                }
+            });
+        ui.end_row();
+    }
 
-    ui.label(RichText::new(tl!("Encoder")).color(t.text_dim));
-    craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-encoder"))
-        .selected_text(tl!(dlg.encoder.label()))
-        .width(240.0)
-        .show_ui(ui, |ui| {
-            for &enc in PlayblastEncoderChoice::visible_choices() {
-                ui.selectable_value(&mut dlg.encoder, enc, tl!(enc.label()));
-            }
+    if dlg.format.is_h264_video() {
+        ui.label(RichText::new(tl!("Encoder")).color(t.text_dim));
+        craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-encoder"))
+            .selected_text(tl!(dlg.encoder.label()))
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for &enc in PlayblastEncoderChoice::visible_choices() {
+                    ui.selectable_value(&mut dlg.encoder, enc, tl!(enc.label()));
+                }
+            });
+        ui.end_row();
+    } else if dlg.format.is_alpha_video() {
+        ui.label(RichText::new(tl!("Encoder")).color(t.text_dim));
+        let note = match dlg.format {
+            PlayblastFormatChoice::MovProRes4444 => tl!("CPU Alpha Encoder (ProRes 4444)"),
+            _ => tl!("CPU Alpha Encoder (VP9 Alpha)"),
+        };
+        ui.label(RichText::new(note).size(11.5).color(t.text_faint));
+        ui.end_row();
+    }
+}
+
+fn sprite_layout_label(layout: SpriteSheetLayout) -> &'static str {
+    match layout {
+        SpriteSheetLayout::AutoGrid => "Auto Grid",
+        SpriteSheetLayout::HorizontalStrip => "Horizontal Strip",
+        SpriteSheetLayout::FixedColumns(_) => "Fixed Columns",
+        SpriteSheetLayout::Packed => "Packed",
+    }
+}
+
+fn draw_sprite_sheet_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    egui::Grid::new(egui::Id::unique("playblast-spritesheet-grid"))
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new(tl!("Layout")).color(t.text_dim));
+            ui.horizontal(|ui| {
+                let fixed_cols = match dlg.sprite_sheet.layout {
+                    SpriteSheetLayout::FixedColumns(c) => c.clamp(1, 256),
+                    _ => 8,
+                };
+                craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-ss-layout"))
+                    .selected_text(tl!(sprite_layout_label(dlg.sprite_sheet.layout)))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut dlg.sprite_sheet.layout, SpriteSheetLayout::AutoGrid, tl!("Auto Grid"));
+                        ui.selectable_value(
+                            &mut dlg.sprite_sheet.layout,
+                            SpriteSheetLayout::HorizontalStrip,
+                            tl!("Horizontal Strip"),
+                        );
+                        ui.selectable_value(
+                            &mut dlg.sprite_sheet.layout,
+                            SpriteSheetLayout::FixedColumns(fixed_cols),
+                            tl!("Fixed Columns"),
+                        );
+                        ui.selectable_value(&mut dlg.sprite_sheet.layout, SpriteSheetLayout::Packed, tl!("Packed"));
+                    });
+                if let SpriteSheetLayout::FixedColumns(ref mut cols) = dlg.sprite_sheet.layout {
+                    let lbl = ui.label(RichText::new(tl!("Cols")).size(11.5).color(t.text_dim));
+                    ui.add(egui::DragValue::new(cols).range(1..=256).speed(0.25))
+                        .labelled_by(lbl.id);
+                }
+            });
+            ui.end_row();
+
+            ui.label(RichText::new(tl!("JSON Format")).color(t.text_dim));
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-ss-json-fmt"))
+                .selected_text(tl!(dlg.sprite_sheet.json_format.label()))
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for fmt in SpriteSheetJsonFormat::ALL {
+                        ui.selectable_value(&mut dlg.sprite_sheet.json_format, fmt, tl!(fmt.label()));
+                    }
+                });
+            ui.end_row();
+
+            ui.label(RichText::new(tl!("Pivot")).color(t.text_dim));
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-ss-pivot"))
+                .selected_text(tl!(dlg.sprite_sheet.pivot.label()))
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for pv in [
+                        SpriteSheetPivotPreset::Center,
+                        SpriteSheetPivotPreset::BottomCenter,
+                        SpriteSheetPivotPreset::TopLeft,
+                    ] {
+                        ui.selectable_value(&mut dlg.sprite_sheet.pivot, pv, tl!(pv.label()));
+                    }
+                });
+            ui.end_row();
         });
-    ui.end_row();
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut dlg.sprite_sheet.trim_transparent, tl!("Trim Transparent"));
+        ui.checkbox(&mut dlg.sprite_sheet.deduplicate, tl!("Deduplicate Frames"));
+        let pad_lbl = ui.label(RichText::new(tl!("Padding")).size(11.5).color(t.text_dim));
+        ui.add(egui::DragValue::new(&mut dlg.sprite_sheet.padding_px).range(0..=64).suffix(" px"))
+            .labelled_by(pad_lbl.id);
+    });
+
+    if let Some(pv) = info.sprite_preview {
+        let trim_note = if pv.is_upper_bound { " (~max before trim)" } else { "" };
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Sheet: {} x {} px ({} unique / {} frames){trim_note}",
+                pv.est_width, pv.est_height, pv.unique_frames, pv.total_frames
+            ))
+            .size(11.5)
+            .color(t.text_dim),
+        );
+        if pv.exceeds_8192 {
+            ui.label(
+                RichText::new(tl!("> 8192px: exceeds standard game-engine atlas size"))
+                    .size(11.5)
+                    .color(t.warning),
+            );
+        } else if pv.exceeds_4096 {
+            ui.label(
+                RichText::new(tl!("> 4096px: may exceed mobile GPU texture limit"))
+                    .size(11.5)
+                    .color(t.warning),
+            );
+        }
+    }
 }
 
 fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
+    let prev_format = dlg.format;
     egui::Grid::new(egui::Id::unique("playblast-settings-grid"))
         .num_columns(2)
         .spacing([10.0, 6.0])
@@ -581,6 +780,10 @@ fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogSta
             }
         });
 
+    if dlg.format != prev_format && (dlg.format.is_alpha_video() || dlg.format.is_sprite_sheet()) {
+        dlg.transparent_bg = true;
+    }
+
     let fps_str = if info.fps_den == 1 {
         format!("{} fps", info.fps_num)
     } else {
@@ -593,6 +796,10 @@ fn draw_dropdown_row(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogSta
             .size(11.5)
             .color(t.text_faint),
     );
+
+    if dlg.format.is_sprite_sheet() {
+        draw_sprite_sheet_section(ui, t, dlg, info);
+    }
 }
 
 fn draw_options_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
@@ -602,15 +809,26 @@ fn draw_options_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialog
             ui.label(RichText::new(tl!("(no active camera)")).size(11.0).color(t.text_faint));
         }
     });
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut dlg.include_audio, tl!("Include Audio"));
-        if !info.has_audio {
-            ui.label(RichText::new(tl!("(no audio tracks)")).size(11.0).color(t.text_faint));
-        }
-    });
-    let allow_alpha = !dlg.format.is_video();
+    if !dlg.format.is_sprite_sheet() {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut dlg.include_audio, tl!("Include Audio"));
+            if !info.has_audio {
+                ui.label(RichText::new(tl!("(no audio tracks)")).size(11.0).color(t.text_faint));
+            }
+        });
+    }
+    let allow_alpha = dlg.format.allows_transparent_bg();
     ui.add_enabled(allow_alpha, egui::Checkbox::new(&mut dlg.transparent_bg, tl!("Transparent Background")))
-        .on_disabled_hover_text(tl!("Transparent background is available for GIF and PNG Sequence only"));
+        .on_disabled_hover_text(tl!("Transparent background is unavailable for opaque H.264 MP4/MOV"));
+
+    if !dlg.format.is_sprite_sheet() {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut dlg.burn_in.enabled, tl!("Burn-In Overlay"));
+            if ui.button(tl!("Configure...")).clicked() {
+                dlg.burn_in_modal_open = true;
+            }
+        });
+    }
 }
 
 fn draw_ffmpeg_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastDialogState, resolved: Option<&str>, actions: &mut DialogActions) {
@@ -842,7 +1060,6 @@ fn build_playblast_params(dlg: &PlayblastDialogState, from: usize, to: usize, pa
         _ => 1.0,
     };
     let fmt = dlg.format.api_format();
-    let is_video = dlg.format.is_video();
     let ffmpeg_path = dlg.ffmpeg_input.trim();
     let mut obj = json!({
         "path": path,
@@ -851,19 +1068,31 @@ fn build_playblast_params(dlg: &PlayblastDialogState, from: usize, to: usize, pa
         "to": to,
         "scale": scale,
         "useCamera": dlg.use_camera,
-        "includeAudio": dlg.include_audio,
-        "transparentBackground": dlg.transparent_bg && !is_video,
+        "includeAudio": dlg.include_audio && !dlg.format.is_sprite_sheet(),
+        "transparentBackground": dlg.transparent_bg && dlg.format.allows_transparent_bg(),
         "fresh": false,
     });
     if !quality.is_null() {
         obj["quality"] = quality;
     }
-    if is_video {
+    if dlg.format.is_h264_video() {
         obj["videoPreset"] = json!(dlg.video_preset.api_preset());
         obj["encoder"] = json!(dlg.encoder.api_encoder());
+    } else if dlg.format == PlayblastFormatChoice::WebmVp9Alpha {
+        obj["videoPreset"] = json!(dlg.video_preset.api_preset());
     }
-    if !ffmpeg_path.is_empty() {
+    if !ffmpeg_path.is_empty() && dlg.format.is_video() {
         obj["ffmpegPath"] = Value::String(ffmpeg_path.to_string());
+    }
+    if dlg.burn_in.enabled && !dlg.format.is_sprite_sheet()
+        && let Ok(val) = serde_json::to_value(dlg.burn_in.sanitized())
+    {
+        obj["burnIn"] = val;
+    }
+    if dlg.format.is_sprite_sheet()
+        && let Ok(val) = serde_json::to_value(dlg.sprite_sheet.sanitized())
+    {
+        obj["spriteSheet"] = val;
     }
     obj
 }
@@ -873,7 +1102,6 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
     let from = info.from;
     let to = info.to;
     let doc_id = info.doc_id;
-    let fmt = dlg.format.api_format();
     let run_at = move |app: &mut PhotocraftApp, path: String| {
         if let Some(id) = doc_id {
             app.ui.timeline.playblast_dialog.last_export_by_doc.insert(id, path.clone());
@@ -884,11 +1112,23 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
         execute_playblast_command(app, doc_id, params)
     };
 
-    let res = if dlg.format == PlayblastFormatChoice::Gif || (dlg.format.is_video() && has_ffmpeg) {
-        let suggested = format!("{}_playblast.{fmt}", info.stem);
-        app.pick_export(&suggested, run_at)
-    } else {
-        app.ask_folder(run_at)
+    let res = match dlg.format {
+        PlayblastFormatChoice::SpriteSheet => {
+            app.pick_export(&format!("{}_sheet.png", info.stem), run_at)
+        }
+        PlayblastFormatChoice::MovProRes4444 if has_ffmpeg => {
+            app.pick_export(&format!("{}_alpha.mov", info.stem), run_at)
+        }
+        PlayblastFormatChoice::WebmVp9Alpha if has_ffmpeg => {
+            app.pick_export(&format!("{}_alpha.webm", info.stem), run_at)
+        }
+        PlayblastFormatChoice::Gif => {
+            app.pick_export(&format!("{}_playblast.gif", info.stem), run_at)
+        }
+        PlayblastFormatChoice::Mp4 | PlayblastFormatChoice::Mov if has_ffmpeg => {
+            app.pick_export(&format!("{}_playblast.{}", info.stem, dlg.format.api_format()), run_at)
+        }
+        _ => app.ask_folder(run_at),
     };
     if let Err(e) = res
         && e != crate::file_dialog::CANCELLED
@@ -898,10 +1138,12 @@ fn launch_export_picker(app: &mut PhotocraftApp, dlg: &PlayblastDialogState, inf
 }
 
 fn apply_resumable_settings(dlg: &mut PlayblastDialogState, resumable: &ResumablePlayblastInfo) {
-    dlg.format = match resumable.format.as_str() {
-        "mov" => PlayblastFormatChoice::Mov,
-        "png" => PlayblastFormatChoice::PngSequence,
-        "gif" => PlayblastFormatChoice::Gif,
+    dlg.format = match (resumable.format.as_str(), resumable.encoder.as_deref()) {
+        ("mov", Some("prores_ks")) => PlayblastFormatChoice::MovProRes4444,
+        ("mov", _) => PlayblastFormatChoice::Mov,
+        ("webm", _) => PlayblastFormatChoice::WebmVp9Alpha,
+        ("png", _) => PlayblastFormatChoice::PngSequence,
+        ("gif", _) => PlayblastFormatChoice::Gif,
         _ => PlayblastFormatChoice::Mp4,
     };
     if let Some(q) = resumable.quality.as_deref() {
@@ -1040,6 +1282,276 @@ fn show_fallback_modal(app: &mut PhotocraftApp, ctx: &egui::Context, t: &Tokens)
     app.ui.timeline.playblast_fallback = if close_clicked { None } else { Some(notice) };
 }
 
+fn paint_preview_checkerboard(painter: &egui::Painter, rect: egui::Rect, t: &Tokens) {
+    let c0 = t.canvas;
+    let c1 = t.card;
+    painter.rect_filled(rect, 0.0, c0);
+    let cell = 10.0_f32;
+    let cols = (rect.width() / cell).ceil() as usize;
+    let rows = (rect.height() / cell).ceil() as usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c).is_multiple_of(2) {
+                continue;
+            }
+            let x0 = rect.left() + (c as f32) * cell;
+            let y0 = rect.top() + (r as f32) * cell;
+            let sub = egui::Rect::from_min_max(
+                egui::pos2(x0, y0),
+                egui::pos2((x0 + cell).min(rect.right()), (y0 + cell).min(rect.bottom())),
+            );
+            painter.rect_filled(sub, 0.0, c1);
+        }
+    }
+}
+
+fn paint_preview_slot_row(
+    painter: &egui::Painter,
+    row_rect: egui::Rect,
+    slots: [BurnInSlot; 3],
+    cfg: &BurnInConfig,
+    meta: &BurnInFrameMeta<'_>,
+    draw_pills: bool,
+    font_size: f32,
+) {
+    let font = egui::FontId::monospace(font_size);
+    let pill_alpha = (cfg.bg_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let pill_bg = Color32::from_black_alpha(pill_alpha);
+    let margin_x = 6.0_f32;
+    let alignments = [egui::Align2::LEFT_CENTER, egui::Align2::CENTER_CENTER, egui::Align2::RIGHT_CENTER];
+    let xs = [row_rect.left() + margin_x, row_rect.center().x, row_rect.right() - margin_x];
+
+    for ((slot, align), x) in slots.into_iter().zip(alignments).zip(xs) {
+        let Some(txt) = format_slot_text(slot, cfg, meta) else {
+            continue;
+        };
+        let galley = painter.layout_no_wrap(txt, font.clone(), Color32::WHITE);
+        let pos = egui::pos2(x, row_rect.center().y);
+        let text_rect = align.anchor_size(pos, galley.size());
+        if draw_pills {
+            let pill_rect = text_rect.expand2(vec2(5.0, 2.5));
+            painter.rect_filled(pill_rect, 3.0, pill_bg);
+        }
+        painter.galley(text_rect.min, galley, Color32::WHITE);
+    }
+}
+
+fn draw_burn_in_preview(ui: &mut egui::Ui, t: &Tokens, cfg: &BurnInConfig, info: &ExportPreviewInfo) {
+    let cw = info.content_w.max(1) as f32;
+    let ch = info.content_h.max(1) as f32;
+    let aspect = (cw / ch).clamp(0.5, 2.6);
+    let max_w = 340.0_f32;
+    let max_h = 180.0_f32;
+    let (frame_w, frame_h) = if max_w / aspect <= max_h {
+        (max_w, max_w / aspect)
+    } else {
+        (max_h * aspect, max_h)
+    };
+    let bar_h = match cfg.size {
+        BurnInSize::Small => 18.0_f32,
+        BurnInSize::Medium => 22.0_f32,
+        BurnInSize::Large => 26.0_f32,
+    };
+    let font_size = match cfg.size {
+        BurnInSize::Small => 9.5_f32,
+        BurnInSize::Medium => 10.5_f32,
+        BurnInSize::Large => 11.5_f32,
+    };
+    let has_top = cfg.top_left != BurnInSlot::Off || cfg.top_center != BurnInSlot::Off || cfg.top_right != BurnInSlot::Off;
+    let has_bot = cfg.bottom_left != BurnInSlot::Off || cfg.bottom_center != BurnInSlot::Off || cfg.bottom_right != BurnInSlot::Off;
+    let is_outside = cfg.placement == BurnInPlacement::OutsideFrame;
+    let top_h = if is_outside && has_top { bar_h } else { 0.0 };
+    let bot_h = if is_outside && has_bot { bar_h } else { 0.0 };
+    let total_h = (frame_h + top_h + bot_h).min(230.0);
+    let content_h = (total_h - top_h - bot_h).max(40.0);
+
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(frame_w, total_h), Sense::hover());
+    let painter = ui.painter_at(outer_rect);
+    let art_rect = egui::Rect::from_min_max(
+        egui::pos2(outer_rect.left(), outer_rect.top() + top_h),
+        egui::pos2(outer_rect.right(), outer_rect.top() + top_h + content_h),
+    );
+    paint_preview_checkerboard(&painter, art_rect, t);
+
+    let date_str = today_date_string();
+    let meta = BurnInFrameMeta {
+        scene_name: &info.stem,
+        camera_name: &info.camera_name,
+        frame_1based: info.from + 1,
+        total_frames: info.duration.max(info.to + 1),
+        fps: info.fps,
+        content_w: info.content_w.max(1920),
+        content_h: info.content_h.max(1080),
+        date_str: &date_str,
+    };
+    let top_slots = [cfg.top_left, cfg.top_center, cfg.top_right];
+    let bot_slots = [cfg.bottom_left, cfg.bottom_center, cfg.bottom_right];
+
+    if is_outside {
+        if top_h > 0.0 {
+            let top_rect = egui::Rect::from_min_max(outer_rect.min, egui::pos2(outer_rect.right(), art_rect.top()));
+            painter.rect_filled(top_rect, 0.0, Color32::BLACK);
+            paint_preview_slot_row(&painter, top_rect, top_slots, cfg, &meta, false, font_size);
+        }
+        if bot_h > 0.0 {
+            let bot_rect = egui::Rect::from_min_max(egui::pos2(outer_rect.left(), art_rect.bottom()), outer_rect.max);
+            painter.rect_filled(bot_rect, 0.0, Color32::BLACK);
+            paint_preview_slot_row(&painter, bot_rect, bot_slots, cfg, &meta, false, font_size);
+        }
+    } else {
+        if has_top {
+            let top_rect = egui::Rect::from_min_size(art_rect.min + vec2(0.0, 4.0), vec2(art_rect.width(), bar_h));
+            paint_preview_slot_row(&painter, top_rect, top_slots, cfg, &meta, true, font_size);
+        }
+        if has_bot {
+            let bot_rect = egui::Rect::from_min_size(
+                egui::pos2(art_rect.left(), art_rect.bottom() - bar_h - 4.0),
+                vec2(art_rect.width(), bar_h),
+            );
+            paint_preview_slot_row(&painter, bot_rect, bot_slots, cfg, &meta, true, font_size);
+        }
+    }
+    painter.rect_stroke(outer_rect, 2.0, egui::Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
+}
+
+fn draw_burn_in_slot_combo(ui: &mut egui::Ui, id_salt: &str, slot: &mut BurnInSlot) {
+    craft_ui::ComboBox::from_id_salt(egui::Id::unique(id_salt))
+        .selected_text(tl!(slot.label()))
+        .width(125.0)
+        .show_ui(ui, |ui| {
+            for s in BurnInSlot::ALL {
+                ui.selectable_value(slot, s, tl!(s.label()));
+            }
+        });
+}
+
+fn draw_burn_in_slots_grid(ui: &mut egui::Ui, t: &Tokens, cfg: &mut BurnInConfig) {
+    egui::Grid::new(egui::Id::unique("playblast-burnin-slots"))
+        .num_columns(3)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new(tl!("Top-Left")).size(11.0).color(t.text_dim));
+            ui.label(RichText::new(tl!("Top-Center")).size(11.0).color(t.text_dim));
+            ui.label(RichText::new(tl!("Top-Right")).size(11.0).color(t.text_dim));
+            ui.end_row();
+            draw_burn_in_slot_combo(ui, "burnin-tl", &mut cfg.top_left);
+            draw_burn_in_slot_combo(ui, "burnin-tc", &mut cfg.top_center);
+            draw_burn_in_slot_combo(ui, "burnin-tr", &mut cfg.top_right);
+            ui.end_row();
+
+            ui.label(RichText::new(tl!("Bottom-Left")).size(11.0).color(t.text_dim));
+            ui.label(RichText::new(tl!("Bottom-Center")).size(11.0).color(t.text_dim));
+            ui.label(RichText::new(tl!("Bottom-Right")).size(11.0).color(t.text_dim));
+            ui.end_row();
+            draw_burn_in_slot_combo(ui, "burnin-bl", &mut cfg.bottom_left);
+            draw_burn_in_slot_combo(ui, "burnin-bc", &mut cfg.bottom_center);
+            draw_burn_in_slot_combo(ui, "burnin-br", &mut cfg.bottom_right);
+            ui.end_row();
+        });
+}
+
+fn show_burn_in_modal(ctx: &egui::Context, t: &Tokens, dlg: &mut PlayblastDialogState, info: &ExportPreviewInfo) {
+    if !dlg.burn_in_modal_open {
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        dlg.burn_in_modal_open = false;
+        return;
+    }
+    let mut done_clicked = false;
+    egui::Modal::new(egui::Id::unique("playblast-burn-in-modal"))
+        .backdrop_color(Color32::from_black_alpha(48))
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(RichText::new(tl!("Configure Burn-In Overlay")).font(crate::theme::semibold(15.0)));
+            ui.add_space(6.0);
+            crate::widgets::hairline(ui);
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Presets:")).size(11.5).color(t.text_dim));
+                for (lbl, preset) in [
+                    ("Studio Review", BurnInPreset::StudioReview),
+                    ("Client Clean", BurnInPreset::ClientClean),
+                    ("Frame Counter Only", BurnInPreset::FrameCounterOnly),
+                ] {
+                    if ui.button(tl!(lbl)).clicked() {
+                        let prev_note = dlg.burn_in.custom_note.clone();
+                        dlg.burn_in = BurnInConfig::from_preset(preset);
+                        dlg.burn_in.custom_note = prev_note;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                draw_burn_in_preview(ui, t, &dlg.burn_in, info);
+            });
+            ui.add_space(8.0);
+
+            egui::Grid::new(egui::Id::unique("playblast-burnin-opts"))
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(tl!("Placement")).color(t.text_dim));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut dlg.burn_in.placement,
+                            BurnInPlacement::OutsideFrame,
+                            tl!(BurnInPlacement::OutsideFrame.label()),
+                        );
+                        ui.selectable_value(
+                            &mut dlg.burn_in.placement,
+                            BurnInPlacement::Overlay,
+                            tl!(BurnInPlacement::Overlay.label()),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new(tl!("Size")).color(t.text_dim));
+                    ui.horizontal(|ui| {
+                        for sz in BurnInSize::ALL {
+                            ui.selectable_value(&mut dlg.burn_in.size, sz, tl!(sz.label()));
+                        }
+                    });
+                    ui.end_row();
+
+                    let op_lbl = ui.label(RichText::new(tl!("Backdrop Opacity")).color(t.text_dim));
+                    let mut pct = (dlg.burn_in.bg_opacity.clamp(0.0, 1.0) * 100.0).round();
+                    let resp = ui
+                        .add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%"))
+                        .labelled_by(op_lbl.id);
+                    if resp.changed() {
+                        dlg.burn_in.bg_opacity = (pct / 100.0).clamp(0.0, 1.0);
+                    }
+                    ui.end_row();
+
+                    let note_lbl = ui.label(RichText::new(tl!("Custom Note")).color(t.text_dim));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.burn_in.custom_note)
+                            .id(egui::Id::unique("playblast-burnin-note"))
+                            .desired_width(250.0)
+                            .char_limit(96)
+                            .hint_text(tl!("Optional note (blank = FPS)")),
+                    )
+                    .labelled_by(note_lbl.id);
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            draw_burn_in_slots_grid(ui, t, &mut dlg.burn_in);
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::widgets::primary_button(ui, tl!("Done"), 95.0).clicked() {
+                    done_clicked = true;
+                }
+            });
+        });
+    if done_clicked {
+        dlg.burn_in_modal_open = false;
+    }
+}
+
 /// Renders the Playblast export dialog and fallback notice modal when open.
 pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
@@ -1059,12 +1571,15 @@ pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let resolved_ffmpeg = dlg.cached_ffmpeg.as_ref().and_then(|c| c.as_deref()).map(str::to_string);
         let mut actions = DialogActions::default();
 
-        crate::analysis_ui::panel_window(app, ctx, "timeline-playblast", tl!("Export Playblast"), vec2(0.0, 220.0), 430.0, |ui| {
+        crate::analysis_ui::panel_window(app, ctx, "timeline-playblast", tl!("Export Playblast"), vec2(0.0, 220.0), 440.0, |ui| {
             draw_dialog_contents(ui, &t, &mut dlg, &info, resolved_ffmpeg.as_deref(), &mut actions);
         });
 
+        show_burn_in_modal(ctx, &t, &mut dlg, &info);
+
         if actions.close {
             dlg.open = false;
+            dlg.burn_in_modal_open = false;
         }
         app.ui.timeline.playblast_dialog = dlg;
 
@@ -1174,6 +1689,9 @@ mod tests {
             use_camera: false,
             include_audio: false,
             transparent_bg: true,
+            burn_in: BurnInConfig::default(),
+            burn_in_modal_open: true,
+            sprite_sheet: SpriteSheetConfig::default(),
             last_export_path: Some("C:/renders/shot01.mp4".into()),
             ffmpeg_input: "C:/ffmpeg/bin/ffmpeg.exe".into(),
             cached_ffmpeg: Some(Some("C:/ffmpeg/bin/ffmpeg.exe".into())),
@@ -1231,5 +1749,68 @@ mod tests {
             format_playblast_status(&fresh, 1000, "shot.mp4"),
             "Exported playblast (1000 frames, libx264) to shot.mp4"
         );
+    }
+
+    #[test]
+    fn playblast_dialog_state_round_trips_burn_in_alpha_and_sprite_sheet_options() {
+        let mut burn_in = BurnInConfig::from_preset(BurnInPreset::StudioReview);
+        burn_in.custom_note = "Client Pass 03".into();
+        let dlg = PlayblastDialogState {
+            format: PlayblastFormatChoice::MovProRes4444,
+            transparent_bg: true,
+            burn_in,
+            burn_in_modal_open: true,
+            sprite_sheet: SpriteSheetConfig {
+                layout: SpriteSheetLayout::FixedColumns(6),
+                trim_transparent: true,
+                padding_px: 4,
+                deduplicate: true,
+                json_format: SpriteSheetJsonFormat::Unity,
+                pivot: SpriteSheetPivotPreset::BottomCenter,
+            },
+            ..PlayblastDialogState::default()
+        };
+
+        let raw = serde_json::to_string(&dlg).expect("serialize");
+        let restored: PlayblastDialogState = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(restored.format, PlayblastFormatChoice::MovProRes4444);
+        assert!(restored.transparent_bg);
+        assert!(restored.burn_in.enabled);
+        assert_eq!(restored.burn_in.custom_note, "Client Pass 03");
+        assert!(!restored.burn_in_modal_open, "transient modal flag must be skipped on serde");
+        assert_eq!(restored.sprite_sheet.layout, SpriteSheetLayout::FixedColumns(6));
+        assert_eq!(restored.sprite_sheet.json_format, SpriteSheetJsonFormat::Unity);
+        assert_eq!(restored.sprite_sheet.pivot, SpriteSheetPivotPreset::BottomCenter);
+
+        // 1. MovProRes4444 + Burn-In payload
+        let prores_params = build_playblast_params(&restored, 0, 23, "shot_alpha.mov".into());
+        assert_eq!(prores_params["format"], "mov_prores4444");
+        assert_eq!(prores_params["transparentBackground"], true);
+        assert!(prores_params.get("encoder").is_none());
+        assert_eq!(prores_params["burnIn"]["enabled"], true);
+        assert_eq!(prores_params["burnIn"]["customNote"], "Client Pass 03");
+        assert!(prores_params.get("spriteSheet").is_none());
+
+        // 2. WebmVp9Alpha payload keeps videoPreset and transparentBackground
+        let mut webm_dlg = restored.clone();
+        webm_dlg.format = PlayblastFormatChoice::WebmVp9Alpha;
+        webm_dlg.video_preset = PlayblastVideoPresetChoice::High;
+        let webm_params = build_playblast_params(&webm_dlg, 0, 11, "shot_alpha.webm".into());
+        assert_eq!(webm_params["format"], "webm_vp9");
+        assert_eq!(webm_params["transparentBackground"], true);
+        assert_eq!(webm_params["videoPreset"], "high");
+        assert!(webm_params.get("encoder").is_none());
+        assert_eq!(webm_params["burnIn"]["enabled"], true);
+
+        // 3. SpriteSheet payload omits burnIn and audio, includes spriteSheet config
+        let mut ss_dlg = restored;
+        ss_dlg.format = PlayblastFormatChoice::SpriteSheet;
+        let ss_params = build_playblast_params(&ss_dlg, 0, 23, "hero_sheet.png".into());
+        assert_eq!(ss_params["format"], "spritesheet");
+        assert_eq!(ss_params["includeAudio"], false);
+        assert_eq!(ss_params["transparentBackground"], true);
+        assert!(ss_params.get("burnIn").is_none());
+        assert_eq!(ss_params["spriteSheet"]["jsonFormat"], "unity");
+        assert_eq!(ss_params["spriteSheet"]["paddingPx"], 4);
     }
 }

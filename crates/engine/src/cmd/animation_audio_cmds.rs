@@ -866,6 +866,7 @@ fn apply_track_updates(track: &mut AudioTrack, u: &AudioPropUpdates) {
 fn apply_clip_updates(clip: &mut AudioClip, assets: &std::collections::BTreeMap<AudioAssetId, Arc<AudioAsset>>, fps: f32, u: &AudioPropUpdates) {
     let old_start = clip.timeline_start_sec;
     let old_src_off = clip.source_offset_sec;
+    let old_dur = clip.duration_sec;
     if let Some(s) = u.start_sec {
         clip.timeline_start_sec = s;
     } else if let Some(off) = u.offset {
@@ -873,6 +874,15 @@ fn apply_clip_updates(clip: &mut AudioClip, assets: &std::collections::BTreeMap<
     }
     if let Some(so) = u.source_offset_sec {
         clip.source_offset_sec = so;
+    }
+    let is_trim_left = (clip.timeline_start_sec - old_start).abs() > 1e-6
+        && (clip.source_offset_sec - old_src_off).abs() > 1e-6;
+    if u.volume_points.is_none()
+        && !is_trim_left
+        && let Some(d) = u.duration_sec
+        && d < old_dur - 1e-6
+    {
+        clip.clip_volume_points_to_duration(d);
     }
     if let Some(d) = u.duration_sec {
         clip.duration_sec = d;
@@ -895,9 +905,7 @@ fn apply_clip_updates(clip: &mut AudioClip, assets: &std::collections::BTreeMap<
     if let Some(pts) = &u.volume_points {
         clip.volume_points = pts.clone();
         clip.sanitize_volume_points();
-    } else if (clip.timeline_start_sec - old_start).abs() > 1e-6
-        && (clip.source_offset_sec - old_src_off).abs() > 1e-6
-    {
+    } else if is_trim_left {
         clip.shift_volume_points(old_start - clip.timeline_start_sec);
     }
     let asset_dur = assets.get(&clip.asset_id).map_or(0.0, |a| a.duration_seconds());

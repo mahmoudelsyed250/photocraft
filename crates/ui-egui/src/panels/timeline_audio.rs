@@ -916,6 +916,7 @@ pub enum AudioClipDrag {
         track_id: AudioTrackId,
         clip_id: AudioClipId,
         point_idx: usize,
+        lock_time: bool,
         clip_x0: f32,
         clip_dur: f64,
         wave_top: f32,
@@ -1796,6 +1797,16 @@ fn preview_for_clip(clip: &AudioClip, drag: Option<&AudioClipDrag>) -> ClipPrevi
             pv.duration_sec = *new_dur;
             pv.fade_out_sec = pv.fade_out_sec.min(pv.duration_sec);
             pv.fade_in_sec = pv.fade_in_sec.min((pv.duration_sec - pv.fade_out_sec).max(0.0));
+            if !pv.volume_points.is_empty() && *new_dur < clip.duration_sec - 1e-6 {
+                let mut tmp = AudioClip {
+                    duration_sec: clip.duration_sec,
+                    gain: pv.gain,
+                    volume_points: std::mem::take(&mut pv.volume_points),
+                    ..AudioClip::default()
+                };
+                tmp.clip_volume_points_to_duration(*new_dur);
+                pv.volume_points = tmp.volume_points;
+            }
         }
         Some(AudioClipDrag::FadeIn { clip_id, new_fade_in, .. }) if *clip_id == clip.id => {
             pv.fade_in_sec = *new_fade_in;
@@ -2560,6 +2571,7 @@ fn update_hover_cursor(
     drag: Option<&AudioClipDrag>,
 ) {
     let icon = match drag {
+        Some(AudioClipDrag::VolumePoint { lock_time: true, .. }) => Some(egui::CursorIcon::ResizeVertical),
         Some(AudioClipDrag::Move { .. } | AudioClipDrag::VolumePoint { .. }) => Some(egui::CursorIcon::Grabbing),
         Some(AudioClipDrag::Gain { .. } | AudioClipDrag::VolumeSegment { .. }) => Some(egui::CursorIcon::ResizeVertical),
         Some(
@@ -2628,7 +2640,6 @@ fn start_clip_drag(
     match zone {
         ClipZone::VolumePoint(_) if alt => return,
         ClipZone::VolumeSegment(_) | ClipZone::GainLine if ctrl => return,
-        ClipZone::GainLine if !clip.volume_points.is_empty() => return,
         _ => {}
     }
     *audio_ui.clip_drag = Some(match zone {
@@ -2640,6 +2651,7 @@ fn start_clip_drag(
                 track_id: track.id,
                 clip_id: clip.id,
                 point_idx: idx,
+                lock_time: false,
                 clip_x0: clip_rect.left(),
                 clip_dur: clip.duration_sec,
                 wave_top,
@@ -2662,6 +2674,33 @@ fn start_clip_drag(
                 wave_bot,
                 orig_points: clip.volume_points.clone(),
                 points: clip.volume_points.clone(),
+            }
+        }
+        ClipZone::GainLine if !clip.volume_points.is_empty() => {
+            let local_sec = f64::from(pos.x - clip_rect.left()) / px_per_sec.max(1e-6);
+            let last_idx = clip.volume_points.len() - 1;
+            let point_idx = if clip.volume_points.first().is_some_and(|p| local_sec <= p.time_sec) {
+                0
+            } else if clip.volume_points.last().is_some_and(|p| local_sec >= p.time_sec) {
+                last_idx
+            } else {
+                return;
+            };
+            *audio_ui.selected_vol_point = Some((track.id, clip.id, point_idx));
+            let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
+            AudioClipDrag::VolumePoint {
+                source: audio_ui.source,
+                track_id: track.id,
+                clip_id: clip.id,
+                point_idx,
+                lock_time: true,
+                clip_x0: clip_rect.left(),
+                clip_dur: clip.duration_sec,
+                wave_top,
+                wave_bot,
+                orig_points: clip.volume_points.clone(),
+                points: clip.volume_points.clone(),
+                snap_x: None,
             }
         }
         ClipZone::GainLine => {
@@ -2869,6 +2908,7 @@ fn update_active_clip_drag(
         }
         AudioClipDrag::VolumePoint {
             point_idx,
+            lock_time,
             clip_x0,
             clip_dur,
             wave_top,
@@ -2886,6 +2926,7 @@ fn update_active_clip_drag(
                 pos,
                 shift_bypass_snap,
                 *point_idx,
+                *lock_time,
                 *clip_x0,
                 *clip_dur,
                 *wave_top,
@@ -2928,6 +2969,7 @@ fn update_volume_point_drag(
     pos: egui::Pos2,
     shift_bypass_snap: bool,
     point_idx: usize,
+    lock_time: bool,
     clip_x0: f32,
     clip_dur: f64,
     wave_top: f32,
@@ -2936,8 +2978,14 @@ fn update_volume_point_drag(
     snap_x: &mut Option<f32>,
 ) {
     let new_gain = wave_y_to_gain(pos.y, wave_top, wave_bot, !shift_bypass_snap);
-    let mut raw_x = pos.x;
     *snap_x = None;
+    if lock_time {
+        if let Some(pt) = points.get_mut(point_idx) {
+            pt.gain = new_gain;
+        }
+        return;
+    }
+    let mut raw_x = pos.x;
     if !shift_bypass_snap {
         let cands = collect_point_snap_candidates(audio, content_x0, cur, p);
         if let Some((dx, sx)) = snap_edge(raw_x, &cands) {
@@ -4485,5 +4533,93 @@ mod tests {
                 "live mix mismatch at t={t_sec}s: got ({l}, {r}), expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn dragging_leading_and_trailing_flat_envelope_lines_adjusts_endpoint_gain_only() {
+        let sr = 8_000u32;
+        let tl = AudioTimeline::from_f32_samples("env.wav", &vec![0.5f32; (sr as usize) * 4], sr, 1).expect("tl");
+        let wave_top = 10.0_f32;
+        let wave_bot = 50.0_f32;
+        let target_y = gain_to_wave_y(0.4, wave_top, wave_bot);
+
+        // Leading flat extension drag (point_idx = 0, lock_time = true): shifts gain without changing time_sec or snap_x.
+        let mut pts = vec![
+            VolumePoint { time_sec: 1.0, gain: 1.0 },
+            VolumePoint { time_sec: 2.5, gain: 0.75 },
+        ];
+        let mut snap_x = Some(123.0);
+        update_volume_point_drag(
+            &tl,
+            0.0,
+            10.0,
+            0,
+            100.0,
+            pos2(25.0, target_y),
+            false,
+            0,
+            true,
+            0.0,
+            4.0,
+            wave_top,
+            wave_bot,
+            &mut pts,
+            &mut snap_x,
+        );
+        assert_eq!(snap_x, None);
+        assert!((pts[0].time_sec - 1.0).abs() < 1e-9, "locked leading point time_sec must remain 1.0");
+        assert!((pts[0].gain - 0.4).abs() < 1e-3, "leading endpoint gain must track vertical drag");
+        assert!((pts[1].time_sec - 2.5).abs() < 1e-9);
+        assert!((pts[1].gain - 0.75).abs() < 1e-6);
+
+        // Trailing flat extension drag (point_idx = last, lock_time = true): adjusts last endpoint gain only.
+        let target_y_hi = gain_to_wave_y(1.5, wave_top, wave_bot);
+        snap_x = Some(350.0);
+        update_volume_point_drag(
+            &tl,
+            0.0,
+            10.0,
+            0,
+            100.0,
+            pos2(380.0, target_y_hi),
+            false,
+            1,
+            true,
+            0.0,
+            4.0,
+            wave_top,
+            wave_bot,
+            &mut pts,
+            &mut snap_x,
+        );
+        assert_eq!(snap_x, None);
+        assert!((pts[1].time_sec - 2.5).abs() < 1e-9, "locked trailing point time_sec must remain 2.5");
+        assert!((pts[1].gain - 1.5).abs() < 1e-2, "trailing endpoint gain must track vertical drag");
+
+        // Live right-trim preview clips volume points across the right boundary with interpolated gain.
+        let clip = AudioClip {
+            id: AudioClipId(42),
+            duration_sec: 4.0,
+            gain: 1.0,
+            volume_points: vec![
+                VolumePoint { time_sec: 1.0, gain: 1.0 },
+                VolumePoint { time_sec: 3.0, gain: 0.2 },
+            ],
+            ..AudioClip::default()
+        };
+        let drag = AudioClipDrag::TrimRight {
+            source: AudioPanelSource::Timeline,
+            track_id: AudioTrackId(1),
+            clip_id: AudioClipId(42),
+            start_x: 400.0,
+            orig_start: 0.0,
+            orig_dur: 4.0,
+            new_dur: 2.0,
+            snap_x: None,
+        };
+        let pv = preview_for_clip(&clip, Some(&drag));
+        let last = pv.volume_points.last().expect("clipped point");
+        assert!((last.time_sec - 2.0).abs() < 1e-9);
+        assert!((last.gain - 0.6).abs() < 1e-5);
     }
 }

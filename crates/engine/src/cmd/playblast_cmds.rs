@@ -9,7 +9,9 @@
 //!   clean `PNG Sequence + WAV` fallback when `ffmpeg` is absent, and partial-file cleanup on Cancel.
 
 mod audio_mix;
+mod burn_in;
 mod ffmpeg;
+mod sprite_sheet;
 
 use std::path::Path;
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -26,9 +28,17 @@ use crate::jobs::JobCtx;
 use crate::{EngineError, Result, Session};
 
 pub use audio_mix::{cumulative_sample_at_frame, rational_fps, soft_limit_sample, stereo_pan_gains};
+pub use burn_in::{
+    BurnInConfig, BurnInFrameMeta, BurnInPlacement, BurnInPreset, BurnInSize, BurnInSlot, burn_in_bar_heights,
+    burn_in_output_dimensions, format_slot_text, stamp_rgba8, today_date_string,
+};
 pub use ffmpeg::{
-    ResolvedVideoEncoder, VideoEncoderChoice, build_ffmpeg_fallback_command, ffmpeg_video_encoder_args,
-    hw_encoder_dimensions_supported, resolve_ffmpeg_path,
+    AlphaVideoCodec, ResolvedVideoEncoder, VideoEncoderChoice, VideoStreamFormat, build_ffmpeg_fallback_command,
+    ffmpeg_alpha_video_encoder_args, ffmpeg_video_encoder_args, hw_encoder_dimensions_supported, resolve_ffmpeg_path,
+};
+pub use sprite_sheet::{
+    SpriteSheetConfig, SpriteSheetJsonFormat, SpriteSheetLayout, SpriteSheetPivotPreset, SpriteSheetPreview,
+    estimate_sprite_sheet_preview,
 };
 
 const MAX_PLAYBLAST_FRAMES: usize = 10_000;
@@ -65,10 +75,13 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
 pub enum PlayblastFormat {
     Mp4,
     Mov,
+    MovProRes4444,
+    WebmVp9Alpha,
     Gif,
     Png,
     Jpg,
     Webp,
+    SpriteSheet,
 }
 
 impl PlayblastFormat {
@@ -76,10 +89,13 @@ impl PlayblastFormat {
         match raw.to_ascii_lowercase().as_str() {
             "mp4" => Some(Self::Mp4),
             "mov" => Some(Self::Mov),
+            "mov_prores4444" | "prores4444" => Some(Self::MovProRes4444),
+            "webm_vp9" | "webm" => Some(Self::WebmVp9Alpha),
             "gif" => Some(Self::Gif),
             "png" => Some(Self::Png),
             "jpg" | "jpeg" => Some(Self::Jpg),
             "webp" => Some(Self::Webp),
+            "spritesheet" | "sprite_sheet" => Some(Self::SpriteSheet),
             _ => None,
         }
     }
@@ -87,16 +103,33 @@ impl PlayblastFormat {
     pub fn ext(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",
-            Self::Mov => "mov",
+            Self::Mov | Self::MovProRes4444 => "mov",
+            Self::WebmVp9Alpha => "webm",
             Self::Gif => "gif",
-            Self::Png => "png",
+            Self::Png | Self::SpriteSheet => "png",
             Self::Jpg => "jpg",
             Self::Webp => "webp",
         }
     }
 
-    pub fn is_video(self) -> bool {
+    pub fn is_h264_video(self) -> bool {
         matches!(self, Self::Mp4 | Self::Mov)
+    }
+
+    pub fn is_alpha_video(self) -> bool {
+        matches!(self, Self::MovProRes4444 | Self::WebmVp9Alpha)
+    }
+
+    pub fn alpha_codec(self) -> Option<AlphaVideoCodec> {
+        match self {
+            Self::MovProRes4444 => Some(AlphaVideoCodec::ProRes4444),
+            Self::WebmVp9Alpha => Some(AlphaVideoCodec::Vp9Alpha),
+            _ => None,
+        }
+    }
+
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Mov | Self::MovProRes4444 | Self::WebmVp9Alpha)
     }
 }
 
@@ -658,21 +691,21 @@ fn fit_buffer_to_dimensions(buf: photocraft_compose::Buffer, out_w: u32, out_h: 
 }
 
 #[derive(Clone, Copy)]
-struct FrameRenderOpts {
-    out_w: u32,
-    out_h: u32,
-    use_camera: bool,
-    resample: CameraResampleQuality,
-    fmt: PlayblastFormat,
-    quality: PlayblastQuality,
-    video_preset: PlayblastVideoPreset,
+pub(super) struct FrameRenderOpts {
+    pub(super) out_w: u32,
+    pub(super) out_h: u32,
+    pub(super) use_camera: bool,
+    pub(super) resample: CameraResampleQuality,
+    pub(super) fmt: PlayblastFormat,
+    pub(super) quality: PlayblastQuality,
+    pub(super) video_preset: PlayblastVideoPreset,
 }
 
 impl FrameRenderOpts {
-    fn from_cfg(cfg: &PlayblastJobConfig) -> Self {
+    pub(super) fn from_cfg(cfg: &PlayblastJobConfig) -> Self {
         Self {
-            out_w: cfg.out_w,
-            out_h: cfg.out_h,
+            out_w: cfg.content_w,
+            out_h: cfg.content_h,
             use_camera: cfg.use_camera,
             resample: cfg.quality.resample_quality(cfg.video_preset),
             fmt: cfg.fmt,
@@ -1751,7 +1784,6 @@ fn rgba8_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     rgba8_to_nv12_impl(rgba, width, height, true)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn encode_rgba8_frame_bytes(rgba: Vec<u8>, w: u32, h: u32, fmt: PlayblastFormat) -> Result<Vec<u8>> {
     use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image, PngCompression};
     match fmt {
@@ -1772,9 +1804,37 @@ fn encode_rgba8_frame_bytes(rgba: Vec<u8>, w: u32, h: u32, fmt: PlayblastFormat)
             let img = Image::from_u8(w, h, ChannelLayout::Rgb, rgb).map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_codecs::encode(&img, Format::Jpeg, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
         }
-        PlayblastFormat::Gif | PlayblastFormat::Mp4 | PlayblastFormat::Mov => {
-            Err(EngineError::Other("internal frame dispatch error".into()))
-        }
+        PlayblastFormat::Gif
+        | PlayblastFormat::Mp4
+        | PlayblastFormat::Mov
+        | PlayblastFormat::MovProRes4444
+        | PlayblastFormat::WebmVp9Alpha
+        | PlayblastFormat::SpriteSheet => Err(EngineError::Other("internal frame dispatch error".into())),
+    }
+}
+
+pub(super) fn render_clean_rgba8_frame(
+    base: &Document,
+    frame: usize,
+    opts: FrameRenderOpts,
+    transparent_bg: bool,
+) -> Vec<u8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_fast_rgba8_eligible(base, opts)
+        && let Some(rgba) = try_composite_fast_rgba8(base, frame, opts, !transparent_bg, None)
+    {
+        return rgba;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let resolved = prepare_playblast_doc_with_prefetch(base, frame, opts, None);
+    #[cfg(target_arch = "wasm32")]
+    let resolved = prepare_playblast_doc(base, frame, opts);
+    let buf = compose_playblast_frame(base, resolved.doc(), frame, opts);
+    drop(resolved);
+    if transparent_bg {
+        buf.to_rgba8().pixels
+    } else {
+        buffer_to_rgba8_over_white(&buf)
     }
 }
 
@@ -1875,9 +1935,12 @@ fn encode_frame_bytes_impl(
             let img = Image::from_u8(w, h, ChannelLayout::Rgb, rgb).map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_codecs::encode(&img, Format::Jpeg, &EncodeOptions::default()).map_err(|e| EngineError::Other(e.to_string()))
         }
-        PlayblastFormat::Gif | PlayblastFormat::Mp4 | PlayblastFormat::Mov => {
-            Err(EngineError::Other("internal frame dispatch error".into()))
-        }
+        PlayblastFormat::Gif
+        | PlayblastFormat::Mp4
+        | PlayblastFormat::Mov
+        | PlayblastFormat::MovProRes4444
+        | PlayblastFormat::WebmVp9Alpha
+        | PlayblastFormat::SpriteSheet => Err(EngineError::Other("internal frame dispatch error".into())),
     }
 }
 
@@ -1940,7 +2003,7 @@ struct BatchFramePlan<T> {
     unique_misses: Vec<(usize, u64)>,
 }
 
-fn playblast_frame_stamp(doc: &Document, frame: usize) -> u64 {
+pub(super) fn playblast_frame_stamp(doc: &Document, frame: usize) -> u64 {
     let base = doc.content_stamp(frame);
     let Some(cam) = doc.active_camera_at(frame).filter(|c| c.enabled) else {
         return base;
@@ -2093,24 +2156,135 @@ fn encode_gif_batch(
         .collect()
 }
 
-struct PlayblastJobConfig {
-    base: Document,
-    path: String,
-    fmt: PlayblastFormat,
-    quality: PlayblastQuality,
-    video_preset: PlayblastVideoPreset,
-    encoder: VideoEncoderChoice,
-    from: usize,
-    to: usize,
+pub(super) struct PlayblastJobConfig {
+    pub(super) base: Document,
+    pub(super) path: String,
+    pub(super) fmt: PlayblastFormat,
+    pub(super) quality: PlayblastQuality,
+    pub(super) video_preset: PlayblastVideoPreset,
+    pub(super) encoder: VideoEncoderChoice,
+    pub(super) from: usize,
+    pub(super) to: usize,
+    pub(super) content_w: u32,
+    pub(super) content_h: u32,
+    pub(super) out_w: u32,
+    pub(super) out_h: u32,
+    pub(super) fps: f32,
+    pub(super) use_camera: bool,
+    pub(super) transparent_bg: bool,
+    pub(super) include_audio: bool,
+    pub(super) configured_ffmpeg: String,
+    pub(super) chunk_size: Option<usize>,
+    pub(super) fresh: bool,
+    pub(super) burn_in: BurnInConfig,
+    pub(super) burn_in_date: String,
+    pub(super) sprite_sheet: SpriteSheetConfig,
+}
+
+impl PlayblastJobConfig {
+    fn manifest_burn_in_hash(&self) -> u64 {
+        if self.burn_in.enabled { self.burn_in.config_hash() } else { 0 }
+    }
+}
+
+fn burn_in_camera_label(base: &Document, frame: usize, use_camera: bool) -> String {
+    if !use_camera {
+        return "Canvas".to_string();
+    }
+    base.active_camera_at(frame)
+        .filter(|c| c.enabled)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "No Camera".to_string())
+}
+
+struct BurnInStampCtx<'a> {
+    base: &'a Document,
+    total_frames: usize,
+    fps: f32,
+    content_w: u32,
+    content_h: u32,
+    use_camera: bool,
+    burn_in: &'a BurnInConfig,
+    date_str: &'a str,
+    needs_even: bool,
+}
+
+fn stamp_clean_rgba8_for_frame(ctx: &BurnInStampCtx<'_>, clean_rgba: &[u8], frame: usize) -> (Vec<u8>, u32, u32) {
+    let cam_name = burn_in_camera_label(ctx.base, frame, ctx.use_camera);
+    let meta = BurnInFrameMeta {
+        scene_name: &ctx.base.name,
+        camera_name: &cam_name,
+        frame_1based: frame.saturating_add(1),
+        total_frames: ctx.total_frames,
+        fps: ctx.fps,
+        content_w: ctx.content_w,
+        content_h: ctx.content_h,
+        date_str: ctx.date_str,
+    };
+    burn_in::stamp_rgba8(clean_rgba, ctx.content_w, ctx.content_h, ctx.burn_in, &meta, ctx.needs_even)
+}
+
+fn encode_gif_from_rgba8(
+    rgba: &[u8],
     out_w: u32,
     out_h: u32,
-    fps: f32,
-    use_camera: bool,
-    transparent_bg: bool,
-    include_audio: bool,
-    configured_ffmpeg: String,
-    chunk_size: Option<usize>,
-    fresh: bool,
+    delay: u16,
+) -> Result<crate::video_cmds::EncodedGifFrame> {
+    let mut px = Vec::with_capacity((out_w as usize).saturating_mul(out_h as usize));
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        px.push([
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ]);
+    }
+    let gf = crate::video_cmds::gif_frame(px, out_w as usize, delay)?;
+    crate::video_cmds::encode_gif_frame_lzw(gf, out_w as usize, out_h as usize)
+}
+
+fn export_playblast_gif_burn_in(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
+    let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
+    let total = cfg.to - cfg.from + 1;
+    let total_meta_frames = cfg.base.timeline.as_ref().map_or(cfg.to + 1, |t| t.duration.max(cfg.to + 1));
+    let opts = FrameRenderOpts::from_cfg(cfg);
+    let mut unique_rendered = 0usize;
+    let res = crate::video_cmds::stream_gif_to_file(&cfg.path, cfg.out_w, cfg.out_h, true, |enc| {
+        let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
+        for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+            ctx.check()?;
+            let stamp = playblast_frame_stamp(&cfg.base, f);
+            let clean = if let Some(hit) = cache.get(stamp) {
+                hit
+            } else {
+                let rgba = Arc::new(render_clean_rgba8_frame(&cfg.base, f, opts, cfg.transparent_bg));
+                unique_rendered += 1;
+                cache.insert(stamp, Arc::clone(&rgba), rgba.len());
+                rgba
+            };
+            let stamp_ctx = BurnInStampCtx {
+                base: &cfg.base,
+                total_frames: total_meta_frames,
+                fps: cfg.fps,
+                content_w: cfg.content_w,
+                content_h: cfg.content_h,
+                use_camera: cfg.use_camera,
+                burn_in: &cfg.burn_in,
+                date_str: &cfg.burn_in_date,
+                needs_even: false,
+            };
+            let (stamped, sw, sh) = stamp_clean_rgba8_for_frame(&stamp_ctx, &clean, f);
+            let encoded = encode_gif_from_rgba8(&stamped, sw, sh, delay)?;
+            enc.write_encoded_frame(&encoded, delay)?;
+            let written = idx + 1;
+            ctx.progress(written as f32 / total.max(1) as f32, &format!("Encoding GIF frame {written} / {total}..."));
+        }
+        Ok(())
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&cfg.path);
+    }
+    res.map(|()| unique_rendered)
 }
 
 fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
@@ -2123,6 +2297,9 @@ fn export_playblast_gif(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize>
 
 fn export_playblast_gif_inner(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
     crate::video_cmds::check_gif_frame_limits(u64::from(cfg.out_w), u64::from(cfg.out_h)).map_err(EngineError::Other)?;
+    if cfg.burn_in.enabled {
+        return export_playblast_gif_burn_in(cfg, ctx);
+    }
     let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
     let total = cfg.to - cfg.from + 1;
     let opts = FrameRenderOpts::from_cfg(cfg);
@@ -2180,21 +2357,121 @@ struct RenderProducer {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProducerOutputMode {
+    H264Nv12,
+    AlphaRgba,
+    ImageSeq(PlayblastFormat),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
 struct ProducerSpec {
     opts: FrameRenderOpts,
-    as_video_nv12: bool,
-    seq_fmt: PlayblastFormat,
+    mode: ProducerOutputMode,
     transparent_bg: bool,
     has_linked: bool,
     fast_rgba8: bool,
+    fps: f32,
+    total_meta_frames: usize,
+    burn_in: BurnInConfig,
+    burn_in_date: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProducerSpec {
+    fn caches_clean_rgba8(&self) -> bool {
+        self.burn_in.enabled || self.mode == ProducerOutputMode::AlphaRgba
+    }
+
+    fn clean_rgba8_opaque_bg(&self) -> bool {
+        match self.mode {
+            ProducerOutputMode::H264Nv12 => true,
+            ProducerOutputMode::AlphaRgba => !self.transparent_bg,
+            ProducerOutputMode::ImageSeq(fmt) => fmt == PlayblastFormat::Jpg || !self.transparent_bg,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_one_clean_rgba8_frame(
+    base: &Document,
+    frame: usize,
+    spec: &ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+    parallel_px: bool,
+) -> Arc<Vec<u8>> {
+    let opaque_bg = spec.clean_rgba8_opaque_bg();
+    if spec.fast_rgba8
+        && let Some(rgba) = try_composite_fast_rgba8(base, frame, spec.opts, opaque_bg, prefetcher)
+    {
+        return Arc::new(rgba);
+    }
+    let resolved = prepare_playblast_doc_with_prefetch(base, frame, spec.opts, prefetcher);
+    let buf = compose_playblast_frame(base, resolved.doc(), frame, spec.opts);
+    drop(resolved);
+    let rgba = if !parallel_px {
+        if opaque_bg { buffer_to_rgba8_over_white_serial(&buf) } else { buffer_to_rgba8_serial(&buf) }
+    } else if opaque_bg {
+        buffer_to_rgba8_over_white(&buf)
+    } else {
+        buf.to_rgba8().pixels
+    };
+    Arc::new(rgba)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn produce_clean_rgba8_batch(
+    base: &Document,
+    misses: &[(usize, u64)],
+    spec: &ProducerSpec,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+    ctx: &JobCtx,
+) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
+    if spec.fast_rgba8 {
+        if misses.len() > 1 {
+            use rayon::prelude::*;
+            return misses
+                .par_iter()
+                .map(|&(f, stamp)| {
+                    ctx.check()?;
+                    Ok((stamp, render_one_clean_rgba8_frame(base, f, spec, prefetcher, false)))
+                })
+                .collect();
+        }
+        let mut out = Vec::with_capacity(misses.len());
+        for &(f, stamp) in misses {
+            ctx.check()?;
+            out.push((stamp, render_one_clean_rgba8_frame(base, f, spec, prefetcher, true)));
+        }
+        return Ok(out);
+    }
+    let opaque_bg = spec.clean_rgba8_opaque_bg();
+    let buffers = compose_batch_buffers(base, misses, spec.opts, spec.has_linked, prefetcher, ctx)?;
+    if buffers.len() > 1 {
+        use rayon::prelude::*;
+        return Ok(buffers
+            .into_par_iter()
+            .map(|(stamp, buf)| {
+                let rgba = if opaque_bg { buffer_to_rgba8_over_white_serial(&buf) } else { buffer_to_rgba8_serial(&buf) };
+                (stamp, Arc::new(rgba))
+            })
+            .collect());
+    }
+    Ok(buffers
+        .into_iter()
+        .map(|(stamp, buf)| {
+            let rgba = if opaque_bg { buffer_to_rgba8_over_white(&buf) } else { buf.to_rgba8().pixels };
+            (stamp, Arc::new(rgba))
+        })
+        .collect())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn render_one_video_frame_nv12(
     base: &Document,
     frame: usize,
-    spec: ProducerSpec,
+    spec: &ProducerSpec,
     prefetcher: Option<&LinkedFilePrefetcher>,
     parallel_nv12: bool,
 ) -> Arc<Vec<u8>> {
@@ -2218,7 +2495,7 @@ fn render_one_video_frame_nv12(
 fn produce_video_frame_batch(
     base: &Document,
     misses: &[(usize, u64)],
-    spec: ProducerSpec,
+    spec: &ProducerSpec,
     prefetcher: Option<&LinkedFilePrefetcher>,
     ctx: &JobCtx,
 ) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
@@ -2257,21 +2534,22 @@ fn produce_video_frame_batch(
 fn render_one_image_frame(
     base: &Document,
     frame: usize,
-    spec: ProducerSpec,
+    spec: &ProducerSpec,
+    seq_fmt: PlayblastFormat,
     prefetcher: Option<&LinkedFilePrefetcher>,
     parallel_px: bool,
 ) -> Result<Arc<Vec<u8>>> {
-    let opaque_bg = spec.seq_fmt == PlayblastFormat::Jpg || !spec.transparent_bg;
+    let opaque_bg = seq_fmt == PlayblastFormat::Jpg || !spec.transparent_bg;
     if spec.fast_rgba8
         && let Some(rgba) = try_composite_fast_rgba8(base, frame, spec.opts, opaque_bg, prefetcher)
     {
-        let bytes = encode_rgba8_frame_bytes(rgba, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt)?;
+        let bytes = encode_rgba8_frame_bytes(rgba, spec.opts.out_w, spec.opts.out_h, seq_fmt)?;
         return Ok(Arc::new(bytes));
     }
     let resolved = prepare_playblast_doc_with_prefetch(base, frame, spec.opts, prefetcher);
     let buf = compose_playblast_frame(base, resolved.doc(), frame, spec.opts);
     drop(resolved);
-    let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt, spec.transparent_bg, parallel_px)?;
+    let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, seq_fmt, spec.transparent_bg, parallel_px)?;
     Ok(Arc::new(bytes))
 }
 
@@ -2279,7 +2557,8 @@ fn render_one_image_frame(
 fn produce_image_batch(
     base: &Document,
     misses: &[(usize, u64)],
-    spec: ProducerSpec,
+    spec: &ProducerSpec,
+    seq_fmt: PlayblastFormat,
     prefetcher: Option<&LinkedFilePrefetcher>,
     ctx: &JobCtx,
 ) -> Result<Vec<(u64, Arc<Vec<u8>>)>> {
@@ -2290,14 +2569,14 @@ fn produce_image_batch(
                 .par_iter()
                 .map(|&(f, stamp)| {
                     ctx.check()?;
-                    Ok((stamp, render_one_image_frame(base, f, spec, prefetcher, false)?))
+                    Ok((stamp, render_one_image_frame(base, f, spec, seq_fmt, prefetcher, false)?))
                 })
                 .collect();
         }
         let mut out = Vec::with_capacity(misses.len());
         for &(f, stamp) in misses {
             ctx.check()?;
-            out.push((stamp, render_one_image_frame(base, f, spec, prefetcher, true)?));
+            out.push((stamp, render_one_image_frame(base, f, spec, seq_fmt, prefetcher, true)?));
         }
         return Ok(out);
     }
@@ -2307,7 +2586,7 @@ fn produce_image_batch(
         return buffers
             .into_par_iter()
             .map(|(stamp, buf)| {
-                let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt, spec.transparent_bg, false)?;
+                let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, seq_fmt, spec.transparent_bg, false)?;
                 Ok((stamp, Arc::new(bytes)))
             })
             .collect();
@@ -2315,7 +2594,7 @@ fn produce_image_batch(
     buffers
         .into_iter()
         .map(|(stamp, buf)| {
-            let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, spec.seq_fmt, spec.transparent_bg, true)?;
+            let bytes = encode_frame_bytes_impl(&buf, spec.opts.out_w, spec.opts.out_h, seq_fmt, spec.transparent_bg, true)?;
             Ok((stamp, Arc::new(bytes)))
         })
         .collect()
@@ -2325,7 +2604,7 @@ fn produce_image_batch(
 fn produce_and_cache_batch(
     base: &Document,
     unique_misses: &[(usize, u64)],
-    spec: ProducerSpec,
+    spec: &ProducerSpec,
     prefetcher: Option<&LinkedFilePrefetcher>,
     cache: &mut FrameDedupeCache<Arc<Vec<u8>>>,
     unique_ref: &std::sync::atomic::AtomicUsize,
@@ -2336,10 +2615,16 @@ fn produce_and_cache_batch(
     if unique_misses.is_empty() {
         return Ok(Vec::new());
     }
-    let items = if spec.as_video_nv12 {
-        produce_video_frame_batch(base, unique_misses, spec, prefetcher, rctx)?
+    let items = if spec.caches_clean_rgba8() {
+        produce_clean_rgba8_batch(base, unique_misses, spec, prefetcher, rctx)?
     } else {
-        produce_image_batch(base, unique_misses, spec, prefetcher, rctx)?
+        match spec.mode {
+            ProducerOutputMode::H264Nv12 => produce_video_frame_batch(base, unique_misses, spec, prefetcher, rctx)?,
+            ProducerOutputMode::ImageSeq(seq_fmt) => {
+                produce_image_batch(base, unique_misses, spec, seq_fmt, prefetcher, rctx)?
+            }
+            ProducerOutputMode::AlphaRgba => produce_clean_rgba8_batch(base, unique_misses, spec, prefetcher, rctx)?,
+        }
     };
     unique_ref.fetch_add(items.len(), Ordering::Relaxed);
     for (stamp, bytes) in &items {
@@ -2352,19 +2637,58 @@ fn produce_and_cache_batch(
 type FrameBytes = Arc<Vec<u8>>;
 
 #[cfg(not(target_arch = "wasm32"))]
+fn finalize_emitted_payload(
+    base: &Document,
+    frame: usize,
+    payload: FrameBytes,
+    spec: &ProducerSpec,
+) -> Result<FrameBytes> {
+    if !spec.burn_in.enabled {
+        return Ok(payload);
+    }
+    let needs_even = matches!(spec.mode, ProducerOutputMode::H264Nv12 | ProducerOutputMode::AlphaRgba);
+    let stamp_ctx = BurnInStampCtx {
+        base,
+        total_frames: spec.total_meta_frames,
+        fps: spec.fps,
+        content_w: spec.opts.out_w,
+        content_h: spec.opts.out_h,
+        use_camera: spec.opts.use_camera,
+        burn_in: &spec.burn_in,
+        date_str: &spec.burn_in_date,
+        needs_even,
+    };
+    let (stamped, sw, sh) = stamp_clean_rgba8_for_frame(&stamp_ctx, &payload, frame);
+    match spec.mode {
+        ProducerOutputMode::H264Nv12 => Ok(Arc::new(rgba8_to_nv12(&stamped, sw, sh))),
+        ProducerOutputMode::AlphaRgba => Ok(Arc::new(stamped)),
+        ProducerOutputMode::ImageSeq(seq_fmt) => Ok(Arc::new(encode_rgba8_frame_bytes(stamped, sw, sh, seq_fmt)?)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn emit_batch_frames(
+    base: &Document,
+    spec: &ProducerSpec,
     batch_stamps: Vec<(usize, u64, Option<FrameBytes>)>,
     produced: &[(u64, FrameBytes)],
     cache: &mut FrameDedupeCache<FrameBytes>,
     tx: &std::sync::mpsc::SyncSender<Result<FrameBytes>>,
     rctx: &JobCtx,
 ) -> bool {
-    for (_, stamp, cached) in batch_stamps {
+    for (frame, stamp, cached) in batch_stamps {
         if rctx.cancelled() {
             let _ = tx.send(Err(EngineError::Cancelled));
             return false;
         }
-        let payload = match resolve_batch_payload(stamp, cached, cache, produced) {
+        let raw_payload = match resolve_batch_payload(stamp, cached, cache, produced) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                return false;
+            }
+        };
+        let payload = match finalize_emitted_payload(base, frame, raw_payload, spec) {
             Ok(p) => p,
             Err(err) => {
                 let _ = tx.send(Err(err));
@@ -2383,7 +2707,7 @@ fn run_render_producer_loop(
     base: &Document,
     from: usize,
     to: usize,
-    spec: ProducerSpec,
+    spec: &ProducerSpec,
     tx: &std::sync::mpsc::SyncSender<Result<Arc<Vec<u8>>>>,
     unique_ref: &std::sync::atomic::AtomicUsize,
     rctx: &JobCtx,
@@ -2407,7 +2731,7 @@ fn run_render_producer_loop(
                 return;
             }
         };
-        if !emit_batch_frames(batch_stamps, &produced, &mut cache, tx, rctx) {
+        if !emit_batch_frames(base, spec, batch_stamps, &produced, &mut cache, tx, rctx) {
             return;
         }
         batch_start = batch_end.saturating_add(1);
@@ -2418,8 +2742,7 @@ fn run_render_producer_loop(
 fn spawn_render_producer_range(
     cfg: &PlayblastJobConfig,
     range: (usize, usize),
-    as_video_nv12: bool,
-    seq_fmt: PlayblastFormat,
+    mode: ProducerOutputMode,
     ctx: &JobCtx,
 ) -> Result<RenderProducer> {
     use std::sync::atomic::AtomicUsize;
@@ -2429,13 +2752,17 @@ fn spawn_render_producer_range(
     let base = cfg.base.clone();
     let (from, to) = range;
     let opts = FrameRenderOpts::from_cfg(cfg);
+    let total_meta_frames = base.timeline.as_ref().map_or(cfg.to + 1, |t| t.duration.max(cfg.to + 1));
     let spec = ProducerSpec {
         opts,
-        as_video_nv12,
-        seq_fmt,
+        mode,
         transparent_bg: cfg.transparent_bg,
         has_linked: crate::video_cmds::doc_has_linked_video(&base),
         fast_rgba8: is_fast_rgba8_eligible(&base, opts),
+        fps: cfg.fps,
+        total_meta_frames,
+        burn_in: cfg.burn_in.clone(),
+        burn_in_date: cfg.burn_in_date.clone(),
     };
     let rctx = ctx.clone();
 
@@ -2443,9 +2770,9 @@ fn spawn_render_producer_range(
         .name("pc-playblast-render".into())
         .spawn(move || {
             if let Some(pool) = playblast_pool() {
-                pool.install(|| run_render_producer_loop(&base, from, to, spec, &tx, &unique_ref, &rctx));
+                pool.install(|| run_render_producer_loop(&base, from, to, &spec, &tx, &unique_ref, &rctx));
             } else {
-                run_render_producer_loop(&base, from, to, spec, &tx, &unique_ref, &rctx);
+                run_render_producer_loop(&base, from, to, &spec, &tx, &unique_ref, &rctx);
             }
         })
         .map_err(|e| EngineError::Other(format!("failed to start playblast render thread: {e}")))?;
@@ -2479,6 +2806,8 @@ struct SequenceManifest {
     use_camera: Option<bool>,
     #[serde(default)]
     include_audio: Option<bool>,
+    #[serde(default)]
+    burn_in_hash: u64,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -2492,6 +2821,7 @@ impl SequenceManifest {
             && self.from == other.from
             && self.to == other.to
             && self.transparent_bg == other.transparent_bg
+            && self.burn_in_hash == other.burn_in_hash
     }
 }
 
@@ -2535,6 +2865,17 @@ fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(EngineError::Other(format!("commit `{}`: {e}", final_path.display())));
     }
     Ok(())
+}
+
+pub(super) fn write_file_atomic_portable(final_path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        write_file_atomic(final_path, bytes)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::file_cmds::write_file(&final_path.to_string_lossy(), bytes)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2611,6 +2952,7 @@ fn export_playblast_sequence_streaming(
         scale,
         use_camera: Some(cfg.use_camera),
         include_audio: Some(cfg.include_audio),
+        burn_in_hash: cfg.manifest_burn_in_hash(),
     };
     let (resumed, resumed_frames) = plan_sequence_resume(dir, &manifest, cfg.fresh)?;
     let spans = coalesce_missing_spans(cfg.from, &resumed);
@@ -2629,7 +2971,7 @@ fn export_playblast_sequence_streaming(
             return Err(EngineError::Cancelled);
         }
         let RenderProducer { rx, unique_count, handle: render_handle } =
-            spawn_render_producer_range(cfg, (span_from, span_to), false, seq_fmt, ctx)?;
+            spawn_render_producer_range(cfg, (span_from, span_to), ProducerOutputMode::ImageSeq(seq_fmt), ctx)?;
         for f in span_from..=span_to {
             if ctx.cancelled() {
                 drop(rx);
@@ -2688,15 +3030,40 @@ fn export_playblast_sequence_inline(cfg: &PlayblastJobConfig, dir: &Path, seq_fm
     let mut unique_rendered = 0usize;
     let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
     let total = cfg.to - cfg.from + 1;
+    let total_meta_frames = cfg.base.timeline.as_ref().map_or(cfg.to + 1, |t| t.duration.max(cfg.to + 1));
+    let keep_alpha = seq_fmt != PlayblastFormat::Jpg && cfg.transparent_bg;
     for (idx, f) in (cfg.from..=cfg.to).enumerate() {
         ctx.check()?;
         let stamp = playblast_frame_stamp(&cfg.base, f);
         let file_path = dir.join(format!("{stem}_{f:04}.{ext}"));
-        if let Some(prev_bytes) = cache.get(stamp) {
+        if cfg.burn_in.enabled {
+            let clean = if let Some(hit) = cache.get(stamp) {
+                hit
+            } else {
+                let rgba = Arc::new(render_clean_rgba8_frame(&cfg.base, f, opts, keep_alpha));
+                unique_rendered += 1;
+                cache.insert(stamp, Arc::clone(&rgba), rgba.len());
+                rgba
+            };
+            let stamp_ctx = BurnInStampCtx {
+                base: &cfg.base,
+                total_frames: total_meta_frames,
+                fps: cfg.fps,
+                content_w: cfg.content_w,
+                content_h: cfg.content_h,
+                use_camera: cfg.use_camera,
+                burn_in: &cfg.burn_in,
+                date_str: &cfg.burn_in_date,
+                needs_even: false,
+            };
+            let (stamped, sw, sh) = stamp_clean_rgba8_for_frame(&stamp_ctx, &clean, f);
+            let bytes = encode_rgba8_frame_bytes(stamped, sw, sh, seq_fmt)?;
+            crate::file_cmds::write_file(&file_path.to_string_lossy(), &bytes)?;
+        } else if let Some(prev_bytes) = cache.get(stamp) {
             crate::file_cmds::write_file(&file_path.to_string_lossy(), &prev_bytes)?;
         } else {
             let buf = render_playblast_frame_with_opts(&cfg.base, f, opts);
-            let bytes = encode_frame_bytes(&buf, cfg.out_w, cfg.out_h, seq_fmt, cfg.transparent_bg)?;
+            let bytes = encode_frame_bytes(&buf, cfg.content_w, cfg.content_h, seq_fmt, cfg.transparent_bg)?;
             drop(buf);
             unique_rendered += 1;
             crate::file_cmds::write_file(&file_path.to_string_lossy(), &bytes)?;
@@ -2714,7 +3081,7 @@ fn fallback_dir_for_video_path(raw_path: &str, doc_name: &str) -> PathBuf {
     let is_video_file = p
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov"));
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov" | "webm"));
     if is_video_file {
         let stem = p
             .file_stem()
@@ -2759,6 +3126,8 @@ struct ChunkManifest {
     use_camera: Option<bool>,
     #[serde(default)]
     include_audio: Option<bool>,
+    #[serde(default)]
+    burn_in_hash: u64,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -2774,6 +3143,7 @@ impl ChunkManifest {
             && self.from == other.from
             && self.to == other.to
             && self.chunk_size == other.chunk_size
+            && self.burn_in_hash == other.burn_in_hash
     }
 
     fn settings_match(&self, other: &Self) -> bool {
@@ -3437,12 +3807,25 @@ fn prepare_chunk_dir(chunk_dir: &Path, desired: &ChunkManifest, fresh: bool) -> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn stream_format_codec_name(sf: VideoStreamFormat) -> &'static str {
+    match sf {
+        VideoStreamFormat::H264Nv12(enc) => enc.codec_name(),
+        VideoStreamFormat::AlphaRgba(codec) => codec.codec_name(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_format_can_retry_cpu(sf: VideoStreamFormat) -> bool {
+    matches!(sf, VideoStreamFormat::H264Nv12(enc) if enc != ResolvedVideoEncoder::Cpu)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct VideoRangeTarget<'a> {
     ffmpeg_exe: &'a Path,
     out_path: &'a Path,
     wav_path: Option<&'a Path>,
     fps: (u32, u32),
-    encoder: ResolvedVideoEncoder,
+    stream_format: VideoStreamFormat,
     range: (usize, usize),
     progress: Option<ffmpeg::native::EncodeProgressRange>,
 }
@@ -3453,8 +3836,12 @@ fn encode_video_range(cfg: &PlayblastJobConfig, target: &VideoRangeTarget<'_>, c
 
     let (from, to) = target.range;
     let count = to.saturating_sub(from).saturating_add(1);
+    let mode = match target.stream_format {
+        VideoStreamFormat::H264Nv12(_) => ProducerOutputMode::H264Nv12,
+        VideoStreamFormat::AlphaRgba(_) => ProducerOutputMode::AlphaRgba,
+    };
     let RenderProducer { rx, unique_count, handle: render_handle } =
-        spawn_render_producer_range(cfg, (from, to), true, PlayblastFormat::Png, ctx)?;
+        spawn_render_producer_range(cfg, (from, to), mode, ctx)?;
     let spec = ffmpeg::native::VideoEncodeSpec {
         ffmpeg_exe: target.ffmpeg_exe,
         out_path: target.out_path,
@@ -3463,7 +3850,7 @@ fn encode_video_range(cfg: &PlayblastJobConfig, target: &VideoRangeTarget<'_>, c
         height: cfg.out_h,
         fps_num: target.fps.0,
         fps_den: target.fps.1,
-        encoder: target.encoder,
+        stream_format: target.stream_format,
         video_preset: cfg.video_preset,
         total_frames: count,
         progress: target.progress,
@@ -3478,7 +3865,7 @@ fn encode_video_attempt(
     ffmpeg_exe: &Path,
     wav_path: Option<&Path>,
     fps: (u32, u32),
-    encoder: ResolvedVideoEncoder,
+    stream_format: VideoStreamFormat,
     ctx: &JobCtx,
 ) -> Result<usize> {
     let target = VideoRangeTarget {
@@ -3486,7 +3873,7 @@ fn encode_video_attempt(
         out_path: Path::new(&cfg.path),
         wav_path,
         fps,
-        encoder,
+        stream_format,
         range: (cfg.from, cfg.to),
         progress: None,
     };
@@ -3531,7 +3918,7 @@ fn cleanup_chunked_cancel(_chunk_dir: &Path, out_path: &Path) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVideoEncoder) -> ChunkManifest {
+fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, stream_format: VideoStreamFormat) -> ChunkManifest {
     let (quality, scale) = ec.cfg.quality.manifest_fields();
     ChunkManifest {
         version: CHUNK_MANIFEST_VERSION,
@@ -3540,7 +3927,7 @@ fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVide
         fps_num: ec.fps.0,
         fps_den: ec.fps.1,
         format: ec.cfg.fmt.ext().to_string(),
-        encoder: encoder.codec_name().to_string(),
+        encoder: stream_format_codec_name(stream_format).to_string(),
         video_preset: ec.cfg.video_preset.as_str().to_string(),
         from: ec.cfg.from,
         to: ec.cfg.to,
@@ -3551,6 +3938,7 @@ fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVide
         scale,
         use_camera: Some(ec.cfg.use_camera),
         include_audio: Some(ec.cfg.include_audio),
+        burn_in_hash: ec.cfg.manifest_burn_in_hash(),
     }
 }
 
@@ -3558,7 +3946,7 @@ fn build_chunk_manifest_for_ctx(ec: &ChunkedExportCtx<'_>, encoder: ResolvedVide
 fn encode_and_commit_chunk(
     ec: &ChunkedExportCtx<'_>,
     chunk: ChunkRange,
-    encoder: ResolvedVideoEncoder,
+    stream_format: VideoStreamFormat,
     completed_frames: usize,
     ctx: &JobCtx,
 ) -> Result<usize> {
@@ -3574,7 +3962,7 @@ fn encode_and_commit_chunk(
         out_path: &part_path,
         wav_path: None,
         fps: ec.fps,
-        encoder,
+        stream_format,
         range: (chunk.from, chunk.to),
         progress: Some(ffmpeg::native::EncodeProgressRange {
             start_frac,
@@ -3605,11 +3993,11 @@ fn encode_and_commit_chunk(
 #[cfg(not(target_arch = "wasm32"))]
 fn run_chunked_video_pass(
     ec: &ChunkedExportCtx<'_>,
-    encoder: ResolvedVideoEncoder,
+    stream_format: VideoStreamFormat,
     ctx: &JobCtx,
 ) -> Result<ChunkedPassResult> {
     let out_path = Path::new(&ec.cfg.path);
-    let manifest = build_chunk_manifest_for_ctx(ec, encoder);
+    let manifest = build_chunk_manifest_for_ctx(ec, stream_format);
     let plan = prepare_chunk_dir(ec.chunk_dir, &manifest, ec.cfg.fresh)?;
     let total_frames = ec.cfg.to.saturating_sub(ec.cfg.from).saturating_add(1).max(1);
     let total_chunks = ec.chunks.ranges.len();
@@ -3630,7 +4018,7 @@ fn run_chunked_video_pass(
             ctx.progress(frac, &format!("Resumed chunk {} / {}...", chunk.index + 1, total_chunks));
             continue;
         }
-        match encode_and_commit_chunk(ec, chunk, encoder, completed_frames, ctx) {
+        match encode_and_commit_chunk(ec, chunk, stream_format, completed_frames, ctx) {
             Ok(unique) => {
                 any_encoded_ok = true;
                 unique_rendered += unique;
@@ -3640,7 +4028,7 @@ fn run_chunked_video_pass(
                 cleanup_chunked_cancel(ec.chunk_dir, out_path);
                 return Err(EngineError::Cancelled);
             }
-            Err(_) if !any_encoded_ok && encoder != ResolvedVideoEncoder::Cpu => {
+            Err(_) if !any_encoded_ok && stream_format_can_retry_cpu(stream_format) => {
                 return Ok(ChunkedPassResult::RetryOnCpu);
             }
             Err(err) => return Err(err),
@@ -3654,7 +4042,7 @@ fn run_chunked_video_pass(
     ctx.progress(0.95, &format!("Merging {total_chunks} video chunks..."));
     let ext = ec.cfg.fmt.ext();
     let chunk_paths: Vec<PathBuf> = ec.chunks.ranges.iter().map(|c| chunk_file_path(ec.chunk_dir, c.index, ext)).collect();
-    if let Err(err) = ffmpeg::native::concat_video_chunks(ec.ffmpeg_exe, &chunk_paths, ec.wav_path, out_path, ctx) {
+    if let Err(err) = ffmpeg::native::concat_video_chunks(ec.ffmpeg_exe, &chunk_paths, ec.wav_path, out_path, ec.cfg.fmt, ctx) {
         if matches!(err, EngineError::Cancelled) || ctx.cancelled() {
             cleanup_chunked_cancel(ec.chunk_dir, out_path);
             return Err(EngineError::Cancelled);
@@ -3667,28 +4055,28 @@ fn run_chunked_video_pass(
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ActiveEncoderState {
-    encoder: ResolvedVideoEncoder,
+    stream_format: VideoStreamFormat,
     fallback: bool,
     note: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prefer_saved_cpu_chunks_on_auto(ec: &ChunkedExportCtx<'_>, enc: &mut ActiveEncoderState) {
-    if ec.cfg.fresh || ec.cfg.encoder != VideoEncoderChoice::Auto || enc.encoder == ResolvedVideoEncoder::Cpu {
+    if ec.cfg.fresh || ec.cfg.encoder != VideoEncoderChoice::Auto || !stream_format_can_retry_cpu(enc.stream_format) {
         return;
     }
     let Some(existing) = read_chunk_manifest(ec.chunk_dir) else { return };
     if existing.encoder != ResolvedVideoEncoder::Cpu.codec_name() {
         return;
     }
-    let probe = build_chunk_manifest_for_ctx(ec, ResolvedVideoEncoder::Cpu);
+    let probe = build_chunk_manifest_for_ctx(ec, VideoStreamFormat::H264Nv12(ResolvedVideoEncoder::Cpu));
     if !existing.non_encoder_settings_match(&probe) {
         return;
     }
     let has_saved_chunk = (0..existing.chunk_stamps.len())
         .any(|i| std::fs::metadata(chunk_file_path(ec.chunk_dir, i, &existing.format)).is_ok_and(|m| m.is_file() && m.len() > 0));
     if has_saved_chunk {
-        enc.encoder = ResolvedVideoEncoder::Cpu;
+        enc.stream_format = VideoStreamFormat::H264Nv12(ResolvedVideoEncoder::Cpu);
         enc.fallback = true;
         enc.note = Some("resuming saved CPU chunks".into());
     }
@@ -3701,16 +4089,16 @@ fn export_playblast_video_chunked(
     ctx: &JobCtx,
 ) -> Result<ChunkedPassOutcome> {
     prefer_saved_cpu_chunks_on_auto(ec, enc);
-    match run_chunked_video_pass(ec, enc.encoder, ctx)? {
+    match run_chunked_video_pass(ec, enc.stream_format, ctx)? {
         ChunkedPassResult::Done(outcome) => Ok(outcome),
         ChunkedPassResult::RetryOnCpu => {
             let _ = std::fs::remove_dir_all(ec.chunk_dir);
-            let failed_codec = enc.encoder.codec_name();
-            enc.encoder = ResolvedVideoEncoder::Cpu;
+            let failed_codec = stream_format_codec_name(enc.stream_format);
+            enc.stream_format = VideoStreamFormat::H264Nv12(ResolvedVideoEncoder::Cpu);
             enc.fallback = true;
             enc.note = Some(format!("{failed_codec} failed at runtime; using CPU"));
             ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
-            match run_chunked_video_pass(ec, enc.encoder, ctx)? {
+            match run_chunked_video_pass(ec, enc.stream_format, ctx)? {
                 ChunkedPassResult::Done(outcome) => Ok(outcome),
                 ChunkedPassResult::RetryOnCpu => Err(EngineError::Other("CPU video chunk export failed".into())),
             }
@@ -3727,16 +4115,20 @@ fn export_playblast_video_single(
     enc: &mut ActiveEncoderState,
     ctx: &JobCtx,
 ) -> Result<usize> {
-    match encode_video_attempt(cfg, ffmpeg_exe, wav_path, fps, enc.encoder, ctx) {
+    match encode_video_attempt(cfg, ffmpeg_exe, wav_path, fps, enc.stream_format, ctx) {
         Ok(unique) => Ok(unique),
-        Err(err) if enc.encoder != ResolvedVideoEncoder::Cpu && !matches!(err, EngineError::Cancelled) && !ctx.cancelled() => {
+        Err(err)
+            if stream_format_can_retry_cpu(enc.stream_format)
+                && !matches!(err, EngineError::Cancelled)
+                && !ctx.cancelled() =>
+        {
             let _ = std::fs::remove_file(&cfg.path);
-            let failed_codec = enc.encoder.codec_name();
-            enc.encoder = ResolvedVideoEncoder::Cpu;
+            let failed_codec = stream_format_codec_name(enc.stream_format);
+            enc.stream_format = VideoStreamFormat::H264Nv12(ResolvedVideoEncoder::Cpu);
             enc.fallback = true;
             enc.note = Some(format!("{failed_codec} failed at runtime; using CPU"));
             ctx.progress(0.05, "Hardware encoder failed, falling back to CPU (libx264)...");
-            encode_video_attempt(cfg, ffmpeg_exe, wav_path, fps, enc.encoder, ctx)
+            encode_video_attempt(cfg, ffmpeg_exe, wav_path, fps, enc.stream_format, ctx)
         }
         Err(err) => Err(err),
     }
@@ -3802,11 +4194,19 @@ fn export_playblast_video_or_fallback(
     };
 
     ctx.check()?;
-    let selection = ffmpeg::native::select_video_encoder(&ffmpeg_exe, cfg.encoder, cfg.out_w, cfg.out_h);
-    let mut enc = ActiveEncoderState {
-        encoder: selection.encoder,
-        fallback: selection.fallback,
-        note: selection.note,
+    let mut enc = if let Some(alpha_codec) = cfg.fmt.alpha_codec() {
+        ActiveEncoderState {
+            stream_format: VideoStreamFormat::AlphaRgba(alpha_codec),
+            fallback: false,
+            note: None,
+        }
+    } else {
+        let selection = ffmpeg::native::select_video_encoder(&ffmpeg_exe, cfg.encoder, cfg.out_w, cfg.out_h);
+        ActiveEncoderState {
+            stream_format: VideoStreamFormat::H264Nv12(selection.encoder),
+            fallback: selection.fallback,
+            note: selection.note,
+        }
     };
     ctx.check()?;
 
@@ -3835,7 +4235,7 @@ fn export_playblast_video_or_fallback(
         "fallback": false,
         "audioIncluded": cfg.include_audio && cfg.base.audio.is_some(),
         "ffmpegPath": ffmpeg_exe.to_string_lossy(),
-        "encoderUsed": enc.encoder.codec_name(),
+        "encoderUsed": stream_format_codec_name(enc.stream_format),
         "encoderFallback": enc.fallback,
     });
     if let Some(note) = enc.note.filter(|s| !s.is_empty()) {
@@ -3882,6 +4282,9 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     #[cfg(target_arch = "wasm32")]
     flatten_static_spans_for_export(&mut cfg.base);
 
+    if cfg.fmt == PlayblastFormat::SpriteSheet {
+        return sprite_sheet::export_playblast_sprite_sheet(&cfg, ctx);
+    }
     if cfg.fmt == PlayblastFormat::Gif {
         let unique_rendered = export_playblast_gif(&cfg, ctx)?;
         return Ok(json!({
@@ -3936,6 +4339,30 @@ fn execute_playblast(mut cfg: PlayblastJobConfig, ctx: &JobCtx) -> Result<Value>
     }))
 }
 
+fn burn_in_param(cmd: &str, p: &Value) -> Result<BurnInConfig> {
+    let Some(v) = p.get("burnIn").filter(|v| !v.is_null()) else {
+        return Ok(BurnInConfig::default());
+    };
+    if !v.is_object() {
+        return Err(bad(cmd, "`burnIn` must be a JSON object"));
+    }
+    let parsed: BurnInConfig =
+        serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid `burnIn` config: {e}")))?;
+    Ok(parsed.sanitized())
+}
+
+fn sprite_sheet_param(cmd: &str, p: &Value) -> Result<SpriteSheetConfig> {
+    let Some(v) = p.get("spriteSheet").filter(|v| !v.is_null()) else {
+        return Ok(SpriteSheetConfig::default());
+    };
+    if !v.is_object() {
+        return Err(bad(cmd, "`spriteSheet` must be a JSON object"));
+    }
+    let parsed: SpriteSheetConfig =
+        serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid `spriteSheet` config: {e}")))?;
+    Ok(parsed.sanitized())
+}
+
 fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "file.export.playblast";
     let path = p
@@ -3953,13 +4380,19 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
     let chunk_size = chunk_size_param(CMD, p)?;
     let fresh = bool_param(CMD, p, "fresh", false)?;
     let use_camera = bool_param(CMD, p, "useCamera", true)?;
-    let transparent_bg = bool_param(CMD, p, "transparentBackground", false)?;
+    let default_transparent = fmt.is_alpha_video() || fmt == PlayblastFormat::SpriteSheet;
+    let transparent_bg = bool_param(CMD, p, "transparentBackground", default_transparent)?;
     let include_audio = bool_param(CMD, p, "includeAudio", fmt.is_video())?;
     let configured_ffmpeg = opt_string_param(CMD, p, "ffmpegPath")?.unwrap_or_else(|| s.prefs().export.ffmpeg_path.clone());
+    let mut burn_in = burn_in_param(CMD, p)?;
+    if fmt == PlayblastFormat::SpriteSheet {
+        burn_in.enabled = false;
+    }
+    let sprite_sheet = sprite_sheet_param(CMD, p)?;
 
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let mut base = crate::video_cmds::snapshot_for_write(&st.doc);
-    if transparent_bg && !fmt.is_video() {
+    if transparent_bg && !fmt.is_h264_video() {
         hide_background_layer(&mut base);
     }
     let duration = base.timeline.as_ref().map_or(1, |t| t.duration).max(1);
@@ -3976,7 +4409,12 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("playblast range {count} frames exceeds limit {MAX_PLAYBLAST_FRAMES}")));
     }
 
-    let (out_w, out_h) = playblast_output_dimensions(&base, from, use_camera, quality, fmt.is_video());
+    let (content_w, content_h) = playblast_output_dimensions(&base, from, use_camera, quality, fmt.is_video());
+    let (out_w, out_h) = if fmt == PlayblastFormat::SpriteSheet {
+        (content_w, content_h)
+    } else {
+        burn_in::burn_in_output_dimensions(content_w, content_h, &burn_in, fmt.is_video())
+    };
     let fps = base.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(12.0);
     let cfg = PlayblastJobConfig {
         base,
@@ -3987,6 +4425,8 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         encoder,
         from,
         to,
+        content_w,
+        content_h,
         out_w,
         out_h,
         fps,
@@ -3996,6 +4436,9 @@ fn playblast(s: &mut Session, p: &Value) -> Result<Value> {
         configured_ffmpeg,
         chunk_size,
         fresh,
+        burn_in,
+        burn_in_date: burn_in::today_date_string(),
+        sprite_sheet,
     };
 
     crate::jobs::run(s, "Export Playblast", true, move |ctx| execute_playblast(cfg, ctx), |_s, val| Ok(val))
@@ -4007,7 +4450,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Export Playblast…",
         menu: &[],
         shortcut: None,
-        params: r#"{path, format?:"mp4"|"mov"|"gif"|"png"|"jpg"|"webp", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:false, includeAudio?:bool, ffmpegPath?:string, chunkSize?:number, fresh?:false} → {frames, uniqueRendered, width, height, format, path, fallback, encoderUsed?, encoderFallback?, encoderNote?, chunked?, resumedChunks?, totalChunks?, resumedFrames?}"#,
+        params: r#"{path, format?:"mp4"|"mov"|"mov_prores4444"|"webm_vp9"|"gif"|"png"|"jpg"|"webp"|"spritesheet", quality?:"draft720p"|"1080p"|"full", videoPreset?:"fast"|"balanced"|"high", encoder?:"auto"|"cpu"|"nvenc"|"amf"|"qsv"|"mf"|"videotoolbox", from?:0, to?:end, scale?:1.0, useCamera?:true, transparentBackground?:bool, includeAudio?:bool, ffmpegPath?:string, chunkSize?:number, fresh?:false, burnIn?:BurnInConfig, spriteSheet?:SpriteSheetConfig} → {frames, uniqueRendered, width, height, format, path, jsonPath?, fallback, encoderUsed?, encoderFallback?, encoderNote?, chunked?, resumedChunks?, totalChunks?, resumedFrames?}"#,
         enabled: has_doc,
         journal: false,
         run: |s, p| playblast(s, p),
@@ -4232,6 +4675,8 @@ mod tests {
             encoder: VideoEncoderChoice::Auto,
             from: 0,
             to: 4,
+            content_w: 16,
+            content_h: 16,
             out_w: 16,
             out_h: 16,
             fps: 24.0,
@@ -4241,6 +4686,9 @@ mod tests {
             configured_ffmpeg: String::new(),
             chunk_size: None,
             fresh: false,
+            burn_in: BurnInConfig::default(),
+            burn_in_date: String::new(),
+            sprite_sheet: SpriteSheetConfig::default(),
         };
         let ctx = JobCtx::new();
         ctx.cancel();
@@ -4885,6 +5333,7 @@ mod tests {
             scale: None,
             use_camera: Some(true),
             include_audio: Some(true),
+            burn_in_hash: 0,
         };
         write_chunk_manifest(&chunk_dir, &initial_manifest).expect("write manifest");
 
@@ -5402,6 +5851,7 @@ mod tests {
             scale: None,
             use_camera: Some(true),
             include_audio: Some(true),
+            burn_in_hash: 0,
         };
         write_chunk_manifest(&chunk_dir, &manifest).unwrap();
         std::fs::write(chunk_file_path(&chunk_dir, 0, "mp4"), b"chunk0").unwrap();
@@ -5442,6 +5892,7 @@ mod tests {
             scale: None,
             use_camera: Some(false),
             include_audio: Some(false),
+            burn_in_hash: 0,
         };
         write_chunk_manifest(&chunk_dir, &chunk_manifest).unwrap();
         std::fs::write(chunk_file_path(&chunk_dir, 0, "mp4"), b"chunk0").unwrap();
@@ -5475,6 +5926,7 @@ mod tests {
             scale: Some(0.5),
             use_camera: Some(true),
             include_audio: Some(false),
+            burn_in_hash: 0,
         };
         write_seq_manifest(&seq_dir, "scene_beta", &seq_manifest).unwrap();
         let f0 = seq_dir.join("scene_beta_0000.png");
@@ -5503,5 +5955,41 @@ mod tests {
         assert!(!f0.exists() && !f1.exists(), "rendered partial sequence frames must be deleted");
         assert!(!f2_tmp.exists() && !wav.exists(), "partial tmp and audio wav must be deleted");
         assert!(unrelated.exists(), "unrelated files in directory must not be touched");
+    }
+
+    #[test]
+    fn playblast_burn_in_preserves_frame_dedupe_on_held_sequence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 200, "height": 100, "background": "white"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 24.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        s.execute("animation.hold", json!({"frame": 0, "by": 5})).unwrap();
+
+        let seq_dir = dir.path().join("burn_in_seq");
+        let burn_in = BurnInConfig::from_preset(BurnInPreset::FrameCounterOnly);
+        let r = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": seq_dir.to_string_lossy(),
+                    "format": "png",
+                    "from": 0,
+                    "to": 5,
+                    "burnIn": burn_in,
+                }),
+            )
+            .expect("burn-in png sequence playblast");
+        assert_eq!(r["frames"], 6);
+        assert_eq!(r["uniqueRendered"], 1, "post-cache Burn-In must render only 1 unique clean frame: {r}");
+
+        let stem = crate::video_cmds::safe_stem(&s.active().unwrap().doc.name);
+        let f0_bytes = std::fs::read(seq_dir.join(format!("{stem}_0000.png"))).expect("frame 0 png");
+        let f5_bytes = std::fs::read(seq_dir.join(format!("{stem}_0005.png"))).expect("frame 5 png");
+        let img0 = photocraft_codecs::decode(&f0_bytes).expect("decode f0");
+        let img5 = photocraft_codecs::decode(&f5_bytes).expect("decode f5");
+        assert_eq!((img0.width(), img0.height()), (200, 100));
+        assert_eq!((img5.width(), img5.height()), (200, 100));
+        assert_ne!(img0.data(), img5.data(), "frame 1 (F0001) and frame 6 (F0006) must have distinct stamped pixels");
     }
 }

@@ -724,6 +724,25 @@ impl AudioClip {
         self.sanitize_volume_points();
     }
 
+    /// Clips `volume_points` when trimming the right edge to `new_dur`, preserving the exact
+    /// interpolated boundary gain at `new_dur` whenever any point extends beyond it.
+    pub fn clip_volume_points_to_duration(&mut self, new_dur: f64) {
+        if !new_dur.is_finite() || self.volume_points.is_empty() {
+            return;
+        }
+        let dur = new_dur.max(0.0);
+        if !self.volume_points.iter().any(|pt| pt.time_sec > dur + 1e-6) {
+            return;
+        }
+        let g_end = self.eval_gain_at(dur);
+        self.volume_points.retain(|pt| pt.time_sec <= dur + 1e-6);
+        for pt in &mut self.volume_points {
+            pt.time_sec = pt.time_sec.min(dur);
+        }
+        self.volume_points.push(VolumePoint { time_sec: dur, gain: g_end });
+        self.sanitize_volume_points();
+    }
+
     /// Clamps clip timing and gain parameters safely within valid asset bounds.
     pub fn sanitize(&mut self, asset_duration_sec: f64) {
         let max_dur = if asset_duration_sec.is_finite() { asset_duration_sec.max(0.0) } else { 0.0 };
@@ -1484,5 +1503,38 @@ mod tests {
         tl.tracks[0].clips[0].volume_points[1].gain = 0.5;
         let h2 = tl.identity_hash();
         assert_ne!(h1, h2, "identity_hash must change when volume_points are edited");
+    }
+
+    #[test]
+    fn clip_volume_points_to_duration_preserves_interpolated_right_edge_gain() {
+        let mut clip = AudioClip {
+            id: AudioClipId(9),
+            asset_id: AudioAssetId(1),
+            timeline_start_sec: 0.0,
+            source_offset_sec: 0.0,
+            duration_sec: 4.0,
+            gain: 1.0,
+            volume_points: vec![
+                VolumePoint { time_sec: 0.0, gain: 1.0 },
+                VolumePoint { time_sec: 1.0, gain: 1.0 },
+                VolumePoint { time_sec: 3.0, gain: 0.2 },
+                VolumePoint { time_sec: 4.0, gain: 1.6 },
+            ],
+            ..AudioClip::default()
+        };
+        // Trimming at 2.0s crosses the 1.0..3.0 slope (1.0 -> 0.2), so exact gain at 2.0s is 0.6.
+        clip.clip_volume_points_to_duration(2.0);
+        assert!(clip.volume_points.iter().all(|pt| pt.time_sec <= 2.0 + 1e-9));
+        let last = clip.volume_points.last().expect("endpoint");
+        assert!((last.time_sec - 2.0).abs() < 1e-9);
+        assert!((last.gain - 0.6).abs() < 1e-5, "expected interpolated gain 0.6, got {}", last.gain);
+        assert!((clip.eval_gain_at(2.0) - 0.6).abs() < 1e-5);
+        assert!((clip.eval_gain_at(1.5) - 0.8).abs() < 1e-5);
+        assert_eq!(clip.volume_points.len(), 3);
+
+        // No-op when no points exceed new_dur.
+        let before = clip.volume_points.clone();
+        clip.clip_volume_points_to_duration(2.5);
+        assert_eq!(clip.volume_points, before);
     }
 }
