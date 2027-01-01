@@ -767,8 +767,8 @@ fn precomp_return_banner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let child_name = st.doc.name.clone();
         let link = app.session.smart_links.iter().find(|l| l.child == child_id)?;
         let parent_st = app.session.documents().iter().find(|d| d.doc.id == link.parent)?;
-        let is_precomp = parent_st.doc.layer(link.layer).is_some_and(|l| {
-            matches!(&l.content, photocraft_doc::LayerContent::Smart(sm) if sm.precomp.is_some())
+        let is_precomp = parent_st.doc.walk().into_iter().any(|(_, _, l)| {
+            matches!(&l.content, photocraft_doc::LayerContent::Smart(sm) if sm.contents_id == link.contents_id && sm.precomp.is_some())
         });
         is_precomp.then(|| (child_name, parent_st.doc.name.clone()))
     });

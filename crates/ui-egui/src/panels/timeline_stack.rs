@@ -755,7 +755,30 @@ fn paint_precomp_row_bar(
                 t.accent_text,
             );
         }
+
+        if matches!(active_precomp_drag, Some((id, _)) if id == row.id)
+            && preview_pc.mode != photocraft_doc::PreCompTimeMode::HoldFrame
+        {
+            paint_precomp_offset_pill(painter, t, bg_rect, bar_rect, eff_offset);
+        }
     }
+}
+
+fn paint_precomp_offset_pill(painter: &egui::Painter, t: &Tokens, bg_rect: Rect, bar_rect: Rect, eff_offset: i32) {
+    let text = if eff_offset >= 0 {
+        format!("Offset: +{eff_offset}f")
+    } else {
+        format!("Offset: {eff_offset}f")
+    };
+    let font = egui::FontId::monospace(9.5);
+    let galley = painter.layout_no_wrap(text, font, t.primary_text);
+    let pill_w = galley.size().x + 10.0;
+    let pill_h = (bar_rect.height() - 4.0).clamp(14.0, 18.0);
+    let anchor_x = bar_rect.left().clamp(bg_rect.left() + 2.0, (bg_rect.right() - pill_w - 2.0).max(bg_rect.left() + 2.0));
+    let pill_rect = Rect::from_min_size(pos2(anchor_x, bar_rect.center().y - pill_h * 0.5), vec2(pill_w, pill_h));
+    painter.rect_filled(pill_rect, egui::CornerRadius::from(3.0), t.primary_bg);
+    painter.rect_stroke(pill_rect, egui::CornerRadius::from(3.0), Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    painter.galley(pos2(pill_rect.left() + 5.0, pill_rect.center().y - galley.size().y * 0.5), galley, t.primary_text);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2155,8 +2178,9 @@ fn interact_precomp_row(
     scrub: &mut ScrubDragState,
     out: &mut StripActions,
 ) {
+    let is_hold = pc.mode == photocraft_doc::PreCompTimeMode::HoldFrame;
     let resp = ui.interact(vis_rect, ui.make_persistent_id(("tl-stack-precomp-row", row.id.0)), Sense::click_and_drag());
-    if resp.hovered() {
+    if resp.hovered() && !is_hold {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     if matches!(*strip_drag, Some(StripDrag::PreCompOffset { layer_id, .. }) if layer_id == row.id)
@@ -2172,7 +2196,7 @@ fn interact_precomp_row(
         let press_pos = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()));
         if press_pos.is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur)) {
             *strip_drag = Some(StripDrag::Scrub);
-        } else {
+        } else if !is_hold {
             let start_x = press_pos.map_or(vis_rect.left(), |pos| pos.x);
             *strip_drag = Some(StripDrag::PreCompOffset {
                 layer_id: row.id,

@@ -800,6 +800,9 @@ impl PhotocraftApp {
     /// Preset files (brushes, gradients) always go to their libraries. Native drops carry an
     /// absolute path, read in bounded reads (#375) rather than egui's whole-file read.
     pub fn open_dropped(&mut self, ctx: &egui::Context, files: Vec<egui::DroppedFileHandle>, at: Option<egui::Pos2>) {
+        if self.try_drop_on_shot_sequencer(ctx, &files, at) {
+            return;
+        }
         match self.try_drop_on_timeline_at(Some(ctx), &files, at, ctx.cumulative_frame_nr()) {
             TimelineDropOutcome::Imported | TimelineDropOutcome::Rejected => return,
             TimelineDropOutcome::NotTarget => {}
@@ -852,6 +855,37 @@ impl PhotocraftApp {
                 Err(e) => self.open_failed(&name, &e),
             }
         }
+    }
+
+    fn try_drop_on_shot_sequencer(
+        &mut self,
+        ctx: &egui::Context,
+        files: &[egui::DroppedFileHandle],
+        at: Option<egui::Pos2>,
+    ) -> bool {
+        if files.is_empty()
+            || self.ui.timeline.scene.open
+            || self.ui.timeline.playblast_dialog.open
+            || self.ui.timeline.playblast_fallback.is_some()
+            || self.ui.timeline.delete_confirm_open
+            || self.pending_canvas_drop.is_some()
+            || !self.ui.dialogs.is_empty()
+            || self.file_dialog_open()
+        {
+            return false;
+        }
+        let cur_frame = ctx.cumulative_frame_nr();
+        let seq = &self.ui.timeline.shot_sequencer;
+        let seq_layer = seq.last_sequencer_layer;
+        let hit = at.is_some_and(|p| {
+            seq.fresh_sequencer_rect(cur_frame).is_some_and(|r| r.contains(p))
+                && is_panel_drop_uncovered(Some(ctx), p, seq_layer, false)
+        });
+        if !hit {
+            return false;
+        }
+        crate::panels::shot_sequencer::handle_dropped_files(self, files);
+        true
     }
 
     #[cfg(test)]

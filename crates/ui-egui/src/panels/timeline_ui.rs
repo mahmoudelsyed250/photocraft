@@ -1235,6 +1235,9 @@ pub struct TimelineUi {
     /// Most recent display scale factor observed from `egui::Context::pixels_per_point()`.
     #[serde(default, skip)]
     pub last_pixels_per_point: f32,
+    /// Multi-shot `.pcseq` Shot Sequencer window state.
+    #[serde(default, skip)]
+    pub shot_sequencer: crate::panels::shot_sequencer::ShotSequencerUiState,
 }
 
 impl Default for TimelineUi {
@@ -1418,6 +1421,7 @@ impl Default for TimelineUi {
             cache_disk_input_buf: default_cache_disk_limit_gb().to_string(),
             cache_purge_confirm_until: 0.0,
             last_pixels_per_point: 1.0,
+            shot_sequencer: crate::panels::shot_sequencer::ShotSequencerUiState::default(),
         }
     }
 }
@@ -5726,6 +5730,8 @@ struct TimelineFrameCollect {
     open_live_loop_editor: Option<LayerId>,
     open_playblast_dialog: bool,
     open_playblast_selected: Option<(usize, usize)>,
+    toggle_shot_sequencer: bool,
+    open_shot_sequencer: bool,
     clear_playback_cache: bool,
     cancel_prerender: bool,
     pause_prerender: bool,
@@ -6007,6 +6013,11 @@ fn timeline_settings_menu(
         if ui.button(tl!("Export Playblast...")).clicked() {
             collected.stop_play = true;
             collected.open_playblast_dialog = true;
+            ui.close();
+        }
+        if ui.button(tl!("Shot Sequencer...")).clicked() {
+            collected.stop_play = true;
+            collected.open_shot_sequencer = true;
             ui.close();
         }
     });
@@ -6469,10 +6480,30 @@ fn render_header_row1_zoom_studios(ui: &mut egui::Ui, s: &mut HeaderRowState<'_>
                 "window.panel.audioStudio",
                 s.collected,
             );
+            render_shot_sequencer_icon_button(ui, s.t, s.app.ui.timeline.shot_sequencer.open, s.collected);
             render_fps_duration_readout(ui, s.app, s.t, s.tl);
         });
     });
     header_resp.response.rect
+}
+
+fn render_shot_sequencer_icon_button(ui: &mut egui::Ui, t: &Tokens, active: bool, collected: &mut TimelineFrameCollect) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    let (fill, stroke, tint) = if active {
+        (t.accent_soft, Stroke::new(1.0, t.accent), t.accent_text)
+    } else if resp.hovered() {
+        (t.hover, Stroke::new(1.0, t.field_border), t.text)
+    } else {
+        (t.field, Stroke::new(1.0, t.field_border), t.icon)
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::from(t.radius_sm), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::from(t.radius_sm), stroke, StrokeKind::Inside);
+    crate::icons::paint(ui, rect, "layers", 13.0, tint);
+    let resp = resp.on_hover_text(tl!("Shot Sequencer (Multi-Shot Assembly)"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Shot Sequencer")));
+    if resp.clicked() {
+        collected.toggle_shot_sequencer = true;
+    }
 }
 
 fn multiplane_btn_lit(app: &PhotocraftApp) -> bool {
@@ -8435,6 +8466,11 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         let cfg_ffmpeg = app.session.prefs().export.ffmpeg_path.clone();
         app.ui.timeline.playblast_dialog.open_and_sync(&cfg_ffmpeg);
     }
+    if c.toggle_shot_sequencer {
+        app.ui.timeline.shot_sequencer.open = !app.ui.timeline.shot_sequencer.open;
+    } else if c.open_shot_sequencer {
+        app.ui.timeline.shot_sequencer.open = true;
+    }
     apply_audio_ui_toggles(app, c);
     if let Some(enabled) = c.auto_unlink_toggle {
         let _ = app.run("animation.setAutoUnlink", json!({ "enabled": enabled }));
@@ -10348,6 +10384,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     camera_studio_window(app, ctx);
     camera_settings_window(app, ctx);
     audio_studio_window(app, ctx);
+    crate::panels::shot_sequencer::window(app, ctx);
     update_timeline_focus_on_press(app, ctx, any_studio_open);
 
     if any_studio_open

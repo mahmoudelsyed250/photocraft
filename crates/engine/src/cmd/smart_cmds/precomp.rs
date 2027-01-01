@@ -2,8 +2,9 @@
 //! evaluated non-destructively at the mapped child frame, with a shared bounded LRU cache across
 //! instances and a nesting-depth / cycle guard.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use photocraft_color::{BlendMode, PixelFormat};
 use photocraft_doc::{
@@ -39,7 +40,10 @@ const FRAME_CACHE_CAP: usize = 16;
 #[cfg(target_arch = "wasm32")]
 const FRAME_CACHE_BYTES: usize = 64 << 20;
 
+const DIGEST_CACHE_CAP: usize = 64;
+
 type FrameCacheKey = ([u8; 32], usize, PixelFormat);
+type DigestCacheEntry = (Weak<Vec<u8>>, [u8; 32]);
 
 struct DocCacheEntry {
     hash: [u8; 32],
@@ -53,14 +57,47 @@ struct FrameCacheEntry {
     bytes: usize,
 }
 
+static PRECOMP_DIGESTS: Mutex<Vec<DigestCacheEntry>> = Mutex::new(Vec::new());
 static PRECOMP_DOC_CACHE: Mutex<Vec<DocCacheEntry>> = Mutex::new(Vec::new());
 static PRECOMP_FRAME_CACHE: Mutex<Vec<FrameCacheEntry>> = Mutex::new(Vec::new());
 static PRECOMP_RENDER_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static PRECOMP_DIGEST_COMPUTE_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Clears all cached decoded Pre-Comp documents and rendered child frames.
+/// Clears all cached decoded Pre-Comp documents, BLAKE3 digests, and rendered child frames.
 pub fn purge_precomp_caches() {
+    PRECOMP_DIGESTS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     PRECOMP_DOC_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     PRECOMP_FRAME_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+/// Computes or retrieves the memoized BLAKE3 digest for an `Arc<Vec<u8>>` Pre-Comp payload.
+///
+/// Prunes dead weak references first so freed allocations can never collide with a new `Arc`
+/// allocated at the same address, matches live entries by pointer identity, and moves hits to the
+/// MRU end of the bounded cache.
+pub(crate) fn precomp_bytes_digest(bytes: &Arc<Vec<u8>>) -> [u8; 32] {
+    let ptr = Arc::as_ptr(bytes);
+    {
+        let mut cache = PRECOMP_DIGESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|(w, _)| w.strong_count() > 0);
+        if let Some(pos) = cache.iter().position(|(w, _)| std::ptr::eq(w.as_ptr(), ptr)) {
+            let entry = cache.remove(pos);
+            let digest = entry.1;
+            cache.push(entry);
+            return digest;
+        }
+    }
+    let digest = *blake3::hash(bytes).as_bytes();
+    #[cfg(test)]
+    PRECOMP_DIGEST_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut cache = PRECOMP_DIGESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|(w, _)| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), ptr));
+    cache.push((Arc::downgrade(bytes), digest));
+    while cache.len() > DIGEST_CACHE_CAP {
+        cache.remove(0);
+    }
+    digest
 }
 
 /// Total child frames actually rendered on cache misses (monotonic counter for tests & diagnostics).
@@ -133,7 +170,7 @@ fn max_layers_nesting_depth(
                     return Err(other(format!("Animated Pre-Comp nesting cannot exceed {MAX_PRECOMP_DEPTH} levels")));
                 }
                 if let Some((file_name, bytes)) = source_bytes(meta, &sm.source) {
-                    let hash = *blake3::hash(&bytes).as_bytes();
+                    let hash = precomp_bytes_digest(&bytes);
                     if visited_hashes.contains(&hash) {
                         return Err(other("circular Animated Pre-Comp reference detected"));
                     }
@@ -213,7 +250,7 @@ pub(crate) fn render_precomp_frame(
         return Some(Surface::new(fmt));
     };
     let (file_name, bytes) = source_bytes(&doc.metadata, &sm.source)?;
-    let hash = *blake3::hash(&bytes).as_bytes();
+    let hash = precomp_bytes_digest(&bytes);
     if depth >= MAX_PRECOMP_DEPTH || ancestors.contains(&hash) {
         return Some(Surface::new(fmt));
     }
@@ -256,15 +293,51 @@ fn surfaces_share_tiles(a: &Surface, b: &Surface) -> bool {
     count == b.tiles().count()
 }
 
-fn collect_precomp_ids(layers: &[Layer]) -> Vec<LayerId> {
+fn collect_active_matte_refs(layers: &[Layer]) -> HashSet<LayerId> {
+    let mut refs = HashSet::new();
+    let mut stack: Vec<(&Layer, usize, bool)> = layers.iter().map(|l| (l, 0usize, true)).collect();
+    while let Some((layer, depth, ancestors_visible)) = stack.pop() {
+        let eff_visible = ancestors_visible && layer.visible;
+        if eff_visible {
+            if let Some(tm) = &layer.track_matte
+                && tm.is_active()
+            {
+                refs.insert(tm.source);
+            }
+            if let Some(fx) = layer.anim_fx.as_deref()
+                && fx.enabled
+                && let Some(mask) = &fx.motion_mask
+                && mask.enabled
+                && let Some(matte_id) = mask.matte_layer
+            {
+                refs.insert(matte_id);
+            }
+        }
+        if let LayerContent::Group(g) = &layer.content
+            && depth < MAX_GROUP_DEPTH
+        {
+            for child in &g.children {
+                stack.push((child, depth + 1, eff_visible));
+            }
+        }
+    }
+    refs
+}
+
+fn collect_precomp_ids(layers: &[Layer], matte_refs: &HashSet<LayerId>) -> Vec<LayerId> {
     let mut out = Vec::new();
-    let mut stack: Vec<(&Layer, usize)> = layers.iter().map(|l| (l, 0usize)).collect();
-    while let Some((layer, depth)) = stack.pop() {
+    let mut stack: Vec<(&Layer, usize, bool)> = layers.iter().map(|l| (l, 0usize, true)).collect();
+    while let Some((layer, depth, ancestors_visible)) = stack.pop() {
+        let eff_visible = (ancestors_visible && layer.visible) || matte_refs.contains(&layer.id);
         match &layer.content {
-            LayerContent::Smart(sm) if sm.precomp.is_some() => out.push(layer.id),
+            LayerContent::Smart(sm) if sm.precomp.is_some() => {
+                if eff_visible {
+                    out.push(layer.id);
+                }
+            }
             LayerContent::Group(g) if depth < MAX_GROUP_DEPTH => {
                 for child in &g.children {
-                    stack.push((child, depth + 1));
+                    stack.push((child, depth + 1, eff_visible));
                 }
             }
             _ => {}
@@ -278,7 +351,8 @@ fn sync_precomps_at_frame_inner(doc: &mut Document, frame: usize, depth: usize, 
         return;
     }
     let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
-    let ids = collect_precomp_ids(&doc.layers);
+    let matte_refs = collect_active_matte_refs(&doc.layers);
+    let ids = collect_precomp_ids(&doc.layers, &matte_refs);
     for id in ids {
         let rendered = doc.layer(id).and_then(|l| match &l.content {
             LayerContent::Smart(sm) if sm.precomp.is_some() => render_precomp_frame(doc, sm, frame, fps, depth, ancestors),
@@ -759,5 +833,54 @@ mod tests {
         assert!(layer.video.is_some(), "unpacked Pre-Comp must restore live animated VideoData");
         let px = layer.surface().expect("video raster surface").pixel(3, 3);
         assert!(px[1] > 0.9 && px[0] < 0.1, "unpacked layer must sync to parent playhead frame 1 (green): {px:?}");
+    }
+
+    #[test]
+    fn precomp_digest_cache_avoids_rehash_and_hidden_unused_precomp_skips_render() {
+        let mut s = make_two_frame_video_session();
+        let pc = LayerId(s.execute("layer.smartObjects.convertToPreComp", json!({})).unwrap()["layer"].as_u64().unwrap());
+
+        // Hide the Pre-Comp with no active Track Matte or Motion Mask referencing it.
+        s.execute("layer.setProps", json!({"layer": pc.0, "visible": false})).unwrap();
+        purge_precomp_caches();
+        let renders_before = precomp_render_count();
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        assert_eq!(
+            precomp_render_count(),
+            renders_before,
+            "hidden unreferenced Pre-Comp must not render or pollute PRECOMP_FRAME_CACHE"
+        );
+
+        // Add a visible layer using the hidden Pre-Comp as an active Alpha Track Matte source.
+        s.execute("layer.new.layer", json!({})).unwrap();
+        let target_id = s.active().unwrap().active_layer.unwrap();
+        {
+            let st = s.active_mut().unwrap();
+            let doc = Arc::make_mut(&mut st.doc);
+            doc.layer_mut(target_id).unwrap().track_matte =
+                Some(photocraft_doc::TrackMatte::new(photocraft_doc::TrackMatteMode::Alpha, pc));
+        }
+
+        purge_precomp_caches();
+        let renders_before_matte = precomp_render_count();
+        let digests_before = PRECOMP_DIGEST_COMPUTE_COUNT.load(Ordering::Relaxed);
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        assert!(
+            precomp_render_count() > renders_before_matte,
+            "hidden Pre-Comp referenced by an active Track Matte must render"
+        );
+        let digests_after_first = PRECOMP_DIGEST_COMPUTE_COUNT.load(Ordering::Relaxed);
+        assert!(digests_after_first > digests_before, "first sync computes BLAKE3 digest");
+
+        // Repeated syncs across frames reuse the memoized weak-pointer BLAKE3 digest without rehashing.
+        for f in [1usize, 0, 1, 0] {
+            s.execute("timeline.setFrame", json!({"frame": f})).unwrap();
+        }
+        assert_eq!(
+            PRECOMP_DIGEST_COMPUTE_COUNT.load(Ordering::Relaxed),
+            digests_after_first,
+            "repeated syncs on the same embedded Arc<Vec<u8>> must reuse memoized BLAKE3 digest"
+        );
     }
 }
