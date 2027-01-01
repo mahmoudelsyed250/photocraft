@@ -182,6 +182,7 @@ macro_rules! spec {
 mod contents;
 mod filters;
 mod placing;
+mod precomp;
 mod rendering;
 mod source;
 
@@ -195,6 +196,8 @@ pub(crate) use placing::detach_psd;
 pub(crate) use placing::{affine_homography, set_placement, shift_smart, transform_placement};
 use placing::{convert, reset_transform, shift_layer, via_copy};
 pub use placing::{layer_to_smart, layers_to_smart, placement};
+pub use precomp::{MAX_PRECOMP_DEPTH, precomp_frame_cache_stats, precomp_render_count, purge_precomp_caches, sync_precomps_at_frame};
+use precomp::{convert_to_precomp, has_precomp, save_and_return, set_precomp_timing};
 #[cfg(test)]
 pub(crate) use rendering::DISPLAY_NATIVE_HASH_BYTES;
 use rendering::refresh_or_fail;
@@ -220,6 +223,30 @@ pub fn specs() -> Vec<CommandSpec> {
             r##"{"layer":id?} (default: combine selected layers)"##,
             convertible_to_smart,
             convert
+        ),
+        spec!(
+            "layer.smartObjects.convertToPreComp",
+            "Convert to Animated Pre-Comp",
+            SO,
+            r##"{"layer":id?} (default: combine selected layers into an Animated Pre-Comp keeping full canvas bounds)"##,
+            convertible,
+            convert_to_precomp
+        ),
+        spec!(
+            "layer.smartObjects.setPreCompTiming",
+            "Pre-Comp Timing",
+            &[],
+            r##"{"layer":id?,"mode":"play"|"loop"|"pingPong"|"holdFrame"?,"startOffset":i32?,"speed":f32?,"holdFrame":usize?}"##,
+            has_precomp,
+            set_precomp_timing
+        ),
+        spec!(
+            "layer.smartObjects.saveAndReturn",
+            "Save & Return to Scene",
+            &[],
+            "{} (in an Edit Contents / Pre-Comp tab)",
+            is_smart_child,
+            save_and_return
         ),
         spec!(
             "filter.convertForSmartFilters",

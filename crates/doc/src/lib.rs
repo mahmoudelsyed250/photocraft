@@ -542,6 +542,168 @@ pub struct VectorPreview {
     pub svg: Arc<Vec<u8>>,
 }
 
+/// How an Animated Pre-Comp maps parent timeline frames onto its internal timeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreCompTimeMode {
+    #[default]
+    Play,
+    Loop,
+    PingPong,
+    HoldFrame,
+}
+
+impl PreCompTimeMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Loop => "loop",
+            Self::PingPong => "pingPong",
+            Self::HoldFrame => "holdFrame",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "play" => Some(Self::Play),
+            "loop" => Some(Self::Loop),
+            "pingPong" => Some(Self::PingPong),
+            "holdFrame" => Some(Self::HoldFrame),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::Loop => "Loop",
+            Self::PingPong => "Ping-Pong",
+            Self::HoldFrame => "Hold Frame",
+        }
+    }
+}
+
+fn default_precomp_speed() -> f32 {
+    1.0
+}
+
+fn default_precomp_source_frames() -> usize {
+    1
+}
+
+fn default_precomp_source_fps() -> f32 {
+    24.0
+}
+
+/// Non-destructive timing parameters attached to an Animated Pre-Comp Smart Object.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PreCompTiming {
+    pub mode: PreCompTimeMode,
+    /// 0-based parent frame where child frame 0 begins; positive delays entry, negative trims head.
+    pub start_offset: i32,
+    #[serde(default = "default_precomp_speed")]
+    pub speed: f32,
+    /// 0-based child frame index used when `mode == PreCompTimeMode::HoldFrame`.
+    pub hold_frame: usize,
+    /// Cached child timeline duration (`>= 1`).
+    #[serde(default = "default_precomp_source_frames")]
+    pub source_frames: usize,
+    /// Cached child timeline FPS.
+    #[serde(default = "default_precomp_source_fps")]
+    pub source_fps: f32,
+}
+
+impl Default for PreCompTiming {
+    fn default() -> Self {
+        Self {
+            mode: PreCompTimeMode::Play,
+            start_offset: 0,
+            speed: 1.0,
+            hold_frame: 0,
+            source_frames: 1,
+            source_fps: 24.0,
+        }
+    }
+}
+
+impl PreCompTiming {
+    /// Clamps timing fields into safe finite ranges.
+    pub fn sanitize(&mut self) {
+        self.source_frames = self.source_frames.clamp(1, video::MAX_FRAMES);
+        if !self.source_fps.is_finite() || self.source_fps <= 1e-3 {
+            self.source_fps = 24.0;
+        }
+        self.speed = if self.speed.is_finite() { self.speed.clamp(0.05, 8.0) } else { 1.0 };
+        self.start_offset = self.start_offset.clamp(-100_000, 100_000);
+        self.hold_frame = self.hold_frame.min(self.source_frames - 1);
+    }
+
+    fn scaled_index(&self, parent_frame: usize, parent_fps: f32) -> Option<usize> {
+        let rel = (parent_frame as i64) - i64::from(self.start_offset);
+        if rel < 0 {
+            return None;
+        }
+        let fps_ratio = if parent_fps.is_finite() && parent_fps > 1e-3 && self.source_fps.is_finite() && self.source_fps > 1e-3 {
+            self.source_fps / parent_fps
+        } else {
+            1.0
+        };
+        let speed = if self.speed.is_finite() { self.speed.clamp(0.05, 8.0) } else { 1.0 };
+        let scaled = ((rel as f64) * f64::from(speed) * f64::from(fps_ratio)).floor() as i64;
+        if scaled < 0 {
+            return None;
+        }
+        usize::try_from(scaled).ok()
+    }
+
+    /// Maps `parent_frame` (at `parent_fps`) to a 0-based child frame index, or `None` when blank
+    /// before `start_offset`.
+    pub fn resolve_child_frame(&self, parent_frame: usize, parent_fps: f32) -> Option<usize> {
+        let n = self.source_frames.max(1);
+        if self.mode == PreCompTimeMode::HoldFrame {
+            return Some(self.hold_frame.min(n - 1));
+        }
+        let idx = self.scaled_index(parent_frame, parent_fps)?;
+        match self.mode {
+            PreCompTimeMode::Play => Some(idx.min(n - 1)),
+            PreCompTimeMode::Loop => Some(idx % n),
+            PreCompTimeMode::PingPong => {
+                if n == 1 {
+                    Some(0)
+                } else {
+                    let half = n - 1;
+                    let p = half * 2;
+                    let m = idx % p;
+                    Some(if m <= half { m } else { p - m })
+                }
+            }
+            PreCompTimeMode::HoldFrame => Some(self.hold_frame.min(n - 1)),
+        }
+    }
+
+    /// `true` when `parent_frame` starts a new loop cycle or ping-pong half-turn.
+    pub fn is_cycle_start(&self, parent_frame: usize, parent_fps: f32) -> bool {
+        let n = self.source_frames.max(1);
+        if n <= 1
+            || !matches!(self.mode, PreCompTimeMode::Loop | PreCompTimeMode::PingPong)
+            || parent_frame == 0
+            || (parent_frame as i64) <= i64::from(self.start_offset)
+        {
+            return false;
+        }
+        let (Some(cur), Some(prev)) = (self.scaled_index(parent_frame, parent_fps), self.scaled_index(parent_frame - 1, parent_fps)) else {
+            return false;
+        };
+        let period = match self.mode {
+            PreCompTimeMode::Loop => n,
+            PreCompTimeMode::PingPong => n - 1,
+            PreCompTimeMode::Play | PreCompTimeMode::HoldFrame => return false,
+        };
+        (cur / period) != (prev / period)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmartObject {
     /// Ordinary layer duplicates share this identity; independent contents receive a fresh one.
@@ -573,6 +735,8 @@ pub struct SmartObject {
     /// full projective map from source pixels to document pixels, row-major 3×3. It overrides
     /// `transform`, which then holds its affine approximation at the source origin.
     pub perspective: Option<[f64; 9]>,
+    /// Animated Pre-Comp timing settings (`None` for ordinary static Smart Objects).
+    pub precomp: Option<PreCompTiming>,
 }
 
 impl SmartObject {
@@ -591,6 +755,7 @@ impl SmartObject {
             warp: None,
             stack_mode: None,
             perspective: None,
+            precomp: None,
         }
     }
 
@@ -1796,6 +1961,23 @@ impl Document {
     pub fn top_layer(&self) -> Option<LayerId> {
         self.layers.last().map(|l| l.id)
     }
+
+    /// Whether any layer, at any depth, is an Animated Pre-Comp (`SmartObject::precomp.is_some()`).
+    pub fn has_animated_precomps(&self) -> bool {
+        let mut stack: Vec<(&Layer, usize)> = self.layers.iter().map(|l| (l, 0usize)).collect();
+        while let Some((layer, depth)) = stack.pop() {
+            match &layer.content {
+                LayerContent::Smart(sm) if sm.precomp.is_some() => return true,
+                LayerContent::Group(g) if depth < MAX_GROUP_DEPTH => {
+                    for child in &g.children {
+                        stack.push((child, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -2098,6 +2280,64 @@ mod tests {
             external_id,
             "external shared matte link must stay pointing to the original external matte"
         );
+    }
+
+    fn assert_precomp_modes() {
+        let play = PreCompTiming { mode: PreCompTimeMode::Play, start_offset: 2, source_frames: 4, ..PreCompTiming::default() };
+        let play_seq: Vec<Option<usize>> = (0..8).map(|f| play.resolve_child_frame(f, 24.0)).collect();
+        assert_eq!(play_seq, [None, None, Some(0), Some(1), Some(2), Some(3), Some(3), Some(3)]);
+        assert!((0..8).all(|f| !play.is_cycle_start(f, 24.0)));
+
+        let lp = PreCompTiming { mode: PreCompTimeMode::Loop, start_offset: 1, source_frames: 4, ..PreCompTiming::default() };
+        let lp_seq: Vec<Option<usize>> = (0..10).map(|f| lp.resolve_child_frame(f, 24.0)).collect();
+        assert_eq!(lp_seq, [None, Some(0), Some(1), Some(2), Some(3), Some(0), Some(1), Some(2), Some(3), Some(0)]);
+        assert_eq!((0..10).filter(|&f| lp.is_cycle_start(f, 24.0)).collect::<Vec<_>>(), [5, 9]);
+
+        let trimmed = PreCompTiming { mode: PreCompTimeMode::Loop, start_offset: -2, source_frames: 4, ..PreCompTiming::default() };
+        assert_eq!((0..3).map(|f| trimmed.resolve_child_frame(f, 24.0)).collect::<Vec<_>>(), [Some(2), Some(3), Some(0)]);
+        assert!(trimmed.is_cycle_start(2, 24.0));
+
+        let pp = PreCompTiming { mode: PreCompTimeMode::PingPong, start_offset: 0, source_frames: 4, ..PreCompTiming::default() };
+        let pp_seq: Vec<Option<usize>> = (0..10).map(|f| pp.resolve_child_frame(f, 24.0)).collect();
+        assert_eq!(pp_seq, [Some(0), Some(1), Some(2), Some(3), Some(2), Some(1), Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!((0..10).filter(|&f| pp.is_cycle_start(f, 24.0)).collect::<Vec<_>>(), [3, 6, 9]);
+
+        let hold = PreCompTiming { mode: PreCompTimeMode::HoldFrame, start_offset: 5, hold_frame: 99, source_frames: 4, ..PreCompTiming::default() };
+        assert_eq!([hold.resolve_child_frame(0, 24.0), hold.resolve_child_frame(10, 24.0)], [Some(3), Some(3)]);
+        assert!(!hold.is_cycle_start(4, 24.0));
+    }
+
+    fn assert_precomp_speed_fps_and_sanitize() {
+        let half = PreCompTiming { mode: PreCompTimeMode::Loop, speed: 0.5, source_frames: 4, ..PreCompTiming::default() };
+        let half_seq: Vec<Option<usize>> = (0..9).map(|f| half.resolve_child_frame(f, 24.0)).collect();
+        assert_eq!(half_seq, [Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), Some(3), Some(3), Some(0)]);
+        assert_eq!((0..9).filter(|&f| half.is_cycle_start(f, 24.0)).collect::<Vec<_>>(), [8]);
+
+        let dbl = PreCompTiming { mode: PreCompTimeMode::Loop, speed: 2.0, source_frames: 4, ..PreCompTiming::default() };
+        assert_eq!((0..4).map(|f| dbl.resolve_child_frame(f, 24.0)).collect::<Vec<_>>(), [Some(0), Some(2), Some(0), Some(2)]);
+        assert!(dbl.is_cycle_start(2, 24.0));
+
+        let slow_fps = PreCompTiming { mode: PreCompTimeMode::Loop, source_frames: 4, source_fps: 12.0, ..PreCompTiming::default() };
+        assert_eq!((0..4).map(|f| slow_fps.resolve_child_frame(f, 24.0)).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), Some(1)]);
+        let fast_fps = PreCompTiming { mode: PreCompTimeMode::Loop, source_frames: 4, source_fps: 48.0, ..PreCompTiming::default() };
+        assert_eq!((0..3).map(|f| fast_fps.resolve_child_frame(f, 24.0)).collect::<Vec<_>>(), [Some(0), Some(2), Some(0)]);
+
+        let mut dirty = PreCompTiming {
+            mode: PreCompTimeMode::HoldFrame,
+            start_offset: 999_999,
+            speed: f32::NAN,
+            hold_frame: 50,
+            source_frames: 0,
+            source_fps: -5.0,
+        };
+        dirty.sanitize();
+        assert_eq!((dirty.source_frames, dirty.source_fps, dirty.speed, dirty.start_offset, dirty.hold_frame), (1, 24.0, 1.0, 100_000, 0));
+    }
+
+    #[test]
+    fn precomp_timing_resolves_play_loop_ping_pong_hold_speed_and_offset() {
+        assert_precomp_modes();
+        assert_precomp_speed_fps_and_sanitize();
     }
 }
 

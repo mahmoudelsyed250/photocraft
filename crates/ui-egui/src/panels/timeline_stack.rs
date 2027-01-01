@@ -59,6 +59,7 @@ pub(crate) struct StackRowInfo {
     pub name: String,
     pub visible: bool,
     pub is_video: bool,
+    pub is_precomp: bool,
     pub is_group: bool,
     pub has_anim_fx: bool,
     pub has_motion_keys: bool,
@@ -159,7 +160,7 @@ pub(crate) fn drawn_layers_at_frame(doc: &Document, frame: usize) -> Vec<DrawnLa
     let mut out = Vec::new();
     for (_, _, layer) in doc.walk().into_iter().rev() {
         let Some(video) = &layer.video else { continue };
-        let Some(cid) = video.cel_at(frame).filter(|c| !c.is_empty()) else { continue };
+        let Some(cid) = video.effective_cel_at(frame).filter(|c| !c.is_empty()) else { continue };
         let kind = video.cel(cid).map_or(CelKind::Key, |c| c.kind);
         out.push(DrawnLayerInfo {
             id: layer.id,
@@ -200,7 +201,7 @@ pub(crate) fn group_drawn_count_at(doc: &Document, video_ids: &[LayerId], frame:
         if doc
             .layer(vid)
             .and_then(|l| l.video.as_ref())
-            .and_then(|v| v.cel_at(frame))
+            .and_then(|v| v.effective_cel_at(frame))
             .is_some_and(|c| !c.is_empty())
         {
             count += 1;
@@ -212,8 +213,43 @@ pub(crate) fn group_drawn_count_at(doc: &Document, video_ids: &[LayerId], frame:
 fn layer_drawn_at(doc: &Document, id: LayerId, frame: usize) -> bool {
     doc.layer(id)
         .and_then(|l| l.video.as_ref())
-        .and_then(|v| v.cel_at(frame))
+        .and_then(|v| v.effective_cel_at(frame))
         .is_some_and(|c| !c.is_empty())
+}
+
+fn group_has_visible_precomp(
+    doc: &Document,
+    group_id: LayerId,
+    active_layer: Option<LayerId>,
+    cur_frame: usize,
+    fps: f32,
+    mode: TimelineViewMode,
+) -> bool {
+    let Some(root) = doc.layer(group_id) else { return false };
+    let LayerContent::Group(g) = &root.content else { return false };
+    let mut stack: Vec<(&Layer, usize)> = g.children.iter().map(|c| (c, 0usize)).collect();
+    while let Some((layer, depth)) = stack.pop() {
+        match &layer.content {
+            LayerContent::Smart(sm) if sm.precomp.is_some() => {
+                if let Some(pc) = sm.precomp {
+                    let visible = match mode {
+                        TimelineViewMode::SingleRow | TimelineViewMode::StackAll => true,
+                        TimelineViewMode::StackAtFrame => pc.resolve_child_frame(cur_frame, fps).is_some() || active_layer == Some(layer.id),
+                    };
+                    if visible {
+                        return true;
+                    }
+                }
+            }
+            LayerContent::Group(child_group) if depth < MAX_GROUP_DEPTH => {
+                for child in &child_group.children {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,13 +267,18 @@ fn collect_tree_rows(
     if depth > MAX_GROUP_DEPTH {
         return;
     }
+    let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
     for layer in layers.iter().rev() {
         if let LayerContent::Group(g) = &layer.content {
             let desc_videos = group_descendant_video_ids(doc, layer.id);
+            let has_precomp = group_has_visible_precomp(doc, layer.id, active_layer, cur_frame, fps, mode);
             let keep = match mode {
-                TimelineViewMode::SingleRow | TimelineViewMode::StackAll => !desc_videos.is_empty() || include_static || active_layer == Some(layer.id),
+                TimelineViewMode::SingleRow | TimelineViewMode::StackAll => {
+                    !desc_videos.is_empty() || has_precomp || include_static || active_layer == Some(layer.id)
+                }
                 TimelineViewMode::StackAtFrame => {
                     active_layer == Some(layer.id)
+                        || has_precomp
                         || desc_videos.iter().any(|&vid| active_layer == Some(vid) || layer_drawn_at(doc, vid, cur_frame))
                 }
             };
@@ -252,6 +293,7 @@ fn collect_tree_rows(
                 name: layer.name.clone(),
                 visible: layer.visible,
                 is_video: false,
+                is_precomp: false,
                 is_group: true,
                 has_anim_fx: layer.anim_fx.is_some(),
                 has_motion_keys,
@@ -268,6 +310,31 @@ fn collect_tree_rows(
 
         let has_motion_keys = layer.anim_motion.as_deref().is_some_and(photocraft_doc::motion::LayerMotion::has_any_keys);
         let motion_enabled = layer.anim_motion.as_deref().is_some_and(|m| m.enabled);
+        if let LayerContent::Smart(sm) = &layer.content
+            && let Some(pc) = sm.precomp
+        {
+            let keep = match mode {
+                TimelineViewMode::SingleRow | TimelineViewMode::StackAll => true,
+                TimelineViewMode::StackAtFrame => pc.resolve_child_frame(cur_frame, fps).is_some() || active_layer == Some(layer.id),
+            };
+            if keep {
+                out.push(StackRowInfo {
+                    id: layer.id,
+                    name: layer.name.clone(),
+                    visible: layer.visible,
+                    is_video: false,
+                    is_precomp: true,
+                    is_group: false,
+                    has_anim_fx: layer.anim_fx.is_some(),
+                    has_motion_keys,
+                    motion_enabled,
+                    depth,
+                    collapsed: false,
+                    descendant_video_ids: Vec::new(),
+                });
+            }
+            continue;
+        }
         let Some(video) = &layer.video else {
             if include_static || active_layer == Some(layer.id) {
                 out.push(StackRowInfo {
@@ -275,6 +342,7 @@ fn collect_tree_rows(
                     name: layer.name.clone(),
                     visible: layer.visible,
                     is_video: false,
+                    is_precomp: false,
                     is_group: false,
                     has_anim_fx: layer.anim_fx.is_some(),
                     has_motion_keys,
@@ -288,7 +356,7 @@ fn collect_tree_rows(
         };
         let keep = match mode {
             TimelineViewMode::SingleRow | TimelineViewMode::StackAll => true,
-            TimelineViewMode::StackAtFrame => video.cel_at(cur_frame).is_some_and(|c| !c.is_empty()) || active_layer == Some(layer.id),
+            TimelineViewMode::StackAtFrame => video.effective_cel_at(cur_frame).is_some_and(|c| !c.is_empty()) || active_layer == Some(layer.id),
         };
         if keep {
             out.push(StackRowInfo {
@@ -296,6 +364,7 @@ fn collect_tree_rows(
                 name: layer.name.clone(),
                 visible: layer.visible,
                 is_video: true,
+                is_precomp: false,
                 is_group: false,
                 has_anim_fx: layer.anim_fx.is_some(),
                 has_motion_keys,
@@ -591,6 +660,105 @@ fn paint_stack_row_zoomed_out(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_precomp_row_bar(
+    painter: &egui::Painter,
+    t: &Tokens,
+    doc: &Document,
+    row: &StackRowInfo,
+    row_rect: Rect,
+    p: f32,
+    fps: f32,
+    len: usize,
+    first_vis: usize,
+    last_vis: usize,
+    is_active_row: bool,
+    active_precomp_drag: Option<(LayerId, i32)>,
+) {
+    let Some(pc) = doc.layer(row.id).and_then(|l| match &l.content {
+        LayerContent::Smart(sm) => sm.precomp,
+        _ => None,
+    }) else {
+        return;
+    };
+    let eff_offset = match active_precomp_drag {
+        Some((id, off)) if id == row.id => off,
+        _ => pc.start_offset,
+    };
+    let preview_pc = photocraft_doc::PreCompTiming { start_offset: eff_offset, ..pc };
+    let vis_x0 = row_rect.left() + first_vis as f32 * p;
+    let vis_x1 = (row_rect.left() + (last_vis + 1) as f32 * p).max(vis_x0 + 1.0);
+    let bg_rect = Rect::from_min_max(pos2(vis_x0, row_rect.top() + 2.0), pos2(vis_x1, row_rect.bottom() - 2.0));
+    painter.rect_filled(bg_rect, egui::CornerRadius::from(2.0), empty_slot_fill(t));
+
+    let len_i64 = len as i64;
+    let (body_start, body_end, tail_range) = match preview_pc.mode {
+        photocraft_doc::PreCompTimeMode::HoldFrame => (0i64, len_i64, None),
+        photocraft_doc::PreCompTimeMode::Loop | photocraft_doc::PreCompTimeMode::PingPong => {
+            let s = i64::from(eff_offset).clamp(0, len_i64);
+            (s, len_i64, None)
+        }
+        photocraft_doc::PreCompTimeMode::Play => {
+            let fps_ratio = if fps.is_finite() && fps > 1e-3 && pc.source_fps.is_finite() && pc.source_fps > 1e-3 {
+                pc.source_fps / fps
+            } else {
+                1.0
+            };
+            let speed = if pc.speed.is_finite() { pc.speed.clamp(0.05, 8.0) } else { 1.0 };
+            let span = ((pc.source_frames.max(1) as f64) / (f64::from(speed) * f64::from(fps_ratio))).ceil().max(1.0) as i64;
+            let raw_start = i64::from(eff_offset);
+            let raw_end = raw_start.saturating_add(span);
+            let s = raw_start.clamp(0, len_i64);
+            let e = raw_end.clamp(s, len_i64);
+            let tail = (e < len_i64).then_some((e, len_i64));
+            (s, e, tail)
+        }
+    };
+
+    if let Some((ts, te)) = tail_range
+        && te > ts
+    {
+        let tx0 = row_rect.left() + ts as f32 * p;
+        let tx1 = (row_rect.left() + te as f32 * p).max(tx0 + 1.0);
+        let tail_rect = Rect::from_min_max(pos2(tx0, row_rect.top() + 3.0), pos2(tx1, row_rect.bottom() - 3.0));
+        painter.rect_filled(tail_rect, egui::CornerRadius::from(t.radius_sm), t.accent_soft.gamma_multiply(0.45));
+        painter.rect_stroke(tail_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, t.accent_border.gamma_multiply(0.55)), StrokeKind::Inside);
+    }
+
+    if body_end > body_start {
+        let bx0 = row_rect.left() + body_start as f32 * p;
+        let bx1 = (row_rect.left() + body_end as f32 * p).max(bx0 + 2.0);
+        let bar_rect = Rect::from_min_max(pos2(bx0, row_rect.top() + 2.0), pos2(bx1, row_rect.bottom() - 2.0));
+        let fill = if is_active_row { t.accent_soft } else { t.accent_soft.gamma_multiply(0.75) };
+        let stroke = if is_active_row { t.accent } else { t.accent_border };
+        painter.rect_filled(bar_rect, egui::CornerRadius::from(t.radius_sm), fill);
+        painter.rect_stroke(bar_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, stroke), StrokeKind::Inside);
+
+        let mut last_div_x: Option<f32> = None;
+        for f in first_vis..=last_vis {
+            if preview_pc.is_cycle_start(f, fps) {
+                let cx = row_rect.left() + f as f32 * p + 0.75;
+                if cx > bar_rect.left() + 1.0 && cx < bar_rect.right() - 1.0 && last_div_x.is_none_or(|px| cx - px >= 3.0) {
+                    painter.line_segment([pos2(cx, bar_rect.top() + 1.0), pos2(cx, bar_rect.bottom() - 1.0)], Stroke::new(1.5, t.accent));
+                    last_div_x = Some(cx);
+                }
+            }
+        }
+
+        if bar_rect.width() >= 28.0 {
+            let label = format!("PRE-COMP \u{00B7} {} \u{00B7} {}f", preview_pc.mode.label(), preview_pc.source_frames);
+            let clip = bar_rect.shrink2(vec2(6.0, 1.0));
+            painter.with_clip_rect(clip).text(
+                pos2(clip.left(), clip.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::monospace(9.5),
+                t.accent_text,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_stack_row_cells_body(
     painter: &egui::Painter,
     t: &Tokens,
@@ -599,6 +767,7 @@ fn paint_stack_row_cells_body(
     row_rect: Rect,
     p: f32,
     fps: f32,
+    len: usize,
     video: Option<&VideoData>,
     first_vis: usize,
     last_vis: usize,
@@ -608,6 +777,7 @@ fn paint_stack_row_cells_body(
     is_active_row: bool,
     selection: &TimelineSelection,
     active_stretch: Option<(usize, i32)>,
+    active_precomp_drag: Option<(LayerId, i32)>,
 ) {
     if row.is_group {
         paint_group_summary_cells(
@@ -623,6 +793,10 @@ fn paint_stack_row_cells_body(
             last_vis,
             cur,
         );
+        return;
+    }
+    if row.is_precomp {
+        paint_precomp_row_bar(painter, t, doc, row, row_rect, p, fps, len, first_vis, last_vis, is_active_row, active_precomp_drag);
         return;
     }
     let Some(v) = video else {
@@ -699,7 +873,7 @@ fn paint_stack_row_cells_body(
             painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), fill);
             painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, border_col), StrokeKind::Inside);
             for f in head..=tail {
-                let ov = v.overrides.at(f);
+                let ov = v.resolved_source_frame(f).and_then(|s| v.overrides.at(s));
                 let is_hidden = ov.and_then(|o| o.visible) == Some(false);
                 let fx_ov = ov.and_then(|o| o.fx_enabled);
                 if is_hidden || fx_ov.is_some() {
@@ -750,6 +924,7 @@ fn paint_stack_row_cells(
     row_rect: Rect,
     p: f32,
     fps: f32,
+    len: usize,
     video: Option<&VideoData>,
     first_vis: usize,
     last_vis: usize,
@@ -759,9 +934,10 @@ fn paint_stack_row_cells(
     is_active_row: bool,
     selection: &TimelineSelection,
     active_stretch: Option<(usize, i32)>,
+    active_precomp_drag: Option<(LayerId, i32)>,
 ) {
     paint_stack_row_cells_body(
-        painter, t, doc, row, row_rect, p, fps, video, first_vis, last_vis, draw_start, draw_end, cur, is_active_row, selection, active_stretch,
+        painter, t, doc, row, row_rect, p, fps, len, video, first_vis, last_vis, draw_start, draw_end, cur, is_active_row, selection, active_stretch, active_precomp_drag,
     );
     if row.has_motion_keys
         && let Some(motion) = doc.layer(row.id).and_then(|l| l.anim_motion.as_deref())
@@ -959,12 +1135,45 @@ fn render_inline_rename(ui: &mut egui::Ui, row: &StackRowInfo, body_rect: Rect, 
     true
 }
 
+fn show_precomp_context_items(ui: &mut egui::Ui, layer_id: LayerId, pc: photocraft_doc::PreCompTiming, out: &mut StripActions) {
+    if ui.button(tl!("Edit Pre-Comp")).clicked() {
+        out.stop = true;
+        out.actions.push(("layer.smartObjects.editContents", json!({ "layer": layer_id.0 })));
+        ui.close();
+    }
+    ui.menu_button(tl!("Time Mode"), |ui| {
+        for m in [
+            photocraft_doc::PreCompTimeMode::Play,
+            photocraft_doc::PreCompTimeMode::Loop,
+            photocraft_doc::PreCompTimeMode::PingPong,
+            photocraft_doc::PreCompTimeMode::HoldFrame,
+        ] {
+            if ui.selectable_label(pc.mode == m, tl!(m.label())).clicked() {
+                out.stop = true;
+                out.actions.push(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer_id.0, "mode": m.id() })));
+                ui.close();
+            }
+        }
+    });
+    if ui.button(tl!("Make Unique")).clicked() {
+        out.stop = true;
+        out.actions.push(("layer.smartObjects.newSmartObjectViaCopy", json!({ "layer": layer_id.0 })));
+        ui.close();
+    }
+    if ui.button(tl!("Unpack to Group")).clicked() {
+        out.stop = true;
+        out.actions.push(("layer.smartObjects.convertToLayers", json!({ "layer": layer_id.0 })));
+        ui.close();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_stack_layer_context_menu(
     resp: &egui::Response,
     ctx: &egui::Context,
     row: &StackRowInfo,
     video: Option<&VideoData>,
+    precomp: Option<photocraft_doc::PreCompTiming>,
     selected_range: Option<(usize, usize)>,
     merge_ids: &[u64],
     multi_layer_merge: Option<(Vec<u64>, Vec<usize>)>,
@@ -973,6 +1182,10 @@ fn show_stack_layer_context_menu(
 ) {
     resp.context_menu(|ui| {
         ui.set_min_width(215.0);
+        if let Some(pc) = precomp {
+            show_precomp_context_items(ui, row.id, pc, out);
+            ui.separator();
+        }
         if ui.button(tl!("Rename")).clicked() {
             stack_col.rename = Some((row.id, row.name.clone()));
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("tl-row-rename", row.id.0))));
@@ -1132,6 +1345,11 @@ fn render_left_header_badges(ui: &mut egui::Ui, app: &PhotocraftApp, t: &Tokens,
         crate::icons::paint(ui, ficon_rect, if row.collapsed { "folder" } else { "folder-open" }, 11.5, t.accent_text);
         return ficon_rect.right() + 3.0;
     }
+    if row.is_precomp {
+        let icon_rect = Rect::from_min_size(pos2(text_left, row_rect.top() + 4.0), vec2(14.0, 18.0));
+        crate::icons::paint(ui, icon_rect, "layers", 11.5, t.accent);
+        return icon_rect.right() + 3.0;
+    }
     if row.is_video {
         let muted = app.ui.timeline.onion.muted_layers.contains(&row.id.0);
         let dot_rect = Rect::from_min_size(pos2(text_left, row_rect.top() + 5.0), vec2(11.0, 16.0));
@@ -1210,11 +1428,15 @@ fn render_left_header_body(
     };
     let multi_merge = selection_multi_layer_range(selection);
     let layer_video = app.session.active().and_then(|st| st.doc.layer(row.id)).and_then(|l| l.video.as_ref());
+    let layer_precomp = app.session.active().and_then(|st| st.doc.layer(row.id)).and_then(|l| match &l.content {
+        LayerContent::Smart(sm) => sm.precomp,
+        _ => None,
+    });
     let sel_range = selection
         .layer_frames(row.id)
         .filter(|s| s.len() >= 2)
         .and_then(|s| Some((*s.first()?, *s.last()?)));
-    show_stack_layer_context_menu(&sel_resp, ui.ctx(), row, layer_video, sel_range, &merge_ids, multi_merge, stack_col, out);
+    show_stack_layer_context_menu(&sel_resp, ui.ctx(), row, layer_video, layer_precomp, sel_range, &merge_ids, multi_merge, stack_col, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1919,6 +2141,123 @@ fn update_stack_row_hover_cursor(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn interact_precomp_row(
+    ui: &mut egui::Ui,
+    row: &StackRowInfo,
+    pc: photocraft_doc::PreCompTiming,
+    vis_rect: Rect,
+    grid_origin_x: f32,
+    p: f32,
+    len: usize,
+    cur: usize,
+    is_active_row: bool,
+    strip_drag: &mut Option<StripDrag>,
+    scrub: &mut ScrubDragState,
+    out: &mut StripActions,
+) {
+    let resp = ui.interact(vis_rect, ui.make_persistent_id(("tl-stack-precomp-row", row.id.0)), Sense::click_and_drag());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if matches!(*strip_drag, Some(StripDrag::PreCompOffset { layer_id, .. }) if layer_id == row.id)
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        *strip_drag = None;
+    }
+    let clamped_frame_at = |pos: egui::Pos2| {
+        let cx = pos.x.clamp(scrub.vis_left, scrub.vis_right);
+        (((cx - grid_origin_x) / p).floor() as isize).clamp(0, (len.saturating_sub(1)) as isize) as usize
+    };
+    if resp.drag_started() {
+        let press_pos = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()));
+        if press_pos.is_some_and(|pos| is_near_stack_playhead(pos, grid_origin_x, p, cur)) {
+            *strip_drag = Some(StripDrag::Scrub);
+        } else {
+            let start_x = press_pos.map_or(vis_rect.left(), |pos| pos.x);
+            *strip_drag = Some(StripDrag::PreCompOffset {
+                layer_id: row.id,
+                orig_offset: pc.start_offset,
+                start_x,
+                delta_frames: 0,
+            });
+            out.stop = true;
+        }
+    }
+    if resp.dragged() {
+        let pos_opt = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())));
+        match strip_drag {
+            Some(StripDrag::PreCompOffset { layer_id, start_x, delta_frames, .. }) if *layer_id == row.id => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                if let Some(pos) = pos_opt {
+                    *delta_frames = ((pos.x - *start_x) / p.max(1e-3)).round() as i32;
+                }
+            }
+            Some(StripDrag::Scrub) => {
+                if let Some(pos) = pos_opt {
+                    out.stop = true;
+                    let scroll_x = (scrub.vis_left - grid_origin_x).max(0.0);
+                    let dt = ui.input(|i| i.unstable_dt);
+                    let (target, edge_sx) = timeline_ruler::scrub_frame_with_edge_scroll(timeline_ruler::ScrubEdgeParams {
+                        pointer_x: pos.x,
+                        vis_left: scrub.vis_left,
+                        vis_right: scrub.vis_right,
+                        scroll_x,
+                        max_scroll_x: scrub.max_scroll_x,
+                        pitch: p,
+                        duration: len,
+                        dt,
+                    });
+                    scrub.target = Some(target);
+                    if let Some(esx) = edge_sx {
+                        scrub.edge_scroll_x = Some(esx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if resp.drag_stopped() {
+        match strip_drag.take() {
+            Some(StripDrag::PreCompOffset { layer_id, orig_offset, delta_frames, .. }) if layer_id == row.id && delta_frames != 0 => {
+                let new_offset = orig_offset.saturating_add(delta_frames).clamp(-100_000, 100_000);
+                out.stop = true;
+                out.actions.push(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer_id.0, "startOffset": new_offset })));
+            }
+            Some(StripDrag::Scrub) => {
+                if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))) {
+                    let target = clamped_frame_at(pos);
+                    out.stop = true;
+                    out.scrubbed_frame = Some(target);
+                    out.scrub_is_drag = false;
+                    if target != cur {
+                        out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
+    {
+        let target = clamped_frame_at(pos);
+        out.stop = true;
+        out.scrubbed_frame = Some(target);
+        out.scrub_is_drag = false;
+        if target != cur {
+            out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+        }
+        if !is_active_row {
+            out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
+        }
+    }
+    resp.context_menu(|ui| {
+        ui.set_min_width(185.0);
+        show_precomp_context_items(ui, row.id, pc, out);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn interact_stack_row(
     ui: &mut egui::Ui,
     rows: &[StackRowInfo],
@@ -1934,6 +2273,7 @@ fn interact_stack_row(
     last_vis: usize,
     active_layer: Option<LayerId>,
     v: Option<&VideoData>,
+    precomp: Option<photocraft_doc::PreCompTiming>,
     work_cropped: bool,
     has_clip: bool,
     link_tracks: bool,
@@ -1955,6 +2295,10 @@ fn interact_stack_row(
     let vis_x1 = (grid_origin_x + (last_vis + 1) as f32 * p).max(vis_x0 + 1.0);
     let vis_row_rect = Rect::from_min_max(pos2(vis_x0, row_rect.top()), pos2(vis_x1, row_rect.bottom()));
 
+    if let Some(pc) = precomp.filter(|_| row.is_precomp) {
+        interact_precomp_row(ui, row, pc, vis_row_rect, grid_origin_x, p, len, cur, is_active_row, strip_drag, scrub, out);
+        return;
+    }
     if !row.is_video {
         interact_stack_static_row(ui, row, vis_row_rect, grid_origin_x, p, len, cur, is_active_row, strip_drag, scrub, out);
         return;
@@ -2211,6 +2555,7 @@ fn resolve_pinned_active_layer(doc: &Document, active_layer: Option<LayerId>) ->
         name: pick.name.clone(),
         visible: pick.visible,
         is_video: true,
+        is_precomp: false,
         is_group: false,
         has_anim_fx: pick.anim_fx.is_some(),
         has_motion_keys,
@@ -2270,7 +2615,7 @@ fn render_pinned_active_layer_strip(
         let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
         let clipped = ui.painter().with_clip_rect(track_rect);
         clipped.rect_filled(track_rect, egui::CornerRadius::ZERO, t.chrome);
-        paint_stack_row_cells(&clipped, t, doc, row, full_row_rect, p, fps, v, first_vis, last_vis, d_start, d_end, cur, true, selection, None);
+        paint_stack_row_cells(&clipped, t, doc, row, full_row_rect, p, fps, len, v, first_vis, last_vis, d_start, d_end, cur, true, selection, None, None);
         clipped.line_segment([track_rect.left_bottom(), track_rect.right_bottom()], Stroke::new(1.0, t.card_border));
         if (first_vis..=last_vis).contains(&cur) {
             let ph_x = content_x0 + (cur as f32 + 0.5) * p;
@@ -2581,6 +2926,12 @@ fn render_stack_grid_rows(
     motion_ui: &mut MotionRowUiState<'_>,
     out: &mut StripActions,
 ) {
+    let active_precomp_drag = match *strip_drag {
+        Some(StripDrag::PreCompOffset { layer_id, orig_offset, delta_frames, .. }) => {
+            Some((layer_id, orig_offset.saturating_add(delta_frames)))
+        }
+        _ => None,
+    };
     if let Some((first_vr, last_vr)) = vis_vrows {
         for vr_idx in first_vr..=last_vr {
             let Some(vr) = vrows.get(vr_idx) else { continue };
@@ -2588,10 +2939,15 @@ fn render_stack_grid_rows(
             match vr.kind {
                 StackVisualRowKind::Layer(r_idx) => {
                     let Some(row) = rows.get(r_idx) else { continue };
-                    let v = doc.layer(row.id).and_then(|l| l.video.as_ref());
+                    let layer = doc.layer(row.id);
+                    let v = layer.and_then(|l| l.video.as_ref());
+                    let precomp = layer.and_then(|l| match &l.content {
+                        LayerContent::Smart(sm) => sm.precomp,
+                        _ => None,
+                    });
                     let (d_start, d_end) = expand_draw_bounds(v, first_vis, last_vis, len);
                     let is_active_row = active_layer == Some(row.id);
-                    paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, tl.fps, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selection, active_stretch);
+                    paint_stack_row_cells(ui.painter(), t, doc, row, row_rect, p, tl.fps, len, v, first_vis, last_vis, d_start, d_end, cur, is_active_row, selection, active_stretch, active_precomp_drag);
                     interact_stack_row(
                         ui,
                         rows,
@@ -2607,6 +2963,7 @@ fn render_stack_grid_rows(
                         last_vis,
                         active_layer,
                         v,
+                        precomp,
                         tl.work_start > 0 || tl.work_end < tl.duration,
                         has_clip,
                         link_tracks,
@@ -3341,5 +3698,67 @@ pub(crate) fn multi_track_stack_view(
         out.scrubbed_frame = Some(target);
         out.scrub_is_drag = true;
         out.actions.push(("timeline.setFrame", json!({ "frame": target })));
+    }
+}
+
+#[cfg(test)]
+mod live_loop_stack_tests {
+    use super::*;
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::{Cel, VideoLoop, VideoLoopAfterEnd, VideoLoopMode};
+    use photocraft_geom::Size;
+    use photocraft_raster::Surface;
+
+    #[test]
+    fn live_loop_layers_remain_visible_in_at_current_frame_and_group_counts() {
+        let fmt = PixelFormat::RGBA8;
+        let mut s0 = Surface::new(fmt);
+        s0.write_pixel(0, 0, &[1.0, 0.0, 0.0, 1.0]);
+        let mut s1 = Surface::new(fmt);
+        s1.write_pixel(1, 1, &[0.0, 0.0, 1.0, 1.0]);
+
+        let mut video = VideoData::from_cels(
+            vec![Cel::blank(fmt), Cel::from_surface(s0), Cel::from_surface(s1)],
+            vec![CelId(1), CelId(2), CelId::EMPTY, CelId::EMPTY, CelId::EMPTY, CelId::EMPTY],
+            24.0,
+        );
+        video.live_loop = VideoLoop {
+            mode: VideoLoopMode::Loop,
+            from: 0,
+            to: 1,
+            repeats: None,
+            start_offset: 2,
+            after_end: VideoLoopAfterEnd::Blank,
+        };
+        let mut anim_layer = Layer::raster("Walk", fmt);
+        anim_layer.video = Some(video);
+        let anim_id = anim_layer.id;
+        let group = Layer::group("Character", vec![anim_layer]);
+        let group_id = group.id;
+
+        let mut doc = Document::new("loop-vis", Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline::new(8, 24.0));
+        doc.layers.push(group);
+
+        let desc = group_descendant_video_ids(&doc, group_id);
+        assert_eq!(desc, [anim_id]);
+
+        // Frame 0 & 1 are before start_offset (= Blank): not drawn anywhere.
+        assert!(!layer_drawn_at(&doc, anim_id, 0));
+        assert!(drawn_layers_at_frame(&doc, 0).is_empty());
+        assert_eq!(group_drawn_count_at(&doc, &desc, 0), 0);
+
+        // Frame 2 (start of cycle 0) and Frame 5 (echo frame beyond raw drawn cels) are both active!
+        for f in [2usize, 5] {
+            assert!(layer_drawn_at(&doc, anim_id, f), "frame {f} must report drawn via Live Loop");
+            let drawn = drawn_layers_at_frame(&doc, f);
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(drawn[0].id, anim_id);
+            assert_eq!(group_drawn_count_at(&doc, &desc, f), 1);
+
+            let rows = stack_visible_layers(&doc, None, f, TimelineViewMode::StackAtFrame, false, &BTreeSet::new());
+            let ids: Vec<LayerId> = rows.iter().map(|r| r.id).collect();
+            assert_eq!(ids, [group_id, anim_id], "StackAtFrame must keep group & looped layer visible at frame {f}");
+        }
     }
 }

@@ -215,6 +215,7 @@ fn layer_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
     pct_slider(app, ui, layer, "fill", crate::i18n::tr_ctx(crate::i18n::current(), "layers", "Fill"), layer.fill_opacity);
     ui.add_space(6.0);
     crate::layer_props_ui::track_matte_section(app, ui, layer);
+    crate::layer_props_ui::precomp_section(app, ui, layer);
 }
 
 /// An Opacity or Fill (`key`) slider, applied as it moves: a drag is one history step, as with the

@@ -297,6 +297,7 @@ pub enum StripDrag {
     Stretch { head: usize, start_x: f32, delta: i32 },
     RangeSelect { anchor_layer: LayerId, anchor_frame: usize, additive: bool },
     MoveSelection { grab_layer: LayerId, grab_frame: usize, delta: i32, target_layer: Option<LayerId> },
+    PreCompOffset { layer_id: LayerId, orig_offset: i32, start_x: f32, delta_frames: i32 },
 }
 
 /// Anchor cell `(layer, frame)` for Shift+Click / Ctrl+Shift+Click range selection.
@@ -2075,6 +2076,66 @@ pub(crate) fn direct_cel_run_tail(v: &VideoData, cid: CelId, head: usize, draw_e
     tail
 }
 
+fn collect_live_loop_cycle_dividers(v: &VideoData, origin_x: f32, p: f32, draw_start: usize, draw_end: usize, out: &mut Vec<f32>) {
+    if v.is_empty() || !v.live_loop.is_active() {
+        return;
+    }
+    let last_idx = v.exposure.len() - 1;
+    let from = v.live_loop.from.min(last_idx);
+    let to = v.live_loop.to.clamp(from, last_idx);
+    let span_len = to - from + 1;
+    let loop_start = from.saturating_add(v.live_loop.start_offset);
+    let mut push_x = |frame: usize| {
+        let cx = origin_x + frame as f32 * p + 0.75;
+        if out.last().is_none_or(|&prev| cx - prev >= 3.0) {
+            out.push(cx);
+        }
+    };
+    match (v.live_loop.mode, span_len) {
+        (photocraft_doc::VideoLoopMode::Off, _) => {}
+        (photocraft_doc::VideoLoopMode::Loop, _) | (photocraft_doc::VideoLoopMode::PingPong, 1) => {
+            let step = span_len.max(1);
+            let max_rel = v.live_loop.repeats.map(|n| (n.max(1) as usize).saturating_mul(step));
+            let first_rel = if v.live_loop.start_offset > 0 { 0 } else { step };
+            let first_f = loop_start.saturating_add(first_rel);
+            let mut f = if first_f < draw_start {
+                let k = (draw_start - first_f).div_ceil(step);
+                first_f.saturating_add(k.saturating_mul(step))
+            } else {
+                first_f
+            };
+            while f <= draw_end {
+                if max_rel.is_some_and(|mr| f.saturating_sub(loop_start) >= mr) {
+                    break;
+                }
+                push_x(f);
+                f = f.saturating_add(step);
+            }
+        }
+        (photocraft_doc::VideoLoopMode::PingPong, _) => {
+            let half = span_len - 1;
+            let max_rel = v.live_loop.repeats.map(|n| 1usize.saturating_add((n.max(1) as usize).saturating_mul(half)));
+            if v.live_loop.start_offset > 0 && (draw_start..=draw_end).contains(&loop_start) && max_rel.is_none_or(|mr| mr > 0) {
+                push_x(loop_start);
+            }
+            let first_f = loop_start.saturating_add(span_len);
+            let mut f = if first_f < draw_start {
+                let k = (draw_start - first_f).div_ceil(half);
+                first_f.saturating_add(k.saturating_mul(half))
+            } else {
+                first_f
+            };
+            while f <= draw_end {
+                if max_rel.is_some_and(|mr| f.saturating_sub(loop_start) >= mr) {
+                    break;
+                }
+                push_x(f);
+                f = f.saturating_add(half);
+            }
+        }
+    }
+}
+
 /// Paints coalesced drawn-cel blocks for zoomed-out strips (`p < 4.0`), merging gaps smaller than `1px`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_coalesced_cel_blocks(
@@ -2104,12 +2165,15 @@ pub(crate) fn paint_coalesced_cel_blocks(
     };
     let stride = if p < 1.0 { (1.0 / p.max(1e-4)).floor().max(1.0) as usize } else { 1 };
     let loop_on = v.live_loop.is_active();
+    let mut dividers: Vec<f32> = Vec::new();
     let mut i = draw_start;
     while i <= draw_end {
         let (cid, is_echo, is_cycle_start) = coalesced_slot_info(v, i, loop_on);
-        if is_cycle_start {
+        if stride == 1 && is_cycle_start {
             let cx = origin_x + i as f32 * p + 0.75;
-            painter.line_segment([pos2(cx, body_top), pos2(cx, body_bottom)], Stroke::new(1.5, t.accent));
+            if dividers.last().is_none_or(|&prev| cx - prev >= 3.0) {
+                dividers.push(cx);
+            }
         }
         if !is_drawn_cel(Some(v), cid) {
             i = i.saturating_add(stride);
@@ -2138,6 +2202,12 @@ pub(crate) fn paint_coalesced_cel_blocks(
     }
     if let Some(last) = pending {
         flush(last);
+    }
+    if loop_on && stride > 1 {
+        collect_live_loop_cycle_dividers(v, origin_x, p, draw_start, draw_end, &mut dividers);
+    }
+    for cx in dividers {
+        painter.line_segment([pos2(cx, body_top), pos2(cx, body_bottom)], Stroke::new(1.5, t.accent));
     }
 }
 
@@ -4334,7 +4404,7 @@ pub(crate) fn update_cell_drag(
             let raw = hovered as i32 - *grab_frame as i32;
             *delta = raw.max(-(min_f as i32));
         }
-        None => {}
+        Some(StripDrag::PreCompOffset { .. }) | None => {}
     }
 }
 

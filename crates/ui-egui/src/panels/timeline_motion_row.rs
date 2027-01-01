@@ -838,6 +838,7 @@ mod tests {
             name: name.to_owned(),
             visible: true,
             is_video: true,
+            is_precomp: false,
             is_group: false,
             has_anim_fx: false,
             has_motion_keys,

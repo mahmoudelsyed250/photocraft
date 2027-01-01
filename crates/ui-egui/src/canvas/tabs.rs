@@ -93,6 +93,7 @@ fn documents(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.tab_strip = Some(tabs(app, ui));
         ui.spacing_mut().item_spacing.y = spacing;
         drop_slot_line(app, ui);
+        precomp_return_banner(app, ui);
         // A tab click switches documents before any canvas is drawn this frame.
         publish_shown(app);
     }
@@ -757,6 +758,51 @@ fn drop_slot_line(app: &mut PhotocraftApp, ui: &egui::Ui) {
         return;
     };
     crate::widgets::drop_line(ui, r, after, true, &crate::theme::Tokens::get(ui.ctx()));
+}
+
+/// Breadcrumb return bar shown when editing an Animated Pre-Comp child document tab.
+fn precomp_return_banner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let banner_info = app.session.active().and_then(|st| {
+        let child_id = st.doc.id;
+        let child_name = st.doc.name.clone();
+        let link = app.session.smart_links.iter().find(|l| l.child == child_id)?;
+        let parent_st = app.session.documents().iter().find(|d| d.doc.id == link.parent)?;
+        let is_precomp = parent_st.doc.layer(link.layer).is_some_and(|l| {
+            matches!(&l.content, photocraft_doc::LayerContent::Smart(sm) if sm.precomp.is_some())
+        });
+        is_precomp.then(|| (child_name, parent_st.doc.name.clone()))
+    });
+    let Some((child_name, parent_name)) = banner_info else {
+        return;
+    };
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, t.accent_soft);
+    ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.accent_border));
+
+    let mut save_and_return = false;
+    let inner = rect.shrink2(egui::vec2(10.0, 2.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+            crate::icons::paint(ui, icon_rect, "layers", 13.0, t.accent);
+            ui.label(egui::RichText::new(format!("Pre-Comp: {child_name}")).strong().color(t.text));
+            ui.label(egui::RichText::new(format!("from {parent_name}")).color(t.text_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::widgets::primary_button(ui, tl!("Save & Return"), 0.0).clicked() {
+                    save_and_return = true;
+                }
+            });
+        });
+    });
+
+    if save_and_return
+        && let Err(e) = app.run("layer.smartObjects.saveAndReturn", json!({}))
+    {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
 }
 
 /// A Photoshop-style tab's close button and where its title starts. Photoshop puts the × after the

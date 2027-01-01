@@ -147,6 +147,7 @@ pub fn source_cache_bytes() -> usize {
 /// Drop every cached source composite (Edit › Purge › All, closing a document with smart
 /// objects). Returns the bytes released.
 pub fn purge_source_cache() -> usize {
+    super::precomp::purge_precomp_caches();
     let mut c = cache();
     let freed = c.iter().map(|e| e.bytes).sum();
     c.clear();

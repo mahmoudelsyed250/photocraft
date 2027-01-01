@@ -136,10 +136,28 @@ pub(super) fn edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
 /// parent) and marks it saved. Returns false if `index` isn't an Edit Contents document.
 pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
     let Some(st) = s.docs.get(index) else { return Ok(false) };
-    let child = st.doc.clone();
+    let mut child = (*st.doc).clone();
     let Some(link) = s.smart_links.iter().find(|l| l.child == child.id).copied() else { return Ok(false) };
     let parent = s.docs.iter().position(|d| d.doc.id == link.parent).ok_or_else(|| other("the smart object's document was closed"))?;
+    crate::video_cmds::store(&mut child);
+    let mut visited = Vec::new();
+    if let Some(parent_st) = s.docs.get(parent)
+        && let Some(parent_layer) = parent_st.doc.layer(link.layer)
+        && let LayerContent::Smart(sm) = &parent_layer.content
+        && let Some((_, old_bytes)) = source_bytes(&parent_st.doc.metadata, &sm.source)
+    {
+        visited.push(*blake3::hash(&old_bytes).as_bytes());
+    }
+    let nested_depth = super::precomp::max_precomp_nesting_depth(&child, &mut visited, 1)?;
+    if nested_depth > super::precomp::MAX_PRECOMP_DEPTH {
+        return Err(other(format!(
+            "Animated Pre-Comp nesting cannot exceed {} levels",
+            super::precomp::MAX_PRECOMP_DEPTH
+        )));
+    }
     let bytes = Arc::new(encode_source(&child)?);
+    let child_frames = child.timeline.as_ref().map_or(1, |t| t.duration.max(1));
+    let child_fps = child.timeline.as_ref().map(|t| t.fps);
     let prev = s.active;
     s.active = Some(parent);
     s.note_active_change();
@@ -148,6 +166,7 @@ pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
         if ids.is_empty() {
             return Err(other("the smart object's instances were removed"));
         }
+        let mut any_precomp = false;
         for id in ids {
             let sm = smart_mut(doc, id)?;
             let name = match &sm.source {
@@ -156,8 +175,25 @@ pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
             };
             let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
             sm.source = SmartSource::Embedded { file_name: format!("{stem}.pcraft"), bytes: bytes.clone() };
+            let is_precomp = if let Some(pc) = sm.precomp.as_mut() {
+                pc.source_frames = child_frames;
+                if let Some(fps) = child_fps {
+                    pc.source_fps = fps;
+                }
+                pc.sanitize();
+                any_precomp = true;
+                true
+            } else {
+                false
+            };
             detach_psd(doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?);
-            refresh_or_fail(doc, id)?;
+            if !is_precomp {
+                refresh_or_fail(doc, id)?;
+            }
+        }
+        if any_precomp {
+            let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+            super::precomp::sync_precomps_at_frame(doc, cur);
         }
         Ok(())
     });

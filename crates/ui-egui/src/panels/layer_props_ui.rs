@@ -242,6 +242,7 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
         }
     }
     track_matte_section(app, ui, layer);
+    precomp_section(app, ui, layer);
     // Gradient fills: their gradient first, as in Photoshop's Properties panel.
     let gradient = matches!(layer.content, LayerContent::Fill(photocraft_doc::Fill::Gradient { .. }));
     if gradient {
@@ -395,6 +396,111 @@ fn track_matte_mode_change_params(
         json!({"layer": layer_id.0, "mode": mode.id(), "source": cid.0})
     } else {
         json!({"layer": layer_id.0, "mode": mode.id()})
+    }
+}
+
+fn precomp_i32_field(ui: &mut egui::Ui, id: egui::Id, label: &str, current: i32, range: std::ops::RangeInclusive<i32>, suffix: &str) -> Option<i32> {
+    let mut val = ui.data(|d| d.get_temp::<i32>(id)).unwrap_or(current);
+    let mut committed = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized([48.0, 20.0], egui::Label::new(egui::RichText::new(label).color(Tokens::get(ui.ctx()).text_dim)));
+        let resp = ui.add(egui::DragValue::new(&mut val).range(range).speed(0.5).suffix(suffix));
+        if resp.dragged() || resp.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, val));
+        } else {
+            ui.data_mut(|d| d.remove::<i32>(id));
+            if (resp.drag_stopped() || resp.lost_focus() || resp.changed()) && val != current {
+                committed = Some(val);
+            }
+        }
+    });
+    committed
+}
+
+fn precomp_speed_field(ui: &mut egui::Ui, id: egui::Id, label: &str, current: f32) -> Option<f32> {
+    let mut val = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(current);
+    let mut committed = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized([48.0, 20.0], egui::Label::new(egui::RichText::new(label).color(Tokens::get(ui.ctx()).text_dim)));
+        let resp = ui.add(egui::DragValue::new(&mut val).range(0.05..=8.0).speed(0.05).fixed_decimals(2).suffix("x"));
+        if resp.dragged() || resp.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, val));
+        } else {
+            ui.data_mut(|d| d.remove::<f32>(id));
+            if (resp.drag_stopped() || resp.lost_focus() || resp.changed()) && (val - current).abs() > 1e-4 {
+                committed = Some(val);
+            }
+        }
+    });
+    committed
+}
+
+/// Shared Animated Pre-Comp section for both Pro (`layer_props_ui::properties`) and Studio
+/// (`properties::layer_controls`), 220px-safe and using Collect-then-run outside closures.
+pub(crate) fn precomp_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
+    let LayerContent::Smart(sm) = &layer.content else {
+        return;
+    };
+    let Some(pc) = sm.precomp else {
+        return;
+    };
+    if !section(ui, "precomp", tl!("Animated Pre-Comp")) {
+        return;
+    }
+    let mut pending: Option<(&'static str, Value)> = None;
+    let modes = [
+        photocraft_doc::PreCompTimeMode::Play,
+        photocraft_doc::PreCompTimeMode::Loop,
+        photocraft_doc::PreCompTimeMode::PingPong,
+        photocraft_doc::PreCompTimeMode::HoldFrame,
+    ];
+    craft_ui::ComboBox::from_id_salt(egui::Id::unique(("precomp-mode", layer.id.0)))
+        .width(ui.available_width())
+        .selected_text(tl!(pc.mode.label()))
+        .show_ui(ui, |ui| {
+            for m in modes {
+                if ui.selectable_label(pc.mode == m, tl!(m.label())).clicked() && pc.mode != m {
+                    pending = Some(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer.id.0, "mode": m.id() })));
+                }
+            }
+        });
+    ui.add_space(ROW_GAP);
+    if let Some(off) = precomp_i32_field(ui, egui::Id::unique(("precomp-offset", layer.id.0)), tl!("Offset"), pc.start_offset, -100_000..=100_000, " f") {
+        pending = Some(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer.id.0, "startOffset": off })));
+    }
+    ui.add_space(ROW_GAP);
+    if pc.mode == photocraft_doc::PreCompTimeMode::HoldFrame {
+        let max_hold = i32::try_from(pc.source_frames.max(1)).unwrap_or(i32::MAX);
+        let cur_hold_1 = i32::try_from(pc.hold_frame.saturating_add(1)).unwrap_or(1).clamp(1, max_hold);
+        if let Some(hold_1) = precomp_i32_field(ui, egui::Id::unique(("precomp-hold", layer.id.0)), tl!("Hold"), cur_hold_1, 1..=max_hold, "") {
+            let zero_based = usize::try_from(hold_1.saturating_sub(1)).unwrap_or(0);
+            pending = Some(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer.id.0, "holdFrame": zero_based })));
+        }
+    } else if let Some(sp) = precomp_speed_field(ui, egui::Id::unique(("precomp-speed", layer.id.0)), tl!("Speed"), pc.speed) {
+        pending = Some(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer.id.0, "speed": sp })));
+    }
+    ui.add_space(ROW_GAP);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        if widgets::secondary_button(ui, tl!("Edit Pre-Comp"), 0.0).clicked() {
+            pending = Some(("layer.smartObjects.editContents", json!({ "layer": layer.id.0 })));
+        }
+        if widgets::secondary_button(ui, tl!("Make Unique"), 0.0).clicked() {
+            pending = Some(("layer.smartObjects.newSmartObjectViaCopy", json!({ "layer": layer.id.0 })));
+        }
+        if widgets::secondary_button(ui, tl!("Unpack"), 0.0).clicked() {
+            pending = Some(("layer.smartObjects.convertToLayers", json!({ "layer": layer.id.0 })));
+        }
+    });
+    ui.add_space(ROW_GAP);
+
+    if let Some((cmd, params)) = pending
+        && let Err(e) = app.run(cmd, params)
+    {
+        app.ui.status = e;
+        app.ui.status_error = true;
     }
 }
 

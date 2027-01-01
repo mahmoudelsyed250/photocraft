@@ -303,6 +303,7 @@ pub fn sync(doc: &mut Document) {
                 }
             }
         }
+        crate::smart_cmds::sync_precomps_at_frame(doc, cur);
         return;
     }
     crate::linked_seq_cache::clear_direct_reduced_stale(doc.id.0);
@@ -316,6 +317,7 @@ pub fn sync(doc: &mut Document) {
         blocking: false,
     };
     sync_layers(&mut doc.layers, ctx);
+    crate::smart_cmds::sync_precomps_at_frame(doc, cur);
 }
 
 /// Synchronous full-quality sync used by export and rendering pipelines.
@@ -332,6 +334,7 @@ pub(crate) fn sync_blocking(doc: &mut Document) {
         blocking: true,
     };
     sync_layers(&mut doc.layers, ctx);
+    crate::smart_cmds::sync_precomps_at_frame(doc, cur);
 }
 
 /// Immediately resolves and syncs one linked video layer at `cur` (blocking at current preview divisor).

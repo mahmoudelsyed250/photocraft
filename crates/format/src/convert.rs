@@ -267,6 +267,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             warp: s.warp.clone(),
             stack_mode: s.stack_mode,
             perspective: s.perspective,
+            precomp: s.precomp,
         },
     };
     LayerM {
@@ -706,6 +707,7 @@ impl Loader<'_> {
                 warp,
                 stack_mode,
                 perspective,
+                precomp,
             } => LayerContent::Smart(SmartObject {
                 contents_id: self.contents_id(*contents_id, source),
                 source: match source {
@@ -738,6 +740,10 @@ impl Loader<'_> {
                 warp: warp.clone().filter(|w| w.mesh.as_ref().is_none_or(|m| m.is_valid())),
                 stack_mode: *stack_mode,
                 perspective: perspective.filter(|p| p.iter().all(|v| v.is_finite())),
+                precomp: precomp.map(|mut pc| {
+                    pc.sanitize();
+                    pc
+                }),
             }),
         };
         let mask = match &m.mask {
@@ -1977,5 +1983,65 @@ mod tests {
         let legacy: crate::manifest::VideoDataM = serde_json::from_value(v_val).expect("deserialize legacy VideoDataM");
         assert_eq!(legacy.live_loop, VideoLoop::default());
         assert!(legacy.live_loop.is_off());
+    }
+
+    #[test]
+    fn precomp_timing_round_trips_in_pcraft_and_legacy_defaults_none() {
+        use photocraft_color::{ColorMode, SampleType};
+        use photocraft_doc::{PreCompTimeMode, PreCompTiming};
+        use photocraft_geom::{Affine, Size};
+
+        let mut doc = Document::new("precomp-io", Size::new(16, 16), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+
+        let mut pc_sm = SmartObject::new(
+            SmartSource::Embedded { file_name: "walk.pcraft".into(), bytes: Arc::new(vec![1, 2, 3, 4]) },
+            Affine::IDENTITY,
+            None,
+        );
+        pc_sm.precomp = Some(PreCompTiming {
+            mode: PreCompTimeMode::PingPong,
+            start_offset: -3,
+            speed: 1.5,
+            hold_frame: 2,
+            source_frames: 8,
+            source_fps: 12.0,
+        });
+        let plain_sm = SmartObject::new(
+            SmartSource::Embedded { file_name: "still.pcraft".into(), bytes: Arc::new(vec![9, 8, 7]) },
+            Affine::IDENTITY,
+            None,
+        );
+        doc.layers.push(Layer::new("WalkPreComp", LayerContent::Smart(pc_sm)));
+        doc.layers.push(Layer::new("PlainSmart", LayerContent::Smart(plain_sm)));
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save precomp");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+
+        let plain_json = serde_json::to_string(&manifest.document.layers[1].content).expect("plain smart json");
+        assert!(!plain_json.contains("precomp"), "static SmartObject must omit precomp field");
+
+        let loaded = crate::load_from_bytes(&bytes).expect("load precomp");
+        let LayerContent::Smart(loaded_pc) = &loaded.layers[0].content else { panic!("expected smart") };
+        assert_eq!(
+            loaded_pc.precomp,
+            Some(PreCompTiming {
+                mode: PreCompTimeMode::PingPong,
+                start_offset: -3,
+                speed: 1.5,
+                hold_frame: 2,
+                source_frames: 8,
+                source_fps: 12.0,
+            })
+        );
+        let LayerContent::Smart(loaded_plain) = &loaded.layers[1].content else { panic!("expected plain smart") };
+        assert_eq!(loaded_plain.precomp, None);
+
+        // Legacy ContentM::Smart JSON omitting `precomp` deserializes cleanly as None.
+        let mut sm_val = serde_json::to_value(&manifest.document.layers[0].content).expect("smart json");
+        sm_val.as_object_mut().expect("smart obj").remove("precomp");
+        let legacy: ContentM = serde_json::from_value(sm_val).expect("deserialize legacy ContentM::Smart");
+        let ContentM::Smart { precomp, .. } = legacy else { panic!("expected Smart") };
+        assert_eq!(precomp, None);
     }
 }

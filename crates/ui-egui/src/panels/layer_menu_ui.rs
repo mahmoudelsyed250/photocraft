@@ -51,6 +51,10 @@ pub fn single_layer_only(id: &str) -> bool {
 
 /// The context menu entries for a layer (Photoshop 2026 order, trimmed to the layer kind).
 pub fn entries(l: &Layer, multi: bool, has_selection: bool) -> Vec<Entry> {
+    entries_with_timeline(l, multi, has_selection, false)
+}
+
+fn entries_with_timeline(l: &Layer, multi: bool, has_selection: bool, has_timeline: bool) -> Vec<Entry> {
     let mut v: Vec<Entry> = vec![Some((tl!("Blending Options…"), "layer.layerStyle.blendingOptions"))];
     v.push(None);
     v.push(Some((if multi { tl!("Duplicate Layers…") } else { tl!("Duplicate Layer…") }, "layer.duplicate")));
@@ -69,6 +73,9 @@ pub fn entries(l: &Layer, multi: bool, has_selection: bool) -> Vec<Entry> {
     }
     v.push(None);
     v.push(Some((tl!("Convert to Smart Object"), "layer.smartObjects.convertToSmartObject")));
+    if has_timeline {
+        v.push(Some((tl!("Convert to Animated Pre-Comp"), "layer.smartObjects.convertToPreComp")));
+    }
     if multi {
         // One item for the whole selection, whatever the clicked layer is: Rasterize acts on every
         // selected layer. Edit Contents and Convert to Layers work on one layer, so they are not
@@ -82,6 +89,13 @@ pub fn entries(l: &Layer, multi: bool, has_selection: bool) -> Vec<Entry> {
                 v.push(Some((tl!("Convert to Shape"), "type.convertToShape")));
             }
             LayerContent::Shape(_) => v.push(Some(("Rasterize Layer", "layer.rasterize.shape"))),
+            LayerContent::Smart(sm) if sm.precomp.is_some() => {
+                v.push(Some((tl!("Edit Pre-Comp"), "layer.smartObjects.editContents")));
+                v.push(Some((tl!("Make Unique"), "layer.smartObjects.newSmartObjectViaCopy")));
+                v.push(Some((tl!("Unpack to Group"), "layer.smartObjects.convertToLayers")));
+                v.push(Some((tl!("Reset Transform"), "layer.smartObjects.resetTransform")));
+                v.push(Some(("Rasterize Layer", "layer.rasterize.smartObject")));
+            }
             LayerContent::Smart(_) => {
                 v.push(Some((tl!("Edit Contents"), "layer.smartObjects.editContents")));
                 v.push(Some((tl!("Reset Transform"), "layer.smartObjects.resetTransform")));
@@ -156,8 +170,8 @@ pub fn show(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bo
         ui.set_min_width(220.0);
         let mut rename = false;
         let has_selection = app.session.active().is_some_and(|s| s.doc.selection.is_some());
-        items(app, ui, l, on_set, entries(l, on_set, has_selection), actions);
         let has_timeline = app.session.active().is_some_and(|st| st.doc.timeline.is_some());
+        items(app, ui, l, on_set, entries_with_timeline(l, on_set, has_selection, has_timeline), actions);
         let is_anim_raster = !on_set && has_timeline && matches!(l.content, LayerContent::Raster(_)) && l.frame.is_none();
         if is_anim_raster && let Some(st) = app.session.active() {
             ui.separator();

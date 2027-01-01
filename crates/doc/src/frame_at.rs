@@ -245,7 +245,14 @@ impl Document {
             hash_video_at(v, frame, h);
         } else {
             false.hash(h);
-            hash_layer_content(&l.content, h);
+            match &l.content {
+                LayerContent::Smart(sm) if sm.precomp.is_some() => {
+                    if let Some(pc) = sm.precomp {
+                        hash_precomp_content(sm, pc, frame, fps, h);
+                    }
+                }
+                other => hash_layer_content(other, h),
+            }
         }
     }
 
@@ -262,6 +269,16 @@ impl Document {
                 v.epoch.hash(&mut h);
                 v.exposure.len().hash(&mut h);
                 v.live_loop.hash(&mut h);
+            }
+            if let LayerContent::Smart(sm) = &l.content
+                && let Some(pc) = sm.precomp
+            {
+                pc.mode.hash(&mut h);
+                pc.start_offset.hash(&mut h);
+                canon_f32_bits(pc.speed).hash(&mut h);
+                pc.hold_frame.hash(&mut h);
+                pc.source_frames.hash(&mut h);
+                canon_f32_bits(pc.source_fps).hash(&mut h);
             }
             if depth < MAX_GROUP_DEPTH
                 && let LayerContent::Group(g) = &l.content
@@ -835,6 +852,36 @@ fn hash_adjustment(adj: &Adjustment, h: &mut impl Hasher) {
             (raw.as_ptr() as usize, raw.len()).hash(h);
         }
     }
+}
+
+fn hash_precomp_content(sm: &crate::SmartObject, pc: crate::PreCompTiming, frame: usize, fps: f32, h: &mut impl Hasher) {
+    7u8.hash(h);
+    sm.contents_id.hash(h);
+    match &sm.source {
+        crate::SmartSource::Embedded { bytes, .. } => {
+            0u8.hash(h);
+            (Arc::as_ptr(bytes) as usize).hash(h);
+            bytes.len().hash(h);
+        }
+        crate::SmartSource::Linked { path } => {
+            1u8.hash(h);
+            path.hash(h);
+        }
+    }
+    for v in sm.transform.m {
+        canon_f64_bits(v).hash(h);
+    }
+    if let Some(p) = &sm.perspective {
+        true.hash(h);
+        for v in p {
+            canon_f64_bits(*v).hash(h);
+        }
+    } else {
+        false.hash(h);
+    }
+    sm.filters_enabled.hash(h);
+    sm.smart_filters.len().hash(h);
+    pc.resolve_child_frame(frame, fps).hash(h);
 }
 
 fn hash_layer_content(content: &LayerContent, h: &mut impl Hasher) {
@@ -1726,5 +1773,56 @@ mod tests {
         let before_fs = doc.frame_stamp(2);
         doc.layers[0].video.as_mut().expect("video").live_loop.mode = VideoLoopMode::PingPong;
         assert_ne!(before_fs, doc.frame_stamp(2));
+    }
+
+    #[test]
+    fn precomp_content_stamp_deduplicates_loops_and_tracks_timing_edits() {
+        use crate::{Affine, PreCompTimeMode, PreCompTiming, SmartObject, SmartSource};
+
+        let mut sm = SmartObject::new(
+            SmartSource::Embedded { file_name: "cycle.pcraft".into(), bytes: Arc::new(vec![1, 2, 3, 4]) },
+            Affine::IDENTITY,
+            Some(red()),
+        );
+        sm.precomp = Some(PreCompTiming {
+            mode: PreCompTimeMode::Loop,
+            start_offset: 0,
+            speed: 1.0,
+            hold_frame: 0,
+            source_frames: 4,
+            source_fps: 24.0,
+        });
+        let mut doc = doc_with(Layer::new("PreComp", LayerContent::Smart(sm)));
+        doc.timeline = Some(crate::Timeline::new(12, 24.0));
+        assert!(doc.has_animated_precomps());
+
+        // Identical resolved child frames across loop cycles produce identical content_stamp.
+        let s0 = doc.content_stamp(0);
+        let s1 = doc.content_stamp(1);
+        let s4 = doc.content_stamp(4);
+        let s5 = doc.content_stamp(5);
+        assert_eq!(s0, s4, "looped child frame 0 must share content_stamp across cycles");
+        assert_eq!(s1, s5, "looped child frame 1 must share content_stamp across cycles");
+        assert_ne!(s0, s1, "distinct resolved child frames must produce distinct content_stamps");
+
+        // Replacing sm.cache does not alter content_stamp (so playhead sync never busts playback cache).
+        if let LayerContent::Smart(smart) = &mut doc.layers[0].content {
+            smart.cache = Some(blue());
+        }
+        assert_eq!(doc.content_stamp(0), s0);
+
+        // Changing PreCompTiming invalidates frame_stamp immediately even on the same frame.
+        let fs_before = doc.frame_stamp(0);
+        if let LayerContent::Smart(smart) = &mut doc.layers[0].content {
+            smart.precomp.as_mut().expect("precomp").speed = 2.0;
+        }
+        assert_ne!(doc.frame_stamp(0), fs_before, "timing edit must invalidate frame_stamp");
+
+        // Replacing embedded bytes Arc (saving a Pre-Comp tab) invalidates content_stamp.
+        let before_save = doc.content_stamp(0);
+        if let LayerContent::Smart(smart) = &mut doc.layers[0].content {
+            smart.source = SmartSource::Embedded { file_name: "cycle.pcraft".into(), bytes: Arc::new(vec![5, 6, 7, 8]) };
+        }
+        assert_ne!(doc.content_stamp(0), before_save, "replacing embedded bytes must invalidate content_stamp");
     }
 }

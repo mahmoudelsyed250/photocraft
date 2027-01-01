@@ -182,12 +182,16 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let mut layers = contents(s, doc, sm, intent, bpc)?;
     place(s, doc, sm, &mut layers)?;
     let discarded = sm.smart_filters.len();
+    let was_precomp = sm.precomp.is_some();
     let out = unpacked(so, layers);
     let (new_id, group) = (out.id, out.is_group());
     s.edit("Convert to Layers", |doc, active| {
         let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
         *doc.layer_at_mut(&path).ok_or(EngineError::NoLayer(id))? = out;
         *active = Some(new_id);
+        if was_precomp {
+            crate::video_cmds::sync(doc);
+        }
         Ok(())
     })?;
     Ok(json!({"layer": new_id.0, "group": group, "discardedSmartFilters": discarded}))

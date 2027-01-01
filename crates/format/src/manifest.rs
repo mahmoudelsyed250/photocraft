@@ -466,6 +466,9 @@ pub enum ContentM {
         /// Distort / Perspective placement (row-major 3×3); absent for affine placements.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         perspective: Option<[f64; 9]>,
+        /// Animated Pre-Comp timing settings; absent for static Smart Objects.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        precomp: Option<photocraft_doc::PreCompTiming>,
     },
 }
 

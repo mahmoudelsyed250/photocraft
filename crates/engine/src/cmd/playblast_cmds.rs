@@ -451,7 +451,12 @@ fn inspect_layer_tree(layer: &photocraft_doc::Layer, depth: usize, acc: &mut Uni
         acc.upper_flattenable = false;
         return;
     }
-    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
+    if layer.video.is_some()
+        || layer.has_active_anim_fx()
+        || layer.has_active_anim_motion()
+        || layer.has_active_anim_puppet()
+        || matches!(&layer.content, LayerContent::Smart(sm) if sm.precomp.is_some())
+    {
         acc.is_static = false;
     }
     if layer.advanced.knockout != Knockout::None {
@@ -1442,14 +1447,23 @@ fn prepare_playblast_doc_with_prefetch<'a>(
     opts: FrameRenderOpts,
     prefetcher: Option<&LinkedFilePrefetcher>,
 ) -> photocraft_doc::FrameAt<'a> {
-    let mut resolved = base.frame_at(frame);
+    let mut resolved = if base.has_animated_precomps() && !base.has_video_layers() {
+        photocraft_doc::FrameAt::Owned(Box::new(base.clone()))
+    } else {
+        base.frame_at(frame)
+    };
     if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
-        let div = export_linked_divisor(base, frame, opts.out_w, opts.out_h, opts.use_camera);
-        let hq = export_linked_high_quality(div, opts.fmt, opts.quality, opts.video_preset);
-        if let Some(pf) = prefetcher {
-            crate::video_cmds::resolve_linked_layers_for_export_with_reader(doc, frame, div, hq, &|p| pf.take_or_read(p));
-        } else {
-            crate::video_cmds::resolve_linked_layers_for_export(doc, frame, div, hq);
+        if base.has_video_layers() {
+            let div = export_linked_divisor(base, frame, opts.out_w, opts.out_h, opts.use_camera);
+            let hq = export_linked_high_quality(div, opts.fmt, opts.quality, opts.video_preset);
+            if let Some(pf) = prefetcher {
+                crate::video_cmds::resolve_linked_layers_for_export_with_reader(doc, frame, div, hq, &|p| pf.take_or_read(p));
+            } else {
+                crate::video_cmds::resolve_linked_layers_for_export(doc, frame, div, hq);
+            }
+        }
+        if base.has_animated_precomps() {
+            crate::smart_cmds::sync_precomps_at_frame(doc, frame);
         }
     }
     resolved
@@ -1457,11 +1471,20 @@ fn prepare_playblast_doc_with_prefetch<'a>(
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn prepare_playblast_doc(base: &Document, frame: usize, opts: FrameRenderOpts) -> photocraft_doc::FrameAt<'_> {
-    let mut resolved = base.frame_at(frame);
+    let mut resolved = if base.has_animated_precomps() && !base.has_video_layers() {
+        photocraft_doc::FrameAt::Owned(Box::new(base.clone()))
+    } else {
+        base.frame_at(frame)
+    };
     if let photocraft_doc::FrameAt::Owned(ref mut doc) = resolved {
-        let div = export_linked_divisor(base, frame, opts.out_w, opts.out_h, opts.use_camera);
-        let hq = export_linked_high_quality(div, opts.fmt, opts.quality, opts.video_preset);
-        crate::video_cmds::resolve_linked_layers_for_export(doc, frame, div, hq);
+        if base.has_video_layers() {
+            let div = export_linked_divisor(base, frame, opts.out_w, opts.out_h, opts.use_camera);
+            let hq = export_linked_high_quality(div, opts.fmt, opts.quality, opts.video_preset);
+            crate::video_cmds::resolve_linked_layers_for_export(doc, frame, div, hq);
+        }
+        if base.has_animated_precomps() {
+            crate::smart_cmds::sync_precomps_at_frame(doc, frame);
+        }
     }
     resolved
 }
@@ -6129,5 +6152,49 @@ mod tests {
         })
         .expect("decode exported GIF frames");
         assert_eq!(frame_count, 9, "exported GIF must contain all 9 ordered frames");
+    }
+
+    #[test]
+    fn playblast_animates_and_deduplicates_precomp_without_video_layers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "white"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 8, "fps": 24.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+        for (f, color) in [(0usize, "#ff0000"), (1, "#00ff00"), (2, "#0000ff"), (3, "#ffff00")] {
+            s.execute("timeline.setFrame", json!({"frame": f})).unwrap();
+            s.execute("select.rect", json!({"x": 4, "y": 4, "width": 12, "height": 12})).unwrap();
+            s.execute("edit.fill", json!({"color": color})).unwrap();
+        }
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("layer.smartObjects.convertToPreComp", json!({})).unwrap();
+
+        {
+            let doc = &s.active().unwrap().doc;
+            assert!(!doc.has_video_layers(), "parent document must have no direct VideoData layers");
+            assert!(doc.has_animated_precomps(), "parent document must have an Animated Pre-Comp");
+        }
+
+        let seq_dir = dir.path().join("precomp_seq");
+        let r = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": seq_dir.to_string_lossy(),
+                    "format": "png",
+                    "from": 0,
+                    "to": 7,
+                }),
+            )
+            .expect("playblast png sequence for precomp");
+        assert_eq!(r["frames"], 8);
+        assert_eq!(r["uniqueRendered"], 4, "4-frame looped Pre-Comp over 8 frames must deduplicate to 4 unique renders: {r}");
+
+        let stem = crate::video_cmds::safe_stem(&s.active().unwrap().doc.name);
+        let f0 = photocraft_codecs::decode(&std::fs::read(seq_dir.join(format!("{stem}_0000.png"))).unwrap()).unwrap();
+        let f1 = photocraft_codecs::decode(&std::fs::read(seq_dir.join(format!("{stem}_0001.png"))).unwrap()).unwrap();
+        let f4 = photocraft_codecs::decode(&std::fs::read(seq_dir.join(format!("{stem}_0004.png"))).unwrap()).unwrap();
+        assert_ne!(f0.data(), f1.data(), "frame 0 and frame 1 of Pre-Comp must differ");
+        assert_eq!(f0.data(), f4.data(), "looped frame 4 must match frame 0 identically");
     }
 }

@@ -723,6 +723,7 @@ impl Ctx<'_> {
             warp,
             stack_mode: None,
             perspective,
+            precomp: None,
         };
         crate::smart_map::pin_puppet_meshes(&mut sm);
         LayerContent::Smart(sm)

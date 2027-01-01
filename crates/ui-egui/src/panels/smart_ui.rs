@@ -17,13 +17,15 @@ use crate::{PhotocraftApp, icons};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThumbBadge {
     Smart,
+    PreComp,
     Shape,
 }
 
 /// The badge `l`'s thumbnail carries. Smart objects and shape layers (#4584) show their pixels
 /// like any other layer, so only the badge tells them apart.
 fn thumb_badge_kind(l: &Layer) -> Option<ThumbBadge> {
-    match l.content {
+    match &l.content {
+        LayerContent::Smart(sm) if sm.precomp.is_some() => Some(ThumbBadge::PreComp),
         LayerContent::Smart(_) => Some(ThumbBadge::Smart),
         LayerContent::Shape(_) => Some(ThumbBadge::Shape),
         _ => None,
@@ -45,10 +47,12 @@ pub fn thumb_badge(ui: &egui::Ui, l: &Layer, thumb: Rect) {
     let Some(kind) = thumb_badge_kind(l) else { return };
     let t = Tokens::get(ui.ctx());
     let r = thumb_badge_rect(thumb);
+    let border = if kind == ThumbBadge::PreComp { t.accent_border } else { t.field_border };
     ui.painter().rect_filled(r, 2.0, t.field);
-    ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
     match kind {
         ThumbBadge::Smart => icons::paint(ui, r, "app-window", 9.0, t.icon),
+        ThumbBadge::PreComp => icons::paint(ui, r, "layers", 9.0, t.accent),
         // Photoshop's shape mark: a path with an anchor point on each corner. Painted rather
         // than an icon, so the anchors stay solid squares at this size.
         ThumbBadge::Shape => {
