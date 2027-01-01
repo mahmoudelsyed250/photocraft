@@ -910,8 +910,21 @@ pub fn export_sequence_full_film(
     ctx.check()?;
 
     on_progress(SequenceExportProgress { fraction: 0.48, stage: "Mixing sequence audio...".into() });
+    let decoded_master = if master_asset.is_none()
+        && let Some(ma) = project.master_audio.as_ref()
+        && !ma.muted
+        && ma.gain.is_finite()
+        && ma.gain > 0.0
+        && !ma.path.is_empty()
+    {
+        let abs = project.resolve_shot_path(seq_path, &ma.path);
+        decode_master_audio_file(&abs).ok()
+    } else {
+        None
+    };
+    let effective_master = master_asset.or(decoded_master.as_ref());
     let merged_audios = collect_shot_audios_for_export(project, seq_path, shot_audios);
-    let combined_audio = build_sequence_audio_timeline(project, master_asset, &merged_audios);
+    let combined_audio = build_sequence_audio_timeline(project, effective_master, &merged_audios);
     let (fps_num, fps_den) = rational_fps(project.output_fps);
     let tmp_wav = export_cache_root().join(format!("seq_mix_{}.wav", std::process::id()));
     let _ = std::fs::create_dir_all(export_cache_root());

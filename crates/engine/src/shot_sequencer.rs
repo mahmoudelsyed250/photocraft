@@ -1312,13 +1312,10 @@ mod native {
         job: &ProxyJob,
         cache_dir: &Path,
         source_frames: usize,
-        source_width: u32,
-        source_height: u32,
+        _source_width: u32,
+        _source_height: u32,
         tx: &Sender<ShotProxyEvent>,
     ) -> std::result::Result<(), String> {
-        let scale = (f64::from(job.proxy_w) / f64::from(source_width)).min(f64::from(job.proxy_h) / f64::from(source_height));
-        let fit_w = ((f64::from(source_width) * scale).round() as u32).clamp(1, job.proxy_w);
-        let fit_h = ((f64::from(source_height) * scale).round() as u32).clamp(1, job.proxy_h);
         let mut stamp_cache: HashMap<u64, Vec<u8>> = HashMap::new();
 
         for f in 0..source_frames {
@@ -1327,6 +1324,15 @@ mod native {
             if let Some(cached_jpg) = stamp_cache.get(&stamp) {
                 std::fs::write(&frame_path, cached_jpg).map_err(|e| format!("write frame {f}: {e}"))?;
             } else {
+                let src_sz = doc
+                    .active_camera_at(f)
+                    .filter(|c| c.enabled)
+                    .map_or(doc.size, |c| c.aspect_preset.output_size(doc.size));
+                let sw = f64::from(src_sz.width.max(1));
+                let sh = f64::from(src_sz.height.max(1));
+                let scale = (f64::from(job.proxy_w) / sw).min(f64::from(job.proxy_h) / sh);
+                let fit_w = ((sw * scale).round() as u32).clamp(1, job.proxy_w);
+                let fit_h = ((sh * scale).round() as u32).clamp(1, job.proxy_h);
                 let rgb = render_letterboxed_rgb(doc, f, fit_w, fit_h, job.proxy_w, job.proxy_h);
                 let jpg = encode_rgb_jpeg(&rgb, job.proxy_w, job.proxy_h, JPEG_QUALITY)?;
                 std::fs::write(&frame_path, &jpg).map_err(|e| format!("write frame {f}: {e}"))?;

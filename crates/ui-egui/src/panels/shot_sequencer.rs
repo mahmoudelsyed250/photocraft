@@ -282,6 +282,26 @@ impl ShotSequencerUiState {
         mix
     }
 
+    fn sync_master_audio_runtime(&mut self) {
+        let Some(ma) = self.project.master_audio.as_ref().filter(|m| !m.path.is_empty()) else {
+            self.runtime.master_audio_asset = None;
+            self.runtime.master_audio_loading = None;
+            self.runtime.cached_mix = None;
+            return;
+        };
+        let abs = self.project.resolve_shot_path(self.seq_path.as_deref(), &ma.path);
+        if self.runtime.master_audio_asset.as_ref().is_some_and(|(p, _)| *p == abs) {
+            return;
+        }
+        if abs.is_file() {
+            self.start_loading_master_audio(abs);
+        } else {
+            self.runtime.master_audio_asset = None;
+            self.runtime.master_audio_loading = None;
+            self.runtime.cached_mix = None;
+        }
+    }
+
     fn start_loading_master_audio(&mut self, abs_path: PathBuf) {
         self.runtime.master_audio_asset = None;
         self.runtime.cached_mix = None;
@@ -2084,11 +2104,13 @@ fn apply_sequencer_project_edits(app: &mut PhotocraftApp, c: &SequencerCollect) 
     if c.undo && seq.history.undo(&mut seq.project) {
         seq.clamp_playhead();
         seq.enqueue_all_shots();
+        seq.sync_master_audio_runtime();
         audio_edited = true;
     }
     if c.redo && seq.history.redo(&mut seq.project) {
         seq.clamp_playhead();
         seq.enqueue_all_shots();
+        seq.sync_master_audio_runtime();
         audio_edited = true;
     }
     if let Some((w, h)) = c.set_output_dims {
