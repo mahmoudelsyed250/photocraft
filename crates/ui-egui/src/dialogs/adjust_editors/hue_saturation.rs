@@ -2,8 +2,8 @@ use super::basic::{sliders, track_stops};
 use super::curves::gradient_bar;
 use super::levels::nearest;
 use super::{
-    Color32, Edit, EditorCx, HUE_RANGES, HueRange, Rect, RichText, Sense, Stroke, StrokeKind, Tokens, Value, color32, flag, hue_color, json, num, nums, pos2,
-    vec2, widgets,
+    AdjustKeyCx, AnimChannelId, Color32, Edit, EditorCx, HUE_RANGES, HueRange, Rect, RichText, Sense, Stroke, StrokeKind, Tokens, Value, color32, flag,
+    hue_color, json, num, nums, pos2, vec2, widgets, with_key_row,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -118,7 +118,7 @@ pub(super) fn spectrum_bar(p: &egui::Painter, r: Rect, colors: &[Color32]) {
     }
 }
 
-pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
+pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx, anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
     let t = Tokens::get(ui.ctx());
     let range_id = cx.mem.with("hs-range");
     let mut range: usize = ui.data(|d| d.get_temp(range_id)).unwrap_or(0);
@@ -136,27 +136,39 @@ pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) ->
     if range == 0 {
         let (hlo, hhi, slo) = if colorize { (0.0, 360.0, 0.0) } else { (-180.0, 180.0, -100.0) };
         let mut h = num(v, "hue", 0.0).clamp(hlo, hhi);
-        let r = widgets::slider_row(ui, tl!("Hue"), &mut h, hlo..=hhi, "°", track_stops(cx, &hue_grad));
-        if r.changed() {
-            v["hue"] = json!(h.round());
-        }
-        e.add(Edit::of(&r));
+        let row_e = with_key_row(ui, AnimChannelId::AdjHue, anim_keys, |ui| {
+            let r = widgets::slider_row(ui, tl!("Hue"), &mut h, hlo..=hhi, "°", track_stops(cx, &hue_grad));
+            let rounded = h.round();
+            if r.changed() {
+                v["hue"] = json!(rounded);
+            }
+            (r, rounded)
+        });
+        e.add(row_e);
         // The Saturation track follows the current hue; the Lightness track is a fixed
         // black-grey-white ramp, as in Photoshop (UI-217-16).
         let sat_track = saturation_track(h);
         let mut s = num(v, "saturation", 0.0).clamp(slo, 100.0);
-        let r = widgets::slider_row(ui, tl!("Saturation"), &mut s, slo..=100.0, "%", track_stops(cx, &sat_track));
-        if r.changed() {
-            v["saturation"] = json!(s.round());
-        }
-        e.add(Edit::of(&r));
+        let row_e = with_key_row(ui, AnimChannelId::AdjSaturation, anim_keys, |ui| {
+            let r = widgets::slider_row(ui, tl!("Saturation"), &mut s, slo..=100.0, "%", track_stops(cx, &sat_track));
+            let rounded = s.round();
+            if r.changed() {
+                v["saturation"] = json!(rounded);
+            }
+            (r, rounded)
+        });
+        e.add(row_e);
         let light_track = lightness_track();
         let mut l = num(v, "lightness", 0.0).clamp(-100.0, 100.0);
-        let r = widgets::slider_row(ui, tl!("Lightness"), &mut l, -100.0..=100.0, "%", track_stops(cx, &light_track));
-        if r.changed() {
-            v["lightness"] = json!(l.round());
-        }
-        e.add(Edit::of(&r));
+        let row_e = with_key_row(ui, AnimChannelId::AdjLightness, anim_keys, |ui| {
+            let r = widgets::slider_row(ui, tl!("Lightness"), &mut l, -100.0..=100.0, "%", track_stops(cx, &light_track));
+            let rounded = l.round();
+            if r.changed() {
+                v["lightness"] = json!(rounded);
+            }
+            (r, rounded)
+        });
+        e.add(row_e);
     } else {
         let key = HUE_RANGES[range - 1];
         if !v.get(key).is_some_and(Value::is_object) {

@@ -579,6 +579,16 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             app.ui.timeline.pending_open_layer_motion = true;
             continue;
         }
+        if id == "ui.openAdjGraph" {
+            if let Some(lid) = p.get("layer").and_then(Value::as_u64) {
+                let ch = p
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .and_then(photocraft_doc::motion::AnimChannelId::from_id);
+                app.ui.timeline.pending_focus_layer_graph = Some((LayerId(lid), ch));
+            }
+            continue;
+        }
         if p.is_null() || id == "layer.newFillLayer.solidColor" || id == photocraft_engine::pattern_fill_cmds::CREATE {
             // Context-menu items and the Layers footer's Solid Color… and Pattern… actions behave
             // like their menu-bar twins: a new Solid Color fill opens its picker, a new Pattern

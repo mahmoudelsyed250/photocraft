@@ -4,12 +4,14 @@
 //! Pure data and deterministic evaluation; rendering lives in the compositors and editing commands
 //! live in `photocraft-engine`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use photocraft_geom::Affine;
 use serde::{Deserialize, Serialize};
 
+use crate::adjust::Adjustment;
 use crate::anim_fx::{
     LayerAnimFx, MAX_ANIM_FX_AMPLITUDE_PX, MAX_ANIM_FX_FREQ_HZ, MAX_ANIM_FX_SPEED, MAX_CEL_RIM_INTENSITY, MAX_CEL_RIM_WIDTH_PX,
     MAX_CEL_SHADOW_WIDTH_PX, MAX_DRIFT_SPEED_PX_S, MAX_LINE_BOIL_AMPLITUDE_PX, MAX_LINE_BOIL_SCALE_PX, MAX_WATER_AMP_PX, MAX_WAVELENGTH_PX,
@@ -51,6 +53,38 @@ fn canon_bits(v: f32) -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Spatial cubic Bezier tangent offsets (in parent-local pixels) attached to a position keyframe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpatialPathHandle {
+    pub in_tan: [f32; 2],
+    pub out_tan: [f32; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broken: bool,
+}
+
+impl SpatialPathHandle {
+    /// True when both incoming and outgoing spatial tangent offsets are effectively zero.
+    pub fn is_zero(&self) -> bool {
+        self.in_tan[0].abs() < 1e-4
+            && self.in_tan[1].abs() < 1e-4
+            && self.out_tan[0].abs() < 1e-4
+            && self.out_tan[1].abs() < 1e-4
+    }
+
+    /// Replaces non-finite tangent components with `0.0` and clamps finite values to `±MAX_MOTION_OFFSET_PX`.
+    pub fn sanitize(&mut self) {
+        self.in_tan[0] = finite_clamp(self.in_tan[0], 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+        self.in_tan[1] = finite_clamp(self.in_tan[1], 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+        self.out_tan[0] = finite_clamp(self.out_tan[0], 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+        self.out_tan[1] = finite_clamp(self.out_tan[1], 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+    }
 }
 
 /// One scalar keyframe at 0-based `frame`.
@@ -514,6 +548,28 @@ pub enum AnimChannelId {
     FxLineBoilScale,
     FxDriftSpeedX,
     FxDriftSpeedY,
+    AdjExposure,
+    AdjExposureOffset,
+    AdjExposureGamma,
+    AdjHue,
+    AdjSaturation,
+    AdjLightness,
+    AdjBrightness,
+    AdjContrast,
+    AdjCbShadowsR,
+    AdjCbShadowsG,
+    AdjCbShadowsB,
+    AdjCbMidtonesR,
+    AdjCbMidtonesG,
+    AdjCbMidtonesB,
+    AdjCbHighlightsR,
+    AdjCbHighlightsG,
+    AdjCbHighlightsB,
+    AdjVibrance,
+    AdjVibranceSat,
+    AdjPhotoFilterDensity,
+    AdjThresholdLevel,
+    AdjPosterizeLevels,
 }
 
 impl AnimChannelId {
@@ -561,6 +617,28 @@ impl AnimChannelId {
         Self::FxLineBoilScale,
         Self::FxDriftSpeedX,
         Self::FxDriftSpeedY,
+        Self::AdjExposure,
+        Self::AdjExposureOffset,
+        Self::AdjExposureGamma,
+        Self::AdjHue,
+        Self::AdjSaturation,
+        Self::AdjLightness,
+        Self::AdjBrightness,
+        Self::AdjContrast,
+        Self::AdjCbShadowsR,
+        Self::AdjCbShadowsG,
+        Self::AdjCbShadowsB,
+        Self::AdjCbMidtonesR,
+        Self::AdjCbMidtonesG,
+        Self::AdjCbMidtonesB,
+        Self::AdjCbHighlightsR,
+        Self::AdjCbHighlightsG,
+        Self::AdjCbHighlightsB,
+        Self::AdjVibrance,
+        Self::AdjVibranceSat,
+        Self::AdjPhotoFilterDensity,
+        Self::AdjThresholdLevel,
+        Self::AdjPosterizeLevels,
     ];
 
     /// Stable camelCase identifier matching serde serialization.
@@ -605,6 +683,28 @@ impl AnimChannelId {
             Self::FxLineBoilScale => "fxLineBoilScale",
             Self::FxDriftSpeedX => "fxDriftSpeedX",
             Self::FxDriftSpeedY => "fxDriftSpeedY",
+            Self::AdjExposure => "adjExposure",
+            Self::AdjExposureOffset => "adjExposureOffset",
+            Self::AdjExposureGamma => "adjExposureGamma",
+            Self::AdjHue => "adjHue",
+            Self::AdjSaturation => "adjSaturation",
+            Self::AdjLightness => "adjLightness",
+            Self::AdjBrightness => "adjBrightness",
+            Self::AdjContrast => "adjContrast",
+            Self::AdjCbShadowsR => "adjCbShadowsR",
+            Self::AdjCbShadowsG => "adjCbShadowsG",
+            Self::AdjCbShadowsB => "adjCbShadowsB",
+            Self::AdjCbMidtonesR => "adjCbMidtonesR",
+            Self::AdjCbMidtonesG => "adjCbMidtonesG",
+            Self::AdjCbMidtonesB => "adjCbMidtonesB",
+            Self::AdjCbHighlightsR => "adjCbHighlightsR",
+            Self::AdjCbHighlightsG => "adjCbHighlightsG",
+            Self::AdjCbHighlightsB => "adjCbHighlightsB",
+            Self::AdjVibrance => "adjVibrance",
+            Self::AdjVibranceSat => "adjVibranceSat",
+            Self::AdjPhotoFilterDensity => "adjPhotoFilterDensity",
+            Self::AdjThresholdLevel => "adjThresholdLevel",
+            Self::AdjPosterizeLevels => "adjPosterizeLevels",
         }
     }
 
@@ -655,6 +755,28 @@ impl AnimChannelId {
             Self::FxLineBoilScale => "Line Boil Scale",
             Self::FxDriftSpeedX => "Drift Speed X",
             Self::FxDriftSpeedY => "Drift Speed Y",
+            Self::AdjExposure => "Exposure",
+            Self::AdjExposureOffset => "Exposure Offset",
+            Self::AdjExposureGamma => "Exposure Gamma",
+            Self::AdjHue => "Hue",
+            Self::AdjSaturation => "Saturation",
+            Self::AdjLightness => "Lightness",
+            Self::AdjBrightness => "Brightness",
+            Self::AdjContrast => "Contrast",
+            Self::AdjCbShadowsR => "Shadows Cyan-Red",
+            Self::AdjCbShadowsG => "Shadows Magenta-Green",
+            Self::AdjCbShadowsB => "Shadows Yellow-Blue",
+            Self::AdjCbMidtonesR => "Midtones Cyan-Red",
+            Self::AdjCbMidtonesG => "Midtones Magenta-Green",
+            Self::AdjCbMidtonesB => "Midtones Yellow-Blue",
+            Self::AdjCbHighlightsR => "Highlights Cyan-Red",
+            Self::AdjCbHighlightsG => "Highlights Magenta-Green",
+            Self::AdjCbHighlightsB => "Highlights Yellow-Blue",
+            Self::AdjVibrance => "Vibrance",
+            Self::AdjVibranceSat => "Vibrance Saturation",
+            Self::AdjPhotoFilterDensity => "Photo Filter Density",
+            Self::AdjThresholdLevel => "Threshold Level",
+            Self::AdjPosterizeLevels => "Posterize Levels",
         }
     }
 
@@ -663,9 +785,63 @@ impl AnimChannelId {
         matches!(self, Self::PosX | Self::PosY | Self::DepthZ | Self::ScaleX | Self::ScaleY | Self::Rotation | Self::Opacity)
     }
 
+    /// True when this channel drives a keyframed numeric [`Adjustment`] parameter.
+    pub fn is_adjustment(self) -> bool {
+        matches!(
+            self,
+            Self::AdjExposure
+                | Self::AdjExposureOffset
+                | Self::AdjExposureGamma
+                | Self::AdjHue
+                | Self::AdjSaturation
+                | Self::AdjLightness
+                | Self::AdjBrightness
+                | Self::AdjContrast
+                | Self::AdjCbShadowsR
+                | Self::AdjCbShadowsG
+                | Self::AdjCbShadowsB
+                | Self::AdjCbMidtonesR
+                | Self::AdjCbMidtonesG
+                | Self::AdjCbMidtonesB
+                | Self::AdjCbHighlightsR
+                | Self::AdjCbHighlightsG
+                | Self::AdjCbHighlightsB
+                | Self::AdjVibrance
+                | Self::AdjVibranceSat
+                | Self::AdjPhotoFilterDensity
+                | Self::AdjThresholdLevel
+                | Self::AdjPosterizeLevels
+        )
+    }
+
+    /// Keyable adjustment scalar channels for `adj` (empty for non-numeric / complex adjustments).
+    pub fn adjustment_channels_for(adj: &Adjustment) -> &'static [Self] {
+        match adj {
+            Adjustment::Exposure { .. } => &[Self::AdjExposure, Self::AdjExposureOffset, Self::AdjExposureGamma],
+            Adjustment::HueSaturation { .. } => &[Self::AdjHue, Self::AdjSaturation, Self::AdjLightness],
+            Adjustment::BrightnessContrast { .. } => &[Self::AdjBrightness, Self::AdjContrast],
+            Adjustment::ColorBalance { .. } => &[
+                Self::AdjCbShadowsR,
+                Self::AdjCbShadowsG,
+                Self::AdjCbShadowsB,
+                Self::AdjCbMidtonesR,
+                Self::AdjCbMidtonesG,
+                Self::AdjCbMidtonesB,
+                Self::AdjCbHighlightsR,
+                Self::AdjCbHighlightsG,
+                Self::AdjCbHighlightsB,
+            ],
+            Adjustment::Vibrance { .. } => &[Self::AdjVibrance, Self::AdjVibranceSat],
+            Adjustment::PhotoFilter { .. } => &[Self::AdjPhotoFilterDensity],
+            Adjustment::Threshold { .. } => &[Self::AdjThresholdLevel],
+            Adjustment::Posterize { .. } => &[Self::AdjPosterizeLevels],
+            _ => &[],
+        }
+    }
+
     /// True when this channel drives a [`LayerAnimFx`] scalar parameter.
     pub fn is_fx(self) -> bool {
-        !self.is_transform()
+        !self.is_transform() && !self.is_adjustment()
     }
 
     /// `(default, min, max)` bounds matching [`crate::anim_fx`] and [`crate::camera::MAX_DEPTH_Z`].
@@ -710,6 +886,26 @@ impl AnimChannelId {
             Self::FxLineBoilScale => (24.0, MIN_LINE_BOIL_SCALE_PX, MAX_LINE_BOIL_SCALE_PX),
             Self::FxDriftSpeedX => (60.0, -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S),
             Self::FxDriftSpeedY => (0.0, -MAX_DRIFT_SPEED_PX_S, MAX_DRIFT_SPEED_PX_S),
+            Self::AdjExposure => (0.0, -20.0, 20.0),
+            Self::AdjExposureOffset => (0.0, -0.5, 0.5),
+            Self::AdjExposureGamma => (1.0, 0.01, 9.99),
+            Self::AdjHue => (0.0, -180.0, 360.0),
+            Self::AdjSaturation | Self::AdjLightness => (0.0, -100.0, 100.0),
+            Self::AdjBrightness => (0.0, -150.0, 150.0),
+            Self::AdjContrast => (0.0, -100.0, 100.0),
+            Self::AdjCbShadowsR
+            | Self::AdjCbShadowsG
+            | Self::AdjCbShadowsB
+            | Self::AdjCbMidtonesR
+            | Self::AdjCbMidtonesG
+            | Self::AdjCbMidtonesB
+            | Self::AdjCbHighlightsR
+            | Self::AdjCbHighlightsG
+            | Self::AdjCbHighlightsB => (0.0, -100.0, 100.0),
+            Self::AdjVibrance | Self::AdjVibranceSat => (0.0, -100.0, 100.0),
+            Self::AdjPhotoFilterDensity => (25.0, 0.0, 100.0),
+            Self::AdjThresholdLevel => (128.0, 1.0, 255.0),
+            Self::AdjPosterizeLevels => (4.0, 2.0, 255.0),
         }
     }
 }
@@ -809,18 +1005,35 @@ pub struct LayerMotion {
     pub pivot: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tracks: BTreeMap<AnimChannelId, ScalarTrack>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spatial_handles: BTreeMap<u32, SpatialPathHandle>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_orient: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub auto_orient_offset_deg: f32,
 }
 
 impl Default for LayerMotion {
     fn default() -> Self {
-        Self { enabled: true, pivot: None, tracks: BTreeMap::new() }
+        Self {
+            enabled: true,
+            pivot: None,
+            tracks: BTreeMap::new(),
+            spatial_handles: BTreeMap::new(),
+            auto_orient: false,
+            auto_orient_offset_deg: 0.0,
+        }
     }
 }
 
 impl LayerMotion {
-    /// True when neither a pivot nor any keyframes are stored.
+    /// True when neither a pivot, keyframes, spatial handles, nor auto-orient settings are stored.
     pub fn is_empty(&self) -> bool {
-        self.pivot.is_none() && !self.has_any_keys()
+        self.pivot.is_none()
+            && !self.has_any_keys()
+            && self.spatial_handles.is_empty()
+            && !self.auto_orient
+            && self.auto_orient_offset_deg.abs() < 1e-4
     }
 
     /// True when at least one channel holds a keyframe.
@@ -836,6 +1049,16 @@ impl LayerMotion {
     /// True when at least one `LayerAnimFx` scalar channel holds a keyframe.
     pub fn has_fx_keys(&self) -> bool {
         self.tracks.iter().any(|(ch, t)| ch.is_fx() && !t.is_empty())
+    }
+
+    /// True when at least one keyframed numeric adjustment channel holds a keyframe.
+    pub fn has_adjustment_keys(&self) -> bool {
+        self.tracks.iter().any(|(ch, t)| ch.is_adjustment() && !t.is_empty())
+    }
+
+    /// Removes all keyframed adjustment tracks while preserving transform and FX tracks.
+    pub fn strip_adjustment_tracks(&mut self) {
+        self.tracks.retain(|ch, _| !ch.is_adjustment());
     }
 
     /// True when motion is enabled and carries at least one keyframe.
@@ -885,8 +1108,29 @@ impl LayerMotion {
         frames
     }
 
+    /// Sorted, deduplicated union of `PosX` and `PosY` keyframe frames.
+    pub fn position_key_frames(&self) -> Vec<u32> {
+        let mut frames = Vec::new();
+        if let Some(tx) = self.tracks.get(&AnimChannelId::PosX) {
+            frames.extend(tx.keys.iter().map(|k| k.frame));
+        }
+        if let Some(ty) = self.tracks.get(&AnimChannelId::PosY) {
+            frames.extend(ty.keys.iter().map(|k| k.frame));
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
+
+    /// True when either `PosX` or `PosY` has a keyframe directly authored on `frame`.
+    pub fn has_position_key_at(&self, frame: u32) -> bool {
+        self.tracks.get(&AnimChannelId::PosX).is_some_and(|t| t.key_at(frame).is_some())
+            || self.tracks.get(&AnimChannelId::PosY).is_some_and(|t| t.key_at(frame).is_some())
+    }
+
     /// Drops non-finite pivots or clamps finite pivots to `-MAX_MOTION_OFFSET_PX..=MAX_MOTION_OFFSET_PX`,
-    /// normalizes every track, drops empty tracks, and caps channels at [`MAX_MOTION_CHANNELS`].
+    /// normalizes every track, drops empty tracks, prunes zero/orphan spatial handles, clamps
+    /// `auto_orient_offset_deg`, and caps channels at [`MAX_MOTION_CHANNELS`].
     pub fn sanitize(&mut self) {
         self.pivot = sanitize_pivot(self.pivot);
         for (&ch, track) in &mut self.tracks {
@@ -897,6 +1141,269 @@ impl LayerMotion {
         while self.tracks.len() > MAX_MOTION_CHANNELS {
             let _ = self.tracks.pop_last();
         }
+        self.auto_orient_offset_deg = finite_clamp(self.auto_orient_offset_deg, 0.0, -360.0, 360.0);
+        let tracks = &self.tracks;
+        self.spatial_handles.retain(|&frame, h| {
+            h.sanitize();
+            let has_pos = tracks.get(&AnimChannelId::PosX).is_some_and(|t| t.key_at(frame).is_some())
+                || tracks.get(&AnimChannelId::PosY).is_some_and(|t| t.key_at(frame).is_some());
+            !h.is_zero() && has_pos
+        });
+    }
+
+    fn eval_scalar_position(&self, frame: f64) -> [f32; 2] {
+        let eval_axis = |ch: AnimChannelId| -> f32 {
+            let Some(track) = self.tracks.get(&ch).filter(|t| !t.is_empty()) else {
+                return 0.0;
+            };
+            let (_, min, max) = ch.bounds();
+            track.eval_at_f64(frame, 0.0, min, max)
+        };
+        [eval_axis(AnimChannelId::PosX), eval_axis(AnimChannelId::PosY)]
+    }
+
+    fn segment_has_spatial_handles(&self, fa: u32, fb: u32) -> ([f32; 2], [f32; 2], bool) {
+        let out_tan = self.spatial_handles.get(&fa).map_or([0.0, 0.0], |h| h.out_tan);
+        let in_tan = self.spatial_handles.get(&fb).map_or([0.0, 0.0], |h| h.in_tan);
+        let active = out_tan[0].abs() >= 1e-4
+            || out_tan[1].abs() >= 1e-4
+            || in_tan[0].abs() >= 1e-4
+            || in_tan[1].abs() >= 1e-4;
+        (out_tan, in_tan, active)
+    }
+
+    fn resolve_spatial_segment_u(&self, fa: u32, fb: u32, raw_t: f64) -> f64 {
+        let pick = |ch: AnimChannelId| -> Option<(CameraInterp, &ScalarTrack, usize)> {
+            let tr = self.tracks.get(&ch)?;
+            let idx = tr.keys.binary_search_by_key(&fa, |k| k.frame).ok()?;
+            let key = tr.keys.get(idx)?;
+            Some((key.interp, tr, idx))
+        };
+        let Some((interp, tr, idx)) = pick(AnimChannelId::PosX).or_else(|| pick(AnimChannelId::PosY)) else {
+            return raw_t.clamp(0.0, 1.0);
+        };
+        match interp {
+            CameraInterp::Hold => 0.0,
+            CameraInterp::Auto => {
+                let (Some(cur), Some(next)) = (tr.keys.get(idx), tr.keys.get(idx + 1)) else {
+                    return CameraInterp::EaseInOut.eval_f64(raw_t).clamp(0.0, 1.0);
+                };
+                if next.frame != fb {
+                    return CameraInterp::EaseInOut.eval_f64(raw_t).clamp(0.0, 1.0);
+                }
+                let prev = idx.checked_sub(1).and_then(|p| tr.keys.get(p)).map(|k| (f64::from(k.frame), f64::from(k.value)));
+                let next2 = tr.keys.get(idx + 2).map(|k| (f64::from(k.frame), f64::from(k.value)));
+                let (cp1, cp2) = crate::camera::compute_auto_bezier_cps(
+                    prev,
+                    (f64::from(cur.frame), f64::from(cur.value)),
+                    (f64::from(next.frame), f64::from(next.value)),
+                    next2,
+                );
+                CameraInterp::Bezier { cp1, cp2 }.eval_f64(raw_t).clamp(0.0, 1.0)
+            }
+            other => other.eval_f64(raw_t).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Evaluates `(pos_x, pos_y)` at fractional `frame`, using decoupled 2D cubic spatial Bezier
+    /// interpolation whenever either endpoint of the enclosing segment has a non-zero spatial handle.
+    pub fn eval_position_at_f64(&self, frame: f64) -> [f32; 2] {
+        if !self.enabled {
+            return [0.0, 0.0];
+        }
+        let f = if frame.is_finite() { frame } else { 0.0 };
+        if self.spatial_handles.is_empty() {
+            return self.eval_scalar_position(f);
+        }
+        let pos_frames = self.position_key_frames();
+        let (Some(&first), Some(&last)) = (pos_frames.first(), pos_frames.last()) else {
+            return self.eval_scalar_position(f);
+        };
+        if pos_frames.len() < 2 || f <= f64::from(first) || f >= f64::from(last) {
+            return self.eval_scalar_position(f);
+        }
+        let idx = pos_frames.partition_point(|&kf| f64::from(kf) <= f);
+        let (Some(&fa), Some(&fb)) = (idx.checked_sub(1).and_then(|i| pos_frames.get(i)), pos_frames.get(idx)) else {
+            return self.eval_scalar_position(f);
+        };
+        if (f - f64::from(fa)).abs() < 1e-9 {
+            return self.eval_scalar_position(f64::from(fa));
+        }
+        let (out_tan, in_tan, active) = self.segment_has_spatial_handles(fa, fb);
+        if !active {
+            return self.eval_scalar_position(f);
+        }
+        let span = fb.saturating_sub(fa);
+        if span == 0 {
+            return self.eval_scalar_position(f64::from(fa));
+        }
+        let p0 = self.eval_scalar_position(f64::from(fa));
+        let p3 = self.eval_scalar_position(f64::from(fb));
+        let raw_t = ((f - f64::from(fa)) / f64::from(span)).clamp(0.0, 1.0);
+        let u = self.resolve_spatial_segment_u(fa, fb, raw_t);
+        let omt = 1.0 - u;
+        let b0 = omt * omt * omt;
+        let b1 = 3.0 * omt * omt * u;
+        let b2 = 3.0 * omt * u * u;
+        let b3 = u * u * u;
+        let p1 = [f64::from(p0[0]) + f64::from(out_tan[0]), f64::from(p0[1]) + f64::from(out_tan[1])];
+        let p2 = [f64::from(p3[0]) + f64::from(in_tan[0]), f64::from(p3[1]) + f64::from(in_tan[1])];
+        let x = b0 * f64::from(p0[0]) + b1 * p1[0] + b2 * p2[0] + b3 * f64::from(p3[0]);
+        let y = b0 * f64::from(p0[1]) + b1 * p1[1] + b2 * p2[1] + b3 * f64::from(p3[1]);
+        [
+            finite_clamp(x as f32, 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX),
+            finite_clamp(y as f32, 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX),
+        ]
+    }
+
+    fn segment_is_hold(&self, fa: u32, fb: u32) -> bool {
+        let (_, _, spatial) = self.segment_has_spatial_handles(fa, fb);
+        let key_interp = |ch: AnimChannelId| -> Option<CameraInterp> {
+            let tr = self.tracks.get(&ch)?;
+            let idx = tr.keys.partition_point(|k| k.frame <= fa);
+            idx.checked_sub(1).and_then(|i| tr.keys.get(i)).map(|k| k.interp)
+        };
+        if spatial {
+            let interp = self
+                .tracks
+                .get(&AnimChannelId::PosX)
+                .and_then(|t| t.key_at(fa))
+                .or_else(|| self.tracks.get(&AnimChannelId::PosY).and_then(|t| t.key_at(fa)))
+                .map_or(CameraInterp::Linear, |k| k.interp);
+            return interp == CameraInterp::Hold;
+        }
+        let ix = key_interp(AnimChannelId::PosX);
+        let iy = key_interp(AnimChannelId::PosY);
+        let x_static = ix.is_none() || ix == Some(CameraInterp::Hold);
+        let y_static = iy.is_none() || iy == Some(CameraInterp::Hold);
+        x_static && y_static && (ix == Some(CameraInterp::Hold) || iy == Some(CameraInterp::Hold))
+    }
+
+    fn segment_tangent_at(&self, fa: u32, fb: u32, t: f64) -> Option<(f64, f64)> {
+        const EPS: f64 = 0.05;
+        const VEL_EPS: f64 = 1e-4;
+        let lo = f64::from(fa);
+        let hi = f64::from(fb);
+        let span = hi - lo;
+        if span <= 1e-6 || self.segment_is_hold(fa, fb) {
+            return None;
+        }
+        let margin = (span * 0.01).min(1e-4);
+        let hi_safe = (hi - margin).max(lo);
+        let step = EPS.min(span * 0.25);
+        let tc = t.clamp(lo, hi_safe);
+        let (t0, t1) = if (tc - lo).abs() < 1e-6 {
+            (lo, (lo + step).min(hi_safe))
+        } else if (tc - hi_safe).abs() < 1e-6 {
+            ((hi_safe - step).max(lo), hi_safe)
+        } else {
+            ((tc - step).max(lo), (tc + step).min(hi_safe))
+        };
+        if t1 - t0 <= 1e-7 {
+            return None;
+        }
+        let a = self.eval_position_at_f64(t0);
+        let b = self.eval_position_at_f64(t1);
+        let dx = f64::from(b[0]) - f64::from(a[0]);
+        let dy = f64::from(b[1]) - f64::from(a[1]);
+        (dx.is_finite() && dy.is_finite() && dx.hypot(dy) >= VEL_EPS).then_some((dx, dy))
+    }
+
+    fn scan_segment_tangent(&self, fa: u32, fb: u32, hi_limit: f64, reverse: bool) -> Option<(f64, f64)> {
+        let lo = f64::from(fa);
+        let hi = f64::from(fb).min(hi_limit);
+        if hi <= lo + 1e-6 || self.segment_is_hold(fa, fb) {
+            return None;
+        }
+        let span = hi - lo;
+        let fracs: [f64; 3] = if reverse { [0.95, 0.5, 0.05] } else { [0.05, 0.5, 0.95] };
+        for frac in fracs {
+            if let Some(v) = self.segment_tangent_at(fa, fb, lo + span * frac) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn direct_tangent_at(&self, pos_frames: &[u32], f: f64) -> Option<(f64, f64)> {
+        const EPS: f64 = 0.05;
+        const VEL_EPS: f64 = 1e-4;
+        let first = f64::from(*pos_frames.first()?);
+        let last = f64::from(*pos_frames.last()?);
+        if f < first || f > last {
+            return None;
+        }
+        let idx = pos_frames.partition_point(|&kf| f64::from(kf) <= f);
+        if idx == 0 {
+            return self.segment_tangent_at(*pos_frames.first()?, *pos_frames.get(1)?, first);
+        }
+        if idx >= pos_frames.len() {
+            let n = pos_frames.len();
+            return self.segment_tangent_at(*pos_frames.get(n - 2)?, *pos_frames.get(n - 1)?, last);
+        }
+        let fa = *pos_frames.get(idx - 1)?;
+        let fb = *pos_frames.get(idx)?;
+        if (f - f64::from(fa)).abs() < 1e-6 && idx >= 2 {
+            let f_prev = *pos_frames.get(idx - 2)?;
+            if !self.segment_is_hold(f_prev, fa) && !self.segment_is_hold(fa, fb) {
+                let step = EPS.min(f64::from(fa.saturating_sub(f_prev)) * 0.25).min(f64::from(fb.saturating_sub(fa)) * 0.25);
+                if step > 1e-6 {
+                    let a = self.eval_position_at_f64(f - step);
+                    let b = self.eval_position_at_f64(f + step);
+                    let dx = f64::from(b[0]) - f64::from(a[0]);
+                    let dy = f64::from(b[1]) - f64::from(a[1]);
+                    if dx.is_finite() && dy.is_finite() && dx.hypot(dy) >= VEL_EPS {
+                        return Some((dx, dy));
+                    }
+                }
+            }
+            return self
+                .segment_tangent_at(f_prev, fa, f64::from(fa))
+                .or_else(|| self.segment_tangent_at(fa, fb, f64::from(fa)));
+        }
+        self.segment_tangent_at(fa, fb, f)
+    }
+
+    /// Evaluates the additive Auto-Orient heading angle (in degrees) along the motion path at
+    /// fractional `frame`, holding the last valid non-zero tangent across Hold or stationary segments.
+    pub fn eval_auto_orient_deg_at_f64(&self, frame: f64) -> f32 {
+        if !self.enabled || !self.auto_orient {
+            return 0.0;
+        }
+        let pos_frames = self.position_key_frames();
+        if pos_frames.len() < 2 {
+            return 0.0;
+        }
+        let f = if frame.is_finite() { frame } else { 0.0 };
+        let tangent = self
+            .direct_tangent_at(&pos_frames, f)
+            .or_else(|| {
+                for win in pos_frames.windows(2).rev() {
+                    if let [fa, fb] = *win
+                        && f64::from(fa) < f
+                        && let Some(v) = self.scan_segment_tangent(fa, fb, f, true)
+                    {
+                        return Some(v);
+                    }
+                }
+                None
+            })
+            .or_else(|| {
+                for win in pos_frames.windows(2) {
+                    if let [fa, fb] = *win
+                        && f64::from(fb) > f
+                        && let Some(v) = self.scan_segment_tangent(fa, fb, f64::from(fb), false)
+                    {
+                        return Some(v);
+                    }
+                }
+                None
+            });
+        let Some((dx, dy)) = tangent else {
+            return 0.0;
+        };
+        let deg = dy.atan2(dx).to_degrees() as f32 + finite_clamp(self.auto_orient_offset_deg, 0.0, -360.0, 360.0);
+        if deg.is_finite() { deg } else { 0.0 }
     }
 
     /// Evaluates the transform pose at fractional `frame`. Returns neutral identity when disabled.
@@ -909,13 +1416,17 @@ impl LayerMotion {
             let (_, min, max) = ch.bounds();
             Some(track.eval_at_f64(frame, fallback, min, max))
         };
+        let [pos_x, pos_y] = self.eval_position_at_f64(frame);
+        let base_rot = eval_opt(AnimChannelId::Rotation, 0.0).unwrap_or(0.0);
+        let orient_deg = if self.auto_orient { self.eval_auto_orient_deg_at_f64(frame) } else { 0.0 };
+        let rotation = finite_clamp(base_rot + orient_deg, 0.0, -MAX_MOTION_ROTATION_DEG, MAX_MOTION_ROTATION_DEG);
         LayerTransformPose {
-            pos_x: eval_opt(AnimChannelId::PosX, 0.0).unwrap_or(0.0),
-            pos_y: eval_opt(AnimChannelId::PosY, 0.0).unwrap_or(0.0),
+            pos_x,
+            pos_y,
             depth_z: eval_opt(AnimChannelId::DepthZ, clamp_depth_z(base_z)),
             scale_x: eval_opt(AnimChannelId::ScaleX, 1.0).unwrap_or(1.0),
             scale_y: eval_opt(AnimChannelId::ScaleY, 1.0).unwrap_or(1.0),
-            rotation: eval_opt(AnimChannelId::Rotation, 0.0).unwrap_or(0.0),
+            rotation,
             opacity: eval_opt(AnimChannelId::Opacity, 1.0).unwrap_or(1.0),
             pivot: sanitize_pivot(self.pivot),
         }
@@ -954,18 +1465,42 @@ impl LayerMotion {
         self.eval_fx_at_f64(base, frame as f64)
     }
 
-    /// Hashes the evaluated transform pose and evaluated keyed FX scalars at `frame` so held
-    /// segments produce identical content stamps.
+    /// Evaluates keyed numeric adjustment channels against `base` at integer `frame`, returning
+    /// `Cow::Borrowed(base)` when disabled or no matching adjustment tracks have keyframes.
+    pub fn eval_adjustment_at<'a>(&self, base: &'a Adjustment, frame: usize) -> Cow<'a, Adjustment> {
+        if !self.enabled {
+            return Cow::Borrowed(base);
+        }
+        let channels = AnimChannelId::adjustment_channels_for(base);
+        if channels.is_empty() || !channels.iter().any(|ch| self.tracks.get(ch).is_some_and(|t| !t.is_empty())) {
+            return Cow::Borrowed(base);
+        }
+        let mut out = base.clone();
+        for &ch in channels {
+            let Some(track) = self.tracks.get(&ch).filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            let (def, min, max) = ch.bounds();
+            let val = track.eval_at(frame, def, min, max);
+            apply_adjustment_channel(&mut out, ch, val);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Hashes the evaluated transform pose and evaluated keyed FX / adjustment scalars at `frame`
+    /// so held segments produce identical content stamps.
     pub fn hash_at(&self, frame: usize, base_z: f32, h: &mut impl Hasher) {
         self.enabled.hash(h);
         if !self.enabled {
             return;
         }
+        self.auto_orient.hash(h);
+        canon_bits(self.auto_orient_offset_deg).hash(h);
         self.eval_transform_at(frame, base_z).hash_into(h);
-        let fx_count = self.tracks.iter().filter(|(ch, t)| ch.is_fx() && !t.is_empty()).count();
-        fx_count.hash(h);
+        let extra_count = self.tracks.iter().filter(|(ch, t)| !ch.is_transform() && !t.is_empty()).count();
+        extra_count.hash(h);
         for (&ch, track) in &self.tracks {
-            if !ch.is_fx() || track.is_empty() {
+            if ch.is_transform() || track.is_empty() {
                 continue;
             }
             ch.hash(h);
@@ -1023,7 +1558,63 @@ fn apply_fx_channel(out: &mut LayerAnimFx, ch: AnimChannelId, val: f32) {
         | AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::Rotation
-        | AnimChannelId::Opacity => {}
+        | AnimChannelId::Opacity
+        | AnimChannelId::AdjExposure
+        | AnimChannelId::AdjExposureOffset
+        | AnimChannelId::AdjExposureGamma
+        | AnimChannelId::AdjHue
+        | AnimChannelId::AdjSaturation
+        | AnimChannelId::AdjLightness
+        | AnimChannelId::AdjBrightness
+        | AnimChannelId::AdjContrast
+        | AnimChannelId::AdjCbShadowsR
+        | AnimChannelId::AdjCbShadowsG
+        | AnimChannelId::AdjCbShadowsB
+        | AnimChannelId::AdjCbMidtonesR
+        | AnimChannelId::AdjCbMidtonesG
+        | AnimChannelId::AdjCbMidtonesB
+        | AnimChannelId::AdjCbHighlightsR
+        | AnimChannelId::AdjCbHighlightsG
+        | AnimChannelId::AdjCbHighlightsB
+        | AnimChannelId::AdjVibrance
+        | AnimChannelId::AdjVibranceSat
+        | AnimChannelId::AdjPhotoFilterDensity
+        | AnimChannelId::AdjThresholdLevel
+        | AnimChannelId::AdjPosterizeLevels => {}
+    }
+}
+
+fn apply_adjustment_channel(out: &mut Adjustment, ch: AnimChannelId, val: f32) {
+    match (out, ch) {
+        (Adjustment::Exposure { exposure, .. }, AnimChannelId::AdjExposure) => *exposure = val.clamp(-20.0, 20.0),
+        (Adjustment::Exposure { offset, .. }, AnimChannelId::AdjExposureOffset) => *offset = val.clamp(-0.5, 0.5),
+        (Adjustment::Exposure { gamma, .. }, AnimChannelId::AdjExposureGamma) => *gamma = val.clamp(0.01, 9.99),
+        (Adjustment::HueSaturation { hue, colorize, .. }, AnimChannelId::AdjHue) => {
+            *hue = if *colorize { val.clamp(0.0, 360.0) } else { val.clamp(-180.0, 180.0) };
+        }
+        (Adjustment::HueSaturation { saturation, colorize, .. }, AnimChannelId::AdjSaturation) => {
+            *saturation = if *colorize { val.clamp(0.0, 100.0) } else { val.clamp(-100.0, 100.0) };
+        }
+        (Adjustment::HueSaturation { lightness, .. }, AnimChannelId::AdjLightness) => *lightness = val.clamp(-100.0, 100.0),
+        (Adjustment::BrightnessContrast { brightness, .. }, AnimChannelId::AdjBrightness) => *brightness = val.clamp(-150.0, 150.0),
+        (Adjustment::BrightnessContrast { contrast, legacy, .. }, AnimChannelId::AdjContrast) => {
+            *contrast = if *legacy { val.clamp(-100.0, 100.0) } else { val.clamp(-50.0, 100.0) };
+        }
+        (Adjustment::ColorBalance { shadows, .. }, AnimChannelId::AdjCbShadowsR) => shadows[0] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { shadows, .. }, AnimChannelId::AdjCbShadowsG) => shadows[1] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { shadows, .. }, AnimChannelId::AdjCbShadowsB) => shadows[2] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { midtones, .. }, AnimChannelId::AdjCbMidtonesR) => midtones[0] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { midtones, .. }, AnimChannelId::AdjCbMidtonesG) => midtones[1] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { midtones, .. }, AnimChannelId::AdjCbMidtonesB) => midtones[2] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { highlights, .. }, AnimChannelId::AdjCbHighlightsR) => highlights[0] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { highlights, .. }, AnimChannelId::AdjCbHighlightsG) => highlights[1] = val.clamp(-100.0, 100.0),
+        (Adjustment::ColorBalance { highlights, .. }, AnimChannelId::AdjCbHighlightsB) => highlights[2] = val.clamp(-100.0, 100.0),
+        (Adjustment::Vibrance { vibrance, .. }, AnimChannelId::AdjVibrance) => *vibrance = val.clamp(-100.0, 100.0),
+        (Adjustment::Vibrance { saturation, .. }, AnimChannelId::AdjVibranceSat) => *saturation = val.clamp(-100.0, 100.0),
+        (Adjustment::PhotoFilter { density, .. }, AnimChannelId::AdjPhotoFilterDensity) => *density = val.clamp(0.0, 100.0) / 100.0,
+        (Adjustment::Threshold { level }, AnimChannelId::AdjThresholdLevel) => *level = val.clamp(1.0, 255.0).round() / 255.0,
+        (Adjustment::Posterize { levels }, AnimChannelId::AdjPosterizeLevels) => *levels = val.clamp(2.0, 255.0).round() as u32,
+        _ => {}
     }
 }
 
@@ -1101,7 +1692,7 @@ mod tests {
 
     #[test]
     fn layer_motion_sanitize_clamps_hostile_values_and_drops_empty_tracks() {
-        let mut motion = LayerMotion { enabled: true, pivot: Some([f32::NAN, 10.0]), tracks: BTreeMap::new() };
+        let mut motion = LayerMotion { enabled: true, pivot: Some([f32::NAN, 10.0]), ..Default::default() };
         motion.tracks.insert(
             AnimChannelId::PosX,
             ScalarTrack::from_keys(vec![
@@ -1179,7 +1770,7 @@ mod tests {
 
     #[test]
     fn layer_motion_eval_transform_affine_and_fx_overrides() {
-        let mut motion = LayerMotion { enabled: true, pivot: Some([100.0, 50.0]), tracks: BTreeMap::new() };
+        let mut motion = LayerMotion { enabled: true, pivot: Some([100.0, 50.0]), ..Default::default() };
         motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 12.0, ..Default::default() });
         motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: -8.0, ..Default::default() });
         motion.set_key(AnimChannelId::ScaleX, ScalarKey { frame: 0, value: 2.0, ..Default::default() });
@@ -1317,5 +1908,243 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn eval_adjustment_at_interpolates_all_8_numeric_kinds_and_preserves_constraints() {
+        use crate::adjust::{CurvePoint, HueRange, LevelsChannel, ToneSpace};
+
+        let key = |frame: u32, value: f32| ScalarKey { frame, value, interp: CameraInterp::Linear, breakdown: false };
+
+        // 1. Exposure
+        let mut m = LayerMotion::default();
+        m.set_key(AnimChannelId::AdjExposure, key(0, 0.0));
+        m.set_key(AnimChannelId::AdjExposure, key(10, 4.0));
+        m.set_key(AnimChannelId::AdjExposureOffset, key(0, -0.2));
+        m.set_key(AnimChannelId::AdjExposureOffset, key(10, 0.2));
+        m.set_key(AnimChannelId::AdjExposureGamma, key(0, 1.0));
+        m.set_key(AnimChannelId::AdjExposureGamma, key(10, 3.0));
+        assert!(m.has_adjustment_keys());
+        assert!(!m.has_fx_keys());
+        assert!(!m.has_transform_keys());
+        let base_exp = Adjustment::Exposure { exposure: 0.0, offset: 0.0, gamma: 1.0 };
+        let Adjustment::Exposure { exposure, offset, gamma } = *m.eval_adjustment_at(&base_exp, 5) else {
+            panic!("expected Exposure");
+        };
+        assert!((exposure - 2.0).abs() < 1e-4);
+        assert!(offset.abs() < 1e-4);
+        assert!((gamma - 2.0).abs() < 1e-4);
+
+        // 2. Hue/Saturation (Master + colorize constraints)
+        let mut m_hs = LayerMotion::default();
+        m_hs.set_key(AnimChannelId::AdjHue, key(0, -100.0));
+        m_hs.set_key(AnimChannelId::AdjHue, key(10, 260.0));
+        m_hs.set_key(AnimChannelId::AdjSaturation, key(0, -80.0));
+        m_hs.set_key(AnimChannelId::AdjSaturation, key(10, 80.0));
+        m_hs.set_key(AnimChannelId::AdjLightness, key(0, -20.0));
+        m_hs.set_key(AnimChannelId::AdjLightness, key(10, 60.0));
+        let base_hs = Adjustment::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0, colorize: false, ranges: HueRange::defaults() };
+        let Adjustment::HueSaturation { hue, saturation, lightness, .. } = *m_hs.eval_adjustment_at(&base_hs, 10) else {
+            panic!("expected HueSaturation");
+        };
+        assert!((hue - 180.0).abs() < 1e-4, "non-colorize hue clamps to 180, got {hue}");
+        assert!((saturation - 80.0).abs() < 1e-4);
+        assert!((lightness - 60.0).abs() < 1e-4);
+        let base_col = Adjustment::HueSaturation { hue: 0.0, saturation: 25.0, lightness: 0.0, colorize: true, ranges: HueRange::defaults() };
+        let Adjustment::HueSaturation { hue: ch, saturation: cs, .. } = *m_hs.eval_adjustment_at(&base_col, 0) else {
+            panic!("expected HueSaturation");
+        };
+        assert!((ch - 0.0).abs() < 1e-4, "colorize hue clamps >= 0, got {ch}");
+        assert!((cs - 0.0).abs() < 1e-4, "colorize saturation clamps >= 0, got {cs}");
+
+        // 3. Brightness/Contrast (modern contrast clamp >= -50 vs legacy >= -100)
+        let mut m_bc = LayerMotion::default();
+        m_bc.set_key(AnimChannelId::AdjBrightness, key(0, -60.0));
+        m_bc.set_key(AnimChannelId::AdjBrightness, key(10, 60.0));
+        m_bc.set_key(AnimChannelId::AdjContrast, key(0, -90.0));
+        m_bc.set_key(AnimChannelId::AdjContrast, key(10, 50.0));
+        let modern = Adjustment::BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: false };
+        let Adjustment::BrightnessContrast { brightness, contrast, .. } = *m_bc.eval_adjustment_at(&modern, 0) else {
+            panic!("expected BrightnessContrast");
+        };
+        assert!((brightness - -60.0).abs() < 1e-4);
+        assert!((contrast - -50.0).abs() < 1e-4, "modern contrast must clamp to >= -50, got {contrast}");
+        let legacy = Adjustment::BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: true };
+        let Adjustment::BrightnessContrast { contrast: leg_c, .. } = *m_bc.eval_adjustment_at(&legacy, 0) else {
+            panic!("expected BrightnessContrast");
+        };
+        assert!((leg_c - -90.0).abs() < 1e-4, "legacy contrast allows -90, got {leg_c}");
+
+        // 4. Color Balance (all 9 channels)
+        let mut m_cb = LayerMotion::default();
+        let cb_chs = [
+            AnimChannelId::AdjCbShadowsR,
+            AnimChannelId::AdjCbShadowsG,
+            AnimChannelId::AdjCbShadowsB,
+            AnimChannelId::AdjCbMidtonesR,
+            AnimChannelId::AdjCbMidtonesG,
+            AnimChannelId::AdjCbMidtonesB,
+            AnimChannelId::AdjCbHighlightsR,
+            AnimChannelId::AdjCbHighlightsG,
+            AnimChannelId::AdjCbHighlightsB,
+        ];
+        for (idx, ch) in cb_chs.into_iter().enumerate() {
+            m_cb.set_key(ch, key(0, 0.0));
+            m_cb.set_key(ch, key(10, (idx as f32 + 1.0) * 10.0));
+        }
+        let base_cb = Adjustment::ColorBalance { shadows: [0.0; 3], midtones: [0.0; 3], highlights: [0.0; 3], preserve_luminosity: true };
+        let Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } = *m_cb.eval_adjustment_at(&base_cb, 5) else {
+            panic!("expected ColorBalance");
+        };
+        assert!(preserve_luminosity);
+        assert_eq!(shadows, [5.0, 10.0, 15.0]);
+        assert_eq!(midtones, [20.0, 25.0, 30.0]);
+        assert_eq!(highlights, [35.0, 40.0, 45.0]);
+
+        // 5. Vibrance
+        let mut m_vib = LayerMotion::default();
+        m_vib.set_key(AnimChannelId::AdjVibrance, key(0, -20.0));
+        m_vib.set_key(AnimChannelId::AdjVibrance, key(10, 80.0));
+        m_vib.set_key(AnimChannelId::AdjVibranceSat, key(0, 0.0));
+        m_vib.set_key(AnimChannelId::AdjVibranceSat, key(10, 40.0));
+        let base_vib = Adjustment::Vibrance { vibrance: 0.0, saturation: 0.0 };
+        let Adjustment::Vibrance { vibrance, saturation: vs } = *m_vib.eval_adjustment_at(&base_vib, 5) else {
+            panic!("expected Vibrance");
+        };
+        assert!((vibrance - 30.0).abs() < 1e-4);
+        assert!((vs - 20.0).abs() < 1e-4);
+
+        // 6. Photo Filter (UI 0..100 -> struct 0..1)
+        let mut m_pf = LayerMotion::default();
+        m_pf.set_key(AnimChannelId::AdjPhotoFilterDensity, key(0, 10.0));
+        m_pf.set_key(AnimChannelId::AdjPhotoFilterDensity, key(10, 90.0));
+        let base_pf = Adjustment::PhotoFilter { color: [1.0, 0.5, 0.0], density: 0.25, preserve_luminosity: true };
+        let Adjustment::PhotoFilter { density, .. } = *m_pf.eval_adjustment_at(&base_pf, 5) else {
+            panic!("expected PhotoFilter");
+        };
+        assert!((density - 0.5).abs() < 1e-4, "expected 0.5 density, got {density}");
+
+        // 7. Threshold (UI 1..255 -> struct round/255)
+        let mut m_th = LayerMotion::default();
+        m_th.set_key(AnimChannelId::AdjThresholdLevel, key(0, 50.0));
+        m_th.set_key(AnimChannelId::AdjThresholdLevel, key(10, 150.0));
+        let base_th = Adjustment::Threshold { level: 128.0 / 255.0 };
+        let Adjustment::Threshold { level } = *m_th.eval_adjustment_at(&base_th, 5) else {
+            panic!("expected Threshold");
+        };
+        assert!((level - 100.0 / 255.0).abs() < 1e-5);
+
+        // 8. Posterize (rounded to u32 in 2..=255)
+        let mut m_po = LayerMotion::default();
+        m_po.set_key(AnimChannelId::AdjPosterizeLevels, key(0, 2.0));
+        m_po.set_key(AnimChannelId::AdjPosterizeLevels, key(10, 12.0));
+        let base_po = Adjustment::Posterize { levels: 4 };
+        let Adjustment::Posterize { levels } = *m_po.eval_adjustment_at(&base_po, 5) else {
+            panic!("expected Posterize");
+        };
+        assert_eq!(levels, 7);
+
+        // Strip adjustment tracks leaves transform tracks untouched.
+        m.set_key(AnimChannelId::PosX, key(0, 12.0));
+        m.strip_adjustment_tracks();
+        assert!(!m.has_adjustment_keys());
+        assert!(m.has_transform_keys());
+
+        // Complex adjustment kinds return empty channel slices.
+        let complex = [
+            Adjustment::Invert,
+            Adjustment::Levels {
+                master: LevelsChannel::default(),
+                per_channel: [LevelsChannel::default(), LevelsChannel::default(), LevelsChannel::default()],
+                space: ToneSpace::Rgb,
+                black: LevelsChannel::default(),
+            },
+            Adjustment::Curves {
+                master: vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }],
+                per_channel: [Vec::new(), Vec::new(), Vec::new()],
+                space: ToneSpace::Rgb,
+                black: Vec::new(),
+                pencil: false,
+            },
+            Adjustment::GradientMap { stops: vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])], reverse: false, dither: false, source: None },
+            Adjustment::ColorLookup { name: String::new(), size: 0, lut: None, tetrahedral: true, dither: false, source: None },
+            Adjustment::SelectiveColor { relative: true, adjustments: [[0.0; 4]; 9] },
+            Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: false },
+            Adjustment::BlackWhite { weights: [40.0, 60.0, 40.0, 60.0, 20.0, 80.0], tint: None },
+            Adjustment::Unsupported { psd_key: "test".into(), raw: std::sync::Arc::from([]) },
+        ];
+        for adj in &complex {
+            assert!(AnimChannelId::adjustment_channels_for(adj).is_empty(), "complex kind {adj:?} must have no scalar channels");
+        }
+    }
+
+    #[test]
+    fn spatial_bezier_curves_path_without_altering_timing_and_auto_orient_holds_on_stop() {
+        let mut m = LayerMotion::default();
+        // Segment 0..=10: EaseInOut from (0, 0) -> (100, 0) curved upward by spatial handles.
+        // Segment 10..=20: Hold at (100, 0) -> must stay at (100, 0) and hold heading from end of 0..=10!
+        // Segment 20..=30: Linear from (100, 0) -> (100, 100) (straight down -> +90 deg).
+        m.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::EaseInOut, breakdown: false });
+        m.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::EaseInOut, breakdown: false });
+        m.set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::Hold, breakdown: false });
+        m.set_key(AnimChannelId::PosY, ScalarKey { frame: 10, value: 0.0, interp: CameraInterp::Hold, breakdown: false });
+        m.set_key(AnimChannelId::PosX, ScalarKey { frame: 20, value: 100.0, interp: CameraInterp::Linear, breakdown: false });
+        m.set_key(AnimChannelId::PosY, ScalarKey { frame: 20, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        m.set_key(AnimChannelId::PosX, ScalarKey { frame: 30, value: 100.0, interp: CameraInterp::Linear, breakdown: false });
+        m.set_key(AnimChannelId::PosY, ScalarKey { frame: 30, value: 100.0, interp: CameraInterp::Linear, breakdown: false });
+
+        // Curve segment 0..=10 upward (negative Y) with symmetric spatial handles.
+        m.spatial_handles.insert(0, SpatialPathHandle { in_tan: [0.0, 0.0], out_tan: [0.0, -80.0], broken: false });
+        m.spatial_handles.insert(10, SpatialPathHandle { in_tan: [0.0, -80.0], out_tan: [20.0, -40.0], broken: true });
+
+        // Midpoint of 0..=10 at F5 (EaseInOut u = 0.5): x = 50, y = 0.375*(-80) + 0.375*(-80) = -60.
+        let mid = m.eval_position_at_f64(5.0);
+        assert!((mid[0] - 50.0).abs() < 1e-3, "mid x should be 50.0, got {}", mid[0]);
+        assert!((mid[1] - (-60.0)).abs() < 1e-3, "mid y should curve to -60.0, got {}", mid[1]);
+
+        // Decoupled timing: EaseInOut at quarter-frame 2.5 progresses slower than linear (u < 0.25 -> x < 25).
+        let q1 = m.eval_position_at_f64(2.5);
+        assert!(q1[0] > 0.0 && q1[0] < 20.0, "EaseInOut timing must remain decoupled from spatial curve: q1={q1:?}");
+        assert!(q1[1] < -10.0, "spatial Bezier must still curve Y at F2.5: q1={q1:?}");
+
+        // Hold segment 10..20 ignores spatial handles (u = 0.0) and stays pinned at (100, 0).
+        let held = m.eval_position_at_f64(15.0);
+        assert!((held[0] - 100.0).abs() < 1e-4 && held[1].abs() < 1e-4, "Hold segment must stay at (100,0), got {held:?}");
+
+        // Auto-Orient + additive Rotation + offset_deg:
+        m.auto_orient = true;
+        m.auto_orient_offset_deg = 15.0;
+        m.set_key(AnimChannelId::Rotation, ScalarKey { frame: 0, value: 10.0, interp: CameraInterp::Linear, breakdown: false });
+
+        // At F9.9 (approaching F10 along handle (0, -80) -> moving straight down +90 deg), plus 15 offset + 10 base = ~115 deg.
+        let end_heading = m.eval_auto_orient_deg_at_f64(9.9);
+        assert!(end_heading > 75.0 && end_heading < 115.0, "heading approaching F10 along vertical in_tan should be ~105 deg, got {end_heading}");
+
+        // At F15 (middle of Hold segment), heading must hold the last valid non-zero tangent (~end_heading), NOT snap to 0°!
+        let hold_heading = m.eval_auto_orient_deg_at_f64(15.0);
+        assert!(
+            (hold_heading - end_heading).abs() < 10.0,
+            "Auto-Orient must hold last valid heading on Hold segment: hold={hold_heading}, end={end_heading}"
+        );
+        let pose_hold = m.eval_transform_at(15, 0.0);
+        assert!(
+            (pose_hold.rotation - (10.0 + hold_heading)).abs() < 1e-3,
+            "Auto-Orient must add cleanly on top of Rotation track: rot={}, expected={}",
+            pose_hold.rotation,
+            10.0 + hold_heading
+        );
+
+        // At F25 (moving straight down +Y from (100,0) to (100,100) -> +90 deg) + 15 offset + 10 base = 115 deg.
+        let pose_down = m.eval_transform_at(25, 0.0);
+        assert!((pose_down.rotation - 115.0).abs() < 1e-2, "expected 90+15+10=115 deg, got {}", pose_down.rotation);
+
+        // Sanitize prunes zero handles and orphan handles without PosX/PosY keys.
+        m.spatial_handles.insert(7, SpatialPathHandle { in_tan: [10.0, 0.0], out_tan: [-10.0, 0.0], broken: false });
+        m.spatial_handles.insert(20, SpatialPathHandle::default());
+        m.sanitize();
+        assert!(!m.spatial_handles.contains_key(&7), "orphan handle at F7 must be pruned");
+        assert!(!m.spatial_handles.contains_key(&20), "zero handle at F20 must be pruned");
+        assert!(m.spatial_handles.contains_key(&0));
+        assert!(m.spatial_handles.contains_key(&10));
     }
 }

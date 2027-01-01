@@ -133,6 +133,17 @@ pub(crate) fn motion_interp_json_val(interp: CameraInterp) -> Value {
     }
 }
 
+/// Category label for a layer motion channel in Graph Studio.
+pub(crate) fn layer_channel_group(ch: AnimChannelId) -> &'static str {
+    if ch.is_transform() {
+        "Transform"
+    } else if ch.is_adjustment() {
+        "Adjustment"
+    } else {
+        "Anim FX"
+    }
+}
+
 pub(crate) fn layer_channel_color(ch: AnimChannelId) -> Color32 {
     match ch {
         AnimChannelId::PosX => Color32::from_rgb(235, 92, 92),
@@ -174,6 +185,28 @@ pub(crate) fn layer_channel_color(ch: AnimChannelId) -> Color32 {
         AnimChannelId::FxLineBoilScale => Color32::from_rgb(228, 124, 112),
         AnimChannelId::FxDriftSpeedX => Color32::from_rgb(88, 206, 232),
         AnimChannelId::FxDriftSpeedY => Color32::from_rgb(112, 184, 240),
+        AnimChannelId::AdjExposure => Color32::from_rgb(255, 210, 96),
+        AnimChannelId::AdjExposureOffset => Color32::from_rgb(230, 182, 118),
+        AnimChannelId::AdjExposureGamma => Color32::from_rgb(255, 166, 92),
+        AnimChannelId::AdjHue => Color32::from_rgb(242, 112, 218),
+        AnimChannelId::AdjSaturation => Color32::from_rgb(255, 124, 148),
+        AnimChannelId::AdjLightness => Color32::from_rgb(224, 232, 244),
+        AnimChannelId::AdjBrightness => Color32::from_rgb(252, 224, 130),
+        AnimChannelId::AdjContrast => Color32::from_rgb(172, 194, 230),
+        AnimChannelId::AdjCbShadowsR => Color32::from_rgb(214, 78, 86),
+        AnimChannelId::AdjCbShadowsG => Color32::from_rgb(76, 186, 112),
+        AnimChannelId::AdjCbShadowsB => Color32::from_rgb(84, 132, 224),
+        AnimChannelId::AdjCbMidtonesR => Color32::from_rgb(238, 102, 108),
+        AnimChannelId::AdjCbMidtonesG => Color32::from_rgb(104, 214, 138),
+        AnimChannelId::AdjCbMidtonesB => Color32::from_rgb(112, 162, 246),
+        AnimChannelId::AdjCbHighlightsR => Color32::from_rgb(255, 140, 144),
+        AnimChannelId::AdjCbHighlightsG => Color32::from_rgb(144, 236, 170),
+        AnimChannelId::AdjCbHighlightsB => Color32::from_rgb(150, 194, 255),
+        AnimChannelId::AdjVibrance => Color32::from_rgb(255, 138, 92),
+        AnimChannelId::AdjVibranceSat => Color32::from_rgb(244, 106, 164),
+        AnimChannelId::AdjPhotoFilterDensity => Color32::from_rgb(242, 164, 72),
+        AnimChannelId::AdjThresholdLevel => Color32::from_rgb(196, 204, 216),
+        AnimChannelId::AdjPosterizeLevels => Color32::from_rgb(152, 218, 210),
     }
 }
 
@@ -193,8 +226,14 @@ pub(crate) fn layer_channel_unit(ch: AnimChannelId) -> &'static str {
         AnimChannelId::FxDriftSpeedX | AnimChannelId::FxDriftSpeedY => "px/s",
         AnimChannelId::DepthZ => "z",
         AnimChannelId::ScaleX | AnimChannelId::ScaleY | AnimChannelId::FxTimingSpeed => "x",
-        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => "deg",
+        AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle | AnimChannelId::AdjHue => "deg",
         AnimChannelId::FxWaveFrequency | AnimChannelId::FxTurbSpeed | AnimChannelId::FxWaterSpeed => "Hz",
+        AnimChannelId::AdjExposure => "EV",
+        AnimChannelId::AdjSaturation
+        | AnimChannelId::AdjLightness
+        | AnimChannelId::AdjVibrance
+        | AnimChannelId::AdjVibranceSat
+        | AnimChannelId::AdjPhotoFilterDensity => "%",
         AnimChannelId::Opacity
         | AnimChannelId::FxWaveSwayBias
         | AnimChannelId::FxTurbSwirl
@@ -210,12 +249,28 @@ pub(crate) fn layer_channel_unit(ch: AnimChannelId) -> &'static str {
         | AnimChannelId::FxWaterReflectionOpacity
         | AnimChannelId::FxCelShadowSoftness
         | AnimChannelId::FxCelShadowOpacity
-        | AnimChannelId::FxCelRimIntensity => "",
+        | AnimChannelId::FxCelRimIntensity
+        | AnimChannelId::AdjExposureOffset
+        | AnimChannelId::AdjExposureGamma
+        | AnimChannelId::AdjBrightness
+        | AnimChannelId::AdjContrast
+        | AnimChannelId::AdjCbShadowsR
+        | AnimChannelId::AdjCbShadowsG
+        | AnimChannelId::AdjCbShadowsB
+        | AnimChannelId::AdjCbMidtonesR
+        | AnimChannelId::AdjCbMidtonesG
+        | AnimChannelId::AdjCbMidtonesB
+        | AnimChannelId::AdjCbHighlightsR
+        | AnimChannelId::AdjCbHighlightsG
+        | AnimChannelId::AdjCbHighlightsB
+        | AnimChannelId::AdjThresholdLevel
+        | AnimChannelId::AdjPosterizeLevels => "",
     }
 }
 
 pub(crate) fn layer_channel_decimals(ch: AnimChannelId) -> usize {
     match ch {
+        AnimChannelId::AdjThresholdLevel | AnimChannelId::AdjPosterizeLevels => 0,
         AnimChannelId::PosX
         | AnimChannelId::PosY
         | AnimChannelId::DepthZ
@@ -233,7 +288,25 @@ pub(crate) fn layer_channel_decimals(ch: AnimChannelId) -> usize {
         | AnimChannelId::FxLineBoilAmplitude
         | AnimChannelId::FxLineBoilScale
         | AnimChannelId::FxDriftSpeedX
-        | AnimChannelId::FxDriftSpeedY => 1,
+        | AnimChannelId::FxDriftSpeedY
+        | AnimChannelId::AdjHue
+        | AnimChannelId::AdjSaturation
+        | AnimChannelId::AdjLightness
+        | AnimChannelId::AdjBrightness
+        | AnimChannelId::AdjContrast
+        | AnimChannelId::AdjCbShadowsR
+        | AnimChannelId::AdjCbShadowsG
+        | AnimChannelId::AdjCbShadowsB
+        | AnimChannelId::AdjCbMidtonesR
+        | AnimChannelId::AdjCbMidtonesG
+        | AnimChannelId::AdjCbMidtonesB
+        | AnimChannelId::AdjCbHighlightsR
+        | AnimChannelId::AdjCbHighlightsG
+        | AnimChannelId::AdjCbHighlightsB
+        | AnimChannelId::AdjVibrance
+        | AnimChannelId::AdjVibranceSat
+        | AnimChannelId::AdjPhotoFilterDensity => 1,
+        AnimChannelId::AdjExposureOffset => 4,
         AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::Opacity
@@ -254,7 +327,9 @@ pub(crate) fn layer_channel_decimals(ch: AnimChannelId) -> usize {
         | AnimChannelId::FxWaterReflectionOpacity
         | AnimChannelId::FxCelShadowSoftness
         | AnimChannelId::FxCelShadowOpacity
-        | AnimChannelId::FxCelRimIntensity => 2,
+        | AnimChannelId::FxCelRimIntensity
+        | AnimChannelId::AdjExposure
+        | AnimChannelId::AdjExposureGamma => 2,
     }
 }
 
@@ -269,12 +344,34 @@ pub(crate) fn layer_channel_drag_speed(ch: AnimChannelId) -> f64 {
         | AnimChannelId::FxCelShadowWidth
         | AnimChannelId::FxCelRimWidth => 0.5,
         AnimChannelId::FxLineBoilAmplitude => 0.2,
-        AnimChannelId::DepthZ | AnimChannelId::FxLineBoilScale => 1.0,
+        AnimChannelId::DepthZ
+        | AnimChannelId::FxLineBoilScale
+        | AnimChannelId::AdjHue
+        | AnimChannelId::AdjSaturation
+        | AnimChannelId::AdjLightness
+        | AnimChannelId::AdjBrightness
+        | AnimChannelId::AdjContrast
+        | AnimChannelId::AdjCbShadowsR
+        | AnimChannelId::AdjCbShadowsG
+        | AnimChannelId::AdjCbShadowsB
+        | AnimChannelId::AdjCbMidtonesR
+        | AnimChannelId::AdjCbMidtonesG
+        | AnimChannelId::AdjCbMidtonesB
+        | AnimChannelId::AdjCbHighlightsR
+        | AnimChannelId::AdjCbHighlightsG
+        | AnimChannelId::AdjCbHighlightsB
+        | AnimChannelId::AdjVibrance
+        | AnimChannelId::AdjVibranceSat
+        | AnimChannelId::AdjPhotoFilterDensity
+        | AnimChannelId::AdjThresholdLevel
+        | AnimChannelId::AdjPosterizeLevels => 1.0,
         AnimChannelId::FxWaveWavelength
         | AnimChannelId::FxTurbScale
         | AnimChannelId::FxDriftSpeedX
         | AnimChannelId::FxDriftSpeedY => 2.0,
         AnimChannelId::Rotation | AnimChannelId::FxWaveAngle | AnimChannelId::FxCelLightAngle => 0.25,
+        AnimChannelId::AdjExposure | AnimChannelId::AdjExposureGamma => 0.05,
+        AnimChannelId::AdjExposureOffset => 0.005,
         AnimChannelId::FxTimingSpeed
         | AnimChannelId::FxWaveFrequency
         | AnimChannelId::FxWaveSwayBias
@@ -305,6 +402,26 @@ pub(crate) fn layer_channel_default_half_span(ch: AnimChannelId) -> f32 {
         AnimChannelId::DepthZ => 300.0,
         AnimChannelId::FxLineBoilAmplitude => 4.0,
         AnimChannelId::FxLineBoilScale => 16.0,
+        AnimChannelId::AdjExposure | AnimChannelId::AdjExposureGamma => 2.0,
+        AnimChannelId::AdjExposureOffset => 0.15,
+        AnimChannelId::AdjHue => 45.0,
+        AnimChannelId::AdjSaturation
+        | AnimChannelId::AdjLightness
+        | AnimChannelId::AdjBrightness
+        | AnimChannelId::AdjContrast
+        | AnimChannelId::AdjCbShadowsR
+        | AnimChannelId::AdjCbShadowsG
+        | AnimChannelId::AdjCbShadowsB
+        | AnimChannelId::AdjCbMidtonesR
+        | AnimChannelId::AdjCbMidtonesG
+        | AnimChannelId::AdjCbMidtonesB
+        | AnimChannelId::AdjCbHighlightsR
+        | AnimChannelId::AdjCbHighlightsG
+        | AnimChannelId::AdjCbHighlightsB
+        | AnimChannelId::AdjVibrance
+        | AnimChannelId::AdjVibranceSat
+        | AnimChannelId::AdjPhotoFilterDensity => 30.0,
+        AnimChannelId::AdjThresholdLevel | AnimChannelId::AdjPosterizeLevels => 32.0,
         AnimChannelId::ScaleX
         | AnimChannelId::ScaleY
         | AnimChannelId::FxTimingSpeed
@@ -709,9 +826,14 @@ fn paint_outliner_layer_channel_row(
     }
     let cy = row_rect.center().y;
     let hit_rect = Rect::from_min_max(pos2(row_rect.left() + 14.0, row_rect.top()), row_rect.max);
+    let tip = format!(
+        "{} [{}] - Click: Isolate | Ctrl+Click: Toggle | Shift+Click: Range | Right-click: Menu",
+        ch.label(),
+        layer_channel_group(ch)
+    );
     let resp = ui
         .interact(hit_rect, egui::Id::unique(("lg-ch-row", summary.id.0, ch)), Sense::click())
-        .on_hover_text("Click: Isolate | Ctrl+Click: Toggle | Shift+Click: Range | Right-click: Menu");
+        .on_hover_text(tip);
     let ch_access = format!("{} - {}", summary.name, ch.label());
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, ch_access.clone()));
     let col = layer_channel_color(ch);
@@ -1363,7 +1485,7 @@ pub(crate) fn paint_layer_toolbar_primary_row(
     let cur = params.tl.current.min(params.tl.duration.max(1) - 1) as u32;
     let has_sel = !graph.layer_graph.selected_keys.is_empty();
     let Some(ctx) = active_layer_context(params.doc, graph) else {
-        ui.weak("Key a layer transform or FX channel to edit curves.");
+        ui.weak("Key a layer transform, adjustment, or FX channel to edit curves.");
         return;
     };
     paint_layer_frame_value_fields(ui, t, &ctx, params, graph, res);

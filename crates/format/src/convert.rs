@@ -1811,4 +1811,53 @@ mod tests {
         assert_eq!(legacy.track_matte, None);
         assert!(!legacy.matte_hidden);
     }
+
+    #[test]
+    fn pcraft_round_trips_spatial_handles_and_auto_orient_and_loads_legacy() {
+        use photocraft_doc::motion::SpatialPathHandle;
+        use photocraft_doc::{AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let mut doc = Document::new("spatial-path-io", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(24, 24.0));
+        let fmt = doc.pixel_format();
+
+        let mut motion = LayerMotion {
+            enabled: true,
+            auto_orient: true,
+            auto_orient_offset_deg: -45.5,
+            ..Default::default()
+        };
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 12, value: 120.0, interp: CameraInterp::EaseInOut, breakdown: false });
+        motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 12, value: 40.0, interp: CameraInterp::EaseInOut, breakdown: false });
+        motion.spatial_handles.insert(0, SpatialPathHandle { in_tan: [0.0, 0.0], out_tan: [30.0, -50.0], broken: false });
+        motion.spatial_handles.insert(12, SpatialPathHandle { in_tan: [-25.0, -35.0], out_tan: [15.0, 10.0], broken: true });
+
+        let mut layer = Layer::raster("PathLayer", fmt);
+        layer.anim_motion = Some(Box::new(motion));
+        doc.layers.push(layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save spatial path");
+        let loaded = crate::load_from_bytes(&bytes).expect("load spatial path");
+        let lm = loaded.layers[0].anim_motion.as_deref().expect("loaded LayerMotion");
+        assert!(lm.auto_orient);
+        assert!((lm.auto_orient_offset_deg - (-45.5)).abs() < 1e-4);
+        assert_eq!(lm.spatial_handles.len(), 2);
+        assert_eq!(lm.spatial_handles.get(&0), Some(&SpatialPathHandle { in_tan: [0.0, 0.0], out_tan: [30.0, -50.0], broken: false }));
+        assert_eq!(lm.spatial_handles.get(&12), Some(&SpatialPathHandle { in_tan: [-25.0, -35.0], out_tan: [15.0, 10.0], broken: true }));
+
+        // Legacy LayerMotion JSON without spatialHandles / autoOrient / autoOrientOffsetDeg loads cleanly with defaults.
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let mut m_val = serde_json::to_value(manifest.document.layers[0].anim_motion.as_ref().expect("manifest motion")).expect("motion json");
+        let obj = m_val.as_object_mut().expect("motion json obj");
+        obj.remove("spatialHandles");
+        obj.remove("autoOrient");
+        obj.remove("autoOrientOffsetDeg");
+        let legacy: LayerMotion = serde_json::from_value(m_val).expect("deserialize legacy LayerMotion");
+        assert!(!legacy.auto_orient);
+        assert_eq!(legacy.auto_orient_offset_deg, 0.0);
+        assert!(legacy.spatial_handles.is_empty());
+        assert_eq!(legacy.position_key_frames(), [0, 12]);
+    }
 }

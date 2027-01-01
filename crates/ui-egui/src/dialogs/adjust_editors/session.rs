@@ -1,6 +1,14 @@
+use std::borrow::Cow;
+
+use photocraft_doc::motion::{AnimChannelId, LayerMotion};
+use serde_json::Map;
+
 use super::basic::{apply_auto, reset_color_balance};
 use super::gradient_map::{gradient_presets, is_gray, swatches};
-use super::{Adjustment, EditorCx, HistSource, LayerId, PhotocraftApp, RichText, Tokens, Value, adjust_params, editor, json, needs_histogram, space_of, tone};
+use super::{
+    AdjustKeyAction, AdjustKeyCx, Adjustment, EditorCx, HistSource, LayerId, PhotocraftApp, RichText, Tokens, Value, adjust_params, editor_with_keys, json,
+    needs_histogram, space_of, tone,
+};
 
 /// Root of an adjustment layer's Properties editor view state in egui memory.
 pub fn layer_mem(id: LayerId) -> egui::Id {
@@ -79,8 +87,146 @@ pub fn properties_reset(ctx: &egui::Context, doc: u64, id: LayerId, adj: &Adjust
     Some(v)
 }
 
+fn read_channel_param(v: &Value, ch: AnimChannelId) -> Option<f32> {
+    let val = match ch {
+        AnimChannelId::AdjExposure => v.get("exposure")?,
+        AnimChannelId::AdjExposureOffset => v.get("offset")?,
+        AnimChannelId::AdjExposureGamma => v.get("gamma")?,
+        AnimChannelId::AdjHue => v.get("hue")?,
+        AnimChannelId::AdjSaturation | AnimChannelId::AdjVibranceSat => v.get("saturation")?,
+        AnimChannelId::AdjLightness => v.get("lightness")?,
+        AnimChannelId::AdjBrightness => v.get("brightness")?,
+        AnimChannelId::AdjContrast => v.get("contrast")?,
+        AnimChannelId::AdjCbShadowsR => v.get("shadows")?.as_array()?.first()?,
+        AnimChannelId::AdjCbShadowsG => v.get("shadows")?.as_array()?.get(1)?,
+        AnimChannelId::AdjCbShadowsB => v.get("shadows")?.as_array()?.get(2)?,
+        AnimChannelId::AdjCbMidtonesR => v.get("midtones")?.as_array()?.first()?,
+        AnimChannelId::AdjCbMidtonesG => v.get("midtones")?.as_array()?.get(1)?,
+        AnimChannelId::AdjCbMidtonesB => v.get("midtones")?.as_array()?.get(2)?,
+        AnimChannelId::AdjCbHighlightsR => v.get("highlights")?.as_array()?.first()?,
+        AnimChannelId::AdjCbHighlightsG => v.get("highlights")?.as_array()?.get(1)?,
+        AnimChannelId::AdjCbHighlightsB => v.get("highlights")?.as_array()?.get(2)?,
+        AnimChannelId::AdjVibrance => v.get("vibrance")?,
+        AnimChannelId::AdjPhotoFilterDensity => v.get("density")?,
+        AnimChannelId::AdjThresholdLevel => v.get("level")?,
+        AnimChannelId::AdjPosterizeLevels => v.get("levels")?,
+        _ => return None,
+    };
+    val.as_f64().filter(|x| x.is_finite()).map(|x| x as f32)
+}
+
+fn copy_channel_param(dst: &mut Value, src: &Value, ch: AnimChannelId) {
+    let copy_top = |dst: &mut Value, src: &Value, key: &str| {
+        if let Some(val) = src.get(key) {
+            dst[key] = val.clone();
+        }
+    };
+    let copy_triple = |dst: &mut Value, src: &Value, key: &str, idx: usize| {
+        if let Some(sv) = src.get(key).and_then(Value::as_array).and_then(|a| a.get(idx)).cloned()
+            && let Some(da) = dst.get_mut(key).and_then(Value::as_array_mut)
+            && let Some(slot) = da.get_mut(idx)
+        {
+            *slot = sv;
+        }
+    };
+    match ch {
+        AnimChannelId::AdjExposure => copy_top(dst, src, "exposure"),
+        AnimChannelId::AdjExposureOffset => copy_top(dst, src, "offset"),
+        AnimChannelId::AdjExposureGamma => copy_top(dst, src, "gamma"),
+        AnimChannelId::AdjHue => copy_top(dst, src, "hue"),
+        AnimChannelId::AdjSaturation | AnimChannelId::AdjVibranceSat => copy_top(dst, src, "saturation"),
+        AnimChannelId::AdjLightness => copy_top(dst, src, "lightness"),
+        AnimChannelId::AdjBrightness => copy_top(dst, src, "brightness"),
+        AnimChannelId::AdjContrast => copy_top(dst, src, "contrast"),
+        AnimChannelId::AdjCbShadowsR => copy_triple(dst, src, "shadows", 0),
+        AnimChannelId::AdjCbShadowsG => copy_triple(dst, src, "shadows", 1),
+        AnimChannelId::AdjCbShadowsB => copy_triple(dst, src, "shadows", 2),
+        AnimChannelId::AdjCbMidtonesR => copy_triple(dst, src, "midtones", 0),
+        AnimChannelId::AdjCbMidtonesG => copy_triple(dst, src, "midtones", 1),
+        AnimChannelId::AdjCbMidtonesB => copy_triple(dst, src, "midtones", 2),
+        AnimChannelId::AdjCbHighlightsR => copy_triple(dst, src, "highlights", 0),
+        AnimChannelId::AdjCbHighlightsG => copy_triple(dst, src, "highlights", 1),
+        AnimChannelId::AdjCbHighlightsB => copy_triple(dst, src, "highlights", 2),
+        AnimChannelId::AdjVibrance => copy_top(dst, src, "vibrance"),
+        AnimChannelId::AdjPhotoFilterDensity => copy_top(dst, src, "density"),
+        AnimChannelId::AdjThresholdLevel => copy_top(dst, src, "level"),
+        AnimChannelId::AdjPosterizeLevels => copy_top(dst, src, "levels"),
+        _ => {}
+    }
+}
+
+fn run_adjust_key_action(app: &mut PhotocraftApp, id: LayerId, action: AdjustKeyAction) {
+    app.live_adjust = None;
+    let res = match action {
+        AdjustKeyAction::SeekFrame(frame) => app.run("timeline.setFrame", json!({ "frame": frame })),
+        AdjustKeyAction::SetKey { channel, frame, value_bits } => {
+            let value = f32::from_bits(value_bits);
+            app.run("animation.motion.setKey", json!({ "layer": id.0, "frame": frame, "channel": channel.id(), "value": value }))
+        }
+        AdjustKeyAction::DeleteKey { channel, frame } => {
+            app.run("animation.motion.deleteKey", json!({ "layer": id.0, "frame": frame, "channel": channel.id() }))
+        }
+    };
+    if let Err(err) = res {
+        app.ui.status = err;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_layer_editor(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    id: LayerId,
+    adj: &Adjustment,
+    motion: Option<&LayerMotion>,
+    cur_frame: usize,
+    session: bool,
+    base_committed: &Value,
+    committed: &Value,
+    values: Value,
+) {
+    let rev = app.session.active().map(|s| s.revision);
+    let mut keyed_updates = Map::new();
+    let mut unkeyed_values = values.clone();
+    if let Some(m) = motion.filter(|m| m.enabled) {
+        for &ch in AnimChannelId::adjustment_channels_for(adj) {
+            if m.track(ch).is_some_and(|t| !t.is_empty()) {
+                if let (Some(old_v), Some(new_v)) = (read_channel_param(committed, ch), read_channel_param(&values, ch))
+                    && (new_v - old_v).abs() > 1e-6
+                {
+                    keyed_updates.insert(ch.id().to_string(), json!(new_v));
+                }
+                copy_channel_param(&mut unkeyed_values, base_committed, ch);
+            }
+        }
+    }
+    if !keyed_updates.is_empty() {
+        // Smart Auto-Key commits via `animation.motion.setKey` without `properties_coalesce` so
+        // each frame has its own independent Undo step.
+        if let Err(err) = app.run(
+            "animation.motion.setKey",
+            json!({ "layer": id.0, "frame": cur_frame as u32, "channels": Value::Object(keyed_updates) }),
+        ) {
+            app.ui.status = err;
+        }
+    }
+    if unkeyed_values != *base_committed {
+        let mut p = unkeyed_values;
+        p["layer"] = json!(id.0);
+        if session {
+            p["coalesce"] = json!(properties_coalesce(id));
+            set_edited(ctx, id, true);
+        }
+        if let Err(err) = app.run("layer.setAdjustment", p) {
+            app.ui.status = err;
+        }
+    }
+    tone::keep_after_commit(app, id, rev);
+}
+
 /// The Properties-panel editor of an adjustment layer: previews live (`app.live_adjust`) while a
-/// control moves and commits one `layer.setAdjustment` per gesture.
+/// control moves and commits one `layer.setAdjustment` (or `animation.motion.setKey` for keyed
+/// channels) per gesture.
 pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &Adjustment) {
     let t = Tokens::get(ui.ctx());
     let kind = photocraft_engine::commands::adjustment_kind(adj);
@@ -97,7 +243,17 @@ pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj
         }
         _ => {}
     }
-    let committed = adjust_params::to_params(adj);
+    let (has_timeline, cur_frame, motion) = app.session.active().map_or((false, 0, None), |st| {
+        let tl = st.doc.timeline.as_ref();
+        let m = st.doc.layer(id).and_then(|l| l.anim_motion.as_deref()).cloned();
+        (tl.is_some(), tl.map_or(0, |t| t.current), m)
+    });
+    let base_committed = adjust_params::to_params(adj);
+    let effective_adj: Cow<'_, Adjustment> = match motion.as_ref().filter(|m| m.enabled && m.has_adjustment_keys()) {
+        Some(m) => m.eval_adjustment_at(adj, cur_frame),
+        None => Cow::Borrowed(adj),
+    };
+    let committed = adjust_params::to_params(&effective_adj);
     let session = photoshop_session(kind);
     if session && let Some(doc) = app.session.active().map(|s| s.doc.id.0) {
         track_session(ui.ctx(), doc, id, &committed);
@@ -121,29 +277,24 @@ pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj
     if matches!(kind, "levels" | "curves") {
         crate::layer_picker::controls(app, ui, id);
     }
-    let mut e = editor(ui, kind, &mut values, &cx);
+    let anim_keys = has_timeline.then_some(AdjustKeyCx { frame: cur_frame as u32, motion: motion.as_ref() });
+    let mut e = editor_with_keys(ui, kind, &mut values, &cx, anim_keys.as_ref());
     if e.import_gradients {
         crate::preset_files_ui::import_gradients_dialog(app);
     }
     if e.auto {
         apply_auto(app, &mut values, Some(id), None, &mut e);
     }
+    if let Some(action) = e.key_action {
+        run_adjust_key_action(app, id, action);
+        return;
+    }
     if e.changed {
         app.live_adjust = Some((id, values.clone()));
     }
     if e.commit {
         if values != committed {
-            let rev = app.session.active().map(|s| s.revision);
-            let mut p = values;
-            p["layer"] = json!(id.0);
-            if session {
-                p["coalesce"] = json!(properties_coalesce(id));
-                set_edited(ui.ctx(), id, true);
-            }
-            if let Err(err) = app.run("layer.setAdjustment", p) {
-                app.ui.status = err;
-            }
-            tone::keep_after_commit(app, id, rev);
+            commit_layer_editor(app, ui.ctx(), id, adj, motion.as_ref(), cur_frame, session, &base_committed, &committed, values);
         }
         app.live_adjust = None;
     }

@@ -911,7 +911,8 @@ impl CameraGpuRenderer {
         let LayerContent::Adjustment(adj) = &layer.content else {
             return Ok(acc);
         };
-        if !adjustment_supported(adj, req.doc.mode, req.doc.depth, self.formats.supports_r32f_lut) {
+        let eff_adj = effective_adjustment(layer, adj, req.frame);
+        if !adjustment_supported(&eff_adj, req.doc.mode, req.doc.depth, self.formats.supports_r32f_lut) {
             self.release_acc(acc);
             return Err(Unsupported("camera-gpu: adjustment plane not supported on current GPU formats".into()));
         }
@@ -941,7 +942,7 @@ impl CameraGpuRenderer {
             queue,
             encoder,
             AdjustDispatch {
-                adj,
+                adj: &eff_adj,
                 mode: req.doc.mode,
                 depth: req.doc.depth,
                 backdrop_view: &acc.view,
@@ -1672,12 +1673,24 @@ fn canonical_z(z: f32) -> f32 {
     if c == 0.0 { 0.0 } else { c }
 }
 
+fn effective_adjustment<'a>(
+    layer: &'a Layer,
+    adj: &'a photocraft_doc::Adjustment,
+    frame: usize,
+) -> std::borrow::Cow<'a, photocraft_doc::Adjustment> {
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.enabled && m.has_adjustment_keys()) {
+        m.eval_adjustment_at(adj, frame)
+    } else {
+        std::borrow::Cow::Borrowed(adj)
+    }
+}
+
 fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer], depth: usize, frame: usize) -> bool {
     if depth > MAX_GROUP_DEPTH {
         return false;
     }
     for child in children {
-        if !child.visible || child.ignore_camera {
+        if !child.visible || child.matte_hidden || child.ignore_camera {
             continue;
         }
         let cz = canonical_z(photocraft_compose::motion::layer_effective_z(child, frame));
@@ -1757,6 +1770,7 @@ fn validate_multiplane_layers(
         }
         if let Some(base) = layers.get(i)
             && base.visible
+            && !base.matte_hidden
             && !base.ignore_camera
         {
             if let Some(children) = can_split_passthrough(base, end > i + 1, depth, frame) {
@@ -1766,7 +1780,7 @@ fn validate_multiplane_layers(
                     return Err(Unsupported("camera-gpu: Dissolve blend mode inside Multiplane not supported".into()));
                 }
                 if let LayerContent::Adjustment(adj) = &base.content
-                    && !adjustment_supported(adj, ColorMode::Rgb, doc_depth, supports_r32f_lut)
+                    && !adjustment_supported(&effective_adjustment(base, adj, frame), ColorMode::Rgb, doc_depth, supports_r32f_lut)
                 {
                     return Err(Unsupported("camera-gpu: adjustment plane not supported on current GPU formats".into()));
                 }
@@ -1982,6 +1996,7 @@ fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
             artboard: g.artboard.clone(),
             frame_stroke: g.frame_stroke.clone(),
         }),
+        LayerContent::Adjustment(adj) => LayerContent::Adjustment(effective_adjustment(layer, adj, frame).into_owned()),
         other => other.clone(),
     };
     let mut visible = layer.visible;

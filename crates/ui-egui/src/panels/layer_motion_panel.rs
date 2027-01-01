@@ -39,6 +39,15 @@ fn canon_bits(v: f32) -> u32 {
     if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
 }
 
+/// Frame range window displayed by the on-canvas Layer Motion Path overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionPathRange {
+    #[default]
+    Window30,
+    WorkArea,
+    AllKeys,
+}
+
 /// Persistent + transient UI state for the Layer Motion panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +56,12 @@ pub struct LayerMotionUiState {
     pub auto_key: bool,
     #[serde(default = "default_true")]
     pub scale_linked: bool,
+    #[serde(default)]
+    pub show_motion_path: bool,
+    #[serde(default)]
+    pub motion_path_range: MotionPathRange,
+    #[serde(default, skip)]
+    pub selected_path_key_frame: Option<u32>,
     #[serde(default, skip)]
     pub rest_pose: bool,
     #[serde(default, skip)]
@@ -62,6 +77,9 @@ impl Default for LayerMotionUiState {
         Self {
             auto_key: true,
             scale_linked: true,
+            show_motion_path: false,
+            motion_path_range: MotionPathRange::Window30,
+            selected_path_key_frame: None,
             rest_pose: false,
             edit_on_canvas: false,
             puppet_edit_on_canvas: false,
@@ -234,6 +252,8 @@ struct LayerMotionSnapshot {
 struct LayerMotionCollect {
     set_auto_key: Option<bool>,
     set_scale_linked: Option<bool>,
+    set_show_motion_path: Option<bool>,
+    set_motion_path_range: Option<MotionPathRange>,
     set_rest_pose: Option<bool>,
     set_edit_on_canvas: Option<bool>,
     set_live_preview: Option<Option<LayerMotionLivePreview>>,
@@ -584,6 +604,36 @@ fn compact_pill_button(
     compact_pill_button_sized(ui, t, text, active, warn, enabled, tip, vec2(0.0, 20.0))
 }
 
+fn compact_icon_pill_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    icon: &str,
+    text: &str,
+    active: bool,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
+    let (base_fill, stroke, fg) = if !enabled {
+        (t.field, Stroke::new(1.0, t.field_border), t.text_faint)
+    } else if active {
+        (t.accent_soft, Stroke::new(1.0, t.accent_border), t.accent_text)
+    } else {
+        (t.field, Stroke::new(1.0, t.field_border), t.text)
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(10.5), fg);
+    let w = (5.0 + 12.0 + 4.0 + galley.size().x + 6.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), if enabled { Sense::click() } else { Sense::hover() });
+    let fill = if enabled && resp.hovered() && !active { t.hover } else { base_fill };
+    ui.painter().rect_filled(rect, CornerRadius::from(t.radius_sm), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::from(t.radius_sm), stroke, egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 5.0, rect.center().y - 6.0), vec2(12.0, 12.0));
+    crate::icons::paint(ui, icon_rect, icon, 11.5, fg);
+    ui.painter().galley(egui::pos2(icon_rect.right() + 4.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    let label_owned = text.to_owned();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, label_owned.clone()));
+    resp.on_hover_text(tip)
+}
+
 fn render_header_bar(ui: &mut egui::Ui, t: &Tokens, layer: &ActiveLayerMotionSnap, out: &mut LayerMotionCollect) {
     let avail = ui.available_width();
     let lock_w = if layer.locked { 18.0 } else { 0.0 };
@@ -860,6 +910,115 @@ fn render_key_stepper_bar(
             render_stepper_edit_canvas(ui, t, state, ks.edit_enabled, vec2(avail.max(120.0), 20.0), out);
         });
     }
+}
+
+fn render_auto_orient_offset_field(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    out: &mut LayerMotionCollect,
+) {
+    ui.label(RichText::new(tl!("Offset")).size(10.5).color(t.text_dim));
+    let id = egui::Id::unique(("layer-motion-auto-orient-offset", snap.doc_id, layer.id.0));
+    let res = drag_f32_control(
+        ui,
+        t,
+        DragFieldSpec {
+            id,
+            stored: layer.effective.auto_orient_offset_deg,
+            other_stored: 0.0,
+            speed: 0.5,
+            range: -360.0..=360.0,
+            decimals: 1,
+            suffix: "°",
+            width: 62.0,
+            state: ChannelKeyState::Static,
+            enabled: !layer.locked,
+        },
+    );
+    if res.dragging {
+        let mut next = layer.effective.clone();
+        next.auto_orient_offset_deg = res.value.clamp(-360.0, 360.0);
+        next.sanitize();
+        out.set_live_preview = Some(Some(LayerMotionLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: layer.id.0,
+            frame: snap.frame,
+            motion: next,
+            dragging: true,
+        }));
+    } else if res.cancelled {
+        out.set_live_preview = Some(None);
+    } else if let Some(v) = res.committed {
+        let clamped = v.clamp(-360.0, 360.0);
+        out.set_live_preview = Some(None);
+        out.commands.push((
+            "animation.motion.setAutoOrient",
+            json!({ "layer": layer.id.0, "offsetDeg": clamped }),
+        ));
+    }
+}
+
+fn render_motion_path_and_orient_bar(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        let path_enabled = !snap.camera_view_active && !state.rest_pose;
+        if compact_icon_pill_button(
+            ui,
+            t,
+            "spline",
+            tl!("Show Path"),
+            state.show_motion_path,
+            path_enabled,
+            tl!("Show and edit spatial motion path on canvas"),
+        )
+        .clicked()
+        {
+            out.set_show_motion_path = Some(!state.show_motion_path);
+        }
+        if state.show_motion_path {
+            for (range, lbl, tip) in [
+                (MotionPathRange::Window30, "±30f", tl!("Show +/-30 frames around playhead")),
+                (MotionPathRange::WorkArea, "Work", tl!("Show path within timeline Work Area")),
+                (MotionPathRange::AllKeys, "All", tl!("Show full path across all position keyframes")),
+            ] {
+                if compact_pill_button(ui, t, tl!(lbl), state.motion_path_range == range, false, true, tip).clicked()
+                    && state.motion_path_range != range
+                {
+                    out.set_motion_path_range = Some(range);
+                }
+            }
+        }
+        let auto_orient = layer.effective.auto_orient;
+        if compact_icon_pill_button(
+            ui,
+            t,
+            "compass",
+            tl!("Auto-Orient"),
+            auto_orient,
+            !layer.locked,
+            tl!("Automatically orient layer rotation along its motion path tangent"),
+        )
+        .clicked()
+        {
+            out.set_live_preview = Some(None);
+            out.commands.push((
+                "animation.motion.setAutoOrient",
+                json!({ "layer": layer.id.0, "enabled": !auto_orient }),
+            ));
+        }
+        if auto_orient {
+            render_auto_orient_offset_field(ui, t, snap, layer, out);
+        }
+    });
 }
 
 pub(crate) fn preview_motion_with_channels(
@@ -2802,6 +2961,7 @@ pub(crate) fn set_puppet_edit_on_canvas(app: &mut PhotocraftApp, enabled: bool) 
         tl.layer_motion_ui.puppet_edit_on_canvas = true;
         tl.layer_motion_ui.edit_on_canvas = false;
         tl.layer_motion_gizmo_drag = None;
+        tl.motion_path_drag = None;
         tl.layer_motion_banner_rect = None;
         tl.layer_motion_ui.rest_pose = false;
         tl.camera_edit_on_canvas = false;
@@ -2847,6 +3007,7 @@ pub(crate) fn set_rest_pose(app: &mut PhotocraftApp, enabled: bool) {
     if enabled {
         app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
         app.ui.timeline.layer_motion_gizmo_drag = None;
+        app.ui.timeline.motion_path_drag = None;
         app.ui.timeline.layer_motion_banner_rect = None;
         app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas = false;
         app.ui.timeline.puppet_pin_drag = None;
@@ -2857,6 +3018,8 @@ pub(crate) fn set_rest_pose(app: &mut PhotocraftApp, enabled: bool) {
 fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionCollect) {
     let any_applied = out.set_auto_key.is_some()
         || out.set_scale_linked.is_some()
+        || out.set_show_motion_path.is_some()
+        || out.set_motion_path_range.is_some()
         || out.set_edit_on_canvas.is_some()
         || out.set_rest_pose.is_some()
         || out.set_live_preview.is_some()
@@ -2874,6 +3037,16 @@ fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionC
     }
     if let Some(v) = out.set_scale_linked {
         app.ui.timeline.layer_motion_ui.scale_linked = v;
+    }
+    if let Some(v) = out.set_show_motion_path {
+        app.ui.timeline.layer_motion_ui.show_motion_path = v;
+        if !v {
+            app.ui.timeline.motion_path_drag = None;
+            app.ui.timeline.layer_motion_ui.selected_path_key_frame = None;
+        }
+    }
+    if let Some(r) = out.set_motion_path_range {
+        app.ui.timeline.layer_motion_ui.motion_path_range = r;
     }
     if let Some(v) = out.set_edit_on_canvas {
         set_edit_on_canvas(app, v);
@@ -2935,6 +3108,7 @@ pub(crate) fn layer_motion_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui
                 render_header_bar(ui, &t, layer, &mut out);
                 ui.separator();
                 render_key_stepper_bar(ui, &t, snap, layer, &ui_state, &mut out);
+                render_motion_path_and_orient_bar(ui, &t, snap, layer, &ui_state, &mut out);
                 if layer.empty_video_frame {
                     render_empty_video_frame_notice(ui, &t, layer, &mut out);
                 }
@@ -2964,6 +3138,9 @@ mod tests {
         let def = LayerMotionUiState::default();
         assert!(def.auto_key);
         assert!(def.scale_linked);
+        assert!(!def.show_motion_path);
+        assert_eq!(def.motion_path_range, MotionPathRange::Window30);
+        assert_eq!(def.selected_path_key_frame, None);
         assert!(!def.rest_pose);
         assert!(!def.edit_on_canvas);
         assert!(!def.puppet_edit_on_canvas);
@@ -2975,6 +3152,9 @@ mod tests {
         let modified = LayerMotionUiState {
             auto_key: false,
             scale_linked: false,
+            show_motion_path: true,
+            motion_path_range: MotionPathRange::WorkArea,
+            selected_path_key_frame: Some(12),
             rest_pose: true,
             edit_on_canvas: true,
             puppet_edit_on_canvas: true,
@@ -2984,6 +3164,9 @@ mod tests {
         let decoded: LayerMotionUiState = serde_json::from_str(&encoded).expect("deserialize LayerMotionUiState");
         assert!(!decoded.auto_key);
         assert!(!decoded.scale_linked);
+        assert!(decoded.show_motion_path);
+        assert_eq!(decoded.motion_path_range, MotionPathRange::WorkArea);
+        assert_eq!(decoded.selected_path_key_frame, None, "transient selected_path_key_frame must not persist");
         assert!(!decoded.rest_pose, "transient rest_pose must not persist across serde round-trip");
         assert!(!decoded.edit_on_canvas, "transient edit_on_canvas must not persist across serde round-trip");
         assert!(!decoded.puppet_edit_on_canvas, "transient puppet_edit_on_canvas must not persist across serde round-trip");

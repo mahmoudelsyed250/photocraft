@@ -1,7 +1,7 @@
 use super::hue_saturation::RANGE_LABELS;
 use super::{
-    Color32, Edit, EditorCx, HUE_RANGES, PHOTO_FILTERS, RichText, Sense, Stroke, StrokeKind, Tokens, Value, adjust_params, color_button, flag, json, label,
-    num, nums, pos2, rgb_of, round, tone, vec2, widgets,
+    AdjustKeyCx, AnimChannelId, Color32, Edit, EditorCx, HUE_RANGES, PHOTO_FILTERS, RichText, Sense, Stroke, StrokeKind, Tokens, Value, adjust_params,
+    color_button, flag, json, label, num, nums, pos2, rgb_of, round, tone, vec2, widgets, with_key_row,
 };
 
 /// Labelled slider rows over top-level keys: (key, label, min, max, default, unit).
@@ -36,6 +36,24 @@ pub(super) fn sliders(ui: &mut egui::Ui, v: &mut Value, rows: &[SliderRow]) -> E
     e
 }
 
+pub(super) fn sliders_keyed(ui: &mut egui::Ui, v: &mut Value, rows: &[(SliderRow<'_>, AnimChannelId)], anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
+    let mut e = Edit::default();
+    for &((key, text, min, max, default, unit, decimals), ch) in rows {
+        let mut x = num(v, key, default).clamp(min, max);
+        let gestures = widgets::RowGestures { reset: Some(default), wheel_step: None, ..Default::default() };
+        let row_e = with_key_row(ui, ch, anim_keys, |ui| {
+            let r = widgets::slider_row_prec(ui, text, &mut x, min..=max, unit, None, gestures, decimals);
+            let stored = row_value(x, min, max, decimals);
+            if r.changed() {
+                v[key] = json!(stored);
+            }
+            (r, stored)
+        });
+        e.add(row_e);
+    }
+    e
+}
+
 fn gradient_slider(ui: &mut egui::Ui, text: &str, x: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str, stops: [Color32; 2], dynamic: bool) -> Edit {
     let r = widgets::slider_row(ui, text, x, range, unit, dynamic.then_some(&stops));
     Edit::of(&r)
@@ -50,10 +68,18 @@ pub(super) fn track_stops<'a>(cx: &EditorCx, stops: &'a [Color32]) -> Option<&'a
 // ---------------------------------------------------------------------------------------------
 // Brightness/Contrast
 
-pub(super) fn brightness_contrast(ui: &mut egui::Ui, v: &mut Value) -> Edit {
+pub(super) fn brightness_contrast(ui: &mut egui::Ui, v: &mut Value, anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
     let legacy = flag(v, "legacy", false);
     let lo = if legacy { -100.0 } else { -50.0 };
-    let mut e = sliders(ui, v, &[("brightness", tl!("Brightness"), -150.0, 150.0, 0.0, "", None), ("contrast", tl!("Contrast"), lo, 100.0, 0.0, "", None)]);
+    let mut e = sliders_keyed(
+        ui,
+        v,
+        &[
+            (("brightness", tl!("Brightness"), -150.0, 150.0, 0.0, "", None), AnimChannelId::AdjBrightness),
+            (("contrast", tl!("Contrast"), lo, 100.0, 0.0, "", None), AnimChannelId::AdjContrast),
+        ],
+        anim_keys,
+    );
     let mut l = legacy;
     if widgets::checkbox(ui, &mut l, tl!("Use Legacy")).changed() {
         v["legacy"] = json!(l);
@@ -68,7 +94,7 @@ pub(super) fn brightness_contrast(ui: &mut egui::Ui, v: &mut Value) -> Edit {
 // ---------------------------------------------------------------------------------------------
 // Threshold
 
-pub(super) fn threshold(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
+pub(super) fn threshold(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx, anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width().min(300.0);
     let (hr, _) = ui.allocate_exact_size(vec2(w, 90.0), Sense::hover());
@@ -83,7 +109,7 @@ pub(super) fn threshold(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit
     p.line_segment([pos2(x, hr.top()), pos2(x, hr.bottom())], Stroke::new(1.0, t.accent));
     p.rect_stroke(hr, 0.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     ui.add_space(4.0);
-    sliders(ui, v, &[("level", tl!("Threshold Level"), 1.0, 255.0, 128.0, "", None)])
+    sliders_keyed(ui, v, &[(("level", tl!("Threshold Level"), 1.0, 255.0, 128.0, "", None), AnimChannelId::AdjThresholdLevel)], anim_keys)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -112,19 +138,34 @@ pub fn reset_adjustment_editor(ctx: &egui::Context, kind: &str, mem: egui::Id, v
     }
 }
 
-pub(super) fn color_balance(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
+const COLOR_BALANCE_CHANNELS: [[AnimChannelId; 3]; 3] = [
+    [AnimChannelId::AdjCbShadowsR, AnimChannelId::AdjCbShadowsG, AnimChannelId::AdjCbShadowsB],
+    [AnimChannelId::AdjCbMidtonesR, AnimChannelId::AdjCbMidtonesG, AnimChannelId::AdjCbMidtonesB],
+    [AnimChannelId::AdjCbHighlightsR, AnimChannelId::AdjCbHighlightsG, AnimChannelId::AdjCbHighlightsB],
+];
+
+pub(super) fn color_balance(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx, anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
+    let t = Tokens::get(ui.ctx());
     let tone_id = color_balance_tone_id(cx.mem);
     let mut tone_ix: usize = ui.data(|d| d.get_temp(tone_id)).unwrap_or(1);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         label(ui, tl!("Tone:"));
         for (i, l) in [tl!("Shadows"), tl!("Midtones"), tl!("Highlights")].iter().enumerate() {
             if ui.radio(tone_ix == i, *l).clicked() {
                 tone_ix = i;
             }
+            let tone_keyed = anim_keys
+                .and_then(|k| k.motion)
+                .is_some_and(|m| COLOR_BALANCE_CHANNELS[i].iter().any(|&ch| m.track(ch).is_some_and(|tr| !tr.is_empty())));
+            if tone_keyed {
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 2.5, t.accent);
+            }
         }
     });
     ui.data_mut(|d| d.insert_temp(tone_id, tone_ix));
-    let key = ["shadows", "midtones", "highlights"][tone_ix.min(2)];
+    let tone_clamped = tone_ix.min(2);
+    let key = ["shadows", "midtones", "highlights"][tone_clamped];
     let mut vals = nums(v, key, [0.0; 3]);
     let mut e = Edit::default();
     let rows = [
@@ -137,9 +178,13 @@ pub(super) fn color_balance(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> 
     let gestures = widgets::RowGestures { reset: Some(0.0), wheel_step: cx.dialog.then_some(1.0), ..Default::default() };
     let mut changed = false;
     for (i, (text, a, b)) in rows.iter().enumerate() {
-        let r = Edit::of(&widgets::slider_row_with(ui, text, &mut vals[i], -100.0..=100.0, "", Some(&[*a, *b]), gestures));
-        changed |= r.changed;
-        e.add(r);
+        let ch = COLOR_BALANCE_CHANNELS[tone_clamped][i];
+        let row_e = with_key_row(ui, ch, anim_keys, |ui| {
+            let r = widgets::slider_row_with(ui, text, &mut vals[i], -100.0..=100.0, "", Some(&[*a, *b]), gestures);
+            (r, vals[i].round())
+        });
+        changed |= row_e.changed;
+        e.add(row_e);
     }
     if changed {
         v[key] = json!(vals.map(f32::round));
@@ -222,7 +267,7 @@ pub fn apply_auto(app: &mut crate::PhotocraftApp, v: &mut Value, layer: Option<p
 /// is no preset).
 pub(crate) const PHOTO_FILTER_MODE: &str = "pf-mode";
 
-pub(super) fn photo_filter(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
+pub(super) fn photo_filter(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx, anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
     let mut e = Edit::default();
     let mut c = rgb_of(v, "color", [236.0 / 255.0, 138.0 / 255.0, 0.0]);
     let hex = adjust_params::hex(c);
@@ -256,7 +301,12 @@ pub(super) fn photo_filter(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
         e.add(r);
     });
     ui.data_mut(|d| d.insert_temp(mode_id, use_color));
-    e.add(sliders(ui, v, &[("density", tl!("Density"), 0.0, 100.0, 25.0, "%", None)]));
+    e.add(sliders_keyed(
+        ui,
+        v,
+        &[(("density", tl!("Density"), 0.0, 100.0, 25.0, "%", None), AnimChannelId::AdjPhotoFilterDensity)],
+        anim_keys,
+    ));
     let mut pl = flag(v, "preserveLuminosity", true);
     if widgets::checkbox(ui, &mut pl, tl!("Preserve Luminosity")).changed() {
         v["preserveLuminosity"] = json!(pl);

@@ -265,6 +265,9 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
             let mut doc = (*snapshot).clone();
             if let Some(lm) = doc.layer_mut(layer) {
                 lm.content = LayerContent::Adjustment(preview);
+                if let Some(motion) = lm.anim_motion.as_deref_mut() {
+                    motion.strip_adjustment_tracks();
+                }
             }
             Some(doc)
         });

@@ -427,11 +427,15 @@ fn eye_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, l: &Layer, row: RowSel
     let eye_cell = eye_cell(rect);
     // The whole eye column takes drags too (so a drag starting on it never reorders the row): dragging down
     // the eyes gives every row swept over the visibility the first eye toggled to (#8467).
-    let eye_resp = ui.interact(eye_cell, eye_id(ui, l), Sense::click_and_drag());
+    let mut eye_resp = ui.interact(eye_cell, eye_id(ui, l), Sense::click_and_drag());
     // A hidden layer's eye box is left empty (still clickable; the whole column takes the click, #8467).
     if l.visible {
         // Centre the drawing in the column while preserving the visibility hit area.
-        icons::paint(ui, eye_cell, "eye", 15.0, t.layer_label_icon(l.label));
+        let eye_color = if l.matte_hidden { t.text_faint } else { t.layer_label_icon(l.label) };
+        icons::paint(ui, eye_cell, "eye", 15.0, eye_color);
+        if l.matte_hidden {
+            eye_resp = eye_resp.on_hover_text(tl!("Hidden as Track Matte source (still editable)"));
+        }
     }
     eye_sweep(ctx, l, rect, &eye_resp, actions);
     if eye_resp.clicked() {

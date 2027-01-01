@@ -83,30 +83,119 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+enum AdjResetAction {
+    Defaults,
+    AtFrame,
+    ClearAllKeys,
+}
+
+fn adjustment_reset_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
+    let has_adj_keys = app
+        .session
+        .active()
+        .and_then(|s| s.doc.layer(id))
+        .and_then(|l| l.anim_motion.as_deref())
+        .is_some_and(photocraft_doc::LayerMotion::has_adjustment_keys);
+
+    let mut action = None;
+    if has_adj_keys {
+        ui.horizontal(|ui| {
+            let bw = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(80.0);
+            if widgets::secondary_button(ui, tl!("Reset at Frame"), bw).clicked() {
+                action = Some(AdjResetAction::AtFrame);
+            }
+            if widgets::secondary_button(ui, tl!("Clear All Keys"), bw).clicked() {
+                action = Some(AdjResetAction::ClearAllKeys);
+            }
+        });
+    } else if widgets::secondary_button(ui, tl!("Reset to defaults"), ui.available_width()).clicked() {
+        action = Some(AdjResetAction::Defaults);
+    }
+
+    match action {
+        Some(AdjResetAction::Defaults) => {
+            let doc = app.session.active().map_or(0, |s| s.doc.id.0);
+            // Photoshop's two-step Reset where measured (Color Balance), else the defaults.
+            let params = crate::adjust_editors::properties_reset(ui.ctx(), doc, id, adj).unwrap_or_else(|| json!({"layer": id.0}));
+            let _ = app.run("layer.setAdjustment", params);
+            app.live_adjust = None;
+        }
+        Some(AdjResetAction::AtFrame) => {
+            let info = app.session.active().and_then(|s| {
+                let frame = s.doc.timeline.as_ref().map_or(0, |t| t.current) as u32;
+                let m = s.doc.layer(id)?.anim_motion.as_deref()?;
+                let mut channels = serde_json::Map::new();
+                for (&ch, tr) in &m.tracks {
+                    if ch.is_adjustment() && !tr.is_empty() {
+                        let reset_val = match (adj, ch) {
+                            (
+                                photocraft_doc::Adjustment::HueSaturation { colorize: true, .. },
+                                photocraft_doc::AnimChannelId::AdjSaturation,
+                            ) => 25.0,
+                            _ => ch.bounds().0,
+                        };
+                        channels.insert(ch.id().to_string(), json!(reset_val));
+                    }
+                }
+                (!channels.is_empty()).then_some((frame, channels))
+            });
+            if let Some((frame, channels)) = info {
+                let _ = app.run(
+                    "animation.motion.setKey",
+                    json!({ "layer": id.0, "frame": frame, "channels": serde_json::Value::Object(channels) }),
+                );
+            }
+            app.live_adjust = None;
+        }
+        Some(AdjResetAction::ClearAllKeys) => {
+            let channels: Vec<&'static str> = app
+                .session
+                .active()
+                .and_then(|s| s.doc.layer(id))
+                .and_then(|l| l.anim_motion.as_deref())
+                .map(|m| {
+                    m.tracks
+                        .iter()
+                        .filter(|(ch, tr)| ch.is_adjustment() && !tr.is_empty())
+                        .map(|(&ch, _)| ch.id())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !channels.is_empty() {
+                let _ = app.run("animation.motion.clearTrack", json!({ "layer": id.0, "channels": channels }));
+            }
+            app.live_adjust = None;
+        }
+        None => {}
+    }
+}
+
 fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
     // Keep the scope reachable before tall editors and within a compact dock (#5231).
     // Adjustment layers affect the stack by default; clipping limits them to their base.
+    let mut toggle_clip = None;
     if let Some(mut clip) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.clipped))
         && widgets::toggle(ui, &mut clip, tl!("Clip to layer below")).changed()
     {
+        toggle_clip = Some(clip);
+    }
+    if let Some(clip) = toggle_clip {
         let _ = app.run("layer.setProps", json!({"layer": id.0, "clipped": clip}));
     }
     ui.add_space(6.0);
     crate::adjust_editors::layer_editor(app, ui, id, adj);
     ui.add_space(6.0);
+    let mut toggle_vis = None;
     if let Some(mut vis) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.visible))
         && widgets::toggle(ui, &mut vis, tl!("Adjustment visible")).changed()
     {
+        toggle_vis = Some(vis);
+    }
+    if let Some(vis) = toggle_vis {
         let _ = app.run("layer.setProps", json!({"layer": id.0, "visible": vis}));
     }
     ui.add_space(6.0);
-    if widgets::secondary_button(ui, tl!("Reset to defaults"), ui.available_width()).clicked() {
-        let doc = app.session.active().map_or(0, |s| s.doc.id.0);
-        // Photoshop's two-step Reset where measured (Color Balance), else the defaults.
-        let params = crate::adjust_editors::properties_reset(ui.ctx(), doc, id, adj).unwrap_or_else(|| json!({"layer": id.0}));
-        let _ = app.run("layer.setAdjustment", params);
-        app.live_adjust = None;
-    }
+    adjustment_reset_controls(app, ui, id, adj);
 }
 
 fn layer_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {

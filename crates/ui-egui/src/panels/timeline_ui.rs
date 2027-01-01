@@ -1030,6 +1030,9 @@ pub struct TimelineUi {
     /// Active on-canvas Layer Motion transform / pivot gizmo drag.
     #[serde(default, skip)]
     pub(crate) layer_motion_gizmo_drag: Option<crate::canvas::layer_motion_overlay::LayerMotionGizmoDrag>,
+    /// Active on-canvas Layer Motion spatial path handle / keyframe / whole-path drag.
+    #[serde(default, skip)]
+    pub(crate) motion_path_drag: Option<crate::canvas::layer_motion_overlay::MotionPathDrag>,
     /// Screen rect of the top-center `LAYER MOTION` banner + dirty strip (blocks canvas drags on its buttons).
     #[serde(default, skip)]
     pub layer_motion_banner_rect: Option<egui::Rect>,
@@ -1045,6 +1048,9 @@ pub struct TimelineUi {
     /// Deferred request to open Layer Motion panel outside DockArea rendering.
     #[serde(default, skip)]
     pub(crate) pending_open_layer_motion: bool,
+    /// Deferred request to open Camera & Graph Studio focused on a layer channel curve.
+    #[serde(default, skip)]
+    pub(crate) pending_focus_layer_graph: Option<(LayerId, Option<photocraft_doc::motion::AnimChannelId>)>,
     /// Layer IDs whose 20px Motion Keys sub-row is expanded in Multi-Track Stack View.
     #[serde(default)]
     pub expanded_motion_layers: BTreeSet<u64>,
@@ -1335,11 +1341,13 @@ impl Default for TimelineUi {
             pending_open_anim_fx: false,
             layer_motion_live_preview: None,
             layer_motion_gizmo_drag: None,
+            motion_path_drag: None,
             layer_motion_banner_rect: None,
             puppet_live_preview: None,
             puppet_pin_drag: None,
             puppet_banner_rect: None,
             pending_open_layer_motion: false,
+            pending_focus_layer_graph: None,
             expanded_motion_layers: BTreeSet::new(),
             single_row_motion_collapsed: false,
             motion_key_selection: None,
@@ -1476,6 +1484,7 @@ impl TimelineUi {
             self.camera_fx_live_preview = None;
             self.layer_motion_live_preview = None;
             self.layer_motion_gizmo_drag = None;
+            self.motion_path_drag = None;
             self.layer_motion_banner_rect = None;
             self.puppet_live_preview = None;
             self.puppet_pin_drag = None;
@@ -1484,6 +1493,7 @@ impl TimelineUi {
             self.layer_motion_ui.edit_on_canvas = false;
             self.layer_motion_ui.puppet_edit_on_canvas = false;
             self.layer_motion_ui.selected_puppet_pin = None;
+            self.layer_motion_ui.selected_path_key_frame = None;
             self.expanded_motion_layers.clear();
             self.motion_key_selection = None;
             self.motion_key_anchor = None;
@@ -1550,10 +1560,21 @@ impl TimelineUi {
         }) {
             self.layer_motion_gizmo_drag = None;
         }
+        if self.motion_path_drag.as_ref().is_some_and(|d| {
+            !self.layer_motion_ui.show_motion_path
+                || d.doc_id != doc.id.0
+                || active_layer.is_none_or(|id| id.0 != d.layer_id)
+                || doc.layer(LayerId(d.layer_id)).is_none()
+                || cur_frame != d.frame
+        }) {
+            self.motion_path_drag = None;
+        }
         if active_layer.and_then(|id| doc.layer(id)).is_none() {
             self.layer_motion_ui.rest_pose = false;
             self.layer_motion_ui.edit_on_canvas = false;
             self.layer_motion_gizmo_drag = None;
+            self.motion_path_drag = None;
+            self.layer_motion_ui.selected_path_key_frame = None;
             self.layer_motion_banner_rect = None;
         }
         self.sanitize_puppet_state(doc, active_layer, cur_frame);
@@ -2651,6 +2672,16 @@ pub(crate) fn focus_layer_graph(
     queue_panel_cmd(ctx, "window.panel.cameraStudio", true);
 }
 
+/// Opens Camera & Graph Studio in Layer mode focused on a specific layer channel curve.
+pub(crate) fn focus_layer_channel_graph(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    layer_id: LayerId,
+    ch: Option<photocraft_doc::motion::AnimChannelId>,
+) {
+    focus_layer_graph(app, ctx, layer_id, ch);
+}
+
 /// Opens Camera & Graph Studio focused on a specific camera transform or depth channel curve.
 pub(crate) fn focus_camera_channel_graph(
     app: &mut PhotocraftApp,
@@ -2752,6 +2783,7 @@ fn clear_puppet_canvas_edit(tl_ui: &mut TimelineUi) {
 fn clear_layer_motion_canvas_edit(tl_ui: &mut TimelineUi) {
     tl_ui.layer_motion_ui.edit_on_canvas = false;
     tl_ui.layer_motion_gizmo_drag = None;
+    tl_ui.motion_path_drag = None;
     tl_ui.layer_motion_banner_rect = None;
     clear_puppet_canvas_edit(tl_ui);
 }
@@ -8218,6 +8250,7 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     app.ui.timeline.linked_wait_since = None;
     if app.ui.timeline.playing {
         app.ui.timeline.layer_motion_gizmo_drag = None;
+        app.ui.timeline.motion_path_drag = None;
         app.ui.timeline.puppet_pin_drag = None;
         start_playback_audio_at_current(app, now);
     } else {
@@ -8749,6 +8782,7 @@ fn timeline_escape_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || app.ui.timeline.camera_fx_live_preview.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
+        || app.ui.timeline.motion_path_drag.is_some()
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
         || app.ui.timeline.layer_motion_ui.rest_pose
         || app.ui.timeline.puppet_live_preview.is_some()
@@ -8850,6 +8884,8 @@ fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
         tl_ui.anim_fx_live_preview = None;
     } else if let Some(drag) = tl_ui.puppet_pin_drag.take() {
         tl_ui.puppet_live_preview = drag.pre_drag_preview;
+    } else if let Some(drag) = tl_ui.motion_path_drag.take() {
+        tl_ui.layer_motion_live_preview = drag.pre_drag_preview;
     } else if let Some(drag) = tl_ui.layer_motion_gizmo_drag.take() {
         tl_ui.layer_motion_live_preview = drag.pre_drag_preview;
     } else if tl_ui.camera_graph.layer_graph.has_active_drag() {
@@ -8918,6 +8954,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.camera_fx_live_preview.is_some()
         || tl_ui.layer_motion_live_preview.is_some()
         || tl_ui.layer_motion_gizmo_drag.is_some()
+        || tl_ui.motion_path_drag.is_some()
         || tl_ui.layer_motion_ui.edit_on_canvas
         || tl_ui.layer_motion_ui.rest_pose
         || tl_ui.puppet_live_preview.is_some()
@@ -9674,6 +9711,7 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
         && !stack_graph_visible
         && !app.ui.timeline.layer_motion_ui.edit_on_canvas
         && app.ui.timeline.layer_motion_gizmo_drag.is_none()
+        && app.ui.timeline.motion_path_drag.is_none()
     {
         app.ui.timeline.layer_motion_live_preview = None;
     }
@@ -9698,6 +9736,9 @@ fn sync_anim_fx_window_state(app: &mut PhotocraftApp) {
 /// Render the floating Timeline window (when not docked bottom), Scene Settings, Studio windows, and playback tick.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.timeline.last_pixels_per_point = ctx.pixels_per_point().max(1.0);
+    if let Some((layer_id, ch)) = app.ui.timeline.pending_focus_layer_graph.take() {
+        focus_layer_channel_graph(app, ctx, layer_id, ch);
+    }
     flush_pending_panel_cmds(app, ctx);
     sync_anim_fx_window_state(app);
     if app.ui.docking.is_some() {
@@ -9754,6 +9795,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || app.ui.timeline.layer_motion_ui.rest_pose
         || app.ui.timeline.layer_motion_ui.edit_on_canvas
         || app.ui.timeline.layer_motion_gizmo_drag.is_some()
+        || app.ui.timeline.motion_path_drag.is_some()
         || app.ui.timeline.layer_motion_live_preview.is_some()
         || app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas
         || app.ui.timeline.puppet_pin_drag.is_some()

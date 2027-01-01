@@ -168,6 +168,8 @@ impl<'a> Ctx<'a> {
     /// Child context for evaluating a Track Matte source layer at `track_matte_depth + 1`.
     pub(crate) fn child_for_track_matte(&self) -> Self {
         let fx_clip = *self.fx_clip.lock().unwrap_or_else(|e| e.into_inner());
+        let anim_fx_buffers = self.anim_fx_buffers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let puppet_buffers = self.puppet_buffers.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Self {
             canvas: self.canvas,
             transfer: self.transfer,
@@ -185,8 +187,8 @@ impl<'a> Ctx<'a> {
             anim_frame: self.anim_frame,
             anim_fps: self.anim_fps,
             anim_duration: self.anim_duration,
-            anim_fx_buffers: Default::default(),
-            puppet_buffers: Default::default(),
+            anim_fx_buffers: std::sync::Mutex::new(anim_fx_buffers),
+            puppet_buffers: std::sync::Mutex::new(puppet_buffers),
             track_matte_depth: self.track_matte_depth.saturating_add(1),
         }
     }

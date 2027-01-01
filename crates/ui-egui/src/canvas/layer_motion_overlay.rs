@@ -7,6 +7,7 @@ use egui::{CornerRadius, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Sense
 use photocraft_doc::camera::CameraInterp;
 use photocraft_doc::motion::{
     AnimChannelId, LayerMotion, LayerTransformPose, MAX_MOTION_OFFSET_PX, MAX_MOTION_ROTATION_DEG, MAX_MOTION_SCALE, MIN_MOTION_SCALE, ScalarKey,
+    SpatialPathHandle,
 };
 use photocraft_doc::{Document, Layer, LayerId};
 use photocraft_geom::{Affine, Point};
@@ -14,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::PhotocraftApp;
 use crate::canvas::ViewXform;
-use crate::panels::layer_motion_panel::{LayerMotionLivePreview, sanitize_ascii_truncated};
+use crate::panels::layer_motion_panel::{LayerMotionLivePreview, MotionPathRange, sanitize_ascii_truncated};
 use crate::theme::Tokens;
 
 const PIVOT_HIT_PX: f32 = 12.0;
@@ -22,6 +23,69 @@ const CORNER_HIT_PX: f32 = 10.0;
 const EDGE_HIT_PX: f32 = 9.0;
 const ROTATE_EDGE_HIT_PX: f32 = 24.0;
 const ROTATE_CORNER_HIT_PX: f32 = 28.0;
+const PATH_HANDLE_HIT_PX: f32 = 9.0;
+const PATH_KEY_HIT_PX: f32 = 10.0;
+const PATH_SEG_HIT_PX: f32 = 8.0;
+const MAX_PATH_DOTS: u32 = 600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MotionPathHit {
+    SpatialHandle { frame: u32, is_out: bool },
+    Keyframe(u32),
+    PathSegment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MotionPathDragKind {
+    SpatialHandle {
+        key_frame: u32,
+        is_out: bool,
+        anchor_parent: [f64; 2],
+        start_handle: SpatialPathHandle,
+        current_handle: SpatialPathHandle,
+    },
+    Keyframe {
+        key_frame: u32,
+        start_pos: [f32; 2],
+        current_pos: [f32; 2],
+    },
+    WholePath {
+        dx: f32,
+        dy: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MotionPathDrag {
+    pub doc_id: u64,
+    pub layer_id: u64,
+    pub frame: usize,
+    pub kind: MotionPathDragKind,
+    pub base_motion: LayerMotion,
+    pub pre_drag_preview: Option<LayerMotionLivePreview>,
+    pub parent_inv: Affine,
+    pub start_pointer_parent: [f64; 2],
+    pub moved: bool,
+}
+
+struct PathHandleGeom {
+    frame: u32,
+    is_out: bool,
+    is_stub: bool,
+    anchor_scr: Pos2,
+    tip_scr: Pos2,
+    anchor_parent: [f64; 2],
+    parent_world: Affine,
+}
+
+struct MotionPathGeom {
+    effective_motion: LayerMotion,
+    polyline_scr: Vec<Pos2>,
+    dots_scr: Vec<Pos2>,
+    keys_scr: Vec<(u32, Pos2)>,
+    handles: Vec<PathHandleGeom>,
+    cur_parent_world: Affine,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LayerMotionGizmoHandle {
@@ -673,8 +737,8 @@ fn try_start_gizmo_drag(
     ctx.request_repaint();
 }
 
-/// Handles canvas pointer input while Layer Motion Edit on Canvas is active.
-/// Returns `true` whenever Edit on Canvas owns the canvas (preventing paint/move tools underneath).
+/// Handles canvas pointer input while Layer Motion Edit on Canvas or interactive Motion Path
+/// editing is active. Returns `true` whenever Layer Motion owns the pointer gesture.
 pub(crate) fn handle_layer_motion_canvas_input(
     app: &mut PhotocraftApp,
     ctx: &egui::Context,
@@ -682,6 +746,14 @@ pub(crate) fn handle_layer_motion_canvas_input(
     xf: &ViewXform,
     mods: Modifiers,
 ) -> bool {
+    if app.ui.timeline.motion_path_drag.is_some() {
+        return handle_active_motion_path_drag(app, ctx, response, xf, mods);
+    }
+    if app.ui.timeline.layer_motion_gizmo_drag.is_none()
+        && handle_motion_path_pointer_start(app, ctx, response, xf, mods)
+    {
+        return true;
+    }
     let Some(target) = layer_motion_edit_ready(app) else {
         app.ui.timeline.layer_motion_gizmo_drag = None;
         return false;
@@ -896,8 +968,8 @@ fn apply_banner_collect(app: &mut PhotocraftApp, doc_id: u64, layer_id: LayerId,
     }
 }
 
-/// Paints the Layer Motion transform/pivot gizmo, top-center `LAYER MOTION` banner, and
-/// Auto-Key OFF dirty strip on the primary canvas.
+/// Paints the Layer Motion spatial path (when `show_motion_path` is enabled), transform/pivot
+/// gizmo, top-center `LAYER MOTION` banner, and Auto-Key OFF dirty strip on the primary canvas.
 pub(crate) fn paint_layer_motion_overlay(
     app: &mut PhotocraftApp,
     ui: &mut egui::Ui,
@@ -908,6 +980,7 @@ pub(crate) fn paint_layer_motion_overlay(
     t: &Tokens,
 ) {
     app.ui.timeline.layer_motion_banner_rect = None;
+    paint_motion_path_overlay(app, painter, xf, doc, t);
     let Some((doc_id, layer_id, frame)) = layer_motion_mode_target(app) else {
         return;
     };
@@ -1010,9 +1083,29 @@ fn cursor_for_handle(handle: LayerMotionGizmoHandle, dragging: bool) -> CursorIc
     }
 }
 
-/// Returns a handle-specific cursor (or `Default` elsewhere on canvas to hide brush outlines)
-/// whenever Layer Motion Edit on Canvas is ready.
+/// Returns a handle-specific cursor whenever the pointer hovers/drags a Motion Path handle,
+/// keyframe diamond, Shift+Path segment, or Layer Motion Edit on Canvas gizmo.
 pub(crate) fn layer_motion_owns_cursor(app: &PhotocraftApp, xf: &ViewXform, response: &egui::Response) -> Option<CursorIcon> {
+    if let Some(drag) = &app.ui.timeline.motion_path_drag {
+        return Some(match drag.kind {
+            MotionPathDragKind::SpatialHandle { .. } => CursorIcon::Grabbing,
+            MotionPathDragKind::Keyframe { .. } | MotionPathDragKind::WholePath { .. } => CursorIcon::Move,
+        });
+    }
+    if let Some((_, layer_id, frame)) = motion_path_edit_ready(app)
+        && let Some(hover) = response.hover_pos()
+        && !app.ui.timeline.layer_motion_banner_rect.is_some_and(|r| r.contains(hover))
+        && let Some(doc) = app.session.active().map(|s| &s.doc)
+        && let Some(geom) = compute_motion_path_geom(app, doc, layer_id, frame, xf)
+    {
+        let shift = response.ctx.input(|i| i.modifiers.shift);
+        if let Some(hit) = hit_test_motion_path_geom(hover, &geom, shift) {
+            return Some(match hit {
+                MotionPathHit::SpatialHandle { .. } => CursorIcon::Grab,
+                MotionPathHit::Keyframe(_) | MotionPathHit::PathSegment => CursorIcon::Move,
+            });
+        }
+    }
     let (_, layer_id, frame) = layer_motion_edit_ready(app)?;
     if let Some(drag) = &app.ui.timeline.layer_motion_gizmo_drag {
         return Some(cursor_for_handle(drag.handle, true));
@@ -1029,6 +1122,680 @@ pub(crate) fn layer_motion_owns_cursor(app: &PhotocraftApp, xf: &ViewXform, resp
         hit_test_layer_motion_gizmo(hover, geom.corners_scr, geom.edges_scr, geom.pivot_scr)
             .map_or(CursorIcon::Default, |h| cursor_for_handle(h, false)),
     )
+}
+
+// ----------------------------------------------------------------------------- on-canvas motion path
+
+fn motion_path_display_target(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
+    let tl = &app.ui.timeline;
+    if !tl.layer_motion_ui.show_motion_path || tl.layer_motion_ui.rest_pose || tl.camera_view_active {
+        return None;
+    }
+    let st = app.session.active()?;
+    let doc = &st.doc;
+    let layer_id = st.active_layer?;
+    let layer = doc.layer(layer_id)?;
+    let frame = doc.timeline.as_ref().map_or(0, |t| t.current);
+    let eff = effective_layer_motion(app, doc, layer, frame);
+    if !eff.enabled || eff.position_key_frames().len() < 2 {
+        return None;
+    }
+    Some((doc.id.0, layer_id, frame))
+}
+
+fn motion_path_edit_ready(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
+    let tl = &app.ui.timeline;
+    if tl.playing
+        || tl.layer_motion_ui.puppet_edit_on_canvas
+        || tl.camera_edit_on_canvas
+        || tl.anim_fx_ui.pin_brush_active
+    {
+        return None;
+    }
+    let (doc_id, layer_id, frame) = motion_path_display_target(app)?;
+    let doc = &app.session.active()?.doc;
+    let locks = doc.effective_locks(layer_id);
+    if locks.all || locks.pixels {
+        return None;
+    }
+    Some((doc_id, layer_id, frame))
+}
+
+fn resolve_motion_path_window(
+    range: MotionPathRange,
+    doc: &Document,
+    cur_frame: usize,
+    first_key: u32,
+    last_key: u32,
+) -> Option<(u32, u32)> {
+    let (lo, hi) = match range {
+        MotionPathRange::Window30 => {
+            let c = cur_frame as u32;
+            (c.saturating_sub(30).max(first_key), c.saturating_add(30).min(last_key))
+        }
+        MotionPathRange::WorkArea => {
+            if let Some(tl) = doc.timeline.as_ref() {
+                let w0 = (tl.work_start as u32).max(first_key);
+                let w1 = (tl.work_end.saturating_sub(1) as u32).min(last_key);
+                (w0, w1)
+            } else {
+                (first_key, last_key)
+            }
+        }
+        MotionPathRange::AllKeys => (first_key, last_key),
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn eval_motion_path_scr(
+    doc: &Document,
+    layer_id: LayerId,
+    motion: &LayerMotion,
+    pivot_local: [f32; 2],
+    f: f64,
+    xf: &ViewXform,
+) -> Option<Pos2> {
+    let pos = motion.eval_position_at_f64(f);
+    let piv_parent = Point::new(f64::from(pivot_local[0]) + f64::from(pos[0]), f64::from(pivot_local[1]) + f64::from(pos[1]));
+    let parent_world = layer_parent_world_affine(doc, layer_id, f.round().max(0.0) as usize);
+    let w = parent_world.apply(piv_parent);
+    if !w.x.is_finite() || !w.y.is_finite() {
+        return None;
+    }
+    let s = xf.to_screen(w.x as f32, w.y as f32);
+    (s.x.is_finite() && s.y.is_finite()).then_some(s)
+}
+
+fn build_selected_path_handles(
+    doc: &Document,
+    layer_id: LayerId,
+    motion: &LayerMotion,
+    pivot_local: [f32; 2],
+    pos_frames: &[u32],
+    sel_kf: u32,
+    xf: &ViewXform,
+) -> Vec<PathHandleGeom> {
+    let Ok(sel_idx) = pos_frames.binary_search(&sel_kf) else {
+        return Vec::new();
+    };
+    let h = motion.spatial_handles.get(&sel_kf).copied().unwrap_or_default();
+    let cur_pos = motion.eval_position_at_f64(f64::from(sel_kf));
+    let anchor_parent = [
+        f64::from(pivot_local[0]) + f64::from(cur_pos[0]),
+        f64::from(pivot_local[1]) + f64::from(cur_pos[1]),
+    ];
+    let parent_world = layer_parent_world_affine(doc, layer_id, sel_kf as usize);
+    let aw = parent_world.apply(Point::new(anchor_parent[0], anchor_parent[1]));
+    let anchor_scr = xf.to_screen(aw.x as f32, aw.y as f32);
+    if !anchor_scr.x.is_finite() || !anchor_scr.y.is_finite() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2);
+    let mut push_side = |is_out: bool, raw_tan: [f32; 2], neighbor: Option<u32>| {
+        let non_zero = raw_tan[0].abs() >= 1e-4 || raw_tan[1].abs() >= 1e-4;
+        let (tan, is_stub) = if non_zero {
+            (raw_tan, false)
+        } else if let Some(nkf) = neighbor {
+            let np = motion.eval_position_at_f64(f64::from(nkf));
+            let dx = np[0] - cur_pos[0];
+            let dy = np[1] - cur_pos[1];
+            if dx.hypot(dy) <= 4.0 {
+                return;
+            }
+            ([dx * 0.25, dy * 0.25], true)
+        } else {
+            return;
+        };
+        let tip_w = parent_world.apply(Point::new(anchor_parent[0] + f64::from(tan[0]), anchor_parent[1] + f64::from(tan[1])));
+        let tip_scr = xf.to_screen(tip_w.x as f32, tip_w.y as f32);
+        if tip_scr.x.is_finite() && tip_scr.y.is_finite() {
+            out.push(PathHandleGeom {
+                frame: sel_kf,
+                is_out,
+                is_stub,
+                anchor_scr,
+                tip_scr,
+                anchor_parent,
+                parent_world,
+            });
+        }
+    };
+    push_side(false, h.in_tan, sel_idx.checked_sub(1).and_then(|i| pos_frames.get(i).copied()));
+    push_side(true, h.out_tan, pos_frames.get(sel_idx + 1).copied());
+    out
+}
+
+fn compute_motion_path_geom(
+    app: &PhotocraftApp,
+    doc: &Document,
+    layer_id: LayerId,
+    frame: usize,
+    xf: &ViewXform,
+) -> Option<MotionPathGeom> {
+    let layer = doc.layer(layer_id)?;
+    let effective_motion = effective_layer_motion(app, doc, layer, frame);
+    if !effective_motion.enabled {
+        return None;
+    }
+    let pos_frames = effective_motion.position_key_frames();
+    let (Some(&first_key), Some(&last_key)) = (pos_frames.first(), pos_frames.last()) else {
+        return None;
+    };
+    if pos_frames.len() < 2 {
+        return None;
+    }
+    let (lo, hi) = resolve_motion_path_window(app.ui.timeline.layer_motion_ui.motion_path_range, doc, frame, first_key, last_key)?;
+    let canvas_bounds = doc.bounds();
+    let default_pivot = photocraft_compose::default_layer_pivot(layer, canvas_bounds);
+    let pivot_local = effective_motion.pivot.unwrap_or([default_pivot[0] as f32, default_pivot[1] as f32]);
+
+    let span = hi.saturating_sub(lo);
+    let stride = span.saturating_add(1).div_ceil(MAX_PATH_DOTS).max(1);
+    let sub_steps = stride == 1 && span <= 120 && !effective_motion.spatial_handles.is_empty();
+    let mut polyline_scr = Vec::new();
+    let mut dots_scr = Vec::new();
+
+    let mut f = lo;
+    loop {
+        if let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, f64::from(f), xf) {
+            polyline_scr.push(pt);
+            if pos_frames.binary_search(&f).is_err() && dots_scr.len() < MAX_PATH_DOTS as usize {
+                dots_scr.push(pt);
+            }
+        }
+        if sub_steps && f < hi {
+            for frac in [0.25_f64, 0.5, 0.75] {
+                if let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, f64::from(f) + frac, xf) {
+                    polyline_scr.push(pt);
+                }
+            }
+        }
+        if f >= hi {
+            break;
+        }
+        f = f.saturating_add(stride).min(hi);
+    }
+
+    let mut keys_scr = Vec::new();
+    for &kf in &pos_frames {
+        if (lo..=hi).contains(&kf)
+            && let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, f64::from(kf), xf)
+        {
+            keys_scr.push((kf, pt));
+        }
+    }
+
+    let handles = app
+        .ui
+        .timeline
+        .layer_motion_ui
+        .selected_path_key_frame
+        .filter(|kf| (lo..=hi).contains(kf))
+        .map_or_else(Vec::new, |sel_kf| {
+            build_selected_path_handles(doc, layer_id, &effective_motion, pivot_local, &pos_frames, sel_kf, xf)
+        });
+    let cur_parent_world = layer_parent_world_affine(doc, layer_id, frame);
+    Some(MotionPathGeom {
+        effective_motion,
+        polyline_scr,
+        dots_scr,
+        keys_scr,
+        handles,
+        cur_parent_world,
+    })
+}
+
+/// Zoom-independent logical-px hit test for on-canvas Motion Path with strict priority:
+/// `SpatialHandle (<= 9 px) -> Keyframe diamond (<= 10 px) -> Shift+Path segment (<= 8 px)`.
+pub(crate) fn hit_test_motion_path(
+    pointer_scr: Pos2,
+    handles: &[(u32, bool, Pos2)],
+    diamonds: &[(u32, Pos2)],
+    polyline: &[Pos2],
+    shift_held: bool,
+) -> Option<MotionPathHit> {
+    if !pointer_scr.x.is_finite() || !pointer_scr.y.is_finite() {
+        return None;
+    }
+    let mut best_handle: Option<(u32, bool, f32)> = None;
+    for &(frame, is_out, pt) in handles {
+        let d = pointer_scr.distance(pt);
+        if d <= PATH_HANDLE_HIT_PX && best_handle.is_none_or(|(_, _, bd)| d < bd) {
+            best_handle = Some((frame, is_out, d));
+        }
+    }
+    if let Some((frame, is_out, _)) = best_handle {
+        return Some(MotionPathHit::SpatialHandle { frame, is_out });
+    }
+    let mut best_key: Option<(u32, f32)> = None;
+    for &(frame, pt) in diamonds {
+        let d = pointer_scr.distance(pt);
+        if d <= PATH_KEY_HIT_PX && best_key.is_none_or(|(_, bd)| d < bd) {
+            best_key = Some((frame, d));
+        }
+    }
+    if let Some((frame, _)) = best_key {
+        return Some(MotionPathHit::Keyframe(frame));
+    }
+    if shift_held {
+        for win in polyline.windows(2) {
+            if let [a, b] = *win
+                && dist_to_segment(pointer_scr, a, b) <= PATH_SEG_HIT_PX
+            {
+                return Some(MotionPathHit::PathSegment);
+            }
+        }
+    }
+    None
+}
+
+fn hit_test_motion_path_geom(pointer_scr: Pos2, geom: &MotionPathGeom, shift_held: bool) -> Option<MotionPathHit> {
+    let handles: Vec<(u32, bool, Pos2)> = geom.handles.iter().map(|h| (h.frame, h.is_out, h.tip_scr)).collect();
+    hit_test_motion_path(pointer_scr, &handles, &geom.keys_scr, &geom.polyline_scr, shift_held)
+}
+
+fn paint_motion_path_overlay(
+    app: &PhotocraftApp,
+    painter: &egui::Painter,
+    xf: &ViewXform,
+    doc: &Document,
+    t: &Tokens,
+) {
+    let Some((doc_id, layer_id, frame)) = motion_path_display_target(app) else {
+        return;
+    };
+    if doc.id.0 != doc_id {
+        return;
+    }
+    let Some(geom) = compute_motion_path_geom(app, doc, layer_id, frame, xf) else {
+        return;
+    };
+    let line_col = t.accent.gamma_multiply(0.65);
+    if geom.polyline_scr.len() >= 2 {
+        painter.add(egui::Shape::line(geom.polyline_scr.clone(), Stroke::new(1.5, line_col)));
+    }
+    let dot_col = t.accent_text.gamma_multiply(0.85);
+    for &dot in &geom.dots_scr {
+        painter.circle_filled(dot, 2.0, dot_col);
+    }
+    let cur_u32 = frame as u32;
+    let sel_kf = app.ui.timeline.layer_motion_ui.selected_path_key_frame;
+    for &(kf, pt) in &geom.keys_scr {
+        let is_cur = kf == cur_u32;
+        let is_sel = sel_kf == Some(kf);
+        let r = 5.0;
+        let diamond = vec![pos2(pt.x, pt.y - r), pos2(pt.x + r, pt.y), pos2(pt.x, pt.y + r), pos2(pt.x - r, pt.y)];
+        let (fill, stroke) = if is_sel {
+            (t.warning, Stroke::new(1.4, t.card))
+        } else if is_cur {
+            (t.accent, Stroke::new(1.4, t.accent_text))
+        } else {
+            (t.card, Stroke::new(1.3, t.accent_text))
+        };
+        painter.add(egui::Shape::convex_polygon(diamond, fill, stroke));
+    }
+    for h in &geom.handles {
+        if h.is_stub {
+            paint_dashed_line(painter, h.anchor_scr, h.tip_scr, Stroke::new(1.0, t.text_dim.gamma_multiply(0.65)));
+            painter.circle_filled(h.tip_scr, 4.0, t.card.gamma_multiply(0.85));
+            painter.circle_stroke(h.tip_scr, 4.0, Stroke::new(1.1, t.text_dim));
+        } else {
+            painter.line_segment([h.anchor_scr, h.tip_scr], Stroke::new(1.2, t.warning));
+            painter.circle_filled(h.tip_scr, 4.0, t.warning);
+            painter.circle_stroke(h.tip_scr, 4.0, Stroke::new(1.1, t.card));
+        }
+    }
+}
+
+/// Updates an active [`MotionPathDrag`] from document-space pointer `cur_doc` and modifiers.
+/// Mirrors opposite spatial Bezier handles unless `broken` is true or `Alt` is held (which sets `broken = true`).
+pub(crate) fn compute_motion_path_drag(drag: &mut MotionPathDrag, cur_doc: [f64; 2], mods: Modifiers) -> bool {
+    if !cur_doc[0].is_finite() || !cur_doc[1].is_finite() {
+        return false;
+    }
+    let cur_parent = drag.parent_inv.apply(Point::new(cur_doc[0], cur_doc[1]));
+    if !cur_parent.x.is_finite() || !cur_parent.y.is_finite() {
+        return false;
+    }
+    match &mut drag.kind {
+        MotionPathDragKind::SpatialHandle {
+            is_out,
+            anchor_parent,
+            start_handle,
+            current_handle,
+            ..
+        } => {
+            let tx = ((cur_parent.x - anchor_parent[0]) as f32).clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+            let ty = ((cur_parent.y - anchor_parent[1]) as f32).clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+            if mods.alt {
+                current_handle.broken = true;
+            }
+            if *is_out {
+                current_handle.out_tan = [tx, ty];
+                if !current_handle.broken {
+                    current_handle.in_tan = [-tx, -ty];
+                }
+            } else {
+                current_handle.in_tan = [tx, ty];
+                if !current_handle.broken {
+                    current_handle.out_tan = [-tx, -ty];
+                }
+            }
+            if current_handle != start_handle {
+                drag.moved = true;
+            }
+        }
+        MotionPathDragKind::Keyframe { start_pos, current_pos, .. } => {
+            let raw_dx = cur_parent.x - drag.start_pointer_parent[0];
+            let raw_dy = cur_parent.y - drag.start_pointer_parent[1];
+            let nx = (f64::from(start_pos[0]) + raw_dx) as f32;
+            let ny = (f64::from(start_pos[1]) + raw_dy) as f32;
+            if nx.is_finite() && ny.is_finite() {
+                current_pos[0] = nx.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+                current_pos[1] = ny.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+                if (current_pos[0] - start_pos[0]).abs() > 1e-4 || (current_pos[1] - start_pos[1]).abs() > 1e-4 {
+                    drag.moved = true;
+                }
+            }
+        }
+        MotionPathDragKind::WholePath { dx, dy } => {
+            let raw_dx = (cur_parent.x - drag.start_pointer_parent[0]) as f32;
+            let raw_dy = (cur_parent.y - drag.start_pointer_parent[1]) as f32;
+            if raw_dx.is_finite() && raw_dy.is_finite() {
+                *dx = raw_dx.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+                *dy = raw_dy.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+                if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                    drag.moved = true;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn shift_motion_preview_positions(motion: &mut LayerMotion, dx: f32, dy: f32) {
+    let has_x = motion.track(AnimChannelId::PosX).is_some_and(|t| !t.is_empty());
+    let has_y = motion.track(AnimChannelId::PosY).is_some_and(|t| !t.is_empty());
+    if has_x {
+        if let Some(tx) = motion.track_mut(AnimChannelId::PosX) {
+            for k in &mut tx.keys {
+                k.value = (k.value + dx).clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+            }
+        }
+        if !has_y && dy.abs() >= 1e-6 {
+            let keys: Vec<ScalarKey> = motion.track(AnimChannelId::PosX).map(|t| t.keys.clone()).unwrap_or_default();
+            for k in keys {
+                motion.set_key(AnimChannelId::PosY, ScalarKey { value: dy, ..k });
+            }
+        }
+    }
+    if has_y {
+        if let Some(ty) = motion.track_mut(AnimChannelId::PosY) {
+            for k in &mut ty.keys {
+                k.value = (k.value + dy).clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+            }
+        }
+        if !has_x && dx.abs() >= 1e-6 {
+            let keys: Vec<ScalarKey> = motion.track(AnimChannelId::PosY).map(|t| t.keys.clone()).unwrap_or_default();
+            for k in keys {
+                motion.set_key(AnimChannelId::PosX, ScalarKey { value: dx, ..k });
+            }
+        }
+    }
+}
+
+fn build_motion_path_preview(drag: &MotionPathDrag) -> LayerMotion {
+    let mut motion = drag.base_motion.clone();
+    motion.enabled = true;
+    match drag.kind {
+        MotionPathDragKind::SpatialHandle { key_frame, current_handle, .. } => {
+            if current_handle.is_zero() {
+                motion.spatial_handles.remove(&key_frame);
+            } else {
+                motion.spatial_handles.insert(key_frame, current_handle);
+            }
+        }
+        MotionPathDragKind::Keyframe { key_frame, current_pos, .. } => {
+            for (ch, val) in [(AnimChannelId::PosX, current_pos[0]), (AnimChannelId::PosY, current_pos[1])] {
+                let existing = motion.track(ch).and_then(|t| t.key_at(key_frame)).copied();
+                let (interp, breakdown) = existing.map_or((CameraInterp::Linear, false), |k| (k.interp, k.breakdown));
+                motion.set_key(ch, ScalarKey { frame: key_frame, value: val, interp, breakdown });
+            }
+        }
+        MotionPathDragKind::WholePath { dx, dy } => {
+            shift_motion_preview_positions(&mut motion, dx, dy);
+        }
+    }
+    motion.sanitize();
+    motion
+}
+
+fn commit_motion_path_drag(app: &mut PhotocraftApp, drag: MotionPathDrag) {
+    if !drag.moved {
+        app.ui.timeline.layer_motion_live_preview = drag.pre_drag_preview;
+        return;
+    }
+    app.ui.timeline.layer_motion_live_preview = None;
+    let res = match drag.kind {
+        MotionPathDragKind::SpatialHandle { key_frame, current_handle, .. } => {
+            if current_handle.is_zero() {
+                app.run(
+                    "animation.motion.setSpatialHandle",
+                    json!({ "layer": drag.layer_id, "frame": key_frame, "clear": true }),
+                )
+            } else {
+                app.run(
+                    "animation.motion.setSpatialHandle",
+                    json!({
+                        "layer": drag.layer_id,
+                        "frame": key_frame,
+                        "inTan": current_handle.in_tan,
+                        "outTan": current_handle.out_tan,
+                        "broken": current_handle.broken,
+                    }),
+                )
+            }
+        }
+        MotionPathDragKind::Keyframe { key_frame, current_pos, .. } => app.run(
+            "animation.motion.setKey",
+            json!({
+                "layer": drag.layer_id,
+                "frame": key_frame,
+                "channels": { "posX": current_pos[0], "posY": current_pos[1] },
+            }),
+        ),
+        MotionPathDragKind::WholePath { dx, dy } => app.run(
+            "animation.motion.shiftPositionPath",
+            json!({ "layer": drag.layer_id, "dx": dx, "dy": dy }),
+        ),
+    };
+    if let Err(err) = res {
+        app.ui.status = err;
+        app.ui.status_error = true;
+    }
+}
+
+fn handle_active_motion_path_drag(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    response: &egui::Response,
+    xf: &ViewXform,
+    mods: Modifiers,
+) -> bool {
+    let Some((doc_id, layer_id, frame)) = motion_path_edit_ready(app) else {
+        if let Some(drag) = app.ui.timeline.motion_path_drag.take() {
+            app.ui.timeline.layer_motion_live_preview = drag.pre_drag_preview;
+        }
+        return false;
+    };
+    let stale = app
+        .ui
+        .timeline
+        .motion_path_drag
+        .as_ref()
+        .is_some_and(|d| d.doc_id != doc_id || d.layer_id != layer_id.0 || d.frame != frame);
+    if stale {
+        app.ui.timeline.motion_path_drag = None;
+        return false;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if let Some(drag) = app.ui.timeline.motion_path_drag.take() {
+            app.ui.timeline.layer_motion_live_preview = drag.pre_drag_preview;
+            ctx.request_repaint();
+        }
+        return true;
+    }
+    if response.drag_stopped() || !ctx.input(|i| i.pointer.primary_down()) {
+        if let Some(drag) = app.ui.timeline.motion_path_drag.take() {
+            commit_motion_path_drag(app, drag);
+            ctx.request_repaint();
+        }
+        return true;
+    }
+    let Some(cur_scr) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos())) else {
+        return true;
+    };
+    let cur_doc = xf.to_doc(cur_scr);
+    let preview = app.ui.timeline.motion_path_drag.as_mut().and_then(|drag| {
+        compute_motion_path_drag(drag, cur_doc, mods).then(|| LayerMotionLivePreview {
+            doc_id,
+            layer_id: layer_id.0,
+            frame,
+            motion: build_motion_path_preview(drag),
+            dragging: true,
+        })
+    });
+    if let Some(p) = preview {
+        app.ui.timeline.layer_motion_live_preview = Some(p);
+        ctx.request_repaint();
+    }
+    true
+}
+
+fn start_motion_path_drag_for_hit(
+    app: &mut PhotocraftApp,
+    doc: &Document,
+    target: (u64, LayerId, usize),
+    hit: MotionPathHit,
+    geom: &MotionPathGeom,
+    start_doc: [f64; 2],
+) -> Option<MotionPathDrag> {
+    let (doc_id, layer_id, frame) = target;
+    let (parent_world, kind) = match hit {
+        MotionPathHit::SpatialHandle { frame: kf, is_out } => {
+            let hg = geom.handles.iter().find(|h| h.frame == kf && h.is_out == is_out)?;
+            let start_handle = geom.effective_motion.spatial_handles.get(&kf).copied().unwrap_or_default();
+            (
+                hg.parent_world,
+                MotionPathDragKind::SpatialHandle {
+                    key_frame: kf,
+                    is_out,
+                    anchor_parent: hg.anchor_parent,
+                    start_handle,
+                    current_handle: start_handle,
+                },
+            )
+        }
+        MotionPathHit::Keyframe(kf) => {
+            app.ui.timeline.layer_motion_ui.selected_path_key_frame = Some(kf);
+            let start_pos = geom.effective_motion.eval_position_at_f64(f64::from(kf));
+            (
+                layer_parent_world_affine(doc, layer_id, kf as usize),
+                MotionPathDragKind::Keyframe { key_frame: kf, start_pos, current_pos: start_pos },
+            )
+        }
+        MotionPathHit::PathSegment => (geom.cur_parent_world, MotionPathDragKind::WholePath { dx: 0.0, dy: 0.0 }),
+    };
+    let parent_inv = parent_world.inverse()?;
+    let start_parent = parent_inv.apply(Point::new(start_doc[0], start_doc[1]));
+    if !start_parent.x.is_finite() || !start_parent.y.is_finite() {
+        return None;
+    }
+    Some(MotionPathDrag {
+        doc_id,
+        layer_id: layer_id.0,
+        frame,
+        kind,
+        base_motion: geom.effective_motion.clone(),
+        pre_drag_preview: app.ui.timeline.layer_motion_live_preview.clone(),
+        parent_inv,
+        start_pointer_parent: [start_parent.x, start_parent.y],
+        moved: false,
+    })
+}
+
+fn handle_motion_path_pointer_start(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    response: &egui::Response,
+    xf: &ViewXform,
+    mods: Modifiers,
+) -> bool {
+    let Some(target) = motion_path_edit_ready(app) else {
+        return false;
+    };
+    if egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    let (_, layer_id, frame) = target;
+    let Some(doc_arc) = app.session.active().map(|s| s.doc.clone()) else {
+        return false;
+    };
+    let Some(geom) = compute_motion_path_geom(app, &doc_arc, layer_id, frame, xf) else {
+        return false;
+    };
+
+    if response.double_clicked_by(PointerButton::Primary)
+        && let Some(p) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+        && !app.ui.timeline.layer_motion_banner_rect.is_some_and(|r| r.contains(p))
+        && let Some(MotionPathHit::SpatialHandle { frame: kf, .. }) = hit_test_motion_path_geom(p, &geom, false)
+    {
+        app.ui.timeline.layer_motion_live_preview = None;
+        if let Err(err) = app.run(
+            "animation.motion.setSpatialHandle",
+            json!({ "layer": layer_id.0, "frame": kf, "clear": true }),
+        ) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+        ctx.request_repaint();
+        return true;
+    }
+
+    if response.drag_started_by(PointerButton::Primary)
+        && let Some(start_scr) = ctx.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
+        && !app.ui.timeline.layer_motion_banner_rect.is_some_and(|r| r.contains(start_scr))
+        && let Some(hit) = hit_test_motion_path_geom(start_scr, &geom, mods.shift)
+        && let Some(mut drag) = start_motion_path_drag_for_hit(app, &doc_arc, target, hit, &geom, xf.to_doc(start_scr))
+    {
+        if let Some(cur_scr) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+            && compute_motion_path_drag(&mut drag, xf.to_doc(cur_scr), mods)
+            && drag.moved
+        {
+            app.ui.timeline.layer_motion_live_preview = Some(LayerMotionLivePreview {
+                doc_id: target.0,
+                layer_id: layer_id.0,
+                frame,
+                motion: build_motion_path_preview(&drag),
+                dragging: true,
+            });
+        }
+        app.ui.timeline.motion_path_drag = Some(drag);
+        ctx.request_repaint();
+        return true;
+    }
+
+    if response.clicked_by(PointerButton::Primary)
+        && let Some(p) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+        && !app.ui.timeline.layer_motion_banner_rect.is_some_and(|r| r.contains(p))
+        && let Some(MotionPathHit::Keyframe(kf)) = hit_test_motion_path_geom(p, &geom, false)
+    {
+        app.ui.timeline.layer_motion_ui.selected_path_key_frame = Some(kf);
+        ctx.request_repaint();
+        return true;
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -1392,5 +2159,136 @@ mod tests {
             .expect("motion")
             .eval_transform_at(3, 0.0);
         assert!((pose_f3.pos_x - 50.0).abs() < 1e-4);
+    }
+
+    fn assert_motion_path_hit_and_alt_break() {
+        let handle_pt = pos2(100.0, 100.0);
+        let key_pt = pos2(102.0, 100.0);
+        let handles = [(10_u32, true, handle_pt)];
+        let diamonds = [(10_u32, key_pt), (20_u32, pos2(250.0, 100.0))];
+        let polyline = [pos2(102.0, 100.0), pos2(250.0, 100.0)];
+
+        assert_eq!(
+            hit_test_motion_path(pos2(101.0, 100.0), &handles, &diamonds, &polyline, true),
+            Some(MotionPathHit::SpatialHandle { frame: 10, is_out: true }),
+            "SpatialHandle must beat overlapping Keyframe diamond and PathSegment"
+        );
+        assert_eq!(
+            hit_test_motion_path(pos2(246.0, 100.0), &handles, &diamonds, &polyline, true),
+            Some(MotionPathHit::Keyframe(20)),
+            "Keyframe diamond must beat PathSegment"
+        );
+        assert_eq!(
+            hit_test_motion_path(pos2(180.0, 104.0), &handles, &diamonds, &polyline, false),
+            None,
+            "PathSegment must require Shift held"
+        );
+        assert_eq!(
+            hit_test_motion_path(pos2(180.0, 104.0), &handles, &diamonds, &polyline, true),
+            Some(MotionPathHit::PathSegment),
+            "Shift+hover within 8px of polyline must hit PathSegment"
+        );
+
+        let mut handle_drag = MotionPathDrag {
+            doc_id: 1,
+            layer_id: 1,
+            frame: 0,
+            kind: MotionPathDragKind::SpatialHandle {
+                key_frame: 10,
+                is_out: true,
+                anchor_parent: [100.0, 100.0],
+                start_handle: SpatialPathHandle::default(),
+                current_handle: SpatialPathHandle::default(),
+            },
+            base_motion: LayerMotion::default(),
+            pre_drag_preview: None,
+            parent_inv: Affine::IDENTITY,
+            start_pointer_parent: [100.0, 100.0],
+            moved: false,
+        };
+        assert!(compute_motion_path_drag(&mut handle_drag, [130.0, 80.0], Modifiers::NONE));
+        let MotionPathDragKind::SpatialHandle { current_handle, .. } = handle_drag.kind else {
+            panic!("expected SpatialHandle");
+        };
+        assert!(!current_handle.broken);
+        assert_eq!(current_handle.out_tan, [30.0, -20.0]);
+        assert_eq!(current_handle.in_tan, [-30.0, 20.0], "symmetric drag must mirror opposite handle");
+
+        assert!(compute_motion_path_drag(&mut handle_drag, [145.0, 110.0], Modifiers::ALT));
+        let MotionPathDragKind::SpatialHandle { current_handle: broken_h, .. } = handle_drag.kind else {
+            panic!("expected SpatialHandle");
+        };
+        assert!(broken_h.broken, "Alt+Drag must break tangent symmetry");
+        assert_eq!(broken_h.out_tan, [45.0, 10.0]);
+        assert_eq!(broken_h.in_tan, [-30.0, 20.0], "broken handle must leave opposite tangent untouched");
+    }
+
+    fn assert_motion_path_esc_cancel_zero_undo() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 128, "height": 128 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 20, "fps": 24.0 })).expect("timeline");
+        let (doc_id, layer_id, undo_before) = {
+            let st = app.session.active().expect("doc");
+            (st.doc.id.0, st.active_layer.expect("layer"), st.history.entries().len())
+        };
+        let mut pre_motion = LayerMotion::default();
+        pre_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 12.0, interp: CameraInterp::Linear, breakdown: false });
+        let pre_preview = LayerMotionLivePreview {
+            doc_id,
+            layer_id: layer_id.0,
+            frame: 0,
+            motion: pre_motion,
+            dragging: false,
+        };
+        let mut drag_motion = LayerMotion::default();
+        drag_motion.set_key(AnimChannelId::PosX, ScalarKey { frame: 0, value: 99.0, interp: CameraInterp::Linear, breakdown: false });
+
+        app.ui.timeline.layer_motion_ui.show_motion_path = true;
+        app.ui.timeline.layer_motion_live_preview = Some(LayerMotionLivePreview {
+            doc_id,
+            layer_id: layer_id.0,
+            frame: 0,
+            motion: drag_motion,
+            dragging: true,
+        });
+        app.ui.timeline.motion_path_drag = Some(MotionPathDrag {
+            doc_id,
+            layer_id: layer_id.0,
+            frame: 0,
+            kind: MotionPathDragKind::WholePath { dx: 87.0, dy: 0.0 },
+            base_motion: LayerMotion::default(),
+            pre_drag_preview: Some(pre_preview.clone()),
+            parent_inv: Affine::IDENTITY,
+            start_pointer_parent: [0.0, 0.0],
+            moved: true,
+        });
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut handled = false;
+        let _ = ctx.run_ui(egui::RawInput { events: vec![esc], ..Default::default() }, |_| {
+            handled = crate::panels::timeline_ui::handle_timeline_escape(&mut app, &ctx);
+        });
+        assert!(handled, "Esc must cancel active motion_path_drag");
+        assert!(app.ui.timeline.motion_path_drag.is_none());
+        assert_eq!(app.ui.timeline.layer_motion_live_preview, Some(pre_preview));
+        assert_eq!(
+            app.session.active().expect("doc").history.entries().len(),
+            undo_before,
+            "Esc cancel must create 0 Undo steps"
+        );
+    }
+
+    #[test]
+    fn motion_path_hit_test_and_esc_cancel_restores_pre_drag_state() {
+        assert_motion_path_hit_and_alt_break();
+        assert_motion_path_esc_cancel_zero_undo();
     }
 }

@@ -251,7 +251,12 @@ fn layer_is_time_varying(layer: &Layer, depth: usize) -> bool {
     if depth > photocraft_doc::MAX_GROUP_DEPTH {
         return true;
     }
-    if layer.video.is_some() || layer.has_active_anim_fx() || layer.has_active_anim_motion() || layer.has_active_anim_puppet() {
+    if layer.video.is_some()
+        || layer.has_active_anim_fx()
+        || layer.has_active_anim_motion()
+        || layer.has_active_anim_puppet()
+        || layer.track_matte.is_some_and(|tm| tm.is_active())
+    {
         return true;
     }
     layer
@@ -562,7 +567,7 @@ fn group_has_varied_depth(group_z_bits: u32, group_ms: bool, children: &[Layer],
         return false;
     }
     for child in children {
-        if !child.visible || child.ignore_camera {
+        if !child.visible || child.matte_hidden || child.ignore_camera {
             continue;
         }
         if canonical_z(layer_effective_z(child, frame)).to_bits() != group_z_bits || child.maintain_size != group_ms {
@@ -628,6 +633,9 @@ fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
             artboard: g.artboard.clone(),
             frame_stroke: g.frame_stroke.clone(),
         }),
+        LayerContent::Adjustment(adj) => {
+            LayerContent::Adjustment(crate::composite::effective_adjustment(layer, adj, frame).into_owned())
+        }
         other => other.clone(),
     };
     let mut visible = layer.visible;
@@ -872,7 +880,7 @@ fn collect_depth_planes(
             i = end;
             continue;
         };
-        if !base.visible || base.ignore_camera {
+        if !base.visible || base.matte_hidden || base.ignore_camera {
             i = end;
             continue;
         }
@@ -1862,7 +1870,8 @@ fn apply_adjustment_plane(ctx: &RenderPlaneCtx<'_>, plane: &DepthPlane, out: &mu
     }
     let mut adjusted = out.clone();
     let transfer = crate::adjust::Transfer::for_document(ctx.doc.mode, ctx.doc.depth);
-    crate::adjust::apply_in(adj, &mut adjusted, transfer, Some(ctx.doc.depth), ctx.doc.mode);
+    let eff = crate::composite::effective_adjustment(layer, adj, ctx.frame);
+    crate::adjust::apply_in(&eff, &mut adjusted, transfer, Some(ctx.doc.depth), ctx.doc.mode);
     blend_adjustment_over(out, &adjusted, k, mode, fill);
 }
 
@@ -3215,5 +3224,71 @@ mod tests {
         let plan = build_gpu_multiplane_plan(&doc, &cam, 4, 24.0, size);
         let plane = plan.planes.iter().find(|p| p.sub_doc.layer(lid).is_some()).expect("motion layer plane");
         assert!(plane.is_static, "static raster layer with LayerMotion must remain cached (is_static == true)");
+    }
+
+    #[test]
+    fn multiplane_evaluates_keyframed_adjustment_per_frame_and_skips_matte_hidden() {
+        use photocraft_doc::{Adjustment, AnimChannelId, CameraInterp, LayerMotion, ScalarKey};
+
+        let _guard = multiplane_test_guard();
+        purge_multiplane_cache();
+
+        let size = Size::new(32, 32);
+        let mut doc = Document::new("mp-keyed-adj", size, ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline { fps: 24.0, duration: 16, current: 0, work_start: 0, work_end: 16, ..Default::default() });
+
+        let mut bg = Surface::new(PixelFormat::RGBA8);
+        bg.fill_rect(Rect::new(0, 0, 32, 32), &[0.25, 0.25, 0.25, 1.0]);
+        let mut bg_layer = Layer::new("BG", LayerContent::Raster(bg));
+        bg_layer.z_depth = 100.0;
+
+        let mut hidden_surf = Surface::new(PixelFormat::RGBA8);
+        hidden_surf.fill_rect(Rect::new(0, 0, 32, 32), &[1.0, 0.0, 0.0, 1.0]);
+        let mut hidden_matte = Layer::new("HiddenMatte", LayerContent::Raster(hidden_surf));
+        hidden_matte.z_depth = 0.0;
+        hidden_matte.matte_hidden = true;
+
+        let mut adj_layer = Layer::new("KeyedExposure", LayerContent::Adjustment(Adjustment::Exposure { exposure: 0.0, offset: 0.0, gamma: 1.0 }));
+        adj_layer.z_depth = 50.0;
+        let mut motion = LayerMotion::default();
+        motion.set_key(AnimChannelId::AdjExposure, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        motion.set_key(AnimChannelId::AdjExposure, ScalarKey { frame: 10, value: 2.0, interp: CameraInterp::Linear, breakdown: false });
+        adj_layer.anim_motion = Some(Box::new(motion));
+
+        doc.layers = vec![bg_layer, adj_layer, hidden_matte];
+
+        let cam = CameraTrack {
+            enabled: true,
+            multiplane: CameraMultiplane { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let out0 = render_multiplane_frame_with_quality(&doc, &cam, 0, 24.0, size.width, size.height, CameraResampleQuality::Bilinear);
+        let out10 = render_multiplane_frame_with_quality(&doc, &cam, 10, 24.0, size.width, size.height, CameraResampleQuality::Bilinear);
+        let px0 = out0.px[16 * 32 + 16];
+        let px10 = out10.px[16 * 32 + 16];
+
+        // Hidden red matte source must be skipped (pixel stays neutral gray, not red).
+        assert!((px0[0] - px0[1]).abs() < 0.02 && (px0[1] - px0[2]).abs() < 0.02, "matte_hidden layer leaked into multiplane: {px0:?}");
+        // Frame 10 (+2.0 EV) must be significantly brighter than frame 0 (0.0 EV).
+        assert!(px10[0] > px0[0] + 0.25, "expected brighter frame 10 than frame 0: f0={px0:?}, f10={px10:?}");
+    }
+
+    #[test]
+    fn multiplane_marks_active_track_matte_target_time_varying() {
+        use photocraft_doc::{LayerId, TrackMatte, TrackMatteMode};
+
+        let mut layer = Layer::raster("StaticTarget", PixelFormat::RGBA8);
+        assert!(!layer_is_time_varying(&layer, 0), "plain static layer must not be time-varying");
+
+        // Disabled TrackMatte or TrackMatteMode::None keeps layer static.
+        layer.track_matte = Some(TrackMatte { mode: TrackMatteMode::Alpha, source: LayerId(99), enabled: false });
+        assert!(!layer_is_time_varying(&layer, 0), "disabled track matte must not mark layer time-varying");
+        layer.track_matte = Some(TrackMatte { mode: TrackMatteMode::None, source: LayerId(99), enabled: true });
+        assert!(!layer_is_time_varying(&layer, 0), "TrackMatteMode::None must not mark layer time-varying");
+
+        // Active TrackMatte marks layer time-varying so static depth plane cache never goes stale.
+        layer.track_matte = Some(TrackMatte::new(TrackMatteMode::Alpha, LayerId(99)));
+        assert!(layer_is_time_varying(&layer, 0), "active track matte target must be marked time-varying");
     }
 }

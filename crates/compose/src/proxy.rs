@@ -179,6 +179,7 @@ pub fn scale_anim_fx_for_proxy(fx: &mut LayerAnimFx, k: u32) {
 
 #[inline]
 fn is_pixel_motion_channel(ch: AnimChannelId) -> bool {
+    // Adjustment scalar channels (Adj*) are scale-invariant and stay untouched on downsampled proxies.
     matches!(
         ch,
         AnimChannelId::PosX
@@ -214,6 +215,13 @@ pub fn scale_layer_motion_for_proxy(m: &mut LayerMotion, k: u32) {
                 key.value *= inv;
             }
         }
+    }
+    for handle in m.spatial_handles.values_mut() {
+        handle.in_tan[0] *= inv;
+        handle.in_tan[1] *= inv;
+        handle.out_tan[0] *= inv;
+        handle.out_tan[1] *= inv;
+        handle.sanitize();
     }
 }
 

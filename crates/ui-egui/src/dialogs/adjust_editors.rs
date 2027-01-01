@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::adjust::{HueRange, ToneSpace};
+use photocraft_doc::motion::{AnimChannelId, LayerMotion};
 use photocraft_doc::{Adjustment, LayerId};
 use photocraft_engine::adjust_params::{self, HUE_RANGES, PHOTO_FILTERS};
 use photocraft_engine::presets::Group;
@@ -37,7 +38,7 @@ pub(crate) use basic::row_value;
 #[cfg(test)]
 use basic::track_stops;
 pub use basic::{apply_auto, reset_adjustment_editor, reset_color_balance};
-use basic::{black_white, brightness_contrast, channel_mixer, color_balance, photo_filter, sliders, threshold};
+use basic::{black_white, brightness_contrast, channel_mixer, color_balance, photo_filter, sliders_keyed, threshold};
 use curves::curves;
 #[cfg(test)]
 use curves::{CURVE_HANDLE_SIZE, curve_graph};
@@ -87,6 +88,21 @@ pub fn needs_histogram(kind: &str) -> bool {
     matches!(kind, "levels" | "curves" | "threshold")
 }
 
+/// Collected keyframe button action emitted by a numeric adjustment slider's `< ◆ >` controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdjustKeyAction {
+    SeekFrame(u32),
+    SetKey { channel: AnimChannelId, frame: u32, value_bits: u32 },
+    DeleteKey { channel: AnimChannelId, frame: u32 },
+}
+
+/// Timeline keyframe context passed ONLY from the Properties panel when `doc.timeline.is_some()`.
+/// Remains `None` on static documents and in modal Image › Adjustments dialogs.
+pub(super) struct AdjustKeyCx<'a> {
+    pub frame: u32,
+    pub motion: Option<&'a LayerMotion>,
+}
+
 /// What an editor did this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
@@ -98,6 +114,8 @@ pub struct Edit {
     pub import_gradients: bool,
     /// Black & White's Auto: the host fills in the weights for its image ([`apply_auto`]).
     pub auto: bool,
+    /// Deferred keyframe navigation or toggle action from `< ◆ >` controls.
+    pub(super) key_action: Option<AdjustKeyAction>,
 }
 
 impl Edit {
@@ -106,6 +124,9 @@ impl Edit {
         self.commit |= o.commit;
         self.import_gradients |= o.import_gradients;
         self.auto |= o.auto;
+        if self.key_action.is_none() {
+            self.key_action = o.key_action;
+        }
     }
     fn discrete(changed: bool) -> Self {
         Edit { changed, commit: changed, ..Default::default() }
@@ -150,34 +171,154 @@ pub fn space_of(v: &Value) -> ToneSpace {
 
 /// The editor for `kind` over its parameter set `v`.
 pub fn editor(ui: &mut egui::Ui, kind: &str, v: &mut Value, cx: &EditorCx) -> Edit {
+    editor_with_keys(ui, kind, v, cx, None)
+}
+
+/// The editor for `kind` over `v`, optionally displaying compact `< ◆ >` keyframe controls for
+/// the 8 numeric adjustments when `anim_keys` is `Some` (timeline adjustment layers only).
+pub(super) fn editor_with_keys(ui: &mut egui::Ui, kind: &str, v: &mut Value, cx: &EditorCx, anim_keys: Option<&AdjustKeyCx<'_>>) -> Edit {
     if !v.is_object() {
         *v = json!({});
     }
     match kind {
-        "brightnessContrast" => brightness_contrast(ui, v),
+        "brightnessContrast" => brightness_contrast(ui, v, anim_keys),
         "levels" => levels(ui, v, cx),
         "curves" => curves(ui, v, cx),
-        "exposure" => sliders(
+        "exposure" => sliders_keyed(
             ui,
             v,
             &[
-                ("exposure", tl!("Exposure"), -20.0, 20.0, 0.0, "", Some(2)),
-                ("offset", tl!("Offset"), -0.5, 0.5, 0.0, "", Some(4)),
-                ("gamma", tl!("Gamma Correction"), 0.01, 9.99, 1.0, "", None),
+                (("exposure", tl!("Exposure"), -20.0, 20.0, 0.0, "", Some(2)), AnimChannelId::AdjExposure),
+                (("offset", tl!("Offset"), -0.5, 0.5, 0.0, "", Some(4)), AnimChannelId::AdjExposureOffset),
+                (("gamma", tl!("Gamma Correction"), 0.01, 9.99, 1.0, "", None), AnimChannelId::AdjExposureGamma),
             ],
+            anim_keys,
         ),
-        "vibrance" => sliders(ui, v, &[("vibrance", "Vibrance", -100.0, 100.0, 0.0, "%", None), ("saturation", "Saturation", -100.0, 100.0, 0.0, "%", None)]),
-        "hueSaturation" => hue_saturation(ui, v, cx),
-        "colorBalance" => color_balance(ui, v, cx),
+        "vibrance" => sliders_keyed(
+            ui,
+            v,
+            &[
+                (("vibrance", "Vibrance", -100.0, 100.0, 0.0, "%", None), AnimChannelId::AdjVibrance),
+                (("saturation", "Saturation", -100.0, 100.0, 0.0, "%", None), AnimChannelId::AdjVibranceSat),
+            ],
+            anim_keys,
+        ),
+        "hueSaturation" => hue_saturation(ui, v, cx, anim_keys),
+        "colorBalance" => color_balance(ui, v, cx, anim_keys),
         "blackWhite" => black_white(ui, v, cx),
-        "photoFilter" => photo_filter(ui, v, cx),
+        "photoFilter" => photo_filter(ui, v, cx, anim_keys),
         "channelMixer" => channel_mixer(ui, v, cx),
-        "posterize" => sliders(ui, v, &[("levels", "Levels", 2.0, 255.0, 4.0, "", None)]),
-        "threshold" => threshold(ui, v, cx),
+        "posterize" => sliders_keyed(ui, v, &[(("levels", "Levels", 2.0, 255.0, 4.0, "", None), AnimChannelId::AdjPosterizeLevels)], anim_keys),
+        "threshold" => threshold(ui, v, cx, anim_keys),
         "gradientMap" => gradient_map(ui, v, cx),
         "selectiveColor" => selective_color(ui, v, cx),
         _ => Edit::default(),
     }
+}
+
+fn small_key_icon_btn(ui: &mut egui::Ui, id: egui::Id, icon: &str, color: Color32, enabled: bool, tip: &str, access_label: String) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let t = Tokens::get(ui.ctx());
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 3.0, t.hover);
+    }
+    crate::icons::paint(ui, rect, icon, 11.0, color);
+    let clicked = enabled && resp.clicked();
+    let resp = resp.on_hover_text(tip);
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, access_label.clone()));
+    clicked
+}
+
+/// Compact `< ◆ >` keyframe strip (50px wide) rendered beside a numeric adjustment slider.
+pub(super) fn key_controls(ui: &mut egui::Ui, ch: AnimChannelId, cur_val: f32, keys: &AdjustKeyCx<'_>) -> Option<AdjustKeyAction> {
+    let t = Tokens::get(ui.ctx());
+    let track = keys.motion.and_then(|m| m.track(ch));
+    let prev_f = track.and_then(|tr| tr.prev_key_frame(keys.frame));
+    let next_f = track.and_then(|tr| tr.next_key_frame(keys.frame));
+    let has_key = track.is_some_and(|tr| tr.key_at(keys.frame).is_some());
+    let has_any = track.is_some_and(|tr| !tr.is_empty());
+    let mut action = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        let nav_col = |on: bool| if on { t.text_dim } else { t.text_faint.gamma_multiply(0.45) };
+        if small_key_icon_btn(
+            ui,
+            egui::Id::unique(("adj-key-prev", ch.id())),
+            "chevron-left",
+            nav_col(prev_f.is_some()),
+            prev_f.is_some(),
+            tl!("Previous keyframe"),
+            format!("Previous {} keyframe", ch.label()),
+        ) && let Some(f) = prev_f
+        {
+            action = Some(AdjustKeyAction::SeekFrame(f));
+        }
+        let diamond_col = if has_key {
+            t.accent
+        } else if has_any {
+            t.accent_text
+        } else {
+            t.text_faint
+        };
+        let tip = if has_key { tl!("Remove keyframe at current frame") } else { tl!("Add keyframe at current frame") };
+        if small_key_icon_btn(
+            ui,
+            egui::Id::unique(("adj-key-toggle", ch.id())),
+            "diamond",
+            diamond_col,
+            true,
+            tip,
+            format!("Toggle {} keyframe", ch.label()),
+        ) {
+            action = Some(if has_key {
+                AdjustKeyAction::DeleteKey { channel: ch, frame: keys.frame }
+            } else {
+                AdjustKeyAction::SetKey { channel: ch, frame: keys.frame, value_bits: cur_val.to_bits() }
+            });
+        }
+        if small_key_icon_btn(
+            ui,
+            egui::Id::unique(("adj-key-next", ch.id())),
+            "chevron-right",
+            nav_col(next_f.is_some()),
+            next_f.is_some(),
+            tl!("Next keyframe"),
+            format!("Next {} keyframe", ch.label()),
+        ) && let Some(f) = next_f
+        {
+            action = Some(AdjustKeyAction::SeekFrame(f));
+        }
+    });
+    action
+}
+
+/// Renders `add_slider` plain when `anim_keys` is `None`, or paired with a compact 220px-safe
+/// `< ◆ >` keyframe strip when `anim_keys` is `Some`.
+pub(super) fn with_key_row(
+    ui: &mut egui::Ui,
+    ch: AnimChannelId,
+    anim_keys: Option<&AdjustKeyCx<'_>>,
+    add_slider: impl FnOnce(&mut egui::Ui) -> (egui::Response, f32),
+) -> Edit {
+    let Some(keys) = anim_keys else {
+        let (r, _) = add_slider(ui);
+        return Edit::of(&r);
+    };
+    ui.horizontal(|ui| {
+        const KEY_STRIP_W: f32 = 50.0;
+        let slider_w = (ui.available_width() - KEY_STRIP_W - 4.0).max(110.0);
+        let (r, cur_val) = ui
+            .allocate_ui_with_layout(vec2(slider_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(slider_w);
+                add_slider(ui)
+            })
+            .inner;
+        let mut e = Edit::of(&r);
+        e.key_action = key_controls(ui, ch, cur_val, keys);
+        e
+    })
+    .inner
 }
 
 // ---------------------------------------------------------------------------------------------

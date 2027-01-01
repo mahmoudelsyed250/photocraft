@@ -266,12 +266,30 @@ fn paint_layer_motion_indicator(
     icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "diamond", 12.0, color);
     let resp = ui.interact(r, ui.scope_id().with(("row-layer-motion", l.id.0)), Sense::click());
     let clicked = resp.clicked();
+    let is_adj = matches!(l.content, LayerContent::Adjustment(_));
     if clicked {
         actions.push(("layer.select".into(), json!({"layer": l.id.0, "mode": "replace"})));
-        actions.push(("ui.openLayerMotion".into(), Value::Null));
+        if is_adj {
+            actions.push(("ui.properties".into(), json!(true)));
+            let first_ch = l.anim_motion.as_deref().and_then(|m| {
+                m.tracks
+                    .iter()
+                    .find(|(ch, tr)| ch.is_adjustment() && !tr.is_empty())
+                    .or_else(|| m.tracks.iter().find(|(_, tr)| !tr.is_empty()))
+                    .map(|(&ch, _)| ch.id())
+            });
+            actions.push(("ui.openAdjGraph".into(), json!({"layer": l.id.0, "channel": first_ch})));
+        } else {
+            actions.push(("ui.openLayerMotion".into(), Value::Null));
+        }
     }
+    let tip = if is_adj {
+        tl!("Animated Adjustment - click to open Properties and Graph Studio")
+    } else {
+        tl!("Layer Motion - click to open Layer Motion panel")
+    };
     let name = l.name.clone();
-    let resp = resp.on_hover_text(tl!("Layer Motion - click to open Layer Motion panel"));
+    let resp = resp.on_hover_text(tip);
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Layer Motion {name}")));
     clicked
 }

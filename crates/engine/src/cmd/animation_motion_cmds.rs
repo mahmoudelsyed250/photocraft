@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use photocraft_doc::camera::{CameraInterp, MAX_BEZIER_Y};
-use photocraft_doc::motion::{AnimChannelId, LayerMotion, LayerTransformPose, MAX_MOTION_CHANNELS, MAX_MOTION_OFFSET_PX, MAX_SCALAR_KEYS, ScalarKey};
+use photocraft_doc::motion::{
+    AnimChannelId, LayerMotion, LayerTransformPose, MAX_MOTION_CHANNELS, MAX_MOTION_OFFSET_PX, MAX_SCALAR_KEYS, ScalarKey,
+};
 use photocraft_doc::{Document, LayerId};
 use serde_json::{Map, Value, json};
 
@@ -216,6 +218,27 @@ fn prune_if_empty(slot: &mut Option<Box<LayerMotion>>) {
     }
 }
 
+fn prune_orphan_spatial_handles(motion: &mut LayerMotion) {
+    let tracks = &motion.tracks;
+    motion.spatial_handles.retain(|&frame, h| {
+        let has_pos = tracks.get(&AnimChannelId::PosX).is_some_and(|t| t.key_at(frame).is_some())
+            || tracks.get(&AnimChannelId::PosY).is_some_and(|t| t.key_at(frame).is_some());
+        !h.is_zero() && has_pos
+    });
+}
+
+fn parse_opt_tan_param(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<[f32; 2]>> {
+    let Some(v) = obj.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some([vx, vy]) = v.as_array().map(Vec::as_slice) else {
+        return Err(bad(cmd, format!("`{key}` must be [x, y], got {v}")));
+    };
+    let x = parse_f32_in_range(cmd, &format!("{key}[0]"), vx, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX)?;
+    let y = parse_f32_in_range(cmd, &format!("{key}[1]"), vy, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX)?;
+    Ok(Some([x, y]))
+}
+
 fn resolve_target_channels(motion: &LayerMotion, explicit: Option<&[AnimChannelId]>) -> Vec<AnimChannelId> {
     match explicit {
         Some(list) => list.to_vec(),
@@ -356,6 +379,7 @@ fn apply_delete_keys(motion: &mut LayerMotion, frames: &[u32], channels: Option<
             }
         }
     }
+    prune_orphan_spatial_handles(motion);
     deleted
 }
 
@@ -443,11 +467,45 @@ fn parse_move_spec(cmd: &str, obj: &Map<String, Value>) -> Result<(Vec<u32>, i64
     Ok((frames, delta))
 }
 
+fn remap_spatial_handles_for_move(
+    motion: &mut LayerMotion,
+    frames: &[u32],
+    delta: i64,
+    targets: &[AnimChannelId],
+) {
+    let moves_x = targets.contains(&AnimChannelId::PosX);
+    let moves_y = targets.contains(&AnimChannelId::PosY);
+    if (!moves_x && !moves_y) || motion.spatial_handles.is_empty() {
+        return;
+    }
+    let mut moved_frames = Vec::new();
+    let mut remove_old = Vec::new();
+    for &f in frames {
+        let had_x = motion.track(AnimChannelId::PosX).is_some_and(|t| t.key_at(f).is_some());
+        let had_y = motion.track(AnimChannelId::PosY).is_some_and(|t| t.key_at(f).is_some());
+        let moved_any = (moves_x && had_x) || (moves_y && had_y);
+        if moved_any && let Some(&handle) = motion.spatial_handles.get(&f) {
+            moved_frames.push(((i64::from(f) + delta) as u32, handle));
+            let stays = (had_x && !moves_x) || (had_y && !moves_y);
+            if !stays {
+                remove_old.push(f);
+            }
+        }
+    }
+    for f in remove_old {
+        motion.spatial_handles.remove(&f);
+    }
+    for (new_f, handle) in moved_frames {
+        motion.spatial_handles.insert(new_f, handle);
+    }
+}
+
 fn apply_move_keys(motion: &mut LayerMotion, frames: &[u32], delta: i64, channels: Option<&[AnimChannelId]>) -> usize {
     if delta == 0 {
         return 0;
     }
     let targets = resolve_target_channels(motion, channels);
+    remap_spatial_handles_for_move(motion, frames, delta, &targets);
     let mut moved = 0usize;
     for ch in targets {
         let Some(track) = motion.tracks.get_mut(&ch) else {
@@ -466,6 +524,7 @@ fn apply_move_keys(motion: &mut LayerMotion, frames: &[u32], delta: i64, channel
         }
     }
     motion.tracks.retain(|_, t| !t.is_empty());
+    prune_orphan_spatial_handles(motion);
     moved
 }
 
@@ -699,6 +758,26 @@ fn apply_edit_keys(motion: &mut LayerMotion, ch: AnimChannelId, edits: &[MotionK
     track.keys.extend(edited);
     track.normalize(def, min, max);
     motion.tracks.retain(|_, t| !t.is_empty());
+    if matches!(ch, AnimChannelId::PosX | AnimChannelId::PosY) && !motion.spatial_handles.is_empty() {
+        let other = if ch == AnimChannelId::PosX { AnimChannelId::PosY } else { AnimChannelId::PosX };
+        let mut remapped = Vec::new();
+        let mut remove_old = Vec::new();
+        for (&old_f, &new_f) in &moved_frames {
+            if let Some(&handle) = motion.spatial_handles.get(&old_f) {
+                remapped.push((new_f, handle));
+                if !motion.track(other).is_some_and(|t| t.key_at(old_f).is_some()) {
+                    remove_old.push(old_f);
+                }
+            }
+        }
+        for f in remove_old {
+            motion.spatial_handles.remove(&f);
+        }
+        for (new_f, handle) in remapped {
+            motion.spatial_handles.insert(new_f, handle);
+        }
+        prune_orphan_spatial_handles(motion);
+    }
     updated
 }
 
@@ -1052,12 +1131,16 @@ fn apply_clear_target(motion: &mut LayerMotion, target: &ClearTarget, keep_pivot
     match target {
         ClearTarget::All => {
             motion.tracks.clear();
+            motion.spatial_handles.clear();
+            motion.auto_orient = false;
+            motion.auto_orient_offset_deg = 0.0;
             if !keep_pivot {
                 motion.pivot = None;
             }
         }
         ClearTarget::Transform => {
             motion.tracks.retain(|ch, _| !ch.is_transform());
+            motion.spatial_handles.clear();
             if !keep_pivot {
                 motion.pivot = None;
             }
@@ -1069,6 +1152,7 @@ fn apply_clear_target(motion: &mut LayerMotion, target: &ClearTarget, keep_pivot
             for &ch in list {
                 let _ = motion.clear_channel(ch);
             }
+            prune_orphan_spatial_handles(motion);
         }
     }
 }
@@ -1109,6 +1193,262 @@ fn motion_clear_track(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+// ---------- command 7b: animation.motion.setAutoOrient ----------
+
+fn motion_set_auto_orient(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setAutoOrient";
+    let obj = object_param(cmd, p)?;
+    let enabled = opt_bool(cmd, obj, "enabled")?;
+    let offset_deg = match obj.get("offsetDeg").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_f32_in_range(cmd, "offsetDeg", v, -360.0, 360.0)?),
+        None => None,
+    };
+    if enabled.is_none() && offset_deg.is_none() {
+        return Err(bad(cmd, "expected at least one of `enabled` or `offsetDeg`"));
+    }
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let before = doc.layer(id).and_then(|l| l.anim_motion.as_deref());
+        let mut preview = before.cloned().unwrap_or_default();
+        if let Some(en) = enabled {
+            preview.auto_orient = en;
+        }
+        if let Some(deg) = offset_deg {
+            preview.auto_orient_offset_deg = deg;
+        }
+        preview.sanitize();
+        let after = (!preview.is_empty()).then_some(preview);
+        if before == after.as_ref() {
+            let (cur_en, cur_deg) = before.map_or((false, 0.0), |m| (m.auto_orient, m.auto_orient_offset_deg));
+            return Ok(json!({
+                "layer": id.0,
+                "enabled": cur_en,
+                "offsetDeg": cur_deg,
+                "changed": false,
+                "hasMotion": before.is_some(),
+            }));
+        }
+    }
+
+    s.edit("Set Motion Auto-Orient", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let motion = layer.anim_motion.get_or_insert_with(|| Box::new(LayerMotion::default()));
+        if let Some(en) = enabled {
+            motion.auto_orient = en;
+        }
+        if let Some(deg) = offset_deg {
+            motion.auto_orient_offset_deg = deg;
+        }
+        motion.sanitize();
+        let cur_en = motion.auto_orient;
+        let cur_deg = motion.auto_orient_offset_deg;
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "enabled": cur_en,
+            "offsetDeg": cur_deg,
+            "changed": true,
+            "hasMotion": layer.anim_motion.is_some(),
+        }))
+    })
+}
+
+// ---------- command 7c: animation.motion.setSpatialHandle ----------
+
+fn apply_spatial_handle_edit(
+    motion: &mut LayerMotion,
+    frame: u32,
+    in_tan: Option<[f32; 2]>,
+    out_tan: Option<[f32; 2]>,
+    broken: Option<bool>,
+    clear: bool,
+) -> bool {
+    if clear {
+        return motion.spatial_handles.remove(&frame).is_some();
+    }
+    if !motion.has_position_key_at(frame) {
+        return false;
+    }
+    let prev = motion.spatial_handles.get(&frame).copied();
+    let mut next = prev.unwrap_or_default();
+    if let Some(v) = in_tan {
+        next.in_tan = v;
+    }
+    if let Some(v) = out_tan {
+        next.out_tan = v;
+    }
+    if let Some(b) = broken {
+        next.broken = b;
+    }
+    next.sanitize();
+    if next.is_zero() {
+        motion.spatial_handles.remove(&frame).is_some()
+    } else if prev == Some(next) {
+        false
+    } else {
+        motion.spatial_handles.insert(frame, next);
+        true
+    }
+}
+
+fn motion_set_spatial_handle(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.setSpatialHandle";
+    let obj = object_param(cmd, p)?;
+    let frame_v = obj.get("frame").ok_or_else(|| bad(cmd, "missing `frame`"))?;
+    let frame = parse_u32_frame(cmd, frame_v, "frame")?;
+    let clear = opt_bool(cmd, obj, "clear")?.unwrap_or(false);
+    let in_tan = parse_opt_tan_param(cmd, obj, "inTan")?;
+    let out_tan = parse_opt_tan_param(cmd, obj, "outTan")?;
+    let broken = opt_bool(cmd, obj, "broken")?;
+    if !clear && in_tan.is_none() && out_tan.is_none() && broken.is_none() {
+        return Err(bad(cmd, "expected `clear`, `inTan`, `outTan`, or `broken`"));
+    }
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "frame": frame, "changed": false }));
+        };
+        let mut preview = before.clone();
+        let changed = apply_spatial_handle_edit(&mut preview, frame, in_tan, out_tan, broken, clear);
+        let after = (!preview.is_empty()).then_some(preview);
+        if !changed && after.as_ref() == Some(before) {
+            return Ok(json!({ "layer": id.0, "frame": frame, "changed": false }));
+        }
+    }
+
+    s.edit("Set Motion Path Handle", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let changed = layer
+            .anim_motion
+            .as_deref_mut()
+            .is_some_and(|m| apply_spatial_handle_edit(m, frame, in_tan, out_tan, broken, clear));
+        let cleared = layer
+            .anim_motion
+            .as_deref()
+            .is_none_or(|m| !m.spatial_handles.contains_key(&frame));
+        prune_if_empty(&mut layer.anim_motion);
+        Ok(json!({
+            "layer": id.0,
+            "frame": frame,
+            "changed": changed,
+            "cleared": cleared,
+        }))
+    })
+}
+
+// ---------- command 7d: animation.motion.shiftPositionPath ----------
+
+fn apply_shift_position_path(motion: &mut LayerMotion, dx: f32, dy: f32) -> usize {
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        return 0;
+    }
+    let has_x = motion.track(AnimChannelId::PosX).is_some_and(|t| !t.is_empty());
+    let has_y = motion.track(AnimChannelId::PosY).is_some_and(|t| !t.is_empty());
+    if !has_x && !has_y {
+        return 0;
+    }
+    let mut shifted = 0usize;
+    if has_x {
+        if let Some(tx) = motion.track_mut(AnimChannelId::PosX)
+            && dx.abs() >= 1e-6
+        {
+            for k in &mut tx.keys {
+                let next = (k.value + dx).clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+                if (next - k.value).abs() > 1e-6 {
+                    k.value = next;
+                    shifted += 1;
+                }
+            }
+        }
+        if !has_y && dy.abs() >= 1e-6 {
+            let src_keys: Vec<ScalarKey> = motion
+                .track(AnimChannelId::PosX)
+                .map(|t| t.keys.clone())
+                .unwrap_or_default();
+            let clamped_y = dy.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+            for k in src_keys {
+                motion.set_key(
+                    AnimChannelId::PosY,
+                    ScalarKey { frame: k.frame, value: clamped_y, interp: k.interp, breakdown: k.breakdown },
+                );
+                shifted += 1;
+            }
+        }
+    }
+    if has_y {
+        if let Some(ty) = motion.track_mut(AnimChannelId::PosY)
+            && dy.abs() >= 1e-6
+        {
+            for k in &mut ty.keys {
+                let next = (k.value + dy).clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+                if (next - k.value).abs() > 1e-6 {
+                    k.value = next;
+                    shifted += 1;
+                }
+            }
+        }
+        if !has_x && dx.abs() >= 1e-6 {
+            let src_keys: Vec<ScalarKey> = motion
+                .track(AnimChannelId::PosY)
+                .map(|t| t.keys.clone())
+                .unwrap_or_default();
+            let clamped_x = dx.clamp(-MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX);
+            for k in src_keys {
+                motion.set_key(
+                    AnimChannelId::PosX,
+                    ScalarKey { frame: k.frame, value: clamped_x, interp: k.interp, breakdown: k.breakdown },
+                );
+                shifted += 1;
+            }
+        }
+    }
+    shifted
+}
+
+fn motion_shift_position_path(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.motion.shiftPositionPath";
+    let obj = object_param(cmd, p)?;
+    let dx_v = obj.get("dx").ok_or_else(|| bad(cmd, "missing `dx`"))?;
+    let dy_v = obj.get("dy").ok_or_else(|| bad(cmd, "missing `dy`"))?;
+    let dx = parse_f32_in_range(cmd, "dx", dx_v, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX)?;
+    let dy = parse_f32_in_range(cmd, "dy", dy_v, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX)?;
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_motion_layer_unlocked(doc, id)?;
+        let Some(before) = doc.layer(id).and_then(|l| l.anim_motion.as_deref()) else {
+            return Ok(json!({ "layer": id.0, "shifted": 0 }));
+        };
+        let mut preview = before.clone();
+        let shifted = apply_shift_position_path(&mut preview, dx, dy);
+        if shifted == 0 && &preview == before {
+            return Ok(json!({ "layer": id.0, "shifted": 0 }));
+        }
+    }
+
+    s.edit("Shift Motion Path", move |doc, _| {
+        ensure_motion_layer_unlocked(doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let shifted = layer
+            .anim_motion
+            .as_deref_mut()
+            .map_or(0, |m| apply_shift_position_path(m, dx, dy));
+        Ok(json!({
+            "layer": id.0,
+            "shifted": shifted,
+        }))
+    })
+}
+
 // ---------- command 8: animation.motion.get ----------
 
 fn pose_json(pose: LayerTransformPose) -> Value {
@@ -1141,6 +1481,9 @@ fn motion_get(s: &mut Session, p: &Value) -> Result<Value> {
             "enabled": false,
             "active": false,
             "pivot": Value::Null,
+            "autoOrient": false,
+            "autoOrientOffsetDeg": 0.0,
+            "spatialHandles": {},
             "keyFrames": [],
             "pose": pose_json(LayerTransformPose::default()),
             "tracks": {},
@@ -1149,6 +1492,7 @@ fn motion_get(s: &mut Session, p: &Value) -> Result<Value> {
 
     let pose = motion.eval_transform_at(frame as usize, layer.z_depth);
     let tracks = serde_json::to_value(&motion.tracks).unwrap_or_else(|_| json!({}));
+    let spatial_handles = serde_json::to_value(&motion.spatial_handles).unwrap_or_else(|_| json!({}));
     Ok(json!({
         "layer": id.0,
         "frame": frame,
@@ -1156,6 +1500,9 @@ fn motion_get(s: &mut Session, p: &Value) -> Result<Value> {
         "enabled": motion.enabled,
         "active": motion.is_active(),
         "pivot": pivot_json(motion.pivot),
+        "autoOrient": motion.auto_orient,
+        "autoOrientOffsetDeg": motion.auto_orient_offset_deg,
+        "spatialHandles": spatial_handles,
         "keyFrames": motion.all_key_frames(),
         "pose": pose_json(pose),
         "tracks": tracks,
@@ -1282,6 +1629,36 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r##"{"layer":id?,"channel":str?,"channels":[str]?,"scope":"transform|fx|all"?,"keepPivot":bool=false}"##,
             enabled: has_layer_target,
             run: motion_clear_track,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.setAutoOrient",
+            label: "Set Motion Auto-Orient",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"enabled":bool?,"offsetDeg":f32?}"##,
+            enabled: has_layer_target,
+            run: motion_set_auto_orient,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.setSpatialHandle",
+            label: "Set Motion Path Handle",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"frame":u32,"inTan":[f32,f32]?,"outTan":[f32,f32]?,"broken":bool?,"clear":bool?}"##,
+            enabled: has_layer_target,
+            run: motion_set_spatial_handle,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.motion.shiftPositionPath",
+            label: "Shift Motion Position Path",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"dx":f32,"dy":f32}"##,
+            enabled: has_layer_target,
+            run: motion_shift_position_path,
             journal: true,
         },
         CommandSpec {
@@ -1897,5 +2274,181 @@ mod tests {
         assert!(s.execute("animation.motion.batchDeleteKeys", json!({ "items": [] })).is_err());
         s.execute("layer.setProps", json!({ "layer": id.0, "locks": { "pixels": true } })).unwrap();
         assert!(s.execute("animation.motion.insertKey", json!({ "layer": id.0, "channel": "posX", "frame": 3 })).is_err());
+    }
+
+    #[test]
+    fn keyframed_color_balance_per_frame_undo_and_clear_channels() {
+        let mut s = new_doc_session(64, 64);
+        s.execute("timeline.create", json!({ "frames": 24, "fps": 24.0 })).unwrap();
+        let created = s.execute("layer.newAdjustmentLayer.colorBalance", json!({})).unwrap();
+        let id = LayerId(created["layer"].as_u64().unwrap());
+
+        let hist0 = s.active().unwrap().history.entries().len();
+        s.execute(
+            "animation.motion.setKey",
+            json!({ "layer": id.0, "frame": 0, "channel": "adjCbShadowsR", "value": 25.0 }),
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().history.entries().len(), hist0 + 1);
+
+        s.execute(
+            "animation.motion.setKey",
+            json!({ "layer": id.0, "frame": 10, "channel": "adjCbShadowsR", "value": -40.0 }),
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().history.entries().len(), hist0 + 2);
+
+        // Undoing frame 10 preserves frame 0 key independently.
+        s.execute("edit.undo", json!({})).unwrap();
+        let m = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        let tr = m.track(AnimChannelId::AdjCbShadowsR).expect("frame 0 key preserved");
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr.key_at(0).unwrap().value, 25.0);
+        assert!(tr.key_at(10).is_none());
+
+        // Redo frame 10, also key midtones + posX, then clear only adjustment channels in 1 atomic Undo step.
+        s.execute("edit.redo", json!({})).unwrap();
+        s.execute(
+            "animation.motion.setKey",
+            json!({ "layer": id.0, "frame": 5, "channels": { "adjCbMidtonesG": 30.0, "posX": 15.0 } }),
+        )
+        .unwrap();
+
+        let hist_before_clear = s.active().unwrap().history.entries().len();
+        let cleared = s
+            .execute(
+                "animation.motion.clearTrack",
+                json!({
+                    "layer": id.0,
+                    "channels": ["adjCbShadowsR", "adjCbMidtonesG"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(cleared["cleared"], true);
+        assert_eq!(s.active().unwrap().history.entries().len(), hist_before_clear + 1);
+
+        let after_clear = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(!after_clear.has_adjustment_keys(), "adjustment channels cleared");
+        assert!(after_clear.has_transform_keys(), "transform channel untouched");
+
+        // 1 Undo restores both cleared adjustment channels.
+        s.execute("edit.undo", json!({})).unwrap();
+        let restored = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(restored.track(AnimChannelId::AdjCbShadowsR).is_some_and(|t| t.len() == 2));
+        assert!(restored.track(AnimChannelId::AdjCbMidtonesG).is_some_and(|t| t.len() == 1));
+    }
+
+    fn assert_spatial_path_commands_and_move_remap(s: &mut Session, id: LayerId) {
+        use photocraft_doc::motion::SpatialPathHandle;
+
+        // 1. setAutoOrient commits 1 Undo step + 0-Undo no-op on repeat.
+        let h0 = s.active().unwrap().history.entries().len();
+        let ao = s
+            .execute("animation.motion.setAutoOrient", json!({ "layer": id.0, "enabled": true, "offsetDeg": 30.0 }))
+            .unwrap();
+        assert_eq!(ao["enabled"], true);
+        assert_eq!(ao["offsetDeg"], 30.0);
+        assert_eq!(ao["changed"], true);
+        assert_eq!(s.active().unwrap().history.entries().len(), h0 + 1);
+        let rev_ao = s.active().unwrap().revision;
+        let ao_noop = s
+            .execute("animation.motion.setAutoOrient", json!({ "layer": id.0, "enabled": true, "offsetDeg": 30.0 }))
+            .unwrap();
+        assert_eq!(ao_noop["changed"], false);
+        assert_eq!(s.active().unwrap().revision, rev_ao);
+
+        // 2. setSpatialHandle commits 1 Undo step + 0-Undo no-op on repeat.
+        let h1 = s.active().unwrap().history.entries().len();
+        let sh = s
+            .execute(
+                "animation.motion.setSpatialHandle",
+                json!({ "layer": id.0, "frame": 0, "outTan": [0.0, -60.0], "broken": false }),
+            )
+            .unwrap();
+        assert_eq!(sh["changed"], true);
+        assert_eq!(s.active().unwrap().history.entries().len(), h1 + 1);
+        let rev_sh = s.active().unwrap().revision;
+        let sh_noop = s
+            .execute(
+                "animation.motion.setSpatialHandle",
+                json!({ "layer": id.0, "frame": 0, "outTan": [0.0, -60.0], "broken": false }),
+            )
+            .unwrap();
+        assert_eq!(sh_noop["changed"], false);
+        assert_eq!(s.active().unwrap().revision, rev_sh);
+
+        // 3. shiftPositionPath shifts PosX by +25 and creates matching PosY keys at +40 in 1 Undo step.
+        let h2 = s.active().unwrap().history.entries().len();
+        let shifted = s
+            .execute("animation.motion.shiftPositionPath", json!({ "layer": id.0, "dx": 25.0, "dy": 40.0 }))
+            .unwrap();
+        assert_eq!(shifted["shifted"], 4);
+        assert_eq!(s.active().unwrap().history.entries().len(), h2 + 1);
+        let m_shifted = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert_eq!(m_shifted.track(AnimChannelId::PosX).unwrap().key_at(0).unwrap().value, 25.0);
+        assert_eq!(m_shifted.track(AnimChannelId::PosX).unwrap().key_at(10).unwrap().value, 125.0);
+        assert_eq!(m_shifted.track(AnimChannelId::PosY).unwrap().key_at(0).unwrap().value, 40.0);
+        assert_eq!(m_shifted.track(AnimChannelId::PosY).unwrap().key_at(10).unwrap().value, 40.0);
+
+        // 4. moveKeys remaps spatial_handles frame index from F0 -> F4.
+        let h3 = s.active().unwrap().history.entries().len();
+        s.execute("animation.motion.moveKeys", json!({ "layer": id.0, "frames": [0], "delta": 4 })).unwrap();
+        assert_eq!(s.active().unwrap().history.entries().len(), h3 + 1);
+        let m_moved = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(!m_moved.spatial_handles.contains_key(&0), "old frame 0 handle must move");
+        assert_eq!(
+            m_moved.spatial_handles.get(&4),
+            Some(&SpatialPathHandle { in_tan: [0.0, 0.0], out_tan: [0.0, -60.0], broken: false })
+        );
+    }
+
+    fn assert_spatial_path_undo_and_hostile(s: &mut Session, id: LayerId) {
+        // 5. Undo reverts moveKeys -> shiftPositionPath -> setSpatialHandle -> setAutoOrient cleanly.
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let m_u1 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(m_u1.spatial_handles.contains_key(&0));
+        assert!(!m_u1.spatial_handles.contains_key(&4));
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let m_u2 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert_eq!(m_u2.track(AnimChannelId::PosX).unwrap().key_at(0).unwrap().value, 0.0);
+        assert!(m_u2.track(AnimChannelId::PosY).is_none());
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let m_u3 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(m_u3.spatial_handles.is_empty());
+
+        assert_eq!(s.execute("edit.undo", json!({})).unwrap(), true);
+        let m_u4 = s.active().unwrap().doc.layer(id).unwrap().anim_motion.as_deref().unwrap();
+        assert!(!m_u4.auto_orient);
+        assert_eq!(m_u4.auto_orient_offset_deg, 0.0);
+
+        // 6. Hostile params rejected cleanly.
+        for (cmd, params) in [
+            ("animation.motion.setAutoOrient", json!({})),
+            ("animation.motion.setAutoOrient", json!({ "offsetDeg": 500.0 })),
+            ("animation.motion.setAutoOrient", json!({ "enabled": "true" })),
+            ("animation.motion.setSpatialHandle", json!({ "frame": 0 })),
+            ("animation.motion.setSpatialHandle", json!({ "frame": 0, "inTan": [f32::NAN, 0.0] })),
+            ("animation.motion.setSpatialHandle", json!({ "frame": 0, "outTan": [200_000.0, 0.0] })),
+            ("animation.motion.shiftPositionPath", json!({ "dx": 10.0 })),
+            ("animation.motion.shiftPositionPath", json!({ "dx": 200_000.0, "dy": 0.0 })),
+        ] {
+            assert!(s.execute(cmd, params.clone()).is_err(), "{cmd} must reject {params}");
+        }
+    }
+
+    #[test]
+    fn auto_orient_spatial_handle_and_shift_position_path_atomic_undo() {
+        let mut s = new_doc_session(128, 128);
+        s.execute("timeline.create", json!({ "duration": 40, "fps": 24.0 })).unwrap();
+        let id = active_layer_id(&s);
+
+        // Seed PosX-only keyframes at F0 and F10 so we also test diagonal shiftPositionPath creating PosY keys.
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 0, "channel": "posX", "value": 0.0 })).unwrap();
+        s.execute("animation.motion.setKey", json!({ "layer": id.0, "frame": 10, "channel": "posX", "value": 100.0 })).unwrap();
+
+        assert_spatial_path_commands_and_move_remap(&mut s, id);
+        assert_spatial_path_undo_and_hostile(&mut s, id);
     }
 }

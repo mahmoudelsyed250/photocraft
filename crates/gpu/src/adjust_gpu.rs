@@ -2,7 +2,7 @@
 //! [`crate::camera_gpu::CameraGpuRenderer`].
 //!
 //! Reuses [`crate::plan::adjustment_program`], [`crate::plan::adjustment_on_gpu`], and
-//! [`crate::convert::lut_texture`] with a bounded LRU LUT texture cache (`MAX_LUT_CACHE = 32`)
+//! [`crate::convert::lut_texture`] with a bounded LRU LUT texture cache (`MAX_LUT_CACHE = 256`)
 //! and safe legacy-GPU capability probing (`R32Float` + `max_dim >= 4096`).
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use crate::textures::Tex;
 /// WGSL source for the shared native GPU adjustment pass.
 pub const ADJUST_GPU_SHADER: &str = include_str!("adjust_gpu.wgsl");
 
-const MAX_LUT_CACHE: usize = 32;
+const MAX_LUT_CACHE: usize = 256;
 const ADJUST_UNIFORM_BYTES: u64 = 160;
 
 const AF_HDR: u32 = 1;
@@ -105,8 +105,9 @@ pub(crate) struct AdjustDispatch<'a> {
 }
 
 struct CachedLut {
-    _tex: wgpu::Texture,
+    tex: wgpu::Texture,
     view: wgpu::TextureView,
+    rows: u32,
     last_used: u64,
 }
 
@@ -221,7 +222,10 @@ impl AdjustGpuPass {
         let lut_view_owned = lut_rows
             .as_deref()
             .filter(|rows| !rows.is_empty() && self.supports_r32f_lut)
-            .map(|rows| self.get_or_upload_lut(device, queue, rows));
+            .map(|rows| {
+                let fast_key = fast_lut_cache_key(args.adj, args.mode, args.depth, rows.len());
+                self.get_or_upload_lut(device, queue, fast_key, rows)
+            });
         let lut_view = lut_view_owned.as_ref().unwrap_or(&self.dummy_lut.view);
 
         let mut flags = 0u32;
@@ -331,28 +335,156 @@ impl AdjustGpuPass {
         pass.draw(0..3, 0..1);
     }
 
-    fn get_or_upload_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rows: &[[f32; 4096]]) -> wgpu::TextureView {
+    fn get_or_upload_lut(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fast_key: Option<u64>,
+        rows: &[[f32; 4096]],
+    ) -> wgpu::TextureView {
         self.tick = self.tick.saturating_add(1);
-        let key = hash_lut_rows(rows);
+        let key = fast_key.unwrap_or_else(|| hash_lut_rows(rows));
         if let Some(entry) = self.lut_cache.get_mut(&key) {
             entry.last_used = self.tick;
             return entry.view.clone();
         }
+        let target_rows = rows.len() as u32;
+        let mut reusable: Option<CachedLut> = None;
         while self.lut_cache.len() >= MAX_LUT_CACHE {
             let Some(victim) = self.lut_cache.iter().min_by_key(|(_, e)| e.last_used).map(|(&k, _)| k) else {
                 break;
             };
-            self.lut_cache.remove(&victim);
+            if let Some(entry) = self.lut_cache.remove(&victim)
+                && reusable.is_none()
+                && entry.rows == target_rows
+            {
+                reusable = Some(entry);
+            }
         }
-        let (tex, view) = crate::convert::lut_texture(device, queue, rows);
-        let out_view = view.clone();
-        self.lut_cache.insert(key, CachedLut { _tex: tex, view, last_used: self.tick });
+        let entry = if let Some(mut recycled) = reusable {
+            let bytes: Vec<u8> = rows.iter().flat_map(|r| r.iter().flat_map(|v| v.to_le_bytes())).collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &recycled.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4096 * 4),
+                    rows_per_image: Some(target_rows),
+                },
+                wgpu::Extent3d { width: 4096, height: target_rows, depth_or_array_layers: 1 },
+            );
+            recycled.last_used = self.tick;
+            recycled
+        } else {
+            let (tex, view) = crate::convert::lut_texture(device, queue, rows);
+            CachedLut { tex, view, rows: target_rows, last_used: self.tick }
+        };
+        let out_view = entry.view.clone();
+        self.lut_cache.insert(key, entry);
         out_view
     }
 }
 
+#[inline]
+fn canon_bits(v: f32) -> u32 {
+    if v.is_nan() || v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn hash_levels_channel(c: &photocraft_doc::adjust::LevelsChannel, h: &mut DefaultHasher) {
+    canon_bits(c.in_black).hash(h);
+    canon_bits(c.in_white).hash(h);
+    canon_bits(c.gamma).hash(h);
+    canon_bits(c.out_black).hash(h);
+    canon_bits(c.out_white).hash(h);
+}
+
+fn hash_curve_points(pts: &[photocraft_doc::adjust::CurvePoint], h: &mut DefaultHasher) {
+    pts.len().hash(h);
+    for p in pts {
+        canon_bits(p.input).hash(h);
+        canon_bits(p.output).hash(h);
+    }
+}
+
+/// Fast deterministic parameter key hashed directly from `(adj, mode, depth, row_count)`,
+/// avoiding 4096-sample row hashing on animated LUT-backed adjustments. Returns `None` for
+/// 3D `ColorLookup` blobs so those fall back to [`hash_lut_rows`].
+fn fast_lut_cache_key(adj: &Adjustment, mode: ColorMode, depth: SampleType, row_count: usize) -> Option<u64> {
+    let mut h = DefaultHasher::new();
+    0u8.hash(&mut h);
+    (mode as u8, depth as u8, row_count).hash(&mut h);
+    match adj {
+        Adjustment::BrightnessContrast { brightness, contrast, legacy } => {
+            1u8.hash(&mut h);
+            (canon_bits(*brightness), canon_bits(*contrast), *legacy).hash(&mut h);
+        }
+        Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+            2u8.hash(&mut h);
+            for triple in [shadows, midtones, highlights] {
+                for &v in triple {
+                    canon_bits(v).hash(&mut h);
+                }
+            }
+            preserve_luminosity.hash(&mut h);
+        }
+        Adjustment::HueSaturation { hue, saturation, lightness, colorize, ranges } => {
+            3u8.hash(&mut h);
+            (canon_bits(*hue), canon_bits(*saturation), canon_bits(*lightness), *colorize).hash(&mut h);
+            for r in ranges {
+                (canon_bits(r.hue), canon_bits(r.saturation), canon_bits(r.lightness)).hash(&mut h);
+                for &b in &r.bounds {
+                    canon_bits(b).hash(&mut h);
+                }
+            }
+        }
+        Adjustment::Levels { master, per_channel, space, black } => {
+            4u8.hash(&mut h);
+            (*space as u8).hash(&mut h);
+            hash_levels_channel(master, &mut h);
+            for c in per_channel {
+                hash_levels_channel(c, &mut h);
+            }
+            hash_levels_channel(black, &mut h);
+        }
+        Adjustment::Curves { master, per_channel, space, black, pencil } => {
+            5u8.hash(&mut h);
+            (*space as u8, *pencil).hash(&mut h);
+            hash_curve_points(master, &mut h);
+            for c in per_channel {
+                hash_curve_points(c, &mut h);
+            }
+            hash_curve_points(black, &mut h);
+        }
+        Adjustment::GradientMap { stops, reverse, dither, .. } => {
+            6u8.hash(&mut h);
+            (*reverse, *dither, stops.len()).hash(&mut h);
+            for &(pos, rgb) in stops {
+                (canon_bits(pos), canon_bits(rgb[0]), canon_bits(rgb[1]), canon_bits(rgb[2])).hash(&mut h);
+            }
+        }
+        Adjustment::SelectiveColor { relative, adjustments } => {
+            7u8.hash(&mut h);
+            relative.hash(&mut h);
+            for row in adjustments {
+                for &v in row {
+                    canon_bits(v).hash(&mut h);
+                }
+            }
+        }
+        Adjustment::ColorLookup { .. } => return None,
+        _ => return None,
+    }
+    Some(h.finish())
+}
+
 fn hash_lut_rows(rows: &[[f32; 4096]]) -> u64 {
     let mut h = DefaultHasher::new();
+    1u8.hash(&mut h);
     rows.len().hash(&mut h);
     for row in rows {
         for &v in row {
@@ -474,5 +606,25 @@ mod tests {
             pencil: false,
         };
         assert!(!adjustment_supported(&cmyk_curves, ColorMode::Rgb, SampleType::U8, true));
+    }
+
+    #[test]
+    fn lut_cache_handles_64_color_balance_frames_without_eviction() {
+        use std::collections::HashSet;
+
+        const { assert!(MAX_LUT_CACHE >= 256); }
+        let mut keys = HashSet::new();
+        for frame in 0..64 {
+            let v = -64.0 + (frame as f32) * 2.0;
+            let adj = Adjustment::ColorBalance {
+                shadows: [v, -v * 0.5, 0.0],
+                midtones: [0.0, v * 0.25, 0.0],
+                highlights: [0.0, 0.0, -v * 0.25],
+                preserve_luminosity: true,
+            };
+            let k = fast_lut_cache_key(&adj, ColorMode::Rgb, SampleType::U8, 4).expect("ColorBalance uses fast parameter cache key");
+            keys.insert(k);
+        }
+        assert_eq!(keys.len(), 64, "64 distinct animated ColorBalance frames must produce 64 distinct fast cache keys");
     }
 }

@@ -1451,6 +1451,7 @@ impl AnimGpuRenderer {
             return Ok(None);
         }
         let anc_affine = ancestor_world_affine(rctx.doc, source_id, rctx.frame);
+        let clipped = clipped_siblings_of(rctx.doc, source_id);
         let mut cloned = src_layer.clone();
         cloned.visible = true;
         cloned.matte_hidden = false;
@@ -1459,7 +1460,7 @@ impl AnimGpuRenderer {
 
         let matte_rctx = RenderFrameCtx { matte_depth: rctx.matte_depth + 1, ..*rctx };
         let matte_acc = self.acquire_cleared_acc(rctx.device, encoder, [dst_rect.width(), dst_rect.height()]);
-        let finished = self.render_layer_unit(&matte_rctx, encoder, &cloned, &[], matte_acc, dst_rect, anc_affine, stats)?;
+        let finished = self.render_layer_unit(&matte_rctx, encoder, &cloned, clipped, matte_acc, dst_rect, anc_affine, stats)?;
         Ok(Some(finished))
     }
 
@@ -2125,12 +2126,13 @@ impl AnimGpuRenderer {
             linked: m.linked,
         });
         let next = self.acquire_acc(rctx.device, [dst_rect.width(), dst_rect.height()]);
+        let eff_adj = effective_adjustment(layer, adj, rctx.frame);
         self.adjust_pass.dispatch(
             rctx.device,
             rctx.queue,
             encoder,
             AdjustDispatch {
-                adj,
+                adj: &eff_adj,
                 mode: rctx.doc.mode,
                 depth: rctx.doc.depth,
                 backdrop_view: &backdrop.view,
@@ -2371,8 +2373,7 @@ impl AnimGpuRenderer {
             stats,
         );
         let eff_radius = if rctx.is_interactive_draft { max_radius.min(32.0) } else { max_radius };
-        let mut step = (eff_radius.ceil().max(1.0) as u32).next_power_of_two().clamp(1, 128);
-        while step >= 1 {
+        for step in style_jfa_steps(eff_radius) {
             self.dispatch_style_pass(
                 rctx,
                 encoder,
@@ -2385,7 +2386,6 @@ impl AnimGpuRenderer {
                 stats,
             );
             std::mem::swap(&mut a, &mut b);
-            step /= 2;
         }
         self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, b);
         a
@@ -4214,6 +4214,66 @@ fn validate_document_inner(
     validate_track_matte_sources(doc, frame, max_dim, supports_r32f_lut, supports_rgba16f_sample)
 }
 
+/// Evaluates keyframed adjustment channels for `layer` at `frame` when enabled and present.
+fn effective_adjustment<'a>(
+    layer: &'a Layer,
+    adj: &'a photocraft_doc::Adjustment,
+    frame: usize,
+) -> std::borrow::Cow<'a, photocraft_doc::Adjustment> {
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.enabled && m.has_adjustment_keys()) {
+        m.eval_adjustment_at(adj, frame)
+    } else {
+        std::borrow::Cow::Borrowed(adj)
+    }
+}
+
+/// Computes the GPU JFA jump step schedule for `eff_radius`.
+/// Never emits `step > 64` (rejected by `abs(cdx) <= 127.0` in `fs_style_jfa_step`); for radii
+/// above 64px, runs two 64px passes followed by 32..1 to reach up to 127px accurately.
+fn style_jfa_steps(eff_radius: f32) -> Vec<u32> {
+    if eff_radius > 64.0 {
+        return vec![64, 64, 32, 16, 8, 4, 2, 1];
+    }
+    let mut step = (eff_radius.ceil().max(1.0) as u32).next_power_of_two().clamp(1, 64);
+    let mut steps = Vec::with_capacity(8);
+    while step >= 1 {
+        steps.push(step);
+        step /= 2;
+    }
+    steps
+}
+
+/// Locates `source_id` in its parent sibling slice and returns its contiguous trailing
+/// `clipped == true` siblings so clipped layers on a Track Matte source contribute to the matte.
+fn clipped_siblings_of(doc: &Document, source_id: LayerId) -> &[Layer] {
+    let Some(path) = doc.path_of(source_id) else {
+        return &[];
+    };
+    let Some((&idx, parent_path)) = path.split_last() else {
+        return &[];
+    };
+    let siblings: &[Layer] = if parent_path.is_empty() {
+        &doc.layers
+    } else {
+        match doc.layer_at(parent_path).and_then(Layer::children) {
+            Some(ch) => ch,
+            None => return &[],
+        }
+    };
+    let Some(base) = siblings.get(idx) else {
+        return &[];
+    };
+    if base.clipped {
+        return &[];
+    }
+    let start = idx + 1;
+    let mut end = start;
+    while siblings.get(end).is_some_and(|l| l.clipped) {
+        end += 1;
+    }
+    siblings.get(start..end).unwrap_or(&[])
+}
+
 fn validate_track_matte_sources(
     doc: &Document,
     frame: usize,
@@ -4236,15 +4296,23 @@ fn validate_track_matte_sources(
         if matches!(src.content, LayerContent::Adjustment(_)) {
             continue;
         }
+        let clipped = clipped_siblings_of(doc, src_id);
+        let has_clipped = clipped.iter().any(|c| c.visible);
         let mut cloned = src.clone();
         cloned.visible = true;
         cloned.matte_hidden = false;
         cloned.clipped = false;
         cloned.blend = BlendMode::Normal;
         let iso_depth = usize::from(matches!(cloned.content, LayerContent::Group(_)));
-        validate_layer(doc, &cloned, false, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
+        validate_layer(doc, &cloned, has_clipped, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
         if !supports_rgba16f_sample && layer_tree_has_high_bit_surface(&cloned, 0) {
             return Err(Unsupported("anim-gpu: U16/F32 Track Matte source requires Rgba16Float sampling".into()));
+        }
+        for sib in clipped.iter().filter(|c| c.visible) {
+            validate_layer(doc, sib, false, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
+            if !supports_rgba16f_sample && layer_tree_has_high_bit_surface(sib, 0) {
+                return Err(Unsupported("anim-gpu: U16/F32 Track Matte clipped layer requires Rgba16Float sampling".into()));
+            }
         }
     }
     Ok(())
@@ -4465,7 +4533,8 @@ fn validate_layer(
         if has_fx || l.vector_mask.is_some() || l.frame.is_some() || has_clipped {
             return Err(Unsupported("anim-gpu: adjustment layer with effects/vector mask/frame/clipped children not supported".into()));
         }
-        if !adjustment_supported(adj, ColorMode::Rgb, depth, supports_r32f_lut) {
+        let eff_adj = effective_adjustment(l, adj, frame);
+        if !adjustment_supported(&eff_adj, ColorMode::Rgb, depth, supports_r32f_lut) {
             return Err(Unsupported("anim-gpu: adjustment not supported on current GPU formats".into()));
         }
         if let Some(m) = l.mask.as_ref().filter(|m| m.enabled) {
@@ -6212,6 +6281,39 @@ mod tests {
         doc.layers.push(matte);
 
         assert!(doc.has_active_track_matte());
+        assert!(AnimGpuRenderer::uses_anim_gpu(&doc));
+        assert!(AnimGpuRenderer::supports(&doc, 4096).is_ok());
+        assert!(matches!(crate::plan::plan(&doc), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn jfa_schedule_reaches_120px_without_exceeding_step_64() {
+        let steps_120 = style_jfa_steps(120.0);
+        assert_eq!(steps_120, [64, 64, 32, 16, 8, 4, 2, 1]);
+        assert!(steps_120.iter().all(|&s| s <= 64));
+        assert!(steps_120.iter().sum::<u32>() >= 120);
+        assert_eq!(steps_120.iter().filter(|&&s| s == 64).count(), 2);
+
+        assert_eq!(style_jfa_steps(64.0), [64, 32, 16, 8, 4, 2, 1]);
+        assert_eq!(style_jfa_steps(12.0), [16, 8, 4, 2, 1]);
+        assert_eq!(style_jfa_steps(1.0), [1]);
+    }
+
+    #[test]
+    fn uses_anim_gpu_stays_true_when_track_matte_bypassed_on_static_doc() {
+        let mut doc = Document::new("static-matte-bypass", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        assert!(doc.timeline.is_none());
+        let mut target = Layer::raster("Target", PixelFormat::RGBA8);
+        let mut matte = Layer::raster("Matte", PixelFormat::RGBA8);
+        matte.matte_hidden = true;
+        let mut tm = photocraft_doc::TrackMatte::new(photocraft_doc::TrackMatteMode::Alpha, matte.id);
+        tm.enabled = false;
+        target.track_matte = Some(tm);
+        doc.layers.push(target);
+        doc.layers.push(matte);
+
+        assert!(!doc.has_active_track_matte());
+        assert!(doc.has_matte_hidden_layers());
         assert!(AnimGpuRenderer::uses_anim_gpu(&doc));
         assert!(AnimGpuRenderer::supports(&doc, 4096).is_ok());
         assert!(matches!(crate::plan::plan(&doc), Err(Unsupported(_))));

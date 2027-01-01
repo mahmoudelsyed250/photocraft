@@ -228,7 +228,8 @@ fn apply_blend_if(layer: &Layer, before: &Buffer, out: &mut Buffer, world_affine
     let nested = BLEND_IF_GROUPS.with(std::cell::Cell::get);
     let own = if let LayerContent::Adjustment(adj) = &layer.content {
         let mut result = before.clone();
-        cx.apply_adjustment(adj, &mut result);
+        let eff = effective_adjustment(layer, adj, cx.anim_frame);
+        cx.apply_adjustment(&eff, &mut result);
         Some(result)
     } else if is_group && nested >= MAX_BLEND_IF_GROUP_DEPTH {
         None
@@ -281,6 +282,50 @@ fn ancestor_world_affine(doc: &photocraft_doc::Document, layer_id: photocraft_do
     world
 }
 
+/// Evaluates keyframed adjustment channels for `layer` at `frame` when enabled and present.
+pub(crate) fn effective_adjustment<'a>(
+    layer: &'a Layer,
+    adj: &'a photocraft_doc::Adjustment,
+    frame: usize,
+) -> Cow<'a, photocraft_doc::Adjustment> {
+    if let Some(m) = layer.anim_motion.as_deref().filter(|m| m.enabled && m.has_adjustment_keys()) {
+        m.eval_adjustment_at(adj, frame)
+    } else {
+        Cow::Borrowed(adj)
+    }
+}
+
+/// Locates `source_id` in its parent sibling slice and returns its contiguous trailing
+/// `clipped == true` siblings so clipped layers on a Track Matte source contribute to the matte.
+fn clipped_siblings_of(doc: &photocraft_doc::Document, source_id: photocraft_doc::LayerId) -> &[Layer] {
+    let Some(path) = doc.path_of(source_id) else {
+        return &[];
+    };
+    let Some((&idx, parent_path)) = path.split_last() else {
+        return &[];
+    };
+    let siblings: &[Layer] = if parent_path.is_empty() {
+        &doc.layers
+    } else {
+        match doc.layer_at(parent_path).and_then(Layer::children) {
+            Some(ch) => ch,
+            None => return &[],
+        }
+    };
+    let Some(base) = siblings.get(idx) else {
+        return &[];
+    };
+    if base.clipped {
+        return &[];
+    }
+    let start = idx + 1;
+    let mut end = start;
+    while siblings.get(end).is_some_and(|l| l.clipped) {
+        end += 1;
+    }
+    siblings.get(start..end).unwrap_or(&[])
+}
+
 /// Evaluates `source` in full world space over `backdrop.rect` at `track_matte_depth + 1` and
 /// premultiplied-mixes `before` -> `backdrop` by the Track Matte coverage `k`.
 fn apply_track_matte(mode: photocraft_doc::TrackMatteMode, source: &Layer, before: &Buffer, backdrop: &mut Buffer, cx: &Ctx) {
@@ -288,15 +333,22 @@ fn apply_track_matte(mode: photocraft_doc::TrackMatteMode, source: &Layer, befor
         return;
     }
     let anc_affine = cx.doc.map_or(Affine::IDENTITY, |doc| ancestor_world_affine(doc, source.id, cx.anim_frame));
-    let mut cloned = source.clone();
-    cloned.visible = true;
-    cloned.matte_hidden = false;
-    cloned.clipped = false;
-    cloned.blend = BlendMode::Normal;
+    let clipped = cx.doc.map_or(&[][..], |doc| clipped_siblings_of(doc, source.id));
     let child_cx = cx.child_for_track_matte();
     let mut matte_buf = Buffer::transparent(backdrop.rect);
     let matte_scope = advanced::Scope { root: false, isolated: true, world_affine: anc_affine };
-    composite_layer(&cloned, &[], &mut matte_buf, &child_cx, None, matte_scope);
+    // Avoid cloning `source` when its blend mode is already Normal (or a PassThrough group onto an
+    // empty buffer) so in-doc `anim_fx_buffers` and `puppet_buffers` addresses hit without per-tile recompute.
+    if source.blend == BlendMode::Normal || (matches!(source.content, LayerContent::Group(_)) && source.blend == BlendMode::PassThrough) {
+        composite_layer(source, clipped, &mut matte_buf, &child_cx, None, matte_scope);
+    } else {
+        let mut cloned = source.clone();
+        cloned.visible = true;
+        cloned.matte_hidden = false;
+        cloned.clipped = false;
+        cloned.blend = BlendMode::Normal;
+        composite_layer(&cloned, clipped, &mut matte_buf, &child_cx, None, matte_scope);
+    }
     for ((p, a), m) in backdrop.px.iter_mut().zip(&before.px).zip(&matte_buf.px) {
         let ma = m[3].clamp(0.0, 1.0);
         let luma_a = (0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]).clamp(0.0, 1.0) * ma;
@@ -548,7 +600,8 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         }
         let mut adjusted = Buffer::transparent(rect);
         adjusted.px.copy_from_slice(&backdrop.px);
-        cx.apply_adjustment(adj, &mut adjusted);
+        let eff = effective_adjustment(layer, adj, cx.anim_frame);
+        cx.apply_adjustment(&eff, &mut adjusted);
         // Clipped layers onto an adjustment are uncommon; they composite atop the adjusted result.
         advanced::composite_clipped(clipped, &mut adjusted, scope.world_affine, cx);
         if layer.blend == BlendMode::Dissolve {
@@ -750,7 +803,8 @@ fn composite_atop_any(layer: &Layer, base: &mut Buffer, child_world: Affine, cx:
     let has_spatial = !affine_is_identity(&child_world);
     if let LayerContent::Adjustment(adj) = &layer.content {
         let mut adjusted = base.clone();
-        cx.apply_adjustment(adj, &mut adjusted);
+        let eff = effective_adjustment(layer, adj, cx.anim_frame);
+        cx.apply_adjustment(&eff, &mut adjusted);
         let mv = mask_vals(layer, rect, cx);
         for (i, p) in base.px.iter_mut().enumerate() {
             let k = effective_layer_opacity * layer.fill_opacity * mask_k(&mv, i);
