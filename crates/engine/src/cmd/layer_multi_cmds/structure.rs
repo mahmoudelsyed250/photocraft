@@ -287,6 +287,7 @@ pub fn delete_selected(s: &mut Session) -> Result<Value> {
         for id in &ids {
             doc.remove(*id).ok_or(EngineError::NoLayer(*id))?;
         }
+        doc.prune_track_mattes();
         crate::clip_group::settle(doc, &[], &before, false);
         if doc.layers.is_empty() {
             return Err(EngineError::Other("a document must keep at least one layer".into()));
@@ -308,11 +309,15 @@ pub fn duplicate_selected(s: &mut Session, in_place: bool, label: &str) -> Resul
     let mut shift = (0i32, 0i32);
     let (copies, active) = s.edit(label, |doc, active| {
         let mut copies = Vec::new();
+        let mut id_map = std::collections::HashMap::new();
         let mut new_active = None;
         for id in top_level(doc, &sel) {
             // Match the single-layer duplicate path: Background copies become
             // ordinary layers, while normal copies retain their original locks.
             let dup = crate::commands::layer_copy(doc, id, add_copy)?;
+            if let Some(orig) = doc.layer(id) {
+                collect_subtree_id_map(orig, &dup, &mut id_map);
+            }
             let nid = doc.insert_above(Some(id), dup);
             if !in_place {
                 // Each copy's shift moved the whole document, so they add up.
@@ -323,6 +328,11 @@ pub fn duplicate_selected(s: &mut Session, in_place: bool, label: &str) -> Resul
                 new_active = Some(nid);
             }
             copies.push(nid);
+        }
+        for &cid in &copies {
+            if let Some(layer) = doc.layer_mut(cid) {
+                layer.remap_track_matte_sources(&id_map);
+            }
         }
         relink_copies(doc, &copies)?;
         let a = new_active.or(copies.last().copied());
@@ -376,6 +386,15 @@ pub(crate) fn relink_copies(doc: &mut Document, copies: &[LayerId]) -> Result<()
         }
     }
     Ok(())
+}
+
+fn collect_subtree_id_map(orig: &Layer, copy: &Layer, map: &mut std::collections::HashMap<LayerId, LayerId>) {
+    map.insert(orig.id, copy.id);
+    if let (Some(oc), Some(cc)) = (orig.children(), copy.children()) {
+        for (o, c) in oc.iter().zip(cc.iter()) {
+            collect_subtree_id_map(o, c, map);
+        }
+    }
 }
 
 /// Show/hide every selected layer in one step.

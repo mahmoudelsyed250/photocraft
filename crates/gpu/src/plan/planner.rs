@@ -257,8 +257,14 @@ impl<'a> Planner<'a> {
         let mut i = 0;
         while i < layers.len() {
             let base = &layers[i];
+            if base.matte_hidden || base.has_active_track_matte() {
+                return Err(Unsupported("track matte requires anim-gpu".into()));
+            }
             let mut j = i + 1;
             while j < layers.len() && layers[j].clipped && !base.clipped {
+                if layers[j].matte_hidden || layers[j].has_active_track_matte() {
+                    return Err(Unsupported("track matte requires anim-gpu".into()));
+                }
                 j += 1;
             }
             let clipped = &layers[i + 1..j];
@@ -360,6 +366,9 @@ impl<'a> Planner<'a> {
         self.visits += 1;
         if self.visits > MAX_PLAN_VISITS {
             return Err(Unsupported("too many nested layers to plan for the GPU (composited on the CPU)".into()));
+        }
+        if layer.matte_hidden || layer.has_active_track_matte() {
+            return Err(Unsupported("track matte requires anim-gpu".into()));
         }
         self.check_advanced(layer, clipped)?;
         self.restricted(layer, backdrop, |s, b| s.layer_any(layer, clipped, b))

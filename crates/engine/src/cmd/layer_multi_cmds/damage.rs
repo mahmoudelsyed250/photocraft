@@ -175,6 +175,8 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         anim_fx,
         anim_motion,
         anim_puppet,
+        track_matte,
+        matte_hidden,
         xmp: _,
     } = a;
     *id == b.id
@@ -204,6 +206,8 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         }
         && anim_motion.as_deref() == b.anim_motion.as_deref()
         && anim_puppet.as_deref() == b.anim_puppet.as_deref()
+        && *track_matte == b.track_matte
+        && *matte_hidden == b.matte_hidden
         && match (content, &b.content) {
             (LayerContent::Raster(_), LayerContent::Raster(_)) => true,
             // Children are walked separately; only the group's own clipping frame counts.
@@ -483,6 +487,12 @@ fn layer_uses_whole_damage(x: &Layer, y: &Layer, a: &Document, b: &Document, spa
     spans_frame
         || layer_has_time_anim(x)
         || layer_has_time_anim(y)
+        || x.track_matte.is_some()
+        || y.track_matte.is_some()
+        || x.matte_hidden
+        || y.matte_hidden
+        || a.is_matte_source(x.id)
+        || b.is_matte_source(y.id)
         || (photocraft_compose::effects::spans_frame(y)
             && photocraft_compose::effects_frame(x, a.bounds()) != photocraft_compose::effects_frame(y, b.bounds()))
 }

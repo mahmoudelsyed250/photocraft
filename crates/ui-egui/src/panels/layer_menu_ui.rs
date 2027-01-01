@@ -280,9 +280,76 @@ fn items(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bool,
                     actions.push((id.into(), Value::Null));
                     ui.close();
                 }
+                if matches!(id, "layer.createClippingMask" | "layer.releaseClippingMask") {
+                    track_matte_submenu(app, ui, l, on_set, actions);
+                }
             }
         }
     }
+}
+
+fn track_matte_submenu(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bool, actions: &mut Vec<(String, Value)>) {
+    let Some(st) = app.session.active() else { return };
+    let doc = &st.doc;
+    let selected_ids: Vec<u64> = if on_set { st.selected_layers().iter().map(|id| id.0).collect() } else { Vec::new() };
+    let has_above = if on_set {
+        st.selected_layers().iter().any(|&id| doc.layer_above_in_stack(id).is_some())
+    } else {
+        doc.layer_above_in_stack(l.id).is_some()
+    };
+    let make_params = |mut obj: serde_json::Map<String, Value>| -> Value {
+        if on_set && !selected_ids.is_empty() {
+            obj.insert("layers".into(), json!(selected_ids));
+        } else {
+            obj.insert("layer".into(), json!(l.id.0));
+        }
+        Value::Object(obj)
+    };
+    let push_cmd = |actions: &mut Vec<(String, Value)>, params: Value| {
+        if !on_set {
+            actions.push(("layer.select".into(), json!({"layer": l.id.0})));
+        }
+        actions.push(("layer.setTrackMatte".into(), params));
+    };
+    ui.menu_button(tl!("Track Matte"), |ui| {
+        if ui.button(tl!("None")).clicked() {
+            let mut m = serde_json::Map::new();
+            m.insert("mode".into(), json!("none"));
+            push_cmd(actions, make_params(m));
+            ui.close();
+        }
+        let modes = [
+            (tl!("Alpha Matte (Layer Above)"), "alpha"),
+            (tl!("Alpha Inverted (Layer Above)"), "alphaInverted"),
+            (tl!("Luma Matte (Layer Above)"), "luma"),
+            (tl!("Luma Inverted (Layer Above)"), "lumaInverted"),
+        ];
+        for (label, mode_id) in modes {
+            if ui.add_enabled(has_above, egui::Button::new(label)).clicked() {
+                let mut m = serde_json::Map::new();
+                m.insert("mode".into(), json!(mode_id));
+                m.insert("source".into(), json!("above"));
+                push_cmd(actions, make_params(m));
+                ui.close();
+            }
+        }
+        if let Some(tm) = l.track_matte.filter(|tm| tm.mode != photocraft_doc::TrackMatteMode::None) {
+            ui.separator();
+            if ui.button(tl!("Invert Matte")).clicked() {
+                let mut m = serde_json::Map::new();
+                m.insert("invert".into(), json!(true));
+                push_cmd(actions, make_params(m));
+                ui.close();
+            }
+            let mut bypassed = !tm.enabled;
+            if crate::widgets::checkbox(ui, &mut bypassed, tl!("Bypass Track Matte")).changed() {
+                let mut m = serde_json::Map::new();
+                m.insert("enabled".into(), json!(!bypassed));
+                push_cmd(actions, make_params(m));
+                ui.close();
+            }
+        }
+    });
 }
 
 pub(crate) fn color_name(color: LabelColor) -> &'static str {

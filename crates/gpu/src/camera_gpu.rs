@@ -2049,6 +2049,8 @@ fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
         anim_fx,
         anim_motion: layer.anim_motion.clone(),
         anim_puppet: layer.anim_puppet.clone(),
+        track_matte: layer.track_matte,
+        matte_hidden: layer.matte_hidden,
         xmp: layer.xmp.clone(),
     }
 }

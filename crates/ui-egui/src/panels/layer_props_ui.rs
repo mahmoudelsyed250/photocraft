@@ -241,6 +241,7 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
             ui.add_space(ROW_GAP);
         }
     }
+    track_matte_section(app, ui, layer);
     // Gradient fills: their gradient first, as in Photoshop's Properties panel.
     let gradient = matches!(layer.content, LayerContent::Fill(photocraft_doc::Fill::Gradient { .. }));
     if gradient {
@@ -271,6 +272,129 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
             app.ui.status = e;
             app.ui.status_error = true;
         }
+    }
+}
+
+/// Shared Track Matte section for both Pro (`layer_props_ui::properties`) and Studio
+/// (`properties::layer_controls`), 220px-safe and using Collect-then-run outside closures.
+pub(crate) fn track_matte_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
+    if layer.frame.is_some() || layer.artboard().is_some() || matches!(layer.content, LayerContent::Adjustment(_)) {
+        return;
+    }
+    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else {
+        return;
+    };
+    if doc.is_background(layer.id) {
+        return;
+    }
+    if !section(ui, "track-matte", tl!("Track Matte")) {
+        return;
+    }
+    let cur_mode = layer.track_matte.map_or(photocraft_doc::TrackMatteMode::None, |tm| tm.mode);
+    let cur_source = layer.track_matte.map(|tm| tm.source);
+    let cur_enabled = layer.track_matte.is_none_or(|tm| tm.enabled);
+    let above_id = doc.layer_above_in_stack(layer.id);
+    let above_name = above_id.and_then(|id| doc.layer(id)).map(|l| l.name.clone());
+    let candidates: Vec<(photocraft_doc::LayerId, String)> = doc
+        .walk()
+        .into_iter()
+        .rev()
+        .filter(|(_, _, cand)| doc.can_use_as_matte_source(layer.id, cand.id))
+        .map(|(_, _, cand)| (cand.id, cand.name.clone()))
+        .collect();
+    let source_shown = cur_source.and_then(|sid| doc.layer(sid)).is_some_and(|l| !l.matte_hidden);
+    let source_label = cur_source
+        .and_then(|sid| doc.layer(sid))
+        .map_or_else(|| tl!("None").to_string(), |l| l.name.clone());
+    let has_any_source = cur_source.is_some() || above_id.is_some() || !candidates.is_empty();
+
+    let mut pending: Option<Value> = None;
+    let modes = [
+        photocraft_doc::TrackMatteMode::None,
+        photocraft_doc::TrackMatteMode::Alpha,
+        photocraft_doc::TrackMatteMode::AlphaInverted,
+        photocraft_doc::TrackMatteMode::Luma,
+        photocraft_doc::TrackMatteMode::LumaInverted,
+    ];
+    craft_ui::ComboBox::from_id_salt(egui::Id::unique(("track-matte-mode", layer.id.0)))
+        .width(ui.available_width())
+        .selected_text(tl!(cur_mode.label()))
+        .show_ui(ui, |ui| {
+            for m in modes {
+                let enabled = m == photocraft_doc::TrackMatteMode::None || has_any_source;
+                if ui.add_enabled(enabled, egui::Button::selectable(cur_mode == m, tl!(m.label()))).clicked() && m != cur_mode {
+                    pending = Some(track_matte_mode_change_params(layer.id, m, cur_source, above_id, candidates.first().map(|(id, _)| *id)));
+                }
+            }
+        });
+
+    if cur_mode != photocraft_doc::TrackMatteMode::None {
+        ui.add_space(ROW_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let combo_w = (ui.available_width() - 28.0).max(60.0);
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique(("track-matte-source", layer.id.0)))
+                .width(combo_w)
+                .selected_text(&source_label)
+                .show_ui(ui, |ui| {
+                    if let (Some(aid), Some(aname)) = (above_id, &above_name) {
+                        let lbl = format!("{} ({aname})", tl!("Layer Above"));
+                        if ui.selectable_label(cur_source == Some(aid), lbl).clicked() && cur_source != Some(aid) {
+                            pending = Some(json!({"layer": layer.id.0, "source": "above"}));
+                        }
+                        ui.separator();
+                    }
+                    for (cid, cname) in &candidates {
+                        if ui.selectable_label(cur_source == Some(*cid), cname).clicked() && cur_source != Some(*cid) {
+                            pending = Some(json!({"layer": layer.id.0, "source": cid.0}));
+                        }
+                    }
+                });
+            let eye_icon = if source_shown { "eye" } else { "eye-off" };
+            if crate::icons::button(ui, eye_icon, 24.0, source_shown, tl!("Show Matte Source")).clicked() {
+                pending = Some(json!({"layer": layer.id.0, "showSource": !source_shown}));
+            }
+        });
+        ui.add_space(ROW_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::secondary_button(ui, tl!("Invert"), 0.0).clicked() {
+                pending = Some(json!({"layer": layer.id.0, "invert": true}));
+            }
+            let mut bypassed = !cur_enabled;
+            if widgets::checkbox(ui, &mut bypassed, tl!("Bypass")).changed() {
+                pending = Some(json!({"layer": layer.id.0, "enabled": !bypassed}));
+            }
+        });
+    }
+    ui.add_space(ROW_GAP);
+
+    if let Some(params) = pending
+        && let Err(e) = app.run("layer.setTrackMatte", params)
+    {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
+}
+
+fn track_matte_mode_change_params(
+    layer_id: photocraft_doc::LayerId,
+    mode: photocraft_doc::TrackMatteMode,
+    cur_source: Option<photocraft_doc::LayerId>,
+    above_id: Option<photocraft_doc::LayerId>,
+    first_candidate: Option<photocraft_doc::LayerId>,
+) -> Value {
+    if mode == photocraft_doc::TrackMatteMode::None {
+        return json!({"layer": layer_id.0, "mode": "none"});
+    }
+    if cur_source.is_some() {
+        json!({"layer": layer_id.0, "mode": mode.id()})
+    } else if above_id.is_some() {
+        json!({"layer": layer_id.0, "mode": mode.id(), "source": "above"})
+    } else if let Some(cid) = first_candidate {
+        json!({"layer": layer_id.0, "mode": mode.id(), "source": cid.0})
+    } else {
+        json!({"layer": layer_id.0, "mode": mode.id()})
     }
 }
 

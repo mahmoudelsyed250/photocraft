@@ -324,6 +324,12 @@ pub struct LayerM {
     /// Non-destructive keyframed Puppet Warp rig (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anim_puppet: Option<photocraft_doc::LayerPuppet>,
+    /// Non-destructive Track Matte binding (missing in older files = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_matte: Option<photocraft_doc::TrackMatte>,
+    /// Suppresses direct composited output on matte source layers (missing in older files = false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matte_hidden: bool,
 }
 
 /// Painted Anim FX motion pin mask; its pixels live in the tile store like a layer mask.

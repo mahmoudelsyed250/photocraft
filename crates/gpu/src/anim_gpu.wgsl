@@ -1117,6 +1117,28 @@ fn jfa_distance(t: texture_2d<f32>, gp: vec2<i32>) -> f32 {
     return length(vec2<f32>(dx, dy)) + c.a;
 }
 
+fn outside_stroke_cov(gp: vec2<i32>, width_px: f32) -> f32 {
+    let lay_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
+    let jfa = textureLoad(tex_c, gp, 0);
+    let jdx = round(jfa.r * 255.0) - 128.0;
+    let jdy = round(jfa.g * 255.0) - 128.0;
+    let is_seed = jfa.b > 0.5 && jdx == 0.0 && jdy == 0.0;
+    let d = select(jfa_distance(tex_c, gp), 0.0, is_seed);
+    let band = clamp(width_px + 0.5 - d, 0.0, 1.0);
+    var k = band;
+    if (is_seed) {
+        let outside = clamp(jfa.a, 0.0, 1.0);
+        if (outside <= 1e-6) {
+            k = 0.0;
+        } else {
+            let rest = 1.0 - lay_a;
+            let oshare = select(min(outside / rest, 1.0), 1.0, rest <= 1e-6);
+            k = band * oshare;
+        }
+    }
+    return k;
+}
+
 @fragment
 fn fs_style_jfa_seed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let gp = vec2<i32>(floor(pos.xy));
@@ -1201,6 +1223,16 @@ fn fs_style_extract_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec
                 v = max(a, clamp(r + 0.5 - d, 0.0, 1.0));
             }
         }
+        case 3u: {
+            // Stacked outside-stroke share: tex_a = accumulated cover, tex_b = lay, tex_c = outside JFA.
+            let cov_prev = clamp(textureLoad(tex_a, gp, 0).r, 0.0, 1.0);
+            let k = outside_stroke_cov(gp, u_style.params_b.x);
+            v = clamp(k * clamp(u_style.color_a.a, 0.0, 1.0) * (1.0 - cov_prev), 0.0, 1.0);
+        }
+        case 4u: {
+            // Accumulate outside-stroke coverage: tex_a = cover, tex_b = share.
+            v = clamp(textureLoad(tex_a, gp, 0).r + textureLoad(tex_b, gp, 0).r, 0.0, 1.0);
+        }
         default: {
             v = clamp(textureLoad(tex_a, gp, 0).a, 0.0, 1.0);
         }
@@ -1266,25 +1298,8 @@ fn fs_style_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
         case 4u: {
-            // Stroke outside onto work (tex_a = work, tex_b = lay after shape_a, tex_c = outside JFA).
-            let lay_a = clamp(textureLoad(tex_b, gp, 0).a, 0.0, 1.0);
-            let jfa = textureLoad(tex_c, gp, 0);
-            let jdx = round(jfa.r * 255.0) - 128.0;
-            let jdy = round(jfa.g * 255.0) - 128.0;
-            let is_seed = jfa.b > 0.5 && jdx == 0.0 && jdy == 0.0;
-            let d = select(jfa_distance(tex_c, gp), 0.0, is_seed);
-            let band = clamp(u_style.params_b.x + 0.5 - d, 0.0, 1.0);
-            var k = band;
-            if (is_seed) {
-                let outside = clamp(jfa.a, 0.0, 1.0);
-                if (outside <= 1e-6) {
-                    k = 0.0;
-                } else {
-                    let rest = 1.0 - lay_a;
-                    let oshare = select(min(outside / rest, 1.0), 1.0, rest <= 1e-6);
-                    k = band * oshare;
-                }
-            }
+            // Single outside stroke onto work (tex_a = work, tex_b = lay after shape_a, tex_c = outside JFA).
+            let k = outside_stroke_cov(gp, u_style.params_b.x);
             if (k > 0.0) {
                 out = composite_fill(mode, out, vec4<f32>(u_style.color_a.rgb, k), u_style.color_a.a, 1.0, hdr);
             }
@@ -1334,7 +1349,57 @@ fn fs_style_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 out = vec4<f32>((out.rgb * out.a + (b.rgb * b.a - out.rgb * out.a) * k) / alpha, alpha);
             }
         }
+        case 7u: {
+            // Stacked outside-stroke premultiplied accumulation: tex_a = acc, tex_b = base_work, tex_c = share.
+            let share = clamp(textureLoad(tex_c, gp, 0).r, 0.0, 1.0);
+            if (share > 0.0) {
+                let base = textureLoad(tex_b, gp, 0);
+                let blended = composite_fill(mode, base, vec4<f32>(u_style.color_a.rgb, 1.0), 1.0, 1.0, hdr);
+                out = out + vec4<f32>(blended.rgb * blended.a, blended.a) * share;
+            }
+        }
+        case 8u: {
+            // Finalize stacked outside strokes: tex_a = base_work, tex_b = acc_pm, tex_c = cover.
+            let cov = clamp(textureLoad(tex_c, gp, 0).r, 0.0, 1.0);
+            if (cov > 0.0) {
+                let acc_pm = textureLoad(tex_b, gp, 0);
+                let k = 1.0 - cov;
+                let alpha = out.a * k + acc_pm.a;
+                if (alpha > 0.0) {
+                    out = vec4<f32>((out.rgb * out.a * k + acc_pm.rgb) / alpha, min(alpha, 1.0));
+                } else {
+                    out = vec4<f32>(0.0);
+                }
+            }
+        }
         default: {}
     }
     return out;
+}
+
+// ---- Pass 6: Track Matte Mix (Alpha / AlphaInverted / Luma / LumaInverted) ----------------
+
+@fragment
+fn fs_track_matte_mix(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let gp = vec2<i32>(floor(pos.xy));
+    let a = textureLoad(tex_a, gp, 0);
+    let b = textureLoad(tex_b, gp, 0);
+    let m = textureLoad(tex_c, gp, 0);
+    let ma = clamp(m.a, 0.0, 1.0);
+    let luma_a = clamp(0.2126 * m.r + 0.7152 * m.g + 0.0722 * m.b, 0.0, 1.0) * ma;
+    var k = ma;
+    switch u_style.flags.y {
+        case 0u: { k = ma; }
+        case 1u: { k = 1.0 - ma; }
+        case 2u: { k = luma_a; }
+        default: { k = 1.0 - luma_a; }
+    }
+    k = clamp(k, 0.0, 1.0);
+    let wa = a.a * (1.0 - k);
+    let wb = b.a * k;
+    let alpha = wa + wb;
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>((a.rgb * wa + b.rgb * wb) / alpha, alpha);
 }

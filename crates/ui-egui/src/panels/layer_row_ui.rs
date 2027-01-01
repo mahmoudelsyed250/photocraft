@@ -41,10 +41,21 @@ pub enum Indicator {
     Link,
     IgnoreCamera,
     RefLayer,
+    TrackMatte,
+    MatteSource,
     AnimFx,
     LayerMotion,
     AnimBadge,
     Blend,
+}
+
+/// Track Matte indicator summary for one Layers panel row.
+#[derive(Clone, Debug, Default)]
+pub struct RowMatteInfo {
+    /// Display name of the matte source layer when this row has a Track Matte.
+    pub source_name: Option<String>,
+    /// Target layers referencing this row as their matte source.
+    pub target_ids: Vec<photocraft_doc::LayerId>,
 }
 
 /// Where one row's name and indicators went this frame (screen points).
@@ -110,6 +121,11 @@ pub fn shows_layer_motion_badge(l: &Layer) -> bool {
     l.anim_motion.as_deref().is_some_and(photocraft_doc::LayerMotion::has_any_keys)
 }
 
+/// Whether `l` shows the Track Matte icon badge.
+pub fn shows_track_matte_badge(l: &Layer) -> bool {
+    l.track_matte.is_some_and(|tm| tm.mode != photocraft_doc::TrackMatteMode::None)
+}
+
 /// Width the always-shown indicators of `l` take at the row's right (blend label excluded).
 pub fn reserved_width(l: &Layer) -> f32 {
     reserved_width_in(l, false)
@@ -122,6 +138,11 @@ pub fn reserved_width_in(l: &Layer, has_timeline: bool) -> f32 {
 
 /// [`reserved_width_in`] including the Reference Layer pin indicator when `is_ref_layer` is true.
 pub fn reserved_width_with_ref(l: &Layer, has_timeline: bool, is_ref_layer: bool) -> f32 {
+    reserved_width_with_matte(l, has_timeline, is_ref_layer, false)
+}
+
+/// [`reserved_width_with_ref`] including the Matte Source indicator when `is_matte_source` is true.
+pub fn reserved_width_with_matte(l: &Layer, has_timeline: bool, is_ref_layer: bool, is_matte_source: bool) -> f32 {
     let mut w = RIGHT_PAD;
     if unsupported_key(l).is_some() {
         w += ICON_W + GAP;
@@ -143,6 +164,12 @@ pub fn reserved_width_with_ref(l: &Layer, has_timeline: bool, is_ref_layer: bool
         w += ICON_W + GAP;
     }
     if is_ref_layer {
+        w += ICON_W + GAP;
+    }
+    if shows_track_matte_badge(l) {
+        w += ICON_W + GAP;
+    }
+    if is_matte_source {
         w += ICON_W + GAP;
     }
     if shows_ignore_camera_badge(l, has_timeline) {
@@ -290,6 +317,61 @@ fn paint_anim_badge_indicator(
     clicked
 }
 
+fn paint_track_matte_indicator(
+    ui: &egui::Ui,
+    t: &Tokens,
+    r: Rect,
+    l: &Layer,
+    matte_info: &RowMatteInfo,
+    actions: &mut Vec<(String, Value)>,
+) -> bool {
+    let Some(tm) = l.track_matte.filter(|tm| tm.mode != photocraft_doc::TrackMatteMode::None) else {
+        return false;
+    };
+    let color = if tm.enabled { t.accent } else { t.text_faint };
+    icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "layer-mask", 12.0, color);
+    let resp = ui.interact(r, ui.scope_id().with(("row-track-matte", l.id.0)), Sense::click());
+    let clicked = resp.clicked();
+    if clicked {
+        if ui.input(|i| i.modifiers.shift) {
+            actions.push(("layer.setTrackMatte".into(), json!({"layer": l.id.0, "enabled": !tm.enabled})));
+        } else {
+            actions.push(("layer.select".into(), json!({"layer": tm.source.0, "mode": "replace"})));
+        }
+    }
+    let src_name = matte_info.source_name.as_deref().unwrap_or("Unknown");
+    let tip = format!("{}: {} — {}", tl!(tm.mode.label()), src_name, tl!("Click to select source, Shift+Click to toggle bypass"));
+    let name = l.name.clone();
+    let resp = resp.on_hover_text(tip);
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Track Matte {name}")));
+    clicked
+}
+
+fn paint_matte_source_indicator(
+    ui: &egui::Ui,
+    t: &Tokens,
+    r: Rect,
+    l: &Layer,
+    matte_info: &RowMatteInfo,
+    actions: &mut Vec<(String, Value)>,
+) -> bool {
+    let color = if l.matte_hidden { t.text_faint } else { t.accent_text };
+    icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "contrast", 12.0, color);
+    let resp = ui.interact(r, ui.scope_id().with(("row-matte-source", l.id.0)), Sense::click());
+    let clicked = resp.clicked();
+    if clicked
+        && let Some(&first_target) = matte_info.target_ids.first()
+    {
+        actions.push(("layer.select".into(), json!({"layer": first_target.0, "mode": "replace"})));
+    }
+    let count = matte_info.target_ids.len();
+    let tip = format!("{} ({count} {}) — {}", tl!("Track Matte Source"), tl!("linked"), tl!("Click to select target"));
+    let name = l.name.clone();
+    let resp = resp.on_hover_text(tip);
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Track Matte Source {name}")));
+    clicked
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn indicators_with_ref(
     ui: &egui::Ui,
@@ -302,21 +384,25 @@ pub fn indicators_with_ref(
     is_ref_layer: bool,
     actions: &mut Vec<(String, Value)>,
 ) -> (f32, Vec<(Indicator, Rect)>, bool) {
-    let t = Tokens::get(ui.ctx());
-    let locked = l.locks.any();
-    let fx_font = theme::semibold(11.0);
-    let blend_font = FontId::proportional(10.5);
-    let has_fx = !l.effects.items.is_empty();
-    let has_smart = crate::smart_ui::has_filters(l);
-    let show_blend = l.blend != BlendMode::Normal && l.blend != BlendMode::PassThrough;
-    let fx_galley = has_fx.then(|| painter.layout_no_wrap("fx".into(), fx_font, t.text_dim));
-    let blend_galley = show_blend.then(|| painter.layout_no_wrap(tl!(l.blend.label()).into(), blend_font, t.text_faint));
+    indicators_with_matte(ui, painter, row, name_left, l, fx_open, has_timeline, is_ref_layer, &RowMatteInfo::default(), actions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_indicator_items(
+    l: &Layer,
+    has_fx: bool,
+    has_smart: bool,
+    has_timeline: bool,
+    is_ref_layer: bool,
+    has_matte_targets: bool,
+    fx_galley: Option<&Arc<Galley>>,
+    blend_galley: Option<&Arc<Galley>>,
+) -> Vec<(Indicator, f32)> {
     let mut items = Vec::new();
-    let unsupported = unsupported_key(l);
-    if unsupported.is_some() {
+    if unsupported_key(l).is_some() {
         items.push((Indicator::Unsupported, ICON_W));
     }
-    if locked {
+    if l.locks.any() {
         items.push((Indicator::Lock, ICON_W));
     }
     if has_fx || has_smart {
@@ -325,7 +411,7 @@ pub fn indicators_with_ref(
     if has_smart {
         items.push((Indicator::SmartFilters, ICON_W));
     }
-    if let Some(g) = &fx_galley {
+    if let Some(g) = fx_galley {
         items.push((Indicator::Fx, g.size().x));
     }
     if l.link_group.is_some() {
@@ -333,6 +419,12 @@ pub fn indicators_with_ref(
     }
     if is_ref_layer {
         items.push((Indicator::RefLayer, ICON_W));
+    }
+    if shows_track_matte_badge(l) {
+        items.push((Indicator::TrackMatte, ICON_W));
+    }
+    if has_matte_targets {
+        items.push((Indicator::MatteSource, ICON_W));
     }
     if shows_ignore_camera_badge(l, has_timeline) {
         items.push((Indicator::IgnoreCamera, ICON_W));
@@ -346,9 +438,72 @@ pub fn indicators_with_ref(
     if shows_anim_badge(l, has_timeline) {
         items.push((Indicator::AnimBadge, ANIM_BADGE_W));
     }
-    if let Some(g) = &blend_galley {
+    if let Some(g) = blend_galley {
         items.push((Indicator::Blend, g.size().x));
     }
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_fx_triangle_indicator(
+    ui: &egui::Ui,
+    painter: &Painter,
+    t: &Tokens,
+    r: Rect,
+    l: &Layer,
+    fx_open: bool,
+    has_smart: bool,
+    actions: &mut Vec<(String, Value)>,
+) -> bool {
+    let resp = ui.interact(r, ui.scope_id().with(("fx-disclosure", l.id.0)), Sense::click());
+    paint_triangle(painter, r.center(), fx_open, if resp.hovered() { t.text } else { t.icon });
+    let clicked = resp.clicked();
+    if clicked {
+        let all = ui.input(|i| i.modifiers.alt);
+        actions.push(("layer.setEffectsExpanded".into(), json!({"layer": l.id.0, "expanded": !fx_open, "all": all})));
+    }
+    let (verb, name) = (if fx_open { tl!("Collapse") } else { tl!("Expand") }, l.name.clone());
+    let tip = match (has_smart, fx_open) {
+        (true, true) => tl!("Hide the layer's effects and Smart Filters  ({key}-click: all layers)"),
+        (true, false) => tl!("Show the layer's effects and Smart Filters  ({key}-click: all layers)"),
+        (false, true) => tl!("Hide the layer's effects  ({key}-click: all layers)"),
+        (false, false) => tl!("Show the layer's effects  ({key}-click: all layers)"),
+    };
+    let resp = resp.on_hover_text(crate::i18n::fmt(tip, &[("key", &crate::shortcuts::pretty("Alt"))]));
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{verb} effects {name}")));
+    clicked
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn indicators_with_matte(
+    ui: &egui::Ui,
+    painter: &Painter,
+    row: Rect,
+    name_left: f32,
+    l: &Layer,
+    fx_open: bool,
+    has_timeline: bool,
+    is_ref_layer: bool,
+    matte_info: &RowMatteInfo,
+    actions: &mut Vec<(String, Value)>,
+) -> (f32, Vec<(Indicator, Rect)>, bool) {
+    let t = Tokens::get(ui.ctx());
+    let has_fx = !l.effects.items.is_empty();
+    let has_smart = crate::smart_ui::has_filters(l);
+    let show_blend = l.blend != BlendMode::Normal && l.blend != BlendMode::PassThrough;
+    let fx_galley = has_fx.then(|| painter.layout_no_wrap("fx".into(), theme::semibold(11.0), t.text_dim));
+    let blend_galley = show_blend.then(|| painter.layout_no_wrap(tl!(l.blend.label()).into(), FontId::proportional(10.5), t.text_faint));
+    let unsupported = unsupported_key(l);
+    let items = collect_indicator_items(
+        l,
+        has_fx,
+        has_smart,
+        has_timeline,
+        is_ref_layer,
+        !matte_info.target_ids.is_empty(),
+        fx_galley.as_ref(),
+        blend_galley.as_ref(),
+    );
     let (rects, name_right) = layout(row, name_left, &items);
     let mut clicked = false;
     let cy = row.center().y;
@@ -372,21 +527,11 @@ pub fn indicators_with_ref(
                 ui.interact(r, ui.scope_id().with(("row-ref-layer", l.id.0)), Sense::hover())
                     .on_hover_text(tl!("Reference Layer for Smart Fill"));
             }
-            Indicator::AnimFx => {
-                if paint_anim_fx_indicator(ui, &t, r, l, actions) {
-                    clicked = true;
-                }
-            }
-            Indicator::LayerMotion => {
-                if paint_layer_motion_indicator(ui, &t, r, l, actions) {
-                    clicked = true;
-                }
-            }
-            Indicator::AnimBadge => {
-                if paint_anim_badge_indicator(ui, painter, &t, r, l, actions) {
-                    clicked = true;
-                }
-            }
+            Indicator::TrackMatte => clicked |= paint_track_matte_indicator(ui, &t, r, l, matte_info, actions),
+            Indicator::MatteSource => clicked |= paint_matte_source_indicator(ui, &t, r, l, matte_info, actions),
+            Indicator::AnimFx => clicked |= paint_anim_fx_indicator(ui, &t, r, l, actions),
+            Indicator::LayerMotion => clicked |= paint_layer_motion_indicator(ui, &t, r, l, actions),
+            Indicator::AnimBadge => clicked |= paint_anim_badge_indicator(ui, painter, &t, r, l, actions),
             Indicator::Fx => {
                 if let Some(g) = fx_galley.clone() {
                     painter.galley(pos2(r.left(), cy - g.size().y / 2.0), g, t.text_dim);
@@ -402,27 +547,7 @@ pub fn indicators_with_ref(
                 crate::smart_ui::paint_badge(painter, r.center(), if enabled { t.icon } else { t.text_faint });
                 ui.interact(r, ui.scope_id().with(("smart-filters-badge", l.id.0)), Sense::hover()).on_hover_text(tl!("Smart Filters"));
             }
-            Indicator::FxTriangle => {
-                let resp = ui.interact(r, ui.scope_id().with(("fx-disclosure", l.id.0)), Sense::click());
-                paint_triangle(painter, r.center(), fx_open, if resp.hovered() { t.text } else { t.icon });
-                if resp.clicked() {
-                    clicked = true;
-                    let all = ui.input(|i| i.modifiers.alt);
-                    actions.push(("layer.setEffectsExpanded".into(), json!({"layer": l.id.0, "expanded": !fx_open, "all": all})));
-                }
-                let (verb, name) = (if fx_open { tl!("Collapse") } else { tl!("Expand") }, l.name.clone());
-                let tip = if has_smart && fx_open {
-                    tl!("Hide the layer's effects and Smart Filters  ({key}-click: all layers)")
-                } else if has_smart {
-                    tl!("Show the layer's effects and Smart Filters  ({key}-click: all layers)")
-                } else if fx_open {
-                    tl!("Hide the layer's effects  ({key}-click: all layers)")
-                } else {
-                    tl!("Show the layer's effects  ({key}-click: all layers)")
-                };
-                let resp = resp.on_hover_text(crate::i18n::fmt(tip, &[("key", &crate::shortcuts::pretty("Alt"))]));
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{verb} effects {name}")));
-            }
+            Indicator::FxTriangle => clicked |= paint_fx_triangle_indicator(ui, painter, &t, r, l, fx_open, has_smart, actions),
         }
     }
     (name_right, rects, clicked)
@@ -745,5 +870,42 @@ mod anim_fx_tests {
             (reserved_width_with_ref(&layer, false, false) - (base_width + ICON_W + GAP)).abs() < 1e-4,
             "reserved_width_with_ref must account for LayerMotion icon width + gap when shown"
         );
+    }
+
+    #[test]
+    fn track_matte_badges_fit_220px_without_overlap() {
+        let mut session = photocraft_engine::Session::new();
+        session.execute("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        let st = session.active().expect("active doc");
+        let lid = st.active_layer.expect("active layer");
+        let mut layer = st.doc.layer(lid).expect("layer").clone();
+        let src_id = photocraft_doc::LayerId::fresh();
+
+        let base_w = reserved_width_with_matte(&layer, false, false, false);
+        layer.track_matte = Some(photocraft_doc::TrackMatte::new(photocraft_doc::TrackMatteMode::Alpha, src_id));
+        assert!(shows_track_matte_badge(&layer));
+        assert!(
+            (reserved_width_with_matte(&layer, false, false, false) - (base_w + ICON_W + GAP)).abs() < 1e-4,
+            "TrackMatte indicator must reserve ICON_W + GAP"
+        );
+        assert!(
+            (reserved_width_with_matte(&layer, false, false, true) - (base_w + 2.0 * (ICON_W + GAP))).abs() < 1e-4,
+            "TrackMatte + MatteSource indicators must reserve 2 * (ICON_W + GAP)"
+        );
+
+        // Layout at 220px row width with name starting at x=76 (eye + thumb) and both 14px badges.
+        let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(220.0, 32.0));
+        let name_left = 76.0;
+        let items = [(Indicator::TrackMatte, ICON_W), (Indicator::MatteSource, ICON_W)];
+        let (rects, name_right) = layout(row, name_left, &items);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].0, Indicator::TrackMatte);
+        assert_eq!(rects[1].0, Indicator::MatteSource);
+        assert!((rects[0].1.width() - ICON_W).abs() < 1e-4);
+        assert!((rects[1].1.width() - ICON_W).abs() < 1e-4);
+        // No overlap between indicators, and name stays strictly to the left of both with room >= MIN_NAME_W.
+        assert!(rects[1].1.right() <= rects[0].1.left(), "MatteSource must not overlap TrackMatte");
+        assert!(name_right <= rects[1].1.left(), "layer name right limit must stay left of badges");
+        assert!(name_right - name_left >= MIN_NAME_W, "220px row must retain at least MIN_NAME_W ({MIN_NAME_W}px) for layer name");
     }
 }

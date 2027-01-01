@@ -655,6 +655,7 @@ fn build() -> Vec<CommandSpec> {
                 let neighbours = crate::layer_multi_cmds::deletion_neighbours(doc, id);
                 let before = crate::clip_group::Before::read(doc, &[id]);
                 doc.remove(id).ok_or(EngineError::NoLayer(id))?;
+                doc.prune_track_mattes();
                 crate::clip_group::settle(doc, &[], &before, false);
                 if doc.layers.is_empty() {
                     return Err(EngineError::Other("a document must keep at least one layer".into()));
@@ -820,6 +821,15 @@ fn build() -> Vec<CommandSpec> {
             r##"{"layer":id?} (no layer: every selected layer)"##,
             has_layer,
             |s, p| set_clipped(s, p, false)
+        ),
+        cmd!(
+            "layer.setTrackMatte",
+            "Track Matte",
+            [],
+            None,
+            r##"{"layer":id?,"layers":[id,...]?,"mode":"none|alpha|alphaInverted|luma|lumaInverted"?,"source":id|"above"|null?,"enabled":bool?,"invert":bool?,"showSource":bool?}"##,
+            has_layer,
+            set_track_matte
         ),
         cmd!(
             "layer.layerMask.revealAll",
@@ -1529,6 +1539,204 @@ fn build() -> Vec<CommandSpec> {
     v
 }
 
+#[derive(Clone, Copy)]
+enum TrackMatteSourceParam {
+    Clear,
+    Above,
+    Id(LayerId),
+}
+
+struct TrackMatteParams {
+    mode: Option<photocraft_doc::TrackMatteMode>,
+    source: Option<TrackMatteSourceParam>,
+    enabled: Option<bool>,
+    invert: Option<bool>,
+    show_source: Option<bool>,
+}
+
+fn parse_track_matte_targets(s: &Session, p: &Value) -> Result<Vec<LayerId>> {
+    match p.get("layers") {
+        None | Some(Value::Null) => Ok(vec![layer_param(s, p)?]),
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= 10_000 => {
+            let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+            let mut ids = Vec::with_capacity(a.len());
+            for v in a {
+                let id = v.as_u64().map(LayerId).ok_or_else(|| bad("layer.setTrackMatte", format!("`layers` holds layer ids, got {v}")))?;
+                if doc.layer(id).is_none() {
+                    return Err(EngineError::NoLayer(id));
+                }
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        }
+        Some(v) => Err(bad("layer.setTrackMatte", format!("`layers` is a non-empty list of layer ids, got {v}"))),
+    }
+}
+
+fn parse_track_matte_params(p: &Value) -> Result<TrackMatteParams> {
+    let mode = match p.get("mode") {
+        None => None,
+        Some(Value::String(s)) => Some(
+            photocraft_doc::TrackMatteMode::from_id(s)
+                .ok_or_else(|| bad("layer.setTrackMatte", format!("unknown track matte mode `{s}`")))?,
+        ),
+        Some(v) => return Err(bad("layer.setTrackMatte", format!("`mode` must be a string, got {v}"))),
+    };
+    let source = match p.get("source") {
+        None => None,
+        Some(Value::Null) => Some(TrackMatteSourceParam::Clear),
+        Some(Value::String(s)) if s == "above" => Some(TrackMatteSourceParam::Above),
+        Some(v) if v.as_u64().is_some() => v.as_u64().map(|id| TrackMatteSourceParam::Id(LayerId(id))),
+        Some(v) => return Err(bad("layer.setTrackMatte", format!("`source` must be a layer id, \"above\", or null, got {v}"))),
+    };
+    let opt_bool = |key: &str| -> Result<Option<bool>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(v) => Err(bad("layer.setTrackMatte", format!("`{key}` must be a bool, got {v}"))),
+        }
+    };
+    let params = TrackMatteParams {
+        mode,
+        source,
+        enabled: opt_bool("enabled")?,
+        invert: opt_bool("invert")?,
+        show_source: opt_bool("showSource")?,
+    };
+    if params.mode.is_none()
+        && params.source.is_none()
+        && params.enabled.is_none()
+        && params.invert.is_none()
+        && params.show_source.is_none()
+    {
+        return Err(bad("layer.setTrackMatte", "missing track matte parameters"));
+    }
+    Ok(params)
+}
+
+fn apply_track_matte_clear(doc: &mut photocraft_doc::Document, ids: &[LayerId]) -> Result<()> {
+    let mut old_sources = Vec::new();
+    for &id in ids {
+        let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        if let Some(prev) = l.track_matte.take() {
+            old_sources.push(prev.source);
+        }
+    }
+    for old_src in old_sources {
+        if !doc.is_matte_source(old_src)
+            && let Some(src) = doc.layer_mut(old_src)
+        {
+            src.matte_hidden = false;
+        }
+    }
+    Ok(())
+}
+
+fn apply_track_matte_assign(
+    doc: &mut photocraft_doc::Document,
+    ids: &[LayerId],
+    mode: Option<photocraft_doc::TrackMatteMode>,
+    source: Option<TrackMatteSourceParam>,
+    enabled: Option<bool>,
+) -> Result<()> {
+    let mut old_sources = Vec::new();
+    for &target_id in ids {
+        let existing = doc.layer(target_id).ok_or(EngineError::NoLayer(target_id))?.track_matte;
+        let eff_mode = mode
+            .or_else(|| existing.map(|tm| tm.mode).filter(|&m| m != photocraft_doc::TrackMatteMode::None))
+            .unwrap_or(photocraft_doc::TrackMatteMode::Alpha);
+        let src_id = match source {
+            Some(TrackMatteSourceParam::Above) => doc
+                .layer_above_in_stack(target_id)
+                .ok_or_else(|| bad("layer.setTrackMatte", format!("no eligible layer above layer {}", target_id.0)))?,
+            Some(TrackMatteSourceParam::Id(sid)) => sid,
+            Some(TrackMatteSourceParam::Clear) => continue,
+            None => existing
+                .map(|tm| tm.source)
+                .or_else(|| doc.layer_above_in_stack(target_id))
+                .ok_or_else(|| bad("layer.setTrackMatte", format!("no track matte source specified for layer {}", target_id.0)))?,
+        };
+        if doc.layer(src_id).is_none() {
+            return Err(bad("layer.setTrackMatte", format!("unknown matte source layer {}", src_id.0)));
+        }
+        if !doc.can_use_as_matte_source(target_id, src_id) {
+            return Err(bad(
+                "layer.setTrackMatte",
+                format!("layer {} cannot be used as track matte source for layer {}", src_id.0, target_id.0),
+            ));
+        }
+        if let Some(prev) = existing
+            && prev.source != src_id
+        {
+            old_sources.push(prev.source);
+        }
+        let eff_enabled = enabled.unwrap_or_else(|| existing.is_none_or(|tm| tm.enabled));
+        let target = doc.layer_mut(target_id).ok_or(EngineError::NoLayer(target_id))?;
+        target.track_matte = Some(photocraft_doc::TrackMatte { mode: eff_mode, source: src_id, enabled: eff_enabled });
+        if let Some(src) = doc.layer_mut(src_id) {
+            src.matte_hidden = true;
+        }
+    }
+    for old_src in old_sources {
+        if !doc.is_matte_source(old_src)
+            && let Some(src) = doc.layer_mut(old_src)
+        {
+            src.matte_hidden = false;
+        }
+    }
+    Ok(())
+}
+
+fn set_track_matte(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = parse_track_matte_targets(s, p)?;
+    let params = parse_track_matte_params(p)?;
+    s.edit("Track Matte", |doc, _| {
+        let clears = params.mode == Some(photocraft_doc::TrackMatteMode::None) || matches!(params.source, Some(TrackMatteSourceParam::Clear));
+        if clears {
+            apply_track_matte_clear(doc, &ids)?;
+        } else if params.mode.is_some() || params.source.is_some() {
+            apply_track_matte_assign(doc, &ids, params.mode, params.source, params.enabled)?;
+        }
+        if params.invert == Some(true) {
+            for &id in &ids {
+                if let Some(tm) = doc.layer_mut(id).and_then(|l| l.track_matte.as_mut()) {
+                    tm.mode = tm.mode.inverted();
+                }
+            }
+        }
+        if let Some(en) = params.enabled
+            && !clears
+            && params.mode.is_none()
+            && params.source.is_none()
+        {
+            for &id in &ids {
+                if let Some(tm) = doc.layer_mut(id).and_then(|l| l.track_matte.as_mut()) {
+                    tm.enabled = en;
+                }
+            }
+        }
+        if let Some(show) = params.show_source {
+            let mut source_ids = Vec::new();
+            for &id in &ids {
+                if let Some(tm) = doc.layer(id).and_then(|l| l.track_matte) {
+                    source_ids.push(tm.source);
+                } else if doc.is_matte_source(id) {
+                    source_ids.push(id);
+                }
+            }
+            for sid in source_ids {
+                if let Some(src) = doc.layer_mut(sid) {
+                    src.matte_hidden = !show;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "layers": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))
+}
+
 /// A command whose `run` panics on purpose, so the last-resort guard in `jobs::dispatch`
 /// can be tested (REL-3). Test builds only: `commands::build` pushes it under `cfg(test)`.
 #[cfg(test)]
@@ -1596,5 +1804,79 @@ mod parse_hex_tests {
         let g = 15.0 / 255.0;
         assert_eq!(parse_hex("#0f0f0f"), Some([g, g, g, 1.0]));
         assert_eq!(parse_hex("#0f0f0fff"), Some([g, g, g, 1.0]));
+    }
+}
+
+#[cfg(test)]
+mod track_matte_cmd_tests {
+    use photocraft_doc::{TrackMatte, TrackMatteMode};
+
+    use super::*;
+
+    #[test]
+    fn track_matte_shared_delete_undo_and_cycle_rejection() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+        let t1 = LayerId(s.execute("layer.new.layer", json!({"name": "Target1"})).unwrap()["layer"].as_u64().unwrap());
+        let t2 = LayerId(s.execute("layer.new.layer", json!({"name": "Target2"})).unwrap()["layer"].as_u64().unwrap());
+        let matte = LayerId(s.execute("layer.new.layer", json!({"name": "SharedMatte"})).unwrap()["layer"].as_u64().unwrap());
+
+        // Assign 1 shared matte to 2 targets in one command.
+        s.execute(
+            "layer.setTrackMatte",
+            json!({"layers": [t1.0, t2.0], "mode": "alpha", "source": matte.0}),
+        )
+        .unwrap();
+        {
+            let doc = &s.active().unwrap().doc;
+            assert_eq!(doc.layer(t1).unwrap().track_matte, Some(TrackMatte::new(TrackMatteMode::Alpha, matte)));
+            assert_eq!(doc.layer(t2).unwrap().track_matte, Some(TrackMatte::new(TrackMatteMode::Alpha, matte)));
+            let m = doc.layer(matte).unwrap();
+            assert!(m.matte_hidden, "matte source must auto-hide via matte_hidden");
+            assert!(m.visible, "matte source must keep visible == true for editing");
+        }
+
+        // Reject self-link and indirect cycle (matte -> t1 while t1 -> matte).
+        assert!(matches!(
+            s.execute("layer.setTrackMatte", json!({"layer": t1.0, "mode": "alpha", "source": t1.0})),
+            Err(EngineError::BadParams { .. })
+        ));
+        assert!(matches!(
+            s.execute("layer.setTrackMatte", json!({"layer": matte.0, "mode": "luma", "source": t1.0})),
+            Err(EngineError::BadParams { .. })
+        ));
+
+        // Reject ancestor/descendant link (group containing child).
+        let child = LayerId(s.execute("layer.new.layer", json!({"name": "Child"})).unwrap()["layer"].as_u64().unwrap());
+        let group = LayerId(s.execute("layer.groupLayers", json!({"layer": child.0})).unwrap()["layer"].as_u64().unwrap());
+        assert!(matches!(
+            s.execute("layer.setTrackMatte", json!({"layer": child.0, "mode": "alpha", "source": group.0})),
+            Err(EngineError::BadParams { .. })
+        ));
+        assert!(matches!(
+            s.execute("layer.setTrackMatte", json!({"layer": group.0, "mode": "alpha", "source": child.0})),
+            Err(EngineError::BadParams { .. })
+        ));
+
+        // Deleting the shared matte unlinks both targets atomically in 1 Undo step.
+        let steps_before = s.active().unwrap().history.past_len();
+        s.execute("layer.delete", json!({"layer": matte.0})).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), steps_before + 1);
+        {
+            let doc = &s.active().unwrap().doc;
+            assert!(doc.layer(matte).is_none());
+            assert_eq!(doc.layer(t1).unwrap().track_matte, None);
+            assert_eq!(doc.layer(t2).unwrap().track_matte, None);
+        }
+
+        // 1 Undo restores both the matte source and both target links cleanly.
+        s.execute("edit.undo", json!({})).unwrap();
+        {
+            let doc = &s.active().unwrap().doc;
+            let m = doc.layer(matte).expect("matte restored");
+            assert!(m.matte_hidden && m.visible);
+            assert_eq!(doc.layer(t1).unwrap().track_matte, Some(TrackMatte::new(TrackMatteMode::Alpha, matte)));
+            assert_eq!(doc.layer(t2).unwrap().track_matte, Some(TrackMatte::new(TrackMatteMode::Alpha, matte)));
+        }
     }
 }

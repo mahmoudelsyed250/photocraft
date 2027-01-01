@@ -28,7 +28,7 @@ pub(crate) fn composite_stack_at(layers: &[Layer], backdrop: &mut Buffer, cx: &C
             j += 1;
         }
         let clipped = &layers[i + 1..j];
-        if base.visible {
+        if base.visible && !base.matte_hidden {
             let ko = advanced::knockout_target(base, floor.as_ref(), backdrop.rect, cx, scope);
             composite_layer(base, clipped, backdrop, cx, ko.as_deref(), scope);
             if let (LayerContent::Adjustment(_), Some(q)) = (&base.content, adjustment_quantum(cx.depth)) {
@@ -126,6 +126,8 @@ pub fn occludes_below(layer: &Layer, mode: photocraft_color::ColorMode) -> bool 
     opaque
         && !cached
         && layer.visible
+        && !layer.matte_hidden
+        && layer.track_matte.is_none()
         && !layer.clipped
         && layer.blend == photocraft_color::BlendMode::Normal
         && layer.opacity >= 1.0
@@ -256,9 +258,83 @@ fn apply_blend_if(layer: &Layer, before: &Buffer, out: &mut Buffer, world_affine
     }
 }
 
-/// Composite `layer` (plus its clipping group) onto `backdrop`, honouring its channel restrictions
-/// and Blend If, and knocking out to `ko` when it has a knockout (see [`advanced`]).
+/// Ancestor-only world affine transform of `layer_id` at `frame` (excludes `layer_id`'s own
+/// local transform because `composite_layer_plain` composes `layer_local_affine` onto `scope`).
+fn ancestor_world_affine(doc: &photocraft_doc::Document, layer_id: photocraft_doc::LayerId, frame: usize) -> Affine {
+    let Some(path) = doc.path_of(layer_id) else {
+        return Affine::IDENTITY;
+    };
+    let canvas = doc.bounds();
+    let mut world = Affine::IDENTITY;
+    for len in 1..path.len() {
+        let Some(prefix) = path.get(..len) else {
+            break;
+        };
+        let Some(ancestor) = doc.layer_at(prefix) else {
+            break;
+        };
+        let local = layer_local_affine(ancestor, canvas, frame);
+        if !affine_is_identity(&local) {
+            world = local.then(&world);
+        }
+    }
+    world
+}
+
+/// Evaluates `source` in full world space over `backdrop.rect` at `track_matte_depth + 1` and
+/// premultiplied-mixes `before` -> `backdrop` by the Track Matte coverage `k`.
+fn apply_track_matte(mode: photocraft_doc::TrackMatteMode, source: &Layer, before: &Buffer, backdrop: &mut Buffer, cx: &Ctx) {
+    if matches!(source.content, LayerContent::Adjustment(_)) {
+        return;
+    }
+    let anc_affine = cx.doc.map_or(Affine::IDENTITY, |doc| ancestor_world_affine(doc, source.id, cx.anim_frame));
+    let mut cloned = source.clone();
+    cloned.visible = true;
+    cloned.matte_hidden = false;
+    cloned.clipped = false;
+    cloned.blend = BlendMode::Normal;
+    let child_cx = cx.child_for_track_matte();
+    let mut matte_buf = Buffer::transparent(backdrop.rect);
+    let matte_scope = advanced::Scope { root: false, isolated: true, world_affine: anc_affine };
+    composite_layer(&cloned, &[], &mut matte_buf, &child_cx, None, matte_scope);
+    for ((p, a), m) in backdrop.px.iter_mut().zip(&before.px).zip(&matte_buf.px) {
+        let ma = m[3].clamp(0.0, 1.0);
+        let luma_a = (0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]).clamp(0.0, 1.0) * ma;
+        let k = match mode {
+            photocraft_doc::TrackMatteMode::None | photocraft_doc::TrackMatteMode::Alpha => ma,
+            photocraft_doc::TrackMatteMode::AlphaInverted => 1.0 - ma,
+            photocraft_doc::TrackMatteMode::Luma => luma_a,
+            photocraft_doc::TrackMatteMode::LumaInverted => 1.0 - luma_a,
+        }
+        .clamp(0.0, 1.0);
+        let b = *p;
+        let wa = a[3] * (1.0 - k);
+        let wb = b[3] * k;
+        let alpha = wa + wb;
+        *p = if alpha > 0.0 {
+            [(a[0] * wa + b[0] * wb) / alpha, (a[1] * wa + b[1] * wb) / alpha, (a[2] * wa + b[2] * wb) / alpha, alpha]
+        } else {
+            [0.0; 4]
+        };
+    }
+}
+
+/// Composite `layer` (plus its clipping group) onto `backdrop`, honouring its Track Matte,
+/// channel restrictions and Blend If, and knocking out to `ko` when it has a knockout.
 pub(crate) fn composite_layer(layer: &Layer, clipped: &[Layer], backdrop: &mut Buffer, cx: &Ctx, ko: Option<&Buffer>, scope: advanced::Scope) {
+    let active_matte = layer
+        .track_matte
+        .filter(|tm| tm.is_active())
+        .filter(|_| cx.track_matte_depth < 2)
+        .and_then(|tm| cx.doc.and_then(|d| d.layer(tm.source)).map(|src| (tm, src)));
+    let matte_before = active_matte.as_ref().map(|_| backdrop.clone());
+    composite_layer_unmatted(layer, clipped, backdrop, cx, ko, scope);
+    if let (Some((tm, source)), Some(before)) = (active_matte, matte_before) {
+        apply_track_matte(tm.mode, source, &before, backdrop, cx);
+    }
+}
+
+fn composite_layer_unmatted(layer: &Layer, clipped: &[Layer], backdrop: &mut Buffer, cx: &Ctx, ko: Option<&Buffer>, scope: advanced::Scope) {
     // Blend Clipped Layers as Group off: the base alone, then each clipped layer in its own mode.
     if advanced::clips_individually(layer, clipped) {
         advanced::composite_clipped_individually(layer, clipped, backdrop, cx, ko, scope);
@@ -841,5 +917,88 @@ fn blend_span_g(dst: &mut [[f32; 4]], src: &[[f32; 4]], x0: i32, y: i32, mode: B
             continue;
         }
         *b = blend::composite_gamma(mode, *b, s, opacity, gamma);
+    }
+}
+
+#[cfg(test)]
+mod track_matte_tests {
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::{AnimFxDrift, Document, Layer, LayerAnimFx, LayerMask, Timeline, TrackMatte, TrackMatteMode};
+    use photocraft_geom::{Rect, Size};
+    use photocraft_raster::from_rgba;
+
+    use crate::render_at_frame;
+
+    fn solid_rect_layer(name: &str, r: Rect, rgba: [f32; 4]) -> Layer {
+        let mut l = Layer::raster(name, PixelFormat::RGBA8);
+        if let Some(s) = l.surface_mut() {
+            let px = from_rgba(&s.format(), rgba);
+            s.fill_rect(r, &px);
+        }
+        l
+    }
+
+    #[test]
+    fn track_matte_four_modes_and_layer_mask_intersection() {
+        let mut doc = Document::new("tm-cpu", Size::new(16, 16), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(Timeline::new(24, 24.0));
+
+        // Target fills entire 16x16 with opaque red [1, 0, 0, 1].
+        let mut target = solid_rect_layer("Target", Rect::new(0, 0, 16, 16), [1.0, 0.0, 0.0, 1.0]);
+        // Matte covers x in 0..8 with mid-gray [0.5, 0.5, 0.5, 1.0] (luma = 0.5, alpha = 1.0); x in 8..16 is transparent.
+        let mut matte = solid_rect_layer("Matte", Rect::new(0, 0, 8, 16), [0.5, 0.5, 0.5, 1.0]);
+        matte.matte_hidden = true;
+        let matte_id = matte.id;
+
+        target.track_matte = Some(TrackMatte::new(TrackMatteMode::Alpha, matte_id));
+        doc.layers.push(target);
+        doc.layers.push(matte);
+
+        let sample = |doc: &Document, frame: usize, x: i32, y: i32| -> [f32; 4] {
+            let buf = render_at_frame(doc, Rect::new(0, 0, 16, 16), frame);
+            buf.px[(y as usize) * 16 + (x as usize)]
+        };
+
+        // 1. Alpha matte: x=2 has alpha=1 (red shown, NOT gray matte); x=12 has alpha=0 (hidden).
+        let p_in = sample(&doc, 0, 2, 2);
+        let p_out = sample(&doc, 0, 12, 2);
+        assert!((p_in[0] - 1.0).abs() < 0.02 && (p_in[3] - 1.0).abs() < 0.02, "Alpha inside: {p_in:?}");
+        assert!(p_out[3] < 0.01, "Alpha outside must be transparent (matte_hidden suppresses direct matte): {p_out:?}");
+
+        // 2. AlphaInverted: x=2 hidden, x=12 shown.
+        doc.layers[0].track_matte = Some(TrackMatte::new(TrackMatteMode::AlphaInverted, matte_id));
+        assert!(sample(&doc, 0, 2, 2)[3] < 0.01);
+        assert!((sample(&doc, 0, 12, 2)[3] - 1.0).abs() < 0.02);
+
+        // 3. Luma: x=2 has gray 0.5 -> alpha ~ 0.5; x=12 has alpha=0 -> 0.
+        doc.layers[0].track_matte = Some(TrackMatte::new(TrackMatteMode::Luma, matte_id));
+        let p_luma = sample(&doc, 0, 2, 2);
+        assert!((p_luma[3] - 0.5).abs() < 0.03, "Luma inside expected ~0.5, got {p_luma:?}");
+        assert!(sample(&doc, 0, 12, 2)[3] < 0.01);
+
+        // 4. LumaInverted: x=2 has 1 - 0.5 = 0.5; x=12 has 1.0.
+        doc.layers[0].track_matte = Some(TrackMatte::new(TrackMatteMode::LumaInverted, matte_id));
+        assert!((sample(&doc, 0, 2, 2)[3] - 0.5).abs() < 0.03);
+        assert!((sample(&doc, 0, 12, 2)[3] - 1.0).abs() < 0.02);
+
+        // 5. Intersection with regular LayerMask on target (y in 0..8 revealed, y in 8..16 hidden).
+        doc.layers[0].track_matte = Some(TrackMatte::new(TrackMatteMode::Alpha, matte_id));
+        let mut lm = LayerMask::hide_all();
+        lm.surface.fill_rect(Rect::new(0, 0, 16, 8), &[1.0]);
+        doc.layers[0].mask = Some(lm);
+        assert!((sample(&doc, 0, 2, 2)[3] - 1.0).abs() < 0.02, "inside both matte and layer mask");
+        assert!(sample(&doc, 0, 2, 12)[3] < 0.01, "inside matte but outside layer mask");
+        assert!(sample(&doc, 0, 12, 2)[3] < 0.01, "outside matte but inside layer mask");
+
+        // 6. Matte source Anim FX (Drift shifting +8 px at 8 px/sec over 1 sec = frame 24) is preserved, not stripped!
+        doc.layers[0].mask = None;
+        doc.layers[1].anim_fx = Some(Box::new(LayerAnimFx {
+            enabled: true,
+            drift: AnimFxDrift { enabled: true, speed_x_px_s: 8.0, speed_y_px_s: 0.0, wrap_x: false, wrap_y: false },
+            ..Default::default()
+        }));
+        // At frame 24 (t = 1.0s), matte shifted +8px right from 0..8 to 8..16!
+        assert!(sample(&doc, 24, 2, 2)[3] < 0.01, "shifted matte should leave x=2 transparent");
+        assert!((sample(&doc, 24, 12, 2)[3] - 1.0).abs() < 0.02, "shifted matte should reveal x=12");
     }
 }

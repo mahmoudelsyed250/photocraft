@@ -222,6 +222,8 @@ impl Document {
         }
         canon_f32_bits(l.fill_opacity).hash(h);
         l.clipped.hash(h);
+        l.track_matte.hash(h);
+        l.matte_hidden.hash(h);
         l.ignore_camera.hash(h);
         canon_f32_bits(l.z_depth).hash(h);
         l.maintain_size.hash(h);

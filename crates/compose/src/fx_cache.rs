@@ -75,6 +75,8 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
     // Blend If and knockout change the composite a styled group's shape comes from.
     layer.advanced.hash(h);
     layer.blend_if.hash(h);
+    layer.track_matte.hash(h);
+    layer.matte_hidden.hash(h);
     if let Some(fx) = layer.anim_fx.as_deref() {
         true.hash(h);
         fx.hash_scalars_into(h);

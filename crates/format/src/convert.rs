@@ -134,6 +134,30 @@ fn remap_anim_fx_layer_refs(layers: &mut [Layer], id_map: &std::collections::Has
     }
 }
 
+fn remap_track_matte_layer_refs(layers: &mut [Layer], id_map: &std::collections::HashMap<u64, LayerId>, depth: usize) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    let mut missing = false;
+    for layer in layers {
+        if let Some(tm) = layer.track_matte.as_mut() {
+            if tm.mode == photocraft_doc::TrackMatteMode::None {
+                layer.track_matte = None;
+                missing = true;
+            } else if let Some(&mapped) = id_map.get(&tm.source.0) {
+                tm.source = mapped;
+            } else {
+                layer.track_matte = None;
+                missing = true;
+            }
+        }
+        if let LayerContent::Group(g) = &mut layer.content {
+            missing |= remap_track_matte_layer_refs(&mut g.children, id_map, depth + 1);
+        }
+    }
+    missing
+}
+
 fn opt_blob(b: &Option<Arc<Vec<u8>>>, sink: &mut dyn Sink) -> Option<Hash> {
     b.as_ref().map(|b| sink.blob(b))
 }
@@ -285,6 +309,8 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         anim_fx: l.anim_fx.as_deref().map(|fx| anim_fx_m(fx, sink)),
         anim_motion: l.anim_motion.as_deref().filter(|m| !m.is_empty()).cloned(),
         anim_puppet: l.anim_puppet.as_deref().filter(|p| !p.is_empty()).cloned(),
+        track_matte: l.track_matte,
+        matte_hidden: l.matte_hidden,
     }
 }
 
@@ -796,6 +822,8 @@ impl Loader<'_> {
             anim_fx,
             anim_motion,
             anim_puppet,
+            track_matte: m.track_matte,
+            matte_hidden: m.matte_hidden,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -826,6 +854,7 @@ impl Loader<'_> {
         }
         let mut layers = m.layers.iter().map(|l| self.layer(l, 0)).collect::<Result<Vec<_>>>()?;
         remap_anim_fx_layer_refs(&mut layers, &self.id_map, 0);
+        let missing_track_matte = remap_track_matte_layer_refs(&mut layers, &self.id_map, 0);
         let mut channels = Vec::with_capacity(m.channels.len());
         for c in &m.channels {
             channels.push(self.channel(c)?);
@@ -976,6 +1005,9 @@ impl Loader<'_> {
             slices,
         };
         doc.sync_legacy_timeline_camera();
+        if missing_track_matte || doc.has_active_track_matte() || doc.has_matte_hidden_layers() {
+            doc.prune_track_mattes();
+        }
         Ok(doc)
     }
 
@@ -1733,5 +1765,50 @@ mod tests {
         let fx = loaded.layers[0].anim_fx.as_deref().expect("fx");
         assert_eq!(fx.timing.step_frames, 300);
         assert_eq!(fx.line_boil.hold_frames, 500);
+    }
+
+    #[test]
+    fn pcraft_round_trips_track_matte_and_loads_legacy_default() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{TrackMatte, TrackMatteMode};
+        use photocraft_geom::Size;
+
+        let mut doc = Document::new("track-matte-io", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        let mut matte = Layer::raster("MatteSrc", PixelFormat::RGBA8);
+        matte.matte_hidden = true;
+        let matte_id = matte.id;
+        let mut target = Layer::raster("Target", PixelFormat::RGBA8);
+        target.track_matte = Some(TrackMatte { mode: TrackMatteMode::LumaInverted, source: matte_id, enabled: false });
+        doc.layers.push(target);
+        doc.layers.push(matte);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save track matte");
+        let loaded_same = crate::load_from_bytes(&bytes).expect("load preserve ids");
+        assert_eq!(
+            loaded_same.layers[0].track_matte,
+            Some(TrackMatte { mode: TrackMatteMode::LumaInverted, source: matte_id, enabled: false })
+        );
+        assert!(loaded_same.layers[1].matte_hidden);
+
+        // Reload with remapped IDs: track_matte.source follows the new matte ID.
+        let remapped = crate::load_from_bytes_with(&bytes, &crate::LoadOptions { preserve_ids: false, ..Default::default() })
+            .expect("load remapped");
+        let new_matte_id = remapped.layers[1].id;
+        assert_ne!(new_matte_id, matte_id);
+        let remapped_tm = remapped.layers[0].track_matte.expect("remapped track matte");
+        assert_eq!(remapped_tm.source, new_matte_id);
+        assert_eq!(remapped_tm.mode, TrackMatteMode::LumaInverted);
+        assert!(!remapped_tm.enabled);
+        assert!(remapped.layers[1].matte_hidden);
+
+        // Legacy LayerM JSON without `track_matte` and `matte_hidden` loads as None / false.
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+        let mut val = serde_json::to_value(&manifest.document.layers[0]).expect("layer json");
+        let obj = val.as_object_mut().expect("obj");
+        obj.remove("track_matte");
+        obj.remove("matte_hidden");
+        let legacy: LayerM = serde_json::from_value(val).expect("legacy layer");
+        assert_eq!(legacy.track_matte, None);
+        assert!(!legacy.matte_hidden);
     }
 }

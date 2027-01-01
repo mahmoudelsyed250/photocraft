@@ -161,6 +161,7 @@ struct RenderFrameCtx<'a> {
     is_interactive_draft: bool,
     max_dim: u32,
     allow_ref_layers: bool,
+    matte_depth: u8,
     pool_uniforms: bool,
 }
 
@@ -230,6 +231,7 @@ struct Pipelines {
     style_extract_alpha_r8: wgpu::RenderPipeline,
     style_extract_alpha_r16f: Option<wgpu::RenderPipeline>,
     style_apply: wgpu::RenderPipeline,
+    track_matte_mix: wgpu::RenderPipeline,
 }
 
 /// Self-contained wgpu animation compositor for LayerPuppet, LayerAnimFx, and LayerMotion.
@@ -447,6 +449,7 @@ impl AnimGpuRenderer {
             is_interactive_draft,
             max_dim,
             allow_ref_layers: true,
+            matte_depth: 0,
             pool_uniforms: false,
         };
         let mut stats = Stats { chunks: 1, ..Stats::default() };
@@ -546,6 +549,7 @@ impl AnimGpuRenderer {
             is_interactive_draft,
             max_dim,
             allow_ref_layers: true,
+            matte_depth: 0,
             pool_uniforms: true,
         };
 
@@ -1429,6 +1433,37 @@ impl AnimGpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_track_matte_tex(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        source_id: LayerId,
+        dst_rect: Rect,
+        stats: &mut Stats,
+    ) -> Result<Option<Tex>, Unsupported> {
+        if rctx.matte_depth >= 2 {
+            return Ok(None);
+        }
+        let Some(src_layer) = rctx.doc.layer(source_id) else {
+            return Ok(None);
+        };
+        if matches!(src_layer.content, LayerContent::Adjustment(_)) {
+            return Ok(None);
+        }
+        let anc_affine = ancestor_world_affine(rctx.doc, source_id, rctx.frame);
+        let mut cloned = src_layer.clone();
+        cloned.visible = true;
+        cloned.matte_hidden = false;
+        cloned.clipped = false;
+        cloned.blend = BlendMode::Normal;
+
+        let matte_rctx = RenderFrameCtx { matte_depth: rctx.matte_depth + 1, ..*rctx };
+        let matte_acc = self.acquire_cleared_acc(rctx.device, encoder, [dst_rect.width(), dst_rect.height()]);
+        let finished = self.render_layer_unit(&matte_rctx, encoder, &cloned, &[], matte_acc, dst_rect, anc_affine, stats)?;
+        Ok(Some(finished))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_motion_mask(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
@@ -2126,6 +2161,57 @@ impl AnimGpuRenderer {
         ancestor_affine: Affine,
         stats: &mut Stats,
     ) -> Result<Tex, Unsupported> {
+        let active_matte = layer
+            .track_matte
+            .filter(|tm| tm.is_active())
+            .filter(|_| rctx.matte_depth < 2)
+            .filter(|tm| rctx.doc.layer(tm.source).is_some());
+        let Some(tm) = active_matte else {
+            return self.render_layer_unit_inner(rctx, encoder, layer, clipped, backdrop, dst_rect, ancestor_affine, stats);
+        };
+        let (ww, wh) = (dst_rect.width(), dst_rect.height());
+        let before = self.acquire_acc(rctx.device, [ww, wh]);
+        let extent = wgpu::Extent3d { width: ww, height: wh, depth_or_array_layers: 1 };
+        encoder.copy_texture_to_texture(backdrop.texture.as_image_copy(), before.texture.as_image_copy(), extent);
+        let after = self.render_layer_unit_inner(rctx, encoder, layer, clipped, backdrop, dst_rect, ancestor_affine, stats)?;
+        let Some(matte_tex) = self.render_track_matte_tex(rctx, encoder, tm.source, dst_rect, stats)? else {
+            self.release_acc(before);
+            return Ok(after);
+        };
+        let dst = self.acquire_acc(rctx.device, [ww, wh]);
+        self.dispatch_style_pass(
+            rctx,
+            encoder,
+            StylePassKind::TrackMatteMix,
+            &before.view,
+            &after.view,
+            &matte_tex.view,
+            &dst.view,
+            StyleUniformParams {
+                fx_rect: dst_rect,
+                style_op: track_matte_mode_u32(tm.mode),
+                ..StyleUniformParams::default()
+            },
+            stats,
+        );
+        self.release_acc(before);
+        self.release_acc(after);
+        self.release_acc(matte_tex);
+        Ok(dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layer_unit_inner(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        clipped: &[Layer],
+        backdrop: Tex,
+        dst_rect: Rect,
+        ancestor_affine: Affine,
+        stats: &mut Stats,
+    ) -> Result<Tex, Unsupported> {
         let pose = layer_local_pose(layer, rctx.frame);
         let eff_opacity = (layer.opacity * pose.opacity).clamp(0.0, 1.0);
         if eff_opacity <= 0.0 {
@@ -2246,6 +2332,7 @@ impl AnimGpuRenderer {
                 }
             }
             StylePassKind::Apply => &self.pipes.style_apply,
+            StylePassKind::TrackMatteMix => &self.pipes.track_matte_mix,
         };
         draw_fullscreen(encoder, dst_view, pipe, &bg, "pc_anim_style");
         stats.passes += 1;
@@ -2283,7 +2370,8 @@ impl AnimGpuRenderer {
             },
             stats,
         );
-        let mut step = (max_radius.ceil().max(1.0) as u32).next_power_of_two().clamp(1, 64);
+        let eff_radius = if rctx.is_interactive_draft { max_radius.min(32.0) } else { max_radius };
+        let mut step = (eff_radius.ceil().max(1.0) as u32).next_power_of_two().clamp(1, 128);
         while step >= 1 {
             self.dispatch_style_pass(
                 rctx,
@@ -2429,9 +2517,11 @@ impl AnimGpuRenderer {
         let rad = angle.to_radians();
         let dx = (-rad.cos() * s.distance).round();
         let dy = (rad.sin() * s.distance).round();
-        let (r, bw) = photocraft_compose::effects::spread_split(s.size, s.spread);
+        let (r_raw, bw) = photocraft_compose::effects::spread_split(s.size, s.spread);
+        let r = if rctx.is_interactive_draft { r_raw.min(32.0) } else { r_raw };
+        let blur_sigma = style_blur_sigma(bw, rctx.is_interactive_draft);
         if dx == 0.0 && dy == 0.0 && r <= 0.0 && bw > 1.0 {
-            return self.run_blur_gpu(rctx, encoder, &layer_tex.view, fw, fh, self.formats.map, true, bw * 0.816, true, stats);
+            return self.run_blur_gpu(rctx, encoder, &layer_tex.view, fw, fh, self.formats.map, true, blur_sigma, true, stats);
         }
         let dummy = self.dummy_rgba.view.clone();
         let mut map = self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &dummy, fx_rect, 0, [dx, dy], 0.0, false, stats);
@@ -2443,7 +2533,7 @@ impl AnimGpuRenderer {
             map = dil;
         }
         if bw > 1.0 {
-            let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, bw * 0.816, true, stats);
+            let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, blur_sigma, true, stats);
             self.release_scratch(fw, fh, self.formats.map, map);
             map = blurred;
         }
@@ -2462,20 +2552,22 @@ impl AnimGpuRenderer {
         stats: &mut Stats,
     ) -> Tex {
         let (fw, fh) = (fx_rect.width(), fx_rect.height());
-        let (r, bw) = photocraft_compose::effects::spread_split(g.size, g.spread);
+        let (r_raw, bw) = photocraft_compose::effects::spread_split(g.size, g.spread);
+        let r = if rctx.is_interactive_draft { r_raw.min(32.0) } else { r_raw };
+        let blur_sigma = style_blur_sigma(bw, rctx.is_interactive_draft);
         if r > 0.0
             && let Some(jfa) = outside_jfa
         {
             let mut map = self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &jfa.view, fx_rect, 2, [0.0, 0.0], r, false, stats);
             if bw > 1.0 {
-                let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, bw * 0.816, true, stats);
+                let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, blur_sigma, true, stats);
                 self.release_scratch(fw, fh, self.formats.map, map);
                 map = blurred;
             }
             return map;
         }
         if bw > 1.0 {
-            return self.run_blur_gpu(rctx, encoder, &layer_tex.view, fw, fh, self.formats.map, true, bw * 0.816, true, stats);
+            return self.run_blur_gpu(rctx, encoder, &layer_tex.view, fw, fh, self.formats.map, true, blur_sigma, true, stats);
         }
         let dummy = self.dummy_rgba.view.clone();
         self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &dummy, fx_rect, 0, [0.0, 0.0], 0.0, false, stats)
@@ -2492,7 +2584,9 @@ impl AnimGpuRenderer {
         stats: &mut Stats,
     ) -> Tex {
         let (fw, fh) = (fx_rect.width(), fx_rect.height());
-        let (r, bw) = photocraft_compose::effects::spread_split(g.size, g.spread);
+        let (r_raw, bw) = photocraft_compose::effects::spread_split(g.size, g.spread);
+        let r = if rctx.is_interactive_draft { r_raw.min(32.0) } else { r_raw };
+        let blur_sigma = style_blur_sigma(bw, rctx.is_interactive_draft);
         let dummy = self.dummy_rgba.view.clone();
         let mut map = self.run_style_extract_alpha(rctx, encoder, &layer_tex.view, &dummy, fx_rect, 1, [0.0, 0.0], 0.0, false, stats);
         if r > 0.0 {
@@ -2503,7 +2597,7 @@ impl AnimGpuRenderer {
             map = dil;
         }
         if bw > 1.0 {
-            let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, bw * 0.816, true, stats);
+            let blurred = self.run_blur_gpu(rctx, encoder, &map.view, fw, fh, self.formats.map, false, blur_sigma, true, stats);
             self.release_scratch(fw, fh, self.formats.map, map);
             map = blurred;
         }
@@ -2763,6 +2857,143 @@ impl AnimGpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn apply_style_outside_strokes(
+        &mut self,
+        rctx: &RenderFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        strokes: &[&StrokeFx],
+        lay: &Tex,
+        jfa: &Tex,
+        work: Tex,
+        work_rect: Rect,
+        hdr_flag: u32,
+        stats: &mut Stats,
+    ) -> Tex {
+        let outside_strokes: Vec<(&StrokeFx, f32, [f32; 3])> = strokes
+            .iter()
+            .copied()
+            .filter_map(|st| {
+                let (_, out_w) = stroke_widths(st);
+                if out_w <= 0.0 {
+                    return None;
+                }
+                let FxPaint::Color(c) = &st.paint else { return None };
+                Some((st, out_w, c.to_rgb()))
+            })
+            .collect();
+        if outside_strokes.is_empty() {
+            return work;
+        }
+        let (ww, wh) = (work_rect.width(), work_rect.height());
+        if outside_strokes.len() == 1 {
+            let (st, out_w, rgb) = outside_strokes[0];
+            let next = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::Apply,
+                &work.view,
+                &lay.view,
+                &jfa.view,
+                &next.view,
+                StyleUniformParams {
+                    fx_rect: work_rect,
+                    color: rgb,
+                    opacity: st.common.opacity.clamp(0.0, 1.0),
+                    width_px: out_w,
+                    blend: st.common.blend,
+                    style_op: 4,
+                    bitflags: hdr_flag,
+                    ..StyleUniformParams::default()
+                },
+                stats,
+            );
+            self.release_scratch(ww, wh, self.formats.acc, work);
+            return next;
+        }
+        // Stacked outside strokes: accumulate coverage top-to-bottom matching CPU `outside_share`
+        // so upper strokes occlude lower ones and blend against the pre-stroke backdrop.
+        let dummy = self.dummy_rgba.view.clone();
+        let base_work = work;
+        let mut cover = self.acquire_scratch(rctx.device, ww, wh, self.formats.map);
+        clear_target(encoder, &cover.view, wgpu::Color::TRANSPARENT);
+        let mut acc = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
+        clear_target(encoder, &acc.view, wgpu::Color::TRANSPARENT);
+        for (st, out_w, rgb) in outside_strokes {
+            let share = self.acquire_scratch(rctx.device, ww, wh, self.formats.map);
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::ExtractAlpha,
+                &cover.view,
+                &lay.view,
+                &jfa.view,
+                &share.view,
+                StyleUniformParams {
+                    fx_rect: work_rect,
+                    opacity: st.common.opacity.clamp(0.0, 1.0),
+                    width_px: out_w,
+                    style_op: 3,
+                    ..StyleUniformParams::default()
+                },
+                stats,
+            );
+            let next_acc = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::Apply,
+                &acc.view,
+                &base_work.view,
+                &share.view,
+                &next_acc.view,
+                StyleUniformParams {
+                    fx_rect: work_rect,
+                    color: rgb,
+                    blend: st.common.blend,
+                    style_op: 7,
+                    bitflags: hdr_flag,
+                    ..StyleUniformParams::default()
+                },
+                stats,
+            );
+            self.release_scratch(ww, wh, self.formats.acc, acc);
+            acc = next_acc;
+            let next_cover = self.acquire_scratch(rctx.device, ww, wh, self.formats.map);
+            self.dispatch_style_pass(
+                rctx,
+                encoder,
+                StylePassKind::ExtractAlpha,
+                &cover.view,
+                &share.view,
+                &dummy,
+                &next_cover.view,
+                StyleUniformParams { fx_rect: work_rect, style_op: 4, ..StyleUniformParams::default() },
+                stats,
+            );
+            self.release_scratch(ww, wh, self.formats.map, cover);
+            self.release_scratch(ww, wh, self.formats.map, share);
+            cover = next_cover;
+        }
+        let final_work = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
+        self.dispatch_style_pass(
+            rctx,
+            encoder,
+            StylePassKind::Apply,
+            &base_work.view,
+            &acc.view,
+            &cover.view,
+            &final_work.view,
+            StyleUniformParams { fx_rect: work_rect, style_op: 8, bitflags: hdr_flag, ..StyleUniformParams::default() },
+            stats,
+        );
+        self.release_scratch(ww, wh, self.formats.acc, base_work);
+        self.release_scratch(ww, wh, self.formats.acc, acc);
+        self.release_scratch(ww, wh, self.formats.map, cover);
+        final_work
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_native_styled_layer_unit(
         &mut self,
         rctx: &RenderFrameCtx<'_>,
@@ -2777,28 +3008,48 @@ impl AnimGpuRenderer {
         eff_opacity: f32,
         stats: &mut Stats,
     ) -> Result<Tex, Unsupported> {
-        let fx_rect = compute_native_style_fx_rect(layer, source, &world_affine, dst_rect);
-        if fx_rect.is_empty() {
+        let (out_rect, work_rect) = compute_native_style_rects(layer, source, &world_affine, dst_rect, rctx.max_dim);
+        if out_rect.is_empty() {
             return Ok(backdrop);
         }
-        let (fw, fh) = (fx_rect.width(), fx_rect.height());
-        let ox = (fx_rect.x0 - dst_rect.x0) as u32;
-        let oy = (fx_rect.y0 - dst_rect.y0) as u32;
-        let extent = wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 };
+        let (ww, wh) = (work_rect.width(), work_rect.height());
+        let (ow, oh) = (out_rect.width(), out_rect.height());
+        let dst_ox = (out_rect.x0 - dst_rect.x0) as u32;
+        let dst_oy = (out_rect.y0 - dst_rect.y0) as u32;
+        let work_ox = (out_rect.x0 - work_rect.x0) as u32;
+        let work_oy = (out_rect.y0 - work_rect.y0) as u32;
+        let out_extent = wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 };
         let hdr_flag = if rctx.hdr { SF_HDR } else { 0 };
         let dummy = self.dummy_rgba.view.clone();
 
-        let layer_tex = self.build_style_layer_tex(rctx, encoder, source, clipped, fx_rect, world_affine, ancestor_affine, stats)?;
-        let before_crop = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
-        let work_init = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+        let layer_tex = self.build_style_layer_tex(rctx, encoder, source, clipped, work_rect, world_affine, ancestor_affine, stats)?;
+        let before_crop = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
+        let work_init = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
+        if work_rect != out_rect {
+            clear_target(encoder, &before_crop.view, wgpu::Color::TRANSPARENT);
+            clear_target(encoder, &work_init.view, wgpu::Color::TRANSPARENT);
+        }
         let backdrop_sub = wgpu::TexelCopyTextureInfo {
             texture: &backdrop.texture,
             mip_level: 0,
-            origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+            origin: wgpu::Origin3d { x: dst_ox, y: dst_oy, z: 0 },
             aspect: wgpu::TextureAspect::All,
         };
-        encoder.copy_texture_to_texture(backdrop_sub, before_crop.texture.as_image_copy(), extent);
-        encoder.copy_texture_to_texture(backdrop_sub, work_init.texture.as_image_copy(), extent);
+        let work_origin = wgpu::Origin3d { x: work_ox, y: work_oy, z: 0 };
+        let before_sub = wgpu::TexelCopyTextureInfo {
+            texture: &before_crop.texture,
+            mip_level: 0,
+            origin: work_origin,
+            aspect: wgpu::TextureAspect::All,
+        };
+        let work_init_sub = wgpu::TexelCopyTextureInfo {
+            texture: &work_init.texture,
+            mip_level: 0,
+            origin: work_origin,
+            aspect: wgpu::TextureAspect::All,
+        };
+        encoder.copy_texture_to_texture(backdrop_sub, before_sub, out_extent);
+        encoder.copy_texture_to_texture(backdrop_sub, work_init_sub, out_extent);
 
         let items: Vec<&Effect> = layer.effects.items.iter().filter(|e| e.enabled()).collect();
         let strokes: Vec<&StrokeFx> = items.iter().filter_map(|e| if let Effect::Stroke(s) = e { Some(s) } else { None }).collect();
@@ -2808,18 +3059,18 @@ impl AnimGpuRenderer {
             .fold(0.0f32, f32::max);
         let max_out_stroke_w = strokes.iter().map(|st| stroke_widths(st).1).fold(0.0f32, f32::max);
         let max_outside_r = max_outer_glow_r.max(max_out_stroke_w);
-        let outside_jfa = (max_outside_r > 0.0).then(|| self.run_style_jfa(rctx, encoder, &layer_tex.view, fx_rect, max_outside_r, false, false, stats));
+        let outside_jfa = (max_outside_r > 0.0).then(|| self.run_style_jfa(rctx, encoder, &layer_tex.view, work_rect, max_outside_r, false, false, stats));
 
-        let mut work = self.apply_style_exterior_passes(rctx, encoder, layer, &items, &layer_tex, work_init, fx_rect, outside_jfa.as_ref(), stats);
+        let mut work = self.apply_style_exterior_passes(rctx, encoder, layer, &items, &layer_tex, work_init, work_rect, outside_jfa.as_ref(), stats);
         let premerge = photocraft_compose::effects::premerges_layer(layer);
         let interior_group = layer.advanced.blend_interior && layer.fill_opacity < 1.0;
         let (mut lay, interior_scaled) =
-            self.apply_style_interior_passes(rctx, encoder, layer, &items, &strokes, &layer_tex, &work, fx_rect, premerge, interior_group, stats);
+            self.apply_style_interior_passes(rctx, encoder, layer, &items, &strokes, &layer_tex, &work, work_rect, premerge, interior_group, stats);
 
         let need_fill_scale = interior_group && !interior_scaled;
         let final_mode = if premerge || layer.blend == BlendMode::PassThrough { BlendMode::Normal } else { layer.blend };
         if max_out_stroke_w > 0.0 {
-            let shaped = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let shaped = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
             let scale_bf = hdr_flag | SF_MUL_SHAPE_ALPHA | if need_fill_scale { SF_BLEND_INTERIOR } else { 0 };
             self.dispatch_style_pass(
                 rctx,
@@ -2830,7 +3081,7 @@ impl AnimGpuRenderer {
                 &dummy,
                 &shaped.view,
                 StyleUniformParams {
-                    fx_rect,
+                    fx_rect: work_rect,
                     fill_opacity: layer.fill_opacity.clamp(0.0, 1.0),
                     style_op: 5,
                     bitflags: scale_bf,
@@ -2839,42 +3090,12 @@ impl AnimGpuRenderer {
                 },
                 stats,
             );
-            self.release_scratch(fw, fh, self.formats.acc, lay);
+            self.release_scratch(ww, wh, self.formats.acc, lay);
             lay = shaped;
             if let Some(jfa) = outside_jfa.as_ref() {
-                for st in strokes.iter().rev().copied() {
-                    let (_, out_w) = stroke_widths(st);
-                    if out_w <= 0.0 {
-                        continue;
-                    }
-                    if let FxPaint::Color(c) = &st.paint {
-                        let next = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
-                        self.dispatch_style_pass(
-                            rctx,
-                            encoder,
-                            StylePassKind::Apply,
-                            &work.view,
-                            &lay.view,
-                            &jfa.view,
-                            &next.view,
-                            StyleUniformParams {
-                                fx_rect,
-                                color: c.to_rgb(),
-                                opacity: st.common.opacity.clamp(0.0, 1.0),
-                                width_px: out_w,
-                                blend: st.common.blend,
-                                style_op: 4,
-                                bitflags: hdr_flag,
-                                ..StyleUniformParams::default()
-                            },
-                            stats,
-                        );
-                        self.release_scratch(fw, fh, self.formats.acc, work);
-                        work = next;
-                    }
-                }
+                work = self.apply_style_outside_strokes(rctx, encoder, &strokes, &lay, jfa, work, work_rect, hdr_flag, stats);
             }
-            let merged = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let merged = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
             self.dispatch_style_pass(
                 rctx,
                 encoder,
@@ -2883,13 +3104,13 @@ impl AnimGpuRenderer {
                 &lay.view,
                 &dummy,
                 &merged.view,
-                StyleUniformParams { fx_rect, blend: final_mode, style_op: 5, bitflags: hdr_flag, jfa_invert: 2, ..StyleUniformParams::default() },
+                StyleUniformParams { fx_rect: work_rect, blend: final_mode, style_op: 5, bitflags: hdr_flag, jfa_invert: 2, ..StyleUniformParams::default() },
                 stats,
             );
-            self.release_scratch(fw, fh, self.formats.acc, work);
+            self.release_scratch(ww, wh, self.formats.acc, work);
             work = merged;
         } else {
-            let merged = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let merged = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
             let merge_bf = hdr_flag | SF_MUL_SHAPE_ALPHA | if need_fill_scale { SF_BLEND_INTERIOR } else { 0 };
             self.dispatch_style_pass(
                 rctx,
@@ -2900,7 +3121,7 @@ impl AnimGpuRenderer {
                 &layer_tex.view,
                 &merged.view,
                 StyleUniformParams {
-                    fx_rect,
+                    fx_rect: work_rect,
                     fill_opacity: layer.fill_opacity.clamp(0.0, 1.0),
                     blend: final_mode,
                     style_op: 5,
@@ -2910,18 +3131,18 @@ impl AnimGpuRenderer {
                 },
                 stats,
             );
-            self.release_scratch(fw, fh, self.formats.acc, work);
+            self.release_scratch(ww, wh, self.formats.acc, work);
             work = merged;
         }
 
-        self.release_scratch(fw, fh, self.formats.acc, lay);
-        self.release_scratch(fw, fh, self.formats.acc, layer_tex);
+        self.release_scratch(ww, wh, self.formats.acc, lay);
+        self.release_scratch(ww, wh, self.formats.acc, layer_tex);
         if let Some(jfa) = outside_jfa {
-            self.release_scratch(fw, fh, wgpu::TextureFormat::Rgba8Unorm, jfa);
+            self.release_scratch(ww, wh, wgpu::TextureFormat::Rgba8Unorm, jfa);
         }
 
         if eff_opacity < 1.0 - 1e-6 {
-            let written = self.acquire_scratch(rctx.device, fw, fh, self.formats.acc);
+            let written = self.acquire_scratch(rctx.device, ww, wh, self.formats.acc);
             self.dispatch_style_pass(
                 rctx,
                 encoder,
@@ -2930,16 +3151,28 @@ impl AnimGpuRenderer {
                 &work.view,
                 &dummy,
                 &written.view,
-                StyleUniformParams { fx_rect, opacity: eff_opacity, style_op: 6, bitflags: hdr_flag, ..StyleUniformParams::default() },
+                StyleUniformParams { fx_rect: work_rect, opacity: eff_opacity, style_op: 6, bitflags: hdr_flag, ..StyleUniformParams::default() },
                 stats,
             );
-            encoder.copy_texture_to_texture(written.texture.as_image_copy(), backdrop_sub, extent);
-            self.release_scratch(fw, fh, self.formats.acc, written);
+            let written_sub = wgpu::TexelCopyTextureInfo {
+                texture: &written.texture,
+                mip_level: 0,
+                origin: work_origin,
+                aspect: wgpu::TextureAspect::All,
+            };
+            encoder.copy_texture_to_texture(written_sub, backdrop_sub, out_extent);
+            self.release_scratch(ww, wh, self.formats.acc, written);
         } else {
-            encoder.copy_texture_to_texture(work.texture.as_image_copy(), backdrop_sub, extent);
+            let final_work_sub = wgpu::TexelCopyTextureInfo {
+                texture: &work.texture,
+                mip_level: 0,
+                origin: work_origin,
+                aspect: wgpu::TextureAspect::All,
+            };
+            encoder.copy_texture_to_texture(final_work_sub, backdrop_sub, out_extent);
         }
-        self.release_scratch(fw, fh, self.formats.acc, before_crop);
-        self.release_scratch(fw, fh, self.formats.acc, work);
+        self.release_scratch(ww, wh, self.formats.acc, before_crop);
+        self.release_scratch(ww, wh, self.formats.acc, work);
         Ok(backdrop)
     }
 
@@ -3503,7 +3736,7 @@ fn collect_visible_units(layers: &[Layer]) -> Vec<(&Layer, &[Layer])> {
         while j < layers.len() && layers[j].clipped && !base.clipped {
             j += 1;
         }
-        if base.visible {
+        if base.visible && !base.matte_hidden {
             out.push((base, &layers[i + 1..j]));
         }
         i = j.max(i + 1);
@@ -3522,6 +3755,8 @@ fn layer_tree_is_static(layer: &Layer, frame: usize, depth: usize) -> bool {
         || effective_anim_fx(layer, frame).is_some_and(|f| f.is_active())
         || layer.has_active_anim_motion()
         || layer.has_active_anim_puppet()
+        || layer.track_matte.is_some()
+        || layer.matte_hidden
         || matches!(layer.content, LayerContent::Adjustment(_))
     {
         return false;
@@ -3563,6 +3798,44 @@ enum StylePassKind {
     JfaStep,
     ExtractAlpha,
     Apply,
+    TrackMatteMix,
+}
+
+fn style_blur_sigma(bw: f32, is_interactive_draft: bool) -> f32 {
+    let sigma = bw * 0.816;
+    if is_interactive_draft { sigma.min(16.0) } else { sigma }
+}
+
+fn track_matte_mode_u32(mode: photocraft_doc::TrackMatteMode) -> u32 {
+    match mode {
+        photocraft_doc::TrackMatteMode::None | photocraft_doc::TrackMatteMode::Alpha => 0,
+        photocraft_doc::TrackMatteMode::AlphaInverted => 1,
+        photocraft_doc::TrackMatteMode::Luma => 2,
+        photocraft_doc::TrackMatteMode::LumaInverted => 3,
+    }
+}
+
+/// Ancestor-only world affine of `layer_id` (excludes `layer_id`'s own local affine because
+/// `render_layer_unit` composes `layer_local_affine` onto `ancestor_affine`).
+fn ancestor_world_affine(doc: &Document, layer_id: LayerId, frame: usize) -> Affine {
+    let Some(path) = doc.path_of(layer_id) else {
+        return Affine::IDENTITY;
+    };
+    let canvas = doc.bounds();
+    let mut world = Affine::IDENTITY;
+    for len in 1..path.len() {
+        let Some(prefix) = path.get(..len) else {
+            break;
+        };
+        let Some(ancestor) = doc.layer_at(prefix) else {
+            break;
+        };
+        let local = layer_local_affine(ancestor, canvas, frame);
+        if !affine_is_identity(&local) {
+            world = local.then(&world);
+        }
+    }
+    world
 }
 
 #[derive(Clone, Copy)]
@@ -3614,6 +3887,47 @@ fn join_rect(a: Rect, b: Rect) -> Rect {
     } else {
         a.union(&b)
     }
+}
+
+fn clamp_work_rect_around(work: Rect, out_rect: Rect, max_dim: u32) -> Rect {
+    let max_d = i32::try_from(max_dim).unwrap_or(i32::MAX).max(1);
+    let (x0, x1) = if work.width() > max_dim {
+        let ow = out_rect.width() as i32;
+        if ow >= max_d {
+            (out_rect.x0, out_rect.x0.saturating_add(max_d))
+        } else {
+            let extra = max_d - ow;
+            let left = extra / 2;
+            let right = extra - left;
+            (out_rect.x0.saturating_sub(left), out_rect.x1.saturating_add(right))
+        }
+    } else {
+        (work.x0, work.x1)
+    };
+    let (y0, y1) = if work.height() > max_dim {
+        let oh = out_rect.height() as i32;
+        if oh >= max_d {
+            (out_rect.y0, out_rect.y0.saturating_add(max_d))
+        } else {
+            let extra = max_d - oh;
+            let top = extra / 2;
+            let bottom = extra - top;
+            (out_rect.y0.saturating_sub(top), out_rect.y1.saturating_add(bottom))
+        }
+    } else {
+        (work.y0, work.y1)
+    };
+    Rect::new(x0, y0, x1, y1)
+}
+
+fn compute_native_style_rects(layer: &Layer, source: &LayerSource, world_affine: &Affine, dst_rect: Rect, max_dim: u32) -> (Rect, Rect) {
+    let out_rect = compute_native_style_fx_rect(layer, source, world_affine, dst_rect);
+    if out_rect.is_empty() {
+        return (Rect::EMPTY, Rect::EMPTY);
+    }
+    let pad = photocraft_compose::effects::margin(layer).clamp(0, 128);
+    let work_rect = clamp_work_rect_around(out_rect.inflate(pad), out_rect, max_dim);
+    (out_rect, work_rect)
 }
 
 fn compute_native_style_fx_rect(layer: &Layer, source: &LayerSource, world_affine: &Affine, dst_rect: Rect) -> Rect {
@@ -3686,20 +4000,20 @@ fn effect_is_native_gpu(e: &Effect) -> bool {
         Effect::DropShadow(s) => {
             s.contour == Contour::Linear
                 && s.common.blend != BlendMode::Dissolve
-                && photocraft_compose::effects::spread_split(s.size, s.spread).0 <= 64.0
+                && photocraft_compose::effects::spread_split(s.size, s.spread).0 <= 120.0
         }
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => {
             matches!(g.paint, FxPaint::Color(_))
                 && g.technique == GlowTechnique::Softer
                 && g.contour == Contour::Linear
                 && g.common.blend != BlendMode::Dissolve
-                && photocraft_compose::effects::spread_split(g.size, g.spread).0 <= 64.0
+                && photocraft_compose::effects::spread_split(g.size, g.spread).0 <= 120.0
         }
         Effect::Stroke(st) => {
             matches!(st.paint, FxPaint::Color(_))
                 && st.common.blend != BlendMode::Dissolve
                 && st.size.is_finite()
-                && st.size <= 64.0
+                && st.size <= 120.0
         }
         Effect::ColorOverlay { common, .. } => common.blend != BlendMode::Dissolve,
         _ => false,
@@ -3707,7 +4021,7 @@ fn effect_is_native_gpu(e: &Effect) -> bool {
 }
 
 /// Returns `true` when `layer`'s active Layer Effects can execute natively on GPU in
-/// [`AnimGpuRenderer`] (Drop Shadow, Outer Glow, Inner Glow, solid Stroke <= 64px, and Color
+/// [`AnimGpuRenderer`] (Drop Shadow, Outer Glow, Inner Glow, solid Stroke <= 120px, and Color
 /// Overlay with non-Dissolve blend modes, linear contours, and standard transparency shape).
 pub fn layer_effects_native_gpu(layer: &Layer) -> bool {
     photocraft_compose::effects::has_effects(layer)
@@ -3747,7 +4061,12 @@ pub fn doc_has_styled_video_layer(doc: &Document) -> bool {
 
 /// Returns `true` when `doc` should route through [`AnimGpuRenderer`].
 pub fn uses_anim_gpu(doc: &Document) -> bool {
-    doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet() || doc_has_styled_video_layer(doc)
+    doc.has_active_anim_fx()
+        || doc.has_active_anim_motion()
+        || doc.has_active_anim_puppet()
+        || doc_has_styled_video_layer(doc)
+        || doc.has_active_track_matte()
+        || doc.has_matte_hidden_layers()
 }
 
 fn layer_unit_normal_isolated(base: &Layer, clipped: &[Layer], frame: usize) -> bool {
@@ -3779,7 +4098,7 @@ fn hash_static_layer_tree(
         *readable = false;
         return;
     }
-    (layer.id.0, layer.visible, layer.clipped, layer.blend, layer.opacity.to_bits(), layer.fill_opacity.to_bits()).hash(h);
+    (layer.id.0, layer.visible, layer.clipped, layer.blend, layer.opacity.to_bits(), layer.fill_opacity.to_bits(), layer.track_matte, layer.matte_hidden).hash(h);
     if !layer.visible {
         return;
     }
@@ -3891,7 +4210,44 @@ fn validate_document_inner(
         return Err(Unsupported("anim-gpu: no active animation features".into()));
     }
     validate_layers(doc, &doc.layers, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, 0)?;
-    validate_anim_fx_ref_layers(doc, frame, max_dim, supports_r32f_lut, supports_rgba16f_sample)
+    validate_anim_fx_ref_layers(doc, frame, max_dim, supports_r32f_lut, supports_rgba16f_sample)?;
+    validate_track_matte_sources(doc, frame, max_dim, supports_r32f_lut, supports_rgba16f_sample)
+}
+
+fn validate_track_matte_sources(
+    doc: &Document,
+    frame: usize,
+    max_dim: u32,
+    supports_r32f_lut: bool,
+    supports_rgba16f_sample: bool,
+) -> Result<(), Unsupported> {
+    let mut sources = Vec::new();
+    for (_, _, l) in doc.walk() {
+        if let Some(tm) = l.track_matte.filter(|tm| tm.is_active())
+            && !sources.contains(&tm.source)
+        {
+            sources.push(tm.source);
+        }
+    }
+    for src_id in sources {
+        let Some(src) = doc.layer(src_id) else {
+            continue;
+        };
+        if matches!(src.content, LayerContent::Adjustment(_)) {
+            continue;
+        }
+        let mut cloned = src.clone();
+        cloned.visible = true;
+        cloned.matte_hidden = false;
+        cloned.clipped = false;
+        cloned.blend = BlendMode::Normal;
+        let iso_depth = usize::from(matches!(cloned.content, LayerContent::Group(_)));
+        validate_layer(doc, &cloned, false, doc.bounds(), doc.depth, frame, max_dim, supports_r32f_lut, 0, iso_depth)?;
+        if !supports_rgba16f_sample && layer_tree_has_high_bit_surface(&cloned, 0) {
+            return Err(Unsupported("anim-gpu: U16/F32 Track Matte source requires Rgba16Float sampling".into()));
+        }
+    }
+    Ok(())
 }
 
 fn validate_document(
@@ -5163,6 +5519,7 @@ fn build_pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, formats: 
             make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_extract_alpha", wgpu::TextureFormat::R16Float, "pc_anim_style_extract_r16f")
         }),
         style_apply: make_fullscreen_pipeline(device, module, &style_bgl, "fs_style_apply", acc_format, "pc_anim_style_apply"),
+        track_matte_mix: make_fullscreen_pipeline(device, module, &style_bgl, "fs_track_matte_mix", acc_format, "pc_anim_track_matte_mix"),
         puppet_bgl,
         blur_bgl,
         drift_bgl,
@@ -5779,11 +6136,84 @@ mod tests {
         wide_stroke.effects.enabled = true;
         wide_stroke.effects.items.push(Effect::Stroke(StrokeFx {
             common: FxCommon::new(BlendMode::Normal, 1.0),
-            size: 65.0,
+            size: 121.0,
             position: StrokePosition::Outside,
             paint: FxPaint::Color(Color::BLACK),
             overprint: false,
         }));
         assert!(!layer_effects_native_gpu(&wide_stroke));
+    }
+
+    #[test]
+    fn native_style_off_canvas_shadow_not_clipped_at_edge() {
+        let mut layer = Layer::raster("EdgeShadow", PixelFormat::RGBA8);
+        layer.effects.enabled = true;
+        layer.effects.items.push(Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Multiply, 0.75),
+            color: Color::BLACK,
+            angle: 120.0,
+            use_global_light: false,
+            distance: 40.0,
+            spread: 0.0,
+            size: 40.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        }));
+        layer.effects.items.push(Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 100.0,
+            position: photocraft_doc::StrokePosition::Outside,
+            paint: FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)),
+            overprint: false,
+        }));
+        assert!(layer_effects_native_gpu(&layer), "Stroke 100px and DropShadow must stay native GPU");
+        assert!(effect_is_native_gpu(&layer.effects.items[1]), "Stroke 100px accepted natively");
+
+        // Off-canvas source whose bounds sit partly left of dst_rect (x0 = -30..20).
+        let dst_rect = Rect::new(0, 0, 256, 256);
+        let source = LayerSource {
+            solid: Some([1.0, 0.0, 0.0, 1.0]),
+            tex: None,
+            mask: None,
+            baked_fill_opacity: false,
+            scratch_returns: Vec::new(),
+        };
+        let (out_rect, work_rect) = compute_native_style_rects(&layer, &source, &Affine::IDENTITY, dst_rect, 4096);
+        assert_eq!(out_rect, dst_rect);
+        assert!(work_rect.x0 < dst_rect.x0, "work_rect must pad beyond left edge of dst_rect");
+        assert!(work_rect.y0 < dst_rect.y0, "work_rect must pad beyond top edge of dst_rect");
+        assert!(work_rect.x1 > dst_rect.x1, "work_rect must pad beyond right edge of dst_rect");
+        assert!(work_rect.y1 > dst_rect.y1, "work_rect must pad beyond bottom edge of dst_rect");
+        assert!(work_rect.width() <= 4096 && work_rect.height() <= 4096);
+
+        // Clamping to tight max_dim keeps work_rect <= max_dim and contains out_rect.
+        let (out_clamped, work_clamped) = compute_native_style_rects(&layer, &source, &Affine::IDENTITY, dst_rect, 300);
+        assert_eq!(out_clamped, dst_rect);
+        assert_eq!(work_clamped.width(), 300);
+        assert_eq!(work_clamped.height(), 300);
+        assert!(work_clamped.contains_rect(&out_clamped));
+
+        // Interactive draft attenuation caps style blur sigma at 16px while full render keeps exact sigma.
+        assert!((style_blur_sigma(50.0, true) - 16.0).abs() < 1e-5);
+        assert!((style_blur_sigma(50.0, false) - (50.0 * 0.816)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn uses_anim_gpu_true_for_static_doc_with_track_matte() {
+        let mut doc = Document::new("static-matte", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        assert!(doc.timeline.is_none());
+        let mut target = Layer::raster("Target", PixelFormat::RGBA8);
+        let mut matte = Layer::raster("Matte", PixelFormat::RGBA8);
+        matte.matte_hidden = true;
+        target.track_matte = Some(photocraft_doc::TrackMatte::new(photocraft_doc::TrackMatteMode::Alpha, matte.id));
+        doc.layers.push(target);
+        doc.layers.push(matte);
+
+        assert!(doc.has_active_track_matte());
+        assert!(AnimGpuRenderer::uses_anim_gpu(&doc));
+        assert!(AnimGpuRenderer::supports(&doc, 4096).is_ok());
+        assert!(matches!(crate::plan::plan(&doc), Err(Unsupported(_))));
     }
 }

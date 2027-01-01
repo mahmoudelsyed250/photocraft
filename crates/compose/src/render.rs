@@ -3,11 +3,11 @@ use super::content::RENDER_TILE;
 use super::ctx::{Ctx, RenderVectorMasks, prepare_anim_fx, prepare_effects, prepare_puppet, prepare_tones};
 use super::{Buffer, Document, Layer, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
 
-/// Every layer the compositor draws, groups before their children: hidden layers and everything
-/// inside hidden groups are left out.
+/// Every layer the compositor draws, groups before their children: hidden layers, matte-hidden
+/// sources, and everything inside hidden groups are left out.
 pub(crate) fn visible_layers(layers: &[Layer]) -> Vec<&Layer> {
     fn rec<'a>(layers: &'a [Layer], out: &mut Vec<&'a Layer>) {
-        for l in layers.iter().filter(|l| l.visible) {
+        for l in layers.iter().filter(|l| l.visible && !l.matte_hidden) {
             out.push(l);
             if let Some(children) = l.children() {
                 rec(children, out);
@@ -66,11 +66,17 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
         return Buffer::transparent(Rect::EMPTY);
     }
     // A CMYK stack with adjustment layers the inks carry exactly composites on its inks.
-    if let Some(buf) = native::render_cmyk(doc, rect, tile) {
+    if !doc.has_active_track_matte()
+        && !doc.has_matte_hidden_layers()
+        && let Some(buf) = native::render_cmyk(doc, rect, tile)
+    {
         return buf;
     }
     // A Lab stack with adjustment layers that work on L, a and b composites on its stored values.
-    if let Some(buf) = native_lab::render_lab(doc, rect, tile) {
+    if !doc.has_active_track_matte()
+        && !doc.has_matte_hidden_layers()
+        && let Some(buf) = native_lab::render_lab(doc, rect, tile)
+    {
         return buf;
     }
     cx.set_fx_clip(rect);
@@ -269,19 +275,22 @@ fn composite_to_surface_with_frame(
     anim_frame: Option<usize>,
 ) -> Surface {
     let paper = background.is_some_and(|bg| bg == [1.0; 3]);
-    if (background.is_none() || paper)
+    let has_matte = doc.has_active_track_matte() || doc.has_matte_hidden_layers();
+    if !has_matte
+        && (background.is_none() || paper)
         && let Some(s) = native::flatten_cmyk(doc, rect, fmt, paper)
     {
         return s;
     }
-    if (background.is_none() || paper)
+    if !has_matte
+        && (background.is_none() || paper)
         && let Some(s) = native_lab::flatten_lab(doc, rect, fmt, paper)
     {
         return s;
     }
     let space = cmyk_space(doc);
     let to_cmyk = fmt.mode == photocraft_color::ColorMode::Cmyk && doc.mode == photocraft_color::ColorMode::Cmyk;
-    if to_cmyk && cmyk::renders_inks(doc) {
+    if !has_matte && to_cmyk && cmyk::renders_inks(doc) {
         return composite_inks_to_surface(doc, rect, fmt, background, space.as_ref());
     }
     // The composite separates back to CMYK through the document's own profile, the one its
@@ -392,6 +401,7 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             anim_duration: 24,
             anim_fx_buffers: Default::default(),
             puppet_buffers: Default::default(),
+            track_matte_depth: 0,
         },
         advanced::Scope::ROOT,
     );

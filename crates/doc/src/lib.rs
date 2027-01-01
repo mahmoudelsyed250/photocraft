@@ -662,6 +662,85 @@ impl LayerContent {
     }
 }
 
+/// How a Track Matte source layer masks a target layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackMatteMode {
+    #[default]
+    None,
+    Alpha,
+    AlphaInverted,
+    Luma,
+    LumaInverted,
+}
+
+impl TrackMatteMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Alpha => "alpha",
+            Self::AlphaInverted => "alphaInverted",
+            Self::Luma => "luma",
+            Self::LumaInverted => "lumaInverted",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "none" => Some(Self::None),
+            "alpha" => Some(Self::Alpha),
+            "alphaInverted" => Some(Self::AlphaInverted),
+            "luma" => Some(Self::Luma),
+            "lumaInverted" => Some(Self::LumaInverted),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Alpha => "Alpha Matte",
+            Self::AlphaInverted => "Alpha Inverted",
+            Self::Luma => "Luma Matte",
+            Self::LumaInverted => "Luma Inverted",
+        }
+    }
+
+    pub fn inverted(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Alpha => Self::AlphaInverted,
+            Self::AlphaInverted => Self::Alpha,
+            Self::Luma => Self::LumaInverted,
+            Self::LumaInverted => Self::Luma,
+        }
+    }
+}
+
+fn default_track_matte_enabled() -> bool {
+    true
+}
+
+/// Non-destructive Track Matte binding referencing a matte source layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMatte {
+    pub mode: TrackMatteMode,
+    pub source: LayerId,
+    #[serde(default = "default_track_matte_enabled")]
+    pub enabled: bool,
+}
+
+impl TrackMatte {
+    pub fn new(mode: TrackMatteMode, source: LayerId) -> Self {
+        Self { mode, source, enabled: true }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.mode != TrackMatteMode::None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     pub id: LayerId,
@@ -728,6 +807,11 @@ pub struct Layer {
     /// Non-destructive keyframed Puppet Warp rig. Boxed and `None` by default, so ordinary layers
     /// pay one pointer.
     pub anim_puppet: Option<Box<LayerPuppet>>,
+    /// Non-destructive Track Matte referencing another layer as an alpha or luma matte.
+    pub track_matte: Option<TrackMatte>,
+    /// Suppresses direct composited output while keeping `visible == true` so painting, brush
+    /// tools, transforms, and Anim FX editing remain unblocked on matte source layers.
+    pub matte_hidden: bool,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -772,8 +856,15 @@ impl Layer {
             anim_fx: None,
             anim_motion: None,
             anim_puppet: None,
+            track_matte: None,
+            matte_hidden: false,
             xmp: None,
         }
+    }
+
+    /// Whether the layer has an enabled Track Matte with a non-None mode.
+    pub fn has_active_track_matte(&self) -> bool {
+        self.track_matte.as_ref().is_some_and(TrackMatte::is_active)
     }
 
     /// Whether the layer carries switched-on procedural animation FX.
@@ -828,18 +919,37 @@ impl Layer {
             _ => None,
         }
     }
-    /// Deep copy with fresh ids (for Duplicate Layer).
+    /// Deep copy with fresh ids (for Duplicate Layer). Remaps internal `track_matte.source`
+    /// links inside a duplicated subtree to their fresh copies while preserving external links.
     pub fn duplicate(&self) -> Layer {
         let mut l = self.clone();
-        l.reassign_ids();
+        let mut id_map = std::collections::HashMap::new();
+        l.reassign_ids_with_map(&mut id_map);
+        l.remap_track_matte_sources(&id_map);
         l
     }
-    fn reassign_ids(&mut self) {
-        self.id = LayerId::fresh();
+    fn reassign_ids_with_map(&mut self, id_map: &mut std::collections::HashMap<LayerId, LayerId>) {
+        let old_id = self.id;
+        let new_id = LayerId::fresh();
+        id_map.insert(old_id, new_id);
+        self.id = new_id;
         self.psd_id = None;
         if let Some(ch) = self.children_mut() {
             for c in ch {
-                c.reassign_ids();
+                c.reassign_ids_with_map(id_map);
+            }
+        }
+    }
+    /// Remap any `track_matte.source` in this subtree present in `id_map`.
+    pub fn remap_track_matte_sources(&mut self, id_map: &std::collections::HashMap<LayerId, LayerId>) {
+        if let Some(tm) = self.track_matte.as_mut()
+            && let Some(&mapped) = id_map.get(&tm.source)
+        {
+            tm.source = mapped;
+        }
+        if let Some(ch) = self.children_mut() {
+            for c in ch {
+                c.remap_track_matte_sources(id_map);
             }
         }
     }
@@ -1206,6 +1316,161 @@ impl Document {
             }
         }
         false
+    }
+
+    /// True when at least one layer (at any nesting depth) has an active Track Matte.
+    pub fn has_active_track_matte(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.has_active_track_matte() {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// True when at least one layer (at any nesting depth) has `matte_hidden` set.
+    pub fn has_matte_hidden_layers(&self) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.matte_hidden {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// True when any layer in the document references `id` as a Track Matte source.
+    pub fn is_matte_source(&self, id: LayerId) -> bool {
+        let mut stack: Vec<&Layer> = self.layers.iter().collect();
+        while let Some(layer) = stack.pop() {
+            if layer.track_matte.is_some_and(|tm| tm.mode != TrackMatteMode::None && tm.source == id) {
+                return true;
+            }
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter());
+            }
+        }
+        false
+    }
+
+    /// All layer IDs in the document whose Track Matte references `source`.
+    pub fn matte_targets_of(&self, source: LayerId) -> Vec<LayerId> {
+        self.walk()
+            .into_iter()
+            .filter_map(|(_, _, l)| {
+                l.track_matte
+                    .filter(|tm| tm.mode != TrackMatteMode::None && tm.source == source)
+                    .map(|_| l.id)
+            })
+            .collect()
+    }
+
+    /// Immediate next sibling above `id` in the same parent list, skipping Adjustment layers.
+    pub fn layer_above_in_stack(&self, id: LayerId) -> Option<LayerId> {
+        let path = self.path_of(id)?;
+        let (&idx, parent) = path.split_last()?;
+        let siblings: &[Layer] = if parent.is_empty() {
+            &self.layers
+        } else {
+            self.layer_at(parent)?.children()?
+        };
+        siblings
+            .get(idx + 1..)?
+            .iter()
+            .find(|l| !matches!(l.content, LayerContent::Adjustment(_)))
+            .map(|l| l.id)
+    }
+
+    /// Whether `candidate` can safely be used as a Track Matte source for `target`:
+    /// rejects self, ancestors, descendants, Adjustment layers, and indirect track-matte cycles.
+    pub fn can_use_as_matte_source(&self, target: LayerId, candidate: LayerId) -> bool {
+        if target == candidate {
+            return false;
+        }
+        let (Some(target_path), Some(cand_path)) = (self.path_of(target), self.path_of(candidate)) else {
+            return false;
+        };
+        let Some(cand_layer) = self.layer(candidate) else {
+            return false;
+        };
+        if matches!(cand_layer.content, LayerContent::Adjustment(_)) {
+            return false;
+        }
+        if cand_path.starts_with(&target_path) || target_path.starts_with(&cand_path) {
+            return false;
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = vec![candidate];
+        while let Some(cur) = queue.pop() {
+            if cur == target {
+                return false;
+            }
+            if let Some(cur_path) = self.path_of(cur)
+                && (cur_path.starts_with(&target_path) || target_path.starts_with(&cur_path))
+            {
+                return false;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(l) = self.layer(cur) {
+                if let Some(tm) = l.track_matte
+                    && tm.mode != TrackMatteMode::None
+                {
+                    queue.push(tm.source);
+                }
+                if let Some(children) = l.children() {
+                    for c in children {
+                        queue.push(c.id);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Clears any `track_matte` whose source no longer exists or fails `can_use_as_matte_source`,
+    /// and clears `matte_hidden` on layers no longer referenced as a matte source.
+    pub fn prune_track_mattes(&mut self) {
+        let invalid: Vec<LayerId> = self
+            .walk()
+            .into_iter()
+            .filter_map(|(_, _, l)| {
+                let tm = l.track_matte?;
+                if tm.mode == TrackMatteMode::None || !self.can_use_as_matte_source(l.id, tm.source) {
+                    Some(l.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in invalid {
+            if let Some(l) = self.layer_mut(id) {
+                l.track_matte = None;
+            }
+        }
+        let referenced: std::collections::HashSet<LayerId> = self
+            .walk()
+            .into_iter()
+            .filter_map(|(_, _, l)| l.track_matte.filter(|tm| tm.mode != TrackMatteMode::None).map(|tm| tm.source))
+            .collect();
+        let stale_hidden: Vec<LayerId> = self
+            .walk()
+            .into_iter()
+            .filter_map(|(_, _, l)| (l.matte_hidden && !referenced.contains(&l.id)).then_some(l.id))
+            .collect();
+        for id in stale_hidden {
+            if let Some(l) = self.layer_mut(id) {
+                l.matte_hidden = false;
+            }
+        }
     }
 
     /// Deterministic camera active at `frame` (cut track override -> active camera -> legacy timeline mirror).
@@ -1796,6 +2061,42 @@ mod tests {
         assert_eq!(LayerContent::Adjustment(Adjustment::Invert).kind_name(), "Adjustment");
         assert_eq!(LayerContent::Raster(Surface::new(PixelFormat::RGBA8)).article(), "a");
         assert_eq!(LayerContent::Group(Group { children: Vec::new(), expanded: true, artboard: None, frame_stroke: None }).article(), "a");
+    }
+
+    #[test]
+    fn duplicate_group_remaps_internal_track_matte_source() {
+        let external_matte = Layer::raster("ExternalMatte", PixelFormat::RGBA8);
+        let external_id = external_matte.id;
+
+        let mut internal_matte = Layer::raster("InternalMatte", PixelFormat::RGBA8);
+        internal_matte.matte_hidden = true;
+        let internal_matte_id = internal_matte.id;
+
+        let mut internal_target = Layer::raster("InternalTarget", PixelFormat::RGBA8);
+        internal_target.track_matte = Some(TrackMatte::new(TrackMatteMode::Alpha, internal_matte_id));
+
+        let mut external_target = Layer::raster("ExternalTarget", PixelFormat::RGBA8);
+        external_target.track_matte = Some(TrackMatte::new(TrackMatteMode::Luma, external_id));
+
+        let group = Layer::group("G", vec![internal_target, internal_matte, external_target]);
+        let dup = group.duplicate();
+        let dup_children = dup.children().expect("group children");
+        assert_eq!(dup_children.len(), 3);
+        let dup_internal_target = &dup_children[0];
+        let dup_internal_matte = &dup_children[1];
+        let dup_external_target = &dup_children[2];
+
+        assert_ne!(dup_internal_matte.id, internal_matte_id);
+        assert_eq!(
+            dup_internal_target.track_matte.expect("remapped internal matte").source,
+            dup_internal_matte.id,
+            "internal matte link must remap to the duplicated matte inside the group"
+        );
+        assert_eq!(
+            dup_external_target.track_matte.expect("preserved external matte").source,
+            external_id,
+            "external shared matte link must stay pointing to the original external matte"
+        );
     }
 }
 

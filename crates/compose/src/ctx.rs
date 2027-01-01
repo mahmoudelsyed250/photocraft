@@ -72,6 +72,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) anim_fx_buffers: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<crate::anim_fx::PreparedAnimFx>>>,
     /// Prepared Puppet Warp buffers keyed by in-doc layer address, built once before parallel tiles.
     pub(crate) puppet_buffers: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<crate::puppet::PreparedPuppet>>>,
+    /// Recursion depth while evaluating Track Matte source layers (0 = main stack, max 2).
+    pub(crate) track_matte_depth: u8,
 }
 
 /// Memo of [`layer_identity`] for the layers of the document being rendered. The identity depends
@@ -159,6 +161,33 @@ impl<'a> Ctx<'a> {
             anim_duration,
             anim_fx_buffers: Default::default(),
             puppet_buffers: Default::default(),
+            track_matte_depth: 0,
+        }
+    }
+
+    /// Child context for evaluating a Track Matte source layer at `track_matte_depth + 1`.
+    pub(crate) fn child_for_track_matte(&self) -> Self {
+        let fx_clip = *self.fx_clip.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            canvas: self.canvas,
+            transfer: self.transfer,
+            light: self.light,
+            patterns: self.patterns,
+            mode: self.mode,
+            depth: self.depth,
+            tone_luts: Vec::new(),
+            vector_masks: RenderVectorMasks::default(),
+            fx_maps: Default::default(),
+            fx_clip: std::sync::Mutex::new(fx_clip),
+            fx_over_budget: self.fx_over_budget,
+            doc: self.doc,
+            layer_keys: Default::default(),
+            anim_frame: self.anim_frame,
+            anim_fps: self.anim_fps,
+            anim_duration: self.anim_duration,
+            anim_fx_buffers: Default::default(),
+            puppet_buffers: Default::default(),
+            track_matte_depth: self.track_matte_depth.saturating_add(1),
         }
     }
 
