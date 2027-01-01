@@ -1205,22 +1205,61 @@ impl LayerMotion {
         }
     }
 
-    /// Evaluates `(pos_x, pos_y)` at fractional `frame`, using decoupled 2D cubic spatial Bezier
-    /// interpolation whenever either endpoint of the enclosing segment has a non-zero spatial handle.
-    pub fn eval_position_at_f64(&self, frame: f64) -> [f32; 2] {
-        if !self.enabled {
-            return [0.0, 0.0];
+    fn resolve_spatial_infinity_frame(&self, pos_frames: &[u32], f: f64) -> Option<(InfinityMode, f64, f64, bool)> {
+        let (&first_u, &last_u) = (pos_frames.first()?, pos_frames.last()?);
+        if pos_frames.len() < 2 || last_u <= first_u {
+            return None;
         }
-        let f = if frame.is_finite() { frame } else { 0.0 };
-        if self.spatial_handles.is_empty() {
-            return self.eval_scalar_position(f);
+        let first = f64::from(first_u);
+        let last = f64::from(last_u);
+        let is_pre = if f < first {
+            true
+        } else if f > last {
+            false
+        } else {
+            return None;
+        };
+        let mode_of = |ch: AnimChannelId| -> Option<InfinityMode> {
+            let tr = self.tracks.get(&ch).filter(|t| !t.is_empty())?;
+            Some(if is_pre { tr.pre_infinity } else { tr.post_infinity })
+        };
+        let mode = match (mode_of(AnimChannelId::PosX), mode_of(AnimChannelId::PosY)) {
+            (Some(x), _) if !x.is_constant() => x,
+            (_, Some(y)) if !y.is_constant() => y,
+            (Some(x), _) => x,
+            (None, Some(y)) => y,
+            (None, None) => InfinityMode::Constant,
+        };
+        let span = last - first;
+        match mode {
+            InfinityMode::Constant => None,
+            InfinityMode::Cycle => {
+                let wrapped = (f - first).rem_euclid(span);
+                Some((mode, first + wrapped, 0.0, false))
+            }
+            InfinityMode::CycleOffset => {
+                let cycles = ((f - first) / span).floor();
+                let wrapped = (f - first).rem_euclid(span);
+                Some((mode, first + wrapped, cycles, false))
+            }
+            InfinityMode::Oscillate => {
+                let period = 2.0 * span;
+                let phase = (f - first).rem_euclid(period);
+                let (folded, reversed) = if phase <= span { (phase, false) } else { (period - phase, true) };
+                Some((mode, first + folded, 0.0, reversed))
+            }
         }
-        let pos_frames = self.position_key_frames();
+    }
+
+    fn eval_spatial_position_in_range(&self, pos_frames: &[u32], f: f64) -> [f32; 2] {
         let (Some(&first), Some(&last)) = (pos_frames.first(), pos_frames.last()) else {
             return self.eval_scalar_position(f);
         };
-        if pos_frames.len() < 2 || f <= f64::from(first) || f >= f64::from(last) {
-            return self.eval_scalar_position(f);
+        if pos_frames.len() < 2 || f <= f64::from(first) {
+            return self.eval_scalar_position(f64::from(first));
+        }
+        if f >= f64::from(last) {
+            return self.eval_scalar_position(f64::from(last));
         }
         let idx = pos_frames.partition_point(|&kf| f64::from(kf) <= f);
         let (Some(&fa), Some(&fb)) = (idx.checked_sub(1).and_then(|i| pos_frames.get(i)), pos_frames.get(idx)) else {
@@ -1254,6 +1293,44 @@ impl LayerMotion {
             finite_clamp(x as f32, 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX),
             finite_clamp(y as f32, 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX),
         ]
+    }
+
+    /// Evaluates `(pos_x, pos_y)` at fractional `frame`, using decoupled 2D cubic spatial Bezier
+    /// interpolation whenever either endpoint of the enclosing segment has a non-zero spatial handle,
+    /// and honoring Pre/Post-Infinity modes (`Cycle`, `CycleOffset`, `Oscillate`) outside `[first, last]`.
+    pub fn eval_position_at_f64(&self, frame: f64) -> [f32; 2] {
+        if !self.enabled {
+            return [0.0, 0.0];
+        }
+        let f = if frame.is_finite() { frame } else { 0.0 };
+        if self.spatial_handles.is_empty() {
+            return self.eval_scalar_position(f);
+        }
+        let pos_frames = self.position_key_frames();
+        let (Some(&first), Some(&last)) = (pos_frames.first(), pos_frames.last()) else {
+            return self.eval_scalar_position(f);
+        };
+        if pos_frames.len() < 2 {
+            return self.eval_scalar_position(f);
+        }
+        if f < f64::from(first) || f > f64::from(last) {
+            let Some((mode, remapped_f, cycles, _)) = self.resolve_spatial_infinity_frame(&pos_frames, f) else {
+                return self.eval_scalar_position(f);
+            };
+            let base = self.eval_spatial_position_in_range(&pos_frames, remapped_f);
+            if mode == InfinityMode::CycleOffset {
+                let p_first = self.eval_scalar_position(f64::from(first));
+                let p_last = self.eval_scalar_position(f64::from(last));
+                let x = f64::from(base[0]) + cycles * (f64::from(p_last[0]) - f64::from(p_first[0]));
+                let y = f64::from(base[1]) + cycles * (f64::from(p_last[1]) - f64::from(p_first[1]));
+                return [
+                    finite_clamp(x as f32, 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX),
+                    finite_clamp(y as f32, 0.0, -MAX_MOTION_OFFSET_PX, MAX_MOTION_OFFSET_PX),
+                ];
+            }
+            return base;
+        }
+        self.eval_spatial_position_in_range(&pos_frames, f)
     }
 
     fn segment_is_hold(&self, fa: u32, fb: u32) -> bool {
@@ -1325,7 +1402,7 @@ impl LayerMotion {
         None
     }
 
-    fn direct_tangent_at(&self, pos_frames: &[u32], f: f64) -> Option<(f64, f64)> {
+    fn direct_tangent_in_range(&self, pos_frames: &[u32], f: f64) -> Option<(f64, f64)> {
         const EPS: f64 = 0.05;
         const VEL_EPS: f64 = 1e-4;
         let first = f64::from(*pos_frames.first()?);
@@ -1364,8 +1441,20 @@ impl LayerMotion {
         self.segment_tangent_at(fa, fb, f)
     }
 
+    fn direct_tangent_at(&self, pos_frames: &[u32], f: f64) -> Option<(f64, f64)> {
+        let first = f64::from(*pos_frames.first()?);
+        let last = f64::from(*pos_frames.last()?);
+        if f < first || f > last {
+            let (_, remapped_f, _, reversed) = self.resolve_spatial_infinity_frame(pos_frames, f)?;
+            let (dx, dy) = self.direct_tangent_in_range(pos_frames, remapped_f)?;
+            return Some(if reversed { (-dx, -dy) } else { (dx, dy) });
+        }
+        self.direct_tangent_in_range(pos_frames, f)
+    }
+
     /// Evaluates the additive Auto-Orient heading angle (in degrees) along the motion path at
-    /// fractional `frame`, holding the last valid non-zero tangent across Hold or stationary segments.
+    /// fractional `frame`, holding the last valid non-zero tangent across Hold or stationary segments
+    /// and honoring Pre/Post-Infinity modes (`Cycle`, `CycleOffset`, `Oscillate`).
     pub fn eval_auto_orient_deg_at_f64(&self, frame: f64) -> f32 {
         if !self.enabled || !self.auto_orient {
             return 0.0;
@@ -1375,15 +1464,18 @@ impl LayerMotion {
             return 0.0;
         }
         let f = if frame.is_finite() { frame } else { 0.0 };
+        let inf = self.resolve_spatial_infinity_frame(&pos_frames, f);
+        let scan_f = inf.map_or(f, |(_, rf, _, _)| rf);
+        let reversed = inf.is_some_and(|(_, _, _, rev)| rev);
         let tangent = self
             .direct_tangent_at(&pos_frames, f)
             .or_else(|| {
                 for win in pos_frames.windows(2).rev() {
                     if let [fa, fb] = *win
-                        && f64::from(fa) < f
-                        && let Some(v) = self.scan_segment_tangent(fa, fb, f, true)
+                        && f64::from(fa) < scan_f
+                        && let Some((dx, dy)) = self.scan_segment_tangent(fa, fb, scan_f, true)
                     {
-                        return Some(v);
+                        return Some(if reversed { (-dx, -dy) } else { (dx, dy) });
                     }
                 }
                 None
@@ -1391,10 +1483,10 @@ impl LayerMotion {
             .or_else(|| {
                 for win in pos_frames.windows(2) {
                     if let [fa, fb] = *win
-                        && f64::from(fb) > f
-                        && let Some(v) = self.scan_segment_tangent(fa, fb, f64::from(fb), false)
+                        && f64::from(fb) > scan_f
+                        && let Some((dx, dy)) = self.scan_segment_tangent(fa, fb, f64::from(fb), false)
                     {
-                        return Some(v);
+                        return Some(if reversed { (-dx, -dy) } else { (dx, dy) });
                     }
                 }
                 None
@@ -2146,5 +2238,64 @@ mod tests {
         assert!(!m.spatial_handles.contains_key(&20), "zero handle at F20 must be pruned");
         assert!(m.spatial_handles.contains_key(&0));
         assert!(m.spatial_handles.contains_key(&10));
+    }
+
+    #[test]
+    fn spatial_bezier_and_auto_orient_follow_cycle_cycle_offset_and_oscillate_infinity() {
+        let mut m = LayerMotion { auto_orient: true, ..Default::default() };
+        m.set_key(AnimChannelId::PosX, ScalarKey { frame: 10, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        m.set_key(AnimChannelId::PosY, ScalarKey { frame: 10, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        m.set_key(AnimChannelId::PosX, ScalarKey { frame: 20, value: 100.0, interp: CameraInterp::Linear, breakdown: false });
+        m.set_key(AnimChannelId::PosY, ScalarKey { frame: 20, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
+        m.spatial_handles.insert(10, SpatialPathHandle { in_tan: [0.0, 0.0], out_tan: [0.0, -80.0], broken: false });
+        m.spatial_handles.insert(20, SpatialPathHandle { in_tan: [0.0, -80.0], out_tan: [0.0, 0.0], broken: false });
+
+        let mid_ref = m.eval_position_at_f64(15.0);
+        assert!((mid_ref[0] - 50.0).abs() < 1e-3 && (mid_ref[1] - (-60.0)).abs() < 1e-3);
+        let q1_ref = m.eval_position_at_f64(12.5);
+        let q1_heading = m.eval_auto_orient_deg_at_f64(12.5);
+
+        // Constant keeps clamping outside [10, 20].
+        assert_eq!(m.eval_position_at_f64(25.0), [100.0, 0.0]);
+        assert_eq!(m.eval_position_at_f64(5.0), [0.0, 0.0]);
+
+        // Cycle repeats the curved arc both pre (< 10) and post (> 20) and repeats Auto-Orient heading.
+        for ch in [AnimChannelId::PosX, AnimChannelId::PosY] {
+            let tr = m.track_mut(ch).expect("pos track");
+            tr.pre_infinity = InfinityMode::Cycle;
+            tr.post_infinity = InfinityMode::Cycle;
+        }
+        let cyc_post = m.eval_position_at_f64(25.0);
+        let cyc_pre = m.eval_position_at_f64(5.0);
+        assert!((cyc_post[0] - mid_ref[0]).abs() < 1e-3 && (cyc_post[1] - mid_ref[1]).abs() < 1e-3, "Cycle post: {cyc_post:?}");
+        assert!((cyc_pre[0] - mid_ref[0]).abs() < 1e-3 && (cyc_pre[1] - mid_ref[1]).abs() < 1e-3, "Cycle pre: {cyc_pre:?}");
+        assert!((m.eval_auto_orient_deg_at_f64(22.5) - q1_heading).abs() < 1e-2, "Cycle post Auto-Orient must match F12.5");
+        assert!((m.eval_auto_orient_deg_at_f64(2.5) - q1_heading).abs() < 1e-2, "Cycle pre Auto-Orient must match F12.5");
+
+        // CycleOffset repeats the curve shifted by +100 per forward cycle and -100 per backward cycle.
+        for ch in [AnimChannelId::PosX, AnimChannelId::PosY] {
+            let tr = m.track_mut(ch).expect("pos track");
+            tr.pre_infinity = InfinityMode::CycleOffset;
+            tr.post_infinity = InfinityMode::CycleOffset;
+        }
+        let off_post = m.eval_position_at_f64(25.0);
+        let off_pre = m.eval_position_at_f64(5.0);
+        assert!((off_post[0] - (mid_ref[0] + 100.0)).abs() < 1e-3 && (off_post[1] - mid_ref[1]).abs() < 1e-3, "CycleOffset post: {off_post:?}");
+        assert!((off_pre[0] - (mid_ref[0] - 100.0)).abs() < 1e-3 && (off_pre[1] - mid_ref[1]).abs() < 1e-3, "CycleOffset pre: {off_pre:?}");
+        assert!((m.eval_auto_orient_deg_at_f64(22.5) - q1_heading).abs() < 1e-2);
+
+        // Oscillate mirrors the curve back along [20..30] and reverses Auto-Orient heading by 180 deg.
+        for ch in [AnimChannelId::PosX, AnimChannelId::PosY] {
+            let tr = m.track_mut(ch).expect("pos track");
+            tr.pre_infinity = InfinityMode::Oscillate;
+            tr.post_infinity = InfinityMode::Oscillate;
+        }
+        let osc_ret = m.eval_position_at_f64(27.5);
+        assert!((osc_ret[0] - q1_ref[0]).abs() < 1e-3 && (osc_ret[1] - q1_ref[1]).abs() < 1e-3, "Oscillate F27.5 mirrors F12.5: {osc_ret:?} vs {q1_ref:?}");
+        let osc_ret_heading = m.eval_auto_orient_deg_at_f64(27.5);
+        let diff_deg = ((osc_ret_heading - q1_heading).abs() - 180.0).abs();
+        assert!(diff_deg < 1.0, "Oscillate return pass must reverse heading by ~180 deg: fwd={q1_heading}, rev={osc_ret_heading}");
+        // Forward pass of next oscillation (F32.5 -> remaps to F12.5, not reversed) matches original heading.
+        assert!((m.eval_auto_orient_deg_at_f64(32.5) - q1_heading).abs() < 1e-2);
     }
 }

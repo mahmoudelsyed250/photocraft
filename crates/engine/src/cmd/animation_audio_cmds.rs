@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use photocraft_doc::{
     AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioMarker, AudioMarkerId, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, Document,
-    FadeCurve, Timeline,
+    FadeCurve, MAX_VOLUME_POINTS, Timeline, VolumePoint,
 };
 use serde_json::{Value, json};
 
@@ -152,6 +152,25 @@ fn opt_fade_curve(cmd: &str, p: &Value) -> Result<Option<FadeCurve>> {
     }
 }
 
+fn opt_volume_points(cmd: &str, p: &Value) -> Result<Option<Vec<VolumePoint>>> {
+    let Some(v) = p.get("volumePoints").filter(|v| !v.is_null()) else { return Ok(None) };
+    let arr = v
+        .as_array()
+        .filter(|a| a.len() <= MAX_VOLUME_POINTS)
+        .ok_or_else(|| bad(cmd, format!("`volumePoints` must be an array of at most {MAX_VOLUME_POINTS} points")))?;
+    let mut pts = Vec::with_capacity(arr.len());
+    for item in arr {
+        if !item.is_object() {
+            return Err(bad(cmd, "each `volumePoints[]` entry must be a JSON object"));
+        }
+        let time_sec = req_f64_range(cmd, item, "timeSec", 0.0, MAX_AUDIO_SECONDS)?;
+        let gain = opt_f32_range(cmd, item, "gain", 0.0, 2.0)?
+            .ok_or_else(|| bad(cmd, "each `volumePoints[]` entry needs `gain` in 0.0..=2.0"))?;
+        pts.push(VolumePoint { time_sec, gain });
+    }
+    Ok(Some(pts))
+}
+
 fn fade_curve_str(curve: FadeCurve) -> &'static str {
     match curve {
         FadeCurve::Linear => "linear",
@@ -222,6 +241,7 @@ fn clamp_clip_non_destructive(clip: &mut AudioClip, asset_dur: f64, prefer_fade_
             clip.fade_out_sec = (clip.duration_sec - clip.fade_in_sec).max(0.0);
         }
     }
+    clip.sanitize_volume_points();
 }
 
 fn sort_track_clips(track: &mut AudioTrack) {
@@ -733,6 +753,7 @@ struct AudioPropUpdates {
     fade_out_sec: Option<f64>,
     fade_curve: Option<FadeCurve>,
     playback_rate: Option<f32>,
+    volume_points: Option<Vec<VolumePoint>>,
 }
 
 impl AudioPropUpdates {
@@ -762,6 +783,7 @@ impl AudioPropUpdates {
             fade_out_sec: opt_f64_range(cmd, p, "fadeOutSec", 0.0, MAX_AUDIO_SECONDS)?,
             fade_curve: opt_fade_curve(cmd, p)?,
             playback_rate: opt_f32_range(cmd, p, "playbackRate", 0.25, 4.0)?,
+            volume_points: opt_volume_points(cmd, p)?,
         };
         if u.is_empty() {
             return Err(bad(cmd, "need at least one audio property to update"));
@@ -792,6 +814,7 @@ impl AudioPropUpdates {
             || self.fade_out_sec.is_some()
             || self.fade_curve.is_some()
             || self.playback_rate.is_some()
+            || self.volume_points.is_some()
     }
 
     fn needs_audio(&self) -> bool {
@@ -841,6 +864,8 @@ fn apply_track_updates(track: &mut AudioTrack, u: &AudioPropUpdates) {
 }
 
 fn apply_clip_updates(clip: &mut AudioClip, assets: &std::collections::BTreeMap<AudioAssetId, Arc<AudioAsset>>, fps: f32, u: &AudioPropUpdates) {
+    let old_start = clip.timeline_start_sec;
+    let old_src_off = clip.source_offset_sec;
     if let Some(s) = u.start_sec {
         clip.timeline_start_sec = s;
     } else if let Some(off) = u.offset {
@@ -866,6 +891,14 @@ fn apply_clip_updates(clip: &mut AudioClip, assets: &std::collections::BTreeMap<
     }
     if let Some(pr) = u.playback_rate {
         clip.playback_rate = pr;
+    }
+    if let Some(pts) = &u.volume_points {
+        clip.volume_points = pts.clone();
+        clip.sanitize_volume_points();
+    } else if (clip.timeline_start_sec - old_start).abs() > 1e-6
+        && (clip.source_offset_sec - old_src_off).abs() > 1e-6
+    {
+        clip.shift_volume_points(old_start - clip.timeline_start_sec);
     }
     let asset_dur = assets.get(&clip.asset_id).map_or(0.0, |a| a.duration_seconds());
     clamp_clip_non_destructive(clip, asset_dur, u.fade_out_sec.is_some() && u.fade_in_sec.is_none());
@@ -919,6 +952,98 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "document has no audio track"));
     }
     s.edit("Audio Properties", |doc, _| apply_audio_updates(doc, CMD, &updates))?;
+    info(s)
+}
+
+fn find_duck_target<'a>(
+    cmd: &str,
+    audio: &'a AudioTimeline,
+    track_id: Option<AudioTrackId>,
+    clip_id: AudioClipId,
+) -> Result<(usize, &'a AudioClip)> {
+    if let Some(tid) = track_id {
+        let Some(t_idx) = audio.tracks.iter().position(|t| t.id == tid) else {
+            return Err(bad(cmd, format!("audio track {} not found", tid.0)));
+        };
+        let track = &audio.tracks[t_idx];
+        if track.locked {
+            return Err(bad(cmd, "audio track is locked"));
+        }
+        let clip = track
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| bad(cmd, "audio clip not found on track"))?;
+        return Ok((t_idx, clip));
+    }
+    for (t_idx, track) in audio.tracks.iter().enumerate() {
+        if let Some(clip) = track.clips.iter().find(|c| c.id == clip_id) {
+            if track.locked {
+                return Err(bad(cmd, "audio track is locked"));
+            }
+            return Ok((t_idx, clip));
+        }
+    }
+    Err(bad(cmd, "audio clip not found"))
+}
+
+fn insert_ducking(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "animation.audio.insertDucking";
+    if !matches!(p, Value::Object(_)) {
+        return Err(bad(CMD, "expected a JSON object"));
+    }
+    let track_id = opt_u64(CMD, p, "trackId")?.map(AudioTrackId);
+    let clip_id = opt_u64(CMD, p, "clipId")?
+        .map(AudioClipId)
+        .ok_or_else(|| bad(CMD, "need `clipId`"))?;
+    let start_sec = req_f64_range(CMD, p, "startSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+    let end_sec = req_f64_range(CMD, p, "endSec", -MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)?;
+    let duck_db = opt_f32_range(CMD, p, "duckDb", -60.0, 0.0)?.unwrap_or(-12.0);
+    let ramp_sec = opt_f64_range(CMD, p, "rampSec", 0.02, 2.0)?.unwrap_or(0.25);
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let audio = doc.audio.as_ref().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        let (_, clip) = find_duck_target(CMD, audio, track_id, clip_id)?;
+        let t_in = (start_sec - clip.timeline_start_sec).clamp(0.0, clip.duration_sec);
+        let t_out = (end_sec - clip.timeline_start_sec).clamp(0.0, clip.duration_sec);
+        if t_out - t_in < 0.02 {
+            return Err(bad(CMD, "ducking span inside clip must be at least 0.02s"));
+        }
+    }
+
+    s.edit("Insert Audio Ducking", |doc, _| {
+        let audio = doc.audio.as_mut().ok_or_else(|| bad(CMD, "document has no audio track"))?;
+        let t_idx = {
+            let (idx, _) = find_duck_target(CMD, audio, track_id, clip_id)?;
+            idx
+        };
+        let track = audio.tracks.get_mut(t_idx).ok_or_else(|| bad(CMD, "audio track not found"))?;
+        let clip = track
+            .clips
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| bad(CMD, "audio clip not found"))?;
+        let t_in = (start_sec - clip.timeline_start_sec).clamp(0.0, clip.duration_sec);
+        let t_out = (end_sec - clip.timeline_start_sec).clamp(0.0, clip.duration_sec);
+        if t_out - t_in < 0.02 {
+            return Err(bad(CMD, "ducking span inside clip must be at least 0.02s"));
+        }
+        let t_lead = (t_in - ramp_sec).max(0.0);
+        let t_trail = (t_out + ramp_sec).min(clip.duration_sec);
+        let g_lead = clip.eval_gain_at(t_lead);
+        let g_trail = clip.eval_gain_at(t_trail);
+        let duck_mult = if duck_db <= -59.5 { 0.0 } else { 10_f32.powf(duck_db / 20.0) };
+        let g_duck = (g_lead.min(g_trail) * duck_mult).clamp(0.0, 2.0);
+        clip.volume_points
+            .retain(|pt| pt.time_sec < t_lead - 0.002 || pt.time_sec > t_trail + 0.002);
+        clip.volume_points.push(VolumePoint { time_sec: t_lead, gain: g_lead });
+        clip.volume_points.push(VolumePoint { time_sec: t_in, gain: g_duck });
+        clip.volume_points.push(VolumePoint { time_sec: t_out, gain: g_duck });
+        clip.volume_points.push(VolumePoint { time_sec: t_trail, gain: g_trail });
+        clip.sanitize_volume_points();
+        Ok(())
+    })?;
     info(s)
 }
 
@@ -1076,6 +1201,26 @@ fn split_clips(s: &mut Session, p: &Value) -> Result<Value> {
             let rate = f64::from(orig.playback_rate.clamp(0.25, 4.0));
             let asset_dur = audio.assets.get(&orig.asset_id).map_or(0.0, |a| a.duration_seconds());
 
+            let (left_vol_pts, right_vol_pts) = if orig.volume_points.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let g_split = orig.eval_gain_at(left_dur);
+                let mut l_pts: Vec<VolumePoint> = orig
+                    .volume_points
+                    .iter()
+                    .copied()
+                    .filter(|pt| pt.time_sec < left_dur - 0.002)
+                    .collect();
+                l_pts.push(VolumePoint { time_sec: left_dur, gain: g_split });
+                let mut r_pts = vec![VolumePoint { time_sec: 0.0, gain: g_split }];
+                for pt in &orig.volume_points {
+                    if pt.time_sec > left_dur + 0.002 {
+                        r_pts.push(VolumePoint { time_sec: pt.time_sec - left_dur, gain: pt.gain });
+                    }
+                }
+                (l_pts, r_pts)
+            };
+
             let mut right_clip = AudioClip {
                 id: new_id,
                 timeline_start_sec: at_sec,
@@ -1083,6 +1228,7 @@ fn split_clips(s: &mut Session, p: &Value) -> Result<Value> {
                 duration_sec: right_dur,
                 fade_in_sec: 0.0,
                 fade_out_sec: orig.fade_out_sec.min(right_dur),
+                volume_points: right_vol_pts,
                 ..orig.clone()
             };
             clamp_clip_non_destructive(&mut right_clip, asset_dur, true);
@@ -1091,6 +1237,7 @@ fn split_clips(s: &mut Session, p: &Value) -> Result<Value> {
                 left_clip.duration_sec = left_dur;
                 left_clip.fade_in_sec = left_clip.fade_in_sec.min(left_dur);
                 left_clip.fade_out_sec = 0.0;
+                left_clip.volume_points = left_vol_pts;
                 clamp_clip_non_destructive(left_clip, asset_dur, false);
             }
             audio.tracks[t_idx].clips.push(right_clip);
@@ -1331,11 +1478,39 @@ fn join_clips(s: &mut Session, p: &Value) -> Result<Value> {
         let drop_ids: Vec<AudioClipId> = selected.iter().skip(1).map(|c| c.id).collect();
         let new_dur = (last.timeline_end_sec() - first.timeline_start_sec).max(MIN_CLIP_DUR_SEC);
         let asset_dur = audio.assets.get(&first.asset_id).map_or(0.0, |a| a.duration_seconds());
+        let first_gain = first.gain;
+        let needs_envelope = selected.iter().any(|c| !c.volume_points.is_empty() || (c.gain - first_gain).abs() > 1e-4);
+        let merged_vol_pts = if needs_envelope {
+            let mut pts = Vec::new();
+            for c in &selected {
+                let offset = c.timeline_start_sec - first.timeline_start_sec;
+                let dur = c.duration_sec.max(0.0);
+                if c.volume_points.is_empty() {
+                    let g = c.gain.clamp(0.0, 2.0);
+                    pts.push(VolumePoint { time_sec: offset, gain: g });
+                    pts.push(VolumePoint { time_sec: offset + dur, gain: g });
+                } else {
+                    if c.volume_points.first().is_some_and(|pt| pt.time_sec > 0.002) {
+                        pts.push(VolumePoint { time_sec: offset, gain: c.eval_gain_at(0.0) });
+                    }
+                    for pt in &c.volume_points {
+                        pts.push(VolumePoint { time_sec: offset + pt.time_sec, gain: pt.gain });
+                    }
+                    if c.volume_points.last().is_some_and(|pt| pt.time_sec < dur - 0.002) {
+                        pts.push(VolumePoint { time_sec: offset + dur, gain: c.eval_gain_at(dur) });
+                    }
+                }
+            }
+            pts
+        } else {
+            Vec::new()
+        };
 
         let track = &mut audio.tracks[t_idx];
         if let Some(target) = track.clips.iter_mut().find(|c| c.id == first.id) {
             target.duration_sec = new_dur;
             target.fade_out_sec = last.fade_out_sec;
+            target.volume_points = merged_vol_pts;
             clamp_clip_non_destructive(target, asset_dur, false);
             joined_id = target.id.0;
         }
@@ -1621,6 +1796,11 @@ fn info(s: &Session) -> Result<Value> {
                         .clips
                         .iter()
                         .map(|c| {
+                            let vol_pts: Vec<Value> = c
+                                .volume_points
+                                .iter()
+                                .map(|pt| json!({ "timeSec": pt.time_sec, "gain": pt.gain }))
+                                .collect();
                             json!({
                                 "id": c.id.0,
                                 "assetId": c.asset_id.0,
@@ -1632,6 +1812,7 @@ fn info(s: &Session) -> Result<Value> {
                                 "fadeOutSec": c.fade_out_sec,
                                 "fadeCurve": fade_curve_str(c.fade_curve),
                                 "playbackRate": c.playback_rate,
+                                "volumePoints": vol_pts,
                             })
                         })
                         .collect();
@@ -1698,9 +1879,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.audio.setProps",
             "Set Audio Properties",
-            r#"{trackId?:u64, clipId?:u64, name?:str, color?:[u8;4], startSec?:f64, offset?:i32, sourceOffsetSec?:f64, durationSec?:f64, volume?:0..2, pan?:-1..1, muted?:bool, solo?:bool, locked?:bool, visible?:bool, waveformVisible?:bool, gain?:0..2, fadeInSec?:f64, fadeOutSec?:f64, fadeCurve?:str, playbackRate?:0.25..4} → {audio}"#,
+            r#"{trackId?:u64, clipId?:u64, name?:str, color?:[u8;4], startSec?:f64, offset?:i32, sourceOffsetSec?:f64, durationSec?:f64, volume?:0..2, pan?:-1..1, muted?:bool, solo?:bool, locked?:bool, visible?:bool, waveformVisible?:bool, gain?:0..2, fadeInSec?:f64, fadeOutSec?:f64, fadeCurve?:str, playbackRate?:0.25..4, volumePoints?:[{timeSec:f64, gain:0..2}]} → {audio}"#,
             has_timeline,
             |s, p| set_props(s, p)
+        ),
+        spec!(
+            "animation.audio.insertDucking",
+            "Insert Audio Ducking",
+            r#"{trackId?:u64, clipId:u64, startSec:f64, endSec:f64, duckDb?:-60..0, rampSec?:0.02..2} → {audio}"#,
+            has_audio,
+            |s, p| insert_ducking(s, p)
         ),
         spec!(
             "animation.audio.moveClips",
@@ -2221,5 +2409,122 @@ mod tests {
         let audio_undone = s.active().unwrap().doc.audio.as_ref().unwrap();
         assert_eq!(audio_undone.tracks.len(), 1);
         assert_eq!(audio_undone.tracks[0].clips.len(), 3);
+    }
+
+    #[test]
+    fn volume_envelope_set_props_quick_duck_split_trim_and_join_atomic_undo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("music.wav");
+        // 4.0s @ 8 kHz
+        std::fs::write(&wav_path, test_wav(&vec![10_000i16; 32_000], 8_000)).expect("write wav");
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 96, "fps": 24.0})).unwrap();
+        let imp = s
+            .execute("animation.audio.import", json!({"path": wav_path.to_string_lossy(), "startSec": 0.0}))
+            .unwrap();
+        let tid = imp["audio"]["tracks"][0]["id"].as_u64().unwrap();
+        let cid = imp["createdClipIds"][0].as_u64().unwrap();
+
+        // 1. setProps with volumePoints + info serialization + clearing with [].
+        let past0 = s.active().unwrap().history.past_len();
+        let sp = s
+            .execute(
+                "animation.audio.setProps",
+                json!({
+                    "trackId": tid,
+                    "clipId": cid,
+                    "volumePoints": [
+                        { "timeSec": 0.5, "gain": 1.0 },
+                        { "timeSec": 2.5, "gain": 0.5 }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past0 + 1);
+        assert_eq!(sp["audio"]["tracks"][0]["clips"][0]["volumePoints"].as_array().unwrap().len(), 2);
+
+        let cleared = s
+            .execute("animation.audio.setProps", json!({ "trackId": tid, "clipId": cid, "volumePoints": [] }))
+            .unwrap();
+        assert!(cleared["audio"]["tracks"][0]["clips"][0]["volumePoints"].as_array().unwrap().is_empty());
+
+        // 2. insertDucking creates 4 accurate ramp/dip points in 1 Undo step.
+        let past_duck = s.active().unwrap().history.past_len();
+        let duck = s
+            .execute(
+                "animation.audio.insertDucking",
+                json!({
+                    "trackId": tid,
+                    "clipId": cid,
+                    "startSec": 1.25,
+                    "endSec": 2.25,
+                    "duckDb": -12.0,
+                    "rampSec": 0.25
+                }),
+            )
+            .unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_duck + 1);
+        let pts = duck["audio"]["tracks"][0]["clips"][0]["volumePoints"].as_array().unwrap();
+        assert_eq!(pts.len(), 4);
+        assert!((pts[0]["timeSec"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert!((pts[0]["gain"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!((pts[1]["timeSec"].as_f64().unwrap() - 1.25).abs() < 1e-6);
+        let expected_duck = 10_f64.powf(-12.0 / 20.0);
+        assert!((pts[1]["gain"].as_f64().unwrap() - expected_duck).abs() < 1e-4);
+        assert!((pts[2]["timeSec"].as_f64().unwrap() - 2.25).abs() < 1e-6);
+        assert!((pts[2]["gain"].as_f64().unwrap() - expected_duck).abs() < 1e-4);
+        assert!((pts[3]["timeSec"].as_f64().unwrap() - 2.5).abs() < 1e-6);
+        assert!((pts[3]["gain"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+
+        // Undo ducking -> empty envelope in 1 step, then Redo.
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips[0].volume_points.is_empty());
+        assert!(s.redo());
+        assert_eq!(s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips[0].volume_points.len(), 4);
+
+        // 3. Split inside the ramp at 1.125s -> both halves share continuous boundary gain.
+        let expected_mid = s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips[0].eval_gain_at(1.125);
+        let split = s.execute("animation.audio.split", json!({ "clipIds": [cid], "atSec": 1.125 })).unwrap();
+        let right_cid = split["createdClipIds"][0].as_u64().unwrap();
+        {
+            let clips = &s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips;
+            assert_eq!(clips.len(), 2);
+            assert!((clips[0].eval_gain_at(clips[0].duration_sec) - expected_mid).abs() < 1e-5);
+            assert!((clips[1].eval_gain_at(0.0) - expected_mid).abs() < 1e-5);
+            assert!((clips[1].eval_gain_at(0.5) - expected_duck as f32).abs() < 1e-4);
+        }
+
+        // 4. Join restores unified envelope seamlessly across the split boundary.
+        s.execute("animation.audio.join", json!({ "clipIds": [cid, right_cid] })).unwrap();
+        {
+            let clip = &s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips[0];
+            assert!((clip.eval_gain_at(1.125) - expected_mid).abs() < 1e-5);
+            assert!((clip.eval_gain_at(1.75) - expected_duck as f32).abs() < 1e-4);
+            assert!((clip.eval_gain_at(3.0) - 1.0).abs() < 1e-5);
+        }
+
+        // 5. TrimLeft shifts volume points with the underlying audio waveform.
+        s.execute(
+            "animation.audio.setProps",
+            json!({
+                "trackId": tid,
+                "clipId": cid,
+                "startSec": 1.125,
+                "sourceOffsetSec": 1.125,
+                "durationSec": 2.875
+            }),
+        )
+        .unwrap();
+        {
+            let clip = &s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].clips[0];
+            assert!(
+                (clip.eval_gain_at(0.0) - expected_mid).abs() < 1e-4,
+                "TrimLeft must anchor left edge gain to underlying audio"
+            );
+            assert!((clip.eval_gain_at(0.125) - expected_duck as f32).abs() < 1e-4);
+            assert!((clip.eval_gain_at(1.375) - 1.0).abs() < 1e-4);
+        }
     }
 }

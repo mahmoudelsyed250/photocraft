@@ -50,11 +50,17 @@ pub(crate) struct PuppetPinDrag {
 
 struct PuppetPinScreen {
     id: PuppetPinId,
+    parent_id: Option<PuppetPinId>,
     src_scr: Pos2,
     dst_scr: Pos2,
     rot_handle_scr: Option<Pos2>,
     depth: i32,
     fixed_rotate: bool,
+    rigid_bone: bool,
+    ik_enabled: bool,
+    in_ik_chain: bool,
+    stiff: bool,
+    influence_radius_scr: Option<f32>,
     keyed: bool,
 }
 
@@ -176,9 +182,18 @@ fn collect_pins_screen(
     selected: Option<PuppetPinId>,
 ) -> Vec<PuppetPinScreen> {
     let f = frame as u32;
-    let mut out = Vec::with_capacity(puppet.pins.len());
+    let evaluated = puppet.eval_at(frame);
+    let mut ik_bone_children: std::collections::HashSet<PuppetPinId> = std::collections::HashSet::new();
     for pin in &puppet.pins {
-        let ev = pin.eval_at(frame);
+        if pin.ik_enabled
+            && let Some((_, mid, tip)) = puppet.ik_chain(pin.id)
+        {
+            ik_bone_children.insert(mid);
+            ik_bone_children.insert(tip);
+        }
+    }
+    let mut out = Vec::with_capacity(puppet.pins.len());
+    for (pin, ev) in puppet.pins.iter().zip(&evaluated) {
         let Some(src_scr) = to_screen_pt(world, xf, ev.src) else {
             continue;
         };
@@ -186,20 +201,32 @@ fn collect_pins_screen(
             continue;
         };
         let is_selected = selected == Some(pin.id);
-        let rot_handle_scr = (is_selected && pin.fixed_rotate).then(|| {
-            let deg = ev.rotate.unwrap_or(0.0);
-            pin_rot_handle_screen(world, xf, ev.dst, dst_scr, deg)
-        });
+        let rot_handle_scr = (is_selected && (pin.fixed_rotate || pin.keep_world_angle))
+            .then(|| pin_rot_handle_screen(world, xf, ev.dst, dst_scr, ev.world_rotate_deg));
+        let influence_radius_scr = (is_selected && pin.influence_radius > 0.0).then(|| {
+            let r = f64::from(pin.influence_radius);
+            let rx = to_screen_pt(world, xf, [ev.dst[0] + r, ev.dst[1]]).map_or(0.0, |p| p.distance(dst_scr));
+            let ry = to_screen_pt(world, xf, [ev.dst[0], ev.dst[1] + r]).map_or(0.0, |p| p.distance(dst_scr));
+            0.5 * (rx + ry)
+        }).filter(|&r| r.is_finite() && r > 1.0);
         let keyed = committed.and_then(|c| c.pin(pin.id)).is_some_and(|cp| {
-            cp.dx.key_at(f).is_some() || cp.dy.key_at(f).is_some() || (cp.fixed_rotate && cp.rotate.key_at(f).is_some())
+            cp.dx.key_at(f).is_some()
+                || cp.dy.key_at(f).is_some()
+                || ((cp.fixed_rotate || cp.keep_world_angle) && cp.rotate.key_at(f).is_some())
         });
         out.push(PuppetPinScreen {
             id: pin.id,
+            parent_id: pin.parent_id,
             src_scr,
             dst_scr,
             rot_handle_scr,
             depth: pin.depth,
-            fixed_rotate: pin.fixed_rotate,
+            fixed_rotate: pin.fixed_rotate || pin.keep_world_angle,
+            rigid_bone: pin.rigid_bone && pin.parent_id.is_some(),
+            ik_enabled: pin.ik_enabled,
+            in_ik_chain: ik_bone_children.contains(&pin.id),
+            stiff: pin.stiff,
+            influence_radius_scr,
             keyed,
         });
     }
@@ -257,10 +284,21 @@ pub(crate) fn compute_puppet_pin_drag(snap: &mut PuppetPinDrag, cur_doc: [f64; 2
         PuppetPinDragKind::Move => {
             let raw_dx = cur_local.x - snap.start_pointer_local[0];
             let raw_dy = cur_local.y - snap.start_pointer_local[1];
-            let (dx, dy) = if mods.shift {
+            let (base_dx, base_dy) = if mods.shift {
                 if raw_dx.abs() >= raw_dy.abs() { (raw_dx, 0.0) } else { (0.0, raw_dy) }
             } else {
                 (raw_dx, raw_dy)
+            };
+            let (dx, dy) = if snap
+                .base_puppet
+                .pin(snap.pin_id)
+                .is_some_and(|p| p.parent_id.is_some() && !p.ik_enabled)
+            {
+                let pr = -snap.base_puppet.effective_parent_world_rot_deg(snap.pin_id, snap.frame as f64).to_radians();
+                let (s, c) = pr.sin_cos();
+                (base_dx * c - base_dy * s, base_dx * s + base_dy * c)
+            } else {
+                (base_dx, base_dy)
             };
             let nx = (f64::from(snap.start_dx) + dx) as f32;
             let ny = (f64::from(snap.start_dy) + dy) as f32;
@@ -273,11 +311,18 @@ pub(crate) fn compute_puppet_pin_drag(snap: &mut PuppetPinDrag, cur_doc: [f64; 2
             }
         }
         PuppetPinDragKind::Rotate => {
-            let src = snap.base_puppet.pin(snap.pin_id).map_or([0.0, 0.0], |p| p.src);
-            let dst = [
-                f64::from(src[0]) + f64::from(snap.start_dx),
-                f64::from(src[1]) + f64::from(snap.start_dy),
-            ];
+            let dst = snap
+                .base_puppet
+                .eval_at(snap.frame)
+                .into_iter()
+                .find(|p| p.id == snap.pin_id)
+                .map_or_else(
+                    || {
+                        let src = snap.base_puppet.pin(snap.pin_id).map_or([0.0, 0.0], |p| p.src);
+                        [f64::from(src[0]) + f64::from(snap.start_dx), f64::from(src[1]) + f64::from(snap.start_dy)]
+                    },
+                    |ev| ev.dst,
+                );
             let rx = cur_local.x - dst[0];
             let ry = cur_local.y - dst[1];
             if rx.hypot(ry) <= 1e-3 {
@@ -416,6 +461,33 @@ struct PinDragStartCtx<'a> {
     pins_hit: &'a [(PuppetPinId, Pos2, Option<Pos2>)],
 }
 
+fn pin_drag_start_offsets(puppet: &LayerPuppet, pin: &PuppetPinTrack, frame: usize) -> (f32, f32, [f64; 2]) {
+    let f = frame as f64;
+    let raw_dx = pin.dx.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+    let raw_dy = pin.dy.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+    let ev_dst = puppet.eval_at(frame).into_iter().find(|p| p.id == pin.id).map(|ev| ev.dst);
+    let dst = ev_dst.unwrap_or([
+        f64::from(pin.src[0]) + f64::from(raw_dx),
+        f64::from(pin.src[1]) + f64::from(raw_dy),
+    ]);
+    if pin.ik_enabled
+        && let Some(ev) = ev_dst
+        && ev[0].is_finite()
+        && ev[1].is_finite()
+    {
+        let dx = (ev[0] - f64::from(pin.src[0])) as f32;
+        let dy = (ev[1] - f64::from(pin.src[1])) as f32;
+        if dx.is_finite() && dy.is_finite() {
+            return (
+                dx.clamp(-MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
+                dy.clamp(-MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
+                ev,
+            );
+        }
+    }
+    (raw_dx, raw_dy, dst)
+}
+
 fn try_start_pin_drag(app: &mut PhotocraftApp, start: &PinDragStartCtx<'_>) {
     let (doc_id, layer_id, frame) = start.target;
     let Some(start_scr) = start
@@ -441,13 +513,8 @@ fn try_start_pin_drag(app: &mut PhotocraftApp, start: &PinDragStartCtx<'_>) {
         return;
     }
     let f = frame as f64;
-    let start_dx = pin.dx.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
-    let start_dy = pin.dy.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+    let (start_dx, start_dy, dst) = pin_drag_start_offsets(start.puppet, pin, frame);
     let start_rotate = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
-    let dst = [
-        f64::from(pin.src[0]) + f64::from(start_dx),
-        f64::from(pin.src[1]) + f64::from(start_dy),
-    ];
     let prev_angle_rad = (start_local.y - dst[1]).atan2(start_local.x - dst[0]);
     app.ui.timeline.layer_motion_ui.selected_puppet_pin = Some(pin_id.0);
     let mut drag = PuppetPinDrag {
@@ -519,10 +586,27 @@ fn handle_puppet_primary_click(app: &mut PhotocraftApp, click_scr: Pos2, c: &Pup
         return;
     }
     app.ui.timeline.puppet_live_preview = None;
-    match app.run(
-        "animation.puppet.addPin",
-        json!({ "layer": c.layer_id.0, "x": local.x as f32, "y": local.y as f32 }),
-    ) {
+    let auto_parent = if app.ui.timeline.layer_motion_ui.puppet_auto_chain
+        && let Some(sel_raw) = app.ui.timeline.layer_motion_ui.selected_puppet_pin
+        && app
+            .session
+            .active()
+            .and_then(|st| st.doc.layer(c.layer_id))
+            .and_then(|l| l.anim_puppet.as_deref())
+            .is_some_and(|rig| rig.pin(PuppetPinId(sel_raw)).is_some())
+    {
+        Some(sel_raw)
+    } else {
+        None
+    };
+    let mut body = Map::new();
+    body.insert("layer".to_owned(), json!(c.layer_id.0));
+    body.insert("x".to_owned(), json!(local.x as f32));
+    body.insert("y".to_owned(), json!(local.y as f32));
+    if let Some(pid) = auto_parent {
+        body.insert("parentId".to_owned(), json!(pid));
+    }
+    match app.run("animation.puppet.addPin", Value::Object(body)) {
         Ok(reply) => {
             if let Some(pid) = reply.get("pinId").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
                 app.ui.timeline.layer_motion_ui.selected_puppet_pin = Some(pid);
@@ -646,9 +730,59 @@ fn paint_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) 
     }
 }
 
+fn paint_dashed_circle(painter: &egui::Painter, center: Pos2, radius: f32, stroke: Stroke) {
+    if !radius.is_finite() || radius <= 2.0 {
+        return;
+    }
+    let segs = 36usize;
+    for i in (0..segs).step_by(2) {
+        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+        let p0 = center + vec2(a0.cos(), a0.sin()) * radius;
+        let p1 = center + vec2(a1.cos(), a1.sin()) * radius;
+        painter.line_segment([p0, p1], stroke);
+    }
+}
+
+fn paint_puppet_bones(painter: &egui::Painter, pins: &[PuppetPinScreen], t: &Tokens) {
+    for child in pins {
+        let Some(pid) = child.parent_id else {
+            continue;
+        };
+        let Some(parent) = pins.iter().find(|p| p.id == pid) else {
+            continue;
+        };
+        let a = parent.dst_scr;
+        let b = child.dst_scr;
+        let d = b - a;
+        let len = d.length();
+        if !len.is_finite() || len <= 3.0 {
+            continue;
+        }
+        let dir = d / len;
+        let perp = vec2(-dir.y, dir.x);
+        let bone_col = if child.in_ik_chain { t.warning } else { t.accent };
+        let base_off = dir * (len * 0.12).min(8.0);
+        let base_w = (len * 0.08).clamp(3.5, 6.5);
+        let poly = vec![a, a + base_off + perp * base_w, b, a + base_off - perp * base_w];
+        let fill = bone_col.gamma_multiply(if child.in_ik_chain { 0.28 } else { 0.18 });
+        if child.rigid_bone || child.in_ik_chain {
+            let stroke_w = if child.rigid_bone { 1.8 } else { 1.5 };
+            painter.add(egui::Shape::convex_polygon(poly, fill, Stroke::new(stroke_w, bone_col)));
+        } else {
+            painter.add(egui::Shape::convex_polygon(poly, fill, Stroke::NONE));
+            paint_dashed_line(painter, a, b, Stroke::new(1.1, bone_col.gamma_multiply(0.75)));
+        }
+    }
+}
+
 fn paint_puppet_pins_visuals(painter: &egui::Painter, pins: &[PuppetPinScreen], selected: Option<PuppetPinId>, t: &Tokens) {
+    paint_puppet_bones(painter, pins, t);
     for pin in pins {
         let is_sel = selected == Some(pin.id);
+        if let Some(rad_scr) = pin.influence_radius_scr {
+            paint_dashed_circle(painter, pin.dst_scr, rad_scr, Stroke::new(1.0, t.accent.gamma_multiply(0.55)));
+        }
         if pin.src_scr.distance(pin.dst_scr) > 2.0 {
             paint_dashed_line(painter, pin.src_scr, pin.dst_scr, Stroke::new(1.0, t.text_dim));
             painter.circle_stroke(pin.src_scr, 3.0, Stroke::new(1.0, t.text_dim));
@@ -662,10 +796,20 @@ fn paint_puppet_pins_visuals(painter: &egui::Painter, pins: &[PuppetPinScreen], 
             painter.circle_filled(rot_pos, 4.5, t.warning);
             painter.circle_stroke(rot_pos, 4.5, Stroke::new(1.2, t.card));
         }
+        if pin.ik_enabled {
+            let r = 10.5;
+            let c = pin.dst_scr;
+            let diamond = vec![pos2(c.x, c.y - r), pos2(c.x + r, c.y), pos2(c.x, c.y + r), pos2(c.x - r, c.y)];
+            painter.add(egui::Shape::convex_polygon(diamond, t.warning.gamma_multiply(0.14), Stroke::new(1.5, t.warning)));
+        }
         let ring_col = if is_sel { t.warning } else { t.accent };
         let fill_col = if is_sel { t.accent_soft } else { t.card };
         painter.circle_filled(pin.dst_scr, 5.5, fill_col);
         painter.circle_stroke(pin.dst_scr, if is_sel { 7.0 } else { 5.5 }, Stroke::new(1.6, ring_col));
+        if pin.stiff {
+            let sr = Rect::from_center_size(pin.dst_scr, vec2(4.5, 4.5));
+            painter.rect_stroke(sr, CornerRadius::ZERO, Stroke::new(1.2, t.text), egui::StrokeKind::Inside);
+        }
         if pin.keyed {
             painter.circle_filled(pin.dst_scr, 2.2, t.warning);
         }
@@ -681,10 +825,113 @@ fn paint_puppet_pins_visuals(painter: &egui::Painter, pins: &[PuppetPinScreen], 
     }
 }
 
+fn collect_limb_pin_ids(rig: &LayerPuppet, pin_id: PuppetPinId) -> Vec<PuppetPinId> {
+    let mut ids = vec![pin_id];
+    let mut cur = rig.pin(pin_id).and_then(|p| p.parent_id);
+    for _ in 0..rig.pins.len() {
+        let Some(pid) = cur else {
+            break;
+        };
+        if !ids.contains(&pid) {
+            ids.push(pid);
+        }
+        cur = rig.pin(pid).and_then(|p| p.parent_id);
+    }
+    for p in &rig.pins {
+        if rig.is_descendant(p.id, pin_id) && !ids.contains(&p.id) {
+            ids.push(p.id);
+        }
+    }
+    ids
+}
+
+fn render_pin_rig_context_items(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    frame: usize,
+    rig: &LayerPuppet,
+    pin: &PuppetPinTrack,
+    out: &mut PuppetOverlayCollect,
+) -> bool {
+    let mut clicked = false;
+    let can_ik = pin.ik_enabled
+        || rig.ik_chain(pin.id).is_some_and(|(_, mid, _)| {
+            !rig.pins
+                .iter()
+                .any(|o| o.id != pin.id && o.ik_enabled && rig.ik_chain(o.id).is_some_and(|(_, m, _)| m == mid))
+        });
+    let ik_lbl = if pin.ik_enabled { tl!("Disable 2-Bone IK") } else { tl!("Enable 2-Bone IK") };
+    if ui.add_enabled(can_ik, egui::Button::new(ik_lbl)).clicked() {
+        let mut body = Map::new();
+        body.insert("layer".to_owned(), json!(layer_id.0));
+        body.insert("pinId".to_owned(), json!(pin.id.0));
+        body.insert("ikEnabled".to_owned(), json!(!pin.ik_enabled));
+        if pin.ik_enabled {
+            body.insert("bakeFrame".to_owned(), json!(frame as u32));
+        }
+        out.commands.push(("animation.puppet.setPinProps", Value::Object(body)));
+        clicked = true;
+    }
+    if pin.ik_enabled && ui.button(tl!("Flip Bend")).clicked() {
+        out.commands.push((
+            "animation.puppet.setPinProps",
+            json!({ "layer": layer_id.0, "pinId": pin.id.0, "ikFlipBend": !pin.ik_flip_bend }),
+        ));
+        clicked = true;
+    }
+    if pin.parent_id.is_some() {
+        let rb_lbl = if pin.rigid_bone { tl!("Disable Rigid Bone") } else { tl!("Enable Rigid Bone") };
+        if ui.button(rb_lbl).clicked() {
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer_id.0, "pinId": pin.id.0, "rigidBone": !pin.rigid_bone }),
+            ));
+            clicked = true;
+        }
+        let kwa_lbl = if pin.keep_world_angle { tl!("Disable Keep World Angle") } else { tl!("Enable Keep World Angle") };
+        if ui.button(kwa_lbl).clicked() {
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer_id.0, "pinId": pin.id.0, "keepWorldAngle": !pin.keep_world_angle }),
+            ));
+            clicked = true;
+        }
+        if ui.button(tl!("Unparent")).clicked() {
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer_id.0, "pinId": pin.id.0, "parentId": Value::Null }),
+            ));
+            clicked = true;
+        }
+    }
+    let stiff_lbl = if pin.stiff { tl!("Unfreeze / Soften Pin") } else { tl!("Stiff / Freeze Pin") };
+    if ui.button(stiff_lbl).clicked() {
+        out.commands.push((
+            "animation.puppet.setPinProps",
+            json!({ "layer": layer_id.0, "pinId": pin.id.0, "stiff": !pin.stiff }),
+        ));
+        clicked = true;
+    }
+    if ui.button(tl!("Reset Limb Pose")).clicked() {
+        let limb_ids = collect_limb_pin_ids(rig, pin.id);
+        let pins_arr: Vec<Value> = limb_ids
+            .into_iter()
+            .map(|pid| json!({ "pinId": pid.0, "dx": 0.0, "dy": 0.0, "rotate": 0.0 }))
+            .collect();
+        out.commands.push((
+            "animation.puppet.setKey",
+            json!({ "layer": layer_id.0, "frame": frame as u32, "pins": pins_arr }),
+        ));
+        clicked = true;
+    }
+    clicked
+}
+
 fn render_pin_context_menu_items(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     frame: usize,
+    rig: &LayerPuppet,
     pin: &PuppetPinTrack,
     committed_pin: Option<&PuppetPinTrack>,
     out: &mut PuppetOverlayCollect,
@@ -734,12 +981,14 @@ fn render_pin_context_menu_items(
         payload.insert("pinId".to_owned(), json!(pin.id.0));
         payload.insert("dx".to_owned(), json!(0.0));
         payload.insert("dy".to_owned(), json!(0.0));
-        if pin.fixed_rotate {
+        if pin.fixed_rotate || pin.keep_world_angle {
             payload.insert("rotate".to_owned(), json!(0.0));
         }
         out.commands.push(("animation.puppet.setKey", Value::Object(payload)));
         clicked = true;
     }
+    ui.separator();
+    clicked |= render_pin_rig_context_items(ui, layer_id, frame, rig, pin, out);
     ui.separator();
     if ui.add_enabled(pin.depth < MAX_PUPPET_DEPTH, egui::Button::new(tl!("Depth +1"))).clicked() {
         let d = pin.depth.saturating_add(1).clamp(-MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH);
@@ -789,7 +1038,11 @@ fn handle_pin_context_menu(app: &mut PhotocraftApp, ui: &egui::Ui, m: &PinMenuCt
     let Some((menu_pin_raw, menu_pos)) = ui.ctx().data(|d| d.get_temp::<(u32, Pos2)>(state_id)) else {
         return;
     };
-    let Some(pin) = m.eff_puppet.and_then(|p| p.pin(PuppetPinId(menu_pin_raw))) else {
+    let Some(rig) = m.eff_puppet else {
+        ui.ctx().data_mut(|d| d.remove::<(u32, Pos2)>(state_id));
+        return;
+    };
+    let Some(pin) = rig.pin(PuppetPinId(menu_pin_raw)) else {
         ui.ctx().data_mut(|d| d.remove::<(u32, Pos2)>(state_id));
         return;
     };
@@ -800,8 +1053,8 @@ fn handle_pin_context_menu(app: &mut PhotocraftApp, ui: &egui::Ui, m: &PinMenuCt
         .fixed_pos(menu_pos)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(136.0);
-                item_clicked = render_pin_context_menu_items(ui, m.layer_id, m.frame, pin, committed_pin, out);
+                ui.set_min_width(148.0);
+                item_clicked = render_pin_context_menu_items(ui, m.layer_id, m.frame, rig, pin, committed_pin, out);
             });
         });
     let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1397,5 +1650,68 @@ mod tests {
         assert_ne!(key_f3, 0, "puppet preview for frame 3 must apply on frame 3");
         let ev = doc_f3.layer(layer_id).expect("layer").anim_puppet.as_deref().expect("rig").eval_at(3);
         assert!((ev[0].dst[0] - 45.0).abs() < 1e-4, "expected preview dst.x == 45.0, got {}", ev[0].dst[0]);
+    }
+
+    #[test]
+    fn ik_tip_drag_starts_from_clamped_visual_position_without_dead_zone() {
+        let mut rig = LayerPuppet::default();
+        let root = rig.add_pin([0.0, 0.0], Some("Root".to_owned())).expect("root");
+        let mid = rig.add_pin([50.0, 0.0], Some("Mid".to_owned())).expect("mid");
+        let tip = rig.add_pin([100.0, 0.0], Some("Tip".to_owned())).expect("tip");
+        rig.pin_mut(mid).expect("mid").parent_id = Some(root);
+        {
+            let t = rig.pin_mut(tip).expect("tip");
+            t.parent_id = Some(mid);
+            t.ik_enabled = true;
+            // Over-extend the IK tip far beyond maximum 100px two-bone arm reach.
+            t.dx.set_key(
+                ScalarKey { frame: 0, value: 400.0, interp: CameraInterp::Linear, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+            t.dy.set_key(
+                ScalarKey { frame: 0, value: 300.0, interp: CameraInterp::Linear, breakdown: false },
+                0.0,
+                -MAX_PUPPET_COORD_PX,
+                MAX_PUPPET_COORD_PX,
+            );
+        }
+        rig.sanitize();
+
+        let tip_pin = rig.pin(tip).expect("tip");
+        let ev_tip = rig.eval_at(0).into_iter().find(|p| p.id == tip).expect("eval tip");
+        // Arm length is 100px from root (0,0), so visual tip is clamped well inside (500, 300).
+        let clamped_reach = ev_tip.dst[0].hypot(ev_tip.dst[1]);
+        assert!(clamped_reach <= 100.1, "expected visually clamped reach <= 100, got {clamped_reach}");
+
+        let (start_dx, start_dy, dst) = pin_drag_start_offsets(&rig, tip_pin, 0);
+        let expected_dx = (ev_tip.dst[0] - f64::from(tip_pin.src[0])) as f32;
+        let expected_dy = (ev_tip.dst[1] - f64::from(tip_pin.src[1])) as f32;
+        assert!((start_dx - expected_dx).abs() < 1e-4, "start_dx must match visually clamped position");
+        assert!((start_dy - expected_dy).abs() < 1e-4, "start_dy must match visually clamped position");
+        assert!((dst[0] - ev_tip.dst[0]).abs() < 1e-4 && (dst[1] - ev_tip.dst[1]).abs() < 1e-4);
+
+        // Pulling 15px back toward root must immediately reduce reach with zero dead-zone.
+        let mut drag = make_pin_drag(
+            PuppetPinDragKind::Move,
+            rig.clone(),
+            tip,
+            Affine::IDENTITY,
+            ev_tip.dst,
+            start_dx,
+            start_dy,
+            0.0,
+        );
+        let pull_doc = [ev_tip.dst[0] - 15.0, ev_tip.dst[1]];
+        assert!(compute_puppet_pin_drag(&mut drag, pull_doc, Modifiers::NONE));
+        let preview = preview_from_drag(&drag, true);
+        let moved_tip = preview.puppet.eval_at(0).into_iter().find(|p| p.id == tip).expect("moved tip");
+        assert!(
+            (moved_tip.dst[0] - pull_doc[0]).abs() < 0.25 && (moved_tip.dst[1] - pull_doc[1]).abs() < 0.25,
+            "dragging back an over-extended IK tip must respond immediately without dead-zone; got {:?}, want {:?}",
+            moved_tip.dst,
+            pull_doc
+        );
     }
 }

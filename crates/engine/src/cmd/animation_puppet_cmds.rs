@@ -7,13 +7,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use photocraft_algo::puppet::{ITERATIONS, PuppetDensity, PuppetMode, PuppetSolver, build_mesh, render, render_mask};
+use photocraft_algo::puppet::{
+    ITERATIONS, PuppetDensity, PuppetMesh, PuppetMode, PuppetPinRigOpt, PuppetRigSolverOpts, PuppetSolver, build_mesh, render, render_mask,
+};
 use photocraft_algo::transform::Interp;
 use photocraft_doc::camera::{CameraInterp, MAX_BEZIER_Y};
-use photocraft_doc::motion::{MAX_SCALAR_KEYS, ScalarKey, ScalarTrack};
+use photocraft_doc::motion::{InfinityMode, MAX_SCALAR_KEYS, ScalarKey, ScalarTrack};
 use photocraft_doc::puppet::{
-    AnimPuppetDensity, AnimPuppetMode, DEFAULT_PUPPET_EXPANSION_PX, EvaluatedPuppetPin, LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH,
-    MAX_PUPPET_EXPANSION_PX, MAX_PUPPET_PINS, MAX_PUPPET_ROTATION_DEG, PuppetPinId, PuppetPinTrack,
+    AnimPuppetDensity, AnimPuppetMode, DEFAULT_PUPPET_EXPANSION_PX, DEFAULT_PUPPET_JOINT_SOFTNESS, EvaluatedPuppetPin, LayerPuppet,
+    MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH, MAX_PUPPET_EXPANSION_PX, MAX_PUPPET_INFLUENCE_RADIUS_PX, MAX_PUPPET_PINS,
+    MAX_PUPPET_ROTATION_DEG, PuppetPinId, PuppetPinTrack,
 };
 use photocraft_doc::{Cel, CelId, Document, LayerContent, LayerId, VideoData};
 use photocraft_geom::Rect;
@@ -338,6 +341,30 @@ fn parse_src_pair(cmd: &str, v: &Value) -> Result<[f32; 2]> {
     Ok([x, y])
 }
 
+fn opt_influence_radius(cmd: &str, obj: &Map<String, Value>) -> Result<Option<f32>> {
+    match obj.get("influenceRadius") {
+        None => Ok(None),
+        Some(v) => parse_f32_in_range(cmd, "influenceRadius", v, 0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX).map(Some),
+    }
+}
+
+fn opt_joint_softness(cmd: &str, obj: &Map<String, Value>) -> Result<Option<f32>> {
+    match obj.get("jointSoftness") {
+        None => Ok(None),
+        Some(v) => parse_f32_in_range(cmd, "jointSoftness", v, 0.0, 1.0).map(Some),
+    }
+}
+
+fn opt_infinity_mode(cmd: &str, obj: &Map<String, Value>, key: &str) -> Result<Option<InfinityMode>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => InfinityMode::from_id(s)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("unknown `{key}` {s:?} (constant|cycle|cycleOffset|oscillate)"))),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a string (constant|cycle|cycleOffset|oscillate), got {v}"))),
+    }
+}
+
 fn ensure_explicit_pin_exists(cmd: &str, puppet: Option<&LayerPuppet>, pin_id: Option<PuppetPinId>) -> Result<()> {
     if let Some(pid) = pin_id
         && puppet.and_then(|p| p.pin(pid)).is_none()
@@ -365,6 +392,12 @@ fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => parse_i32_in_range(cmd, "depth", v, -MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH)?,
     };
     let fixed_rotate = opt_bool(cmd, obj, "fixedRotate")?.unwrap_or(false);
+    let parent_id = opt_pin_id(cmd, Some(obj), "parentId")?;
+    let rigid_bone = opt_bool(cmd, obj, "rigidBone")?.unwrap_or(false);
+    let keep_world_angle = opt_bool(cmd, obj, "keepWorldAngle")?.unwrap_or(false);
+    let stiff = opt_bool(cmd, obj, "stiff")?.unwrap_or(false);
+    let influence_radius = opt_influence_radius(cmd, obj)?.unwrap_or(0.0);
+    let joint_softness = opt_joint_softness(cmd, obj)?.unwrap_or(DEFAULT_PUPPET_JOINT_SOFTNESS);
     let mode = opt_mode(cmd, obj)?;
     let density = opt_density(cmd, obj)?;
     let expansion = opt_expansion(cmd, obj)?;
@@ -374,19 +407,18 @@ fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         ensure_puppet_layer_unlocked(doc, id)?;
         ensure_puppet_surface_layer(cmd, doc, id)?;
-        if doc
-            .layer(id)
-            .and_then(|l| l.anim_puppet.as_deref())
-            .is_some_and(|rig| rig.pins.len() >= MAX_PUPPET_PINS)
-        {
+        let rig = doc.layer(id).and_then(|l| l.anim_puppet.as_deref());
+        if rig.is_some_and(|r| r.pins.len() >= MAX_PUPPET_PINS) {
             return Err(bad(cmd, format!("layer reached maximum puppet pin count ({MAX_PUPPET_PINS})")));
         }
+        ensure_explicit_pin_exists(cmd, rig, parent_id)?;
     }
 
     s.edit("Add Puppet Pin", move |doc, _| {
         ensure_puppet_layer_unlocked(doc, id)?;
         ensure_puppet_surface_layer(cmd, doc, id)?;
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        ensure_explicit_pin_exists(cmd, layer.anim_puppet.as_deref(), parent_id)?;
         let puppet = layer.anim_puppet.get_or_insert_with(|| Box::new(LayerPuppet::default()));
         if puppet.pins.len() >= MAX_PUPPET_PINS {
             return Err(bad(cmd, format!("layer reached maximum puppet pin count ({MAX_PUPPET_PINS})")));
@@ -406,11 +438,17 @@ fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(pin) = puppet.pin_mut(pin_id) {
             pin.depth = depth;
             pin.fixed_rotate = fixed_rotate;
+            pin.parent_id = parent_id;
+            pin.rigid_bone = rigid_bone;
+            pin.keep_world_angle = keep_world_angle;
+            pin.stiff = stiff;
+            pin.influence_radius = influence_radius;
+            pin.joint_softness = joint_softness;
         }
         puppet.sanitize();
-        let (pin_name, pin_src) = puppet
+        let (pin_name, pin_src, pin_parent) = puppet
             .pin(pin_id)
-            .map_or_else(|| (String::new(), [x, y]), |pin| (pin.name.clone(), pin.src));
+            .map_or_else(|| (String::new(), [x, y], None), |pin| (pin.name.clone(), pin.src, pin.parent_id.map(|p| p.0)));
         let pin_count = puppet.pins.len();
         let active = puppet.is_active();
         Ok(json!({
@@ -418,6 +456,7 @@ fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
             "pinId": pin_id.0,
             "name": pin_name,
             "src": [pin_src[0], pin_src[1]],
+            "parentId": pin_parent,
             "pinCount": pin_count,
             "active": active,
         }))
@@ -467,26 +506,192 @@ fn puppet_remove_pin(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- command 3: animation.puppet.setPinProps ----------
 
+#[derive(Clone, Debug)]
+struct PinPropsPatch {
+    src: Option<[f32; 2]>,
+    name: Option<String>,
+    depth: Option<i32>,
+    fixed_rotate: Option<bool>,
+    parent_id: Option<Option<PuppetPinId>>,
+    rigid_bone: Option<bool>,
+    ik_enabled: Option<bool>,
+    bake_frame: Option<u32>,
+    ik_flip_bend: Option<bool>,
+    keep_world_angle: Option<bool>,
+    stiff: Option<bool>,
+    influence_radius: Option<f32>,
+    joint_softness: Option<f32>,
+}
+
+impl PinPropsPatch {
+    fn is_empty(&self) -> bool {
+        self.src.is_none()
+            && self.name.is_none()
+            && self.depth.is_none()
+            && self.fixed_rotate.is_none()
+            && self.parent_id.is_none()
+            && self.rigid_bone.is_none()
+            && self.ik_enabled.is_none()
+            && self.ik_flip_bend.is_none()
+            && self.keep_world_angle.is_none()
+            && self.stiff.is_none()
+            && self.influence_radius.is_none()
+            && self.joint_softness.is_none()
+    }
+}
+
+fn parse_pin_props_patch(cmd: &str, obj: &Map<String, Value>) -> Result<PinPropsPatch> {
+    let parent_id = match obj.get("parentId") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(parse_pin_id(cmd, "parentId", v)?)),
+    };
+    let patch = PinPropsPatch {
+        src: match obj.get("src") {
+            None => None,
+            Some(v) => Some(parse_src_pair(cmd, v)?),
+        },
+        name: match obj.get("name") {
+            None => None,
+            Some(v) => Some(parse_non_empty_name(cmd, v)?),
+        },
+        depth: match obj.get("depth") {
+            None => None,
+            Some(v) => Some(parse_i32_in_range(cmd, "depth", v, -MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH)?),
+        },
+        fixed_rotate: opt_bool(cmd, obj, "fixedRotate")?,
+        parent_id,
+        rigid_bone: opt_bool(cmd, obj, "rigidBone")?,
+        ik_enabled: opt_bool(cmd, obj, "ikEnabled")?,
+        bake_frame: opt_frame(cmd, Some(obj), "bakeFrame")?,
+        ik_flip_bend: opt_bool(cmd, obj, "ikFlipBend")?,
+        keep_world_angle: opt_bool(cmd, obj, "keepWorldAngle")?,
+        stiff: opt_bool(cmd, obj, "stiff")?,
+        influence_radius: opt_influence_radius(cmd, obj)?,
+        joint_softness: opt_joint_softness(cmd, obj)?,
+    };
+    if patch.is_empty() {
+        return Err(bad(cmd, "expected at least one puppet pin property to update"));
+    }
+    Ok(patch)
+}
+
+fn apply_pin_props_patch(cmd: &str, puppet: &mut LayerPuppet, pin_id: PuppetPinId, patch: &PinPropsPatch) -> Result<()> {
+    if puppet.pin(pin_id).is_none() {
+        return Err(bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)));
+    }
+    if let Some(Some(pid)) = patch.parent_id {
+        if pid == pin_id {
+            return Err(bad(cmd, "a puppet pin cannot be parented to itself"));
+        }
+        if puppet.pin(pid).is_none() {
+            return Err(bad(cmd, format!("parent puppet pin {} does not exist on layer", pid.0)));
+        }
+        if puppet.is_descendant(pid, pin_id) {
+            return Err(bad(cmd, format!("parenting pin {} under {} would create a cycle", pin_id.0, pid.0)));
+        }
+    }
+    // Bake IK pose into FK keys on `bakeFrame` BEFORE turning off `ik_enabled` so there is zero pop.
+    if patch.ik_enabled == Some(false)
+        && let Some(bf) = patch.bake_frame
+        && puppet.pin(pin_id).is_some_and(|p| p.ik_enabled)
+    {
+        let baked = puppet.bake_ik_to_fk_pose_at(pin_id, f64::from(bf));
+        for (target_id, dx, dy, rot_opt) in baked {
+            if let Some(tp) = puppet.pin_mut(target_id) {
+                let write_val = |tr: &mut ScalarTrack, val: f32, lo: f32, hi: f32| {
+                    let (interp, bd) = tr.key_at(bf).map_or((CameraInterp::Linear, false), |k| (k.interp, k.breakdown));
+                    tr.set_key(ScalarKey { frame: bf, value: val, interp, breakdown: bd }, 0.0, lo, hi);
+                };
+                write_val(&mut tp.dx, dx, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+                write_val(&mut tp.dy, dy, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+                if let Some(r) = rot_opt {
+                    write_val(&mut tp.rotate, r, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+                }
+            }
+        }
+    }
+    if let Some(pin) = puppet.pin_mut(pin_id) {
+        if let Some(pt) = patch.src {
+            pin.src = pt;
+        }
+        if let Some(n) = &patch.name {
+            pin.name = n.clone();
+        }
+        if let Some(d) = patch.depth {
+            pin.depth = d;
+        }
+        if let Some(fr) = patch.fixed_rotate {
+            pin.fixed_rotate = fr;
+        }
+        if let Some(pid) = patch.parent_id {
+            pin.parent_id = pid;
+        }
+        if let Some(rb) = patch.rigid_bone {
+            pin.rigid_bone = rb;
+        }
+        if let Some(flip) = patch.ik_flip_bend {
+            pin.ik_flip_bend = flip;
+        }
+        if let Some(kwa) = patch.keep_world_angle {
+            pin.keep_world_angle = kwa;
+        }
+        if let Some(stiff) = patch.stiff {
+            pin.stiff = stiff;
+        }
+        if let Some(rad) = patch.influence_radius {
+            pin.influence_radius = rad;
+        }
+        if let Some(soft) = patch.joint_softness {
+            pin.joint_softness = soft;
+        }
+    }
+    if let Some(ik) = patch.ik_enabled {
+        if ik {
+            let Some((_, mid, _)) = puppet.ik_chain(pin_id) else {
+                return Err(bad(cmd, "2-Bone IK requires a valid 3-pin chain (grandparent -> parent -> pin)"));
+            };
+            let conflict = puppet
+                .pins
+                .iter()
+                .any(|other| other.id != pin_id && other.ik_enabled && puppet.ik_chain(other.id).is_some_and(|(_, m, _)| m == mid));
+            if conflict {
+                return Err(bad(cmd, format!("middle pin {} is already claimed by another 2-Bone IK chain", mid.0)));
+            }
+        }
+        if let Some(pin) = puppet.pin_mut(pin_id) {
+            pin.ik_enabled = ik;
+        }
+    }
+    puppet.sanitize();
+    Ok(())
+}
+
+fn pin_props_response(layer_id: LayerId, pin: &PuppetPinTrack, changed: bool) -> Value {
+    json!({
+        "layer": layer_id.0,
+        "pinId": pin.id.0,
+        "changed": changed,
+        "name": pin.name,
+        "src": [pin.src[0], pin.src[1]],
+        "depth": pin.depth,
+        "fixedRotate": pin.fixed_rotate,
+        "parentId": pin.parent_id.map(|p| p.0),
+        "rigidBone": pin.rigid_bone,
+        "ikEnabled": pin.ik_enabled,
+        "ikFlipBend": pin.ik_flip_bend,
+        "keepWorldAngle": pin.keep_world_angle,
+        "stiff": pin.stiff,
+        "influenceRadius": pin.influence_radius,
+        "jointSoftness": pin.joint_softness,
+    })
+}
+
 fn puppet_set_pin_props(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.puppet.setPinProps";
     let obj = object_param(cmd, p)?;
     let pin_id = req_pin_id(cmd, obj, "pinId")?;
-    let src = match obj.get("src") {
-        None => None,
-        Some(v) => Some(parse_src_pair(cmd, v)?),
-    };
-    let name = match obj.get("name") {
-        None => None,
-        Some(v) => Some(parse_non_empty_name(cmd, v)?),
-    };
-    let depth = match obj.get("depth") {
-        None => None,
-        Some(v) => Some(parse_i32_in_range(cmd, "depth", v, -MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH)?),
-    };
-    let fixed_rotate = opt_bool(cmd, obj, "fixedRotate")?;
-    if src.is_none() && name.is_none() && depth.is_none() && fixed_rotate.is_none() {
-        return Err(bad(cmd, "expected at least one of `src`, `name`, `depth`, or `fixedRotate`"));
-    }
+    let patch = parse_pin_props_patch(cmd, obj)?;
     let id = layer_param(s, p)?;
 
     {
@@ -497,37 +702,12 @@ fn puppet_set_pin_props(s: &mut Session, p: &Value) -> Result<Value> {
             .layer(id)
             .and_then(|l| l.anim_puppet.as_deref())
             .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
-        if before.pin(pin_id).is_none() {
-            return Err(bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)));
-        }
         let mut preview = before.clone();
-        if let Some(pin) = preview.pin_mut(pin_id) {
-            if let Some(pt) = src {
-                pin.src = pt;
-            }
-            if let Some(n) = &name {
-                pin.name = n.clone();
-            }
-            if let Some(d) = depth {
-                pin.depth = d;
-            }
-            if let Some(fr) = fixed_rotate {
-                pin.fixed_rotate = fr;
-            }
-        }
-        preview.sanitize();
+        apply_pin_props_patch(cmd, &mut preview, pin_id, &patch)?;
         if &preview == before
             && let Some(pin) = before.pin(pin_id)
         {
-            return Ok(json!({
-                "layer": id.0,
-                "pinId": pin_id.0,
-                "changed": false,
-                "name": pin.name,
-                "src": [pin.src[0], pin.src[1]],
-                "depth": pin.depth,
-                "fixedRotate": pin.fixed_rotate,
-            }));
+            return Ok(pin_props_response(id, pin, false));
         }
     }
 
@@ -539,34 +719,11 @@ fn puppet_set_pin_props(s: &mut Session, p: &Value) -> Result<Value> {
             .anim_puppet
             .as_deref_mut()
             .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
-        let pin = puppet
-            .pin_mut(pin_id)
-            .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
-        if let Some(pt) = src {
-            pin.src = pt;
-        }
-        if let Some(n) = name {
-            pin.name = n;
-        }
-        if let Some(d) = depth {
-            pin.depth = d;
-        }
-        if let Some(fr) = fixed_rotate {
-            pin.fixed_rotate = fr;
-        }
-        puppet.sanitize();
+        apply_pin_props_patch(cmd, puppet, pin_id, &patch)?;
         let pin = puppet
             .pin(pin_id)
             .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
-        Ok(json!({
-            "layer": id.0,
-            "pinId": pin_id.0,
-            "changed": true,
-            "name": pin.name,
-            "src": [pin.src[0], pin.src[1]],
-            "depth": pin.depth,
-            "fixedRotate": pin.fixed_rotate,
-        }))
+        Ok(pin_props_response(id, pin, true))
     })
 }
 
@@ -739,6 +896,70 @@ fn puppet_set_key(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- command 5: animation.puppet.deleteKey ----------
 
+#[derive(Clone, Debug)]
+struct DeleteKeyItem {
+    pin_id: PuppetPinId,
+    channel: PuppetPinChannel,
+    frames: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+enum DeleteKeyRequest {
+    Single {
+        pin_id: Option<PuppetPinId>,
+        frames: Vec<u32>,
+        channels: Vec<PuppetPinChannel>,
+    },
+    Items(Vec<DeleteKeyItem>),
+}
+
+fn parse_delete_key_items(cmd: &str, obj: &Map<String, Value>) -> Result<Vec<DeleteKeyItem>> {
+    if obj.contains_key("pinId")
+        || obj.contains_key("frame")
+        || obj.contains_key("frames")
+        || obj.contains_key("channel")
+        || obj.contains_key("channels")
+    {
+        return Err(bad(cmd, "specify either `items` or `pinId`/`frame`/`frames`/`channel`/`channels`, not both"));
+    }
+    let arr = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= MAX_FRAME_LIST)
+        .ok_or_else(|| bad(cmd, format!("`items` must be a non-empty array of at most {MAX_FRAME_LIST} objects")))?;
+    let mut items = Vec::with_capacity(arr.len());
+    let mut total_frames = 0usize;
+    for entry in arr {
+        let m = entry.as_object().ok_or_else(|| bad(cmd, "`items[]` entries must be JSON objects"))?;
+        let pin_id = req_pin_id(cmd, m, "pinId")?;
+        let ch_raw = m
+            .get("channel")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(cmd, "`items[].channel` must be a string (dx|dy|rotate)"))?;
+        let channel = parse_channel_id(cmd, ch_raw)?;
+        let fv = m.get("frames").ok_or_else(|| bad(cmd, "missing `items[].frames`"))?;
+        let frames = parse_frames_array(cmd, fv)?;
+        total_frames = total_frames.saturating_add(frames.len());
+        if total_frames > MAX_FRAME_LIST {
+            return Err(bad(cmd, format!("total frames across `items` must not exceed {MAX_FRAME_LIST}")));
+        }
+        items.push(DeleteKeyItem { pin_id, channel, frames });
+    }
+    Ok(items)
+}
+
+fn ensure_delete_request_pins_exist(cmd: &str, puppet: Option<&LayerPuppet>, req: &DeleteKeyRequest) -> Result<()> {
+    match req {
+        DeleteKeyRequest::Single { pin_id, .. } => ensure_explicit_pin_exists(cmd, puppet, *pin_id),
+        DeleteKeyRequest::Items(items) => {
+            for item in items {
+                ensure_explicit_pin_exists(cmd, puppet, Some(item.pin_id))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn apply_delete_keys(puppet: &mut LayerPuppet, pin_id: Option<PuppetPinId>, frames: &[u32], channels: &[PuppetPinChannel]) -> usize {
     let mut deleted = 0usize;
     for pin in &mut puppet.pins {
@@ -757,40 +978,74 @@ fn apply_delete_keys(puppet: &mut LayerPuppet, pin_id: Option<PuppetPinId>, fram
     deleted
 }
 
+fn apply_delete_request(puppet: &mut LayerPuppet, req: &DeleteKeyRequest) -> usize {
+    match req {
+        DeleteKeyRequest::Single { pin_id, frames, channels } => apply_delete_keys(puppet, *pin_id, frames, channels),
+        DeleteKeyRequest::Items(items) => {
+            let mut deleted = 0usize;
+            for item in items {
+                if let Some(pin) = puppet.pin_mut(item.pin_id) {
+                    let track = item.channel.track_mut(pin);
+                    for &frame in &item.frames {
+                        if track.delete_key(frame) {
+                            deleted += 1;
+                        }
+                    }
+                }
+            }
+            deleted
+        }
+    }
+}
+
 fn puppet_delete_key(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "animation.puppet.deleteKey";
     let obj = opt_root_object(cmd, p)?;
-    let pin_id = opt_pin_id(cmd, obj, "pinId")?;
-    let channels = parse_channels_or_all(cmd, obj)?;
+    let parsed_items = match obj {
+        Some(m) if m.contains_key("items") => Some(parse_delete_key_items(cmd, m)?),
+        _ => None,
+    };
+    let single_parsed = if parsed_items.is_none() {
+        Some((opt_pin_id(cmd, obj, "pinId")?, parse_channels_or_all(cmd, obj)?))
+    } else {
+        None
+    };
     let id = layer_param(s, p)?;
 
-    let frames = {
+    let req = {
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         ensure_puppet_layer_unlocked(doc, id)?;
         ensure_puppet_surface_layer(cmd, doc, id)?;
-        let frames = parse_frame_list(cmd, obj, default_frame(doc))?;
+        let req = match parsed_items {
+            Some(items) => DeleteKeyRequest::Items(items),
+            None => {
+                let (pin_id, channels) = single_parsed.ok_or_else(|| bad(cmd, "invalid deleteKey parameters"))?;
+                let frames = parse_frame_list(cmd, obj, default_frame(doc))?;
+                DeleteKeyRequest::Single { pin_id, frames, channels }
+            }
+        };
         let before = doc.layer(id).and_then(|l| l.anim_puppet.as_deref());
-        ensure_explicit_pin_exists(cmd, before, pin_id)?;
+        ensure_delete_request_pins_exist(cmd, before, &req)?;
         let Some(before) = before else {
             return Ok(json!({ "layer": id.0, "deleted": 0, "hasKeys": false }));
         };
         let mut preview = before.clone();
-        let deleted = apply_delete_keys(&mut preview, pin_id, &frames, &channels);
+        let deleted = apply_delete_request(&mut preview, &req);
         if deleted == 0 && &preview == before {
             return Ok(json!({ "layer": id.0, "deleted": 0, "hasKeys": before.has_any_keys() }));
         }
-        frames
+        req
     };
 
     s.edit("Delete Puppet Keyframe", move |doc, _| {
         ensure_puppet_layer_unlocked(doc, id)?;
         ensure_puppet_surface_layer(cmd, doc, id)?;
         let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-        ensure_explicit_pin_exists(cmd, layer.anim_puppet.as_deref(), pin_id)?;
+        ensure_delete_request_pins_exist(cmd, layer.anim_puppet.as_deref(), &req)?;
         let deleted = layer
             .anim_puppet
             .as_deref_mut()
-            .map_or(0, |rig| apply_delete_keys(rig, pin_id, &frames, &channels));
+            .map_or(0, |rig| apply_delete_request(rig, &req));
         prune_if_empty(&mut layer.anim_puppet);
         let has_keys = layer.anim_puppet.as_deref().is_some_and(LayerPuppet::has_any_keys);
         Ok(json!({
@@ -1181,6 +1436,38 @@ fn sanitized_expansion(puppet: &LayerPuppet) -> f64 {
     }
 }
 
+fn build_puppet_rig_solver(mesh: PuppetMesh, puppet: &LayerPuppet, pin_src: &[[f64; 2]]) -> PuppetSolver {
+    let fixed_rot: Vec<bool> = puppet.pins.iter().map(|p| p.fixed_rotate || p.keep_world_angle).collect();
+    let pin_opts: Vec<PuppetPinRigOpt> = puppet
+        .pins
+        .iter()
+        .map(|p| PuppetPinRigOpt {
+            influence_radius: f64::from(p.influence_radius),
+            joint_softness: f64::from(p.joint_softness),
+            stiff: p.stiff,
+        })
+        .collect();
+    let rigid_bones: Vec<(usize, usize)> = puppet
+        .pins
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, pin)| {
+            if !pin.rigid_bone {
+                return None;
+            }
+            let pid = pin.parent_id?;
+            let pi = puppet.pins.iter().position(|p| p.id == pid)?;
+            (pi != ci).then_some((pi, ci))
+        })
+        .collect();
+    PuppetSolver::new_with_rig(
+        mesh,
+        pin_src,
+        &fixed_rot,
+        &PuppetRigSolverOpts { pin_opts: &pin_opts, rigid_bones: &rigid_bones },
+    )
+}
+
 fn solve_and_render_with_solver(
     src: &Surface,
     rest_bounds: Rect,
@@ -1277,9 +1564,8 @@ fn puppet_bake_single_frame(s: &mut Session, id: LayerId, requested_frame: Optio
         } else {
             let evaluated = puppet.eval_at(frame);
             let pin_src: Vec<[f64; 2]> = evaluated.iter().map(|p| p.src).collect();
-            let fixed_rot: Vec<bool> = puppet.pins.iter().map(|p| p.fixed_rotate).collect();
             let mesh = build_mesh(&src_surface, rest_bounds, algo_density(puppet.density), sanitized_expansion(puppet));
-            let solver = PuppetSolver::new(mesh, &pin_src, &fixed_rot);
+            let solver = build_puppet_rig_solver(mesh, puppet, &pin_src);
             solve_and_render_with_solver(&src_surface, rest_bounds, linked_mask, &solver, puppet, &pin_src, &evaluated)
         };
         (frame, out_surf, out_mask)
@@ -1455,7 +1741,6 @@ fn puppet_bake_all_frames(s: &mut Session, id: LayerId, cmd: &str) -> Result<Val
 
         let rest_eval = puppet.eval_at(0);
         let pin_src: Vec<[f64; 2]> = rest_eval.iter().map(|p| p.src).collect();
-        let fixed_rot: Vec<bool> = puppet.pins.iter().map(|p| p.fixed_rotate).collect();
         let exp = sanitized_expansion(puppet);
         let density = algo_density(puppet.density);
 
@@ -1479,7 +1764,7 @@ fn puppet_bake_all_frames(s: &mut Session, id: LayerId, cmd: &str) -> Result<Val
                 None
             } else {
                 let mesh = build_mesh(&surface, rest_bounds, density, exp);
-                Some(Arc::new(PuppetSolver::new(mesh, &pin_src, &fixed_rot)))
+                Some(Arc::new(build_puppet_rig_solver(mesh, puppet, &pin_src)))
             };
             rest_map.insert(src_key, PreparedRestSurface { surface, rest_bounds, solver });
         }
@@ -1597,11 +1882,12 @@ fn puppet_get(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let f64_frame = f64::from(frame);
+    let evaluated = puppet.eval_at(frame as usize);
     let pins: Vec<Value> = puppet
         .pins
         .iter()
-        .map(|pin| {
-            let ev = pin.eval_at(frame as usize);
+        .zip(&evaluated)
+        .map(|(pin, ev)| {
             let dx = pin.dx.eval_at_f64(f64_frame, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
             let dy = pin.dy.eval_at_f64(f64_frame, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
             let rotate = pin.rotate.eval_at_f64(f64_frame, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
@@ -1613,8 +1899,18 @@ fn puppet_get(s: &mut Session, p: &Value) -> Result<Value> {
                 "dx": dx,
                 "dy": dy,
                 "rotate": rotate,
+                "worldRotate": ev.world_rotate_deg,
                 "fixedRotate": pin.fixed_rotate,
                 "depth": pin.depth,
+                "parentId": pin.parent_id.map(|p| p.0),
+                "rigidBone": pin.rigid_bone,
+                "ikEnabled": pin.ik_enabled,
+                "ikFlipBend": pin.ik_flip_bend,
+                "keepWorldAngle": pin.keep_world_angle,
+                "stiff": pin.stiff,
+                "influenceRadius": pin.influence_radius,
+                "jointSoftness": pin.joint_softness,
+                "canIk": puppet.ik_chain(pin.id).is_some(),
                 "hasKeys": pin.has_any_keys(),
                 "tracks": {
                     "dx": serde_json::to_value(&pin.dx).unwrap_or_else(|_| json!({})),
@@ -1639,6 +1935,215 @@ fn puppet_get(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+// ---------- command 12: animation.puppet.editKeys ----------
+
+#[derive(Clone, Copy, Debug)]
+struct PuppetKeyEdit {
+    pin_id: PuppetPinId,
+    channel: PuppetPinChannel,
+    old_frame: u32,
+    new_frame: u32,
+    value: Option<f32>,
+    interp: Option<CameraInterp>,
+    breakdown: Option<bool>,
+}
+
+fn parse_puppet_key_edits(cmd: &str, obj: &Map<String, Value>) -> Result<Vec<PuppetKeyEdit>> {
+    let arr = obj
+        .get("edits")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= MAX_FRAME_LIST)
+        .ok_or_else(|| bad(cmd, format!("`edits` must be a non-empty array of at most {MAX_FRAME_LIST} objects")))?;
+    let mut edits = Vec::with_capacity(arr.len());
+    for item in arr {
+        let m = item.as_object().ok_or_else(|| bad(cmd, "`edits[]` entries must be JSON objects"))?;
+        let pin_id = req_pin_id(cmd, m, "pinId")?;
+        let ch_raw = m
+            .get("channel")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(cmd, "`edits[].channel` must be a string (dx|dy|rotate)"))?;
+        let channel = parse_channel_id(cmd, ch_raw)?;
+        let old_v = m.get("oldFrame").ok_or_else(|| bad(cmd, "missing `edits[].oldFrame`"))?;
+        let new_v = m.get("newFrame").ok_or_else(|| bad(cmd, "missing `edits[].newFrame`"))?;
+        let old_frame = parse_u32_frame(cmd, old_v, "edits[].oldFrame")?;
+        let new_frame = parse_u32_frame(cmd, new_v, "edits[].newFrame")?;
+        let (_, lo, hi) = channel.bounds();
+        let value = match m.get("value") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_f32_in_range(cmd, "edits[].value", v, lo, hi)?),
+        };
+        let interp = opt_interp(cmd, m)?;
+        let breakdown = opt_bool(cmd, m, "breakdown")?;
+        edits.push(PuppetKeyEdit { pin_id, channel, old_frame, new_frame, value, interp, breakdown });
+    }
+    Ok(edits)
+}
+
+fn apply_puppet_key_edits(cmd: &str, puppet: &mut LayerPuppet, edits: &[PuppetKeyEdit]) -> Result<usize> {
+    let mut grouped: BTreeMap<(PuppetPinId, PuppetPinChannel), Vec<PuppetKeyEdit>> = BTreeMap::new();
+    for &e in edits {
+        if puppet.pin(e.pin_id).is_none() {
+            return Err(bad(cmd, format!("puppet pin {} does not exist on layer", e.pin_id.0)));
+        }
+        grouped.entry((e.pin_id, e.channel)).or_default().push(e);
+    }
+    // Check capacity before mutating.
+    for (&(pin_id, ch), group) in &grouped {
+        let Some(pin) = puppet.pin(pin_id) else {
+            return Err(bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)));
+        };
+        let tr = ch.track(pin);
+        let removed: BTreeSet<u32> = group.iter().filter_map(|e| tr.key_at(e.old_frame).map(|_| e.old_frame)).collect();
+        let remaining = tr.len().saturating_sub(removed.len());
+        let added: BTreeSet<u32> = group
+            .iter()
+            .filter(|e| tr.key_at(e.old_frame).is_some())
+            .map(|e| e.new_frame)
+            .collect();
+        if remaining.saturating_add(added.len()) > MAX_SCALAR_KEYS {
+            return Err(bad(
+                cmd,
+                format!("pin {} channel `{}` would exceed maximum keyframe count ({MAX_SCALAR_KEYS})", pin_id.0, ch.id()),
+            ));
+        }
+    }
+    let mut updated = 0usize;
+    for ((pin_id, ch), group) in grouped {
+        let (def, lo, hi) = ch.bounds();
+        let Some(pin) = puppet.pin_mut(pin_id) else {
+            continue;
+        };
+        let tr = ch.track_mut(pin);
+        let mut extracted: Vec<(u32, ScalarKey)> = Vec::new();
+        for e in &group {
+            if let Some(&orig) = tr.key_at(e.old_frame) {
+                let next = ScalarKey {
+                    frame: e.new_frame,
+                    value: e.value.unwrap_or(orig.value),
+                    interp: e.interp.unwrap_or(orig.interp),
+                    breakdown: e.breakdown.unwrap_or(orig.breakdown),
+                };
+                extracted.push((e.old_frame, next));
+            }
+        }
+        if extracted.is_empty() {
+            continue;
+        }
+        let remove_frames: BTreeSet<u32> = extracted.iter().map(|&(f, _)| f).collect();
+        tr.keys.retain(|k| !remove_frames.contains(&k.frame));
+        for (_, key) in extracted {
+            tr.set_key(key, def, lo, hi);
+            updated += 1;
+        }
+    }
+    puppet.sanitize();
+    Ok(updated)
+}
+
+fn puppet_edit_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.puppet.editKeys";
+    let obj = object_param(cmd, p)?;
+    let edits = parse_puppet_key_edits(cmd, obj)?;
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_puppet_layer_unlocked(doc, id)?;
+        ensure_puppet_surface_layer(cmd, doc, id)?;
+        let before = doc
+            .layer(id)
+            .and_then(|l| l.anim_puppet.as_deref())
+            .ok_or_else(|| bad(cmd, "layer has no puppet pins"))?;
+        let mut preview = before.clone();
+        let updated = apply_puppet_key_edits(cmd, &mut preview, &edits)?;
+        if updated == 0 || &preview == before {
+            return Ok(json!({ "layer": id.0, "updated": 0 }));
+        }
+    }
+
+    s.edit("Edit Puppet Keyframes", move |doc, _| {
+        ensure_puppet_layer_unlocked(doc, id)?;
+        ensure_puppet_surface_layer(cmd, doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let puppet = layer.anim_puppet.as_deref_mut().ok_or_else(|| bad(cmd, "layer has no puppet pins"))?;
+        let updated = apply_puppet_key_edits(cmd, puppet, &edits)?;
+        Ok(json!({ "layer": id.0, "updated": updated }))
+    })
+}
+
+// ---------- command 13: animation.puppet.setInfinity ----------
+
+fn puppet_set_infinity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.puppet.setInfinity";
+    let obj = object_param(cmd, p)?;
+    let pin_id = req_pin_id(cmd, obj, "pinId")?;
+    let ch_raw = obj
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad(cmd, "`channel` must be a string (dx|dy|rotate)"))?;
+    let channel = parse_channel_id(cmd, ch_raw)?;
+    let pre = opt_infinity_mode(cmd, obj, "pre")?;
+    let post = opt_infinity_mode(cmd, obj, "post")?;
+    if pre.is_none() && post.is_none() {
+        return Err(bad(cmd, "expected at least one of `pre` or `post`"));
+    }
+    let id = layer_param(s, p)?;
+
+    {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        ensure_puppet_layer_unlocked(doc, id)?;
+        ensure_puppet_surface_layer(cmd, doc, id)?;
+        let before = doc
+            .layer(id)
+            .and_then(|l| l.anim_puppet.as_deref())
+            .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
+        let pin = before
+            .pin(pin_id)
+            .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
+        let tr = channel.track(pin);
+        let next_pre = pre.unwrap_or(tr.pre_infinity);
+        let next_post = post.unwrap_or(tr.post_infinity);
+        if tr.pre_infinity == next_pre && tr.post_infinity == next_post {
+            return Ok(json!({
+                "layer": id.0,
+                "pinId": pin_id.0,
+                "channel": channel.id(),
+                "pre": tr.pre_infinity.id(),
+                "post": tr.post_infinity.id(),
+                "changed": false,
+            }));
+        }
+    }
+
+    s.edit("Set Puppet Channel Infinity", move |doc, _| {
+        ensure_puppet_layer_unlocked(doc, id)?;
+        ensure_puppet_surface_layer(cmd, doc, id)?;
+        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let puppet = layer
+            .anim_puppet
+            .as_deref_mut()
+            .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
+        let pin = puppet
+            .pin_mut(pin_id)
+            .ok_or_else(|| bad(cmd, format!("puppet pin {} does not exist on layer", pin_id.0)))?;
+        let tr = channel.track_mut(pin);
+        if let Some(m) = pre {
+            tr.pre_infinity = m;
+        }
+        if let Some(m) = post {
+            tr.post_infinity = m;
+        }
+        Ok(json!({
+            "layer": id.0,
+            "pinId": pin_id.0,
+            "channel": channel.id(),
+            "pre": tr.pre_infinity.id(),
+            "post": tr.post_infinity.id(),
+            "changed": true,
+        }))
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -1646,7 +2151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Add Puppet Pin",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"x":f32,"y":f32,"name":str?,"depth":i32=0,"fixedRotate":bool=false,"mode":"rigid|normal|distort"?,"density":"fewer|normal|more"?,"expansion":-200..200?}"##,
+            params: r##"{"layer":id?,"x":f32,"y":f32,"name":str?,"depth":i32=0,"fixedRotate":bool=false,"parentId":u32?,"rigidBone":bool=false,"keepWorldAngle":bool=false,"stiff":bool=false,"influenceRadius":0..2000?,"jointSoftness":0..1?,"mode":"rigid|normal|distort"?,"density":"fewer|normal|more"?,"expansion":-200..200?}"##,
             enabled: has_layer_target,
             run: puppet_add_pin,
             journal: true,
@@ -1666,7 +2171,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Puppet Pin Properties",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"pinId":u32,"src":[x,y]?,"name":str?,"depth":i32?,"fixedRotate":bool?}"##,
+            params: r##"{"layer":id?,"pinId":u32,"src":[x,y]?,"name":str?,"depth":i32?,"fixedRotate":bool?,"parentId":u32|null?,"rigidBone":bool?,"ikEnabled":bool?,"bakeFrame":u32?,"ikFlipBend":bool?,"keepWorldAngle":bool?,"stiff":bool?,"influenceRadius":0..2000?,"jointSoftness":0..1?}"##,
             enabled: has_layer_target,
             run: puppet_set_pin_props,
             journal: true,
@@ -1686,7 +2191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Delete Puppet Keyframe",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"pinId":u32?,"frame":u32?,"frames":[u32]?,"channel":"dx|dy|rotate"?,"channels":["dx|dy|rotate"]?}"##,
+            params: r##"{"layer":id?,"pinId":u32?,"frame":u32?,"frames":[u32]?,"channel":"dx|dy|rotate"?,"channels":["dx|dy|rotate"]?} | {"layer":id?,"items":[{"pinId":u32,"channel":"dx|dy|rotate","frames":[u32]}]}"##,
             enabled: has_layer_target,
             run: puppet_delete_key,
             journal: true,
@@ -1750,6 +2255,26 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: has_layer_target,
             run: puppet_get,
             journal: false,
+        },
+        CommandSpec {
+            id: "animation.puppet.editKeys",
+            label: "Edit Puppet Keyframes",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"edits":[{"pinId":u32,"channel":"dx|dy|rotate","oldFrame":u32,"newFrame":u32,"value":f32?,"interp":"auto|hold|linear|easeIn|easeOut|easeInOut"|{"bezier":[x1,y1,x2,y2]}?,"breakdown":bool?}]}"##,
+            enabled: has_layer_target,
+            run: puppet_edit_keys,
+            journal: true,
+        },
+        CommandSpec {
+            id: "animation.puppet.setInfinity",
+            label: "Set Puppet Channel Infinity",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"layer":id?,"pinId":u32,"channel":"dx|dy|rotate","pre":"constant|cycle|cycleOffset|oscillate"?,"post":"constant|cycle|cycleOffset|oscillate"?}"##,
+            enabled: has_layer_target,
+            run: puppet_set_infinity,
+            journal: true,
         },
     ]
 }
@@ -2147,5 +2672,161 @@ mod tests {
         assert_eq!(orig_rig.pin(PuppetPinId(2)).unwrap().src, [37.0, 15.0]);
         // Keyed relative offset dx stays 4.0 so dst shifts accordingly to 41.0.
         assert!((orig_rig.eval_at(0)[1].dst[0] - 41.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn puppet_hierarchy_ik_bake_disable_and_graph_edit_keys_atomic_undo() {
+        let mut s = new_doc_session(128, 128);
+        let lid = active_layer_id(&s);
+
+        // Build 3-pin chain Shoulder(1) -> Elbow(2) -> Hand(3).
+        s.execute("animation.puppet.addPin", json!({ "layer": lid.0, "x": 10.0, "y": 50.0, "name": "Shoulder", "fixedRotate": true })).unwrap();
+        s.execute("animation.puppet.addPin", json!({ "layer": lid.0, "x": 60.0, "y": 65.0, "name": "Elbow", "parentId": 1, "rigidBone": true })).unwrap();
+        s.execute("animation.puppet.addPin", json!({ "layer": lid.0, "x": 110.0, "y": 50.0, "name": "Hand", "parentId": 2, "rigidBone": true })).unwrap();
+
+        // Reject self-parenting and cycle parenting.
+        assert!(s.execute("animation.puppet.setPinProps", json!({ "pinId": 1, "parentId": 1 })).is_err());
+        assert!(s.execute("animation.puppet.setPinProps", json!({ "pinId": 1, "parentId": 3 })).is_err());
+        // Reject IK on non-3-pin chain (Elbow only has 1 ancestor).
+        assert!(s.execute("animation.puppet.setPinProps", json!({ "pinId": 2, "ikEnabled": true })).is_err());
+
+        // Enable 2-Bone IK on Hand(3), pull Hand to (80, 80) at F4.
+        s.execute("animation.puppet.setPinProps", json!({ "pinId": 3, "ikEnabled": true })).unwrap();
+        s.execute("animation.puppet.setKey", json!({ "pinId": 3, "frame": 4, "dx": -30.0, "dy": 30.0 })).unwrap();
+        let before_disable = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().eval_at(4);
+
+        // Disable IK with bakeFrame: 4 in 1 atomic Undo step; evaluated pose must match with zero pop.
+        let past_before_bake = s.active().unwrap().history.past_len();
+        s.execute("animation.puppet.setPinProps", json!({ "pinId": 3, "ikEnabled": false, "bakeFrame": 4 })).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_before_bake + 1, "IK bake-disable must be 1 Undo step");
+        let after_disable = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().eval_at(4);
+        for (a, b) in before_disable.iter().zip(&after_disable) {
+            assert!((a.dst[0] - b.dst[0]).abs() < 1e-3 && (a.dst[1] - b.dst[1]).abs() < 1e-3, "zero-pop IK bake failed: {:?} vs {:?}", a.dst, b.dst);
+        }
+        // Undo restores IK enabled cleanly.
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(3)).unwrap().ik_enabled);
+
+        // editKeys atomic frame + value + interp edit and 1-step Undo.
+        let past_before_edit = s.active().unwrap().history.past_len();
+        let ed = s
+            .execute(
+                "animation.puppet.editKeys",
+                json!({
+                    "layer": lid.0,
+                    "edits": [
+                        { "pinId": 3, "channel": "dx", "oldFrame": 4, "newFrame": 8, "value": -12.5, "interp": "easeInOut", "breakdown": true },
+                        { "pinId": 3, "channel": "dy", "oldFrame": 4, "newFrame": 8, "value": 15.0 }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(ed["updated"], 2);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before_edit + 1);
+        {
+            let hand = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(3)).unwrap();
+            assert!(hand.dx.key_at(4).is_none());
+            let k = hand.dx.key_at(8).expect("moved dx key at F8");
+            assert!((k.value - (-12.5)).abs() < 1e-4);
+            assert_eq!(k.interp, CameraInterp::EaseInOut);
+            assert!(k.breakdown);
+            assert!((hand.dy.key_at(8).expect("moved dy key at F8").value - 15.0).abs() < 1e-4);
+        }
+        assert!(s.undo());
+        assert!(s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(3)).unwrap().dx.key_at(4).is_some());
+
+        // setInfinity validation and mutation.
+        assert!(s.execute("animation.puppet.setInfinity", json!({ "pinId": 3, "channel": "dx" })).is_err());
+        assert!(s.execute("animation.puppet.setInfinity", json!({ "pinId": 3, "channel": "dx", "pre": "bogus" })).is_err());
+        assert!(s.execute("animation.puppet.setInfinity", json!({ "pinId": 99, "channel": "dx", "post": "cycle" })).is_err());
+        let inf = s
+            .execute("animation.puppet.setInfinity", json!({ "pinId": 3, "channel": "dx", "pre": "oscillate", "post": "cycleOffset" }))
+            .unwrap();
+        assert_eq!(inf["changed"], true);
+        let hand = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(3)).unwrap();
+        assert_eq!(hand.dx.pre_infinity, InfinityMode::Oscillate);
+        assert_eq!(hand.dx.post_infinity, InfinityMode::CycleOffset);
+    }
+
+    #[test]
+    fn puppet_delete_key_batch_items_is_single_undo_step() {
+        let mut s = new_doc_session(128, 128);
+        let lid = active_layer_id(&s);
+        s.execute("animation.puppet.addPin", json!({ "x": 20.0, "y": 20.0 })).unwrap();
+        s.execute("animation.puppet.addPin", json!({ "x": 80.0, "y": 20.0, "fixedRotate": true })).unwrap();
+        s.execute(
+            "animation.puppet.setKey",
+            json!({ "frame": 0, "pins": [{ "pinId": 1, "dx": 5.0, "dy": 6.0 }, { "pinId": 2, "dx": 10.0, "rotate": 15.0 }] }),
+        )
+        .unwrap();
+        s.execute(
+            "animation.puppet.setKey",
+            json!({ "frame": 5, "pins": [{ "pinId": 1, "dx": 25.0, "dy": 12.0 }, { "pinId": 2, "dx": 30.0, "rotate": 45.0 }] }),
+        )
+        .unwrap();
+
+        // Mutual exclusivity & validation errors must fail cleanly without mutating the doc.
+        assert!(
+            s.execute(
+                "animation.puppet.deleteKey",
+                json!({ "pinId": 1, "items": [{ "pinId": 1, "channel": "dx", "frames": [0] }] }),
+            )
+            .is_err()
+        );
+        assert!(s.execute("animation.puppet.deleteKey", json!({ "items": [] })).is_err());
+        assert!(
+            s.execute(
+                "animation.puppet.deleteKey",
+                json!({
+                    "items": [
+                        { "pinId": 1, "channel": "dx", "frames": [0] },
+                        { "pinId": 99, "channel": "dx", "frames": [0] }
+                    ]
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(1)).unwrap().dx.key_at(0).is_some(),
+            "failed batch validation must leave all existing keys intact"
+        );
+
+        let past_before = s.active().unwrap().history.past_len();
+        let res = s
+            .execute(
+                "animation.puppet.deleteKey",
+                json!({
+                    "layer": lid.0,
+                    "items": [
+                        { "pinId": 1, "channel": "dx", "frames": [0, 5] },
+                        { "pinId": 2, "channel": "dx", "frames": [5] },
+                        { "pinId": 2, "channel": "rotate", "frames": [0] }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["deleted"], 4);
+        assert_eq!(s.active().unwrap().history.past_len(), past_before + 1, "batch deleteKey must be 1 Undo step");
+        {
+            let rig = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap();
+            let p1 = rig.pin(PuppetPinId(1)).unwrap();
+            let p2 = rig.pin(PuppetPinId(2)).unwrap();
+            assert!(p1.dx.is_empty());
+            assert_eq!(p1.dy.len(), 2);
+            assert!(p2.dx.key_at(0).is_some() && p2.dx.key_at(5).is_none());
+            assert!(p2.rotate.key_at(0).is_none() && p2.rotate.key_at(5).is_some());
+        }
+
+        // Single Undo restores all 4 deleted keys across both pins and all 3 channels.
+        assert!(s.undo());
+        {
+            let rig = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap();
+            let p1 = rig.pin(PuppetPinId(1)).unwrap();
+            let p2 = rig.pin(PuppetPinId(2)).unwrap();
+            assert_eq!(p1.dx.len(), 2);
+            assert_eq!(p1.dy.len(), 2);
+            assert_eq!(p2.dx.len(), 2);
+            assert_eq!(p2.rotate.len(), 2);
+        }
     }
 }

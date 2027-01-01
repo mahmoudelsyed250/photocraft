@@ -11,7 +11,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use photocraft_algo::puppet::{ITERATIONS, PuppetDensity, PuppetMode, PuppetSolver, build_mesh, render, render_mask};
+use photocraft_algo::puppet::{
+    ITERATIONS, PuppetDensity, PuppetMode, PuppetPinRigOpt, PuppetRigSolverOpts, PuppetSolver, build_mesh, render, render_mask,
+};
 use photocraft_algo::transform::Interp;
 use photocraft_doc::{AnimPuppetDensity, AnimPuppetMode, Layer};
 use photocraft_geom::Rect;
@@ -304,7 +306,7 @@ fn solve_puppet_core(
     let pin_src: Vec<[f64; 2]> = evaluated.iter().map(|p| p.src).collect();
     let pin_dst: Vec<[f64; 2]> = evaluated.iter().map(|p| p.dst).collect();
     let pin_rot: Vec<Option<f64>> = evaluated.iter().map(|p| p.rotate).collect();
-    let fixed_rot: Vec<bool> = puppet.pins.iter().map(|p| p.fixed_rotate).collect();
+    let fixed_rot: Vec<bool> = puppet.pins.iter().map(|p| p.fixed_rotate || p.keep_world_angle).collect();
     let pin_depths: Vec<i32> = evaluated.iter().map(|p| p.depth).collect();
 
     let rest_bounds_arr = [rest_bounds.x0, rest_bounds.y0, rest_bounds.x1, rest_bounds.y1];
@@ -321,8 +323,35 @@ fn solve_puppet_core(
                 } else {
                     f64::from(photocraft_doc::puppet::DEFAULT_PUPPET_EXPANSION_PX)
                 };
+                let pin_opts: Vec<PuppetPinRigOpt> = puppet
+                    .pins
+                    .iter()
+                    .map(|p| PuppetPinRigOpt {
+                        influence_radius: f64::from(p.influence_radius),
+                        joint_softness: f64::from(p.joint_softness),
+                        stiff: p.stiff,
+                    })
+                    .collect();
+                let rigid_bones: Vec<(usize, usize)> = puppet
+                    .pins
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ci, pin)| {
+                        if !pin.rigid_bone {
+                            return None;
+                        }
+                        let pid = pin.parent_id?;
+                        let pi = puppet.pins.iter().position(|p| p.id == pid)?;
+                        (pi != ci).then_some((pi, ci))
+                    })
+                    .collect();
                 let mesh = build_mesh(src, rest_bounds, algo_density(puppet.density), exp);
-                let built = Arc::new(PuppetSolver::new(mesh, &pin_src, &fixed_rot));
+                let built = Arc::new(PuppetSolver::new_with_rig(
+                    mesh,
+                    &pin_src,
+                    &fixed_rot,
+                    &PuppetRigSolverOpts { pin_opts: &pin_opts, rigid_bones: &rigid_bones },
+                ));
                 if surface_readable && photocraft_raster::spill::check_since(generation).is_ok() && !built.mesh.tris.is_empty() {
                     solver_cache().lock().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&built), solver_pins);
                 }

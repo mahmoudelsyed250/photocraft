@@ -920,6 +920,9 @@ pub struct TimelineUi {
     /// Live mouse-drag state on an audio clip (Move, Trim, Fade, Slip).
     #[serde(default, skip)]
     pub audio_clip_drag: Option<AudioClipDrag>,
+    /// Currently selected volume envelope point `(track_id, clip_id, point_idx)`.
+    #[serde(default, skip)]
+    pub selected_audio_vol_point: Option<(AudioTrackId, AudioClipId, usize)>,
     /// Active double-click inline rename on an audio track header `(track_id, edit_buffer, source)`.
     #[serde(default, skip)]
     pub audio_rename: Option<(AudioTrackId, String, AudioPanelSource)>,
@@ -1303,6 +1306,7 @@ impl Default for TimelineUi {
             marker_editor: None,
             audio_waveform_gain: 1.0,
             audio_clip_drag: None,
+            selected_audio_vol_point: None,
             audio_rename: None,
             audio_track_rects: Vec::new(),
             audio_track_rects_frame: 0,
@@ -1498,10 +1502,22 @@ impl TimelineUi {
             self.motion_key_selection = None;
             self.motion_key_anchor = None;
             self.motion_key_drag = None;
+            self.selected_audio_vol_point = None;
             crate::panels::timeline_layer_graph::sanitize_layer_graph_state(None, false, &mut self.camera_graph);
             return;
         };
         self.selection.sanitize(doc);
+        if let Some((tid, cid, pt_idx)) = self.selected_audio_vol_point {
+            let valid = doc
+                .audio
+                .as_ref()
+                .and_then(|a| a.track_by_id(tid))
+                .and_then(|tr| tr.clips.iter().find(|c| c.id == cid))
+                .is_some_and(|c| pt_idx < c.volume_points.len());
+            if !valid {
+                self.selected_audio_vol_point = None;
+            }
+        }
         let len = doc.timeline.as_ref().map_or(0, |t| t.duration);
         if let Some(anchor) = self.selection_cell_anchor {
             let valid_layer = doc.layer(anchor.layer).is_some_and(|l| {
@@ -2930,10 +2946,15 @@ fn apply_camera_studio_result(app: &mut PhotocraftApp, ctx: &egui::Context, res:
         app.ui.timeline.layer_motion_ui.auto_key = ak;
         if ak {
             app.ui.timeline.layer_motion_live_preview = None;
+            app.ui.timeline.puppet_live_preview = None;
         }
     }
     if let Some(prev) = res.set_layer_motion_preview {
         app.ui.timeline.layer_motion_live_preview = prev;
+        ctx.request_repaint();
+    }
+    if let Some(prev) = res.set_puppet_live_preview {
+        app.ui.timeline.puppet_live_preview = prev;
         ctx.request_repaint();
     }
     if let Some(prev) = res.set_post_fx_preview {
@@ -3027,6 +3048,7 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let cam_state_depth_free_preview = app.ui.timeline.camera_depth_free_preview;
     let layer_auto_key = app.ui.timeline.layer_motion_ui.auto_key;
     let layer_motion_live_preview = app.ui.timeline.layer_motion_live_preview.clone();
+    let puppet_live_preview = app.ui.timeline.puppet_live_preview.clone();
     let settings_open = crate::panel_docking::checked(app, "window.panel.cameraSettings").unwrap_or(false);
 
     egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
@@ -3063,6 +3085,7 @@ pub fn camera_studio_panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             sync_reenabled: &mut sync_reenabled,
             layer_auto_key,
             layer_motion_live_preview: layer_motion_live_preview.as_ref(),
+            puppet_live_preview: puppet_live_preview.as_ref(),
         };
         crate::panels::timeline_camera_graph::paint_camera_graph_editor(ui, &t, &mut params, &mut selection, &mut cam_ui, &mut res);
     });
@@ -3727,6 +3750,7 @@ pub(crate) struct StripActions {
     pub(crate) open_playblast_selected: Option<(usize, usize)>,
     pub(crate) set_layer_auto_key: Option<bool>,
     pub(crate) set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
+    pub(crate) set_puppet_live_preview: Option<Option<crate::panels::layer_motion_panel::PuppetLivePreview>>,
     pub(crate) set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
     pub(crate) open_layer_graph: Option<LayerId>,
 }
@@ -3763,6 +3787,9 @@ impl StripActions {
         }
         if c.set_layer_motion_preview.is_some() {
             self.set_layer_motion_preview = c.set_layer_motion_preview;
+        }
+        if c.set_puppet_live_preview.is_some() {
+            self.set_puppet_live_preview = c.set_puppet_live_preview;
         }
         if c.set_post_fx_preview.is_some() {
             self.set_post_fx_preview = c.set_post_fx_preview;
@@ -5397,6 +5424,7 @@ struct TimelineFrameCollect {
     camera_save_clip_preset: Option<(u32, u32, String)>,
     set_layer_auto_key: Option<bool>,
     set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
+    set_puppet_live_preview: Option<Option<crate::panels::layer_motion_panel::PuppetLivePreview>>,
     set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
     open_layer_graph: Option<LayerId>,
     open_playblast_dialog: bool,
@@ -5539,6 +5567,9 @@ impl TimelineFrameCollect {
         }
         if c.set_layer_motion_preview.is_some() {
             self.set_layer_motion_preview = c.set_layer_motion_preview;
+        }
+        if c.set_puppet_live_preview.is_some() {
+            self.set_puppet_live_preview = c.set_puppet_live_preview;
         }
         if c.set_post_fx_preview.is_some() {
             self.set_post_fx_preview = c.set_post_fx_preview;
@@ -7394,6 +7425,9 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
     if strip_out.set_layer_motion_preview.is_some() {
         collected.set_layer_motion_preview = strip_out.set_layer_motion_preview;
     }
+    if strip_out.set_puppet_live_preview.is_some() {
+        collected.set_puppet_live_preview = strip_out.set_puppet_live_preview;
+    }
     if strip_out.set_post_fx_preview.is_some() {
         collected.set_post_fx_preview = strip_out.set_post_fx_preview;
     }
@@ -8159,6 +8193,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
         app.ui.timeline.motion_key_drag = None;
         app.ui.timeline.motion_key_selection = None;
         app.ui.timeline.motion_key_anchor = None;
+        app.ui.timeline.selected_audio_vol_point = None;
         app.ui.timeline.camera_drag_to_frame = false;
         app.ui.timeline.camera_frame_box_drag = None;
         app.ui.timeline.popover_frame = None;
@@ -8462,10 +8497,15 @@ fn apply_live_preview_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, c: &
         app.ui.timeline.layer_motion_ui.auto_key = ak;
         if ak {
             app.ui.timeline.layer_motion_live_preview = None;
+            app.ui.timeline.puppet_live_preview = None;
         }
     }
     if let Some(prev) = c.set_layer_motion_preview.clone() {
         app.ui.timeline.layer_motion_live_preview = prev;
+        ctx.request_repaint();
+    }
+    if let Some(prev) = c.set_puppet_live_preview.clone() {
+        app.ui.timeline.puppet_live_preview = prev;
         ctx.request_repaint();
     }
     if let Some(prev) = c.set_post_fx_preview {
@@ -8891,6 +8931,7 @@ fn cancel_top_drag_on_escape(tl_ui: &mut TimelineUi) {
     } else if tl_ui.camera_graph.layer_graph.has_active_drag() {
         tl_ui.camera_graph.layer_graph.cancel_drag();
         tl_ui.layer_motion_live_preview = None;
+        tl_ui.puppet_live_preview = None;
     } else if tl_ui.puppet_live_preview.is_some() {
         tl_ui.puppet_live_preview = None;
     } else if tl_ui.layer_motion_live_preview.is_some() {
@@ -8971,6 +9012,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         || tl_ui.scene.open;
     let has_preset_preview = tl_ui.camera_preset_preview.is_some() || tl_ui.camera_presets_ui.preview_pinned;
     let can_clear_sel = tl_ui.motion_key_selection.is_some()
+        || tl_ui.selected_audio_vol_point.is_some()
         || tl_ui.selection.is_multi()
         || (!tl_ui.selection.is_empty()
             && app.ui.view.screen_mode == "standard"
@@ -8995,6 +9037,7 @@ pub(crate) fn handle_timeline_escape(app: &mut PhotocraftApp, ctx: &egui::Contex
         app.ui.timeline.selection_anchor = None;
         app.ui.timeline.motion_key_selection = None;
         app.ui.timeline.motion_key_anchor = None;
+        app.ui.timeline.selected_audio_vol_point = None;
     }
     true
 }
@@ -9082,6 +9125,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
         layer_drag: app.ui.timeline.stack_layer_drag,
     };
     let mut audio_clip_drag = app.ui.timeline.audio_clip_drag.clone();
+    let mut selected_audio_vol_point = app.ui.timeline.selected_audio_vol_point;
     let mut audio_rename = app.ui.timeline.audio_rename.clone();
     let mut audio_wf_gain = app.ui.timeline.audio_waveform_gain;
     let mut audio_track_rects = std::mem::take(&mut app.ui.timeline.audio_track_rects);
@@ -9089,6 +9133,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     let mut audio_ui = AudioUiState {
         source: AudioPanelSource::Timeline,
         clip_drag: &mut audio_clip_drag,
+        selected_vol_point: &mut selected_audio_vol_point,
         rename: &mut audio_rename,
         waveform_gain: &mut audio_wf_gain,
         track_rects: &mut audio_track_rects,
@@ -9192,6 +9237,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.stack_rename = stack_col.rename;
     app.ui.timeline.stack_layer_drag = stack_col.layer_drag;
     app.ui.timeline.audio_clip_drag = audio_clip_drag;
+    app.ui.timeline.selected_audio_vol_point = selected_audio_vol_point;
     app.ui.timeline.audio_rename = audio_rename;
     app.ui.timeline.audio_waveform_gain = audio_wf_gain.clamp(0.25, 4.0);
     app.ui.timeline.audio_track_rects = audio_track_rects;
@@ -9305,6 +9351,7 @@ fn render_floating_timeline_window(
         layer_drag: app.ui.timeline.stack_layer_drag,
     };
     let mut audio_clip_drag = app.ui.timeline.audio_clip_drag.clone();
+    let mut selected_audio_vol_point = app.ui.timeline.selected_audio_vol_point;
     let mut audio_rename = app.ui.timeline.audio_rename.clone();
     let mut audio_wf_gain = app.ui.timeline.audio_waveform_gain;
     let mut audio_track_rects = std::mem::take(&mut app.ui.timeline.audio_track_rects);
@@ -9312,6 +9359,7 @@ fn render_floating_timeline_window(
     let mut audio_ui = AudioUiState {
         source: AudioPanelSource::Timeline,
         clip_drag: &mut audio_clip_drag,
+        selected_vol_point: &mut selected_audio_vol_point,
         rename: &mut audio_rename,
         waveform_gain: &mut audio_wf_gain,
         track_rects: &mut audio_track_rects,
@@ -9423,6 +9471,7 @@ fn render_floating_timeline_window(
     app.ui.timeline.stack_rename = stack_col.rename;
     app.ui.timeline.stack_layer_drag = stack_col.layer_drag;
     app.ui.timeline.audio_clip_drag = audio_clip_drag;
+    app.ui.timeline.selected_audio_vol_point = selected_audio_vol_point;
     app.ui.timeline.audio_rename = audio_rename;
     app.ui.timeline.audio_waveform_gain = audio_wf_gain.clamp(0.25, 4.0);
     app.ui.timeline.audio_track_rects = audio_track_rects;

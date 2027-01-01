@@ -113,7 +113,6 @@ fn accumulate_clip_chunk(
     let i_end = (((ov_end - chunk_start_sec) * out_rate).ceil().max(0.0) as usize).min(chunk_frames);
     let asset_rate = f64::from(asset.sample_rate.max(1));
     let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
-    let clip_gain = clip.gain.clamp(0.0, 2.0) * track_vol;
     let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
 
     for i in i_start..i_end {
@@ -125,7 +124,7 @@ fn accumulate_clip_chunk(
         let src_sec = (src_off + local_sec * rate).clamp(0.0, asset_dur);
         let (sl, sr) = asset.sample_interpolated_stereo(src_sec * asset_rate);
         let env = clip.fade_envelope(local_sec) as f32;
-        let g = clip_gain * env;
+        let g = clip.eval_gain_at(local_sec) * track_vol * env;
         if let Some(slot_l) = mix_l.get_mut(i) {
             *slot_l += sl * g * pan_l;
         }
@@ -276,4 +275,47 @@ fn stream_wav_chunks(
     }
     writer.flush().map_err(|e| EngineError::Other(format!("flush WAV: {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use photocraft_doc::VolumePoint;
+
+    use super::*;
+
+    #[test]
+    fn playblast_audio_mix_applies_clip_volume_envelope() {
+        let sr = 8_000u32;
+        let samples = vec![0.6f32; sr as usize]; // 1.0s constant signal @ 8 kHz
+        let mut audio = AudioTimeline::from_f32_samples("duck.wav", &samples, sr, 1).expect("audio");
+        audio.tracks[0].clips[0].volume_points = vec![
+            VolumePoint { time_sec: 0.25, gain: 1.0 },
+            VolumePoint { time_sec: 0.30, gain: 0.0 },
+            VolumePoint { time_sec: 0.65, gain: 0.0 },
+            VolumePoint { time_sec: 0.70, gain: 1.0 },
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("mix.wav");
+        let ctx = JobCtx::new();
+        let wrote = write_mixed_wav_to_path(&audio, 0, 23, 24, 1, &wav_path, &ctx).expect("write wav");
+        assert!(wrote);
+
+        let bytes = std::fs::read(&wav_path).expect("read wav");
+        assert!(bytes.len() > 44);
+        let pcm = &bytes[44..];
+        let sample_at_sec = |sec: f64| -> i16 {
+            let frame = (sec * f64::from(sr)).round() as usize;
+            let off = frame * 4;
+            i16::from_le_bytes([pcm[off], pcm[off + 1]])
+        };
+
+        let full_before = sample_at_sec(0.10);
+        let muted_dip = sample_at_sec(0.50);
+        let full_after = sample_at_sec(0.85);
+
+        assert!(full_before > 8_000, "expected full-level sample before dip, got {full_before}");
+        assert_eq!(muted_dip, 0, "expected muted (0.0) duck dip to produce silence, got {muted_dip}");
+        assert!(full_after > 8_000, "expected full-level sample after dip, got {full_after}");
+    }
 }

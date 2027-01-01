@@ -1430,6 +1430,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut collapsed = std::mem::take(&mut app.ui.timeline.audio_studio_collapsed_tracks);
     let mut selection = app.ui.timeline.selection.clone();
     let mut clip_drag = app.ui.timeline.audio_clip_drag.clone();
+    let mut selected_vol_point = app.ui.timeline.selected_audio_vol_point;
     let mut rename = app.ui.timeline.audio_rename.clone();
     let mut wf_gain = app.ui.timeline.audio_waveform_gain;
     let mut track_rects = std::mem::take(&mut app.ui.timeline.audio_studio_track_rects);
@@ -1437,6 +1438,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut audio_ui = AudioUiState {
         source: AudioPanelSource::AudioStudio,
         clip_drag: &mut clip_drag,
+        selected_vol_point: &mut selected_vol_point,
         rename: &mut rename,
         waveform_gain: &mut wf_gain,
         track_rects: &mut track_rects,
@@ -1631,6 +1633,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.audio_studio_collapsed_tracks = collapsed;
     app.ui.timeline.selection = selection;
     app.ui.timeline.audio_clip_drag = clip_drag;
+    app.ui.timeline.selected_audio_vol_point = selected_vol_point;
     app.ui.timeline.audio_rename = rename;
     app.ui.timeline.audio_waveform_gain = wf_gain.clamp(0.25, 4.0);
     app.ui.timeline.audio_studio_track_rects = track_rects;

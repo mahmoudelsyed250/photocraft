@@ -531,6 +531,36 @@ fn dispatch_audio_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context
             true
         }
         "edit.clear" => {
+            if let Some((tid, cid, pt_idx)) = app.ui.timeline.selected_audio_vol_point
+                && let Some(pts_json) = app.session.active().and_then(|st| {
+                    let audio = st.doc.audio.as_ref()?;
+                    let tr = audio.track_by_id(tid)?;
+                    if tr.locked {
+                        return None;
+                    }
+                    let clip = tr.clips.iter().find(|c| c.id == cid)?;
+                    if pt_idx >= clip.volume_points.len() {
+                        return None;
+                    }
+                    let mut pts = clip.volume_points.clone();
+                    pts.remove(pt_idx);
+                    Some(
+                        pts.into_iter()
+                            .map(|pt| json!({ "timeSec": pt.time_sec, "gain": pt.gain }))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            {
+                app.ui.timeline.selected_audio_vol_point = None;
+                run_timeline_cmd(
+                    app,
+                    ctx,
+                    "animation.audio.setProps",
+                    json!({ "trackId": tid.0, "clipId": cid.0, "volumePoints": pts_json }),
+                    true,
+                );
+                return true;
+            }
             if !clip_ids.is_empty() {
                 run_timeline_cmd(app, ctx, "animation.audio.deleteClips", json!({ "clipIds": clip_ids, "ripple": shift }), true);
             }
@@ -646,18 +676,39 @@ fn dispatch_camera_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Contex
                     if let Some(lid) = g.layer_graph.active_layer
                         && !g.layer_graph.selected_keys.is_empty()
                     {
-                        let mut by_ch: std::collections::BTreeMap<photocraft_doc::motion::AnimChannelId, Vec<u32>> =
+                        use crate::panels::timeline_layer_graph::{LayerGraphChannel, PuppetGraphPinCh};
+                        let mut motion_by_ch: std::collections::BTreeMap<photocraft_doc::motion::AnimChannelId, Vec<u32>> =
+                            std::collections::BTreeMap::new();
+                        let mut puppet_by_ch: std::collections::BTreeMap<(photocraft_doc::puppet::PuppetPinId, PuppetGraphPinCh), Vec<u32>> =
                             std::collections::BTreeMap::new();
                         for &(ch, f) in &g.layer_graph.selected_keys {
-                            by_ch.entry(ch).or_default().push(f);
+                            match ch {
+                                LayerGraphChannel::Motion(mch) => motion_by_ch.entry(mch).or_default().push(f),
+                                LayerGraphChannel::Puppet { pin_id, ch: pch } => puppet_by_ch.entry((pin_id, pch)).or_default().push(f),
+                            }
                         }
-                        let items: Vec<serde_json::Value> = by_ch
-                            .into_iter()
-                            .map(|(ch, fs)| json!({ "channel": ch.id(), "frames": fs }))
-                            .collect();
                         g.layer_graph.selected_keys.clear();
                         g.layer_graph.key_anchor = None;
-                        run_timeline_cmd(app, ctx, "animation.motion.batchDeleteKeys", json!({ "layer": lid.0, "items": items }), true);
+                        if !motion_by_ch.is_empty() {
+                            let items: Vec<serde_json::Value> = motion_by_ch
+                                .into_iter()
+                                .map(|(ch, fs)| json!({ "channel": ch.id(), "frames": fs }))
+                                .collect();
+                            run_timeline_cmd(app, ctx, "animation.motion.batchDeleteKeys", json!({ "layer": lid.0, "items": items }), true);
+                        }
+                        if !puppet_by_ch.is_empty() {
+                            let items: Vec<serde_json::Value> = puppet_by_ch
+                                .into_iter()
+                                .map(|((pin_id, pch), fs)| json!({ "pinId": pin_id.0, "channel": pch.id(), "frames": fs }))
+                                .collect();
+                            run_timeline_cmd(
+                                app,
+                                ctx,
+                                "animation.puppet.deleteKey",
+                                json!({ "layer": lid.0, "items": items }),
+                                true,
+                            );
+                        }
                     }
                     return true;
                 }
@@ -801,18 +852,45 @@ pub(crate) fn dispatch_camera_graph_insert_key(app: &mut PhotocraftApp, ctx: &eg
     };
     if target_mode == crate::panels::timeline_layer_graph::GraphTargetMode::Layer {
         if let (Some(lid), Some(ch)) = (layer_active, layer_channel) {
-            run_timeline_cmd(
-                app,
-                ctx,
-                "animation.motion.insertKey",
-                json!({
-                    "layer": lid.0,
-                    "channel": ch.id(),
-                    "frame": cur,
-                    "defaultInterp": crate::panels::timeline_layer_graph::motion_interp_json_val(default_tangent),
-                }),
-                true,
-            );
+            match ch {
+                crate::panels::timeline_layer_graph::LayerGraphChannel::Motion(mch) => {
+                    run_timeline_cmd(
+                        app,
+                        ctx,
+                        "animation.motion.insertKey",
+                        json!({
+                            "layer": lid.0,
+                            "channel": mch.id(),
+                            "frame": cur,
+                            "defaultInterp": crate::panels::timeline_layer_graph::motion_interp_json_val(default_tangent),
+                        }),
+                        true,
+                    );
+                }
+                crate::panels::timeline_layer_graph::LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                    let (def, lo, hi) = pch.bounds();
+                    let val = app
+                        .session
+                        .active()
+                        .and_then(|st| st.doc.layer(lid))
+                        .and_then(|l| l.anim_puppet.as_deref())
+                        .and_then(|p| p.pin(pin_id))
+                        .map_or(def, |pin| pch.track(pin).eval_at(cur as usize, def, lo, hi));
+                    run_timeline_cmd(
+                        app,
+                        ctx,
+                        "animation.puppet.setKey",
+                        json!({
+                            "layer": lid.0,
+                            "pinId": pin_id.0,
+                            "frame": cur,
+                            pch.id(): val,
+                            "interp": crate::panels::timeline_layer_graph::motion_interp_json_val(default_tangent),
+                        }),
+                        true,
+                    );
+                }
+            }
         }
         return;
     }
@@ -942,6 +1020,9 @@ fn try_dispatch_timeline_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context, 
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
         return dispatch_camera_timeline_shortcut(app, ctx, id, &frames);
+    }
+    if id == "edit.clear" && !in_cam_graph && app.ui.timeline.selected_audio_vol_point.is_some() {
+        return dispatch_audio_timeline_shortcut(app, ctx, id, shift);
     }
     match app.ui.timeline.selection.clone() {
         TimelineSelection::Audio { .. } => dispatch_audio_timeline_shortcut(app, ctx, id, shift),

@@ -28,6 +28,8 @@ pub const MAX_AUDIO_CHANNELS: u16 = 8;
 pub const PEAKS_PER_SECOND: u32 = 200;
 /// Multi-resolution peak pyramid bin sizes (in source frames per bin).
 pub const PEAK_PYRAMID_BIN_SIZES: [usize; 3] = [64, 512, 4096];
+/// Maximum number of volume envelope control points stored on a single [`AudioClip`].
+pub const MAX_VOLUME_POINTS: usize = 512;
 
 const SYNC_PEAK_BUILD_LIMIT_FRAMES: usize = 240_000;
 const PEAK_CHUNK_FRAMES: usize = 65_536;
@@ -585,6 +587,14 @@ impl AudioAsset {
     }
 }
 
+/// Piecewise-linear volume envelope control point anchored in clip-local seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VolumePoint {
+    pub time_sec: f64,
+    pub gain: f32,
+}
+
 /// Non-destructive audio clip placed on an [`AudioTrack`] using seconds-only positioning.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -604,6 +614,9 @@ pub struct AudioClip {
     pub fade_curve: FadeCurve,
     /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
     pub playback_rate: f32,
+    /// Optional piecewise-linear volume envelope control points (in clip-local seconds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_points: Vec<VolumePoint>,
 }
 
 impl Default for AudioClip {
@@ -619,11 +632,98 @@ impl Default for AudioClip {
             fade_out_sec: 0.0,
             fade_curve: FadeCurve::Linear,
             playback_rate: 1.0,
+            volume_points: Vec::new(),
         }
     }
 }
 
 impl AudioClip {
+    /// Clamps, sorts, deduplicates (<= 0.002 s keeping the later entry), and caps `volume_points`.
+    pub fn sanitize_volume_points(&mut self) {
+        if self.volume_points.is_empty() {
+            return;
+        }
+        let max_t = if self.duration_sec.is_finite() { self.duration_sec.max(0.0) } else { 0.0 };
+        self.volume_points.retain(|pt| pt.time_sec.is_finite());
+        for pt in &mut self.volume_points {
+            pt.time_sec = pt.time_sec.clamp(0.0, max_t);
+            pt.gain = if pt.gain.is_finite() { pt.gain.clamp(0.0, 2.0) } else { 1.0 };
+        }
+        self.volume_points.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        let mut deduped: Vec<VolumePoint> = Vec::with_capacity(self.volume_points.len().min(MAX_VOLUME_POINTS));
+        for pt in self.volume_points.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && (pt.time_sec - last.time_sec).abs() <= 0.002
+            {
+                *last = pt;
+            } else {
+                deduped.push(pt);
+            }
+        }
+        deduped.truncate(MAX_VOLUME_POINTS);
+        self.volume_points = deduped;
+    }
+
+    /// Evaluates the piecewise-linear volume envelope gain at clip-local `local_sec` (zero allocation).
+    pub fn eval_gain_at(&self, local_sec: f64) -> f32 {
+        let pts = &self.volume_points;
+        let Some(first) = pts.first() else {
+            return if self.gain.is_finite() { self.gain.clamp(0.0, 2.0) } else { 1.0 };
+        };
+        if !local_sec.is_finite() || local_sec <= first.time_sec {
+            return if first.gain.is_finite() { first.gain.clamp(0.0, 2.0) } else { 1.0 };
+        }
+        let Some(last) = pts.last() else {
+            return if self.gain.is_finite() { self.gain.clamp(0.0, 2.0) } else { 1.0 };
+        };
+        if local_sec >= last.time_sec {
+            return if last.gain.is_finite() { last.gain.clamp(0.0, 2.0) } else { 1.0 };
+        }
+        let idx = pts.partition_point(|pt| pt.time_sec <= local_sec);
+        let Some(a) = idx.checked_sub(1).and_then(|i| pts.get(i)) else {
+            return if first.gain.is_finite() { first.gain.clamp(0.0, 2.0) } else { 1.0 };
+        };
+        let Some(b) = pts.get(idx) else {
+            return if last.gain.is_finite() { last.gain.clamp(0.0, 2.0) } else { 1.0 };
+        };
+        let ga = if a.gain.is_finite() { a.gain.clamp(0.0, 2.0) } else { 1.0 };
+        let gb = if b.gain.is_finite() { b.gain.clamp(0.0, 2.0) } else { 1.0 };
+        let span = b.time_sec - a.time_sec;
+        if !span.is_finite() || span <= 1e-9 {
+            return gb;
+        }
+        let t = ((local_sec - a.time_sec) / span).clamp(0.0, 1.0) as f32;
+        (ga + (gb - ga) * t).clamp(0.0, 2.0)
+    }
+
+    /// Shifts `volume_points` by `delta_sec` while preserving continuous edge gains when points are clipped.
+    pub fn shift_volume_points(&mut self, delta_sec: f64) {
+        if !delta_sec.is_finite() || delta_sec.abs() <= 1e-6 || self.volume_points.is_empty() {
+            return;
+        }
+        let max_dur = if self.duration_sec.is_finite() { self.duration_sec.max(0.0) } else { 0.0 };
+        let dropped_left = self.volume_points.iter().any(|pt| pt.time_sec + delta_sec < -1e-6);
+        let dropped_right = self.volume_points.iter().any(|pt| pt.time_sec + delta_sec > max_dur + 1e-6);
+        let left_gain = dropped_left.then(|| self.eval_gain_at((-delta_sec).max(0.0)));
+        let right_gain = dropped_right.then(|| self.eval_gain_at((max_dur - delta_sec).max(0.0)));
+
+        let mut next = Vec::with_capacity(self.volume_points.len() + 2);
+        if let Some(g) = left_gain {
+            next.push(VolumePoint { time_sec: 0.0, gain: g });
+        }
+        for pt in &self.volume_points {
+            let shifted = pt.time_sec + delta_sec;
+            if shifted >= -1e-6 && shifted <= max_dur + 1e-6 {
+                next.push(VolumePoint { time_sec: shifted.clamp(0.0, max_dur), gain: pt.gain });
+            }
+        }
+        if let Some(g) = right_gain {
+            next.push(VolumePoint { time_sec: max_dur, gain: g });
+        }
+        self.volume_points = next;
+        self.sanitize_volume_points();
+    }
+
     /// Clamps clip timing and gain parameters safely within valid asset bounds.
     pub fn sanitize(&mut self, asset_duration_sec: f64) {
         let max_dur = if asset_duration_sec.is_finite() { asset_duration_sec.max(0.0) } else { 0.0 };
@@ -657,6 +757,7 @@ impl AudioClip {
         if self.fade_in_sec + self.fade_out_sec > self.duration_sec {
             self.fade_out_sec = (self.duration_sec - self.fade_in_sec).max(0.0);
         }
+        self.sanitize_volume_points();
     }
 
     pub fn timeline_end_sec(&self) -> f64 {
@@ -822,11 +923,7 @@ impl AudioTimeline {
             timeline_start_sec: if start_sec.is_finite() { start_sec.clamp(-36_000.0, 36_000.0) } else { 0.0 },
             source_offset_sec: 0.0,
             duration_sec: dur_sec,
-            gain: 1.0,
-            fade_in_sec: 0.0,
-            fade_out_sec: 0.0,
-            fade_curve: FadeCurve::Linear,
-            playback_rate: 1.0,
+            ..AudioClip::default()
         };
         clip.sanitize(dur_sec);
 
@@ -962,7 +1059,8 @@ impl AudioTimeline {
             let s0 = clip.source_offset_sec + (ov0 - c_start) * rate;
             let s1 = clip.source_offset_sec + (ov1 - c_start) * rate;
             let (lo, hi) = asset.min_max_for_time_range(s0, s1);
-            let scale = vol * clip.gain.clamp(0.0, 2.0);
+            let local_mid = (0.5 * (ov0 + ov1) - c_start).clamp(0.0, clip.duration_sec.max(0.0));
+            let scale = vol * clip.eval_gain_at(local_mid);
             let lo_s = (lo * scale).clamp(-1.0, 1.0);
             let hi_s = (hi * scale).clamp(-1.0, 1.0);
             min_v = if any { min_v.min(lo_s) } else { lo_s };
@@ -1102,6 +1200,11 @@ impl AudioTimeline {
                 clip.fade_out_sec.to_bits().hash(&mut h);
                 clip.fade_curve.hash(&mut h);
                 clip.playback_rate.to_bits().hash(&mut h);
+                clip.volume_points.len().hash(&mut h);
+                for pt in &clip.volume_points {
+                    pt.time_sec.to_bits().hash(&mut h);
+                    pt.gain.to_bits().hash(&mut h);
+                }
                 if let Some(asset) = self.assets.get(&clip.asset_id) {
                     asset.identity_hash().hash(&mut h);
                 }
@@ -1143,7 +1246,6 @@ fn mix_clip_into_stereo(
     let i_end = (((ov_end - slice_start_sec) * out_rate).ceil().max(0.0) as usize).min(out_frames);
     let asset_rate = f64::from(asset.sample_rate.max(1));
     let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
-    let clip_gain = clip.gain.clamp(0.0, 2.0) * track_vol;
     let src_off = clip.source_offset_sec.clamp(0.0, asset_dur);
 
     for i in i_start..i_end {
@@ -1155,7 +1257,7 @@ fn mix_clip_into_stereo(
         let src_sec = (src_off + local_sec * rate).clamp(0.0, asset_dur);
         let (sl, sr) = asset.sample_interpolated_stereo(src_sec * asset_rate);
         let env = clip.fade_envelope(local_sec) as f32;
-        let g = clip_gain * env;
+        let g = clip.eval_gain_at(local_sec) * track_vol * env;
         if let Some(slot_l) = mix_l.get_mut(i) {
             *slot_l += sl * g * pan_l;
         }
@@ -1295,5 +1397,92 @@ mod tests {
                 assert_eq!(got, expected, "mismatch at step={step} i={i} [{t0}, {t1})");
             }
         }
+    }
+
+    #[test]
+    fn volume_envelope_evaluates_linearly_clamps_sanitizes_and_hashes() {
+        let mut clip = AudioClip {
+            id: AudioClipId(7),
+            asset_id: AudioAssetId(1),
+            timeline_start_sec: 0.0,
+            source_offset_sec: 0.0,
+            duration_sec: 4.0,
+            gain: 0.75,
+            ..AudioClip::default()
+        };
+        // Empty volume_points falls back to flat clip.gain.
+        assert!((clip.eval_gain_at(0.0) - 0.75).abs() < 1e-6);
+        assert!((clip.eval_gain_at(2.5) - 0.75).abs() < 1e-6);
+
+        // Unsorted, out-of-range, non-finite, and near-duplicate points sanitize cleanly.
+        clip.volume_points = vec![
+            VolumePoint { time_sec: f64::NAN, gain: 0.5 },
+            VolumePoint { time_sec: 3.0, gain: 1.0 },
+            VolumePoint { time_sec: 1.0, gain: 1.0 },
+            VolumePoint { time_sec: 1.001, gain: 0.0 }, // within 0.002s -> replaces 1.0 keeping later (0.0 mute)
+            VolumePoint { time_sec: 2.0, gain: 0.0 },
+            VolumePoint { time_sec: 10.0, gain: 9.0 }, // clamped to duration 4.0 and gain 2.0
+            VolumePoint { time_sec: -1.0, gain: f32::NAN }, // clamped to 0.0 and gain fallback 1.0
+        ];
+        clip.sanitize_volume_points();
+        assert_eq!(clip.volume_points.len(), 5);
+        assert!((clip.volume_points[0].time_sec - 0.0).abs() < 1e-9);
+        assert!((clip.volume_points[0].gain - 1.0).abs() < 1e-6);
+        assert!((clip.volume_points[1].time_sec - 1.001).abs() < 1e-9);
+        assert_eq!(clip.volume_points[1].gain, 0.0);
+        assert!((clip.volume_points[4].time_sec - 4.0).abs() < 1e-9);
+        assert!((clip.volume_points[4].gain - 2.0).abs() < 1e-6);
+
+        // Piecewise-linear interpolation, clamping before first & after last, and -inf mute.
+        clip.volume_points = vec![
+            VolumePoint { time_sec: 1.0, gain: 1.0 },
+            VolumePoint { time_sec: 2.0, gain: 0.0 },
+            VolumePoint { time_sec: 3.0, gain: 0.0 },
+            VolumePoint { time_sec: 3.5, gain: 1.5 },
+        ];
+        assert!((clip.eval_gain_at(-0.5) - 1.0).abs() < 1e-6);
+        assert!((clip.eval_gain_at(0.5) - 1.0).abs() < 1e-6);
+        assert!((clip.eval_gain_at(1.5) - 0.5).abs() < 1e-6);
+        assert_eq!(clip.eval_gain_at(2.5), 0.0);
+        assert!((clip.eval_gain_at(3.25) - 0.75).abs() < 1e-6);
+        assert!((clip.eval_gain_at(9.0) - 1.5).abs() < 1e-6);
+
+        // Max cap enforcement.
+        let mut capped = clip.clone();
+        capped.duration_sec = 100.0;
+        capped.volume_points = (0..600)
+            .map(|i| VolumePoint { time_sec: i as f64 * 0.1, gain: 1.0 })
+            .collect();
+        capped.sanitize_volume_points();
+        assert_eq!(capped.volume_points.len(), MAX_VOLUME_POINTS);
+
+        // shift_volume_points preserves continuous boundary gain across left trim.
+        let mut shifted = AudioClip {
+            duration_sec: 4.0,
+            volume_points: vec![
+                VolumePoint { time_sec: 0.0, gain: 1.0 },
+                VolumePoint { time_sec: 2.0, gain: 0.2 },
+                VolumePoint { time_sec: 4.0, gain: 1.0 },
+            ],
+            ..AudioClip::default()
+        };
+        shifted.duration_sec = 3.0;
+        shifted.shift_volume_points(-1.0);
+        assert!((shifted.eval_gain_at(0.0) - 0.6).abs() < 1e-5, "trimmed left edge must retain interpolated 0.6 gain");
+        assert!((shifted.eval_gain_at(1.0) - 0.2).abs() < 1e-5);
+        assert!((shifted.eval_gain_at(3.0) - 1.0).abs() < 1e-5);
+
+        // AudioTimeline::identity_hash changes when volume_points change.
+        let mut tl = AudioTimeline::from_f32_samples("env.wav", &vec![0.5f32; 8000], 8000, 1).expect("tl");
+        let h0 = tl.identity_hash();
+        tl.tracks[0].clips[0].volume_points = vec![
+            VolumePoint { time_sec: 0.2, gain: 1.0 },
+            VolumePoint { time_sec: 0.6, gain: 0.25 },
+        ];
+        let h1 = tl.identity_hash();
+        assert_ne!(h0, h1, "identity_hash must change when volume_points are added");
+        tl.tracks[0].clips[0].volume_points[1].gain = 0.5;
+        let h2 = tl.identity_hash();
+        assert_ne!(h1, h2, "identity_hash must change when volume_points are edited");
     }
 }

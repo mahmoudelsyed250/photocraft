@@ -84,6 +84,7 @@ pub(crate) struct CameraMenuResult {
     pub save_clip_as_preset: Option<(u32, u32, String)>,
     pub set_layer_auto_key: Option<bool>,
     pub set_layer_motion_preview: Option<Option<crate::panels::layer_motion_panel::LayerMotionLivePreview>>,
+    pub set_puppet_live_preview: Option<Option<crate::panels::layer_motion_panel::PuppetLivePreview>>,
     pub set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
     pub set_camera_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraFxLivePreview>>,
     pub open_camera_fx_graph: Option<(u64, photocraft_doc::CameraFxChannelId)>,

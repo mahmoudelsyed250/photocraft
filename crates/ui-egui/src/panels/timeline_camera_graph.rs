@@ -12,7 +12,7 @@ use photocraft_doc::camera::{
     CameraTransformChannelId, MAX_BEZIER_Y, MAX_CAMERA_OFFSET, MAX_CAMERA_ROTATION, MAX_CAMERA_ZOOM, MAX_DEPTH_Z,
     MIN_CAMERA_ZOOM, compute_auto_bezier_cps,
 };
-use photocraft_doc::motion::{AnimChannelId, InfinityMode, ScalarKey, ScalarTrack};
+use photocraft_doc::motion::{InfinityMode, ScalarKey, ScalarTrack};
 use photocraft_doc::{CameraDepthKey, CameraDepthPose, CameraFxChannelId, CameraInterp, CameraKey, CameraPose, CameraTrack, Document, Timeline};
 use photocraft_engine::CameraChannelLocks;
 use serde_json::{Value, json};
@@ -516,8 +516,8 @@ impl CameraGraphState {
         format!("fx:{cam_id}:{}", ch.id())
     }
 
-    pub(crate) fn layer_y_view_key(layer_id: u64, ch: AnimChannelId) -> String {
-        format!("layer:{layer_id}:{}", ch.id())
+    pub(crate) fn layer_y_view_key(layer_id: u64, ch: timeline_layer_graph::LayerGraphChannel) -> String {
+        format!("layer:{layer_id}:{}", ch.y_view_suffix())
     }
 
     pub(crate) fn y_view_for(&self, key: &str) -> (f32, f32) {
@@ -574,6 +574,7 @@ pub(crate) struct CameraGraphParams<'a> {
     pub sync_reenabled: &'a mut bool,
     pub layer_auto_key: bool,
     pub layer_motion_live_preview: Option<&'a crate::panels::layer_motion_panel::LayerMotionLivePreview>,
+    pub puppet_live_preview: Option<&'a crate::panels::layer_motion_panel::PuppetLivePreview>,
 }
 
 fn camera_rename_pass_id() -> egui::Id {
@@ -1104,11 +1105,11 @@ pub(crate) fn select_all_visible_graph_keys(
     if graph.target_mode == GraphTargetMode::Layer {
         if let Some(doc) = doc
             && let Some(lid) = graph.layer_graph.active_layer
-            && let Some(motion) = doc.layer(lid).and_then(|l| l.anim_motion.as_deref())
+            && let Some(layer) = doc.layer(lid)
         {
             graph.layer_graph.selected_keys.clear();
             for &ch in &graph.layer_graph.visible_channels {
-                if let Some(tr) = motion.track(ch) {
+                if let Some(tr) = ch.track_on_layer(layer) {
                     for k in &tr.keys {
                         graph.layer_graph.selected_keys.insert((ch, k.frame));
                     }
@@ -5177,6 +5178,7 @@ mod tests {
                 sync_reenabled: &mut sync_re,
                 layer_auto_key: false,
                 layer_motion_live_preview: None,
+                puppet_live_preview: None,
             };
             paint_camera_graph_editor(ui, &t, &mut params, &mut selection, &mut cam_ui, &mut res);
         });
@@ -5262,6 +5264,7 @@ mod tests {
                     sync_reenabled: &mut sync_re,
                     layer_auto_key: false,
                     layer_motion_live_preview: None,
+                    puppet_live_preview: None,
                 };
                 paint_and_interact_fx_graph_plot(ui, &t, plot_rect, &mut params, 0.0, 10.0, 0.0, graph, res);
             });
@@ -5389,6 +5392,7 @@ mod tests {
                         sync_reenabled: &mut st.sync_re,
                         layer_auto_key: false,
                         layer_motion_live_preview: None,
+                        puppet_live_preview: None,
                     };
                     paint_camera_graph_editor(ui, &t, &mut params, &mut st.selection, &mut cam_ui, &mut res);
                     st.captured.extend(res.actions);

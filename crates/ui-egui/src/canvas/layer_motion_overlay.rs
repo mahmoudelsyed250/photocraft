@@ -1795,6 +1795,16 @@ fn handle_motion_path_pointer_start(
         return true;
     }
 
+    if ctx.input(|i| i.pointer.primary_pressed())
+        && let Some(p) = ctx
+            .input(|i| i.pointer.press_origin().or_else(|| i.pointer.latest_pos()))
+            .or_else(|| response.interact_pointer_pos())
+        && !app.ui.timeline.layer_motion_banner_rect.is_some_and(|r| r.contains(p))
+        && hit_test_motion_path_geom(p, &geom, mods.shift).is_some()
+    {
+        return true;
+    }
+
     false
 }
 
@@ -2290,5 +2300,60 @@ mod tests {
     fn motion_path_hit_test_and_esc_cancel_restores_pre_drag_state() {
         assert_motion_path_hit_and_alt_break();
         assert_motion_path_esc_cancel_zero_undo();
+    }
+
+    #[test]
+    fn motion_path_press_claims_pointer_before_brush_when_edit_on_canvas_off() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 128, "height": 128 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 20, "fps": 24.0 })).expect("timeline");
+        let layer_id = app.session.active().expect("doc").active_layer.expect("layer");
+        app.run(
+            "animation.motion.setKey",
+            json!({ "layer": layer_id.0, "frame": 0, "channels": { "posX": 0.0, "posY": 0.0 } }),
+        )
+        .expect("key F0");
+        app.run(
+            "animation.motion.setKey",
+            json!({ "layer": layer_id.0, "frame": 10, "channels": { "posX": 40.0, "posY": 20.0 } }),
+        )
+        .expect("key F10");
+        app.ui.timeline.layer_motion_ui.show_motion_path = true;
+        app.ui.timeline.layer_motion_ui.edit_on_canvas = false;
+
+        let xf = ViewXform {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0)),
+            zoom: 1.0,
+            center: [64.0, 64.0],
+            flip: false,
+            rotation: 0.0,
+            aspect: 1.0,
+        };
+        let key_scr = {
+            let doc = &app.session.active().expect("doc").doc;
+            let geom = compute_motion_path_geom(&app, doc, layer_id, 0, &xf).expect("motion path geom");
+            geom.keys_scr[0].1
+        };
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let mut claimed = false;
+        let press_input = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(key_scr),
+                egui::Event::PointerButton {
+                    pos: key_scr,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(press_input, |ui| {
+            let resp = ui.allocate_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0)), Sense::click_and_drag());
+            claimed = handle_motion_path_pointer_start(&mut app, &ctx, &resp, &xf, Modifiers::NONE);
+        });
+        assert!(claimed, "primary_pressed over a motion path keyframe diamond must claim pointer even when edit_on_canvas is false");
     }
 }

@@ -742,9 +742,11 @@ fn graph_editor_focused_owns_ctrl_a_delete_and_i_when_pointer_leaves_panel() {
     app.ui.timeline.selection.clear();
     app.ui.timeline.camera_graph.target_mode = GraphTargetMode::Layer;
     app.ui.timeline.camera_graph.layer_graph.active_layer = Some(hero_lid);
-    app.ui.timeline.camera_graph.layer_graph.active_channel = Some(AnimChannelId::PosX);
+    app.ui.timeline.camera_graph.layer_graph.active_channel =
+        Some(crate::panels::timeline_layer_graph::LayerGraphChannel::Motion(AnimChannelId::PosX));
     app.ui.timeline.camera_graph.layer_graph.selected_keys.clear();
-    app.ui.timeline.camera_graph.layer_graph.selected_keys.insert((AnimChannelId::PosX, 10));
+    app.ui.timeline.camera_graph.layer_graph.selected_keys
+        .insert((crate::panels::timeline_layer_graph::LayerGraphChannel::Motion(AnimChannelId::PosX), 10));
     press_outside(&mut app, Key::Delete, Modifiers::NONE);
     {
         let doc = &app.session.active().unwrap().doc;

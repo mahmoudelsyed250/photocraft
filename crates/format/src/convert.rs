@@ -1068,9 +1068,14 @@ mod tests {
     fn audio_track_round_trips_as_binary_blob_in_pcraft() {
         let mut doc = Document::new("with-audio", photocraft_geom::Size::new(8, 8), photocraft_color::ColorMode::Rgb, SampleType::U8);
         doc.timeline = Some(photocraft_doc::Timeline::new(12, 24.0));
-        doc.audio = Some(
-            photocraft_doc::AudioTimeline::from_f32_samples("beep.wav", &[0.0, 0.5, -0.5, 0.25], 48_000, 1).expect("audio track"),
-        );
+        let mut at = photocraft_doc::AudioTimeline::from_f32_samples("beep.wav", &vec![0.5f32; 48_000], 48_000, 1).expect("audio track");
+        at.tracks[0].clips[0].volume_points = vec![
+            photocraft_doc::VolumePoint { time_sec: 0.1, gain: 1.0 },
+            photocraft_doc::VolumePoint { time_sec: 0.35, gain: 0.25 },
+            photocraft_doc::VolumePoint { time_sec: 0.65, gain: 0.25 },
+            photocraft_doc::VolumePoint { time_sec: 0.9, gain: 1.0 },
+        ];
+        doc.audio = Some(at);
 
         let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save pcraft");
         let manifest = crate::read_manifest(&bytes).expect("read manifest");
@@ -1079,6 +1084,26 @@ mod tests {
 
         let loaded = crate::load_from_bytes(&bytes).expect("load pcraft");
         assert_eq!(loaded.audio, doc.audio);
+        let loaded_pts = &loaded.audio.as_ref().unwrap().tracks[0].clips[0].volume_points;
+        assert_eq!(loaded_pts.len(), 4);
+        assert!((loaded_pts[1].gain - 0.25).abs() < 1e-6);
+
+        // Legacy .pcraft clips missing `volumePoints` deserialize cleanly with empty volume_points.
+        let legacy_clip_json = serde_json::json!({
+            "id": 1,
+            "assetId": 2,
+            "timelineStartSec": 0.5,
+            "sourceOffsetSec": 0.0,
+            "durationSec": 1.0,
+            "gain": 0.8,
+            "fadeInSec": 0.0,
+            "fadeOutSec": 0.0,
+            "fadeCurve": "linear",
+            "playbackRate": 1.0
+        });
+        let legacy_clip: photocraft_doc::AudioClip = serde_json::from_value(legacy_clip_json).expect("legacy clip");
+        assert!(legacy_clip.volume_points.is_empty());
+        assert!((legacy_clip.eval_gain_at(0.25) - 0.8).abs() < 1e-6);
     }
 
     #[test]
@@ -1575,7 +1600,9 @@ mod tests {
 
     #[test]
     fn pcraft_round_trips_layer_puppet_and_loads_legacy_layer_without_anim_puppet() {
-        use photocraft_doc::puppet::{MAX_PUPPET_COORD_PX, MAX_PUPPET_ROTATION_DEG};
+        use photocraft_doc::puppet::{
+            DEFAULT_PUPPET_JOINT_SOFTNESS, MAX_PUPPET_COORD_PX, MAX_PUPPET_ROTATION_DEG, PuppetPinTrack,
+        };
         use photocraft_doc::{AnimPuppetDensity, AnimPuppetMode, CameraInterp, LayerPuppet, ScalarKey};
 
         let mut doc = Document::new("anim-puppet", photocraft_geom::Size::new(64, 64), photocraft_color::ColorMode::Rgb, SampleType::U8);
@@ -1590,9 +1617,13 @@ mod tests {
             ..Default::default()
         };
         let p_root = puppet.add_pin([12.0, 32.0], Some("Shoulder".into())).expect("root pin");
+        let p_mid = puppet.add_pin([32.0, 38.0], Some("Elbow".into())).expect("mid pin");
         let p_tip = puppet.add_pin([50.0, 32.0], Some("Hand".into())).expect("tip pin");
         if let Some(root) = puppet.pin_mut(p_root) {
             root.depth = -2;
+            root.stiff = true;
+            root.influence_radius = 42.5;
+            root.joint_softness = 0.25;
             root.dx.set_key(
                 ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Hold, breakdown: false },
                 0.0,
@@ -1600,9 +1631,19 @@ mod tests {
                 MAX_PUPPET_COORD_PX,
             );
         }
+        if let Some(mid) = puppet.pin_mut(p_mid) {
+            mid.parent_id = Some(p_root);
+            mid.rigid_bone = true;
+            mid.joint_softness = 0.75;
+        }
         if let Some(tip) = puppet.pin_mut(p_tip) {
             tip.depth = 5;
             tip.fixed_rotate = true;
+            tip.parent_id = Some(p_mid);
+            tip.rigid_bone = true;
+            tip.ik_enabled = true;
+            tip.ik_flip_bend = true;
+            tip.keep_world_angle = true;
             tip.dx.set_key(
                 ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::Bezier { cp1: [0.25, 1.2], cp2: [0.75, 0.9] }, breakdown: false },
                 0.0,
@@ -1659,6 +1700,22 @@ mod tests {
         let loaded = crate::load_from_bytes(&bytes).expect("load anim puppet");
         assert_eq!(loaded.layers[0].anim_puppet, doc.layers[0].anim_puppet, "LayerPuppet round-trips identically");
         assert!(loaded.layers[1].anim_puppet.is_none(), "empty LayerPuppet reloads as None");
+
+        // Legacy PuppetPinTrack JSON missing all new rig fields deserializes with safe defaults.
+        let legacy_pin: PuppetPinTrack = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "OldPin",
+            "src": [10.0, 20.0]
+        }))
+        .expect("deserialize legacy PuppetPinTrack");
+        assert_eq!(legacy_pin.parent_id, None);
+        assert!(!legacy_pin.rigid_bone);
+        assert!(!legacy_pin.ik_enabled);
+        assert!(!legacy_pin.ik_flip_bend);
+        assert!(!legacy_pin.keep_world_angle);
+        assert!(!legacy_pin.stiff);
+        assert_eq!(legacy_pin.influence_radius, 0.0);
+        assert!((legacy_pin.joint_softness - DEFAULT_PUPPET_JOINT_SOFTNESS).abs() < 1e-6);
 
         // Legacy LayerM JSON missing `anim_puppet` deserializes cleanly as None.
         let mut legacy_val = serde_json::to_value(&manifest.document.layers[0]).expect("layer json");

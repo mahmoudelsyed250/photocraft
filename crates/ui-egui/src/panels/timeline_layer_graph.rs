@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::camera::{CameraInterp, MAX_BEZIER_Y};
-use photocraft_doc::motion::{AnimChannelId, InfinityMode, LayerMotion, ScalarKey};
-use photocraft_doc::{Document, LayerId, Timeline};
+use photocraft_doc::motion::{AnimChannelId, InfinityMode, LayerMotion, ScalarKey, ScalarTrack};
+use photocraft_doc::puppet::{LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_ROTATION_DEG, PuppetPinId, PuppetPinTrack};
+use photocraft_doc::{Document, Layer, LayerId, Timeline};
 use serde_json::{Value, json};
 
-use crate::panels::layer_motion_panel::{LayerMotionLivePreview, sanitize_ascii_truncated};
+use crate::panels::layer_motion_panel::{LayerMotionLivePreview, PuppetLivePreview, sanitize_ascii_truncated};
 use crate::panels::timeline_camera::{CameraMenuResult, interp_key_str};
 use crate::panels::timeline_camera_graph::{
     BREAKDOWN_GREEN, BezierHandleVisual, CURVE_SUBSTEPS, CameraGraphParams, CameraGraphState, ChannelPoint, ChannelScale,
@@ -36,12 +37,153 @@ pub(crate) enum GraphTargetMode {
     Layer,
 }
 
+/// Puppet pin sub-channel editable in Graph Studio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PuppetGraphPinCh {
+    Dx,
+    Dy,
+    Rotate,
+}
+
+impl PuppetGraphPinCh {
+    pub(crate) const ALL: [Self; 3] = [Self::Dx, Self::Dy, Self::Rotate];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Dx => "dx",
+            Self::Dy => "dy",
+            Self::Rotate => "rotate",
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            Self::Dx => "dX",
+            Self::Dy => "dY",
+            Self::Rotate => "Rot",
+        }
+    }
+
+    pub(crate) fn bounds(self) -> (f32, f32, f32) {
+        match self {
+            Self::Dx | Self::Dy => (0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
+            Self::Rotate => (0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG),
+        }
+    }
+
+    pub(crate) fn track(self, pin: &PuppetPinTrack) -> &ScalarTrack {
+        match self {
+            Self::Dx => &pin.dx,
+            Self::Dy => &pin.dy,
+            Self::Rotate => &pin.rotate,
+        }
+    }
+
+    pub(crate) fn track_mut(self, pin: &mut PuppetPinTrack) -> &mut ScalarTrack {
+        match self {
+            Self::Dx => &mut pin.dx,
+            Self::Dy => &mut pin.dy,
+            Self::Rotate => &mut pin.rotate,
+        }
+    }
+}
+
+/// Unified layer curve channel in Camera & Graph Studio (Layer Motion or Puppet Warp pin track).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum LayerGraphChannel {
+    Motion(AnimChannelId),
+    Puppet { pin_id: PuppetPinId, ch: PuppetGraphPinCh },
+}
+
+impl LayerGraphChannel {
+    pub(crate) fn y_view_suffix(self) -> String {
+        match self {
+            Self::Motion(ch) => ch.id().to_owned(),
+            Self::Puppet { pin_id, ch } => format!("puppet:{}:{}", pin_id.0, ch.id()),
+        }
+    }
+
+    pub(crate) fn bounds(self) -> (f32, f32, f32) {
+        match self {
+            Self::Motion(ch) => ch.bounds(),
+            Self::Puppet { ch, .. } => ch.bounds(),
+        }
+    }
+
+    pub(crate) fn unit(self) -> &'static str {
+        match self {
+            Self::Motion(ch) => layer_channel_unit(ch),
+            Self::Puppet { ch: PuppetGraphPinCh::Rotate, .. } => "deg",
+            Self::Puppet { .. } => "px",
+        }
+    }
+
+    pub(crate) fn decimals(self) -> usize {
+        match self {
+            Self::Motion(ch) => layer_channel_decimals(ch),
+            Self::Puppet { .. } => 1,
+        }
+    }
+
+    pub(crate) fn drag_speed(self) -> f64 {
+        match self {
+            Self::Motion(ch) => layer_channel_drag_speed(ch),
+            Self::Puppet { ch: PuppetGraphPinCh::Rotate, .. } => 0.25,
+            Self::Puppet { .. } => 0.5,
+        }
+    }
+
+    pub(crate) fn default_half_span(self) -> f32 {
+        match self {
+            Self::Motion(ch) => layer_channel_default_half_span(ch),
+            Self::Puppet { ch: PuppetGraphPinCh::Rotate, .. } => 15.0,
+            Self::Puppet { .. } => 60.0,
+        }
+    }
+
+    pub(crate) fn color(self) -> Color32 {
+        match self {
+            Self::Motion(ch) => layer_channel_color(ch),
+            Self::Puppet { ch: PuppetGraphPinCh::Dx, .. } => Color32::from_rgb(245, 130, 82),
+            Self::Puppet { ch: PuppetGraphPinCh::Dy, .. } => Color32::from_rgb(72, 212, 188),
+            Self::Puppet { ch: PuppetGraphPinCh::Rotate, .. } => Color32::from_rgb(248, 198, 76),
+        }
+    }
+
+    pub(crate) fn group_label(self) -> &'static str {
+        match self {
+            Self::Motion(ch) => layer_channel_group(ch),
+            Self::Puppet { .. } => "Puppet",
+        }
+    }
+
+    pub(crate) fn display_label(self, puppet: Option<&LayerPuppet>) -> String {
+        match self {
+            Self::Motion(ch) => ch.label().to_owned(),
+            Self::Puppet { pin_id, ch } => {
+                let pin_name = puppet
+                    .and_then(|p| p.pin(pin_id))
+                    .map(|p| sanitize_ascii_truncated(&p.name, 14))
+                    .unwrap_or_else(|| format!("Pin {}", pin_id.0));
+                format!("{pin_name} {}", ch.short_label())
+            }
+        }
+    }
+
+    pub(crate) fn track_on_layer(self, layer: &Layer) -> Option<&ScalarTrack> {
+        match self {
+            Self::Motion(ch) => layer.anim_motion.as_deref().and_then(|m| m.track(ch)),
+            Self::Puppet { pin_id, ch } => layer.anim_puppet.as_deref().and_then(|p| p.pin(pin_id)).map(|pin| ch.track(pin)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LayerGraphKeyDrag {
     pub layer_id: LayerId,
-    pub channel: AnimChannelId,
+    pub channel: LayerGraphChannel,
     pub grab_frame: u32,
-    pub items: Vec<(AnimChannelId, u32)>,
+    pub items: Vec<(LayerGraphChannel, u32)>,
     pub start_pos: Pos2,
     pub start_val: f32,
     pub locked_scale: (f32, f32),
@@ -55,7 +197,7 @@ pub(crate) struct LayerGraphKeyDrag {
 pub(crate) struct LayerBezierHandleDrag {
     pub layer_id: LayerId,
     pub key_frame: u32,
-    pub channel: AnimChannelId,
+    pub channel: LayerGraphChannel,
     pub handle_idx: u8,
     pub cp1: [f32; 2],
     pub cp2: [f32; 2],
@@ -67,12 +209,12 @@ pub(crate) struct LayerBezierHandleDrag {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LayerGraphState {
     pub active_layer: Option<LayerId>,
-    pub active_channel: Option<AnimChannelId>,
-    pub visible_channels: BTreeSet<AnimChannelId>,
-    pub outliner_anchor: Option<AnimChannelId>,
+    pub active_channel: Option<LayerGraphChannel>,
+    pub visible_channels: BTreeSet<LayerGraphChannel>,
+    pub outliner_anchor: Option<LayerGraphChannel>,
     pub collapsed_layers: BTreeSet<u64>,
-    pub selected_keys: BTreeSet<(AnimChannelId, u32)>,
-    pub key_anchor: Option<(AnimChannelId, u32)>,
+    pub selected_keys: BTreeSet<(LayerGraphChannel, u32)>,
+    pub key_anchor: Option<(LayerGraphChannel, u32)>,
     pub key_drag: Option<LayerGraphKeyDrag>,
     pub bezier_drag: Option<LayerBezierHandleDrag>,
     pub box_select: Option<(Pos2, Pos2)>,
@@ -90,8 +232,9 @@ impl LayerGraphState {
     }
 
     pub(crate) fn focus(&mut self, layer_id: LayerId, ch: Option<AnimChannelId>) {
+        let target = ch.map(LayerGraphChannel::Motion);
         let layer_changed = self.active_layer != Some(layer_id);
-        let ch_changed = ch.is_some() && self.active_channel != ch;
+        let ch_changed = target.is_some() && self.active_channel != target;
         if layer_changed || ch_changed {
             self.selected_keys.clear();
             self.key_anchor = None;
@@ -99,7 +242,7 @@ impl LayerGraphState {
         }
         self.active_layer = Some(layer_id);
         self.collapsed_layers.remove(&layer_id.0);
-        if let Some(target_ch) = ch {
+        if let Some(target_ch) = target {
             self.active_channel = Some(target_ch);
             self.visible_channels.clear();
             self.visible_channels.insert(target_ch);
@@ -114,14 +257,14 @@ impl LayerGraphState {
     }
 }
 
-/// Summary of one document layer that carries at least one `LayerMotion` keyframe.
+/// Summary of one document layer that carries at least one `LayerMotion` or `LayerPuppet` keyframe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeyedLayerSummary {
     pub id: LayerId,
     pub name: String,
     pub enabled: bool,
     pub locked: bool,
-    pub channels: Vec<AnimChannelId>,
+    pub channels: Vec<LayerGraphChannel>,
 }
 
 /// Encodes [`CameraInterp`] in the exact JSON schema expected by `animation.motion.editKeys`,
@@ -454,33 +597,47 @@ pub(crate) fn layer_channel_default_half_span(ch: AnimChannelId) -> f32 {
     }
 }
 
-fn clamp_channel_val(ch: AnimChannelId, v: f32) -> f32 {
+fn clamp_channel_val(ch: LayerGraphChannel, v: f32) -> f32 {
     let (def, lo, hi) = ch.bounds();
     if v.is_finite() { v.clamp(lo, hi) } else { def }
 }
 
-/// Collects ONLY layers in top-to-bottom order that have at least one `LayerMotion` keyframe,
-/// along with ONLY their non-empty keyed `AnimChannelId` tracks.
+/// Collects ONLY layers in top-to-bottom order that have at least one `LayerMotion` or
+/// `LayerPuppet` keyframe, listing keyed Motion channels followed by keyed Puppet pin channels.
 pub(crate) fn collect_keyed_motion_layers(doc: &Document) -> Vec<KeyedLayerSummary> {
     let mut out = Vec::new();
     for (_, _, layer) in doc.walk().into_iter().rev() {
-        let Some(motion) = layer.anim_motion.as_deref().filter(|m| m.has_any_keys()) else {
+        let motion = layer.anim_motion.as_deref().filter(|m| m.has_any_keys());
+        let puppet = layer.anim_puppet.as_deref().filter(|p| p.has_any_keys());
+        if motion.is_none() && puppet.is_none() {
             continue;
-        };
-        let channels: Vec<AnimChannelId> = motion
-            .tracks
-            .iter()
-            .filter(|(_, tr)| !tr.is_empty())
-            .map(|(&ch, _)| ch)
-            .collect();
+        }
+        let mut channels = Vec::new();
+        if let Some(m) = motion {
+            for (&ch, tr) in &m.tracks {
+                if !tr.is_empty() {
+                    channels.push(LayerGraphChannel::Motion(ch));
+                }
+            }
+        }
+        if let Some(p) = puppet {
+            for pin in &p.pins {
+                for pch in PuppetGraphPinCh::ALL {
+                    if !pch.track(pin).is_empty() {
+                        channels.push(LayerGraphChannel::Puppet { pin_id: pin.id, ch: pch });
+                    }
+                }
+            }
+        }
         if channels.is_empty() {
             continue;
         }
+        let enabled = motion.is_some_and(|m| m.enabled) || puppet.is_some_and(|p| p.enabled);
         let locks = doc.effective_locks(layer.id);
         out.push(KeyedLayerSummary {
             id: layer.id,
             name: layer.name.clone(),
-            enabled: motion.enabled,
+            enabled,
             locked: locks.all || locks.pixels,
             channels,
         });
@@ -565,12 +722,12 @@ pub(crate) fn sanitize_layer_graph_state(doc: Option<&Document>, has_cam: bool, 
     }
 
     if let Some(lid) = lg.active_layer
-        && let Some(motion) = doc.layer(lid).and_then(|l| l.anim_motion.as_deref())
+        && let Some(layer) = doc.layer(lid)
     {
         lg.selected_keys
-            .retain(|&(ch, f)| motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()));
+            .retain(|&(ch, f)| ch.track_on_layer(layer).is_some_and(|tr| tr.key_at(f).is_some()));
         if let Some((ach, af)) = lg.key_anchor
-            && !motion.track(ach).is_some_and(|tr| tr.key_at(af).is_some())
+            && !ach.track_on_layer(layer).is_some_and(|tr| tr.key_at(af).is_some())
         {
             lg.key_anchor = None;
         }
@@ -596,8 +753,8 @@ pub(crate) fn sanitize_layer_graph_state(doc: Option<&Document>, has_cam: bool, 
 pub(crate) fn apply_layer_outliner_channel_click(
     graph: &mut CameraGraphState,
     layer_id: LayerId,
-    keyed_channels: &[AnimChannelId],
-    ch: AnimChannelId,
+    keyed_channels: &[LayerGraphChannel],
+    ch: LayerGraphChannel,
     ctrl: bool,
     shift: bool,
 ) {
@@ -664,7 +821,7 @@ pub(crate) fn apply_layer_outliner_channel_click(
 pub(crate) fn apply_layer_outliner_layer_click(
     graph: &mut CameraGraphState,
     layer_id: LayerId,
-    keyed_channels: &[AnimChannelId],
+    keyed_channels: &[LayerGraphChannel],
 ) {
     graph.target_mode = GraphTargetMode::Layer;
     let lg = &mut graph.layer_graph;
@@ -749,10 +906,20 @@ fn paint_outliner_layer_row(
     eye_resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, !summary.locked, eye_label.clone()));
     if !summary.locked && eye_resp.clicked() {
         res.stop = true;
-        res.actions.push((
-            "animation.motion.setEnabled",
-            json!({ "layer": summary.id.0, "enabled": !summary.enabled }),
-        ));
+        let has_motion = summary.channels.iter().any(|c| matches!(c, LayerGraphChannel::Motion(_)));
+        let has_puppet = summary.channels.iter().any(|c| matches!(c, LayerGraphChannel::Puppet { .. }));
+        if has_motion {
+            res.actions.push((
+                "animation.motion.setEnabled",
+                json!({ "layer": summary.id.0, "enabled": !summary.enabled }),
+            ));
+        }
+        if has_puppet {
+            res.actions.push((
+                "animation.puppet.setSettings",
+                json!({ "layer": summary.id.0, "enabled": !summary.enabled }),
+            ));
+        }
     }
 
     let name_rect = Rect::from_min_max(
@@ -784,9 +951,9 @@ fn paint_outliner_layer_row(
         if ui.button("Select All Layer Keys").clicked() {
             apply_layer_outliner_layer_click(graph, summary.id, &summary.channels);
             graph.layer_graph.selected_keys.clear();
-            if let Some(motion) = doc.layer(summary.id).and_then(|l| l.anim_motion.as_deref()) {
+            if let Some(layer) = doc.layer(summary.id) {
                 for &ch in &summary.channels {
-                    if let Some(tr) = motion.track(ch) {
+                    if let Some(tr) = ch.track_on_layer(layer) {
                         for k in &tr.keys {
                             graph.layer_graph.selected_keys.insert((ch, k.frame));
                         }
@@ -798,11 +965,57 @@ fn paint_outliner_layer_row(
         }
         if ui.add_enabled(!summary.locked, egui::Button::new("Clear All Layer Keys")).clicked() {
             res.stop = true;
-            res.set_layer_motion_preview = Some(None);
-            res.actions.push(("animation.motion.clearTrack", json!({ "layer": summary.id.0, "scope": "all" })));
+            if summary.channels.iter().any(|c| matches!(c, LayerGraphChannel::Motion(_))) {
+                res.set_layer_motion_preview = Some(None);
+                res.actions.push(("animation.motion.clearTrack", json!({ "layer": summary.id.0, "scope": "all" })));
+            }
+            if summary.channels.iter().any(|c| matches!(c, LayerGraphChannel::Puppet { .. })) {
+                res.set_puppet_live_preview = Some(None);
+                res.actions.push(("animation.puppet.clear", json!({ "layer": summary.id.0, "scope": "keys" })));
+            }
             ui.close();
         }
     });
+}
+
+fn emit_outliner_channel_clear(doc: &Document, layer_id: LayerId, ch: LayerGraphChannel, res: &mut CameraMenuResult) {
+    res.stop = true;
+    match ch {
+        LayerGraphChannel::Motion(mch) => {
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push(("animation.motion.clearTrack", json!({ "layer": layer_id.0, "channel": mch.id() })));
+        }
+        LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+            res.set_puppet_live_preview = Some(None);
+            let frames: Vec<u32> = doc
+                .layer(layer_id)
+                .and_then(|l| ch.track_on_layer(l))
+                .map(|tr| tr.keys.iter().map(|k| k.frame).collect())
+                .unwrap_or_default();
+            if !frames.is_empty() {
+                res.actions.push((
+                    "animation.puppet.deleteKey",
+                    json!({ "layer": layer_id.0, "pinId": pin_id.0, "channel": pch.id(), "frames": frames }),
+                ));
+            }
+        }
+    }
+}
+
+fn emit_outliner_channel_infinity(layer_id: LayerId, ch: LayerGraphChannel, is_pre: bool, mode: InfinityMode, res: &mut CameraMenuResult) {
+    let key = if is_pre { "pre" } else { "post" };
+    res.stop = true;
+    match ch {
+        LayerGraphChannel::Motion(mch) => {
+            res.actions.push(("animation.motion.setInfinity", json!({ "layer": layer_id.0, "channel": mch.id(), key: mode.id() })));
+        }
+        LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+            res.actions.push((
+                "animation.puppet.setInfinity",
+                json!({ "layer": layer_id.0, "pinId": pin_id.0, "channel": pch.id(), key: mode.id() }),
+            ));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,7 +1024,7 @@ fn paint_outliner_layer_channel_row(
     t: &Tokens,
     doc: &Document,
     summary: &KeyedLayerSummary,
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     cur: u32,
     is_active_layer: bool,
     graph: &mut CameraGraphState,
@@ -826,23 +1039,24 @@ fn paint_outliner_layer_channel_row(
     }
     let cy = row_rect.center().y;
     let hit_rect = Rect::from_min_max(pos2(row_rect.left() + 14.0, row_rect.top()), row_rect.max);
+    let puppet = doc.layer(summary.id).and_then(|l| l.anim_puppet.as_deref());
+    let ch_lbl = ch.display_label(puppet);
     let tip = format!(
-        "{} [{}] - Click: Isolate | Ctrl+Click: Toggle | Shift+Click: Range | Right-click: Menu",
-        ch.label(),
-        layer_channel_group(ch)
+        "{ch_lbl} [{}] - Click: Isolate | Ctrl+Click: Toggle | Shift+Click: Range | Right-click: Menu",
+        ch.group_label()
     );
     let resp = ui
         .interact(hit_rect, egui::Id::unique(("lg-ch-row", summary.id.0, ch)), Sense::click())
         .on_hover_text(tip);
-    let ch_access = format!("{} - {}", summary.name, ch.label());
+    let ch_access = format!("{} - {ch_lbl}", summary.name);
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, ch_access.clone()));
-    let col = layer_channel_color(ch);
+    let col = ch.color();
     let dot_col = if vis { col } else { col.gamma_multiply(0.45) };
     ui.painter().circle_filled(pos2(hit_rect.left() + 4.0, cy), 3.0, dot_col);
     ui.painter().with_clip_rect(hit_rect).text(
         pos2(hit_rect.left() + 11.0, cy),
         Align2::LEFT_CENTER,
-        ch.label(),
+        ch_lbl,
         FontId::proportional(10.0),
         if vis { t.text } else { t.text_dim },
     );
@@ -855,7 +1069,7 @@ fn paint_outliner_layer_channel_row(
         if ui.button("Select All Keys").clicked() {
             apply_layer_outliner_channel_click(graph, summary.id, &summary.channels, ch, false, false);
             graph.layer_graph.selected_keys.clear();
-            if let Some(tr) = doc.layer(summary.id).and_then(|l| l.anim_motion.as_deref()).and_then(|m| m.track(ch)) {
+            if let Some(tr) = doc.layer(summary.id).and_then(|l| ch.track_on_layer(l)) {
                 for k in &tr.keys {
                     graph.layer_graph.selected_keys.insert((ch, k.frame));
                 }
@@ -864,35 +1078,22 @@ fn paint_outliner_layer_channel_row(
             ui.close();
         }
         if ui.add_enabled(!summary.locked, egui::Button::new("Insert Key at Playhead")).clicked() {
-            res.stop = true;
-            res.actions.push((
-                "animation.motion.insertKey",
-                json!({
-                    "layer": summary.id.0,
-                    "channel": ch.id(),
-                    "frame": cur,
-                    "defaultInterp": motion_interp_json_val(graph.default_tangent),
-                }),
-            ));
+            emit_insert_key_for_channel(doc, summary.id, ch, cur, graph.default_tangent, res);
             ui.close();
         }
         if ui.add_enabled(!summary.locked, egui::Button::new("Clear Channel")).clicked() {
-            res.stop = true;
-            res.set_layer_motion_preview = Some(None);
-            res.actions.push(("animation.motion.clearTrack", json!({ "layer": summary.id.0, "channel": ch.id() })));
+            emit_outliner_channel_clear(doc, summary.id, ch, res);
             ui.close();
         }
         ui.separator();
         let (pre_inf, post_inf) = doc
             .layer(summary.id)
-            .and_then(|l| l.anim_motion.as_deref())
-            .and_then(|m| m.track(ch))
+            .and_then(|l| ch.track_on_layer(l))
             .map_or((InfinityMode::Constant, InfinityMode::Constant), |tr| (tr.pre_infinity, tr.post_infinity));
         ui.menu_button("Pre-Infinity", |ui| {
             for mode in InfinityMode::ALL {
                 if ui.selectable_label(pre_inf == mode, mode.label()).clicked() && !summary.locked {
-                    res.stop = true;
-                    res.actions.push(("animation.motion.setInfinity", json!({ "layer": summary.id.0, "channel": ch.id(), "pre": mode.id() })));
+                    emit_outliner_channel_infinity(summary.id, ch, true, mode, res);
                     ui.close();
                 }
             }
@@ -900,8 +1101,7 @@ fn paint_outliner_layer_channel_row(
         ui.menu_button("Post-Infinity", |ui| {
             for mode in InfinityMode::ALL {
                 if ui.selectable_label(post_inf == mode, mode.label()).clicked() && !summary.locked {
-                    res.stop = true;
-                    res.actions.push(("animation.motion.setInfinity", json!({ "layer": summary.id.0, "channel": ch.id(), "post": mode.id() })));
+                    emit_outliner_channel_infinity(summary.id, ch, false, mode, res);
                     ui.close();
                 }
             }
@@ -948,8 +1148,37 @@ struct ActiveLayerContext<'a> {
     layer_id: LayerId,
     locked: bool,
     z_depth: f32,
-    motion: &'a LayerMotion,
-    channel: AnimChannelId,
+    motion: Option<&'a LayerMotion>,
+    puppet: Option<&'a LayerPuppet>,
+    channel: LayerGraphChannel,
+}
+
+impl<'a> ActiveLayerContext<'a> {
+    fn track(&self, ch: LayerGraphChannel) -> Option<&'a ScalarTrack> {
+        match ch {
+            LayerGraphChannel::Motion(mch) => self.motion.and_then(|m| m.track(mch)),
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => self.puppet.and_then(|p| p.pin(pin_id)).map(|pin| pch.track(pin)),
+        }
+    }
+
+    fn eval_at_frame(&self, ch: LayerGraphChannel, frame: usize) -> f32 {
+        let (def, min, max) = ch.bounds();
+        let fallback = if ch == LayerGraphChannel::Motion(AnimChannelId::DepthZ) { self.z_depth } else { def };
+        self.track(ch).map_or(fallback, |tr| tr.eval_at(frame, fallback, min, max))
+    }
+
+    fn all_key_frames(&self) -> Vec<u32> {
+        let mut frames = Vec::new();
+        if let Some(m) = self.motion {
+            frames.extend(m.all_key_frames());
+        }
+        if let Some(p) = self.puppet {
+            frames.extend(p.all_key_frames());
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
 }
 
 fn active_layer_context<'a>(doc: Option<&'a Document>, graph: &CameraGraphState) -> Option<ActiveLayerContext<'a>> {
@@ -957,7 +1186,11 @@ fn active_layer_context<'a>(doc: Option<&'a Document>, graph: &CameraGraphState)
     let lid = graph.layer_graph.active_layer?;
     let ch = graph.layer_graph.active_channel?;
     let layer = doc.layer(lid)?;
-    let motion = layer.anim_motion.as_deref()?;
+    let motion = layer.anim_motion.as_deref();
+    let puppet = layer.anim_puppet.as_deref();
+    if motion.is_none() && puppet.is_none() {
+        return None;
+    }
     let locks = doc.effective_locks(lid);
     Some(ActiveLayerContext {
         doc_id: doc.id.0,
@@ -965,11 +1198,17 @@ fn active_layer_context<'a>(doc: Option<&'a Document>, graph: &CameraGraphState)
         locked: locks.all || locks.pixels,
         z_depth: layer.z_depth,
         motion,
+        puppet,
         channel: ch,
     })
 }
 
-fn primary_selected_scalar_key(keys: &[ScalarKey], ch: AnimChannelId, cur: u32, selected: &BTreeSet<(AnimChannelId, u32)>) -> Option<ScalarKey> {
+fn primary_selected_scalar_key(
+    keys: &[ScalarKey],
+    ch: LayerGraphChannel,
+    cur: u32,
+    selected: &BTreeSet<(LayerGraphChannel, u32)>,
+) -> Option<ScalarKey> {
     if let Some(&(_, last_f)) = selected.iter().rev().find(|&&(c, _)| c == ch)
         && let Some(k) = keys.iter().find(|k| k.frame == last_f)
     {
@@ -982,30 +1221,73 @@ fn collect_layer_tangent_targets(
     ctx: &ActiveLayerContext<'_>,
     cur: u32,
     graph: &CameraGraphState,
-) -> BTreeMap<AnimChannelId, Vec<u32>> {
-    let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
+) -> BTreeMap<LayerGraphChannel, Vec<u32>> {
+    let mut by_ch: BTreeMap<LayerGraphChannel, Vec<u32>> = BTreeMap::new();
     if !graph.layer_graph.selected_keys.is_empty() {
         for &(ch, f) in &graph.layer_graph.selected_keys {
-            if ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
+            if ctx.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
                 by_ch.entry(ch).or_default().push(f);
             }
         }
         return by_ch;
     }
     for &ch in &graph.layer_graph.visible_channels {
-        if let Some(tr) = ctx.motion.track(ch)
+        if let Some(tr) = ctx.track(ch)
             && tr.key_at(cur).is_some()
         {
             by_ch.entry(ch).or_default().push(cur);
         }
     }
     if by_ch.is_empty()
-        && let Some(tr) = ctx.motion.track(ctx.channel)
+        && let Some(tr) = ctx.track(ctx.channel)
         && let Some(k) = tr.keys.iter().rfind(|k| k.frame <= cur).or_else(|| tr.keys.first())
     {
         by_ch.entry(ctx.channel).or_default().push(k.frame);
     }
     by_ch
+}
+
+fn emit_insert_key_for_channel(
+    doc: &Document,
+    layer_id: LayerId,
+    ch: LayerGraphChannel,
+    frame: u32,
+    default_tangent: CameraInterp,
+    res: &mut CameraMenuResult,
+) {
+    res.stop = true;
+    match ch {
+        LayerGraphChannel::Motion(mch) => {
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push((
+                "animation.motion.insertKey",
+                json!({
+                    "layer": layer_id.0,
+                    "channel": mch.id(),
+                    "frame": frame,
+                    "defaultInterp": motion_interp_json_val(default_tangent),
+                }),
+            ));
+        }
+        LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+            let (def, lo, hi) = pch.bounds();
+            let val = doc
+                .layer(layer_id)
+                .and_then(|l| ch.track_on_layer(l))
+                .map_or(def, |tr| tr.eval_at(frame as usize, def, lo, hi));
+            res.set_puppet_live_preview = Some(None);
+            res.actions.push((
+                "animation.puppet.setKey",
+                json!({
+                    "layer": layer_id.0,
+                    "pinId": pin_id.0,
+                    "frame": frame,
+                    pch.id(): val,
+                    "interp": motion_interp_json_val(default_tangent),
+                }),
+            ));
+        }
+    }
 }
 
 pub(crate) fn emit_layer_insert_key_at(
@@ -1014,21 +1296,52 @@ pub(crate) fn emit_layer_insert_key_at(
     graph: &CameraGraphState,
     res: &mut CameraMenuResult,
 ) {
-    let Some(ctx) = active_layer_context(doc, graph) else { return };
+    let Some(doc) = doc else { return };
+    let Some(ctx) = active_layer_context(Some(doc), graph) else { return };
     if ctx.locked {
         return;
     }
+    emit_insert_key_for_channel(doc, ctx.layer_id, ctx.channel, frame, graph.default_tangent, res);
+}
+
+fn emit_delete_selected_layer_keys(ctx: &ActiveLayerContext<'_>, lg: &mut LayerGraphState, res: &mut CameraMenuResult) {
+    if ctx.locked || lg.selected_keys.is_empty() {
+        return;
+    }
+    let mut motion_by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
+    let mut puppet_by_ch: BTreeMap<(PuppetPinId, PuppetGraphPinCh), Vec<u32>> = BTreeMap::new();
+    for &(ch, f) in &lg.selected_keys {
+        if !ctx.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
+            continue;
+        }
+        match ch {
+            LayerGraphChannel::Motion(mch) => motion_by_ch.entry(mch).or_default().push(f),
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => puppet_by_ch.entry((pin_id, pch)).or_default().push(f),
+        }
+    }
+    if motion_by_ch.is_empty() && puppet_by_ch.is_empty() {
+        return;
+    }
+    lg.selected_keys.clear();
+    lg.key_anchor = None;
     res.stop = true;
-    res.set_layer_motion_preview = Some(None);
-    res.actions.push((
-        "animation.motion.insertKey",
-        json!({
-            "layer": ctx.layer_id.0,
-            "channel": ctx.channel.id(),
-            "frame": frame,
-            "defaultInterp": motion_interp_json_val(graph.default_tangent),
-        }),
-    ));
+    if !motion_by_ch.is_empty() {
+        res.set_layer_motion_preview = Some(None);
+        let items: Vec<Value> = motion_by_ch
+            .into_iter()
+            .map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames }))
+            .collect();
+        res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
+    }
+    if !puppet_by_ch.is_empty() {
+        res.set_puppet_live_preview = Some(None);
+        for ((pin_id, pch), frames) in puppet_by_ch {
+            res.actions.push((
+                "animation.puppet.deleteKey",
+                json!({ "layer": ctx.layer_id.0, "pinId": pin_id.0, "channel": pch.id(), "frames": frames }),
+            ));
+        }
+    }
 }
 
 pub(crate) fn emit_layer_batch_delete_from_doc(
@@ -1037,33 +1350,7 @@ pub(crate) fn emit_layer_batch_delete_from_doc(
     res: &mut CameraMenuResult,
 ) {
     let Some(ctx) = active_layer_context(doc, graph) else { return };
-    if ctx.locked || graph.layer_graph.selected_keys.is_empty() {
-        return;
-    }
-    let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
-    for &(ch, f) in &graph.layer_graph.selected_keys {
-        if ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
-            by_ch.entry(ch).or_default().push(f);
-        }
-    }
-    let items: Vec<Value> = by_ch
-        .into_iter()
-        .map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames }))
-        .collect();
-    if items.is_empty() {
-        return;
-    }
-    graph.layer_graph.selected_keys.clear();
-    graph.layer_graph.key_anchor = None;
-    res.stop = true;
-    res.set_layer_motion_preview = Some(None);
-    res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
-}
-
-fn eval_channel_at_frame(motion: &LayerMotion, z_depth: f32, ch: AnimChannelId, frame: usize) -> f32 {
-    let (def, min, max) = ch.bounds();
-    let fallback = if ch == AnimChannelId::DepthZ { z_depth } else { def };
-    motion.track(ch).map_or(fallback, |tr| tr.eval_at(frame, fallback, min, max))
+    emit_delete_selected_layer_keys(&ctx, &mut graph.layer_graph, res);
 }
 
 fn build_layer_motion_preview(
@@ -1090,6 +1377,34 @@ fn build_layer_motion_preview(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_puppet_channel_preview(
+    doc_id: u64,
+    layer_id: LayerId,
+    frame: usize,
+    base: &LayerPuppet,
+    pin_id: PuppetPinId,
+    ch: PuppetGraphPinCh,
+    keys: &[ScalarKey],
+    dragging: bool,
+) -> PuppetLivePreview {
+    let mut puppet = base.clone();
+    let (def, min, max) = ch.bounds();
+    if let Some(pin) = puppet.pin_mut(pin_id) {
+        let tr = ch.track_mut(pin);
+        tr.keys = keys.to_vec();
+        tr.normalize(def, min, max);
+    }
+    puppet.sanitize();
+    PuppetLivePreview {
+        doc_id,
+        layer_id: layer_id.0,
+        frame,
+        puppet,
+        dragging,
+    }
+}
+
 /// Computes frame bounds for `Fit All` / `Fit Sel` / `F` in Layer mode.
 pub(crate) fn compute_layer_fit_bounds(
     doc: Option<&Document>,
@@ -1110,7 +1425,7 @@ pub(crate) fn compute_layer_fit_bounds(
         let mut lo = usize::MAX;
         let mut hi = 0usize;
         for &ch in &graph.layer_graph.visible_channels {
-            if let Some(tr) = ctx.motion.track(ch)
+            if let Some(tr) = ctx.track(ch)
                 && let (Some(a), Some(b)) = (tr.keys.first(), tr.keys.last())
             {
                 lo = lo.min(a.frame as usize);
@@ -1120,7 +1435,7 @@ pub(crate) fn compute_layer_fit_bounds(
         if lo != usize::MAX {
             return Some((lo, hi.max(lo + 1)));
         }
-        let all = ctx.motion.all_key_frames();
+        let all = ctx.all_key_frames();
         if let (Some(&a), Some(&b)) = (all.first(), all.last()) {
             return Some((a as usize, (b as usize).max(a as usize + 1)));
         }
@@ -1149,6 +1464,87 @@ fn preset_interp_val(preset: LayerTangentPreset) -> CameraInterp {
     }
 }
 
+fn emit_tangent_or_breakdown(
+    ctx: &ActiveLayerContext<'_>,
+    by_ch: BTreeMap<LayerGraphChannel, Vec<u32>>,
+    interp: Option<CameraInterp>,
+    breakdown: Option<bool>,
+    res: &mut CameraMenuResult,
+) {
+    let iv = interp.map(motion_interp_json_val);
+    let mut motion_items = Vec::new();
+    let mut puppet_groups: Vec<(PuppetPinId, PuppetGraphPinCh, Vec<u32>)> = Vec::new();
+    for (ch, frames) in by_ch {
+        match ch {
+            LayerGraphChannel::Motion(mch) => {
+                let edits: Vec<Value> = frames
+                    .into_iter()
+                    .map(|f| {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("origFrame".into(), json!(f));
+                        obj.insert("newFrame".into(), json!(f));
+                        if let Some(ref v) = iv {
+                            obj.insert("interp".into(), v.clone());
+                        }
+                        if let Some(bd) = breakdown {
+                            obj.insert("breakdown".into(), json!(bd));
+                        }
+                        Value::Object(obj)
+                    })
+                    .collect();
+                motion_items.push(json!({ "channel": mch.id(), "edits": edits }));
+            }
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                puppet_groups.push((pin_id, pch, frames));
+            }
+        }
+    }
+    if !motion_items.is_empty() {
+        res.stop = true;
+        res.set_layer_motion_preview = Some(None);
+        res.actions.push(("animation.motion.batchEditKeys", json!({ "layer": ctx.layer_id.0, "items": motion_items })));
+    }
+    if puppet_groups.len() == 1
+        && let Some((pin_id, pch, frames)) = puppet_groups.pop()
+    {
+        res.stop = true;
+        res.set_puppet_live_preview = Some(None);
+        let mut body = serde_json::Map::new();
+        body.insert("layer".into(), json!(ctx.layer_id.0));
+        body.insert("pinId".into(), json!(pin_id.0));
+        body.insert("channel".into(), json!(pch.id()));
+        body.insert("frames".into(), json!(frames));
+        if let Some(v) = iv {
+            body.insert("interp".into(), v);
+        }
+        if let Some(bd) = breakdown {
+            body.insert("breakdown".into(), json!(bd));
+        }
+        res.actions.push(("animation.puppet.setInterp", Value::Object(body)));
+    } else if !puppet_groups.is_empty() {
+        let mut edits = Vec::new();
+        for (pin_id, pch, frames) in puppet_groups {
+            for f in frames {
+                let mut obj = serde_json::Map::new();
+                obj.insert("pinId".into(), json!(pin_id.0));
+                obj.insert("channel".into(), json!(pch.id()));
+                obj.insert("oldFrame".into(), json!(f));
+                obj.insert("newFrame".into(), json!(f));
+                if let Some(ref v) = iv {
+                    obj.insert("interp".into(), v.clone());
+                }
+                if let Some(bd) = breakdown {
+                    obj.insert("breakdown".into(), json!(bd));
+                }
+                edits.push(Value::Object(obj));
+            }
+        }
+        res.stop = true;
+        res.set_puppet_live_preview = Some(None);
+        res.actions.push(("animation.puppet.editKeys", json!({ "layer": ctx.layer_id.0, "edits": edits })));
+    }
+}
+
 fn apply_layer_interp_to_targets(
     ctx: &ActiveLayerContext<'_>,
     cur: u32,
@@ -1160,23 +1556,9 @@ fn apply_layer_interp_to_targets(
         return;
     }
     let by_ch = collect_layer_tangent_targets(ctx, cur, graph);
-    if by_ch.is_empty() {
-        return;
+    if !by_ch.is_empty() {
+        emit_tangent_or_breakdown(ctx, by_ch, Some(interp), None, res);
     }
-    let iv = motion_interp_json_val(interp);
-    let items: Vec<Value> = by_ch
-        .into_iter()
-        .map(|(ch, frames)| {
-            let edits: Vec<Value> = frames
-                .into_iter()
-                .map(|f| json!({ "origFrame": f, "newFrame": f, "interp": iv }))
-                .collect();
-            json!({ "channel": ch.id(), "edits": edits })
-        })
-        .collect();
-    res.stop = true;
-    res.set_layer_motion_preview = Some(None);
-    res.actions.push(("animation.motion.batchEditKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
 }
 
 fn apply_layer_tangent_preset(
@@ -1194,20 +1576,8 @@ fn toggle_layer_breakdown(ctx: &ActiveLayerContext<'_>, cur: u32, graph: &Camera
         return;
     }
     let by_ch = collect_layer_tangent_targets(ctx, cur, graph);
-    let items: Vec<Value> = by_ch
-        .into_iter()
-        .map(|(ch, frames)| {
-            let edits: Vec<Value> = frames
-                .into_iter()
-                .map(|f| json!({ "origFrame": f, "newFrame": f, "breakdown": next_bd }))
-                .collect();
-            json!({ "channel": ch.id(), "edits": edits })
-        })
-        .collect();
-    if !items.is_empty() {
-        res.stop = true;
-        res.set_layer_motion_preview = Some(None);
-        res.actions.push(("animation.motion.batchEditKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
+    if !by_ch.is_empty() {
+        emit_tangent_or_breakdown(ctx, by_ch, None, Some(next_bd), res);
     }
 }
 
@@ -1259,16 +1629,30 @@ fn paint_layer_frame_field(
     if f_commit && has_key && !ctx.locked {
         let nf = f_1based.saturating_sub(1).min((tl.duration.max(1) - 1) as u32);
         res.stop = true;
-        res.set_layer_motion_preview = Some(None);
-        res.actions.push((
-            "animation.motion.editKeys",
-            json!({
-                "layer": ctx.layer_id.0,
-                "channel": ch.id(),
-                "edits": [{ "origFrame": orig_frame, "newFrame": nf }],
-                "slideBreakdowns": true,
-            }),
-        ));
+        match ch {
+            LayerGraphChannel::Motion(mch) => {
+                res.set_layer_motion_preview = Some(None);
+                res.actions.push((
+                    "animation.motion.editKeys",
+                    json!({
+                        "layer": ctx.layer_id.0,
+                        "channel": mch.id(),
+                        "edits": [{ "origFrame": orig_frame, "newFrame": nf }],
+                        "slideBreakdowns": true,
+                    }),
+                ));
+            }
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                res.set_puppet_live_preview = Some(None);
+                res.actions.push((
+                    "animation.puppet.editKeys",
+                    json!({
+                        "layer": ctx.layer_id.0,
+                        "edits": [{ "pinId": pin_id.0, "channel": pch.id(), "oldFrame": orig_frame, "newFrame": nf }],
+                    }),
+                ));
+            }
+        }
         graph.layer_graph.selected_keys.clear();
         graph.layer_graph.selected_keys.insert((ch, nf));
         graph.layer_graph.key_anchor = Some((ch, nf));
@@ -1279,12 +1663,116 @@ fn paint_layer_frame_field(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_single_channel_preview(
+    ctx: &ActiveLayerContext<'_>,
+    effective_motion: Option<&LayerMotion>,
+    effective_puppet: Option<&LayerPuppet>,
+    cur: usize,
+    ch: LayerGraphChannel,
+    preview_keys: &[ScalarKey],
+    dragging: bool,
+    res: &mut CameraMenuResult,
+) {
+    match ch {
+        LayerGraphChannel::Motion(mch) => {
+            if let Some(m) = effective_motion {
+                res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
+                    ctx.doc_id,
+                    ctx.layer_id,
+                    cur,
+                    m,
+                    mch,
+                    preview_keys,
+                    dragging,
+                )));
+            }
+        }
+        LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+            if let Some(p) = effective_puppet {
+                res.set_puppet_live_preview = Some(Some(build_puppet_channel_preview(
+                    ctx.doc_id,
+                    ctx.layer_id,
+                    cur,
+                    p,
+                    pin_id,
+                    pch,
+                    preview_keys,
+                    dragging,
+                )));
+            }
+        }
+    }
+}
+
+fn commit_toolbar_layer_value(
+    ctx: &ActiveLayerContext<'_>,
+    ch: LayerGraphChannel,
+    orig_frame: u32,
+    has_key: bool,
+    clean: f32,
+    default_tangent: CameraInterp,
+    res: &mut CameraMenuResult,
+) {
+    res.stop = true;
+    match ch {
+        LayerGraphChannel::Motion(mch) => {
+            res.set_layer_motion_preview = Some(None);
+            if has_key {
+                res.actions.push((
+                    "animation.motion.editKeys",
+                    json!({
+                        "layer": ctx.layer_id.0,
+                        "channel": mch.id(),
+                        "edits": [{ "origFrame": orig_frame, "newFrame": orig_frame, "value": clean }],
+                    }),
+                ));
+            } else {
+                res.actions.push((
+                    "animation.motion.setKey",
+                    json!({
+                        "layer": ctx.layer_id.0,
+                        "frame": orig_frame,
+                        "channel": mch.id(),
+                        "value": clean,
+                        "interp": motion_interp_json_val(default_tangent),
+                    }),
+                ));
+            }
+        }
+        LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+            res.set_puppet_live_preview = Some(None);
+            if has_key {
+                res.actions.push((
+                    "animation.puppet.editKeys",
+                    json!({
+                        "layer": ctx.layer_id.0,
+                        "edits": [{ "pinId": pin_id.0, "channel": pch.id(), "oldFrame": orig_frame, "newFrame": orig_frame, "value": clean }],
+                    }),
+                ));
+            } else {
+                res.actions.push((
+                    "animation.puppet.setKey",
+                    json!({
+                        "layer": ctx.layer_id.0,
+                        "frame": orig_frame,
+                        "pinId": pin_id.0,
+                        pch.id(): clean,
+                        "interp": motion_interp_json_val(default_tangent),
+                    }),
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_layer_value_field(
     ui: &mut egui::Ui,
     ctx: &ActiveLayerContext<'_>,
     params: &CameraGraphParams<'_>,
     keys: &[ScalarKey],
-    effective_motion: &LayerMotion,
+    effective_motion: Option<&LayerMotion>,
+    effective_puppet: Option<&LayerPuppet>,
     cur: u32,
     orig_frame: u32,
     has_key: bool,
@@ -1300,16 +1788,16 @@ fn paint_layer_value_field(
     let mut val_edit = draft.map_or(base_val, |dr| dr.value);
 
     let (_, v_min, v_max) = ch.bounds();
-    ui.label(RichText::new(ch.label()).small().color(layer_channel_color(ch)));
+    ui.label(RichText::new(ch.display_label(ctx.puppet)).small().color(ch.color()));
     let v_resp = ui
         .add_enabled_ui(!ctx.locked, |ui| {
             ui.add_sized(
                 vec2(72.0, 20.0),
                 egui::DragValue::new(&mut val_edit)
                     .range(v_min..=v_max)
-                    .speed(layer_channel_drag_speed(ch))
-                    .fixed_decimals(layer_channel_decimals(ch))
-                    .suffix(layer_channel_unit(ch)),
+                    .speed(ch.drag_speed())
+                    .fixed_decimals(ch.decimals())
+                    .suffix(ch.unit()),
             )
         })
         .inner;
@@ -1318,63 +1806,30 @@ fn paint_layer_value_field(
         if v_resp.dragged() {
             let clean = clamp_channel_val(ch, val_edit);
             let preview_keys = preview_keys_with_value(keys, orig_frame, clean);
-            res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
-                ctx.doc_id,
-                ctx.layer_id,
-                cur as usize,
-                effective_motion,
-                ch,
-                &preview_keys,
-                true,
-            )));
+            emit_single_channel_preview(ctx, effective_motion, effective_puppet, cur as usize, ch, &preview_keys, true, res);
         }
     }
     let v_commit = (v_resp.drag_stopped() || v_resp.lost_focus()) && !esc_pressed && (val_edit - baseline).abs() > 1e-4;
     if v_commit && !ctx.locked {
         let clean = clamp_channel_val(ch, val_edit);
-        res.stop = true;
-        if has_key {
-            res.set_layer_motion_preview = Some(None);
-            res.actions.push((
-                "animation.motion.editKeys",
-                json!({
-                    "layer": ctx.layer_id.0,
-                    "channel": ch.id(),
-                    "edits": [{ "origFrame": orig_frame, "newFrame": orig_frame, "value": clean }],
-                }),
-            ));
-        } else if params.layer_auto_key {
-            res.set_layer_motion_preview = Some(None);
-            res.actions.push((
-                "animation.motion.setKey",
-                json!({
-                    "layer": ctx.layer_id.0,
-                    "frame": orig_frame,
-                    "channel": ch.id(),
-                    "value": clean,
-                    "interp": motion_interp_json_val(default_tangent),
-                }),
-            ));
+        if has_key || params.layer_auto_key {
+            commit_toolbar_layer_value(ctx, ch, orig_frame, has_key, clean, default_tangent, res);
         } else {
             let preview_keys = preview_keys_with_value(keys, orig_frame, clean);
-            res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
-                ctx.doc_id,
-                ctx.layer_id,
-                cur as usize,
-                effective_motion,
-                ch,
-                &preview_keys,
-                false,
-            )));
+            emit_single_channel_preview(ctx, effective_motion, effective_puppet, cur as usize, ch, &preview_keys, false, res);
         }
         ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
     } else if v_resp.drag_stopped() {
         if params.layer_motion_live_preview.is_some_and(|p| p.dragging) {
             res.set_layer_motion_preview = Some(None);
         }
+        if params.puppet_live_preview.is_some_and(|p| p.dragging) {
+            res.set_puppet_live_preview = Some(None);
+        }
         ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
     } else if esc_pressed && (v_resp.dragged() || v_resp.has_focus() || v_resp.lost_focus()) {
         res.set_layer_motion_preview = Some(None);
+        res.set_puppet_live_preview = Some(None);
         ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
     } else if !v_resp.has_focus() && !v_resp.dragged() {
         ui.ctx().data_mut(|d| d.remove::<LayerValDraft>(v_draft_id));
@@ -1392,22 +1847,36 @@ fn paint_layer_frame_value_fields(
     let tl = params.tl;
     let cur = tl.current.min(tl.duration.max(1) - 1) as u32;
     let ch = ctx.channel;
-    let keys = ctx.motion.track(ch).map_or(&[][..], |tr| tr.keys.as_slice());
+    let keys = ctx.track(ch).map_or(&[][..], |tr| tr.keys.as_slice());
     let sel_key = primary_selected_scalar_key(keys, ch, cur, &graph.layer_graph.selected_keys);
     let has_key = sel_key.is_some();
     let orig_frame = sel_key.map_or(cur, |k| k.frame);
-    let active_preview = params
+    let active_motion_preview = params
         .layer_motion_live_preview
         .filter(|p| p.doc_id == ctx.doc_id && p.layer_id == ctx.layer_id.0 && p.frame == cur as usize);
-    let effective_motion = active_preview.map_or(ctx.motion, |p| &p.motion);
-    let base_val = if orig_frame == cur
-        && let Some(p) = active_preview
-    {
-        eval_channel_at_frame(&p.motion, ctx.z_depth, ch, orig_frame as usize)
+    let active_puppet_preview = params
+        .puppet_live_preview
+        .filter(|p| p.doc_id == ctx.doc_id && p.layer_id == ctx.layer_id.0 && p.frame == cur as usize);
+    let effective_motion = active_motion_preview.map(|p| &p.motion).or(ctx.motion);
+    let effective_puppet = active_puppet_preview.map(|p| &p.puppet).or(ctx.puppet);
+    let base_val = if orig_frame == cur {
+        let (def, min, max) = ch.bounds();
+        match ch {
+            LayerGraphChannel::Motion(mch) if active_motion_preview.is_some() => {
+                let fb = if mch == AnimChannelId::DepthZ { ctx.z_depth } else { def };
+                effective_motion
+                    .and_then(|m| m.track(mch))
+                    .map_or(fb, |tr| tr.eval_at(orig_frame as usize, fb, min, max))
+            }
+            LayerGraphChannel::Puppet { pin_id, ch: pch } if active_puppet_preview.is_some() => effective_puppet
+                .and_then(|p| p.pin(pin_id))
+                .map_or(def, |pin| pch.track(pin).eval_at(orig_frame as usize, def, min, max)),
+            _ => sel_key.map_or_else(|| ctx.eval_at_frame(ch, orig_frame as usize), |k| k.value),
+        }
     } else if let Some(k) = sel_key {
         k.value
     } else {
-        eval_channel_at_frame(ctx.motion, ctx.z_depth, ch, orig_frame as usize)
+        ctx.eval_at_frame(ch, orig_frame as usize)
     };
     let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
@@ -1418,6 +1887,7 @@ fn paint_layer_frame_value_fields(
         params,
         keys,
         effective_motion,
+        effective_puppet,
         cur,
         orig_frame,
         has_key,
@@ -1461,7 +1931,7 @@ fn paint_layer_tangent_buttons(
         .on_hover_text("Weighted tangents allow free handle length; off keeps 0.33/0.67 weight");
     ui.toggle_value(&mut graph.unified_tangents, RichText::new("Unified").small())
         .on_hover_text("Unified tangents mirror slope across opposite handles of a key");
-    let keys = ctx.motion.track(ctx.channel).map_or(&[][..], |tr| tr.keys.as_slice());
+    let keys = ctx.track(ctx.channel).map_or(&[][..], |tr| tr.keys.as_slice());
     let sel_is_bd = primary_selected_scalar_key(keys, ctx.channel, cur, &graph.layer_graph.selected_keys).is_some_and(|k| k.breakdown);
     let bd_btn = egui::Button::new(RichText::new("Breakdown").small().color(if sel_is_bd { Color32::BLACK } else { BREAKDOWN_GREEN }))
         .fill(if sel_is_bd { BREAKDOWN_GREEN } else { Color32::TRANSPARENT })
@@ -1515,7 +1985,7 @@ pub(crate) fn paint_layer_toolbar_secondary_row(
 ) {
     let cur = params.tl.current.min(params.tl.duration.max(1) - 1) as u32;
     if let Some(ctx) = active_layer_context(params.doc, graph) {
-        let track = ctx.motion.track(ctx.channel);
+        let track = ctx.track(ctx.channel);
         let prev_f = track.and_then(|tr| tr.prev_key_frame(cur));
         let next_f = track.and_then(|tr| tr.next_key_frame(cur));
         if ui
@@ -1541,18 +2011,35 @@ pub(crate) fn paint_layer_toolbar_secondary_row(
             .on_hover_text("Set keyframe on active channel at current frame")
             .clicked()
         {
-            let val = eval_channel_at_frame(ctx.motion, ctx.z_depth, ctx.channel, cur as usize);
+            let val = ctx.eval_at_frame(ctx.channel, cur as usize);
+            let is_new = track.is_none_or(|tr| tr.key_at(cur).is_none());
             res.stop = true;
-            res.set_layer_motion_preview = Some(None);
-            let mut obj = serde_json::Map::new();
-            obj.insert("layer".into(), json!(ctx.layer_id.0));
-            obj.insert("frame".into(), json!(cur));
-            obj.insert("channel".into(), json!(ctx.channel.id()));
-            obj.insert("value".into(), json!(val));
-            if track.is_none_or(|tr| tr.key_at(cur).is_none()) {
-                obj.insert("interp".into(), motion_interp_json_val(graph.default_tangent));
+            match ctx.channel {
+                LayerGraphChannel::Motion(mch) => {
+                    res.set_layer_motion_preview = Some(None);
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("layer".into(), json!(ctx.layer_id.0));
+                    obj.insert("frame".into(), json!(cur));
+                    obj.insert("channel".into(), json!(mch.id()));
+                    obj.insert("value".into(), json!(val));
+                    if is_new {
+                        obj.insert("interp".into(), motion_interp_json_val(graph.default_tangent));
+                    }
+                    res.actions.push(("animation.motion.setKey", Value::Object(obj)));
+                }
+                LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                    res.set_puppet_live_preview = Some(None);
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("layer".into(), json!(ctx.layer_id.0));
+                    obj.insert("frame".into(), json!(cur));
+                    obj.insert("pinId".into(), json!(pin_id.0));
+                    obj.insert(pch.id().to_owned(), json!(val));
+                    if is_new {
+                        obj.insert("interp".into(), motion_interp_json_val(graph.default_tangent));
+                    }
+                    res.actions.push(("animation.puppet.setKey", Value::Object(obj)));
+                }
             }
-            res.actions.push(("animation.motion.setKey", Value::Object(obj)));
         }
         if ui
             .add_enabled(!ctx.locked, egui::Button::new(RichText::new("Ins Key").small()))
@@ -1583,7 +2070,7 @@ pub(crate) fn paint_layer_toolbar_secondary_row(
 
 // ---------- Plot rendering & interaction ----------
 
-fn unique_drag_frames(items: &[(AnimChannelId, u32)]) -> Vec<u32> {
+fn unique_drag_frames(items: &[(LayerGraphChannel, u32)]) -> Vec<u32> {
     let set: BTreeSet<u32> = items.iter().map(|&(_, f)| f).collect();
     set.into_iter().collect()
 }
@@ -1591,9 +2078,9 @@ fn unique_drag_frames(items: &[(AnimChannelId, u32)]) -> Vec<u32> {
 fn build_preview_scalar_keys(
     base_keys: &[ScalarKey],
     layer_id: LayerId,
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     drag: Option<&LayerGraphKeyDrag>,
-    retime: Option<(&RetimePreviewCtx<'_>, &BTreeSet<(AnimChannelId, u32)>)>,
+    retime: Option<(&RetimePreviewCtx<'_>, &BTreeSet<(LayerGraphChannel, u32)>)>,
     len: usize,
 ) -> Vec<ScalarKey> {
     let mut out = base_keys.to_vec();
@@ -1646,7 +2133,7 @@ fn channel_points_from_scalar(keys: &[ScalarKey]) -> Vec<ChannelPoint> {
 
 fn layer_channel_scale(
     layer_id: LayerId,
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     pts: &[ChannelPoint],
     graph: &CameraGraphState,
     rect: Rect,
@@ -1684,11 +2171,11 @@ fn layer_channel_scale(
         extend_extrema_with_bezier_handles(pts, false, &mut lo, &mut hi);
     }
     let (base_lo, base_hi) = if !lo.is_finite() || !hi.is_finite() {
-        let half = layer_channel_default_half_span(ch);
+        let half = ch.default_half_span();
         let center = ch.bounds().0;
         (center - half, center + half)
     } else if (hi - lo) < 1e-3 {
-        let half = layer_channel_default_half_span(ch);
+        let half = ch.default_half_span();
         (lo - half, hi + half)
     } else {
         let pad = (hi - lo) * 0.18;
@@ -1705,7 +2192,7 @@ fn layer_channel_scale(
 fn effective_layer_point_interp(
     layer_id: LayerId,
     pt: ChannelPoint,
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     drag: Option<LayerBezierHandleDrag>,
 ) -> CameraInterp {
     if let Some(d) = drag
@@ -1722,7 +2209,7 @@ fn effective_layer_point_interp(
     pt.interp
 }
 
-fn is_layer_key_selected(kf: u32, ch: AnimChannelId, cctx: &LayerCurvePaintCtx<'_>) -> bool {
+fn is_layer_key_selected(kf: u32, ch: LayerGraphChannel, cctx: &LayerCurvePaintCtx<'_>) -> bool {
     let max_f = (cctx.len.max(1) - 1) as u32;
     if let Some(rb) = cctx.retime_drag.filter(|_| !cctx.locked) {
         return cctx
@@ -1749,7 +2236,7 @@ fn paint_layer_grid_and_axes(
     t: &Tokens,
     plot_rect: Rect,
     scale: ChannelScale,
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     content_x0: f32,
     p: f32,
     fps: f32,
@@ -1758,7 +2245,7 @@ fn paint_layer_grid_and_axes(
 ) {
     painter.rect_filled(plot_rect, CornerRadius::ZERO, t.chrome);
     let grid_stroke = Stroke::new(1.0, t.card_border.gamma_multiply(0.55));
-    let unit = layer_channel_unit(ch);
+    let unit = ch.unit();
     let step_val = (scale.max_v - scale.min_v).abs() * 0.25;
     for step in 0..=4 {
         let frac = step as f32 / 4.0;
@@ -1779,7 +2266,8 @@ struct LayerCurvePaintCtx<'a> {
     t: &'a Tokens,
     layer_id: LayerId,
     locked: bool,
-    motion: &'a LayerMotion,
+    motion: Option<&'a LayerMotion>,
+    puppet: Option<&'a LayerPuppet>,
     content_x0: f32,
     p: f32,
     first_vis: usize,
@@ -1789,19 +2277,28 @@ struct LayerCurvePaintCtx<'a> {
     retime_drag: Option<&'a RetimeBoxDrag>,
 }
 
+impl<'a> LayerCurvePaintCtx<'a> {
+    fn track(&self, ch: LayerGraphChannel) -> Option<&'a ScalarTrack> {
+        match ch {
+            LayerGraphChannel::Motion(mch) => self.motion.and_then(|m| m.track(mch)),
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => self.puppet.and_then(|p| p.pin(pin_id)).map(|pin| pch.track(pin)),
+        }
+    }
+}
+
 fn paint_layer_channel_curve(
     painter: &egui::Painter,
     pts: &[ChannelPoint],
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     scale: ChannelScale,
     cctx: &LayerCurvePaintCtx<'_>,
     active: bool,
     pts_scratch: &mut Vec<Pos2>,
 ) {
-    let base_col = layer_channel_color(ch);
+    let base_col = ch.color();
     let col = if active { base_col } else { base_col.gamma_multiply(0.58) };
     let width = if active { 2.0 } else { 1.35 };
-    if let Some(tr) = cctx.motion.track(ch) {
+    if let Some(tr) = cctx.track(ch) {
         paint_infinity_dashed_preview(
             painter,
             tr,
@@ -1906,7 +2403,7 @@ fn collect_layer_bezier_handles(
 fn build_layer_bezier_drag(
     layer_id: LayerId,
     pts: &[ChannelPoint],
-    ch: AnimChannelId,
+    ch: LayerGraphChannel,
     hv: &BezierHandleVisual,
     handle_idx: u8,
 ) -> LayerBezierHandleDrag {
@@ -2019,18 +2516,18 @@ fn update_layer_bezier_drag(
 fn find_hit_layer_key(
     pos: Pos2,
     ctx: &ActiveLayerContext<'_>,
-    scales: &BTreeMap<AnimChannelId, ChannelScale>,
+    scales: &BTreeMap<LayerGraphChannel, ChannelScale>,
     content_x0: f32,
     p: f32,
     lg: &LayerGraphState,
-) -> Option<(u32, AnimChannelId)> {
+) -> Option<(u32, LayerGraphChannel)> {
     let ordered = std::iter::once(ctx.channel).chain(lg.visible_channels.iter().copied().filter(|&c| c != ctx.channel));
     for ch in ordered {
         if !lg.visible_channels.contains(&ch) {
             continue;
         }
         let Some(&scale) = scales.get(&ch) else { continue };
-        let Some(track) = ctx.motion.track(ch) else { continue };
+        let Some(track) = ctx.track(ch) else { continue };
         if let Some(k) = track.keys.iter().find(|k| {
             let pt = pos2(content_x0 + (k.frame as f32 + 0.5) * p, scale.y_of(k.value));
             pos.distance(pt) <= KEY_HIT_PX
@@ -2048,7 +2545,7 @@ struct LayerPlotInteractCtx<'a> {
     p: f32,
     len: usize,
     cur: usize,
-    scales: &'a BTreeMap<AnimChannelId, ChannelScale>,
+    scales: &'a BTreeMap<LayerGraphChannel, ChannelScale>,
     handles: &'a [BezierHandleVisual],
     active_pts: &'a [ChannelPoint],
     sel_box: Option<(Rect, bool, f32, f32, f32, f32)>,
@@ -2056,7 +2553,7 @@ struct LayerPlotInteractCtx<'a> {
 
 fn layer_selection_screen_box(
     ctx: &ActiveLayerContext<'_>,
-    scales: &BTreeMap<AnimChannelId, ChannelScale>,
+    scales: &BTreeMap<LayerGraphChannel, ChannelScale>,
     content_x0: f32,
     p: f32,
     lg: &LayerGraphState,
@@ -2075,7 +2572,7 @@ fn layer_selection_screen_box(
     let mut chs = BTreeSet::new();
     for &(ch, f) in &lg.selected_keys {
         let Some(&sc) = scales.get(&ch) else { continue };
-        let Some(k) = ctx.motion.track(ch).and_then(|tr| tr.key_at(f)) else { continue };
+        let Some(k) = ctx.track(ch).and_then(|tr| tr.key_at(f)) else { continue };
         let x = content_x0 + (f as f32 + 0.5) * p;
         let y = sc.y_of(k.value);
         min_x = min_x.min(x);
@@ -2105,10 +2602,11 @@ fn commit_layer_retime_box(
         return;
     }
     let max_f = ictx.len.saturating_sub(1) as u32;
-    let mut by_ch: BTreeMap<AnimChannelId, Vec<Value>> = BTreeMap::new();
+    let mut motion_by_ch: BTreeMap<AnimChannelId, Vec<Value>> = BTreeMap::new();
+    let mut puppet_edits: Vec<Value> = Vec::new();
     let mut new_sel = BTreeSet::new();
     for &(ch, f) in &lg.selected_keys {
-        let Some(k) = ictx.ctx.motion.track(ch).and_then(|tr| tr.key_at(f)) else { continue };
+        let Some(k) = ictx.ctx.track(ch).and_then(|tr| tr.key_at(f)) else { continue };
         let nf = compute_retime_frame(f, &drag, ictx.content_x0, ictx.p, max_f);
         let (_, lo, hi) = ch.bounds();
         let nv = if drag.single_channel
@@ -2119,17 +2617,34 @@ fn commit_layer_retime_box(
             k.value
         };
         new_sel.insert((ch, nf));
-        by_ch.entry(ch).or_default().push(json!({ "origFrame": f, "newFrame": nf, "value": nv }));
+        match ch {
+            LayerGraphChannel::Motion(mch) => {
+                motion_by_ch.entry(mch).or_default().push(json!({ "origFrame": f, "newFrame": nf, "value": nv }));
+            }
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                puppet_edits.push(json!({ "pinId": pin_id.0, "channel": pch.id(), "oldFrame": f, "newFrame": nf, "value": nv }));
+            }
+        }
     }
-    let items: Vec<Value> = by_ch.into_iter().map(|(c, edits)| json!({ "channel": c.id(), "edits": edits })).collect();
-    if !items.is_empty() {
-        res.stop = true;
+    if motion_by_ch.is_empty() && puppet_edits.is_empty() {
+        return;
+    }
+    res.stop = true;
+    lg.selected_keys = new_sel;
+    lg.key_anchor = lg.selected_keys.iter().next_back().copied();
+    if !motion_by_ch.is_empty() {
         res.set_layer_motion_preview = Some(None);
-        lg.selected_keys = new_sel;
-        lg.key_anchor = lg.selected_keys.iter().next_back().copied();
+        let items: Vec<Value> = motion_by_ch.into_iter().map(|(c, edits)| json!({ "channel": c.id(), "edits": edits })).collect();
         res.actions.push((
             "animation.motion.batchEditKeys",
             json!({ "layer": ictx.ctx.layer_id.0, "items": items, "slideBreakdowns": true }),
+        ));
+    }
+    if !puppet_edits.is_empty() {
+        res.set_puppet_live_preview = Some(None);
+        res.actions.push((
+            "animation.puppet.editKeys",
+            json!({ "layer": ictx.ctx.layer_id.0, "edits": puppet_edits }),
         ));
     }
 }
@@ -2175,15 +2690,15 @@ fn handle_layer_drag_start(
                 graph.layer_graph.selected_keys.insert((ch, kf));
                 graph.layer_graph.key_anchor = Some((ch, kf));
             }
-            let items: Vec<(AnimChannelId, u32)> = graph
+            let items: Vec<(LayerGraphChannel, u32)> = graph
                 .layer_graph
                 .selected_keys
                 .iter()
                 .copied()
-                .filter(|&(c, f)| ictx.ctx.motion.track(c).is_some_and(|t| t.key_at(f).is_some()))
+                .filter(|&(c, f)| ictx.ctx.track(c).is_some_and(|t| t.key_at(f).is_some()))
                 .collect();
             let items = if items.is_empty() { vec![(ch, kf)] } else { items };
-            let start_val = ictx.ctx.motion.track(ch).and_then(|t| t.key_at(kf)).map_or(0.0, |k| k.value);
+            let start_val = ictx.ctx.track(ch).and_then(|t| t.key_at(kf)).map_or(0.0, |k| k.value);
             let ch_scale = ictx.scales.get(&ch).copied().unwrap_or(ChannelScale {
                 min_v: -1.0,
                 max_v: 1.0,
@@ -2247,32 +2762,60 @@ fn handle_layer_drag_start(
     graph.layer_graph.box_select = Some((pos, pos));
 }
 
-fn build_multi_channel_layer_motion_preview(
-    doc_id: u64,
-    layer_id: LayerId,
+fn emit_multi_channel_drag_previews(
+    ctx: &ActiveLayerContext<'_>,
     frame: usize,
-    base: &LayerMotion,
     kd: &LayerGraphKeyDrag,
     len: usize,
-) -> LayerMotionLivePreview {
-    let mut motion = base.clone();
-    let channels: BTreeSet<AnimChannelId> = kd.items.iter().map(|&(c, _)| c).collect();
-    for ch in channels {
-        if let Some(base_tr) = base.track(ch) {
-            let preview_keys = build_preview_scalar_keys(&base_tr.keys, layer_id, ch, Some(kd), None, len);
-            let (def, min, max) = ch.bounds();
-            let track = motion.tracks.entry(ch).or_default();
-            track.keys = preview_keys;
-            track.normalize(def, min, max);
+    res: &mut CameraMenuResult,
+) {
+    let channels: BTreeSet<LayerGraphChannel> = kd.items.iter().map(|&(c, _)| c).collect();
+    let has_motion = channels.iter().any(|c| matches!(c, LayerGraphChannel::Motion(_)));
+    let has_puppet = channels.iter().any(|c| matches!(c, LayerGraphChannel::Puppet { .. }));
+    if has_motion && let Some(base) = ctx.motion {
+        let mut motion = base.clone();
+        for &ch in &channels {
+            if let LayerGraphChannel::Motion(mch) = ch
+                && let Some(base_tr) = base.track(mch)
+            {
+                let preview_keys = build_preview_scalar_keys(&base_tr.keys, kd.layer_id, ch, Some(kd), None, len);
+                let (def, min, max) = mch.bounds();
+                let track = motion.tracks.entry(mch).or_default();
+                track.keys = preview_keys;
+                track.normalize(def, min, max);
+            }
         }
+        motion.sanitize();
+        res.set_layer_motion_preview = Some(Some(LayerMotionLivePreview {
+            doc_id: ctx.doc_id,
+            layer_id: kd.layer_id.0,
+            frame,
+            motion,
+            dragging: true,
+        }));
     }
-    motion.sanitize();
-    LayerMotionLivePreview {
-        doc_id,
-        layer_id: layer_id.0,
-        frame,
-        motion,
-        dragging: true,
+    if has_puppet && let Some(base) = ctx.puppet {
+        let mut puppet = base.clone();
+        for &ch in &channels {
+            if let LayerGraphChannel::Puppet { pin_id, ch: pch } = ch
+                && let Some(base_pin) = base.pin(pin_id)
+                && let Some(mut_pin) = puppet.pin_mut(pin_id)
+            {
+                let preview_keys = build_preview_scalar_keys(&pch.track(base_pin).keys, kd.layer_id, ch, Some(kd), None, len);
+                let (def, min, max) = pch.bounds();
+                let tr = pch.track_mut(mut_pin);
+                tr.keys = preview_keys;
+                tr.normalize(def, min, max);
+            }
+        }
+        puppet.sanitize();
+        res.set_puppet_live_preview = Some(Some(PuppetLivePreview {
+            doc_id: ctx.doc_id,
+            layer_id: kd.layer_id.0,
+            frame,
+            puppet,
+            dragging: true,
+        }));
     }
 }
 
@@ -2312,9 +2855,9 @@ fn update_layer_key_drag(
     }
     let target_frame = (i64::from(kd.grab_frame) + i64::from(kd.frame_delta)).clamp(0, i64::from(max_f)) as usize;
     let show_v = clamp_channel_val(kd.channel, kd.start_val + kd.value_delta);
-    let dec = layer_channel_decimals(kd.channel);
-    let unit = layer_channel_unit(kd.channel);
-    let badge = format!("F{} | {}: {show_v:.dec$}{unit}", target_frame + 1, kd.channel.label());
+    let dec = kd.channel.decimals();
+    let unit = kd.channel.unit();
+    let badge = format!("F{} | {}: {show_v:.dec$}{unit}", target_frame + 1, kd.channel.display_label(ictx.ctx.puppet));
     ui.painter().text(
         pos2(pos.x + 12.0, pos.y - 12.0),
         Align2::LEFT_BOTTOM,
@@ -2324,14 +2867,7 @@ fn update_layer_key_drag(
     );
 
     if !kd.items.is_empty() {
-        res.set_layer_motion_preview = Some(Some(build_multi_channel_layer_motion_preview(
-            ictx.ctx.doc_id,
-            kd.layer_id,
-            ictx.cur,
-            ictx.ctx.motion,
-            &kd,
-            ictx.len,
-        )));
+        emit_multi_channel_drag_previews(ictx.ctx, ictx.cur, &kd, ictx.len, res);
     }
     graph.layer_graph.key_drag = Some(kd);
 }
@@ -2344,6 +2880,7 @@ fn commit_layer_key_drag(
     res: &mut CameraMenuResult,
 ) {
     res.set_layer_motion_preview = Some(None);
+    res.set_puppet_live_preview = Some(None);
     if !kd.moved || ctx.locked || kd.items.is_empty() {
         return;
     }
@@ -2353,41 +2890,55 @@ fn commit_layer_key_drag(
     if clamped_delta == 0 && kd.value_delta.abs() <= 1e-5 {
         return;
     }
-    let mut by_ch: BTreeMap<AnimChannelId, Vec<Value>> = BTreeMap::new();
+    let mut motion_by_ch: BTreeMap<AnimChannelId, Vec<Value>> = BTreeMap::new();
+    let mut puppet_edits: Vec<Value> = Vec::new();
     let mut new_sel = BTreeSet::new();
     for (ich, orig_f) in kd.items {
-        let Some(src) = ctx.motion.track(ich).and_then(|tr| tr.key_at(orig_f)) else { continue };
+        let Some(src) = ctx.track(ich).and_then(|tr| tr.key_at(orig_f)) else { continue };
         let nf = (i64::from(orig_f) + i64::from(clamped_delta)).clamp(0, i64::from(max_f)) as u32;
-        let mut obj = serde_json::Map::new();
-        obj.insert("origFrame".into(), json!(orig_f));
-        obj.insert("newFrame".into(), json!(nf));
-        if ich == kd.channel && kd.value_delta.abs() > 1e-5 {
-            let nv = clamp_channel_val(ich, src.value + kd.value_delta);
-            obj.insert("value".into(), json!(nv));
+        let val_opt = (ich == kd.channel && kd.value_delta.abs() > 1e-5).then(|| clamp_channel_val(ich, src.value + kd.value_delta));
+        match ich {
+            LayerGraphChannel::Motion(mch) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("origFrame".into(), json!(orig_f));
+                obj.insert("newFrame".into(), json!(nf));
+                if let Some(nv) = val_opt {
+                    obj.insert("value".into(), json!(nv));
+                }
+                motion_by_ch.entry(mch).or_default().push(Value::Object(obj));
+            }
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("pinId".into(), json!(pin_id.0));
+                obj.insert("channel".into(), json!(pch.id()));
+                obj.insert("oldFrame".into(), json!(orig_f));
+                obj.insert("newFrame".into(), json!(nf));
+                obj.insert("value".into(), json!(val_opt.unwrap_or(src.value)));
+                puppet_edits.push(Value::Object(obj));
+            }
         }
-        by_ch.entry(ich).or_default().push(Value::Object(obj));
         new_sel.insert((ich, nf));
     }
-    if by_ch.is_empty() {
+    if motion_by_ch.is_empty() && puppet_edits.is_empty() {
         return;
     }
     res.stop = true;
-    if by_ch.len() == 1 {
-        if let Some((ich, edits)) = by_ch.into_iter().next() {
+    if motion_by_ch.len() == 1 {
+        if let Some((mch, edits)) = motion_by_ch.into_iter().next() {
             res.actions.push((
                 "animation.motion.editKeys",
                 json!({
                     "layer": kd.layer_id.0,
-                    "channel": ich.id(),
+                    "channel": mch.id(),
                     "edits": edits,
                     "slideBreakdowns": true,
                 }),
             ));
         }
-    } else {
-        let items: Vec<Value> = by_ch
+    } else if !motion_by_ch.is_empty() {
+        let items: Vec<Value> = motion_by_ch
             .into_iter()
-            .map(|(ich, edits)| json!({ "channel": ich.id(), "edits": edits }))
+            .map(|(mch, edits)| json!({ "channel": mch.id(), "edits": edits }))
             .collect();
         res.actions.push((
             "animation.motion.batchEditKeys",
@@ -2396,6 +2947,12 @@ fn commit_layer_key_drag(
                 "items": items,
                 "slideBreakdowns": true,
             }),
+        ));
+    }
+    if !puppet_edits.is_empty() {
+        res.actions.push((
+            "animation.puppet.editKeys",
+            json!({ "layer": kd.layer_id.0, "edits": puppet_edits }),
         ));
     }
     lg.selected_keys = new_sel;
@@ -2410,7 +2967,7 @@ fn apply_layer_box_select(
 ) {
     let mut hit_keys = BTreeSet::new();
     for &ch in &lg.visible_channels {
-        if let (Some(&scale), Some(track)) = (ictx.scales.get(&ch), ictx.ctx.motion.track(ch)) {
+        if let (Some(&scale), Some(track)) = (ictx.scales.get(&ch), ictx.ctx.track(ch)) {
             for k in &track.keys {
                 let pt = pos2(ictx.content_x0 + (k.frame as f32 + 0.5) * ictx.p, scale.y_of(k.value));
                 if box_rect.contains(pt) {
@@ -2446,32 +3003,93 @@ fn handle_layer_drag_stop(
         commit_layer_key_drag(kd, ictx.ctx, ictx.len, &mut graph.layer_graph, res);
     } else if let Some(bd) = graph.layer_graph.bezier_drag.take() {
         res.set_layer_motion_preview = Some(None);
+        res.set_puppet_live_preview = Some(None);
         if ictx.ctx.locked {
             return;
         }
-        let mut edits = vec![json!({
-            "origFrame": bd.key_frame,
-            "newFrame": bd.key_frame,
-            "interp": motion_interp_json_val(CameraInterp::Bezier { cp1: bd.cp1, cp2: bd.cp2 }),
-        })];
-        if graph.unified_tangents
-            && let Some(pf) = bd.paired_key_frame
-        {
-            edits.push(json!({
-                "origFrame": pf,
-                "newFrame": pf,
-                "interp": motion_interp_json_val(CameraInterp::Bezier { cp1: bd.paired_cp1, cp2: bd.paired_cp2 }),
-            }));
-        }
         res.stop = true;
-        res.actions.push((
-            "animation.motion.editKeys",
-            json!({ "layer": bd.layer_id.0, "channel": bd.channel.id(), "edits": edits }),
-        ));
+        match bd.channel {
+            LayerGraphChannel::Motion(mch) => {
+                let mut edits = vec![json!({
+                    "origFrame": bd.key_frame,
+                    "newFrame": bd.key_frame,
+                    "interp": motion_interp_json_val(CameraInterp::Bezier { cp1: bd.cp1, cp2: bd.cp2 }),
+                })];
+                if graph.unified_tangents
+                    && let Some(pf) = bd.paired_key_frame
+                {
+                    edits.push(json!({
+                        "origFrame": pf,
+                        "newFrame": pf,
+                        "interp": motion_interp_json_val(CameraInterp::Bezier { cp1: bd.paired_cp1, cp2: bd.paired_cp2 }),
+                    }));
+                }
+                res.actions.push((
+                    "animation.motion.editKeys",
+                    json!({ "layer": bd.layer_id.0, "channel": mch.id(), "edits": edits }),
+                ));
+            }
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+                let mut edits = vec![json!({
+                    "pinId": pin_id.0,
+                    "channel": pch.id(),
+                    "oldFrame": bd.key_frame,
+                    "newFrame": bd.key_frame,
+                    "interp": motion_interp_json_val(CameraInterp::Bezier { cp1: bd.cp1, cp2: bd.cp2 }),
+                })];
+                if graph.unified_tangents
+                    && let Some(pf) = bd.paired_key_frame
+                {
+                    edits.push(json!({
+                        "pinId": pin_id.0,
+                        "channel": pch.id(),
+                        "oldFrame": pf,
+                        "newFrame": pf,
+                        "interp": motion_interp_json_val(CameraInterp::Bezier { cp1: bd.paired_cp1, cp2: bd.paired_cp2 }),
+                    }));
+                }
+                res.actions.push((
+                    "animation.puppet.editKeys",
+                    json!({ "layer": bd.layer_id.0, "edits": edits }),
+                ));
+            }
+        }
     } else if graph.playhead_drag {
         graph.playhead_drag = false;
     } else if let Some((a, b)) = graph.layer_graph.box_select.take() {
         apply_layer_box_select(ui, Rect::from_two_pos(a, b), ictx, &mut graph.layer_graph);
+    }
+}
+
+fn emit_plot_insert_key(ctx: &ActiveLayerContext<'_>, frame: u32, default_tangent: CameraInterp, res: &mut CameraMenuResult) {
+    res.stop = true;
+    match ctx.channel {
+        LayerGraphChannel::Motion(mch) => {
+            res.set_layer_motion_preview = Some(None);
+            res.actions.push((
+                "animation.motion.insertKey",
+                json!({
+                    "layer": ctx.layer_id.0,
+                    "channel": mch.id(),
+                    "frame": frame,
+                    "defaultInterp": motion_interp_json_val(default_tangent),
+                }),
+            ));
+        }
+        LayerGraphChannel::Puppet { pin_id, ch: pch } => {
+            let val = ctx.eval_at_frame(ctx.channel, frame as usize);
+            res.set_puppet_live_preview = Some(None);
+            res.actions.push((
+                "animation.puppet.setKey",
+                json!({
+                    "layer": ctx.layer_id.0,
+                    "pinId": pin_id.0,
+                    "frame": frame,
+                    pch.id(): val,
+                    "interp": motion_interp_json_val(default_tangent),
+                }),
+            ));
+        }
     }
 }
 
@@ -2487,17 +3105,7 @@ fn handle_layer_click(
             let f = ((pos.x - ictx.content_x0) / ictx.p.max(1.0) - 0.5)
                 .round()
                 .clamp(0.0, ictx.len.saturating_sub(1) as f32) as u32;
-            res.stop = true;
-            res.set_layer_motion_preview = Some(None);
-            res.actions.push((
-                "animation.motion.insertKey",
-                json!({
-                    "layer": ictx.ctx.layer_id.0,
-                    "channel": ictx.ctx.channel.id(),
-                    "frame": f,
-                    "defaultInterp": motion_interp_json_val(graph.default_tangent),
-                }),
-            ));
+            emit_plot_insert_key(ictx.ctx, f, graph.default_tangent, res);
         }
         return;
     }
@@ -2517,7 +3125,7 @@ fn handle_layer_click(
         if !ctrl {
             lg.selected_keys.clear();
         }
-        if let Some(track) = ictx.ctx.motion.track(ch) {
+        if let Some(track) = ictx.ctx.track(ch) {
             for k in &track.keys {
                 if (lo..=hi).contains(&k.frame) {
                     lg.selected_keys.insert((ch, k.frame));
@@ -2551,23 +3159,7 @@ fn handle_layer_delete_key(
     if !ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
         return;
     }
-    let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
-    for &(ch, f) in &graph.layer_graph.selected_keys {
-        if ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
-            by_ch.entry(ch).or_default().push(f);
-        }
-    }
-    let items: Vec<Value> = by_ch
-        .into_iter()
-        .map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames }))
-        .collect();
-    if !items.is_empty() {
-        res.stop = true;
-        res.set_layer_motion_preview = Some(None);
-        res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ctx.layer_id.0, "items": items })));
-        graph.layer_graph.selected_keys.clear();
-        graph.layer_graph.key_anchor = None;
-    }
+    emit_delete_selected_layer_keys(ctx, &mut graph.layer_graph, res);
 }
 
 fn build_preview_bezier_keys(
@@ -2594,18 +3186,10 @@ fn emit_layer_bezier_drag_preview(
     res: &mut CameraMenuResult,
 ) {
     if let Some(bd) = graph.layer_graph.bezier_drag
-        && let Some(track) = ictx.ctx.motion.track(bd.channel)
+        && let Some(track) = ictx.ctx.track(bd.channel)
     {
         let preview_keys = build_preview_bezier_keys(&track.keys, bd, graph.unified_tangents);
-        res.set_layer_motion_preview = Some(Some(build_layer_motion_preview(
-            ictx.ctx.doc_id,
-            bd.layer_id,
-            ictx.cur,
-            ictx.ctx.motion,
-            bd.channel,
-            &preview_keys,
-            true,
-        )));
+        emit_single_channel_preview(ictx.ctx, ictx.ctx.motion, ictx.ctx.puppet, ictx.cur, bd.channel, &preview_keys, true, res);
     }
 }
 
@@ -2624,6 +3208,7 @@ fn handle_layer_plot_interaction(
         graph.retime_box_drag = None;
         graph.playhead_drag = false;
         res.set_layer_motion_preview = Some(None);
+        res.set_puppet_live_preview = Some(None);
         return;
     }
     let cur_sx = timeline_ruler::clamp_render_scroll_x(*scroll.scroll_x, scroll.max_sx);
@@ -2712,34 +3297,11 @@ fn handle_layer_plot_interaction(
     resp.context_menu(|ui| {
         let ctx_f = ui.ctx().data(|d| d.get_temp::<u32>(ctx_f_id)).unwrap_or(ictx.cur as u32);
         if ui.add_enabled(!ictx.ctx.locked, egui::Button::new("Insert Key Here")).clicked() {
-            res.stop = true;
-            res.set_layer_motion_preview = Some(None);
-            res.actions.push((
-                "animation.motion.insertKey",
-                json!({
-                    "layer": ictx.ctx.layer_id.0,
-                    "channel": ictx.ctx.channel.id(),
-                    "frame": ctx_f,
-                    "defaultInterp": motion_interp_json_val(graph.default_tangent),
-                }),
-            ));
+            emit_plot_insert_key(ictx.ctx, ctx_f, graph.default_tangent, res);
             ui.close();
         }
         if ui.add_enabled(!ictx.ctx.locked && !graph.layer_graph.selected_keys.is_empty(), egui::Button::new("Delete Selected Key(s)")).clicked() {
-            let mut by_ch: BTreeMap<AnimChannelId, Vec<u32>> = BTreeMap::new();
-            for &(ch, f) in &graph.layer_graph.selected_keys {
-                if ictx.ctx.motion.track(ch).is_some_and(|tr| tr.key_at(f).is_some()) {
-                    by_ch.entry(ch).or_default().push(f);
-                }
-            }
-            let items: Vec<Value> = by_ch.into_iter().map(|(ch, frames)| json!({ "channel": ch.id(), "frames": frames })).collect();
-            if !items.is_empty() {
-                res.stop = true;
-                res.set_layer_motion_preview = Some(None);
-                res.actions.push(("animation.motion.batchDeleteKeys", json!({ "layer": ictx.ctx.layer_id.0, "items": items })));
-                graph.layer_graph.selected_keys.clear();
-                graph.layer_graph.key_anchor = None;
-            }
+            emit_delete_selected_layer_keys(ictx.ctx, &mut graph.layer_graph, res);
             ui.close();
         }
         ui.separator();
@@ -2798,14 +3360,24 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
         .layer_motion_live_preview
         .filter(|lp| lp.doc_id == ctx.doc_id && lp.layer_id == ctx.layer_id.0 && graph.layer_graph.key_drag.is_none())
         .map(|lp| &lp.motion);
+    let preview_puppet = params
+        .puppet_live_preview
+        .filter(|lp| lp.doc_id == ctx.doc_id && lp.layer_id == ctx.layer_id.0 && graph.layer_graph.key_drag.is_none())
+        .map(|lp| &lp.puppet);
 
-    let mut preview_pts: BTreeMap<AnimChannelId, Vec<ChannelPoint>> = BTreeMap::new();
-    let mut scales: BTreeMap<AnimChannelId, ChannelScale> = BTreeMap::new();
+    let mut preview_pts: BTreeMap<LayerGraphChannel, Vec<ChannelPoint>> = BTreeMap::new();
+    let mut scales: BTreeMap<LayerGraphChannel, ChannelScale> = BTreeMap::new();
     for &ch in &graph.layer_graph.visible_channels {
-        let base_keys = preview_motion
-            .and_then(|m| m.track(ch))
-            .or_else(|| ctx.motion.track(ch))
-            .map_or(&[][..], |tr| tr.keys.as_slice());
+        let base_keys = match ch {
+            LayerGraphChannel::Motion(mch) => preview_motion
+                .and_then(|m| m.track(mch))
+                .or_else(|| ctx.track(ch)),
+            LayerGraphChannel::Puppet { pin_id, ch: pch } => preview_puppet
+                .and_then(|p| p.pin(pin_id))
+                .map(|pin| pch.track(pin))
+                .or_else(|| ctx.track(ch)),
+        }
+        .map_or(&[][..], |tr| tr.keys.as_slice());
         let base_pts = channel_points_from_scalar(base_keys);
         let sc = layer_channel_scale(ctx.layer_id, ch, &base_pts, graph, plot_rect);
         let rctx = graph.retime_box_drag.as_ref().map(|drag| RetimePreviewCtx {
@@ -2838,7 +3410,8 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
         t,
         layer_id: ctx.layer_id,
         locked: ctx.locked,
-        motion: preview_motion.unwrap_or(ctx.motion),
+        motion: preview_motion.or(ctx.motion),
+        puppet: preview_puppet.or(ctx.puppet),
         content_x0,
         p,
         first_vis,
@@ -2866,7 +3439,7 @@ pub(crate) fn paint_and_interact_layer_graph_plot(
     } else {
         Vec::new()
     };
-    paint_bezier_handles(&painter, t, layer_channel_color(active_ch), &handles);
+    paint_bezier_handles(&painter, t, active_ch.color(), &handles);
 
     let sel_box = layer_selection_screen_box(&ctx, &scales, content_x0, p, &graph.layer_graph);
     if let Some((sr, single, _, _, _, _)) = sel_box {
@@ -2989,7 +3562,14 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, hero_lid);
         assert_ne!(summaries[0].id, unkeyed_lid);
-        assert_eq!(summaries[0].channels, vec![AnimChannelId::PosX, AnimChannelId::PosY, AnimChannelId::FxWaveAmplitude]);
+        assert_eq!(
+            summaries[0].channels,
+            vec![
+                LayerGraphChannel::Motion(AnimChannelId::PosX),
+                LayerGraphChannel::Motion(AnimChannelId::PosY),
+                LayerGraphChannel::Motion(AnimChannelId::FxWaveAmplitude),
+            ]
+        );
 
         // Auto-switches to GraphTargetMode::Layer when 0 cameras and >=1 keyed layer exist.
         let mut graph = CameraGraphState::default();
@@ -2997,32 +3577,35 @@ mod tests {
         sanitize_layer_graph_state(Some(doc), false, &mut graph);
         assert_eq!(graph.target_mode, GraphTargetMode::Layer);
         assert_eq!(graph.layer_graph.active_layer, Some(hero_lid));
-        assert_eq!(graph.layer_graph.active_channel, Some(AnimChannelId::PosX));
+        assert_eq!(graph.layer_graph.active_channel, Some(LayerGraphChannel::Motion(AnimChannelId::PosX)));
         assert_eq!(graph.layer_graph.visible_channels.len(), 3);
 
         // Plain click isolates PosY.
         let chs = &summaries[0].channels;
-        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, AnimChannelId::PosY, false, false);
-        assert_eq!(graph.layer_graph.visible_channels.iter().copied().collect::<Vec<_>>(), vec![AnimChannelId::PosY]);
-        assert_eq!(graph.layer_graph.active_channel, Some(AnimChannelId::PosY));
+        let m_x = LayerGraphChannel::Motion(AnimChannelId::PosX);
+        let m_y = LayerGraphChannel::Motion(AnimChannelId::PosY);
+        let m_w = LayerGraphChannel::Motion(AnimChannelId::FxWaveAmplitude);
+        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, m_y, false, false);
+        assert_eq!(graph.layer_graph.visible_channels.iter().copied().collect::<Vec<_>>(), vec![m_y]);
+        assert_eq!(graph.layer_graph.active_channel, Some(m_y));
 
         // Ctrl+Click toggles FxWaveAmplitude on, then off.
-        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, AnimChannelId::FxWaveAmplitude, true, false);
-        assert!(graph.layer_graph.visible_channels.contains(&AnimChannelId::PosY));
-        assert!(graph.layer_graph.visible_channels.contains(&AnimChannelId::FxWaveAmplitude));
-        assert_eq!(graph.layer_graph.active_channel, Some(AnimChannelId::FxWaveAmplitude));
+        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, m_w, true, false);
+        assert!(graph.layer_graph.visible_channels.contains(&m_y));
+        assert!(graph.layer_graph.visible_channels.contains(&m_w));
+        assert_eq!(graph.layer_graph.active_channel, Some(m_w));
 
-        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, AnimChannelId::FxWaveAmplitude, true, false);
-        assert_eq!(graph.layer_graph.visible_channels.iter().copied().collect::<Vec<_>>(), vec![AnimChannelId::PosY]);
-        assert_eq!(graph.layer_graph.active_channel, Some(AnimChannelId::PosY));
+        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, m_w, true, false);
+        assert_eq!(graph.layer_graph.visible_channels.iter().copied().collect::<Vec<_>>(), vec![m_y]);
+        assert_eq!(graph.layer_graph.active_channel, Some(m_y));
 
         // Shift+Click range from PosX to FxWaveAmplitude selects all 3.
-        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, AnimChannelId::PosX, false, false);
-        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, AnimChannelId::FxWaveAmplitude, false, true);
+        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, m_x, false, false);
+        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, m_w, false, true);
         assert_eq!(graph.layer_graph.visible_channels.len(), 3);
 
         // Isolate one, then clicking parent layer restores all keyed channels.
-        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, AnimChannelId::PosX, false, false);
+        apply_layer_outliner_channel_click(&mut graph, hero_lid, chs, m_x, false, false);
         assert_eq!(graph.layer_graph.visible_channels.len(), 1);
         apply_layer_outliner_layer_click(&mut graph, hero_lid, chs);
         assert_eq!(graph.layer_graph.visible_channels.len(), 3);
@@ -3032,10 +3615,10 @@ mod tests {
         crate::panels::timeline_ui::focus_layer_graph(&mut app, &ctx, hero_lid, Some(AnimChannelId::FxWaveAmplitude));
         assert_eq!(app.ui.timeline.camera_graph.target_mode, GraphTargetMode::Layer);
         assert_eq!(app.ui.timeline.camera_graph.layer_graph.active_layer, Some(hero_lid));
-        assert_eq!(app.ui.timeline.camera_graph.layer_graph.active_channel, Some(AnimChannelId::FxWaveAmplitude));
+        assert_eq!(app.ui.timeline.camera_graph.layer_graph.active_channel, Some(m_w));
         assert_eq!(
             app.ui.timeline.camera_graph.layer_graph.visible_channels.iter().copied().collect::<Vec<_>>(),
-            vec![AnimChannelId::FxWaveAmplitude]
+            vec![m_w]
         );
     }
 
@@ -3058,7 +3641,7 @@ mod tests {
             json!({ "layer": hero_lid.0, "frame": 10, "channels": { "posX": 80.0, "fxWaveAmplitude": 18.0 } }),
         )
         .expect("key F10");
-        app.ui.timeline.camera_graph.layer_graph.selected_keys.insert((AnimChannelId::PosX, 0));
+        app.ui.timeline.camera_graph.layer_graph.selected_keys.insert((LayerGraphChannel::Motion(AnimChannelId::PosX), 0));
 
         let mut h = egui_kittest::Harness::builder()
             .with_size(vec2(1080.0, 420.0))
@@ -3113,9 +3696,9 @@ mod tests {
             .clone();
         h.state_mut().ui.timeline.camera_graph.layer_graph.key_drag = Some(LayerGraphKeyDrag {
             layer_id: hero_lid,
-            channel: AnimChannelId::PosX,
+            channel: LayerGraphChannel::Motion(AnimChannelId::PosX),
             grab_frame: 0,
-            items: vec![(AnimChannelId::PosX, 0)],
+            items: vec![(LayerGraphChannel::Motion(AnimChannelId::PosX), 0)],
             start_pos: pos2(200.0, 200.0),
             start_val: 0.0,
             locked_scale: (-10.0, 100.0),
@@ -3149,15 +3732,16 @@ mod tests {
     fn multi_key_drag_clamps_rigid_group_and_bezier_drag_emits_live_preview() {
         let lid = LayerId(7);
         let ch = AnimChannelId::PosX;
+        let gch = LayerGraphChannel::Motion(ch);
         let keys_0_10 = vec![
             ScalarKey { frame: 0, value: 10.0, interp: CameraInterp::Linear, breakdown: false },
             ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::Linear, breakdown: false },
         ];
         let drag_at_zero = LayerGraphKeyDrag {
             layer_id: lid,
-            channel: ch,
+            channel: gch,
             grab_frame: 10,
-            items: vec![(ch, 0), (ch, 10)],
+            items: vec![(gch, 0), (gch, 10)],
             start_pos: pos2(100.0, 100.0),
             start_val: 100.0,
             locked_scale: (0.0, 120.0),
@@ -3167,14 +3751,22 @@ mod tests {
             moved: true,
         };
         // Dragging [0, 10] left by -5 clamps rigidly to delta 0 -> spacing [0, 10] preserved and no key deleted.
-        let preview_0_10 = build_preview_scalar_keys(&keys_0_10, lid, ch, Some(&drag_at_zero), None, 24);
+        let preview_0_10 = build_preview_scalar_keys(&keys_0_10, lid, gch, Some(&drag_at_zero), None, 24);
         assert_eq!(preview_0_10.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![0, 10]);
 
         let mut motion_0_10 = LayerMotion::default();
         for &k in &keys_0_10 {
             motion_0_10.set_key(ch, k);
         }
-        let ctx_0_10 = ActiveLayerContext { doc_id: 1, layer_id: lid, locked: false, z_depth: 0.0, motion: &motion_0_10, channel: ch };
+        let ctx_0_10 = ActiveLayerContext {
+            doc_id: 1,
+            layer_id: lid,
+            locked: false,
+            z_depth: 0.0,
+            motion: Some(&motion_0_10),
+            puppet: None,
+            channel: gch,
+        };
         let mut lg_0_10 = LayerGraphState::default();
         let mut res_0_10 = CameraMenuResult::default();
         commit_layer_key_drag(drag_at_zero, &ctx_0_10, 24, &mut lg_0_10, &mut res_0_10);
@@ -3187,9 +3779,9 @@ mod tests {
         ];
         let drag_5_10 = LayerGraphKeyDrag {
             layer_id: lid,
-            channel: ch,
+            channel: gch,
             grab_frame: 10,
-            items: vec![(ch, 5), (ch, 10)],
+            items: vec![(gch, 5), (gch, 10)],
             start_pos: pos2(100.0, 100.0),
             start_val: 100.0,
             locked_scale: (0.0, 120.0),
@@ -3198,14 +3790,22 @@ mod tests {
             axis_lock: KeyDragAxisLock::Horizontal,
             moved: true,
         };
-        let preview_5_10 = build_preview_scalar_keys(&keys_5_10, lid, ch, Some(&drag_5_10), None, 24);
+        let preview_5_10 = build_preview_scalar_keys(&keys_5_10, lid, gch, Some(&drag_5_10), None, 24);
         assert_eq!(preview_5_10.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![0, 5]);
 
         let mut motion_5_10 = LayerMotion::default();
         for &k in &keys_5_10 {
             motion_5_10.set_key(ch, k);
         }
-        let ctx_5_10 = ActiveLayerContext { doc_id: 1, layer_id: lid, locked: false, z_depth: 0.0, motion: &motion_5_10, channel: ch };
+        let ctx_5_10 = ActiveLayerContext {
+            doc_id: 1,
+            layer_id: lid,
+            locked: false,
+            z_depth: 0.0,
+            motion: Some(&motion_5_10),
+            puppet: None,
+            channel: gch,
+        };
         let mut lg_5_10 = LayerGraphState::default();
         let mut res_5_10 = CameraMenuResult::default();
         commit_layer_key_drag(drag_5_10, &ctx_5_10, 24, &mut lg_5_10, &mut res_5_10);
@@ -3221,12 +3821,20 @@ mod tests {
         bez_motion.set_key(ch, ScalarKey { frame: 0, value: 0.0, interp: CameraInterp::EaseInOut, breakdown: false });
         bez_motion.set_key(ch, ScalarKey { frame: 10, value: 100.0, interp: CameraInterp::EaseInOut, breakdown: false });
         bez_motion.set_key(ch, ScalarKey { frame: 20, value: 0.0, interp: CameraInterp::Linear, breakdown: false });
-        let bez_ctx = ActiveLayerContext { doc_id: 9, layer_id: lid, locked: false, z_depth: 0.0, motion: &bez_motion, channel: ch };
+        let bez_ctx = ActiveLayerContext {
+            doc_id: 9,
+            layer_id: lid,
+            locked: false,
+            z_depth: 0.0,
+            motion: Some(&bez_motion),
+            puppet: None,
+            channel: gch,
+        };
         let mut graph = CameraGraphState { unified_tangents: true, ..Default::default() };
         graph.layer_graph.bezier_drag = Some(LayerBezierHandleDrag {
             layer_id: lid,
             key_frame: 10,
-            channel: ch,
+            channel: gch,
             handle_idx: 1,
             cp1: [0.33, 0.85],
             cp2: [0.67, 1.0],
@@ -3314,23 +3922,26 @@ mod tests {
         motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 0, value: -5.0, interp: CameraInterp::Linear, breakdown: false });
         motion.set_key(AnimChannelId::PosY, ScalarKey { frame: 10, value: 45.0, interp: CameraInterp::Linear, breakdown: false });
 
+        let mx = LayerGraphChannel::Motion(AnimChannelId::PosX);
+        let my = LayerGraphChannel::Motion(AnimChannelId::PosY);
         let ctx = ActiveLayerContext {
             doc_id: 1,
             layer_id: lid,
             locked: false,
             z_depth: 0.0,
-            motion: &motion,
-            channel: AnimChannelId::PosX,
+            motion: Some(&motion),
+            puppet: None,
+            channel: mx,
         };
         let mut lg = LayerGraphState::default();
-        lg.selected_keys.insert((AnimChannelId::PosX, 0));
-        lg.selected_keys.insert((AnimChannelId::PosY, 0));
+        lg.selected_keys.insert((mx, 0));
+        lg.selected_keys.insert((my, 0));
 
         let drag = LayerGraphKeyDrag {
             layer_id: lid,
-            channel: AnimChannelId::PosX,
+            channel: mx,
             grab_frame: 0,
-            items: vec![(AnimChannelId::PosX, 0), (AnimChannelId::PosY, 0)],
+            items: vec![(mx, 0), (my, 0)],
             start_pos: pos2(100.0, 100.0),
             start_val: 10.0,
             locked_scale: (0.0, 120.0),
@@ -3341,8 +3952,8 @@ mod tests {
         };
 
         // Preview shifts both PosX and PosY live before commit.
-        let px_prev = build_preview_scalar_keys(&motion.track(AnimChannelId::PosX).unwrap().keys, lid, AnimChannelId::PosX, Some(&drag), None, 24);
-        let py_prev = build_preview_scalar_keys(&motion.track(AnimChannelId::PosY).unwrap().keys, lid, AnimChannelId::PosY, Some(&drag), None, 24);
+        let px_prev = build_preview_scalar_keys(&motion.track(AnimChannelId::PosX).unwrap().keys, lid, mx, Some(&drag), None, 24);
+        let py_prev = build_preview_scalar_keys(&motion.track(AnimChannelId::PosY).unwrap().keys, lid, my, Some(&drag), None, 24);
         assert_eq!(px_prev.iter().map(|k| k.frame).collect::<Vec<_>>(), [4, 10]);
         assert_eq!(py_prev.iter().map(|k| k.frame).collect::<Vec<_>>(), [4, 10]);
 
@@ -3358,8 +3969,8 @@ mod tests {
             assert_eq!(it["edits"][0]["origFrame"], 0);
             assert_eq!(it["edits"][0]["newFrame"], 4);
         }
-        assert!(lg.selected_keys.contains(&(AnimChannelId::PosX, 4)));
-        assert!(lg.selected_keys.contains(&(AnimChannelId::PosY, 4)));
+        assert!(lg.selected_keys.contains(&(mx, 4)));
+        assert!(lg.selected_keys.contains(&(my, 4)));
 
         // Active RetimeBoxDrag shifts preview key frames live before release.
         let scale = ChannelScale {
@@ -3382,15 +3993,89 @@ mod tests {
             locked_scale: Some((0.0, 120.0)),
         };
         let rctx = RetimePreviewCtx { drag: &retime_drag, scale, content_x0, p, locked: false };
-        let sel: BTreeSet<(AnimChannelId, u32)> = [(AnimChannelId::PosX, 0), (AnimChannelId::PosX, 10)].into_iter().collect();
+        let sel: BTreeSet<(LayerGraphChannel, u32)> = [(mx, 0), (mx, 10)].into_iter().collect();
         let retimed = build_preview_scalar_keys(
             &motion.track(AnimChannelId::PosX).unwrap().keys,
             lid,
-            AnimChannelId::PosX,
+            mx,
             None,
             Some((&rctx, &sel)),
             24,
         );
         assert_eq!(retimed.iter().map(|k| k.frame).collect::<Vec<_>>(), [0, 20]);
+    }
+
+    #[test]
+    fn layer_graph_collects_and_edits_keyed_puppet_pin_channels() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).expect("new doc");
+        app.run("timeline.create", json!({ "duration": 24, "fps": 24.0 })).expect("timeline");
+        app.run("layer.new.layer", json!({ "name": "PuppetArm" })).expect("puppet layer");
+        let arm_lid = app.session.active().expect("doc").active_layer.expect("arm layer");
+        app.run("animation.puppet.addPin", json!({ "layer": arm_lid.0, "x": 20.0, "y": 20.0, "name": "Hand" })).expect("add pin");
+        app.run("animation.puppet.setKey", json!({ "layer": arm_lid.0, "pinId": 1, "frame": 0, "dx": 0.0, "dy": 0.0 })).expect("key F0");
+        app.run("animation.puppet.setKey", json!({ "layer": arm_lid.0, "pinId": 1, "frame": 10, "dx": 25.0, "dy": -10.0 })).expect("key F10");
+
+        let p_dx = LayerGraphChannel::Puppet { pin_id: PuppetPinId(1), ch: PuppetGraphPinCh::Dx };
+        let p_dy = LayerGraphChannel::Puppet { pin_id: PuppetPinId(1), ch: PuppetGraphPinCh::Dy };
+
+        let doc = &app.session.active().expect("doc").doc;
+        let summaries = collect_keyed_motion_layers(doc);
+        assert_eq!(summaries.len(), 1, "layer with only Puppet pin keys must appear in collect_keyed_motion_layers");
+        assert_eq!(summaries[0].id, arm_lid);
+        assert_eq!(summaries[0].channels, vec![p_dx, p_dy]);
+
+        let mut graph = CameraGraphState::default();
+        sanitize_layer_graph_state(Some(doc), false, &mut graph);
+        assert_eq!(graph.target_mode, GraphTargetMode::Layer);
+        assert_eq!(graph.layer_graph.active_layer, Some(arm_lid));
+        assert_eq!(graph.layer_graph.active_channel, Some(p_dx));
+
+        // Channel selection isolates Hand dY.
+        apply_layer_outliner_channel_click(&mut graph, arm_lid, &summaries[0].channels, p_dy, false, false);
+        assert_eq!(graph.layer_graph.active_channel, Some(p_dy));
+        assert_eq!(graph.layer_graph.visible_channels.iter().copied().collect::<Vec<_>>(), vec![p_dy]);
+
+        // Tangent preset on selected puppet key dispatches animation.puppet.setInterp.
+        graph.layer_graph.selected_keys.insert((p_dy, 0));
+        let ctx = active_layer_context(Some(doc), &graph).expect("active layer context for puppet-only layer");
+        let mut res_interp = CameraMenuResult::default();
+        apply_layer_tangent_preset(&ctx, 0, &graph, LayerTangentPreset::Flat, &mut res_interp);
+        assert_eq!(res_interp.actions.len(), 1);
+        assert_eq!(res_interp.actions[0].0, "animation.puppet.setInterp");
+        assert_eq!(res_interp.actions[0].1["pinId"], 1);
+        assert_eq!(res_interp.actions[0].1["channel"], "dy");
+
+        // Key drag commit dispatches animation.puppet.editKeys.
+        let drag = LayerGraphKeyDrag {
+            layer_id: arm_lid,
+            channel: p_dy,
+            grab_frame: 10,
+            items: vec![(p_dy, 10)],
+            start_pos: pos2(100.0, 100.0),
+            start_val: -10.0,
+            locked_scale: (-50.0, 50.0),
+            frame_delta: 2,
+            value_delta: 5.0,
+            axis_lock: KeyDragAxisLock::Free,
+            moved: true,
+        };
+        let mut res_edit = CameraMenuResult::default();
+        commit_layer_key_drag(drag, &ctx, 24, &mut graph.layer_graph, &mut res_edit);
+        assert_eq!(res_edit.actions.len(), 1);
+        assert_eq!(res_edit.actions[0].0, "animation.puppet.editKeys");
+        assert_eq!(res_edit.actions[0].1["edits"][0]["oldFrame"], 10);
+        assert_eq!(res_edit.actions[0].1["edits"][0]["newFrame"], 12);
+
+        // Delete selected key dispatches animation.puppet.deleteKey.
+        graph.layer_graph.selected_keys.clear();
+        graph.layer_graph.selected_keys.insert((p_dy, 10));
+        let mut res_del = CameraMenuResult::default();
+        emit_layer_batch_delete_from_doc(Some(doc), &mut graph, &mut res_del);
+        assert_eq!(res_del.actions.len(), 1);
+        assert_eq!(res_del.actions[0].0, "animation.puppet.deleteKey");
+        assert_eq!(res_del.actions[0].1["pinId"], 1);
+        assert_eq!(res_del.actions[0].1["channel"], "dy");
+        assert_eq!(res_del.actions[0].1["frames"], json!([10]));
     }
 }

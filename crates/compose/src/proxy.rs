@@ -236,6 +236,7 @@ pub fn scale_layer_puppet_for_proxy(p: &mut LayerPuppet, k: u32) {
     for pin in &mut p.pins {
         pin.src[0] *= inv;
         pin.src[1] *= inv;
+        pin.influence_radius *= inv;
         for key in &mut pin.dx.keys {
             key.value *= inv;
         }

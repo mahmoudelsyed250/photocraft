@@ -745,6 +745,37 @@ fn band_order(pos: &[[f64; 2]], tris: &[[usize; 3]]) -> Vec<usize> {
     order
 }
 
+/// Per-pin rig options controlling ARAP rotation/stiffness influence around a pin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PuppetPinRigOpt {
+    /// Influence radius in document pixels (`0.0` = automatic).
+    pub influence_radius: f64,
+    /// Falloff softness in `0.0..=1.0` (`0.0` = uniform, `1.0` = smoothstep).
+    pub joint_softness: f64,
+    /// When `true`, triangles around the pin resist warping and stretching.
+    pub stiff: bool,
+}
+
+impl Default for PuppetPinRigOpt {
+    fn default() -> Self {
+        Self { influence_radius: 0.0, joint_softness: 0.5, stiff: false }
+    }
+}
+
+/// Rig-level options for [`PuppetSolver::new_with_rig`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PuppetRigSolverOpts<'a> {
+    pub pin_opts: &'a [PuppetPinRigOpt],
+    pub rigid_bones: &'a [(usize, usize)],
+}
+
+struct RigidBoneStrip {
+    parent_idx: usize,
+    child_idx: usize,
+    rest_angle_rad: f64,
+    tris: Vec<(usize, f64)>,
+}
+
 /// A pin bound to the mesh: barycentric weights on a triangle's vertices.
 #[derive(Clone, Debug)]
 struct Bound {
@@ -758,8 +789,12 @@ pub struct PuppetSolver {
     /// Cotangent weight of each triangle's edges: `w[t][k]` for the edge opposite corner `k`.
     w: Vec<[f64; 3]>,
     bound: Vec<Bound>,
-    /// Triangles whose rotation a pin fixes: (pin index, triangles).
-    pin_tris: Vec<Vec<usize>>,
+    /// Weighted triangles influenced by each pin's fixed rotation or stiffness: `(tri_idx, weight)`.
+    pin_tris: Vec<Vec<(usize, f64)>>,
+    /// Per-pin stiffness flag.
+    pin_stiff: Vec<bool>,
+    /// Rigid bone corridors between parent-child pin pairs.
+    rigid_bones: Vec<RigidBoneStrip>,
     /// Vertices of components without pins (held at rest).
     anchored: Vec<bool>,
     matrix: Csr,
@@ -797,10 +832,129 @@ fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
 }
 
+fn build_pin_tris(
+    mesh: &PuppetMesh,
+    tri_centroids: &[[f64; 2]],
+    bound: &[Bound],
+    pin_src: &[[f64; 2]],
+    fixed_rotation: &[bool],
+    pin_opts: &[PuppetPinRigOpt],
+) -> (Vec<Vec<(usize, f64)>>, Vec<bool>) {
+    let spacing = mesh.spacing.max(1.0);
+    let mut pin_stiff = Vec::with_capacity(bound.len());
+    let pin_tris = bound
+        .iter()
+        .zip(pin_src)
+        .enumerate()
+        .map(|(k, (b, p))| {
+            let opt = pin_opts.get(k).copied().unwrap_or_default();
+            let is_fixed = fixed_rotation.get(k).copied().unwrap_or(false);
+            pin_stiff.push(opt.stiff);
+            if !is_fixed && !opt.stiff {
+                return Vec::new();
+            }
+            let radius = if opt.influence_radius.is_finite() && opt.influence_radius > 0.0 {
+                opt.influence_radius
+            } else if opt.stiff {
+                2.5 * spacing
+            } else {
+                0.0
+            };
+            if radius > 0.0 {
+                let soft = if opt.joint_softness.is_finite() { opt.joint_softness.clamp(0.0, 1.0) } else { 0.5 };
+                let mut list = Vec::new();
+                for (ti, &c) in tri_centroids.iter().enumerate() {
+                    let dist = (c[0] - p[0]).hypot(c[1] - p[1]);
+                    if dist <= radius {
+                        let t = (dist / radius).clamp(0.0, 1.0);
+                        let smooth = 1.0 - (3.0 * t * t - 2.0 * t * t * t);
+                        let wt = (1.0 - soft) + soft * smooth;
+                        if wt > 1e-4 {
+                            list.push((ti, wt));
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+            let v = *b.verts.iter().min_by(|&&a, &&c| dist2(mesh.verts[a], *p).total_cmp(&dist2(mesh.verts[c], *p))).unwrap_or(&0);
+            mesh.tris.iter().enumerate().filter(|(_, t)| t.contains(&v)).map(|(i, _)| (i, 1.0)).collect()
+        })
+        .collect();
+    (pin_tris, pin_stiff)
+}
+
+fn build_rigid_bones(
+    mesh: &PuppetMesh,
+    tri_centroids: &[[f64; 2]],
+    pin_src: &[[f64; 2]],
+    opts: &PuppetRigSolverOpts<'_>,
+) -> Vec<RigidBoneStrip> {
+    let spacing = mesh.spacing.max(1.0);
+    let mut rigid_bones = Vec::new();
+    for &(pi, ci) in opts.rigid_bones {
+        let (Some(&pa), Some(&pb)) = (pin_src.get(pi), pin_src.get(ci)) else {
+            continue;
+        };
+        if pi == ci {
+            continue;
+        }
+        let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+        let bone_len = dx.hypot(dy);
+        if !bone_len.is_finite() || bone_len < 1e-3 {
+            continue;
+        }
+        let rest_angle_rad = dy.atan2(dx);
+        let soft_of = |idx: usize| {
+            opts.pin_opts
+                .get(idx)
+                .map_or(0.5, |o| if o.joint_softness.is_finite() { o.joint_softness.clamp(0.0, 1.0) } else { 0.5 })
+        };
+        let avg_softness = 0.5 * (soft_of(pi) + soft_of(ci));
+        let margin = 0.08 + 0.14 * avg_softness;
+        let corridor_r = (0.35 * bone_len).clamp(1.2 * spacing, 3.0 * spacing);
+        let (ux, uy) = (dx / bone_len, dy / bone_len);
+        let mut tris = Vec::new();
+        for (ti, &c) in tri_centroids.iter().enumerate() {
+            let (rx, ry) = (c[0] - pa[0], c[1] - pa[1]);
+            let s = (rx * ux + ry * uy) / bone_len;
+            if s < margin || s > 1.0 - margin {
+                continue;
+            }
+            let perp = (rx * (-uy) + ry * ux).abs();
+            if perp > corridor_r {
+                continue;
+            }
+            let pt = (perp / corridor_r).clamp(0.0, 1.0);
+            let falloff = 1.0 - (3.0 * pt * pt - 2.0 * pt * pt * pt);
+            let wt = 0.92 * falloff;
+            if wt > 1e-4 {
+                tris.push((ti, wt));
+            }
+        }
+        if !tris.is_empty() {
+            rigid_bones.push(RigidBoneStrip { parent_idx: pi, child_idx: ci, rest_angle_rad, tris });
+        }
+    }
+    rigid_bones
+}
+
 impl PuppetSolver {
     /// Prepares the solver for pins placed at `pin_src` (rotation-fixed pins listed in
     /// `fixed_rotation`).
     pub fn new(mesh: PuppetMesh, pin_src: &[[f64; 2]], fixed_rotation: &[bool]) -> Self {
+        Self::new_with_rig(mesh, pin_src, fixed_rotation, &PuppetRigSolverOpts::default())
+    }
+
+    /// Prepares the solver with per-pin rig options (influence radius, joint softness, stiff pin)
+    /// and rigid bone corridors between `(parent_idx, child_idx)` pin pairs.
+    pub fn new_with_rig(
+        mesh: PuppetMesh,
+        pin_src: &[[f64; 2]],
+        fixed_rotation: &[bool],
+        opts: &PuppetRigSolverOpts<'_>,
+    ) -> Self {
         let nv = mesh.verts.len();
         let w: Vec<[f64; 3]> = mesh
             .tris
@@ -838,19 +992,17 @@ impl PuppetSolver {
             }
         }
         let anchored: Vec<bool> = (0..nv).map(|v| !pinned_root[find(&mut parent, v)]).collect();
-        // Rotation-fixed pins: the triangles around the pin's nearest vertex.
-        let pin_tris: Vec<Vec<usize>> = bound
+        let tri_centroids: Vec<[f64; 2]> = mesh
+            .tris
             .iter()
-            .zip(pin_src)
-            .enumerate()
-            .map(|(k, (b, p))| {
-                if !fixed_rotation.get(k).copied().unwrap_or(false) {
-                    return Vec::new();
-                }
-                let v = *b.verts.iter().min_by(|&&a, &&c| dist2(mesh.verts[a], *p).total_cmp(&dist2(mesh.verts[c], *p))).unwrap_or(&0);
-                mesh.tris.iter().enumerate().filter(|(_, t)| t.contains(&v)).map(|(i, _)| i).collect()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.verts[i]);
+                [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0]
             })
             .collect();
+        let (pin_tris, pin_stiff) = build_pin_tris(&mesh, &tri_centroids, &bound, pin_src, fixed_rotation, opts.pin_opts);
+        let rigid_bones = build_rigid_bones(&mesh, &tri_centroids, pin_src, opts);
+
         let mut trip: Vec<(usize, usize, f64)> = Vec::with_capacity(mesh.tris.len() * 12 + nv);
         let mut diag_sum = 0.0;
         for (t, wt) in mesh.tris.iter().zip(&w) {
@@ -879,7 +1031,7 @@ impl PuppetSolver {
         }
         let matrix = Csr::from_triplets(nv, trip);
         let chol = BandChol::new(&matrix);
-        PuppetSolver { mesh, w, bound, pin_tris, anchored, matrix, chol, pin_weight }
+        PuppetSolver { mesh, w, bound, pin_tris, pin_stiff, rigid_bones, anchored, matrix, chol, pin_weight }
     }
 
     /// The ARAP energy of `v` for the given per-triangle linear maps (plus the pin terms).
@@ -902,7 +1054,7 @@ impl PuppetSolver {
         e
     }
 
-    fn local(&self, v: &[[f64; 2]], mode: PuppetMode, fixed: &[Option<f64>]) -> Vec<[f64; 4]> {
+    fn local(&self, v: &[[f64; 2]], mode: PuppetMode, fixed: &[Option<f64>], pin_dst: &[[f64; 2]]) -> Vec<[f64; 4]> {
         let x = &self.mesh.verts;
         let mut rots: Vec<[f64; 4]> = self
             .mesh
@@ -934,11 +1086,42 @@ impl PuppetSolver {
                 [scale * cth, -scale * sth, scale * sth, scale * cth]
             })
             .collect();
+        let blend_mat = |cur: &mut [f64; 4], target: [f64; 4], w: f64| {
+            let omw = 1.0 - w;
+            for j in 0..4 {
+                cur[j] = cur[j] * omw + target[j] * w;
+            }
+        };
+        for strip in &self.rigid_bones {
+            if let (Some(&pa), Some(&pb)) = (pin_dst.get(strip.parent_idx), pin_dst.get(strip.child_idx)) {
+                let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+                if dx.hypot(dy) > 1e-6 {
+                    let delta = dy.atan2(dx) - strip.rest_angle_rad;
+                    let (s, c) = delta.sin_cos();
+                    let target = [c, -s, s, c];
+                    for &(t, w) in &strip.tris {
+                        if let Some(cur) = rots.get_mut(t) {
+                            blend_mat(cur, target, w);
+                        }
+                    }
+                }
+            }
+        }
         for (k, tris) in self.pin_tris.iter().enumerate() {
             if let Some(Some(deg)) = fixed.get(k) {
                 let (s, c) = deg.to_radians().sin_cos();
-                for &t in tris {
-                    rots[t] = [c, -s, s, c];
+                let target = [c, -s, s, c];
+                for &(t, w) in tris {
+                    if let Some(cur) = rots.get_mut(t) {
+                        blend_mat(cur, target, w);
+                    }
+                }
+            } else if self.pin_stiff.get(k).copied().unwrap_or(false) {
+                let target = [1.0, 0.0, 0.0, 1.0];
+                for &(t, w) in tris {
+                    if let Some(cur) = rots.get_mut(t) {
+                        blend_mat(cur, target, w);
+                    }
                 }
             }
         }
@@ -1050,9 +1233,9 @@ impl PuppetSolver {
         }
         let mut energies = Vec::with_capacity(iterations);
         for _ in 0..iterations {
-            let rots = self.local(&v, mode, rotations);
+            let rots = self.local(&v, mode, rotations, pin_dst);
             self.global(&rots, pin_dst, &mut v);
-            let rigid = self.local(&v, PuppetMode::Rigid, rotations);
+            let rigid = self.local(&v, PuppetMode::Rigid, rotations, pin_dst);
             energies.push(self.energy_with(&v, &rigid, pin_dst));
         }
         (v, energies)
@@ -1060,7 +1243,7 @@ impl PuppetSolver {
 
     /// Energy of the current state with the rigid best fit (for monitoring).
     pub fn energy(&self, v: &[[f64; 2]], pin_dst: &[[f64; 2]], rotations: &[Option<f64>]) -> f64 {
-        let rots = self.local(v, PuppetMode::Rigid, rotations);
+        let rots = self.local(v, PuppetMode::Rigid, rotations, pin_dst);
         self.energy_with(v, &rots, pin_dst)
     }
 
@@ -1511,5 +1694,72 @@ mod tests {
         // Triangles nearest the raised pin come last, all others first.
         let k = order.iter().position(|&t| near0(t)).unwrap();
         assert!(order[..k].iter().all(|&t| !near0(t)) && order[k..].iter().all(|&t| near0(t)));
+    }
+
+    #[test]
+    fn puppet_solver_rigid_bone_and_stiff_pin_preserve_limb_rigidity() {
+        // Horizontal bar (x=10..130, y=40..64) with 3 pins: Shoulder (20,52), Elbow (70,52), Hand (120,52).
+        let mut s = Surface::new(PixelFormat::new(ColorMode::Rgb, SampleType::U8, true));
+        s.fill_rect(Rect::new(10, 40, 130, 64), &[0.8, 0.4, 0.2, 1.0]);
+        let b = s.content_bounds();
+        let mesh = build_mesh(&s, b, PuppetDensity::Normal, 2.0);
+        let pin_src = [[20.0, 52.0], [70.0, 52.0], [120.0, 52.0]];
+        // Bend forearm upward while keeping upper arm anchored; also pull distal hand slightly.
+        let pin_dst = [[20.0, 52.0], [70.0, 52.0], [105.0, 17.0]];
+        let rot = [None; 3];
+
+        // Baseline Distort mode without rigid bones or stiffness.
+        let plain = PuppetSolver::new(mesh.clone(), &pin_src, &[false; 3]);
+        let (v_plain, _) = plain.solve(&pin_dst, &rot, PuppetMode::Distort, 30, None);
+
+        // Rig solver with rigid bone on (1 -> 2) and stiff shoulder pin (0) with custom radius & softness.
+        let pin_opts = [
+            PuppetPinRigOpt { influence_radius: 26.0, joint_softness: 0.25, stiff: true },
+            PuppetPinRigOpt { influence_radius: 0.0, joint_softness: 0.5, stiff: false },
+            PuppetPinRigOpt { influence_radius: 0.0, joint_softness: 0.5, stiff: false },
+        ];
+        let rigid_bones = [(0, 1), (1, 2)];
+        let rig = PuppetSolver::new_with_rig(mesh.clone(), &pin_src, &[false; 3], &PuppetRigSolverOpts { pin_opts: &pin_opts, rigid_bones: &rigid_bones });
+        assert!(!rig.rigid_bones.is_empty(), "rigid bone strips must capture corridor triangles");
+        assert!(!rig.pin_tris[0].is_empty(), "stiff pin must collect triangles inside custom influence_radius");
+        let (v_rig, _) = rig.solve(&pin_dst, &rot, PuppetMode::Distort, 30, None);
+
+        // Measure max displacement around stiff shoulder pin (radius <= 20 px from pin 0).
+        let avg_disp = |verts: &[[f64; 2]]| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for (rest, def) in mesh.verts.iter().zip(verts) {
+                if (rest[0] - pin_src[0][0]).hypot(rest[1] - pin_src[0][1]) <= 20.0 {
+                    sum += (def[0] - rest[0]).hypot(def[1] - rest[1]);
+                    cnt += 1;
+                }
+            }
+            sum / cnt.max(1) as f64
+        };
+        let disp_plain = avg_disp(&v_plain);
+        let disp_rig = avg_disp(&v_rig);
+        assert!(disp_rig < disp_plain, "stiff pin + rigid bone must reduce distortion near shoulder: rig={disp_rig}, plain={disp_plain}");
+
+        // Verify forearm corridor edge lengths stay closer to rest length under rigid_bone.
+        let corridor_edge_err = |verts: &[[f64; 2]]| -> f64 {
+            let mut err = 0.0;
+            let mut cnt = 0usize;
+            for &(ti, _) in &rig.rigid_bones.last().expect("forearm strip").tris {
+                let t = mesh.tris[ti];
+                for k in 0..3 {
+                    let (i, j) = (t[k], t[(k + 1) % 3]);
+                    let l0 = dist2(mesh.verts[i], mesh.verts[j]).sqrt();
+                    let l1 = dist2(verts[i], verts[j]).sqrt();
+                    if l0 > 1e-6 {
+                        err += ((l1 - l0) / l0).abs();
+                        cnt += 1;
+                    }
+                }
+            }
+            err / cnt.max(1) as f64
+        };
+        let err_plain = corridor_edge_err(&v_plain);
+        let err_rig = corridor_edge_err(&v_rig);
+        assert!(err_rig < err_plain, "rigid bone corridor must preserve limb edge lengths better than plain Distort: rig={err_rig}, plain={err_plain}");
     }
 }

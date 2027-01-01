@@ -12,7 +12,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_doc::{
     AudioAsset, AudioClip, AudioClipId, AudioMarker, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId,
-    FadeCurve, Timeline,
+    FadeCurve, Timeline, VolumePoint,
 };
 use serde_json::{Value, json};
 
@@ -50,7 +50,9 @@ const CORNER_HIT_W: f32 = 8.0;
 const CORNER_HIT_H: f32 = 8.0;
 const PLAYHEAD_HIT_PX: f32 = 4.0;
 const GAIN_LINE_MIN_TRACK_H: f32 = 36.0;
-const GAIN_LINE_HIT_PX: f32 = 3.5;
+const GAIN_LINE_HIT_PX: f32 = 4.5;
+const VOL_POINT_HIT_PX: f32 = 6.5;
+const VOL_SEG_HIT_PX: f32 = 4.5;
 const GAIN_ZERO_Y_FRAC: f32 = 0.35;
 const GAIN_ZERO_SNAP_DB: f32 = 0.4;
 
@@ -116,6 +118,36 @@ fn apply_headroom_limiter(sample: f32) -> f32 {
     }
 }
 
+fn eval_volume_points_gain(pts: &[VolumePoint], fallback_gain: f32, local_sec: f64) -> f32 {
+    let Some(first) = pts.first() else {
+        return if fallback_gain.is_finite() { fallback_gain.clamp(0.0, 2.0) } else { 1.0 };
+    };
+    if !local_sec.is_finite() || local_sec <= first.time_sec {
+        return if first.gain.is_finite() { first.gain.clamp(0.0, 2.0) } else { 1.0 };
+    }
+    let Some(last) = pts.last() else {
+        return if fallback_gain.is_finite() { fallback_gain.clamp(0.0, 2.0) } else { 1.0 };
+    };
+    if local_sec >= last.time_sec {
+        return if last.gain.is_finite() { last.gain.clamp(0.0, 2.0) } else { 1.0 };
+    }
+    let idx = pts.partition_point(|pt| pt.time_sec <= local_sec);
+    let Some(a) = idx.checked_sub(1).and_then(|i| pts.get(i)) else {
+        return if first.gain.is_finite() { first.gain.clamp(0.0, 2.0) } else { 1.0 };
+    };
+    let Some(b) = pts.get(idx) else {
+        return if last.gain.is_finite() { last.gain.clamp(0.0, 2.0) } else { 1.0 };
+    };
+    let ga = if a.gain.is_finite() { a.gain.clamp(0.0, 2.0) } else { 1.0 };
+    let gb = if b.gain.is_finite() { b.gain.clamp(0.0, 2.0) } else { 1.0 };
+    let span = b.time_sec - a.time_sec;
+    if !span.is_finite() || span <= 1e-9 {
+        return gb;
+    }
+    let t = ((local_sec - a.time_sec) / span).clamp(0.0, 1.0) as f32;
+    (ga + (gb - ga) * t).clamp(0.0, 2.0)
+}
+
 #[derive(Clone, Debug)]
 struct PreparedClip {
     timeline_start_sec: f64,
@@ -123,6 +155,7 @@ struct PreparedClip {
     source_offset_sec: f64,
     playback_rate: f64,
     gain: f32,
+    volume_points: Vec<VolumePoint>,
     fade_in_sec: f64,
     fade_out_sec: f64,
     fade_curve: FadeCurve,
@@ -135,6 +168,10 @@ struct PreparedClip {
 }
 
 impl PreparedClip {
+    fn eval_gain_at(&self, local_sec: f64) -> f32 {
+        eval_volume_points_gain(&self.volume_points, self.gain, local_sec)
+    }
+
     fn fade_envelope(&self, local_sec: f64) -> f32 {
         let dur = self.duration_sec.max(1e-6);
         let mut env = 1.0_f64;
@@ -174,6 +211,7 @@ impl PreparedAudioMix {
                     source_offset_sec: clip.source_offset_sec.clamp(0.0, asset_dur),
                     playback_rate: f64::from(clip.playback_rate.clamp(0.25, 4.0)),
                     gain: clip.gain.clamp(0.0, 2.0),
+                    volume_points: clip.volume_points.clone(),
                     fade_in_sec: clip.fade_in_sec,
                     fade_out_sec: clip.fade_out_sec,
                     fade_curve: clip.fade_curve,
@@ -202,7 +240,7 @@ impl PreparedAudioMix {
             }
             let src_sec = (clip.source_offset_sec + local_sec * clip.playback_rate).clamp(0.0, clip.asset_dur);
             let (sl, sr) = sample_cubic_stereo(&clip.asset, src_sec * clip.asset_sr);
-            let g = clip.gain * clip.track_vol * clip.fade_envelope(local_sec);
+            let g = clip.eval_gain_at(local_sec) * clip.track_vol * clip.fade_envelope(local_sec);
             sum_l += sl * g * clip.pan_l;
             sum_r += sr * g * clip.pan_r;
         }
@@ -873,6 +911,30 @@ pub enum AudioClipDrag {
         orig_gain: f32,
         new_gain: f32,
     },
+    VolumePoint {
+        source: AudioPanelSource,
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        point_idx: usize,
+        clip_x0: f32,
+        clip_dur: f64,
+        wave_top: f32,
+        wave_bot: f32,
+        orig_points: Vec<VolumePoint>,
+        points: Vec<VolumePoint>,
+        snap_x: Option<f32>,
+    },
+    VolumeSegment {
+        source: AudioPanelSource,
+        track_id: AudioTrackId,
+        clip_id: AudioClipId,
+        seg_idx: usize,
+        start_y: f32,
+        wave_top: f32,
+        wave_bot: f32,
+        orig_points: Vec<VolumePoint>,
+        points: Vec<VolumePoint>,
+    },
     ScrubPlayhead {
         source: AudioPanelSource,
     },
@@ -888,6 +950,8 @@ impl AudioClipDrag {
             | Self::FadeOut { source, .. }
             | Self::Slip { source, .. }
             | Self::Gain { source, .. }
+            | Self::VolumePoint { source, .. }
+            | Self::VolumeSegment { source, .. }
             | Self::ScrubPlayhead { source } => source,
         }
     }
@@ -897,6 +961,7 @@ impl AudioClipDrag {
 pub(crate) struct AudioUiState<'a> {
     pub source: AudioPanelSource,
     pub clip_drag: &'a mut Option<AudioClipDrag>,
+    pub selected_vol_point: &'a mut Option<(AudioTrackId, AudioClipId, usize)>,
     pub rename: &'a mut Option<(AudioTrackId, String, AudioPanelSource)>,
     pub waveform_gain: &'a mut f32,
     pub track_rects: &'a mut Vec<(AudioTrackId, Rect)>,
@@ -1696,6 +1761,7 @@ struct ClipPreview {
     fade_in_sec: f64,
     fade_out_sec: f64,
     gain: f32,
+    volume_points: Vec<VolumePoint>,
 }
 
 fn preview_for_clip(clip: &AudioClip, drag: Option<&AudioClipDrag>) -> ClipPreview {
@@ -1706,6 +1772,7 @@ fn preview_for_clip(clip: &AudioClip, drag: Option<&AudioClipDrag>) -> ClipPrevi
         fade_in_sec: clip.fade_in_sec,
         fade_out_sec: clip.fade_out_sec,
         gain: clip.gain,
+        volume_points: clip.volume_points.clone(),
     };
     match drag {
         Some(AudioClipDrag::TrimLeft { clip_id, new_start, new_offset, new_dur, .. }) if *clip_id == clip.id => {
@@ -1714,6 +1781,16 @@ fn preview_for_clip(clip: &AudioClip, drag: Option<&AudioClipDrag>) -> ClipPrevi
             pv.duration_sec = *new_dur;
             pv.fade_in_sec = pv.fade_in_sec.min(pv.duration_sec);
             pv.fade_out_sec = pv.fade_out_sec.min((pv.duration_sec - pv.fade_in_sec).max(0.0));
+            if !pv.volume_points.is_empty() {
+                let mut tmp = AudioClip {
+                    duration_sec: pv.duration_sec,
+                    gain: pv.gain,
+                    volume_points: std::mem::take(&mut pv.volume_points),
+                    ..AudioClip::default()
+                };
+                tmp.shift_volume_points(clip.timeline_start_sec - *new_start);
+                pv.volume_points = tmp.volume_points;
+            }
         }
         Some(AudioClipDrag::TrimRight { clip_id, new_dur, .. }) if *clip_id == clip.id => {
             pv.duration_sec = *new_dur;
@@ -1732,6 +1809,11 @@ fn preview_for_clip(clip: &AudioClip, drag: Option<&AudioClipDrag>) -> ClipPrevi
         Some(AudioClipDrag::Gain { clip_id, new_gain, .. }) if *clip_id == clip.id => {
             pv.gain = *new_gain;
         }
+        Some(AudioClipDrag::VolumePoint { clip_id, points, .. } | AudioClipDrag::VolumeSegment { clip_id, points, .. })
+            if *clip_id == clip.id =>
+        {
+            pv.volume_points = points.clone();
+        }
         _ => {}
     }
     pv
@@ -1743,8 +1825,64 @@ enum ClipZone {
     FadeOut,
     TrimLeft,
     TrimRight,
+    VolumePoint(usize),
+    VolumeSegment(usize),
     GainLine,
     Body,
+}
+
+fn dist_to_segment(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if !len_sq.is_finite() || len_sq <= 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn hit_test_envelope_zone(clip_rect: Rect, pv: &ClipPreview, px_per_sec: f64, pos: egui::Pos2) -> ClipZone {
+    let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
+    let x0 = clip_rect.left();
+    if !pv.volume_points.is_empty() {
+        let mut best_pt: Option<(usize, f32)> = None;
+        for (idx, pt) in pv.volume_points.iter().enumerate() {
+            let p = pos2(x0 + (pt.time_sec * px_per_sec) as f32, gain_to_wave_y(pt.gain, wave_top, wave_bot));
+            let d = pos.distance(p);
+            if d <= VOL_POINT_HIT_PX && best_pt.is_none_or(|(_, bd)| d < bd) {
+                best_pt = Some((idx, d));
+            }
+        }
+        if let Some((idx, _)) = best_pt {
+            return ClipZone::VolumePoint(idx);
+        }
+        let mut best_seg: Option<(usize, f32)> = None;
+        for (idx, pair) in pv.volume_points.windows(2).enumerate() {
+            let a = pos2(x0 + (pair[0].time_sec * px_per_sec) as f32, gain_to_wave_y(pair[0].gain, wave_top, wave_bot));
+            let b = pos2(x0 + (pair[1].time_sec * px_per_sec) as f32, gain_to_wave_y(pair[1].gain, wave_top, wave_bot));
+            if pos.x >= a.x - 1.0 && pos.x <= b.x + 1.0 {
+                let d = dist_to_segment(pos, a, b);
+                if d <= VOL_SEG_HIT_PX && best_seg.is_none_or(|(_, bd)| d < bd) {
+                    best_seg = Some((idx, d));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_seg {
+            return ClipZone::VolumeSegment(idx);
+        }
+        let local_sec = (f64::from(pos.x - x0) / px_per_sec.max(1e-6)).clamp(0.0, pv.duration_sec.max(0.0));
+        let gy = gain_to_wave_y(eval_volume_points_gain(&pv.volume_points, pv.gain, local_sec), wave_top, wave_bot);
+        if (pos.y - gy).abs() <= GAIN_LINE_HIT_PX {
+            return ClipZone::GainLine;
+        }
+        return ClipZone::Body;
+    }
+    let gy = gain_to_wave_y(pv.gain, wave_top, wave_bot);
+    if (pos.y - gy).abs() <= GAIN_LINE_HIT_PX {
+        ClipZone::GainLine
+    } else {
+        ClipZone::Body
+    }
 }
 
 fn hit_test_clip_zone(track_rect: Rect, clip_rect: Rect, pv: &ClipPreview, px_per_sec: f64, pos: egui::Pos2) -> ClipZone {
@@ -1770,11 +1908,7 @@ fn hit_test_clip_zone(track_rect: Rect, clip_rect: Rect, pv: &ClipPreview, px_pe
         && clip_rect.width() >= EDGE_HIT_PX * 2.2 + 4.0
         && pos.y >= clip_rect.top() + 13.0
     {
-        let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
-        let gy = gain_to_wave_y(pv.gain, wave_top, wave_bot);
-        if (pos.y - gy).abs() <= GAIN_LINE_HIT_PX {
-            return ClipZone::GainLine;
-        }
+        return hit_test_envelope_zone(clip_rect, pv, px_per_sec, pos);
     }
     ClipZone::Body
 }
@@ -1813,6 +1947,20 @@ fn collect_snap_candidates(
         }
     }
     xs
+}
+
+fn collect_point_snap_candidates(audio: &AudioTimeline, content_x0: f32, cur: usize, p: f32) -> Vec<f32> {
+    let mut xs = Vec::with_capacity(audio.markers.len() + 2);
+    xs.push(content_x0 + cur as f32 * p);
+    xs.push(content_x0 + (cur as f32 + 0.5) * p);
+    for m in &audio.markers {
+        xs.push(content_x0 + m.frame as f32 * p);
+    }
+    xs
+}
+
+fn volume_points_to_json(pts: &[VolumePoint]) -> Value {
+    Value::Array(pts.iter().map(|pt| json!({ "timeSec": pt.time_sec, "gain": pt.gain })).collect())
 }
 
 fn snap_edge(raw_x: f32, candidates: &[f32]) -> Option<(f32, f32)> {
@@ -1922,7 +2070,23 @@ pub(crate) fn paint_audio_track_row(
             clipped.line_segment([pos2(clip_rect.left() + 2.0, cy), pos2(clip_rect.right() - 2.0, cy)], Stroke::new(1.0, wave_col.gamma_multiply(0.45)));
         }
         paint_clip_fades(&clipped, clip_rect, x0, x1, px_per_sec, &pv, t, wave_col, selected);
-        paint_clip_gain_line(&clipped, t, track_rect, clip_rect, &pv, clip.id, px_per_sec, track.locked, near_ph_hover, hover_pos, own_drag);
+        let full_rect = Rect::from_min_max(pos2(x0, track_rect.top() + 2.0), pos2(x1.max(x0 + 3.0), track_rect.bottom() - 2.0));
+        paint_clip_gain_line(
+            &clipped,
+            t,
+            track_rect,
+            clip_rect,
+            full_rect,
+            &pv,
+            track.id,
+            clip.id,
+            px_per_sec,
+            track.locked,
+            near_ph_hover,
+            hover_pos,
+            own_drag,
+            *audio_ui.selected_vol_point,
+        );
 
         let left_clipped = x0 < track_rect.left() - 0.5;
         let right_clipped = x1 > track_rect.right() + 0.5;
@@ -1968,7 +2132,131 @@ pub(crate) fn paint_audio_track_row(
     }
 
     let scene_len = tl.duration.max(1);
-    handle_audio_track_interaction(ui, t, &resp, track, track_rect, audio, content_x0, p, len, scene_len, cur, px_per_sec, audio_ui, selection, out);
+    handle_audio_track_interaction(
+        ui,
+        t,
+        &resp,
+        tl,
+        track,
+        track_rect,
+        audio,
+        content_x0,
+        p,
+        len,
+        scene_len,
+        cur,
+        px_per_sec,
+        id_salt,
+        audio_ui,
+        selection,
+        out,
+    );
+}
+
+fn paint_gain_readout_pill(
+    clipped: &egui::Painter,
+    t: &Tokens,
+    track_rect: Rect,
+    anchor_x: f32,
+    anchor_y: f32,
+    gain: f32,
+) {
+    let label = format_db(gain);
+    let w = (label.len() as f32 * 5.8 + 8.0).max(28.0);
+    let bx = anchor_x.clamp(track_rect.left() + 4.0, (track_rect.right() - w - 4.0).max(track_rect.left() + 4.0));
+    let by = (anchor_y - 16.0).clamp(track_rect.top() + 2.0, (track_rect.bottom() - 16.0).max(track_rect.top() + 2.0));
+    let pill = Rect::from_min_size(pos2(bx, by), vec2(w, 14.0));
+    clipped.rect_filled(pill, egui::CornerRadius::from(2.0), t.card);
+    clipped.rect_stroke(pill, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.accent_border), StrokeKind::Inside);
+    clipped.text(pill.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(9.0), t.accent_text);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_clip_volume_envelope(
+    clipped: &egui::Painter,
+    t: &Tokens,
+    track_rect: Rect,
+    clip_rect: Rect,
+    full_rect: Rect,
+    pv: &ClipPreview,
+    track_id: AudioTrackId,
+    clip_id: AudioClipId,
+    px_per_sec: f64,
+    hovered_zone: Option<ClipZone>,
+    hover_pos: Option<egui::Pos2>,
+    own_drag: Option<&AudioClipDrag>,
+    selected_vol_point: Option<(AudioTrackId, AudioClipId, usize)>,
+) {
+    let (wave_top, wave_bot) = clip_wave_bounds(full_rect);
+    let full_x0 = full_rect.left();
+    let full_x1 = full_rect.right();
+    let screen_pts: Vec<egui::Pos2> = pv
+        .volume_points
+        .iter()
+        .map(|pt| pos2(full_x0 + (pt.time_sec * px_per_sec) as f32, gain_to_wave_y(pt.gain, wave_top, wave_bot)))
+        .collect();
+    let (Some(&first_p), Some(&last_p)) = (screen_pts.first(), screen_pts.last()) else {
+        return;
+    };
+    let dragged_pt = match own_drag {
+        Some(AudioClipDrag::VolumePoint { clip_id: cid, point_idx, .. }) if *cid == clip_id => Some(*point_idx),
+        _ => None,
+    };
+    let dragged_seg = match own_drag {
+        Some(AudioClipDrag::VolumeSegment { clip_id: cid, seg_idx, .. }) if *cid == clip_id => Some(*seg_idx),
+        _ => None,
+    };
+    let selected_pt = selected_vol_point.and_then(|(tid, cid, idx)| (tid == track_id && cid == clip_id).then_some(idx));
+
+    let flat_stroke = if hovered_zone == Some(ClipZone::GainLine) {
+        Stroke::new(2.4, t.accent_text)
+    } else {
+        Stroke::new(1.6, t.accent_text.gamma_multiply(0.85))
+    };
+    if first_p.x > full_x0 + 0.5 {
+        clipped.line_segment([pos2(full_x0, first_p.y), first_p], flat_stroke);
+    }
+    for (idx, pair) in screen_pts.windows(2).enumerate() {
+        let is_drag = dragged_seg == Some(idx);
+        let is_hov = hovered_zone == Some(ClipZone::VolumeSegment(idx));
+        let stroke = if is_drag {
+            Stroke::new(2.4, t.warning)
+        } else if is_hov {
+            Stroke::new(2.4, t.accent_text)
+        } else {
+            Stroke::new(1.6, t.accent_text.gamma_multiply(0.9))
+        };
+        clipped.line_segment([pair[0], pair[1]], stroke);
+    }
+    if last_p.x < full_x1 - 0.5 {
+        clipped.line_segment([last_p, pos2(full_x1, last_p.y)], flat_stroke);
+    }
+
+    for (idx, &p) in screen_pts.iter().enumerate() {
+        if p.x < clip_rect.left() - 6.0 || p.x > clip_rect.right() + 6.0 {
+            continue;
+        }
+        let is_drag = dragged_pt == Some(idx);
+        let is_sel = selected_pt == Some(idx);
+        let is_hov = hovered_zone == Some(ClipZone::VolumePoint(idx));
+        let radius = if is_drag || is_sel || is_hov { 4.8 } else { 3.8 };
+        let col = if is_drag || is_sel { t.warning } else { t.accent_text };
+        clipped.circle_filled(p, radius, t.card);
+        clipped.circle_stroke(p, radius, Stroke::new(1.6, col));
+    }
+
+    if let Some(idx) = dragged_pt
+        && let (Some(pt), Some(&sp)) = (pv.volume_points.get(idx), screen_pts.get(idx))
+    {
+        let ax = hover_pos.map_or(sp.x + 10.0, |hp| hp.x + 10.0);
+        paint_gain_readout_pill(clipped, t, track_rect, ax, sp.y, pt.gain);
+    } else if let Some(seg_idx) = dragged_seg
+        && let Some(pt) = pv.volume_points.get(seg_idx)
+    {
+        let py = screen_pts.get(seg_idx).map_or(clip_rect.center().y, |p| p.y);
+        let ax = hover_pos.map_or(clip_rect.center().x, |hp| hp.x + 10.0);
+        paint_gain_readout_pill(clipped, t, track_rect, ax, py, pt.gain);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1977,27 +2265,49 @@ fn paint_clip_gain_line(
     t: &Tokens,
     track_rect: Rect,
     clip_rect: Rect,
+    full_rect: Rect,
     pv: &ClipPreview,
+    track_id: AudioTrackId,
     clip_id: AudioClipId,
     px_per_sec: f64,
     locked: bool,
     near_ph_hover: bool,
     hover_pos: Option<egui::Pos2>,
     own_drag: Option<&AudioClipDrag>,
+    selected_vol_point: Option<(AudioTrackId, AudioClipId, usize)>,
 ) {
     if track_rect.height() < GAIN_LINE_MIN_TRACK_H || clip_rect.width() < 8.0 {
         return;
     }
-    let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
+    let hovered_zone = (!locked && own_drag.is_none() && !near_ph_hover)
+        .then(|| {
+            hover_pos
+                .filter(|pos| clip_rect.contains(*pos))
+                .map(|pos| hit_test_clip_zone(track_rect, full_rect, pv, px_per_sec, pos))
+        })
+        .flatten();
+    if !pv.volume_points.is_empty() {
+        paint_clip_volume_envelope(
+            clipped,
+            t,
+            track_rect,
+            clip_rect,
+            full_rect,
+            pv,
+            track_id,
+            clip_id,
+            px_per_sec,
+            hovered_zone,
+            hover_pos,
+            own_drag,
+            selected_vol_point,
+        );
+        return;
+    }
+    let (wave_top, wave_bot) = clip_wave_bounds(full_rect);
     let gy = gain_to_wave_y(pv.gain, wave_top, wave_bot);
     let dragging_this = matches!(own_drag, Some(AudioClipDrag::Gain { clip_id: cid, .. }) if *cid == clip_id);
-    let hovered_this = !locked
-        && own_drag.is_none()
-        && !near_ph_hover
-        && hover_pos.is_some_and(|pos| {
-            clip_rect.contains(pos) && hit_test_clip_zone(track_rect, clip_rect, pv, px_per_sec, pos) == ClipZone::GainLine
-        });
-    let active = dragging_this || hovered_this;
+    let active = dragging_this || hovered_zone == Some(ClipZone::GainLine);
     let stroke = if active {
         Stroke::new(2.0, t.accent_text)
     } else {
@@ -2005,13 +2315,8 @@ fn paint_clip_gain_line(
     };
     clipped.line_segment([pos2(clip_rect.left() + 1.0, gy), pos2(clip_rect.right() - 1.0, gy)], stroke);
     if dragging_this {
-        let label = format_db(pv.gain);
-        let bx = hover_pos.map_or(clip_rect.center().x, |p| p.x + 10.0).clamp(track_rect.left() + 4.0, (track_rect.right() - 48.0).max(track_rect.left() + 4.0));
-        let by = (gy - 16.0).clamp(track_rect.top() + 2.0, (track_rect.bottom() - 16.0).max(track_rect.top() + 2.0));
-        let pill = Rect::from_min_size(pos2(bx, by), vec2((label.len() as f32 * 5.8 + 8.0).max(28.0), 14.0));
-        clipped.rect_filled(pill, egui::CornerRadius::from(2.0), t.card);
-        clipped.rect_stroke(pill, egui::CornerRadius::from(2.0), Stroke::new(1.0, t.accent_border), StrokeKind::Inside);
-        clipped.text(pill.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(9.0), t.accent_text);
+        let ax = hover_pos.map_or(clip_rect.center().x, |p| p.x + 10.0);
+        paint_gain_readout_pill(clipped, t, track_rect, ax, gy, pv.gain);
     }
 }
 
@@ -2034,14 +2339,16 @@ fn paint_bipolar_clip_waveform(
     let step_px = 2.0f32;
     let bar_w = 1.5f32;
     let rate = f64::from(clip.playback_rate.clamp(0.25, 4.0));
-    let scale = (track_volume.clamp(0.0, 2.0) * pv.gain.clamp(0.0, 2.0) * wf_gain.clamp(0.25, 4.0)).min(4.0);
+    let base_scale = track_volume.clamp(0.0, 2.0) * wf_gain.clamp(0.25, 4.0);
     let col = wave_col.gamma_multiply(0.9);
     let preview_clip = AudioClip {
         timeline_start_sec: pv.start_sec,
         source_offset_sec: pv.source_offset_sec,
         duration_sec: pv.duration_sec,
+        gain: pv.gain,
         fade_in_sec: pv.fade_in_sec,
         fade_out_sec: pv.fade_out_sec,
+        volume_points: pv.volume_points.clone(),
         ..clip.clone()
     };
     let start_x = (clip_rect.left() / step_px).floor() * step_px;
@@ -2059,6 +2366,7 @@ fn paint_bipolar_clip_waveform(
         let x = start_x + (i as f32) * step_px;
         let t_mid = start_t + ((i as f64) + 0.5) * step_t;
         let local_mid = (t_mid - pv.start_sec).clamp(0.0, pv.duration_sec.max(1e-6));
+        let scale = (base_scale * preview_clip.eval_gain_at(local_mid)).min(4.0);
         let env = preview_clip.fade_envelope(local_mid) as f32;
         let y_top = (mid_y - (hi * scale * env).clamp(-1.0, 1.0) * max_half).min(mid_y - 0.6);
         let y_bot = (mid_y - (lo * scale * env).clamp(-1.0, 1.0) * max_half).max(mid_y + 0.6);
@@ -2189,7 +2497,9 @@ pub(crate) fn paint_audio_drag_overlay(
             }
             *snap_x
         }
-        AudioClipDrag::TrimLeft { snap_x, .. } | AudioClipDrag::TrimRight { snap_x, .. } => *snap_x,
+        AudioClipDrag::TrimLeft { snap_x, .. }
+        | AudioClipDrag::TrimRight { snap_x, .. }
+        | AudioClipDrag::VolumePoint { snap_x, .. } => *snap_x,
         _ => None,
     };
     if let Some(sx) = snap_x {
@@ -2250,8 +2560,8 @@ fn update_hover_cursor(
     drag: Option<&AudioClipDrag>,
 ) {
     let icon = match drag {
-        Some(AudioClipDrag::Move { .. }) => Some(egui::CursorIcon::Grabbing),
-        Some(AudioClipDrag::Gain { .. }) => Some(egui::CursorIcon::ResizeVertical),
+        Some(AudioClipDrag::Move { .. } | AudioClipDrag::VolumePoint { .. }) => Some(egui::CursorIcon::Grabbing),
+        Some(AudioClipDrag::Gain { .. } | AudioClipDrag::VolumeSegment { .. }) => Some(egui::CursorIcon::ResizeVertical),
         Some(
             AudioClipDrag::TrimLeft { .. }
             | AudioClipDrag::TrimRight { .. }
@@ -2272,7 +2582,8 @@ fn update_hover_cursor(
             }
             let (_, zone, _, _) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)?;
             Some(match zone {
-                ClipZone::GainLine => egui::CursorIcon::ResizeVertical,
+                ClipZone::VolumePoint(_) => egui::CursorIcon::Grab,
+                ClipZone::VolumeSegment(_) | ClipZone::GainLine => egui::CursorIcon::ResizeVertical,
                 ClipZone::Body if ui.input(|i| i.modifiers.alt) => egui::CursorIcon::ResizeHorizontal,
                 ClipZone::Body => egui::CursorIcon::Grab,
                 _ => egui::CursorIcon::ResizeHorizontal,
@@ -2313,8 +2624,46 @@ fn start_clip_drag(
     if !selection.contains_audio_clip(clip.id) {
         selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
     }
-    let alt = ui.input(|i| i.modifiers.alt);
+    let (alt, ctrl) = ui.input(|i| (i.modifiers.alt, i.modifiers.ctrl || i.modifiers.command));
+    match zone {
+        ClipZone::VolumePoint(_) if alt => return,
+        ClipZone::VolumeSegment(_) | ClipZone::GainLine if ctrl => return,
+        ClipZone::GainLine if !clip.volume_points.is_empty() => return,
+        _ => {}
+    }
     *audio_ui.clip_drag = Some(match zone {
+        ClipZone::VolumePoint(idx) => {
+            *audio_ui.selected_vol_point = Some((track.id, clip.id, idx));
+            let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
+            AudioClipDrag::VolumePoint {
+                source: audio_ui.source,
+                track_id: track.id,
+                clip_id: clip.id,
+                point_idx: idx,
+                clip_x0: clip_rect.left(),
+                clip_dur: clip.duration_sec,
+                wave_top,
+                wave_bot,
+                orig_points: clip.volume_points.clone(),
+                points: clip.volume_points.clone(),
+                snap_x: None,
+            }
+        }
+        ClipZone::VolumeSegment(seg_idx) => {
+            *audio_ui.selected_vol_point = None;
+            let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
+            AudioClipDrag::VolumeSegment {
+                source: audio_ui.source,
+                track_id: track.id,
+                clip_id: clip.id,
+                seg_idx,
+                start_y: pos.y,
+                wave_top,
+                wave_bot,
+                orig_points: clip.volume_points.clone(),
+                points: clip.volume_points.clone(),
+            }
+        }
         ClipZone::GainLine => {
             let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
             AudioClipDrag::Gain {
@@ -2518,7 +2867,137 @@ fn update_active_clip_drag(
         AudioClipDrag::Gain { wave_top, wave_bot, new_gain, .. } => {
             *new_gain = wave_y_to_gain(pos.y, *wave_top, *wave_bot, !shift_bypass_snap);
         }
+        AudioClipDrag::VolumePoint {
+            point_idx,
+            clip_x0,
+            clip_dur,
+            wave_top,
+            wave_bot,
+            points,
+            snap_x,
+            ..
+        } => {
+            update_volume_point_drag(
+                audio,
+                content_x0,
+                p,
+                cur,
+                px_per_sec,
+                pos,
+                shift_bypass_snap,
+                *point_idx,
+                *clip_x0,
+                *clip_dur,
+                *wave_top,
+                *wave_bot,
+                points,
+                snap_x,
+            );
+        }
+        AudioClipDrag::VolumeSegment {
+            seg_idx,
+            start_y,
+            wave_top,
+            wave_bot,
+            orig_points,
+            points,
+            ..
+        } => {
+            update_volume_segment_drag(
+                pos.y,
+                *start_y,
+                *wave_top,
+                *wave_bot,
+                shift_bypass_snap,
+                *seg_idx,
+                orig_points,
+                points,
+            );
+        }
         AudioClipDrag::ScrubPlayhead { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_volume_point_drag(
+    audio: &AudioTimeline,
+    content_x0: f32,
+    p: f32,
+    cur: usize,
+    px_per_sec: f64,
+    pos: egui::Pos2,
+    shift_bypass_snap: bool,
+    point_idx: usize,
+    clip_x0: f32,
+    clip_dur: f64,
+    wave_top: f32,
+    wave_bot: f32,
+    points: &mut [VolumePoint],
+    snap_x: &mut Option<f32>,
+) {
+    let new_gain = wave_y_to_gain(pos.y, wave_top, wave_bot, !shift_bypass_snap);
+    let mut raw_x = pos.x;
+    *snap_x = None;
+    if !shift_bypass_snap {
+        let cands = collect_point_snap_candidates(audio, content_x0, cur, p);
+        if let Some((dx, sx)) = snap_edge(raw_x, &cands) {
+            raw_x += dx;
+            *snap_x = Some(sx);
+        }
+    }
+    let min_t = if point_idx > 0 {
+        points.get(point_idx - 1).map_or(0.0, |prev| prev.time_sec + 0.005)
+    } else {
+        0.0
+    };
+    let max_t = points
+        .get(point_idx + 1)
+        .map_or(clip_dur.max(0.0), |next| (next.time_sec - 0.005).max(min_t));
+    let local_sec = (f64::from(raw_x - clip_x0) / px_per_sec.max(1e-6)).clamp(min_t, max_t.max(min_t));
+    if let Some(pt) = points.get_mut(point_idx) {
+        pt.time_sec = local_sec;
+        pt.gain = new_gain;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_volume_segment_drag(
+    pos_y: f32,
+    start_y: f32,
+    wave_top: f32,
+    wave_bot: f32,
+    shift_bypass_snap: bool,
+    seg_idx: usize,
+    orig_points: &[VolumePoint],
+    points: &mut [VolumePoint],
+) {
+    let (Some(oa), Some(ob)) = (orig_points.get(seg_idx), orig_points.get(seg_idx + 1)) else {
+        return;
+    };
+    let dy = pos_y - start_y;
+    let ya0 = gain_to_wave_y(oa.gain, wave_top, wave_bot);
+    let yb0 = gain_to_wave_y(ob.gain, wave_top, wave_bot);
+    let mut ga = wave_y_to_gain(ya0 + dy, wave_top, wave_bot, false);
+    let mut gb = wave_y_to_gain(yb0 + dy, wave_top, wave_bot, false);
+    if !shift_bypass_snap {
+        let db_a = volume_to_db(ga);
+        if (oa.gain - ob.gain).abs() <= 1e-4 {
+            if db_a.abs() <= GAIN_ZERO_SNAP_DB {
+                ga = 1.0;
+                gb = 1.0;
+            }
+        } else if db_a.abs() <= GAIN_ZERO_SNAP_DB {
+            let zero_y = gain_to_wave_y(1.0, wave_top, wave_bot);
+            let snap_dy = zero_y - ya0;
+            ga = 1.0;
+            gb = wave_y_to_gain(yb0 + snap_dy, wave_top, wave_bot, false);
+        }
+    }
+    if let Some(pa) = points.get_mut(seg_idx) {
+        pa.gain = ga;
+    }
+    if let Some(pb) = points.get_mut(seg_idx + 1) {
+        pb.gain = gb;
     }
 }
 
@@ -2608,8 +3087,92 @@ fn commit_clip_drag(drag: AudioClipDrag, audio_ui: &AudioUiState<'_>, out: &mut 
             out.stop = true;
             out.actions.push(("animation.audio.setProps", json!({ "trackId": track_id.0, "clipId": clip_id.0, "gain": new_gain })));
         }
+        AudioClipDrag::VolumePoint { track_id, clip_id, orig_points, points, .. }
+        | AudioClipDrag::VolumeSegment { track_id, clip_id, orig_points, points, .. } => {
+            if points == orig_points {
+                return;
+            }
+            out.stop = true;
+            out.actions.push((
+                "animation.audio.setProps",
+                json!({
+                    "trackId": track_id.0,
+                    "clipId": clip_id.0,
+                    "volumePoints": volume_points_to_json(&points),
+                }),
+            ));
+        }
         AudioClipDrag::ScrubPlayhead { .. } => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_volume_point_at(
+    track: &AudioTrack,
+    clip: &AudioClip,
+    full_rect: Rect,
+    audio: &AudioTimeline,
+    content_x0: f32,
+    p: f32,
+    cur: usize,
+    px_per_sec: f64,
+    pos_x: f32,
+    shift: bool,
+    selected_vol_point: &mut Option<(AudioTrackId, AudioClipId, usize)>,
+    out: &mut AudioMenuResult,
+) {
+    let mut raw_x = pos_x;
+    if !shift {
+        let cands = collect_point_snap_candidates(audio, content_x0, cur, p);
+        if let Some((dx, _)) = snap_edge(raw_x, &cands) {
+            raw_x += dx;
+        }
+    }
+    let local_sec = (f64::from(raw_x - full_rect.left()) / px_per_sec.max(1e-6)).clamp(0.0, clip.duration_sec.max(0.0));
+    let gain = clip.eval_gain_at(local_sec);
+    let mut tmp = clip.clone();
+    tmp.volume_points.push(VolumePoint { time_sec: local_sec, gain });
+    tmp.sanitize_volume_points();
+    let new_idx = tmp
+        .volume_points
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a.time_sec - local_sec).abs().total_cmp(&(b.time_sec - local_sec).abs()))
+        .map_or(0, |(idx, _)| idx);
+    *selected_vol_point = Some((track.id, clip.id, new_idx));
+    out.stop = true;
+    out.actions.push((
+        "animation.audio.setProps",
+        json!({
+            "trackId": track.id.0,
+            "clipId": clip.id.0,
+            "volumePoints": volume_points_to_json(&tmp.volume_points),
+        }),
+    ));
+}
+
+fn delete_volume_point_at(
+    track_id: AudioTrackId,
+    clip: &AudioClip,
+    pt_idx: usize,
+    selected_vol_point: &mut Option<(AudioTrackId, AudioClipId, usize)>,
+    out: &mut AudioMenuResult,
+) {
+    if pt_idx >= clip.volume_points.len() {
+        return;
+    }
+    let mut pts = clip.volume_points.clone();
+    pts.remove(pt_idx);
+    *selected_vol_point = None;
+    out.stop = true;
+    out.actions.push((
+        "animation.audio.setProps",
+        json!({
+            "trackId": track_id.0,
+            "clipId": clip.id.0,
+            "volumePoints": volume_points_to_json(&pts),
+        }),
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2625,17 +3188,33 @@ fn handle_clip_pointer_press(
     len: usize,
     scene_len: usize,
     pos: egui::Pos2,
-    clip_drag: Option<&AudioClipDrag>,
+    audio_ui: &mut AudioUiState<'_>,
     selection: &mut TimelineSelection,
     out: &mut AudioMenuResult,
 ) {
-    if clip_drag.is_none() && is_near_playhead(pos, content_x0, p, cur) {
+    if audio_ui.clip_drag.as_ref().filter(|d| d.source() == audio_ui.source).is_none() && is_near_playhead(pos, content_x0, p, cur) {
         emit_audio_scrub(frame_at_audio_x(pos.x, content_x0, p, scene_len), cur, false, out);
         return;
     }
     let max_f = len.saturating_sub(1);
     let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
-    if let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
+    if let Some((clip, zone, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
+        if let ClipZone::VolumePoint(idx) = zone {
+            if !track.locked {
+                *audio_ui.selected_vol_point = Some((track.id, clip.id, idx));
+            }
+            if !selection.contains_audio_clip(clip.id) {
+                selection.select_audio_clip(clip.id, 0, max_f);
+            }
+            return;
+        }
+        *audio_ui.selected_vol_point = None;
+        if ctrl && !track.locked && matches!(zone, ClipZone::GainLine | ClipZone::VolumeSegment(_)) {
+            if !selection.contains_audio_clip(clip.id) {
+                selection.select_audio_clip(clip.id, 0, max_f);
+            }
+            return;
+        }
         if shift {
             let ordered = ordered_clip_ids(audio);
             selection.select_audio_clip_range(&ordered, clip.id, 0, max_f, ctrl);
@@ -2645,6 +3224,7 @@ fn handle_clip_pointer_press(
             selection.select_audio_clip(clip.id, 0, max_f);
         }
     } else {
+        *audio_ui.selected_vol_point = None;
         if !ctrl && !shift {
             selection.clear();
         }
@@ -2701,9 +3281,8 @@ fn handle_audio_drag_lifecycle(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_audio_track_interaction(
+fn handle_audio_track_clicks(
     ui: &egui::Ui,
-    t: &Tokens,
     resp: &egui::Response,
     track: &AudioTrack,
     track_rect: Rect,
@@ -2718,6 +3297,101 @@ fn handle_audio_track_interaction(
     selection: &mut TimelineSelection,
     out: &mut AudioMenuResult,
 ) {
+    let (ctrl, shift, alt) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+    if resp.double_clicked()
+        && !track.locked
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
+        && !is_near_playhead(pos, content_x0, p, cur)
+        && let Some((clip, zone, full_rect, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)
+    {
+        match zone {
+            ClipZone::VolumePoint(idx) => {
+                delete_volume_point_at(track.id, clip, idx, audio_ui.selected_vol_point, out);
+            }
+            ClipZone::GainLine | ClipZone::VolumeSegment(_) => {
+                insert_volume_point_at(
+                    track,
+                    clip,
+                    full_rect,
+                    audio,
+                    content_x0,
+                    p,
+                    cur,
+                    px_per_sec,
+                    pos.x,
+                    shift,
+                    audio_ui.selected_vol_point,
+                    out,
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
+    {
+        if is_near_playhead(pos, content_x0, p, cur) {
+            emit_audio_scrub(frame_at_audio_x(pos.x, content_x0, p, scene_len), cur, false, out);
+        } else if let Some((clip, zone, full_rect, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
+            if !track.locked && alt && let ClipZone::VolumePoint(idx) = zone {
+                delete_volume_point_at(track.id, clip, idx, audio_ui.selected_vol_point, out);
+            } else if !track.locked && ctrl && matches!(zone, ClipZone::GainLine | ClipZone::VolumeSegment(_)) {
+                insert_volume_point_at(
+                    track,
+                    clip,
+                    full_rect,
+                    audio,
+                    content_x0,
+                    p,
+                    cur,
+                    px_per_sec,
+                    pos.x,
+                    shift,
+                    audio_ui.selected_vol_point,
+                    out,
+                );
+            } else if let ClipZone::VolumePoint(idx) = zone {
+                if !track.locked {
+                    *audio_ui.selected_vol_point = Some((track.id, clip.id, idx));
+                }
+                if !ctrl && !shift {
+                    selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
+                }
+            } else if !ctrl && !shift {
+                *audio_ui.selected_vol_point = None;
+                selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
+            }
+        } else {
+            *audio_ui.selected_vol_point = None;
+            if !ctrl && !shift && audio_ui.clip_drag.is_none() {
+                selection.clear();
+            }
+            emit_audio_scrub(frame_at_audio_x(pos.x, content_x0, p, scene_len), cur, false, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_audio_track_interaction(
+    ui: &egui::Ui,
+    t: &Tokens,
+    resp: &egui::Response,
+    tl: &Timeline,
+    track: &AudioTrack,
+    track_rect: Rect,
+    audio: &AudioTimeline,
+    content_x0: f32,
+    p: f32,
+    len: usize,
+    scene_len: usize,
+    cur: usize,
+    px_per_sec: f64,
+    id_salt: &str,
+    audio_ui: &mut AudioUiState<'_>,
+    selection: &mut TimelineSelection,
+    out: &mut AudioMenuResult,
+) {
     let own_drag = audio_ui.clip_drag.as_ref().filter(|d| d.source() == audio_ui.source);
     update_hover_cursor(ui, track, track_rect, content_x0, p, cur, px_per_sec, own_drag);
 
@@ -2725,52 +3399,50 @@ fn handle_audio_track_interaction(
         && resp.is_pointer_button_down_on()
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())))
     {
-        handle_clip_pointer_press(ui, track, track_rect, audio, content_x0, p, cur, px_per_sec, len, scene_len, pos, own_drag, selection, out);
+        handle_clip_pointer_press(ui, track, track_rect, audio, content_x0, p, cur, px_per_sec, len, scene_len, pos, audio_ui, selection, out);
     }
 
     handle_audio_drag_lifecycle(ui, resp, track, track_rect, audio, content_x0, p, len, scene_len, cur, px_per_sec, audio_ui, selection, out);
+    handle_audio_track_clicks(ui, resp, track, track_rect, audio, content_x0, p, len, scene_len, cur, px_per_sec, audio_ui, selection, out);
 
-    if resp.double_clicked()
-        && !track.locked
-        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
-        && !is_near_playhead(pos, content_x0, p, cur)
-        && let Some((clip, ClipZone::GainLine, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)
-    {
-        out.stop = true;
-        out.actions.push(("animation.audio.setProps", json!({ "trackId": track.id.0, "clipId": clip.id.0, "gain": 1.0 })));
-    } else if resp.clicked()
+    let ctx_pos_id = egui::Id::unique(("tl-aud-ctx-pos", id_salt, track.id.0));
+    if resp.secondary_clicked()
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
-        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
-        if is_near_playhead(pos, content_x0, p, cur) {
-            emit_audio_scrub(frame_at_audio_x(pos.x, content_x0, p, scene_len), cur, false, out);
-        } else if let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
-            if !ctrl && !shift {
+        ui.ctx().data_mut(|d| d.insert_temp(ctx_pos_id, pos));
+        if let Some((clip, zone, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None) {
+            if let ClipZone::VolumePoint(idx) = zone
+                && !track.locked
+            {
+                *audio_ui.selected_vol_point = Some((track.id, clip.id, idx));
+            }
+            if !selection.contains_audio_clip(clip.id) {
                 selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
             }
-        } else {
-            if !ctrl && !shift && audio_ui.clip_drag.is_none() {
-                selection.clear();
-            }
-            emit_audio_scrub(frame_at_audio_x(pos.x, content_x0, p, scene_len), cur, false, out);
         }
     }
 
-    if resp.secondary_clicked()
-        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
-        && let Some((clip, _, _, _)) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)
-        && !selection.contains_audio_clip(clip.id)
-    {
-        selection.select_audio_clip(clip.id, 0, len.saturating_sub(1));
-    }
-
+    let fps_f = px_per_sec / f64::from(p);
+    let stored_pos = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(ctx_pos_id));
+    let click_sec = stored_pos.map_or(cur as f64 / fps_f, |pos| f64::from(pos.x - content_x0) / px_per_sec.max(1e-6));
+    let clicked_vol_point = stored_pos.and_then(|pos| {
+        let (clip, zone, _, _) = find_clip_at_pos(track, track_rect, content_x0, px_per_sec, pos, None)?;
+        match zone {
+            ClipZone::VolumePoint(idx) => Some((clip.id, idx)),
+            _ => None,
+        }
+    });
     let menu_ctx = TrackMenuCtx {
         cur,
         scene_len,
-        fps_f: px_per_sec / f64::from(p),
+        fps_f,
+        work_start: tl.work_start,
+        work_end: tl.work_end,
+        click_sec,
+        clicked_vol_point,
         has_clipboard: audio_ui.has_clipboard,
     };
-    show_audio_track_context_menu(resp, t, audio, track, menu_ctx, selection, out);
+    show_audio_track_context_menu(resp, t, audio, track, menu_ctx, selection, audio_ui.selected_vol_point, out);
 }
 
 #[derive(Clone, Copy)]
@@ -2778,7 +3450,141 @@ struct TrackMenuCtx {
     cur: usize,
     scene_len: usize,
     fps_f: f64,
+    work_start: usize,
+    work_end: usize,
+    click_sec: f64,
+    clicked_vol_point: Option<(AudioClipId, usize)>,
     has_clipboard: bool,
+}
+
+fn compute_quick_duck_span(clip: &AudioClip, ctx: TrackMenuCtx) -> (f64, f64) {
+    let c_start = clip.timeline_start_sec;
+    let c_end = clip.timeline_end_sec();
+    if ctx.work_start < ctx.work_end {
+        let ws = ctx.work_start as f64 / ctx.fps_f;
+        let we = ctx.work_end as f64 / ctx.fps_f;
+        let ov0 = ws.max(c_start);
+        let ov1 = we.min(c_end);
+        let ov_len = ov1 - ov0;
+        if ov_len >= 0.05 && (we - ws) < clip.duration_sec - 1e-4 && ov_len < clip.duration_sec - 1e-4 {
+            return (ov0, ov1);
+        }
+    }
+    let center = ctx.click_sec.clamp(c_start, c_end);
+    let mut s = (center - 0.75).max(c_start);
+    let mut e = (center + 0.75).min(c_end);
+    if e - s < 0.02 {
+        s = c_start;
+        e = c_end;
+    }
+    (s, e)
+}
+
+fn paint_vol_point_menu_items(
+    ui: &mut egui::Ui,
+    track: &AudioTrack,
+    ctx: TrackMenuCtx,
+    selected_vol_point: &mut Option<(AudioTrackId, AudioClipId, usize)>,
+    out: &mut AudioMenuResult,
+) {
+    if track.locked {
+        return;
+    }
+    let Some((cid, pt_idx)) = ctx.clicked_vol_point else { return };
+    let Some(clip) = track.clips.iter().find(|c| c.id == cid) else { return };
+    if pt_idx >= clip.volume_points.len() {
+        return;
+    }
+    if ui.button("Delete Audio Point").clicked() {
+        delete_volume_point_at(track.id, clip, pt_idx, selected_vol_point, out);
+        ui.close();
+    }
+    if ui.button("Set Point to 0 dB").clicked() {
+        let mut pts = clip.volume_points.clone();
+        if let Some(pt) = pts.get_mut(pt_idx) {
+            pt.gain = 1.0;
+        }
+        out.stop = true;
+        out.actions.push((
+            "animation.audio.setProps",
+            json!({ "trackId": track.id.0, "clipId": clip.id.0, "volumePoints": volume_points_to_json(&pts) }),
+        ));
+        ui.close();
+    }
+    if ui.button("Mute Point (-inf dB)").clicked() {
+        let mut pts = clip.volume_points.clone();
+        if let Some(pt) = pts.get_mut(pt_idx) {
+            pt.gain = 0.0;
+        }
+        out.stop = true;
+        out.actions.push((
+            "animation.audio.setProps",
+            json!({ "trackId": track.id.0, "clipId": clip.id.0, "volumePoints": volume_points_to_json(&pts) }),
+        ));
+        ui.close();
+    }
+    ui.separator();
+}
+
+fn paint_quick_duck_menu_items(
+    ui: &mut egui::Ui,
+    track: &AudioTrack,
+    clip: &AudioClip,
+    ctx: TrackMenuCtx,
+    out: &mut AudioMenuResult,
+) {
+    if track.locked {
+        return;
+    }
+    let (duck_start, duck_end) = compute_quick_duck_span(clip, ctx);
+    let can_duck = duck_end - duck_start >= 0.02;
+    if ui.add_enabled(can_duck, egui::Button::new("Quick Duck Here (-12 dB)")).clicked() {
+        out.stop = true;
+        out.actions.push((
+            "animation.audio.insertDucking",
+            json!({
+                "trackId": track.id.0,
+                "clipId": clip.id.0,
+                "startSec": duck_start,
+                "endSec": duck_end,
+                "duckDb": -12.0,
+                "rampSec": 0.25,
+            }),
+        ));
+        ui.close();
+    }
+    ui.menu_button("Quick Duck Preset", |ui| {
+        for (label, db) in [
+            ("-6 dB (Light)", -6.0_f32),
+            ("-12 dB (Dialogue)", -12.0_f32),
+            ("-18 dB (Deep)", -18.0_f32),
+            ("Mute (-inf dB)", -60.0_f32),
+        ] {
+            if ui.add_enabled(can_duck, egui::Button::new(label)).clicked() {
+                out.stop = true;
+                out.actions.push((
+                    "animation.audio.insertDucking",
+                    json!({
+                        "trackId": track.id.0,
+                        "clipId": clip.id.0,
+                        "startSec": duck_start,
+                        "endSec": duck_end,
+                        "duckDb": db,
+                        "rampSec": 0.25,
+                    }),
+                ));
+                ui.close();
+            }
+        }
+    });
+    if (!clip.volume_points.is_empty() || (clip.gain - 1.0).abs() > 1e-4) && ui.button("Reset Volume Envelope").clicked() {
+        out.stop = true;
+        out.actions.push((
+            "animation.audio.setProps",
+            json!({ "trackId": track.id.0, "clipId": clip.id.0, "gain": 1.0, "volumePoints": [] }),
+        ));
+        ui.close();
+    }
 }
 
 fn resolve_split_clips_for_menu(audio: &AudioTimeline, track: &AudioTrack, sel_clips: &[u64], playhead_sec: f64) -> Vec<u64> {
@@ -2811,6 +3617,7 @@ fn paint_clip_target_menu_items(
     out: &mut AudioMenuResult,
 ) {
     let Some(clip) = clip else { return };
+    paint_quick_duck_menu_items(ui, track, clip, ctx, out);
     if ui.button("Loop This Clip").clicked() {
         let start = ((clip.timeline_start_sec * ctx.fps_f).floor().max(0.0) as usize)
             .min(ctx.scene_len.saturating_sub(1));
@@ -2874,6 +3681,7 @@ fn paint_track_toggle_menu_items(ui: &mut egui::Ui, track: &AudioTrack, out: &mu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_audio_track_context_menu(
     resp: &egui::Response,
     t: &Tokens,
@@ -2881,6 +3689,7 @@ fn show_audio_track_context_menu(
     track: &AudioTrack,
     ctx: TrackMenuCtx,
     selection: &TimelineSelection,
+    selected_vol_point: &mut Option<(AudioTrackId, AudioClipId, usize)>,
     out: &mut AudioMenuResult,
 ) {
     let playhead_sec = ctx.cur as f64 / ctx.fps_f;
@@ -2894,6 +3703,7 @@ fn show_audio_track_context_menu(
     resp.context_menu(|ui| {
         ui.label(RichText::new(&track.name).strong().color(t.text));
         ui.separator();
+        paint_vol_point_menu_items(ui, track, ctx, selected_vol_point, out);
         if ui.add_enabled(can_split, egui::Button::new("Split at Playhead (S)")).clicked() {
             out.stop = true;
             out.actions.push(("animation.audio.split", json!({ "clipIds": split_clips, "atSec": playhead_sec })));
@@ -3618,5 +4428,62 @@ mod tests {
         let g_neg6 = db_to_volume(-6.0);
         let y_neg6 = gain_to_wave_y(g_neg6, top, bot);
         assert!((wave_y_to_gain(y_neg6, top, bot, true) - g_neg6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn volume_envelope_hit_test_point_segment_and_live_mix_parity() {
+        let track_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 60.0));
+        let clip_rect = Rect::from_min_max(pos2(20.0, 2.0), pos2(420.0, 58.0));
+        let px_per_sec = 100.0_f64; // 4.0s clip across 400px
+        let (wave_top, wave_bot) = clip_wave_bounds(clip_rect);
+        let pts = vec![
+            VolumePoint { time_sec: 1.0, gain: 1.0 },
+            VolumePoint { time_sec: 1.5, gain: 0.25 },
+            VolumePoint { time_sec: 2.5, gain: 0.25 },
+            VolumePoint { time_sec: 3.0, gain: 1.0 },
+        ];
+        let pv = ClipPreview {
+            start_sec: 0.2,
+            source_offset_sec: 0.0,
+            duration_sec: 4.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            gain: 1.0,
+            volume_points: pts.clone(),
+        };
+
+        // 1. VolumePoint has priority over VolumeSegment and GainLine.
+        let p1 = pos2(clip_rect.left() + 150.0, gain_to_wave_y(0.25, wave_top, wave_bot));
+        assert_eq!(hit_test_clip_zone(track_rect, clip_rect, &pv, px_per_sec, p1 + vec2(2.0, -1.0)), ClipZone::VolumePoint(1));
+
+        // 2. VolumeSegment hits between points (1, 2) away from endpoints.
+        let seg_mid = pos2(clip_rect.left() + 200.0, gain_to_wave_y(0.25, wave_top, wave_bot));
+        assert_eq!(hit_test_clip_zone(track_rect, clip_rect, &pv, px_per_sec, seg_mid + vec2(0.0, 2.0)), ClipZone::VolumeSegment(1));
+
+        // 3. GainLine hits on leading flat span before pts[0].
+        let lead_pos = pos2(clip_rect.left() + 50.0, gain_to_wave_y(1.0, wave_top, wave_bot));
+        assert_eq!(hit_test_clip_zone(track_rect, clip_rect, &pv, px_per_sec, lead_pos), ClipZone::GainLine);
+
+        // 4. Away from envelope falls back to Body.
+        let body_pos = pos2(clip_rect.left() + 200.0, wave_top + 2.0);
+        assert_eq!(hit_test_clip_zone(track_rect, clip_rect, &pv, px_per_sec, body_pos), ClipZone::Body);
+
+        // 5. PreparedAudioMix::sample_stereo matches AudioClip::eval_gain_at across ducked envelope.
+        let sr = 8_000u32;
+        let samples = vec![0.5f32; (sr as usize) * 4]; // 4.0s constant 0.5 mono
+        let mut tl = AudioTimeline::from_f32_samples("pad.wav", &samples, sr, 1).expect("tl");
+        tl.tracks[0].clips[0].volume_points = pts;
+        let mix = PreparedAudioMix::from_timeline(&tl);
+        let clip = &tl.tracks[0].clips[0];
+        let (pan_l, _) = stereo_pan_gains(tl.tracks[0].pan);
+        let expected_base = (16_384.0_f32 / 32_768.0_f32) * pan_l;
+        for &t_sec in &[0.5, 1.25, 2.0, 2.75, 3.5] {
+            let (l, r) = mix.sample_stereo(t_sec);
+            let expected = expected_base * clip.eval_gain_at(t_sec);
+            assert!(
+                (l - expected).abs() < 2e-3 && (r - expected).abs() < 2e-3,
+                "live mix mismatch at t={t_sec}s: got ({l}, {r}), expected {expected}"
+            );
+        }
     }
 }

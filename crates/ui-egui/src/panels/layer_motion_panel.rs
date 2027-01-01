@@ -11,8 +11,8 @@ use photocraft_doc::motion::{
     AnimChannelId, LayerMotion, MAX_MOTION_OFFSET_PX, MAX_MOTION_ROTATION_DEG, MAX_MOTION_SCALE, MIN_MOTION_SCALE, ScalarKey, ScalarTrack,
 };
 use photocraft_doc::puppet::{
-    AnimPuppetDensity, AnimPuppetMode, LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH, MAX_PUPPET_EXPANSION_PX, MAX_PUPPET_ROTATION_DEG,
-    PuppetPinId, PuppetPinTrack,
+    AnimPuppetDensity, AnimPuppetMode, LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH, MAX_PUPPET_EXPANSION_PX,
+    MAX_PUPPET_INFLUENCE_RADIUS_PX, MAX_PUPPET_ROTATION_DEG, PuppetPinId, PuppetPinTrack,
 };
 use photocraft_doc::{Layer, LayerContent, LayerId};
 use photocraft_geom::Rect as DRect;
@@ -48,6 +48,9 @@ pub enum MotionPathRange {
     AllKeys,
 }
 
+/// Captured puppet pin pose snapshot `(pin_id, dx, dy, rotate)` for Copy/Paste Pose.
+pub type PuppetPoseClip = Vec<(u32, f32, f32, f32)>;
+
 /// Persistent + transient UI state for the Layer Motion panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +73,10 @@ pub struct LayerMotionUiState {
     pub puppet_edit_on_canvas: bool,
     #[serde(default, skip)]
     pub selected_puppet_pin: Option<u32>,
+    #[serde(default)]
+    pub puppet_auto_chain: bool,
+    #[serde(default, skip)]
+    pub copied_puppet_pose: Option<Vec<(u32, f32, f32, f32)>>,
 }
 
 impl Default for LayerMotionUiState {
@@ -84,6 +91,8 @@ impl Default for LayerMotionUiState {
             edit_on_canvas: false,
             puppet_edit_on_canvas: false,
             selected_puppet_pin: None,
+            puppet_auto_chain: false,
+            copied_puppet_pose: None,
         }
     }
 }
@@ -260,6 +269,8 @@ struct LayerMotionCollect {
     set_puppet_edit_on_canvas: Option<bool>,
     set_selected_puppet_pin: Option<Option<u32>>,
     set_puppet_live_preview: Option<Option<PuppetLivePreview>>,
+    set_puppet_auto_chain: Option<bool>,
+    set_copied_puppet_pose: Option<Option<PuppetPoseClip>>,
     open_graph: Option<(LayerId, Option<AnimChannelId>)>,
     key_all_requested: bool,
     committed_transform_values: Vec<(AnimChannelId, f32)>,
@@ -2240,6 +2251,147 @@ fn puppet_key_pins_payload(layer_id: LayerId, frame: usize, puppet: &LayerPuppet
     })
 }
 
+fn puppet_reset_pose_payload(layer_id: LayerId, frame: usize, eff: &LayerPuppet) -> Value {
+    let pins: Vec<Value> = eff
+        .pins
+        .iter()
+        .map(|pin| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("pinId".to_owned(), json!(pin.id.0));
+            obj.insert("dx".to_owned(), json!(0.0));
+            obj.insert("dy".to_owned(), json!(0.0));
+            if pin.fixed_rotate || pin.keep_world_angle || pin.parent_id.is_some() || !pin.rotate.is_empty() {
+                obj.insert("rotate".to_owned(), json!(0.0));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({
+        "layer": layer_id.0,
+        "frame": frame as u32,
+        "pins": pins,
+    })
+}
+
+fn puppet_paste_pose_payload(layer_id: LayerId, frame: usize, eff: &LayerPuppet, pose: &[(u32, f32, f32, f32)]) -> Option<Value> {
+    let pins: Vec<Value> = pose
+        .iter()
+        .filter_map(|&(raw_id, dx, dy, rot)| {
+            let pin = eff.pin(PuppetPinId(raw_id))?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("pinId".to_owned(), json!(pin.id.0));
+            obj.insert("dx".to_owned(), json!(dx));
+            obj.insert("dy".to_owned(), json!(dy));
+            if pin.fixed_rotate || pin.keep_world_angle || pin.parent_id.is_some() || rot.abs() > 1e-4 {
+                obj.insert("rotate".to_owned(), json!(rot));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if pins.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "layer": layer_id.0,
+        "frame": frame as u32,
+        "pins": pins,
+    }))
+}
+
+fn capture_puppet_pose(eff: &LayerPuppet, frame: usize) -> Vec<(u32, f32, f32, f32)> {
+    let f = frame as f64;
+    eff.pins
+        .iter()
+        .map(|pin| {
+            let dx = pin.dx.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            let dy = pin.dy.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            let rot = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+            (pin.id.0, dx, dy, rot)
+        })
+        .collect()
+}
+
+fn render_puppet_pose_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    state: &LayerMotionUiState,
+    out: &mut LayerMotionCollect,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        if compact_icon_pill_button(
+            ui,
+            t,
+            "link",
+            tl!("Auto-Chain"),
+            state.puppet_auto_chain,
+            !layer.locked,
+            tl!("Automatically parent each new canvas pin to the currently selected pin"),
+        )
+        .clicked()
+        {
+            out.set_puppet_auto_chain = Some(!state.puppet_auto_chain);
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Copy Pose"),
+            false,
+            false,
+            layer.has_puppet,
+            tl!("Copy current puppet pin offsets and rotations"),
+        )
+        .clicked()
+            && let Some(eff) = layer.effective_puppet.as_ref()
+        {
+            out.set_copied_puppet_pose = Some(Some(capture_puppet_pose(eff, snap.frame)));
+        }
+
+        let can_paste = !layer.locked
+            && layer.effective_puppet.as_ref().is_some_and(|eff| {
+                state
+                    .copied_puppet_pose
+                    .as_ref()
+                    .is_some_and(|pose| pose.iter().any(|&(pid, ..)| eff.pin(PuppetPinId(pid)).is_some()))
+            });
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Paste Pose"),
+            false,
+            false,
+            can_paste,
+            tl!("Paste copied puppet pose onto matching pins at current frame"),
+        )
+        .clicked()
+            && let (Some(eff), Some(pose)) = (layer.effective_puppet.as_ref(), state.copied_puppet_pose.as_ref())
+            && let Some(payload) = puppet_paste_pose_payload(layer.id, snap.frame, eff, pose)
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push(("animation.puppet.setKey", payload));
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Reset Pose"),
+            false,
+            false,
+            layer.has_puppet && !layer.locked,
+            tl!("Reset all puppet pins to neutral rest pose at current frame"),
+        )
+        .clicked()
+            && let Some(eff) = layer.effective_puppet.as_ref()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push(("animation.puppet.setKey", puppet_reset_pose_payload(layer.id, snap.frame, eff)));
+        }
+    });
+}
+
 fn render_puppet_action_row(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -2343,6 +2495,7 @@ fn render_puppet_action_row(
             ));
         }
     });
+    render_puppet_pose_row(ui, t, snap, layer, state, out);
 }
 
 fn render_puppet_rig_settings(
@@ -2716,6 +2869,270 @@ fn render_puppet_channel_row(
     );
 }
 
+fn puppet_ik_available(eff: &LayerPuppet, pin: &PuppetPinTrack) -> bool {
+    let Some((_, mid, _)) = eff.ik_chain(pin.id) else {
+        return false;
+    };
+    !eff.pins
+        .iter()
+        .any(|o| o.id != pin.id && o.ik_enabled && eff.ik_chain(o.id).is_some_and(|(_, m, _)| m == mid))
+}
+
+fn render_puppet_pin_rig_controls(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    eff: &LayerPuppet,
+    pin: &PuppetPinTrack,
+    out: &mut LayerMotionCollect,
+) {
+    let parent_name = pin
+        .parent_id
+        .and_then(|pid| eff.pin(pid))
+        .map_or_else(|| tl!("None").to_owned(), |p| sanitize_ascii_truncated(&p.name, 14));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!("Parent")).size(11.0).color(t.text_dim)),
+        );
+        let combo_w = (ui.available_width() - 4.0).clamp(80.0, 160.0);
+        ui.add_enabled_ui(!layer.locked, |ui| {
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique(("layer-motion-puppet-parent", snap.doc_id, layer.id.0, pin.id.0)))
+                .width(combo_w)
+                .selected_text(parent_name)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(pin.parent_id.is_none(), tl!("None")).clicked() && pin.parent_id.is_some() {
+                        out.set_puppet_live_preview = Some(None);
+                        out.commands.push((
+                            "animation.puppet.setPinProps",
+                            json!({ "layer": layer.id.0, "pinId": pin.id.0, "parentId": Value::Null }),
+                        ));
+                    }
+                    for cand in &eff.pins {
+                        if cand.id == pin.id || eff.is_descendant(cand.id, pin.id) {
+                            continue;
+                        }
+                        let label = sanitize_ascii_truncated(&cand.name, 16);
+                        if ui.selectable_label(pin.parent_id == Some(cand.id), label).clicked() && pin.parent_id != Some(cand.id) {
+                            out.set_puppet_live_preview = Some(None);
+                            out.commands.push((
+                                "animation.puppet.setPinProps",
+                                json!({ "layer": layer.id.0, "pinId": pin.id.0, "parentId": cand.id.0 }),
+                            ));
+                        }
+                    }
+                });
+        });
+    });
+
+    let has_parent = pin.parent_id.is_some();
+    let can_ik = pin.ik_enabled || puppet_ik_available(eff, pin);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Rigid Bone"),
+            has_parent && pin.rigid_bone,
+            false,
+            !layer.locked && has_parent,
+            tl!("Keep mesh corridor rigid along the bone between parent and this pin"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "rigidBone": !pin.rigid_bone }),
+            ));
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("2-Bone IK"),
+            pin.ik_enabled,
+            true,
+            !layer.locked && can_ik,
+            tl!("Toggle analytical 2-Bone IK (disabling bakes current pose to FK)"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            let mut body = serde_json::Map::new();
+            body.insert("layer".to_owned(), json!(layer.id.0));
+            body.insert("pinId".to_owned(), json!(pin.id.0));
+            body.insert("ikEnabled".to_owned(), json!(!pin.ik_enabled));
+            if pin.ik_enabled {
+                body.insert("bakeFrame".to_owned(), json!(snap.frame as u32));
+            }
+            out.commands.push(("animation.puppet.setPinProps", Value::Object(body)));
+        }
+
+        if pin.ik_enabled
+            && compact_pill_button(
+                ui,
+                t,
+                tl!("Flip Bend"),
+                pin.ik_flip_bend,
+                false,
+                !layer.locked,
+                tl!("Mirror 2-Bone IK elbow bend across the root-to-tip line"),
+            )
+            .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "ikFlipBend": !pin.ik_flip_bend }),
+            ));
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Keep Angle"),
+            has_parent && pin.keep_world_angle,
+            false,
+            !layer.locked && has_parent,
+            tl!("Hold this pin's world rotation fixed when parent bones rotate"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "keepWorldAngle": !pin.keep_world_angle }),
+            ));
+        }
+
+        if compact_pill_button(
+            ui,
+            t,
+            tl!("Stiff"),
+            pin.stiff,
+            false,
+            !layer.locked,
+            tl!("Freeze / stiffen triangles around this pin to resist warping"),
+        )
+        .clicked()
+        {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "stiff": !pin.stiff }),
+            ));
+        }
+    });
+}
+
+fn render_puppet_pin_stiffness_controls(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    snap: &LayerMotionSnapshot,
+    layer: &ActiveLayerMotionSnap,
+    eff: &LayerPuppet,
+    pin: &PuppetPinTrack,
+    out: &mut LayerMotionCollect,
+) {
+    let field_w = (ui.available_width() - 64.0).clamp(58.0, 110.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!("Radius")).size(11.0).color(t.text_dim)),
+        );
+        let id = egui::Id::unique(("layer-motion-puppet-radius", snap.doc_id, layer.id.0, pin.id.0));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: pin.influence_radius,
+                other_stored: 0.0,
+                speed: 1.0,
+                range: 0.0..=MAX_PUPPET_INFLUENCE_RADIUS_PX,
+                decimals: 1,
+                suffix: " px",
+                width: field_w,
+                state: ChannelKeyState::Static,
+                enabled: !layer.locked,
+            },
+        );
+        if res.dragging {
+            let mut next = eff.clone();
+            if let Some(p) = next.pin_mut(pin.id) {
+                p.influence_radius = res.value.clamp(0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX);
+            }
+            next.sanitize();
+            out.set_puppet_live_preview = Some(Some(PuppetLivePreview {
+                doc_id: snap.doc_id,
+                layer_id: layer.id.0,
+                frame: snap.frame,
+                puppet: next,
+                dragging: true,
+            }));
+        } else if res.cancelled {
+            out.set_puppet_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "influenceRadius": v.clamp(0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX) }),
+            ));
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!("Softness")).size(11.0).color(t.text_dim)),
+        );
+        let id = egui::Id::unique(("layer-motion-puppet-softness", snap.doc_id, layer.id.0, pin.id.0));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: (pin.joint_softness * 100.0).clamp(0.0, 100.0),
+                other_stored: 0.0,
+                speed: 1.0,
+                range: 0.0..=100.0,
+                decimals: 0,
+                suffix: " %",
+                width: field_w,
+                state: ChannelKeyState::Static,
+                enabled: !layer.locked,
+            },
+        );
+        if res.dragging {
+            let mut next = eff.clone();
+            if let Some(p) = next.pin_mut(pin.id) {
+                p.joint_softness = (res.value / 100.0).clamp(0.0, 1.0);
+            }
+            next.sanitize();
+            out.set_puppet_live_preview = Some(Some(PuppetLivePreview {
+                doc_id: snap.doc_id,
+                layer_id: layer.id.0,
+                frame: snap.frame,
+                puppet: next,
+                dragging: true,
+            }));
+        } else if res.cancelled {
+            out.set_puppet_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "jointSoftness": (v / 100.0).clamp(0.0, 1.0) }),
+            ));
+        }
+    });
+}
+
 fn render_puppet_pin_inspector(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -2769,6 +3186,8 @@ fn render_puppet_pin_inspector(
         render_puppet_channel_row(ui, t, ctx, dy_cfg, avail, out);
     }
 
+    render_puppet_pin_rig_controls(ui, t, snap, layer, eff, pin, out);
+
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
         let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
@@ -2787,7 +3206,7 @@ fn render_puppet_pin_inspector(
         }
     });
 
-    if pin.fixed_rotate {
+    if pin.fixed_rotate || pin.keep_world_angle {
         render_puppet_channel_row(
             ui,
             t,
@@ -2805,6 +3224,8 @@ fn render_puppet_pin_inspector(
             out,
         );
     }
+
+    render_puppet_pin_stiffness_controls(ui, t, snap, layer, eff, pin, out);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
@@ -3026,8 +3447,16 @@ fn apply_collect(app: &mut PhotocraftApp, ctx: &egui::Context, out: LayerMotionC
         || out.set_puppet_edit_on_canvas.is_some()
         || out.set_selected_puppet_pin.is_some()
         || out.set_puppet_live_preview.is_some()
+        || out.set_puppet_auto_chain.is_some()
+        || out.set_copied_puppet_pose.is_some()
         || out.open_graph.is_some()
         || !out.commands.is_empty();
+    if let Some(v) = out.set_puppet_auto_chain {
+        app.ui.timeline.layer_motion_ui.puppet_auto_chain = v;
+    }
+    if let Some(pose) = out.set_copied_puppet_pose {
+        app.ui.timeline.layer_motion_ui.copied_puppet_pose = pose;
+    }
     if let Some(v) = out.set_auto_key {
         app.ui.timeline.layer_motion_ui.auto_key = v;
         if v {
@@ -3159,6 +3588,8 @@ mod tests {
             edit_on_canvas: true,
             puppet_edit_on_canvas: true,
             selected_puppet_pin: Some(3),
+            puppet_auto_chain: true,
+            copied_puppet_pose: Some(vec![(1, 5.0, -3.0, 15.0)]),
         };
         let encoded = serde_json::to_string(&modified).expect("serialize LayerMotionUiState");
         let decoded: LayerMotionUiState = serde_json::from_str(&encoded).expect("deserialize LayerMotionUiState");

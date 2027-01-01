@@ -43,8 +43,8 @@ pub use anim_fx::{
 };
 pub use audio::{
     AudioAsset, AudioAssetId, AudioClip, AudioClipId, AudioMarker, AudioMarkerId, AudioMarkerKind, AudioTimeline, AudioTrack, AudioTrackId, FadeCurve,
-    MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES, MAX_AUDIO_PCM_BYTES, MAX_AUDIO_SAMPLES, MAX_SAMPLE_RATE, PEAK_PYRAMID_BIN_SIZES, PEAKS_PER_SECOND, PeakBin,
-    PeakPyramid,
+    MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES, MAX_AUDIO_PCM_BYTES, MAX_AUDIO_SAMPLES, MAX_SAMPLE_RATE, MAX_VOLUME_POINTS, PEAK_PYRAMID_BIN_SIZES,
+    PEAKS_PER_SECOND, PeakBin, PeakPyramid, VolumePoint,
 };
 pub use blend_if::{BlendIf, BlendRange};
 pub use camera::{
