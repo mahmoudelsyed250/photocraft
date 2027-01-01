@@ -3,15 +3,23 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use egui::{Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, TextureOptions, pos2, vec2};
-use photocraft_doc::LabelColor;
+use photocraft_doc::{AudioAsset, AudioTimeline, LabelColor};
+use photocraft_engine::jobs::JobCtx;
+use photocraft_engine::playblast_cmds::{BurnInPlacement, PlayblastVideoPreset, VideoEncoderChoice};
 use photocraft_engine::shot_sequencer::{
-    FadeKind, SequenceFrameEval, SequencerHistory, SequencerProxyManager, ShotClip, ShotFileFingerprint,
-    ShotOutputSpan, ShotProxyEvent, ShotProxyStatus, ShotSequenceProject, ShotTransition,
+    FadeKind, MasterAudioSpec, SequenceFrameEval, SequencerHistory, SequencerProxyManager, ShotClip,
+    ShotFileFingerprint, ShotOutputSpan, ShotProxyEvent, ShotProxyStatus, ShotSequenceProject, ShotTransition,
     blend_transition_rgba8, compute_proxy_dims, compute_shot_spans, create_blank_shot_file,
     evaluate_sequence_frame, format_timecode, load_proxy_frame_rgba8, load_proxy_thumb_rgba8,
     natural_sort_paths, stat_shot_file, total_output_frames,
+};
+use photocraft_engine::shot_sequencer_export::{
+    SequenceExportConfig, SequenceExportMode, SequenceExportProgress, SequenceExportResult,
+    SequenceVideoFormat, build_sequence_audio_timeline, decode_master_audio_file, run_sequence_export,
 };
 use serde_json::json;
 
@@ -27,6 +35,27 @@ const POLL_INTERVAL_SEC: f64 = 1.5;
 
 type FrameCacheEntry = (PathBuf, usize, u32, u32, Vec<u8>);
 type PreviewUploadKey = (Option<PathBuf>, usize, Option<PathBuf>, usize, u16, u8, u16);
+type MasterAudioLoadResult = Result<(PathBuf, Arc<AudioAsset>), String>;
+type SequenceAudioMixKey = (u64, usize, u64);
+
+enum SequenceExportMsg {
+    Progress(SequenceExportProgress),
+    Finished(Result<SequenceExportResult, String>),
+}
+
+struct SequenceExportWorker {
+    cancel: Arc<AtomicBool>,
+    job_ctx: JobCtx,
+    rx: mpsc::Receiver<SequenceExportMsg>,
+    progress: SequenceExportProgress,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockTick {
+    None,
+    StoppedAtEnd,
+    WrappedToStart,
+}
 
 /// Transient non-serializable runtime caches and background proxy worker handle.
 struct SequencerRuntime {
@@ -35,6 +64,13 @@ struct SequencerRuntime {
     preview_tex: Option<egui::TextureHandle>,
     last_preview_key: Option<PreviewUploadKey>,
     thumb_tex: HashMap<u64, (PathBuf, egui::TextureHandle)>,
+    master_audio_asset: Option<(PathBuf, Arc<AudioAsset>)>,
+    master_audio_loading: Option<mpsc::Receiver<MasterAudioLoadResult>>,
+    shot_audios: HashMap<u64, (ShotFileFingerprint, Arc<AudioTimeline>)>,
+    shot_has_audio: HashMap<u64, bool>,
+    shot_audio_epoch: u64,
+    cached_mix: Option<(SequenceAudioMixKey, Arc<AudioTimeline>)>,
+    export_worker: Option<SequenceExportWorker>,
 }
 
 impl Default for SequencerRuntime {
@@ -45,6 +81,13 @@ impl Default for SequencerRuntime {
             preview_tex: None,
             last_preview_key: None,
             thumb_tex: HashMap::new(),
+            master_audio_asset: None,
+            master_audio_loading: None,
+            shot_audios: HashMap::new(),
+            shot_has_audio: HashMap::new(),
+            shot_audio_epoch: 0,
+            cached_mix: None,
+            export_worker: None,
         }
     }
 }
@@ -107,9 +150,11 @@ pub struct ShotSequencerUiState {
     pub last_sequencer_rect: Option<Rect>,
     pub last_sequencer_layer: Option<egui::LayerId>,
     pub last_sequencer_frame: u64,
+    pub export_modal_open: bool,
+    pub export_cfg: SequenceExportConfig,
+    pub export_summary: Option<(String, bool)>,
     trim_drag: Option<TrimEdgeDrag>,
     reorder_drag: Option<ReorderCardDrag>,
-    transition_popup_clip: Option<u64>,
     runtime: SequencerRuntime,
 }
 
@@ -132,9 +177,11 @@ impl Default for ShotSequencerUiState {
             last_sequencer_rect: None,
             last_sequencer_layer: None,
             last_sequencer_frame: 0,
+            export_modal_open: false,
+            export_cfg: SequenceExportConfig::default(),
+            export_summary: None,
             trim_drag: None,
             reorder_drag: None,
-            transition_popup_clip: None,
             runtime: SequencerRuntime::default(),
         }
     }
@@ -193,8 +240,139 @@ impl ShotSequencerUiState {
             .any(|s| matches!(s, ShotProxyStatus::Queued | ShotProxyStatus::Building { .. }))
     }
 
+    /// Returns `true` when any background task (proxy, master audio decode, or export) is active.
+    pub fn has_active_background_work(&self) -> bool {
+        self.has_active_proxy_jobs()
+            || self.runtime.master_audio_loading.is_some()
+            || self.runtime.export_worker.is_some()
+    }
+
+    /// Returns `true` if `clip_id` has been probed as containing audible audio tracks.
+    pub fn shot_has_audio(&self, clip_id: u64) -> bool {
+        self.runtime.shot_has_audio.get(&clip_id).copied().unwrap_or(false)
+            || self.runtime.shot_audios.contains_key(&clip_id)
+    }
+
     fn ensure_proxy_mgr(&mut self) -> &SequencerProxyManager {
         self.runtime.proxy_mgr.get_or_insert_with(SequencerProxyManager::new)
+    }
+
+    /// Rebuilds or reuses the cached composite [`AudioTimeline`] for live synchronized playback.
+    pub fn ensure_cached_audio_mix(&mut self) -> Arc<AudioTimeline> {
+        let master_ptr = self
+            .runtime
+            .master_audio_asset
+            .as_ref()
+            .map_or(0usize, |(_, a)| Arc::as_ptr(a) as usize);
+        let key: SequenceAudioMixKey = (self.history.revision, master_ptr, self.runtime.shot_audio_epoch);
+        if let Some((cached_key, mix)) = &self.runtime.cached_mix
+            && *cached_key == key
+        {
+            return Arc::clone(mix);
+        }
+        let shot_map: HashMap<u64, Arc<AudioTimeline>> = self
+            .runtime
+            .shot_audios
+            .iter()
+            .map(|(&id, (_, tl))| (id, Arc::clone(tl)))
+            .collect();
+        let master_ref = self.runtime.master_audio_asset.as_ref().map(|(_, a)| a);
+        let mix = Arc::new(build_sequence_audio_timeline(&self.project, master_ref, &shot_map));
+        self.runtime.cached_mix = Some((key, Arc::clone(&mix)));
+        mix
+    }
+
+    fn start_loading_master_audio(&mut self, abs_path: PathBuf) {
+        self.runtime.master_audio_asset = None;
+        self.runtime.cached_mix = None;
+        let (tx, rx) = mpsc::channel::<MasterAudioLoadResult>();
+        let spawn_path = abs_path.clone();
+        let _ = std::thread::Builder::new().name("pc-seq-master-audio".into()).spawn(move || {
+            let res = decode_master_audio_file(&spawn_path)
+                .map(|asset| (spawn_path, asset))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.runtime.master_audio_loading = Some(rx);
+    }
+
+    fn drain_master_audio_load(&mut self) -> bool {
+        let msg = match &self.runtime.master_audio_loading {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.runtime.master_audio_loading = None;
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(res) = msg else { return false };
+        self.runtime.master_audio_loading = None;
+        match res {
+            Ok((path, asset)) => {
+                let name = asset.name.clone();
+                self.runtime.master_audio_asset = Some((path, asset));
+                self.runtime.cached_mix = None;
+                self.status_hint = Some((format!("Loaded master audio: {name}"), false));
+                true
+            }
+            Err(err) => {
+                self.status_hint = Some((err, true));
+                false
+            }
+        }
+    }
+
+    fn drain_export_worker(&mut self) {
+        let mut finished: Option<Result<SequenceExportResult, String>> = None;
+        if let Some(worker) = &mut self.runtime.export_worker {
+            while let Ok(msg) = worker.rx.try_recv() {
+                match msg {
+                    SequenceExportMsg::Progress(p) => worker.progress = p,
+                    SequenceExportMsg::Finished(res) => finished = Some(res),
+                }
+            }
+            let ctx_frac = worker.job_ctx.fraction();
+            if ctx_frac > worker.progress.fraction {
+                worker.progress.fraction = ctx_frac;
+                let msg = worker.job_ctx.message();
+                if !msg.is_empty() {
+                    worker.progress.stage = msg;
+                }
+            }
+        }
+        let Some(res) = finished else { return };
+        self.runtime.export_worker = None;
+        match res {
+            Ok(done) => {
+                let target_name = done
+                    .outputs
+                    .first()
+                    .and_then(|p| {
+                        if done.outputs.len() > 1 {
+                            p.parent().and_then(Path::file_name)
+                        } else {
+                            p.file_name()
+                        }
+                    })
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "output".into());
+                let total_shots = done.shots_rendered.saturating_add(done.shots_reused_from_cache);
+                let msg = format!(
+                    "Exported {total_shots} shots ({} cached, {} rendered) -> {target_name}",
+                    done.shots_reused_from_cache, done.shots_rendered
+                );
+                self.export_summary = Some((msg.clone(), false));
+                self.status_hint = Some((msg, false));
+            }
+            Err(err) => {
+                self.export_summary = Some((err.clone(), true));
+                self.status_hint = Some((err, true));
+            }
+        }
     }
 
     /// Resets to an empty sequence project.
@@ -210,10 +388,16 @@ impl ShotSequencerUiState {
         self.last_fingerprints.clear();
         self.trim_drag = None;
         self.reorder_drag = None;
-        self.transition_popup_clip = None;
+        self.export_summary = None;
         self.runtime.frame_lru.clear();
         self.runtime.last_preview_key = None;
         self.runtime.thumb_tex.clear();
+        self.runtime.master_audio_asset = None;
+        self.runtime.master_audio_loading = None;
+        self.runtime.shot_audios.clear();
+        self.runtime.shot_has_audio.clear();
+        self.runtime.shot_audio_epoch = 0;
+        self.runtime.cached_mix = None;
         self.status_hint = None;
     }
 
@@ -229,10 +413,25 @@ impl ShotSequencerUiState {
         self.play_accum_sec = 0.0;
         self.proxy_status.clear();
         self.last_fingerprints.clear();
+        self.export_summary = None;
         self.runtime.frame_lru.clear();
         self.runtime.last_preview_key = None;
         self.runtime.thumb_tex.clear();
+        self.runtime.master_audio_asset = None;
+        self.runtime.master_audio_loading = None;
+        self.runtime.shot_audios.clear();
+        self.runtime.shot_has_audio.clear();
+        self.runtime.shot_audio_epoch = 0;
+        self.runtime.cached_mix = None;
         self.status_hint = Some((format!("Loaded {}", path.file_name().map_or_else(|| "sequence".into(), |n| n.to_string_lossy().into_owned())), false));
+        if let Some(ma) = &self.project.master_audio
+            && !ma.path.is_empty()
+        {
+            let abs_audio = self.project.resolve_shot_path(self.seq_path.as_deref(), &ma.path);
+            if abs_audio.is_file() {
+                self.start_loading_master_audio(abs_audio);
+            }
+        }
         self.enqueue_all_shots();
         self.clamp_playhead();
         Ok(())
@@ -288,9 +487,14 @@ impl ShotSequencerUiState {
             return;
         };
         let (pw, ph) = compute_proxy_dims(self.project.output_width, self.project.output_height);
+        let need_audio = !self
+            .runtime
+            .shot_audios
+            .get(&clip_id)
+            .is_some_and(|(cached_fp, _)| *cached_fp == fp);
         self.last_fingerprints.insert(clip_id, fp);
         self.proxy_status.insert(clip_id, ShotProxyStatus::Queued);
-        self.ensure_proxy_mgr().enqueue(clip_id, abs, fp, pw, ph);
+        self.ensure_proxy_mgr().enqueue_with_audio(clip_id, abs, fp, pw, ph, need_audio);
     }
 
     /// Enqueues proxy checks/builds for every shot in the sequence.
@@ -333,11 +537,12 @@ impl ShotSequencerUiState {
     }
 
     /// Drains background proxy worker events and updates clip metadata + proxy status.
-    fn drain_proxy_events(&mut self) {
+    fn drain_proxy_events(&mut self) -> bool {
         let events = match &self.runtime.proxy_mgr {
             Some(mgr) => mgr.poll_events(),
-            None => return,
+            None => return false,
         };
+        let mut audio_changed = false;
         for evt in events {
             match evt {
                 ShotProxyEvent::Probed {
@@ -346,9 +551,29 @@ impl ShotSequencerUiState {
                     source_fps,
                     source_width,
                     source_height,
+                    has_audio,
+                    audio,
                 } => {
                     if let Some(shot) = self.project.shots.iter_mut().find(|s| s.id == clip_id) {
                         shot.apply_probed_metadata(source_frames, source_fps, source_width, source_height);
+                    }
+                    self.runtime.shot_has_audio.insert(clip_id, has_audio);
+                    if !has_audio {
+                        if self.runtime.shot_audios.remove(&clip_id).is_some() {
+                            self.runtime.shot_audio_epoch = self.runtime.shot_audio_epoch.saturating_add(1);
+                            self.runtime.cached_mix = None;
+                            audio_changed = true;
+                        }
+                    } else if let Some(tl) = audio {
+                        let fp = self.last_fingerprints.get(&clip_id).copied().unwrap_or(ShotFileFingerprint {
+                            mtime_secs: 0,
+                            mtime_nanos: 0,
+                            file_len: 0,
+                        });
+                        self.runtime.shot_audios.insert(clip_id, (fp, tl));
+                        self.runtime.shot_audio_epoch = self.runtime.shot_audio_epoch.saturating_add(1);
+                        self.runtime.cached_mix = None;
+                        audio_changed = true;
                     }
                     self.clamp_playhead();
                 }
@@ -369,6 +594,7 @@ impl ShotSequencerUiState {
                 }
             }
         }
+        audio_changed
     }
 
     fn fetch_cached_frame(&mut self, cache_dir: &Path, source_frame: usize) -> Option<(u32, u32, Vec<u8>)> {
@@ -418,7 +644,19 @@ struct SequencerCollect {
     add_shots_dialog: bool,
     new_shot_dialog: bool,
     refresh_modified: bool,
+    open_export_modal: bool,
+    close_export_modal: bool,
+    trigger_export_picker: bool,
+    cancel_export: bool,
+    set_export_mode: Option<SequenceExportMode>,
+    set_export_format: Option<SequenceVideoFormat>,
+    set_export_preset: Option<PlayblastVideoPreset>,
+    set_export_encoder: Option<VideoEncoderChoice>,
+    set_export_burn_in: Option<bool>,
+    set_export_burn_in_placement: Option<BurnInPlacement>,
+    set_export_burn_in_note: Option<String>,
     set_output_dims: Option<(u32, u32)>,
+    set_output_dims_coalesced: Option<(u32, u32)>,
     set_output_fps: Option<f32>,
     toggle_play: bool,
     set_loop: Option<bool>,
@@ -432,14 +670,22 @@ struct SequencerCollect {
     relink_clip: Option<u64>,
     remove_clip: Option<u64>,
     set_trim: Option<(u64, usize, usize)>,
-    set_hold_end: Option<(u64, usize)>,
+    set_trim_coalesced: Option<(u64, usize, usize)>,
+    set_hold_end_coalesced: Option<(u64, usize)>,
     set_transition: Option<(u64, ShotTransition)>,
+    set_transition_frames_coalesced: Option<(u64, usize)>,
     set_label_color: Option<(u64, LabelColor)>,
-    set_note: Option<(u64, String)>,
+    set_note_coalesced: Option<(u64, String)>,
+    toggle_shot_audio_mute: Option<u64>,
+    set_shot_audio_gain_coalesced: Option<(u64, f32)>,
+    load_master_audio_dialog: bool,
+    toggle_master_audio_mute: bool,
+    set_master_audio_gain_coalesced: Option<f32>,
+    set_master_audio_offset_coalesced: Option<f64>,
+    clear_master_audio: bool,
     reorder_clip: Option<(usize, usize)>,
     set_trim_drag: Option<Option<TrimEdgeDrag>>,
     set_reorder_drag: Option<Option<ReorderCardDrag>>,
-    set_transition_popup: Option<Option<u64>>,
 }
 
 /// Renders the floating Shot Sequencer window and executes collected intents outside all closures.
@@ -448,18 +694,29 @@ pub(crate) fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
 
-    // Drain background proxy events and run 1.5s modification poll while open.
+    // Drain background proxy/audio/export events and run 1.5s modification poll while open.
     let now = ctx.input(|i| i.time);
-    {
+    let (clock_tick, bg_audio_updated) = {
         let seq = &mut app.ui.timeline.shot_sequencer;
-        seq.drain_proxy_events();
+        let proxy_audio = seq.drain_proxy_events();
+        let master_audio = seq.drain_master_audio_load();
+        seq.drain_export_worker();
         if now - seq.last_poll_time >= POLL_INTERVAL_SEC {
             seq.poll_modified_shots(false);
             seq.last_poll_time = now;
         }
-        advance_playback_clock(seq, ctx);
+        let tick = advance_playback_clock(seq, ctx);
         refresh_preview_texture(seq, ctx);
         refresh_visible_thumbs(seq, ctx);
+        (tick, proxy_audio || master_audio)
+    };
+    match clock_tick {
+        ClockTick::StoppedAtEnd => app.audio_player.stop_external(),
+        ClockTick::WrappedToStart => sync_start_sequencer_audio(app),
+        ClockTick::None if bg_audio_updated && app.ui.timeline.shot_sequencer.playing => {
+            sync_start_sequencer_audio(app);
+        }
+        ClockTick::None => {}
     }
 
     let t = Tokens::get(ctx);
@@ -470,8 +727,8 @@ pub(crate) fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let win_resp = egui::Window::new(title)
         .id(egui::Id::unique("shot-sequencer-window"))
         .open(&mut win_open)
-        .default_size(vec2(880.0, 580.0))
-        .min_size(vec2(560.0, 400.0))
+        .default_size(vec2(900.0, 620.0))
+        .min_size(vec2(580.0, 440.0))
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -479,11 +736,14 @@ pub(crate) fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             draw_top_bar(ui, &t, seq, &mut collect);
             ui.separator();
             let avail_h = ui.available_height();
-            let strip_h = 132.0f32.min((avail_h * 0.34).max(112.0));
-            let mid_h = (avail_h - strip_h - 10.0).max(180.0);
+            let master_h = 42.0;
+            let strip_h = 128.0f32.min(((avail_h - master_h) * 0.34).max(108.0));
+            let mid_h = (avail_h - strip_h - master_h - 18.0).max(160.0);
             draw_middle_area(ui, &t, seq, mid_h, &mut collect);
             ui.separator();
             draw_storyboard_strip(ui, &t, seq, strip_h, &mut collect);
+            ui.separator();
+            draw_master_audio_strip(ui, &t, seq, master_h, &mut collect);
         });
 
     if let Some(inner) = win_resp {
@@ -492,36 +752,78 @@ pub(crate) fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         seq.last_sequencer_layer = Some(inner.response.layer_id);
         seq.last_sequencer_frame = ctx.cumulative_frame_nr();
 
-        // Space toggles play/pause only when Sequencer window is focused and no TextEdit has focus.
         let win_focused = ctx.top_layer_id() == Some(inner.response.layer_id);
-        let text_focused = ctx.egui_wants_keyboard_input();
-        if win_focused && !text_focused && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            collect.toggle_play = true;
+        if win_focused {
+            handle_sequencer_shortcuts(ctx, &mut collect);
         }
+    }
+
+    if app.ui.timeline.shot_sequencer.export_modal_open {
+        draw_export_modal(ctx, &t, &app.ui.timeline.shot_sequencer, &mut collect);
     }
 
     app.ui.timeline.shot_sequencer.open = win_open;
     if !win_open {
         app.ui.timeline.shot_sequencer.playing = false;
+        app.ui.timeline.shot_sequencer.export_modal_open = false;
+        app.audio_player.stop_external();
     }
 
     apply_sequencer_collect(app, ctx, collect);
 
     let seq = &app.ui.timeline.shot_sequencer;
-    if seq.open && (seq.playing || seq.has_active_proxy_jobs()) {
+    if seq.open && (seq.playing || seq.has_active_background_work()) {
         ctx.request_repaint();
     }
 }
 
-fn advance_playback_clock(seq: &mut ShotSequencerUiState, ctx: &egui::Context) {
-    if !seq.playing {
+fn handle_sequencer_shortcuts(ctx: &egui::Context, collect: &mut SequencerCollect) {
+    let save_sc = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+    if ctx.input_mut(|i| i.consume_shortcut(&save_sc)) {
+        collect.save_seq = true;
+    }
+    if ctx.egui_wants_keyboard_input() {
         return;
+    }
+    let redo_shift_z = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    let redo_ctrl_y = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y);
+    let undo_z = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+    if ctx.input_mut(|i| i.consume_shortcut(&redo_shift_z) || i.consume_shortcut(&redo_ctrl_y)) {
+        collect.redo = true;
+    } else if ctx.input_mut(|i| i.consume_shortcut(&undo_z)) {
+        collect.undo = true;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+        collect.toggle_play = true;
+    }
+}
+
+fn sync_start_sequencer_audio(app: &mut PhotocraftApp) {
+    app.ui.timeline.playing = false;
+    let total = app.ui.timeline.shot_sequencer.total_frames();
+    if total == 0 {
+        app.ui.timeline.shot_sequencer.playing = false;
+        app.audio_player.stop_external();
+        return;
+    }
+    let fps = f64::from(app.ui.timeline.shot_sequencer.project.output_fps.clamp(1.0, 120.0));
+    let start_frame = app.ui.timeline.shot_sequencer.playhead_frame;
+    let start_sec = start_frame as f64 / fps;
+    let end_sec = total as f64 / fps;
+    let is_loop = start_frame == 0 && app.ui.timeline.shot_sequencer.loop_playback;
+    let mix = app.ui.timeline.shot_sequencer.ensure_cached_audio_mix();
+    app.audio_player.play_external_timeline(&mix, start_sec, end_sec, is_loop);
+}
+
+fn advance_playback_clock(seq: &mut ShotSequencerUiState, ctx: &egui::Context) -> ClockTick {
+    if !seq.playing {
+        return ClockTick::None;
     }
     let total = seq.total_frames();
     if total == 0 {
         seq.playing = false;
         seq.playhead_frame = 0;
-        return;
+        return ClockTick::StoppedAtEnd;
     }
     let dt = f64::from(ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25));
     let fps = f64::from(seq.project.output_fps.clamp(1.0, 120.0));
@@ -529,20 +831,23 @@ fn advance_playback_clock(seq: &mut ShotSequencerUiState, ctx: &egui::Context) {
     seq.play_accum_sec += dt;
     let steps = (seq.play_accum_sec / frame_dur).floor() as usize;
     if steps == 0 {
-        return;
+        return ClockTick::None;
     }
     seq.play_accum_sec -= (steps as f64) * frame_dur;
     let next = seq.playhead_frame.saturating_add(steps);
     if next >= total {
         if seq.loop_playback {
             seq.playhead_frame = next % total;
+            ClockTick::WrappedToStart
         } else {
             seq.playhead_frame = total - 1;
             seq.playing = false;
             seq.play_accum_sec = 0.0;
+            ClockTick::StoppedAtEnd
         }
     } else {
         seq.playhead_frame = next;
+        ClockTick::None
     }
 }
 
@@ -651,6 +956,10 @@ fn draw_top_bar(ui: &mut egui::Ui, t: &Tokens, seq: &ShotSequencerUiState, c: &m
             c.redo = true;
         }
         ui.separator();
+        if ui.add_enabled(seq.total_frames() > 0, egui::Button::new(tl!("Export..."))).clicked() {
+            c.open_export_modal = true;
+        }
+        ui.separator();
         ui.label(RichText::new(seq.title_label()).strong().color(t.text));
     });
 
@@ -693,7 +1002,7 @@ fn draw_output_and_add_bar(ui: &mut egui::Ui, t: &Tokens, seq: &ShotSequencerUiS
             let w_r = ui.add(egui::DragValue::new(&mut w).range(16..=8192).prefix("W "));
             let h_r = ui.add(egui::DragValue::new(&mut h).range(16..=8192).prefix("H "));
             if (w_r.changed() || h_r.changed()) && (w, h) != cur_dims {
-                c.set_output_dims = Some((w, h));
+                c.set_output_dims_coalesced = Some((w, h));
             }
         }
 
@@ -896,6 +1205,8 @@ fn draw_shot_inspector(ui: &mut egui::Ui, t: &Tokens, seq: &ShotSequencerUiState
         ui.add_space(6.0);
         draw_inspector_transition(ui, shot, c);
         ui.add_space(6.0);
+        draw_inspector_audio(ui, t, shot, seq.shot_has_audio(shot.id), c);
+        ui.add_space(6.0);
         draw_inspector_color_and_note(ui, t, shot, c);
         ui.add_space(8.0);
         draw_inspector_actions(ui, t, shot, status, c);
@@ -917,7 +1228,7 @@ fn draw_inspector_timing(ui: &mut egui::Ui, shot: &ShotClip, c: &mut SequencerCo
             let new_in = in_1.saturating_sub(1).min(max_f.saturating_sub(1));
             let new_out = out_1.clamp(new_in + 1, max_f);
             if new_in != shot.trim_in || new_out != shot.trim_out {
-                c.set_trim = Some((shot.id, new_in, new_out));
+                c.set_trim_coalesced = Some((shot.id, new_in, new_out));
             }
         }
     });
@@ -925,7 +1236,7 @@ fn draw_inspector_timing(ui: &mut egui::Ui, shot: &ShotClip, c: &mut SequencerCo
         ui.label(tl!("Hold End"));
         let rh = ui.add(egui::DragValue::new(&mut hold).range(0..=10_000).prefix("+").suffix("f"));
         if rh.changed() && hold != shot.hold_end {
-            c.set_hold_end = Some((shot.id, hold));
+            c.set_hold_end_coalesced = Some((shot.id, hold));
         }
     });
 }
@@ -957,10 +1268,42 @@ fn draw_inspector_transition(ui: &mut egui::Ui, shot: &ShotClip, c: &mut Sequenc
         ui.horizontal(|ui| {
             ui.label(tl!("Frames"));
             if ui.add(egui::DragValue::new(&mut frames).range(1..=240).suffix("f")).changed() {
-                c.set_transition = Some((shot.id, cur.with_frames(frames)));
+                c.set_transition_frames_coalesced = Some((shot.id, frames));
             }
         });
     }
+}
+
+fn draw_inspector_audio(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    shot: &ShotClip,
+    has_audio: bool,
+    c: &mut SequencerCollect,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(tl!("Shot Audio"));
+        let mute_lbl = if shot.audio_muted { tl!("Muted") } else { tl!("Mute") };
+        let mute_btn = if shot.audio_muted {
+            egui::Button::new(RichText::new(mute_lbl).small().color(t.primary_text)).fill(t.warning)
+        } else {
+            egui::Button::new(RichText::new(mute_lbl).small())
+        };
+        if ui.add(mute_btn).clicked() {
+            c.toggle_shot_audio_mute = Some(shot.id);
+        }
+        let mut gain_pct = (shot.audio_gain.clamp(0.0, 2.0) * 100.0).round() as i32;
+        if ui.add(egui::DragValue::new(&mut gain_pct).range(0..=200).suffix("%")).changed() {
+            c.set_shot_audio_gain_coalesced = Some((shot.id, (gain_pct as f32 / 100.0).clamp(0.0, 2.0)));
+        }
+        let (badge_txt, badge_col) = if has_audio {
+            (tl!("Has Audio"), t.accent_text)
+        } else {
+            (tl!("Silent"), t.text_dim)
+        };
+        ui.label(RichText::new(badge_txt).small().color(badge_col));
+    });
 }
 
 fn draw_inspector_color_and_note(ui: &mut egui::Ui, t: &Tokens, shot: &ShotClip, c: &mut SequencerCollect) {
@@ -996,7 +1339,7 @@ fn draw_inspector_color_and_note(ui: &mut egui::Ui, t: &Tokens, shot: &ShotClip,
         )
         .labelled_by(note_lbl.id);
     if edit_resp.changed() && note != shot.note {
-        c.set_note = Some((shot.id, note));
+        c.set_note_coalesced = Some((shot.id, note));
     }
 }
 
@@ -1055,7 +1398,7 @@ fn draw_storyboard_strip(ui: &mut egui::Ui, t: &Tokens, seq: &ShotSequencerUiSta
                     let rect = draw_shot_card(ui, t, seq, idx, shot, span, c);
                     card_rects.push((idx, rect));
                     if idx + 1 < seq.project.shots.len() {
-                        draw_transition_junction(ui, t, seq, idx, shot, c);
+                        draw_transition_junction(ui, t, idx, shot, c);
                     }
                 }
             });
@@ -1301,7 +1644,6 @@ fn paint_trim_badge(ui: &egui::Ui, t: &Tokens, rect: Rect, td: TrimEdgeDrag) {
 fn draw_transition_junction(
     ui: &mut egui::Ui,
     t: &Tokens,
-    seq: &ShotSequencerUiState,
     idx: usize,
     shot: &ShotClip,
     c: &mut SequencerCollect,
@@ -1319,27 +1661,313 @@ fn draw_transition_junction(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, access_name.clone()));
     if resp.clicked() {
         c.set_transition = Some((shot.id, shot.transition_out.next_cycle()));
-    } else if resp.secondary_clicked() {
-        let next = if seq.transition_popup_clip == Some(shot.id) { None } else { Some(shot.id) };
-        c.set_transition_popup = Some(next);
     }
-    if seq.transition_popup_clip == Some(shot.id) {
-        resp.context_menu(|ui| {
-            let cur = shot.transition_out;
-            for opt in [
-                ShotTransition::Cut,
-                ShotTransition::CrossDissolve { frames: cur.frames().clamp(1, 240).max(8) },
-                ShotTransition::FadeToBlack { frames: cur.frames().clamp(1, 240).max(6) },
-                ShotTransition::FadeToWhite { frames: cur.frames().clamp(1, 240).max(6) },
-            ] {
-                if ui.button(opt.label()).clicked() {
-                    c.set_transition = Some((shot.id, opt));
-                    c.set_transition_popup = Some(None);
-                    ui.close();
+    resp.context_menu(|ui| {
+        let cur = shot.transition_out;
+        for opt in [
+            ShotTransition::Cut,
+            ShotTransition::CrossDissolve { frames: cur.frames().clamp(1, 240).max(8) },
+            ShotTransition::FadeToBlack { frames: cur.frames().clamp(1, 240).max(6) },
+            ShotTransition::FadeToWhite { frames: cur.frames().clamp(1, 240).max(6) },
+        ] {
+            if ui.button(opt.label()).clicked() {
+                c.set_transition = Some((shot.id, opt));
+                ui.close();
+            }
+        }
+    });
+}
+
+fn draw_master_audio_strip(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    seq: &ShotSequencerUiState,
+    height: f32,
+    c: &mut SequencerCollect,
+) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        crate::icons::paint(ui, icon_rect, "audio-wave", 14.0, t.accent);
+        ui.label(RichText::new(tl!("Master Audio")).strong().small().color(t.text));
+        if ui.button(tl!("Load...")).clicked() {
+            c.load_master_audio_dialog = true;
+        }
+        if let Some(ma) = &seq.project.master_audio {
+            draw_master_audio_controls(ui, t, ma, c);
+        }
+        let wf_w = ui.available_width().max(80.0);
+        draw_master_audio_waveform(ui, t, seq, vec2(wf_w, (height - 8.0).max(24.0)), c);
+    });
+}
+
+fn draw_master_audio_controls(ui: &mut egui::Ui, t: &Tokens, ma: &MasterAudioSpec, c: &mut SequencerCollect) {
+    let fname = Path::new(&ma.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "audio".into());
+    let short_name = if fname.chars().count() > 16 {
+        let head: String = fname.chars().take(13).collect();
+        format!("{head}...")
+    } else {
+        fname
+    };
+    ui.label(RichText::new(short_name).small().color(t.text_dim));
+
+    let mute_btn = if ma.muted {
+        egui::Button::new(RichText::new("M").small().color(t.primary_text)).fill(t.warning)
+    } else {
+        egui::Button::new(RichText::new("M").small())
+    };
+    let mute_resp = ui.add(mute_btn).on_hover_text(tl!("Mute Master Audio"));
+    mute_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mute Master Audio"));
+    if mute_resp.clicked() {
+        c.toggle_master_audio_mute = true;
+    }
+
+    let mut gain_pct = (ma.gain.clamp(0.0, 2.0) * 100.0).round() as i32;
+    if ui.add(egui::DragValue::new(&mut gain_pct).range(0..=200).prefix("Vol ").suffix("%")).changed() {
+        c.set_master_audio_gain_coalesced = Some((gain_pct as f32 / 100.0).clamp(0.0, 2.0));
+    }
+
+    let mut offset = ma.offset_sec.clamp(-600.0, 600.0);
+    if ui.add(egui::DragValue::new(&mut offset).range(-600.0..=600.0).speed(0.1).prefix("Off ").suffix("s")).changed() {
+        c.set_master_audio_offset_coalesced = Some(offset);
+    }
+
+    if crate::icons::button(ui, "x", 18.0, false, tl!("Clear Master Audio")).clicked() {
+        c.clear_master_audio = true;
+    }
+}
+
+fn draw_master_audio_waveform(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    seq: &ShotSequencerUiState,
+    size: egui::Vec2,
+    c: &mut SequencerCollect,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    ui.painter().rect_filled(rect, CornerRadius::same(3), t.field);
+    ui.painter().rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+
+    let total = seq.total_frames();
+    if let (Some(ma), Some((_, asset))) = (&seq.project.master_audio, &seq.runtime.master_audio_asset) {
+        let fps = f64::from(seq.project.output_fps.clamp(1.0, 120.0));
+        let total_sec = if total > 0 { total as f64 / fps } else { asset.duration_seconds().max(0.1) };
+        let cols = (rect.width().floor() as usize).clamp(16, 360);
+        let step_sec = total_sec / cols as f64;
+        let start_src_sec = -ma.offset_sec;
+        let mut peaks = Vec::with_capacity(cols);
+        asset.query_min_max_uniform(start_src_sec, step_sec, cols, &mut peaks);
+
+        let mid_y = rect.center().y;
+        let half_h = (rect.height() * 0.44).max(2.0);
+        let wf_col = if ma.muted { t.text_dim.gamma_multiply(0.35) } else { t.accent.gamma_multiply(0.85) };
+        let col_w = rect.width() / cols as f32;
+        for (i, &(lo, hi)) in peaks.iter().enumerate() {
+            let amp_lo = (lo.clamp(-1.0, 0.0).abs() * half_h).max(0.5);
+            let amp_hi = (hi.clamp(0.0, 1.0) * half_h).max(0.5);
+            if lo == 0.0 && hi == 0.0 {
+                continue;
+            }
+            let x = rect.left() + (i as f32 + 0.5) * col_w;
+            ui.painter().line_segment([pos2(x, mid_y - amp_hi), pos2(x, mid_y + amp_lo)], Stroke::new(1.0, wf_col));
+        }
+    } else if seq.runtime.master_audio_loading.is_some() {
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tl!("Decoding master audio..."), egui::FontId::proportional(11.0), t.text_dim);
+    } else {
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tl!("No master audio loaded"), egui::FontId::proportional(11.0), t.text_dim);
+    }
+
+    if total > 0 {
+        let frac = if total <= 1 { 0.0 } else { seq.playhead_frame as f32 / (total - 1) as f32 };
+        let px = rect.left() + frac.clamp(0.0, 1.0) * rect.width();
+        ui.painter().line_segment([pos2(px, rect.top() + 1.0), pos2(px, rect.bottom() - 1.0)], Stroke::new(1.5, t.accent));
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let norm = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            let target = (norm * (total.saturating_sub(1) as f32)).round() as usize;
+            c.jump_frame = Some(target);
+        }
+    }
+}
+
+fn platform_encoder_choices() -> &'static [VideoEncoderChoice] {
+    if cfg!(windows) {
+        &[
+            VideoEncoderChoice::Auto,
+            VideoEncoderChoice::Cpu,
+            VideoEncoderChoice::Nvenc,
+            VideoEncoderChoice::Amf,
+            VideoEncoderChoice::Qsv,
+            VideoEncoderChoice::MediaFoundation,
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[VideoEncoderChoice::Auto, VideoEncoderChoice::Cpu, VideoEncoderChoice::VideoToolbox]
+    } else {
+        &[VideoEncoderChoice::Auto, VideoEncoderChoice::Cpu, VideoEncoderChoice::Nvenc, VideoEncoderChoice::Qsv]
+    }
+}
+
+fn encoder_choice_label(enc: VideoEncoderChoice) -> &'static str {
+    match enc {
+        VideoEncoderChoice::Auto => "Auto (GPU -> CPU)",
+        VideoEncoderChoice::Cpu => "CPU (libx264)",
+        VideoEncoderChoice::Nvenc => "NVIDIA NVENC",
+        VideoEncoderChoice::Amf => "AMD AMF",
+        VideoEncoderChoice::Qsv => "Intel QSV",
+        VideoEncoderChoice::MediaFoundation => "Windows Media Foundation (GPU)",
+        VideoEncoderChoice::VideoToolbox => "Apple VideoToolbox",
+    }
+}
+
+fn video_preset_label(p: PlayblastVideoPreset) -> &'static str {
+    match p {
+        PlayblastVideoPreset::Fast => "Fast",
+        PlayblastVideoPreset::Balanced => "Balanced",
+        PlayblastVideoPreset::High => "High",
+    }
+}
+
+fn draw_export_modal(ctx: &egui::Context, t: &Tokens, seq: &ShotSequencerUiState, c: &mut SequencerCollect) {
+    let mut open = seq.export_modal_open;
+    let running = seq.runtime.export_worker.is_some();
+    egui::Window::new(tl!("Export Sequence"))
+        .id(egui::Id::unique("shot-seq-export-modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(380.0)
+        .show(ctx, |ui| {
+            draw_export_modal_options(ui, seq, running, c);
+            ui.separator();
+            draw_export_modal_footer(ui, t, seq, c);
+        });
+    if !open && !running {
+        c.close_export_modal = true;
+    }
+}
+
+fn draw_export_modal_options(ui: &mut egui::Ui, seq: &ShotSequencerUiState, running: bool, c: &mut SequencerCollect) {
+    let cfg = &seq.export_cfg;
+    ui.add_enabled_ui(!running, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(tl!("Mode"));
+            for mode in [SequenceExportMode::FullFilm, SequenceExportMode::BatchShots] {
+                if ui.selectable_label(cfg.mode == mode, mode.label()).clicked() && cfg.mode != mode {
+                    c.set_export_mode = Some(mode);
                 }
             }
         });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(tl!("Format"));
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique("seq-exp-format"))
+                .selected_text(cfg.format.label())
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for fmt in [SequenceVideoFormat::Mp4, SequenceVideoFormat::Mov] {
+                        if ui.selectable_label(cfg.format == fmt, fmt.label()).clicked() && cfg.format != fmt {
+                            c.set_export_format = Some(fmt);
+                        }
+                    }
+                });
+            ui.label(tl!("Preset"));
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique("seq-exp-preset"))
+                .selected_text(video_preset_label(cfg.video_preset))
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for preset in [PlayblastVideoPreset::Fast, PlayblastVideoPreset::Balanced, PlayblastVideoPreset::High] {
+                        if ui.selectable_label(cfg.video_preset == preset, video_preset_label(preset)).clicked()
+                            && cfg.video_preset != preset
+                        {
+                            c.set_export_preset = Some(preset);
+                        }
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(tl!("Encoder"));
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique("seq-exp-encoder"))
+                .selected_text(encoder_choice_label(cfg.encoder))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for &enc in platform_encoder_choices() {
+                        if ui.selectable_label(cfg.encoder == enc, encoder_choice_label(enc)).clicked() && cfg.encoder != enc {
+                            c.set_export_encoder = Some(enc);
+                        }
+                    }
+                });
+        });
+        ui.add_space(6.0);
+        let mut burn_en = cfg.burn_in_enabled;
+        if ui.checkbox(&mut burn_en, tl!("Film Burn-In Overlay")).changed() {
+            c.set_export_burn_in = Some(burn_en);
+        }
+        if cfg.burn_in_enabled {
+            ui.horizontal(|ui| {
+                ui.label(tl!("Placement"));
+                craft_ui::ComboBox::from_id_salt(egui::Id::unique("seq-exp-burn-place"))
+                    .selected_text(cfg.burn_in_placement.label())
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for pl in [BurnInPlacement::OutsideFrame, BurnInPlacement::Overlay] {
+                            if ui.selectable_label(cfg.burn_in_placement == pl, pl.label()).clicked()
+                                && cfg.burn_in_placement != pl
+                            {
+                                c.set_export_burn_in_placement = Some(pl);
+                            }
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                let lbl = ui.label(tl!("Custom Note"));
+                let mut note = cfg.burn_in_note.clone();
+                if ui
+                    .add(egui::TextEdit::singleline(&mut note).desired_width(220.0).char_limit(96))
+                    .labelled_by(lbl.id)
+                    .changed()
+                {
+                    c.set_export_burn_in_note = Some(note);
+                }
+            });
+        }
+    });
+}
+
+fn draw_export_modal_footer(ui: &mut egui::Ui, t: &Tokens, seq: &ShotSequencerUiState, c: &mut SequencerCollect) {
+    if let Some(worker) = &seq.runtime.export_worker {
+        ui.add(egui::ProgressBar::new(worker.progress.fraction.clamp(0.0, 1.0)).show_percentage());
+        ui.label(RichText::new(&worker.progress.stage).small().color(t.text_dim));
+        ui.add_space(4.0);
+        if ui.button(tl!("Cancel")).clicked() {
+            c.cancel_export = true;
+        }
+        return;
     }
+    if let Some((msg, is_err)) = &seq.export_summary {
+        let col = if *is_err { t.warning } else { t.accent_text };
+        ui.label(RichText::new(msg).small().color(col));
+        ui.add_space(4.0);
+    }
+    ui.horizontal(|ui| {
+        let btn_lbl = match seq.export_cfg.mode {
+            SequenceExportMode::FullFilm => tl!("Export Film..."),
+            SequenceExportMode::BatchShots => tl!("Choose Folder & Export..."),
+        };
+        let can_export = seq.total_frames() > 0;
+        let primary = egui::Button::new(RichText::new(btn_lbl).color(t.primary_text)).fill(t.primary_bg);
+        if ui.add_enabled(can_export, primary).clicked() {
+            c.trigger_export_picker = true;
+        }
+        if ui.button(tl!("Close")).clicked() {
+            c.close_export_modal = true;
+        }
+    });
 }
 
 fn update_reorder_target_from_pointer(
@@ -1378,66 +2006,90 @@ fn paint_reorder_insertion_bar(ui: &egui::Ui, t: &Tokens, card_rects: &[(usize, 
 
 fn apply_sequencer_collect(app: &mut PhotocraftApp, ctx: &egui::Context, c: SequencerCollect) {
     apply_sequencer_drag_and_nav(app, &c);
-    apply_sequencer_project_edits(app, &c);
+    let audio_edited = apply_sequencer_project_edits(app, &c);
+    apply_sequencer_export_modal_actions(app, &c);
     apply_sequencer_file_actions(app, ctx, &c);
+    if audio_edited && app.ui.timeline.shot_sequencer.playing {
+        sync_start_sequencer_audio(app);
+    }
 }
 
 fn apply_sequencer_drag_and_nav(app: &mut PhotocraftApp, c: &SequencerCollect) {
-    let seq = &mut app.ui.timeline.shot_sequencer;
-    if let Some(td) = c.set_trim_drag {
-        seq.trim_drag = td;
-    }
-    if let Some(rd) = c.set_reorder_drag {
-        seq.reorder_drag = rd;
-    }
-    if let Some(tp) = c.set_transition_popup {
-        seq.transition_popup_clip = tp;
-    }
-    if let Some(id) = c.select_clip {
-        seq.selected_clip_id = Some(id);
-    }
-    if let Some(lp) = c.set_loop {
-        seq.loop_playback = lp;
-    }
-    if c.toggle_play {
-        if seq.total_frames() > 0 {
-            seq.playing = !seq.playing;
-            seq.play_accum_sec = 0.0;
-        } else {
-            seq.playing = false;
+    let mut start_audio = false;
+    let mut stop_audio = false;
+    {
+        let seq = &mut app.ui.timeline.shot_sequencer;
+        if let Some(td) = c.set_trim_drag {
+            seq.trim_drag = td;
         }
-    }
-    if let Some(frame) = c.jump_frame {
-        seq.playing = false;
-        seq.playhead_frame = frame;
-        seq.clamp_playhead();
-    }
-    if c.prev_shot || c.next_shot {
-        seq.playing = false;
-        let spans = compute_shot_spans(&seq.project);
-        let cur = seq.playhead_frame;
-        if c.prev_shot {
-            if let Some(prev) = spans.iter().rev().find(|s| s.start_out < cur) {
-                seq.playhead_frame = prev.start_out;
-            } else {
-                seq.playhead_frame = 0;
+        if let Some(rd) = c.set_reorder_drag {
+            seq.reorder_drag = rd;
+        }
+        if let Some(id) = c.select_clip {
+            seq.selected_clip_id = Some(id);
+        }
+        if let Some(lp) = c.set_loop {
+            seq.loop_playback = lp;
+            if seq.playing {
+                start_audio = true;
             }
-        } else if let Some(next) = spans.iter().find(|s| s.start_out > cur) {
-            seq.playhead_frame = next.start_out;
         }
-        seq.clamp_playhead();
+        if c.toggle_play {
+            if seq.total_frames() > 0 {
+                seq.playing = !seq.playing;
+                seq.play_accum_sec = 0.0;
+                if seq.playing {
+                    start_audio = true;
+                } else {
+                    stop_audio = true;
+                }
+            } else {
+                seq.playing = false;
+                stop_audio = true;
+            }
+        }
+        if let Some(frame) = c.jump_frame {
+            seq.playing = false;
+            seq.playhead_frame = frame;
+            seq.clamp_playhead();
+            stop_audio = true;
+        }
+        if c.prev_shot || c.next_shot {
+            seq.playing = false;
+            let spans = compute_shot_spans(&seq.project);
+            let cur = seq.playhead_frame;
+            if c.prev_shot {
+                if let Some(prev) = spans.iter().rev().find(|s| s.start_out < cur) {
+                    seq.playhead_frame = prev.start_out;
+                } else {
+                    seq.playhead_frame = 0;
+                }
+            } else if let Some(next) = spans.iter().find(|s| s.start_out > cur) {
+                seq.playhead_frame = next.start_out;
+            }
+            seq.clamp_playhead();
+            stop_audio = true;
+        }
+    }
+    if stop_audio {
+        app.audio_player.stop_external();
+    } else if start_audio {
+        sync_start_sequencer_audio(app);
     }
 }
 
-fn apply_sequencer_project_edits(app: &mut PhotocraftApp, c: &SequencerCollect) {
+fn apply_sequencer_project_edits(app: &mut PhotocraftApp, c: &SequencerCollect) -> bool {
     let seq = &mut app.ui.timeline.shot_sequencer;
+    let mut audio_edited = false;
     if c.undo && seq.history.undo(&mut seq.project) {
         seq.clamp_playhead();
         seq.enqueue_all_shots();
+        audio_edited = true;
     }
     if c.redo && seq.history.redo(&mut seq.project) {
         seq.clamp_playhead();
         seq.enqueue_all_shots();
+        audio_edited = true;
     }
     if let Some((w, h)) = c.set_output_dims {
         let before = seq.project.clone();
@@ -1448,20 +2100,33 @@ fn apply_sequencer_project_edits(app: &mut PhotocraftApp, c: &SequencerCollect) 
         seq.runtime.last_preview_key = None;
         seq.enqueue_all_shots();
     }
+    if let Some((w, h)) = c.set_output_dims_coalesced {
+        let before = seq.project.clone();
+        seq.project.output_width = w.clamp(16, 8192);
+        seq.project.output_height = h.clamp(16, 8192);
+        seq.history.record_edit_coalesced("output_dims", before);
+        seq.runtime.frame_lru.clear();
+        seq.runtime.last_preview_key = None;
+        seq.enqueue_all_shots();
+    }
     if let Some(fps) = c.set_output_fps {
         let before = seq.project.clone();
         seq.project.output_fps = fps.clamp(1.0, 120.0);
         seq.history.record_edit(before);
         seq.clamp_playhead();
+        audio_edited = true;
     }
-    apply_sequencer_clip_prop_edits(seq, c);
-    apply_sequencer_clip_list_edits(seq, c);
+    audio_edited |= apply_sequencer_clip_prop_edits(seq, c);
+    audio_edited |= apply_sequencer_master_audio_edits(seq, c);
+    audio_edited |= apply_sequencer_clip_list_edits(seq, c);
     if c.refresh_modified {
         seq.poll_modified_shots(true);
     }
+    audio_edited
 }
 
-fn apply_sequencer_clip_prop_edits(seq: &mut ShotSequencerUiState, c: &SequencerCollect) {
+fn apply_sequencer_clip_prop_edits(seq: &mut ShotSequencerUiState, c: &SequencerCollect) -> bool {
+    let mut audio_edited = false;
     if let Some((id, tin, tout)) = c.set_trim {
         let before = seq.project.clone();
         if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
@@ -1470,15 +2135,28 @@ fn apply_sequencer_clip_prop_edits(seq: &mut ShotSequencerUiState, c: &Sequencer
             shot.sanitize();
             seq.history.record_edit(before);
             seq.clamp_playhead();
+            audio_edited = true;
         }
     }
-    if let Some((id, hold)) = c.set_hold_end {
+    if let Some((id, tin, tout)) = c.set_trim_coalesced {
+        let before = seq.project.clone();
+        if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
+            shot.trim_in = tin;
+            shot.trim_out = tout;
+            shot.sanitize();
+            seq.history.record_edit_coalesced(&format!("trim:{id}"), before);
+            seq.clamp_playhead();
+            audio_edited = true;
+        }
+    }
+    if let Some((id, hold)) = c.set_hold_end_coalesced {
         let before = seq.project.clone();
         if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
             shot.hold_end = hold;
             shot.sanitize();
-            seq.history.record_edit(before);
+            seq.history.record_edit_coalesced(&format!("hold:{id}"), before);
             seq.clamp_playhead();
+            audio_edited = true;
         }
     }
     if let Some((id, tr)) = c.set_transition {
@@ -1487,6 +2165,16 @@ fn apply_sequencer_clip_prop_edits(seq: &mut ShotSequencerUiState, c: &Sequencer
             shot.transition_out = tr.sanitized();
             seq.history.record_edit(before);
             seq.clamp_playhead();
+            audio_edited = true;
+        }
+    }
+    if let Some((id, frames)) = c.set_transition_frames_coalesced {
+        let before = seq.project.clone();
+        if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
+            shot.transition_out = shot.transition_out.with_frames(frames).sanitized();
+            seq.history.record_edit_coalesced(&format!("tr_frames:{id}"), before);
+            seq.clamp_playhead();
+            audio_edited = true;
         }
     }
     if let Some((id, color)) = c.set_label_color {
@@ -1496,23 +2184,86 @@ fn apply_sequencer_clip_prop_edits(seq: &mut ShotSequencerUiState, c: &Sequencer
             seq.history.record_edit(before);
         }
     }
-    if let Some((id, note)) = &c.set_note {
+    if let Some((id, note)) = &c.set_note_coalesced {
         let before = seq.project.clone();
         if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == *id) {
             shot.note = note.clone();
             shot.sanitize();
-            seq.history.record_edit(before);
+            seq.history.record_edit_coalesced(&format!("note:{id}"), before);
         }
     }
+    if let Some(id) = c.toggle_shot_audio_mute {
+        let before = seq.project.clone();
+        if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
+            shot.audio_muted = !shot.audio_muted;
+            seq.history.record_edit(before);
+            audio_edited = true;
+        }
+    }
+    if let Some((id, gain)) = c.set_shot_audio_gain_coalesced {
+        let before = seq.project.clone();
+        if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
+            shot.audio_gain = gain.clamp(0.0, 2.0);
+            seq.history.record_edit_coalesced(&format!("shot_audio_gain:{id}"), before);
+            audio_edited = true;
+        }
+    }
+    audio_edited
 }
 
-fn apply_sequencer_clip_list_edits(seq: &mut ShotSequencerUiState, c: &SequencerCollect) {
+fn apply_sequencer_master_audio_edits(seq: &mut ShotSequencerUiState, c: &SequencerCollect) -> bool {
+    let mut edited = false;
+    if c.toggle_master_audio_mute
+        && seq.project.master_audio.is_some()
+    {
+        let before = seq.project.clone();
+        if let Some(ma) = &mut seq.project.master_audio {
+            ma.muted = !ma.muted;
+        }
+        seq.history.record_edit(before);
+        edited = true;
+    }
+    if let Some(gain) = c.set_master_audio_gain_coalesced
+        && seq.project.master_audio.is_some()
+    {
+        let before = seq.project.clone();
+        if let Some(ma) = &mut seq.project.master_audio {
+            ma.gain = gain.clamp(0.0, 2.0);
+        }
+        seq.history.record_edit_coalesced("master_audio_gain", before);
+        edited = true;
+    }
+    if let Some(offset) = c.set_master_audio_offset_coalesced
+        && seq.project.master_audio.is_some()
+    {
+        let before = seq.project.clone();
+        if let Some(ma) = &mut seq.project.master_audio {
+            ma.offset_sec = offset.clamp(-600.0, 600.0);
+        }
+        seq.history.record_edit_coalesced("master_audio_offset", before);
+        edited = true;
+    }
+    if c.clear_master_audio && seq.project.master_audio.is_some() {
+        let before = seq.project.clone();
+        seq.project.master_audio = None;
+        seq.runtime.master_audio_asset = None;
+        seq.runtime.master_audio_loading = None;
+        seq.runtime.cached_mix = None;
+        seq.history.record_edit(before);
+        edited = true;
+    }
+    edited
+}
+
+fn apply_sequencer_clip_list_edits(seq: &mut ShotSequencerUiState, c: &SequencerCollect) -> bool {
+    let mut audio_edited = false;
     if let Some(id) = c.toggle_enable_clip {
         let before = seq.project.clone();
         if let Some(shot) = seq.project.shots.iter_mut().find(|s| s.id == id) {
             shot.enabled = !shot.enabled;
             seq.history.record_edit(before);
             seq.clamp_playhead();
+            audio_edited = true;
         }
     }
     if let Some(id) = c.duplicate_clip
@@ -1528,6 +2279,7 @@ fn apply_sequencer_clip_list_edits(seq: &mut ShotSequencerUiState, c: &Sequencer
         seq.selected_clip_id = Some(new_id);
         seq.enqueue_clip(new_id);
         seq.clamp_playhead();
+        audio_edited = true;
     }
     if let Some(id) = c.remove_clip
         && let Some(pos) = seq.project.shots.iter().position(|s| s.id == id)
@@ -1537,9 +2289,14 @@ fn apply_sequencer_clip_list_edits(seq: &mut ShotSequencerUiState, c: &Sequencer
         seq.proxy_status.remove(&id);
         seq.last_fingerprints.remove(&id);
         seq.runtime.thumb_tex.remove(&id);
+        seq.runtime.shot_audios.remove(&id);
+        seq.runtime.shot_has_audio.remove(&id);
+        seq.runtime.shot_audio_epoch = seq.runtime.shot_audio_epoch.saturating_add(1);
+        seq.runtime.cached_mix = None;
         seq.history.record_edit(before);
         seq.selected_clip_id = seq.project.shots.get(pos.min(seq.project.shots.len().saturating_sub(1))).map(|s| s.id);
         seq.clamp_playhead();
+        audio_edited = true;
     }
     if let Some((from, to)) = c.reorder_clip
         && from < seq.project.shots.len()
@@ -1551,12 +2308,56 @@ fn apply_sequencer_clip_list_edits(seq: &mut ShotSequencerUiState, c: &Sequencer
         seq.project.shots.insert(to, moved);
         seq.history.record_edit(before);
         seq.clamp_playhead();
+        audio_edited = true;
+    }
+    audio_edited
+}
+
+fn apply_sequencer_export_modal_actions(app: &mut PhotocraftApp, c: &SequencerCollect) {
+    let seq = &mut app.ui.timeline.shot_sequencer;
+    if c.open_export_modal {
+        seq.export_modal_open = true;
+        seq.export_summary = None;
+    }
+    if c.close_export_modal && seq.runtime.export_worker.is_none() {
+        seq.export_modal_open = false;
+    }
+    if let Some(mode) = c.set_export_mode {
+        seq.export_cfg.mode = mode;
+    }
+    if let Some(fmt) = c.set_export_format {
+        seq.export_cfg.format = fmt;
+    }
+    if let Some(preset) = c.set_export_preset {
+        seq.export_cfg.video_preset = preset;
+    }
+    if let Some(enc) = c.set_export_encoder {
+        seq.export_cfg.encoder = enc;
+    }
+    if let Some(en) = c.set_export_burn_in {
+        seq.export_cfg.burn_in_enabled = en;
+    }
+    if let Some(pl) = c.set_export_burn_in_placement {
+        seq.export_cfg.burn_in_placement = pl;
+    }
+    if let Some(note) = &c.set_export_burn_in_note {
+        seq.export_cfg.burn_in_note = note.clone();
+    }
+    if c.cancel_export
+        && let Some(worker) = &seq.runtime.export_worker
+    {
+        worker.cancel.store(true, Ordering::Release);
+        worker.job_ctx.cancel();
+    }
+    if c.trigger_export_picker {
+        trigger_export_dialog(app);
     }
 }
 
 fn apply_sequencer_file_actions(app: &mut PhotocraftApp, _ctx: &egui::Context, c: &SequencerCollect) {
     if c.new_seq {
         app.ui.timeline.shot_sequencer.reset_new();
+        app.audio_player.stop_external();
     }
     if c.save_seq {
         if let Some(path) = app.ui.timeline.shot_sequencer.seq_path.clone() {
@@ -1581,6 +2382,9 @@ fn apply_sequencer_file_actions(app: &mut PhotocraftApp, _ctx: &egui::Context, c
     }
     if c.new_shot_dialog {
         trigger_new_shot_dialog(app);
+    }
+    if c.load_master_audio_dialog {
+        trigger_load_master_audio_dialog(app);
     }
     if let Some(clip_id) = c.open_clip_tab {
         open_clip_in_tab(app, clip_id);
@@ -1612,13 +2416,140 @@ fn trigger_open_seq_dialog(app: &mut PhotocraftApp) {
         |app, answer| {
             if let FileDialogAnswer::Paths(paths) = answer
                 && let Some(first) = paths.first()
-                && let Err(e) = app.ui.timeline.shot_sequencer.load_sequence_path(Path::new(first))
             {
-                app.ui.timeline.shot_sequencer.status_hint = Some((e, true));
+                app.audio_player.stop_external();
+                if let Err(e) = app.ui.timeline.shot_sequencer.load_sequence_path(Path::new(first)) {
+                    app.ui.timeline.shot_sequencer.status_hint = Some((e, true));
+                }
             }
             Ok(json!({}))
         },
     );
+}
+
+fn trigger_load_master_audio_dialog(app: &mut PhotocraftApp) {
+    let initial_dir = initial_seq_dir(app);
+    let _ = app.ask_file(
+        FileDialogRequest::Open {
+            multiple: false,
+            initial_dir,
+            extensions: Some(vec!["wav".into(), "mp3".into(), "ogg".into(), "flac".into()]),
+        },
+        |app, answer| {
+            if let FileDialogAnswer::Paths(paths) = answer
+                && let Some(first) = paths.first()
+            {
+                let path = PathBuf::from(first);
+                let seq = &mut app.ui.timeline.shot_sequencer;
+                let before = seq.project.clone();
+                seq.project.master_audio = Some(MasterAudioSpec {
+                    path: first.replace('\\', "/"),
+                    offset_sec: 0.0,
+                    gain: 1.0,
+                    muted: false,
+                });
+                seq.history.record_edit(before);
+                seq.start_loading_master_audio(path);
+            }
+            Ok(json!({}))
+        },
+    );
+}
+
+fn trigger_export_dialog(app: &mut PhotocraftApp) {
+    let (mode, ext, stem) = {
+        let seq = &app.ui.timeline.shot_sequencer;
+        let stem = seq
+            .seq_path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Sequence".into());
+        (seq.export_cfg.mode, seq.export_cfg.format.ext(), stem)
+    };
+    match mode {
+        SequenceExportMode::FullFilm => {
+            let suggested = format!("{stem}.{ext}");
+            let _ = app.pick_export(&suggested, |app, path| {
+                start_sequence_export_worker(app, PathBuf::from(path));
+                Ok(json!({}))
+            });
+        }
+        SequenceExportMode::BatchShots => {
+            let _ = app.ask_folder(|app, folder| {
+                start_sequence_export_worker(app, PathBuf::from(folder));
+                Ok(json!({}))
+            });
+        }
+    }
+}
+
+fn start_sequence_export_worker(app: &mut PhotocraftApp, out_path: PathBuf) {
+    app.ui.timeline.shot_sequencer.playing = false;
+    app.audio_player.stop_external();
+
+    let configured_ffmpeg = app.session.prefs().export.ffmpeg_path.clone();
+    let seq = &mut app.ui.timeline.shot_sequencer;
+    if seq.runtime.export_worker.is_some() {
+        return;
+    }
+    let mut cfg = seq.export_cfg.clone();
+    cfg.configured_ffmpeg = configured_ffmpeg;
+    cfg.out_path = out_path;
+
+    let project = seq.project.clone();
+    let seq_path = seq.seq_path.clone();
+    let master_asset = seq.runtime.master_audio_asset.as_ref().map(|(_, a)| Arc::clone(a));
+    let shot_audios: HashMap<u64, Arc<AudioTimeline>> = seq
+        .runtime
+        .shot_audios
+        .iter()
+        .map(|(&id, (_, tl))| (id, Arc::clone(tl)))
+        .collect();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job_ctx = JobCtx::new();
+    let (tx, rx) = mpsc::channel::<SequenceExportMsg>();
+    let bg_cancel = Arc::clone(&cancel);
+    let bg_ctx = job_ctx.clone();
+
+    let spawned = std::thread::Builder::new().name("pc-seq-export".into()).spawn(move || {
+        let mut on_progress = |p: SequenceExportProgress| {
+            if bg_cancel.load(Ordering::Acquire) {
+                bg_ctx.cancel();
+            }
+            let _ = tx.send(SequenceExportMsg::Progress(p));
+        };
+        let res = run_sequence_export(
+            &project,
+            seq_path.as_deref(),
+            master_asset.as_ref(),
+            &shot_audios,
+            &cfg,
+            &bg_ctx,
+            &mut on_progress,
+        )
+        .map_err(|e| e.to_string());
+        let _ = tx.send(SequenceExportMsg::Finished(res));
+    });
+
+    match spawned {
+        Ok(_) => {
+            seq.export_summary = None;
+            seq.runtime.export_worker = Some(SequenceExportWorker {
+                cancel,
+                job_ctx,
+                rx,
+                progress: SequenceExportProgress { fraction: 0.0, stage: "Starting export...".into() },
+            });
+        }
+        Err(e) => {
+            let msg = format!("Failed to start export worker: {e}");
+            seq.export_summary = Some((msg.clone(), true));
+            seq.status_hint = Some((msg, true));
+        }
+    }
 }
 
 fn trigger_save_as_dialog(app: &mut PhotocraftApp) {
@@ -1749,6 +2680,16 @@ fn open_clip_in_tab(app: &mut PhotocraftApp, clip_id: u64) {
         app.ui.timeline.shot_sequencer.status_hint = Some((format!("Shot file missing: {}", path.display()), true));
         return;
     }
+    let target_canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if let Some(idx) = app.session.documents().iter().position(|st| {
+        st.path.as_deref().is_some_and(|p| {
+            let doc_path = Path::new(p);
+            std::fs::canonicalize(doc_path).unwrap_or_else(|_| doc_path.to_path_buf()) == target_canon
+        })
+    }) {
+        app.session.set_active(idx);
+        return;
+    }
     let path_str = path.to_string_lossy().into_owned();
     if let Err(e) = app.open_path(&path_str) {
         app.open_failed(&crate::file_open::display_name(&path_str), &e);
@@ -1851,5 +2792,63 @@ mod tests {
         assert_eq!(ui.total_frames(), 0);
         assert_eq!(ui.playhead_frame, 0);
         assert!(!ui.playing);
+    }
+
+    #[test]
+    fn sequencer_master_audio_and_export_modal_defaults_validate_cleanly() {
+        let mut ui = ShotSequencerUiState::default();
+        assert_eq!(ui.export_cfg.mode, SequenceExportMode::FullFilm);
+        assert_eq!(ui.export_cfg.format, SequenceVideoFormat::Mp4);
+        assert_eq!(ui.export_cfg.video_preset, PlayblastVideoPreset::Balanced);
+        assert_eq!(ui.export_cfg.encoder, VideoEncoderChoice::Auto);
+        assert!(!ui.export_cfg.burn_in_enabled);
+        assert_eq!(ui.export_cfg.burn_in_placement, BurnInPlacement::OutsideFrame);
+        assert!(!ui.export_modal_open);
+        assert!(!ui.has_active_background_work());
+
+        // Populate master audio + one shot with audio and verify cached audio mix + reset_new invariants.
+        let id1 = ui.project.alloc_clip_id();
+        ui.project.shots.push(ShotClip {
+            id: id1,
+            name: "Shot_01".into(),
+            source_frames: 24,
+            source_fps: 24.0,
+            trim_in: 0,
+            trim_out: 24,
+            ..Default::default()
+        });
+        let master = Arc::new(AudioAsset::from_f32_mono(
+            photocraft_doc::AudioAssetId::fresh(),
+            "master.wav",
+            &[0.25f32; 800],
+            8_000,
+        ).unwrap());
+        ui.project.master_audio = Some(MasterAudioSpec {
+            path: "master.wav".into(),
+            offset_sec: 0.0,
+            gain: 1.0,
+            muted: false,
+        });
+        ui.runtime.master_audio_asset = Some((PathBuf::from("master.wav"), master));
+        ui.runtime.shot_has_audio.insert(id1, true);
+        assert!(ui.shot_has_audio(id1));
+
+        let mix1 = ui.ensure_cached_audio_mix();
+        let mix2 = ui.ensure_cached_audio_mix();
+        assert!(Arc::ptr_eq(&mix1, &mix2), "unchanged revision must reuse cached AudioTimeline");
+        assert_eq!(mix1.tracks.len(), 1);
+
+        // Resetting sequence clears master audio, shot audio cache, playhead, and stops playback.
+        ui.playing = true;
+        ui.playhead_frame = 12;
+        ui.export_summary = Some(("Done".into(), false));
+        ui.reset_new();
+        assert!(ui.project.master_audio.is_none());
+        assert!(ui.runtime.master_audio_asset.is_none());
+        assert!(ui.runtime.shot_audios.is_empty());
+        assert!(!ui.shot_has_audio(id1));
+        assert!(ui.export_summary.is_none());
+        assert!(!ui.playing);
+        assert_eq!(ui.playhead_frame, 0);
     }
 }

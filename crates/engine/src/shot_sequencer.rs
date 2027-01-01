@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use photocraft_color::{ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{Cel, Document, LabelColor, Layer, Size, Timeline, VideoData};
@@ -439,6 +440,7 @@ pub struct SequencerHistory {
     future: Vec<ShotSequenceProject>,
     pub revision: u64,
     pub saved_revision: u64,
+    last_coalesce_tag: Option<String>,
 }
 
 impl SequencerHistory {
@@ -454,6 +456,24 @@ impl SequencerHistory {
         }
         self.past.push_back(before);
         self.future.clear();
+        self.last_coalesce_tag = None;
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Records a coalesced edit keyed by `tag`: consecutive edits sharing the same `tag`
+    /// advance `revision` without pushing redundant snapshots onto `past`.
+    pub fn record_edit_coalesced(&mut self, tag: &str, before: ShotSequenceProject) {
+        if self.last_coalesce_tag.as_deref() == Some(tag) && !self.past.is_empty() {
+            self.future.clear();
+            self.revision = self.revision.saturating_add(1);
+            return;
+        }
+        if self.past.len() >= SEQUENCER_HISTORY_CAP {
+            self.past.pop_front();
+        }
+        self.past.push_back(before);
+        self.future.clear();
+        self.last_coalesce_tag = Some(tag.to_string());
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -464,6 +484,7 @@ impl SequencerHistory {
         };
         let cur = std::mem::replace(current, prev);
         self.future.push(cur);
+        self.last_coalesce_tag = None;
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -478,6 +499,7 @@ impl SequencerHistory {
         }
         let cur = std::mem::replace(current, next);
         self.past.push_back(cur);
+        self.last_coalesce_tag = None;
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -501,6 +523,7 @@ impl SequencerHistory {
     pub fn clear(&mut self) {
         self.past.clear();
         self.future.clear();
+        self.last_coalesce_tag = None;
         self.revision = 0;
         self.saved_revision = 0;
     }
@@ -625,7 +648,7 @@ fn store_shot_path(base_dir: Option<&Path>, abs_path: &Path) -> String {
     normalize_slashes(&normalize_lexical_path(abs_path).to_string_lossy())
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| EngineError::Other(format!("failed to create directory {}: {e}", parent.display())))?;
     }
@@ -918,6 +941,8 @@ pub enum ShotProxyEvent {
         source_fps: f32,
         source_width: u32,
         source_height: u32,
+        has_audio: bool,
+        audio: Option<Arc<photocraft_doc::AudioTimeline>>,
     },
     Progress {
         clip_id: u64,
@@ -964,12 +989,14 @@ pub fn create_blank_shot_file(path: &Path, width: u32, height: u32, fps: f32, du
 mod native {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread::JoinHandle;
     use std::time::UNIX_EPOCH;
 
     use photocraft_codecs::{ChannelLayout, DecodeOptions, EncodeOptions, Format, Image, SampleType as CodecSample};
     use photocraft_compose::Buffer;
+    use photocraft_doc::AudioTimeline;
     use serde::{Deserialize, Serialize};
 
     use super::{
@@ -979,6 +1006,7 @@ mod native {
     const JPEG_QUALITY: u8 = 85;
     const THUMB_QUALITY: u8 = 80;
     const STAMP_CACHE_CAP: usize = 256;
+    const AUDIO_CACHE_CAP: usize = 32;
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -991,6 +1019,8 @@ mod native {
         source_fps: f32,
         source_width: u32,
         source_height: u32,
+        #[serde(default)]
+        has_audio: bool,
     }
 
     struct ProxyJob {
@@ -999,11 +1029,19 @@ mod native {
         fingerprint: ShotFileFingerprint,
         proxy_w: u32,
         proxy_h: u32,
+        need_audio: bool,
     }
 
     enum WorkerMsg {
         Build(ProxyJob),
         Shutdown,
+    }
+
+    /// Lazily loads only the [`AudioTimeline`] from a `.pcraft` shot file, returning `None`
+    /// if the file cannot be read or contains no audio tracks/clips.
+    pub fn load_shot_audio_from_pcraft(abs_path: &Path) -> Option<Arc<AudioTimeline>> {
+        let doc = photocraft_format::load_path(abs_path).ok()?;
+        doc.audio.filter(|a| !a.is_empty()).map(Arc::new)
     }
 
     /// Root temporary folder holding per-shot JPEG proxy caches.
@@ -1076,8 +1114,22 @@ mod native {
             }
         }
 
-        /// Queues one shot for disk proxy inspection / rendering.
+        /// Queues one shot for disk proxy inspection / rendering (including audio extraction).
         pub fn enqueue(&self, clip_id: u64, abs_path: PathBuf, fingerprint: ShotFileFingerprint, proxy_w: u32, proxy_h: u32) {
+            self.enqueue_with_audio(clip_id, abs_path, fingerprint, proxy_w, proxy_h, true);
+        }
+
+        /// Queues one shot for disk proxy inspection / rendering, loading audio on cache reuse
+        /// only when `need_audio` is `true`.
+        pub fn enqueue_with_audio(
+            &self,
+            clip_id: u64,
+            abs_path: PathBuf,
+            fingerprint: ShotFileFingerprint,
+            proxy_w: u32,
+            proxy_h: u32,
+            need_audio: bool,
+        ) {
             if let Some(tx) = &self.tx {
                 let _ = tx.send(WorkerMsg::Build(ProxyJob {
                     clip_id,
@@ -1085,6 +1137,7 @@ mod native {
                     fingerprint,
                     proxy_w,
                     proxy_h,
+                    need_audio,
                 }));
             }
         }
@@ -1111,10 +1164,11 @@ mod native {
     }
 
     fn worker_loop(rx: Receiver<WorkerMsg>, tx: Sender<ShotProxyEvent>) {
+        let mut audio_cache: HashMap<PathBuf, Arc<AudioTimeline>> = HashMap::new();
         while let Ok(msg) = rx.recv() {
             match msg {
                 WorkerMsg::Shutdown => break,
-                WorkerMsg::Build(job) => process_proxy_job(job, &tx),
+                WorkerMsg::Build(job) => process_proxy_job(job, &tx, &mut audio_cache),
             }
         }
     }
@@ -1133,15 +1187,41 @@ mod native {
         Some(meta)
     }
 
-    fn process_proxy_job(job: ProxyJob, tx: &Sender<ShotProxyEvent>) {
+    fn cache_shot_audio(audio_cache: &mut HashMap<PathBuf, Arc<AudioTimeline>>, key: &Path, audio: &Arc<AudioTimeline>) {
+        if audio_cache.len() >= AUDIO_CACHE_CAP {
+            audio_cache.clear();
+        }
+        audio_cache.insert(key.to_path_buf(), Arc::clone(audio));
+    }
+
+    fn process_proxy_job(
+        job: ProxyJob,
+        tx: &Sender<ShotProxyEvent>,
+        audio_cache: &mut HashMap<PathBuf, Arc<AudioTimeline>>,
+    ) {
         let cache_dir = proxy_cache_dir(&job.abs_path, job.fingerprint, job.proxy_w, job.proxy_h);
         if let Some(meta) = try_reuse_existing_cache(&cache_dir, &job) {
+            let audio = if meta.has_audio && job.need_audio {
+                if let Some(cached) = audio_cache.get(&cache_dir) {
+                    Some(Arc::clone(cached))
+                } else {
+                    let loaded = load_shot_audio_from_pcraft(&job.abs_path);
+                    if let Some(ref a) = loaded {
+                        cache_shot_audio(audio_cache, &cache_dir, a);
+                    }
+                    loaded
+                }
+            } else {
+                None
+            };
             let _ = tx.send(ShotProxyEvent::Probed {
                 clip_id: job.clip_id,
                 source_frames: meta.source_frames,
                 source_fps: meta.source_fps,
                 source_width: meta.source_width,
                 source_height: meta.source_height,
+                has_audio: meta.has_audio,
+                audio,
             });
             let _ = tx.send(ShotProxyEvent::Ready {
                 clip_id: job.clip_id,
@@ -1167,12 +1247,19 @@ mod native {
         let source_fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
         let source_width = doc.size.width.max(1);
         let source_height = doc.size.height.max(1);
+        let shot_audio = doc.audio.as_ref().filter(|a| !a.is_empty()).map(|a| Arc::new(a.clone()));
+        let has_audio = shot_audio.is_some();
+        if let Some(ref a) = shot_audio {
+            cache_shot_audio(audio_cache, &cache_dir, a);
+        }
         let _ = tx.send(ShotProxyEvent::Probed {
             clip_id: job.clip_id,
             source_frames,
             source_fps,
             source_width,
             source_height,
+            has_audio,
+            audio: shot_audio,
         });
 
         if let Err(e) = std::fs::create_dir_all(&cache_dir) {
@@ -1201,6 +1288,7 @@ mod native {
             source_fps,
             source_width,
             source_height,
+            has_audio,
         };
         if let Ok(meta_json) = serde_json::to_string_pretty(&meta)
             && atomic_write_bytes(&cache_dir.join("meta.json"), meta_json.as_bytes()).is_ok()
@@ -1235,7 +1323,7 @@ mod native {
 
         for f in 0..source_frames {
             let frame_path = cache_dir.join(format!("f_{f:05}.jpg"));
-            let stamp = doc.content_stamp(f);
+            let stamp = crate::playblast_cmds::playblast_frame_stamp(doc, f);
             if let Some(cached_jpg) = stamp_cache.get(&stamp) {
                 std::fs::write(&frame_path, cached_jpg).map_err(|e| format!("write frame {f}: {e}"))?;
             } else {
@@ -1263,18 +1351,7 @@ mod native {
     }
 
     fn render_letterboxed_rgb(doc: &photocraft_doc::Document, frame: usize, fit_w: u32, fit_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-        let buf = if doc.has_video_layers() || doc.has_animated_precomps() {
-            let mut owned = doc.frame_at(frame).into_owned();
-            if owned.has_video_layers() {
-                crate::video_cmds::resolve_linked_layers_at_blocking(&mut owned, frame);
-            }
-            if owned.has_animated_precomps() {
-                crate::smart_cmds::sync_precomps_at_frame(&mut owned, frame);
-            }
-            photocraft_compose::render_reduced_at_frame(&owned, fit_w, fit_h, frame)
-        } else {
-            photocraft_compose::render_reduced_at_frame(doc, fit_w, fit_h, frame)
-        };
+        let buf = crate::playblast_cmds::render_doc_frame_for_sequencer(doc, frame, fit_w, fit_h, true, false);
         letterbox_buffer_to_rgb24(&buf, fit_w, fit_h, dst_w, dst_h)
     }
 
@@ -1367,8 +1444,15 @@ mod native {
 #[cfg(target_arch = "wasm32")]
 mod native {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use photocraft_doc::AudioTimeline;
 
     use super::{ShotFileFingerprint, ShotProxyEvent};
+
+    pub fn load_shot_audio_from_pcraft(_abs_path: &Path) -> Option<Arc<AudioTimeline>> {
+        None
+    }
 
     pub fn proxy_cache_root() -> PathBuf {
         PathBuf::from("photocraft_seq_cache")
@@ -1392,6 +1476,17 @@ mod native {
 
         pub fn enqueue(&self, _clip_id: u64, _abs_path: PathBuf, _fingerprint: ShotFileFingerprint, _proxy_w: u32, _proxy_h: u32) {}
 
+        pub fn enqueue_with_audio(
+            &self,
+            _clip_id: u64,
+            _abs_path: PathBuf,
+            _fingerprint: ShotFileFingerprint,
+            _proxy_w: u32,
+            _proxy_h: u32,
+            _need_audio: bool,
+        ) {
+        }
+
         pub fn poll_events(&self) -> Vec<ShotProxyEvent> {
             Vec::new()
         }
@@ -1407,7 +1502,8 @@ mod native {
 }
 
 pub use native::{
-    SequencerProxyManager, load_proxy_frame_rgba8, load_proxy_thumb_rgba8, proxy_cache_dir, proxy_cache_root, stat_shot_file,
+    SequencerProxyManager, load_proxy_frame_rgba8, load_proxy_thumb_rgba8, load_shot_audio_from_pcraft,
+    proxy_cache_dir, proxy_cache_root, stat_shot_file,
 };
 
 #[cfg(test)]
@@ -1671,6 +1767,135 @@ mod tests {
         let fp2 = stat_shot_file(&shot_path).expect("stat modified shot");
         assert_ne!(fp1.file_len, fp2.file_len);
         assert_ne!(proxy_cache_dir(&shot_path, fp1, pw, ph), proxy_cache_dir(&shot_path, fp2, pw, ph));
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sequencer_history_coalesces_tagged_edits_into_single_undo_step() {
+        let mut proj = ShotSequenceProject::default();
+        let id = proj.alloc_clip_id();
+        proj.shots.push(ShotClip {
+            id,
+            name: "Shot_01".into(),
+            source_frames: 24,
+            trim_in: 0,
+            trim_out: 24,
+            note: String::new(),
+            hold_end: 0,
+            ..Default::default()
+        });
+        let mut hist = SequencerHistory::new();
+
+        // Simulate typing 5 consecutive characters into the note field under the same tag.
+        for ch in ['H', 'e', 'l', 'l', 'o'] {
+            let before = proj.clone();
+            proj.shots[0].note.push(ch);
+            hist.record_edit_coalesced("note:1", before);
+        }
+        assert_eq!(proj.shots[0].note, "Hello");
+        assert_eq!(hist.revision, 5);
+
+        // Editing a different tag (hold_end) starts a second distinct Undo step.
+        for h in [1usize, 2, 3] {
+            let before = proj.clone();
+            proj.shots[0].hold_end = h;
+            hist.record_edit_coalesced("hold:1", before);
+        }
+        assert_eq!(proj.shots[0].hold_end, 3);
+        assert_eq!(hist.revision, 8);
+
+        // First Undo reverts the entire coalesced hold_end drag in 1 step.
+        assert!(hist.undo(&mut proj));
+        assert_eq!(proj.shots[0].hold_end, 0);
+        assert_eq!(proj.shots[0].note, "Hello");
+
+        // Second Undo reverts the entire coalesced note typing burst in 1 step.
+        assert!(hist.undo(&mut proj));
+        assert_eq!(proj.shots[0].note, "");
+        assert!(!hist.can_undo());
+
+        // Redo restores both coalesced steps cleanly.
+        assert!(hist.redo(&mut proj));
+        assert_eq!(proj.shots[0].note, "Hello");
+        assert_eq!(proj.shots[0].hold_end, 0);
+        assert!(hist.redo(&mut proj));
+        assert_eq!(proj.shots[0].hold_end, 3);
+    }
+
+    #[test]
+    fn sequencer_proxy_respects_active_2d_camera_crop() {
+        use photocraft_doc::{CameraId, CameraPose, CameraRig, CameraTrack};
+
+        let root = temp_test_dir("cam_crop");
+        let shot_path = root.join("CamShot.pcraft");
+
+        // Create a 128x64 document: left half solid red, right half solid blue.
+        let mut doc = Document::new("CamShot.pcraft", Size::new(128, 64), ColorMode::Rgb, SampleType::U8);
+        let fmt = PixelFormat::RGBA8;
+        let mut surf = photocraft_raster::Surface::new(fmt);
+        let mut row = vec![0u8; 128 * 4];
+        for x in 0..128usize {
+            let px = if x < 64 { [240u8, 20, 20, 255] } else { [20u8, 40, 240, 255] };
+            row[x * 4..x * 4 + 4].copy_from_slice(&px);
+        }
+        let mut pixels = Vec::with_capacity(128 * 64 * 4);
+        for _ in 0..64 {
+            pixels.extend_from_slice(&row);
+        }
+        surf.write_interleaved(photocraft_geom::Rect::from_size(Size::new(128, 64)), &pixels);
+        let mut layer = Layer::raster("Art", fmt);
+        layer.content = photocraft_doc::LayerContent::Raster(surf);
+        doc.layers.push(layer);
+        doc.timeline = Some(Timeline::new(2, 24.0));
+
+        // Attach an enabled 2D Camera zoomed 2x onto the right (blue) half (center x = +32px).
+        let mut cam = CameraTrack::new(CameraId(1), "Cam 1");
+        cam.enabled = true;
+        cam.base_pose = CameraPose { x: 32.0, y: 0.0, zoom: 2.0, rotation: 0.0 };
+        doc.cameras = Some(CameraRig {
+            tracks: vec![cam],
+            active_camera_id: Some(CameraId(1)),
+            ..CameraRig::default()
+        });
+
+        let bytes = photocraft_format::save_to_bytes(&doc, &photocraft_format::SaveOptions::default()).unwrap();
+        atomic_write_bytes(&shot_path, &bytes).unwrap();
+
+        let fp = stat_shot_file(&shot_path).expect("stat camera shot");
+        let (pw, ph) = compute_proxy_dims(128, 64);
+        let mgr = SequencerProxyManager::new();
+        mgr.enqueue(1, shot_path.clone(), fp, pw, ph);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut ready_dir = None;
+        while std::time::Instant::now() < deadline {
+            for evt in mgr.poll_events() {
+                match evt {
+                    ShotProxyEvent::Ready { cache_dir, .. } => ready_dir = Some(cache_dir),
+                    ShotProxyEvent::Error { message, .. } => panic!("camera proxy error: {message}"),
+                    _ => {}
+                }
+            }
+            if ready_dir.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let cache_dir = ready_dir.expect("camera proxy should finish");
+        let (dw, dh, rgba) = load_proxy_frame_rgba8(&cache_dir, 0).expect("decode camera proxy frame 0");
+        assert_eq!((dw, dh), (pw, ph));
+
+        // Left-side pixel (x = dw/4, y = dh/2) would be red without the camera,
+        // but must be strongly blue with the 2x camera panned onto the right half.
+        let sample_x = (dw as usize) / 4;
+        let sample_y = (dh as usize) / 2;
+        let idx = (sample_y * (dw as usize) + sample_x) * 4;
+        let r = rgba[idx];
+        let b = rgba[idx + 2];
+        assert!(b > 180 && r < 80, "expected camera-cropped blue pixel at ({sample_x},{sample_y}), got R={r} B={b}");
 
         drop(mgr);
         let _ = std::fs::remove_dir_all(&cache_dir);

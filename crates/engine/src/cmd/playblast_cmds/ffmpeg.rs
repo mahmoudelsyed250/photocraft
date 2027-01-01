@@ -274,7 +274,12 @@ pub(super) fn format_ffmpeg_concat_entry(path: &Path) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) mod native {
+pub(crate) use native::{
+    EncodeProgressRange, VideoEncodeSpec, select_video_encoder, stream_frames_to_ffmpeg,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native {
     use std::collections::HashMap;
     use std::io::{BufWriter, Read, Write};
     use std::path::{Path, PathBuf};
@@ -328,7 +333,7 @@ pub(super) mod native {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(in crate::cmd::playblast_cmds) struct EncoderSelection {
+    pub(crate) struct EncoderSelection {
         pub encoder: ResolvedVideoEncoder,
         pub fallback: bool,
         pub note: Option<String>,
@@ -611,7 +616,7 @@ pub(super) mod native {
         EncoderSelection { encoder: ResolvedVideoEncoder::Cpu, fallback: true, note: Some(note) }
     }
 
-    pub(in crate::cmd::playblast_cmds) fn select_video_encoder(
+    pub(crate) fn select_video_encoder(
         ffmpeg_exe: &Path,
         requested: VideoEncoderChoice,
         width: u32,
@@ -651,7 +656,7 @@ pub(super) mod native {
     }
 
     #[derive(Clone, Copy)]
-    pub(in crate::cmd::playblast_cmds) struct EncodeProgressRange {
+    pub(crate) struct EncodeProgressRange {
         pub start_frac: f32,
         pub end_frac: f32,
         pub global_offset: usize,
@@ -659,7 +664,7 @@ pub(super) mod native {
         pub chunk_index: Option<(usize, usize)>,
     }
 
-    pub(in crate::cmd::playblast_cmds) struct VideoEncodeSpec<'a> {
+    pub(crate) struct VideoEncodeSpec<'a> {
         pub ffmpeg_exe: &'a Path,
         pub out_path: &'a Path,
         pub wav_path: Option<&'a Path>,
@@ -838,7 +843,7 @@ pub(super) mod native {
         Ok(())
     }
 
-    pub(in crate::cmd::playblast_cmds) fn stream_frames_to_ffmpeg(
+    pub(crate) fn stream_frames_to_ffmpeg(
         spec: &VideoEncodeSpec<'_>,
         rx: Receiver<Result<Arc<Vec<u8>>>>,
         render_handle: JoinHandle<()>,

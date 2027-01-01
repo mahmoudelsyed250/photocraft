@@ -8579,6 +8579,7 @@ fn apply_timeline_toggles(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Opt
 }
 
 pub(crate) fn start_playback_audio_at_current(app: &mut PhotocraftApp, now: f64) {
+    app.ui.timeline.shot_sequencer.playing = false;
     let speed = app.ui.timeline.playback_speed.clamp(0.25, 2.0);
     if let Some(st) = app.session.active()
         && let Some(t) = st.doc.timeline.as_ref()
@@ -8618,6 +8619,7 @@ pub(crate) fn apply_playback_toggle(app: &mut PhotocraftApp, ctx: &egui::Context
     app.ui.timeline.last_time = now;
     app.ui.timeline.linked_wait_since = None;
     if app.ui.timeline.playing {
+        app.ui.timeline.shot_sequencer.playing = false;
         app.ui.timeline.layer_motion_gizmo_drag = None;
         app.ui.timeline.motion_path_drag = None;
         app.ui.timeline.puppet_pin_drag = None;

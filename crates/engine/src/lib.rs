@@ -46,6 +46,7 @@ pub mod select_mask_edits;
 pub mod shell_commands;
 pub mod shortcut_sets;
 pub mod shot_sequencer;
+pub mod shot_sequencer_export;
 pub mod snap;
 pub use variables_cmds::{export_data_sets_with, import_data_sets_text};
 pub use video_cmds::{render_video_with, snapshot_for_write};

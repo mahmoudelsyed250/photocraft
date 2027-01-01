@@ -8,9 +8,9 @@
 //! - Windows-hardened `ffmpeg` muxing (`CREATE_NO_WINDOW`, even dimensions for `nv12`/`yuv420p`) with
 //!   clean `PNG Sequence + WAV` fallback when `ffmpeg` is absent, and partial-file cleanup on Cancel.
 
-mod audio_mix;
+pub(crate) mod audio_mix;
 mod burn_in;
-mod ffmpeg;
+pub(crate) mod ffmpeg;
 mod sprite_sheet;
 
 use std::path::Path;
@@ -644,7 +644,7 @@ fn flatten_static_spans_for_export(doc: &mut Document) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn playblast_pool() -> Option<&'static rayon::ThreadPool> {
+pub(crate) fn playblast_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
@@ -1534,6 +1534,34 @@ fn render_playblast_frame_with_opts(base: &Document, frame: usize, opts: FrameRe
     compose_playblast_frame(base, resolved.doc(), frame, opts)
 }
 
+/// Renders one document frame for Shot Sequencer (disk proxy or full-res export) using the full
+/// Playblast pipeline (2D Camera pan/zoom/shake/Motion Blur/2.5D Multiplane/Post-FX/Particles,
+/// linked sequences, and animated precomps), falling back to `render_reduced_at_frame` when no
+/// active camera is enabled.
+pub(crate) fn render_doc_frame_for_sequencer(
+    base: &Document,
+    frame: usize,
+    out_w: u32,
+    out_h: u32,
+    use_camera: bool,
+    bicubic: bool,
+) -> photocraft_compose::Buffer {
+    let opts = FrameRenderOpts {
+        out_w: out_w.max(1),
+        out_h: out_h.max(1),
+        use_camera,
+        resample: if bicubic { CameraResampleQuality::Bicubic } else { CameraResampleQuality::Bilinear },
+        fmt: PlayblastFormat::Png,
+        quality: if bicubic { PlayblastQuality::Full } else { PlayblastQuality::Draft720p },
+        video_preset: if bicubic { PlayblastVideoPreset::High } else { PlayblastVideoPreset::Fast },
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let resolved = prepare_playblast_doc_with_prefetch(base, frame, opts, None);
+    #[cfg(target_arch = "wasm32")]
+    let resolved = prepare_playblast_doc(base, frame, opts);
+    compose_playblast_frame(base, resolved.doc(), frame, opts)
+}
+
 #[cfg(test)]
 fn render_playblast_frame(
     base: &Document,
@@ -1803,7 +1831,7 @@ fn rgba8_to_nv12_impl(rgba: &[u8], width: u32, height: u32, parallel: bool) -> V
 /// Converts a flat RGBA8 buffer directly into BT.709 limited-range NV12 bytes (`Y` in `[16..=235]`,
 /// interleaved `UV` in `[16..=240]`) in parallel via `rayon` without any `f32` conversion.
 #[cfg(any(not(target_arch = "wasm32"), test))]
-fn rgba8_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn rgba8_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     rgba8_to_nv12_impl(rgba, width, height, true)
 }
 
@@ -2041,7 +2069,7 @@ struct BatchFramePlan<T> {
     unique_misses: Vec<(usize, u64)>,
 }
 
-pub(super) fn playblast_frame_stamp(doc: &Document, frame: usize) -> u64 {
+pub(crate) fn playblast_frame_stamp(doc: &Document, frame: usize) -> u64 {
     let base = doc.content_stamp(frame);
     let Some(cam) = doc.active_camera_at(frame).filter(|c| c.enabled) else {
         return base;

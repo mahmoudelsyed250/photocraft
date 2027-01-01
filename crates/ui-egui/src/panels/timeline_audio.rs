@@ -1178,6 +1178,21 @@ impl AudioPlayer {
         }
         self.drain_retired();
     }
+
+    /// Plays an external composite [`AudioTimeline`] (e.g. Shot Sequencer) across `start_sec..end_sec`.
+    pub(crate) fn play_external_timeline(&mut self, audio: &AudioTimeline, start_sec: f64, end_sec: f64, is_loop: bool) {
+        self.active_loop_key = None;
+        self.last_scrub_target_sec = None;
+        if !start_sec.is_finite() || !end_sec.is_finite() || end_sec <= start_sec {
+            return;
+        }
+        self.start_play(audio, start_sec, end_sec, 1.0, is_loop);
+    }
+
+    /// Stops any active external timeline audio playback.
+    pub(crate) fn stop_external(&mut self) {
+        self.stop();
+    }
 }
 
 #[derive(Default)]
