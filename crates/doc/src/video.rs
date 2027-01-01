@@ -213,6 +213,81 @@ pub struct VideoStats {
     pub frames: usize,
 }
 
+/// How a video layer repeats a frame span non-destructively across the timeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoLoopMode {
+    #[default]
+    Off,
+    Loop,
+    PingPong,
+}
+
+/// What a video layer shows after a finite [`VideoLoop`] completes its last cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoLoopAfterEnd {
+    #[default]
+    HoldLast,
+    Blank,
+    Continue,
+}
+
+/// Non-destructive live loop / cycle configuration stored per video layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideoLoop {
+    pub mode: VideoLoopMode,
+    /// First source frame of the looped span (0-based, inclusive).
+    pub from: usize,
+    /// Last source frame of the looped span (0-based, inclusive).
+    pub to: usize,
+    /// `None` = repeat forever; `Some(n)` = total cycles played (clamped `>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<u32>,
+    /// Delay frames before cycle 0 starts (default `0`).
+    pub start_offset: usize,
+    /// Behavior after finite repeats end.
+    pub after_end: VideoLoopAfterEnd,
+}
+
+impl VideoLoop {
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.mode, VideoLoopMode::Off)
+    }
+
+    pub const fn is_off(&self) -> bool {
+        !self.is_active()
+    }
+
+    /// Clamps loop bounds, start offset, and finite repeat counts to valid ranges for `exposure_len`.
+    pub fn sanitize(&mut self, exposure_len: usize) {
+        self.repeats = self.repeats.map(|n| n.clamp(1, MAX_FRAMES as u32));
+        if exposure_len == 0 {
+            self.mode = VideoLoopMode::Off;
+            self.from = 0;
+            self.to = 0;
+            self.start_offset = 0;
+            return;
+        }
+        let last = exposure_len - 1;
+        self.from = self.from.min(last);
+        self.to = self.to.clamp(self.from, last);
+        self.start_offset = self.start_offset.min(MAX_FRAMES);
+    }
+}
+
+/// Result of resolving a timeline frame index against a track's exposure and [`VideoLoop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedVideoFrame {
+    /// Native non-looped exposure frame index.
+    Direct(usize),
+    /// Virtually mapped source frame inside an active loop.
+    Looped { source: usize, cycle_index: usize, is_cycle_start: bool },
+    /// Intentionally blank slot (before `start_offset` or after finite repeats with [`VideoLoopAfterEnd::Blank`]).
+    Blank,
+}
+
 /// A track's drawings and timing.
 ///
 /// The layer's displayed content surface is a cache of `frame(timeline.current)`, which the engine
@@ -236,6 +311,8 @@ pub struct VideoData {
     pub overrides: FrameOverrides,
     /// Optional non-destructive external image sequence backing linked cels.
     pub linked: Option<Arc<LinkedSequence>>,
+    /// Non-destructive live loop / cycle configuration for this track.
+    pub live_loop: VideoLoop,
     /// Bumped by every cel/exposure/override mutation. Not serialised and not part of `PartialEq`;
     /// it feeds damage detection and the playback cache key.
     #[doc(hidden)]
@@ -265,6 +342,7 @@ impl VideoData {
             show_altered: true,
             overrides: FrameOverrides::default(),
             linked: None,
+            live_loop: VideoLoop::default(),
             epoch: 0,
         }
     }
@@ -280,7 +358,128 @@ impl VideoData {
             show_altered: true,
             overrides: FrameOverrides::default(),
             linked: None,
+            live_loop: VideoLoop::default(),
             epoch: 0,
+        }
+    }
+
+    /// First and last frame index in `exposure` whose `CelId` is non-empty and whose cel is not blank.
+    pub fn drawn_frame_span(&self) -> Option<(usize, usize)> {
+        let mut first = None;
+        let mut last = 0usize;
+        for (idx, &cid) in self.exposure.iter().enumerate() {
+            if !cid.is_empty() && self.cel(cid).is_some_and(|c| !c.is_blank()) {
+                if first.is_none() {
+                    first = Some(idx);
+                }
+                last = idx;
+            }
+        }
+        first.map(|f| (f, last))
+    }
+
+    /// Resolves timeline `frame` against this track's exposure length and [`Self::live_loop`].
+    pub fn resolve_frame(&self, frame: usize) -> ResolvedVideoFrame {
+        if self.exposure.is_empty() {
+            return ResolvedVideoFrame::Blank;
+        }
+        let last_idx = self.exposure.len() - 1;
+        if !self.live_loop.is_active() {
+            return ResolvedVideoFrame::Direct(frame.min(last_idx));
+        }
+        let from = self.live_loop.from.min(last_idx);
+        let to = self.live_loop.to.clamp(from, last_idx);
+        let span_len = to - from + 1;
+        let loop_start = from.saturating_add(self.live_loop.start_offset);
+        if frame < loop_start {
+            return if self.live_loop.start_offset > 0 {
+                ResolvedVideoFrame::Blank
+            } else {
+                ResolvedVideoFrame::Direct(frame)
+            };
+        }
+        let rel = frame - loop_start;
+        match self.live_loop.mode {
+            VideoLoopMode::Off => ResolvedVideoFrame::Direct(frame.min(last_idx)),
+            VideoLoopMode::Loop => self.resolve_loop_frame(from, to, span_len, last_idx, rel),
+            VideoLoopMode::PingPong => {
+                if span_len == 1 {
+                    self.resolve_loop_frame(from, to, 1, last_idx, rel)
+                } else {
+                    self.resolve_ping_pong_frame(from, to, span_len, last_idx, rel)
+                }
+            }
+        }
+    }
+
+    fn resolve_loop_frame(&self, from: usize, to: usize, span_len: usize, last_idx: usize, rel: usize) -> ResolvedVideoFrame {
+        if let Some(n) = self.live_loop.repeats {
+            let repeats_n = n.max(1) as usize;
+            let total_loop_frames = repeats_n.saturating_mul(span_len);
+            if rel >= total_loop_frames {
+                return match self.live_loop.after_end {
+                    VideoLoopAfterEnd::HoldLast => ResolvedVideoFrame::Looped { source: to, cycle_index: repeats_n, is_cycle_start: false },
+                    VideoLoopAfterEnd::Blank => ResolvedVideoFrame::Blank,
+                    VideoLoopAfterEnd::Continue => {
+                        let post = to.saturating_add(1).saturating_add(rel - total_loop_frames);
+                        ResolvedVideoFrame::Direct(post.min(last_idx))
+                    }
+                };
+            }
+        }
+        let cycle_index = rel / span_len;
+        let in_cycle = rel % span_len;
+        if self.live_loop.start_offset == 0 && cycle_index == 0 {
+            ResolvedVideoFrame::Direct(from + in_cycle)
+        } else {
+            ResolvedVideoFrame::Looped { source: from + in_cycle, cycle_index, is_cycle_start: in_cycle == 0 }
+        }
+    }
+
+    fn resolve_ping_pong_frame(&self, from: usize, to: usize, span_len: usize, last_idx: usize, rel: usize) -> ResolvedVideoFrame {
+        let half = span_len - 1;
+        let period = half.saturating_mul(2);
+        if let Some(n) = self.live_loop.repeats {
+            let repeats_n = n.max(1) as usize;
+            let total_loop_frames = 1usize.saturating_add(repeats_n.saturating_mul(half));
+            if rel >= total_loop_frames {
+                return match self.live_loop.after_end {
+                    VideoLoopAfterEnd::HoldLast => {
+                        let end_src = if repeats_n.is_multiple_of(2) { from } else { to };
+                        ResolvedVideoFrame::Looped { source: end_src, cycle_index: repeats_n, is_cycle_start: false }
+                    }
+                    VideoLoopAfterEnd::Blank => ResolvedVideoFrame::Blank,
+                    VideoLoopAfterEnd::Continue => {
+                        let post = to.saturating_add(1).saturating_add(rel - total_loop_frames);
+                        ResolvedVideoFrame::Direct(post.min(last_idx))
+                    }
+                };
+            }
+        }
+        let pos_in_period = rel % period;
+        let source = if pos_in_period <= half { from + pos_in_period } else { from + (period - pos_in_period) };
+        let cycle_index = if rel < span_len { 0 } else { 1 + (rel - span_len) / half };
+        let is_cycle_start = (rel >= span_len && (rel - span_len).is_multiple_of(half)) || (rel == 0 && self.live_loop.start_offset > 0);
+        if self.live_loop.start_offset == 0 && rel < span_len {
+            ResolvedVideoFrame::Direct(source)
+        } else {
+            ResolvedVideoFrame::Looped { source, cycle_index, is_cycle_start }
+        }
+    }
+
+    /// Source exposure index shown at `frame`, or `None` for intentionally blank loop slots.
+    pub fn resolved_source_frame(&self, frame: usize) -> Option<usize> {
+        match self.resolve_frame(frame) {
+            ResolvedVideoFrame::Direct(s) | ResolvedVideoFrame::Looped { source: s, .. } => Some(s),
+            ResolvedVideoFrame::Blank => None,
+        }
+    }
+
+    /// Effective `CelId` shown at `frame`, honoring [`Self::live_loop`].
+    pub fn effective_cel_at(&self, frame: usize) -> Option<CelId> {
+        match self.resolved_source_frame(frame) {
+            Some(s) => self.cel_at(s),
+            None => Some(CelId::EMPTY),
         }
     }
 
@@ -598,6 +797,7 @@ impl VideoData {
         self.ensure_blank(format);
         self.exposure.resize(frames, Self::EMPTY);
         self.overrides.frames.retain(|frame, _| (*frame as usize) < frames);
+        self.live_loop.sanitize(self.exposure.len());
         self.compact();
         self.touch();
     }
@@ -695,6 +895,7 @@ impl PartialEq for VideoData {
             && self.show_altered == o.show_altered
             && self.overrides == o.overrides
             && self.linked == o.linked
+            && self.live_loop == o.live_loop
     }
 }
 
@@ -1069,5 +1270,114 @@ mod tests {
 
         v.cels[1].linked_index = Some(99);
         assert!(v.validate().is_err());
+    }
+
+    fn assert_loop_mode_and_after_end(v: &mut VideoData) {
+        v.live_loop = VideoLoop {
+            mode: VideoLoopMode::Loop,
+            from: 2,
+            to: 4,
+            repeats: None,
+            start_offset: 0,
+            after_end: VideoLoopAfterEnd::HoldLast,
+        };
+        let forever: Vec<_> = (0..=8).map(|f| v.resolve_frame(f)).collect();
+        assert_eq!(
+            forever,
+            [
+                ResolvedVideoFrame::Direct(0),
+                ResolvedVideoFrame::Direct(1),
+                ResolvedVideoFrame::Direct(2),
+                ResolvedVideoFrame::Direct(3),
+                ResolvedVideoFrame::Direct(4),
+                ResolvedVideoFrame::Looped { source: 2, cycle_index: 1, is_cycle_start: true },
+                ResolvedVideoFrame::Looped { source: 3, cycle_index: 1, is_cycle_start: false },
+                ResolvedVideoFrame::Looped { source: 4, cycle_index: 1, is_cycle_start: false },
+                ResolvedVideoFrame::Looped { source: 2, cycle_index: 2, is_cycle_start: true },
+            ]
+        );
+
+        v.live_loop.repeats = Some(2);
+        v.live_loop.after_end = VideoLoopAfterEnd::HoldLast;
+        assert_eq!(v.resolve_frame(8), ResolvedVideoFrame::Looped { source: 4, cycle_index: 2, is_cycle_start: false });
+        v.live_loop.after_end = VideoLoopAfterEnd::Blank;
+        assert_eq!((v.resolve_frame(8), v.resolved_source_frame(8), v.effective_cel_at(8)), (ResolvedVideoFrame::Blank, None, Some(CelId::EMPTY)));
+        v.live_loop.after_end = VideoLoopAfterEnd::Continue;
+        assert_eq!((v.resolve_frame(8), v.resolve_frame(9)), (ResolvedVideoFrame::Direct(5), ResolvedVideoFrame::Direct(6)));
+
+        v.live_loop.start_offset = 2;
+        v.live_loop.repeats = None;
+        assert_eq!(
+            [v.resolve_frame(0), v.resolve_frame(3), v.resolve_frame(4), v.resolve_frame(5)],
+            [
+                ResolvedVideoFrame::Blank,
+                ResolvedVideoFrame::Blank,
+                ResolvedVideoFrame::Looped { source: 2, cycle_index: 0, is_cycle_start: true },
+                ResolvedVideoFrame::Looped { source: 3, cycle_index: 0, is_cycle_start: false },
+            ]
+        );
+    }
+
+    fn assert_ping_pong_and_sanitize(v: &mut VideoData) {
+        v.live_loop = VideoLoop {
+            mode: VideoLoopMode::PingPong,
+            from: 2,
+            to: 4,
+            repeats: None,
+            start_offset: 0,
+            after_end: VideoLoopAfterEnd::HoldLast,
+        };
+        let pp: Vec<_> = (2..=8).map(|f| v.resolve_frame(f)).collect();
+        assert_eq!(
+            pp,
+            [
+                ResolvedVideoFrame::Direct(2),
+                ResolvedVideoFrame::Direct(3),
+                ResolvedVideoFrame::Direct(4),
+                ResolvedVideoFrame::Looped { source: 3, cycle_index: 1, is_cycle_start: true },
+                ResolvedVideoFrame::Looped { source: 2, cycle_index: 1, is_cycle_start: false },
+                ResolvedVideoFrame::Looped { source: 3, cycle_index: 2, is_cycle_start: true },
+                ResolvedVideoFrame::Looped { source: 4, cycle_index: 2, is_cycle_start: false },
+            ]
+        );
+
+        v.live_loop.repeats = Some(1);
+        assert_eq!(
+            (v.resolve_frame(4), v.resolve_frame(5)),
+            (ResolvedVideoFrame::Direct(4), ResolvedVideoFrame::Looped { source: 4, cycle_index: 1, is_cycle_start: false })
+        );
+        v.live_loop.repeats = Some(2);
+        assert_eq!(
+            (v.resolve_frame(6), v.resolve_frame(7)),
+            (
+                ResolvedVideoFrame::Looped { source: 2, cycle_index: 1, is_cycle_start: false },
+                ResolvedVideoFrame::Looped { source: 2, cycle_index: 2, is_cycle_start: false },
+            )
+        );
+        v.live_loop.after_end = VideoLoopAfterEnd::Blank;
+        assert_eq!(v.resolve_frame(7), ResolvedVideoFrame::Blank);
+        v.live_loop.after_end = VideoLoopAfterEnd::Continue;
+        assert_eq!(v.resolve_frame(7), ResolvedVideoFrame::Direct(5));
+
+        v.live_loop.repeats = Some(0);
+        v.resize(4, PixelFormat::RGBA8);
+        assert_eq!((v.live_loop.from, v.live_loop.to, v.live_loop.repeats), (2, 3, Some(1)));
+        v.resize(0, PixelFormat::RGBA8);
+        assert_eq!((v.live_loop.mode, v.live_loop.from, v.live_loop.to, v.live_loop.start_offset), (VideoLoopMode::Off, 0, 0, 0));
+    }
+
+    #[test]
+    fn video_live_loop_resolves_loop_ping_pong_offset_and_after_end() {
+        let mut v = track(12);
+        for f in 2..=4 {
+            v.frame_mut(f).unwrap().write_pixel(0, 0, &[1.0, 0.0, 0.0, 1.0]);
+        }
+        assert_eq!(v.drawn_frame_span(), Some((2, 4)));
+        assert_eq!(
+            [v.resolve_frame(0), v.resolve_frame(5), v.resolve_frame(99)],
+            [ResolvedVideoFrame::Direct(0), ResolvedVideoFrame::Direct(5), ResolvedVideoFrame::Direct(11)]
+        );
+        assert_loop_mode_and_after_end(&mut v);
+        assert_ping_pong_and_sanitize(&mut v);
     }
 }

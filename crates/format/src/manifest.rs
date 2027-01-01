@@ -228,6 +228,9 @@ pub struct VideoDataM {
     /// Non-destructive external image sequence backing linked cels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked: Option<photocraft_doc::LinkedSequence>,
+    /// Non-destructive live loop / cycle settings (omitted when Off).
+    #[serde(default, skip_serializing_if = "photocraft_doc::VideoLoop::is_off")]
+    pub live_loop: photocraft_doc::VideoLoop,
 }
 
 /// One drawing of a 2D animation track.

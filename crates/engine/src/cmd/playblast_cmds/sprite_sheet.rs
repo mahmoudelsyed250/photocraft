@@ -597,7 +597,83 @@ fn map_unique_frames(doc: &Document, from: usize, to: usize, deduplicate: bool) 
     (unique_frame_indices, frame_to_unique)
 }
 
+fn render_sprite_sheet_cells(
+    cfg: &super::PlayblastJobConfig,
+    unique_frame_indices: &[usize],
+    opts: super::FrameRenderOpts,
+    trim_transparent: bool,
+    ctx: &JobCtx,
+) -> Result<Vec<TrimmedCell>> {
+    let unique_count = unique_frame_indices.len();
+    let batch_size = super::dynamic_batch_size(cfg.content_w, cfg.content_h);
+    #[cfg(not(target_arch = "wasm32"))]
+    let prefetcher = if crate::video_cmds::doc_has_linked_video(&cfg.base) {
+        super::LinkedFilePrefetcher::start(&cfg.base, cfg.from, cfg.to, ctx)
+    } else {
+        None
+    };
+
+    let mut cells = Vec::with_capacity(unique_count);
+    let mut done = 0usize;
+    for chunk in unique_frame_indices.chunks(batch_size) {
+        ctx.check()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let batch_cells: Vec<TrimmedCell> = if chunk.len() > 1 {
+            use rayon::prelude::*;
+            chunk
+                .par_iter()
+                .map(|&f| {
+                    let rgba = super::render_clean_rgba8_frame_with_prefetch(
+                        &cfg.base,
+                        f,
+                        opts,
+                        cfg.transparent_bg,
+                        prefetcher.as_ref(),
+                    );
+                    trim_rgba8_cell(rgba, cfg.content_w, cfg.content_h, trim_transparent)
+                })
+                .collect()
+        } else {
+            chunk
+                .iter()
+                .map(|&f| {
+                    let rgba = super::render_clean_rgba8_frame_with_prefetch(
+                        &cfg.base,
+                        f,
+                        opts,
+                        cfg.transparent_bg,
+                        prefetcher.as_ref(),
+                    );
+                    trim_rgba8_cell(rgba, cfg.content_w, cfg.content_h, trim_transparent)
+                })
+                .collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let batch_cells: Vec<TrimmedCell> = chunk
+            .iter()
+            .map(|&f| {
+                let rgba = super::render_clean_rgba8_frame(&cfg.base, f, opts, cfg.transparent_bg);
+                trim_rgba8_cell(rgba, cfg.content_w, cfg.content_h, trim_transparent)
+            })
+            .collect();
+        cells.extend(batch_cells);
+        done += chunk.len();
+        ctx.check()?;
+        let frac = 0.70 * (done as f32 / unique_count.max(1) as f32);
+        ctx.progress(frac, &format!("Rendering sprite {done} / {unique_count}..."));
+    }
+    Ok(cells)
+}
+
 pub(super) fn export_playblast_sprite_sheet(cfg: &super::PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pool) = super::playblast_pool() {
+        return pool.install(|| export_playblast_sprite_sheet_inner(cfg, ctx));
+    }
+    export_playblast_sprite_sheet_inner(cfg, ctx)
+}
+
+fn export_playblast_sprite_sheet_inner(cfg: &super::PlayblastJobConfig, ctx: &JobCtx) -> Result<Value> {
     ctx.check()?;
     let ss = cfg.sprite_sheet.sanitized();
     let total_frames = cfg.to.saturating_sub(cfg.from).saturating_add(1);
@@ -605,14 +681,7 @@ pub(super) fn export_playblast_sprite_sheet(cfg: &super::PlayblastJobConfig, ctx
     let unique_count = unique_frame_indices.len();
 
     let opts = super::FrameRenderOpts::from_cfg(cfg);
-    let mut cells = Vec::with_capacity(unique_count);
-    for (idx, &f) in unique_frame_indices.iter().enumerate() {
-        ctx.check()?;
-        let rgba = super::render_clean_rgba8_frame(&cfg.base, f, opts, cfg.transparent_bg);
-        cells.push(trim_rgba8_cell(rgba, cfg.content_w, cfg.content_h, ss.trim_transparent));
-        let frac = 0.70 * ((idx + 1) as f32 / unique_count.max(1) as f32);
-        ctx.progress(frac, &format!("Rendering sprite {} / {}...", idx + 1, unique_count));
-    }
+    let cells = render_sprite_sheet_cells(cfg, &unique_frame_indices, opts, ss.trim_transparent, ctx)?;
 
     ctx.check()?;
     ctx.progress(0.75, "Packing sprite sheet...");
@@ -833,5 +902,61 @@ mod tests {
         assert_standard_sheet(&mut s, dir.path());
         assert_unity_and_godot_sheets(&mut s, dir.path());
         assert_preview_texture_warnings(&s.active().unwrap().doc);
+    }
+
+    #[test]
+    fn parallel_sprite_sheet_export_matches_order_and_dedupe_with_live_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 9, "fps": 12.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+
+        // 3 distinct drawings at frames 0, 1, 2 with distinct trim bounds, looped across 0..=8.
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        paint_rect_on_active_layer(&mut s, 2, 2, 4, 4, [1.0, 0.0, 0.0, 1.0]);
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        paint_rect_on_active_layer(&mut s, 8, 6, 6, 5, [0.0, 1.0, 0.0, 1.0]);
+        s.execute("timeline.setFrame", json!({"frame": 2})).unwrap();
+        paint_rect_on_active_layer(&mut s, 14, 12, 8, 6, [0.0, 0.0, 1.0, 1.0]);
+        s.execute("animation.loop.set", json!({"mode": "loop", "from": 0, "to": 2})).unwrap();
+
+        let png_path = dir.path().join("loop_sheet.png");
+        let res = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": png_path.to_string_lossy(),
+                    "format": "spritesheet",
+                    "from": 0,
+                    "to": 8,
+                    "transparentBackground": true,
+                    "spriteSheet": {
+                        "layout": "horizontalStrip",
+                        "trimTransparent": true,
+                        "paddingPx": 2,
+                        "deduplicate": true,
+                        "jsonFormat": "standard",
+                        "pivot": "center"
+                    }
+                }),
+            )
+            .expect("parallel sprite sheet with live loop");
+
+        assert_eq!(res["frames"], 9);
+        assert_eq!(res["uniqueRendered"], 3);
+        let json_doc: Value = serde_json::from_str(&std::fs::read_to_string(res["jsonPath"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(json_doc["meta"]["totalFrames"], 9);
+        assert_eq!(json_doc["meta"]["uniqueFrames"], 3);
+        let frames = json_doc["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 9);
+        let unique_seq: Vec<u64> = frames.iter().map(|f| f["uniqueIndex"].as_u64().unwrap()).collect();
+        assert_eq!(unique_seq, [0, 1, 2, 0, 1, 2, 0, 1, 2]);
+        assert_eq!(frames[0]["spriteSourceSize"], json!({"x": 2, "y": 2, "w": 4, "h": 4}));
+        assert_eq!(frames[1]["spriteSourceSize"], json!({"x": 8, "y": 6, "w": 6, "h": 5}));
+        assert_eq!(frames[2]["spriteSourceSize"], json!({"x": 14, "y": 12, "w": 8, "h": 6}));
+        assert_eq!(frames[6]["spriteSourceSize"], frames[0]["spriteSourceSize"]);
+        assert_eq!(frames[7]["spriteSourceSize"], frames[1]["spriteSourceSize"]);
+        assert_eq!(frames[8]["spriteSourceSize"], frames[2]["spriteSourceSize"]);
     }
 }

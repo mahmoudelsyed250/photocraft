@@ -191,6 +191,7 @@ fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifes
         show_altered: v.show_altered,
         overrides: v.overrides.frames.clone(),
         linked: v.linked.as_deref().cloned(),
+        live_loop: v.live_loop,
     }
 }
 
@@ -499,6 +500,8 @@ impl Loader<'_> {
             seq.sanitize();
             Arc::new(seq)
         });
+        let mut live_loop = m.live_loop;
+        live_loop.sanitize(exposure.len());
         let video = VideoData {
             cels,
             exposure,
@@ -508,6 +511,7 @@ impl Loader<'_> {
             show_altered: m.show_altered,
             overrides: FrameOverrides { frames: m.overrides.clone() },
             linked,
+            live_loop,
             epoch: 0,
         };
 
@@ -1916,5 +1920,62 @@ mod tests {
         assert_eq!(legacy.auto_orient_offset_deg, 0.0);
         assert!(legacy.spatial_handles.is_empty());
         assert_eq!(legacy.position_key_frames(), [0, 12]);
+    }
+
+    #[test]
+    fn video_live_loop_round_trips_and_legacy_defaults_off() {
+        use photocraft_color::{ColorMode, PixelFormat, SampleType};
+        use photocraft_doc::{Cel, CelId, VideoData, VideoLoop, VideoLoopAfterEnd, VideoLoopMode};
+        use photocraft_geom::Size;
+
+        let mut doc = Document::new("live-loop-io", Size::new(16, 16), ColorMode::Rgb, SampleType::U8);
+        doc.timeline = Some(photocraft_doc::Timeline::new(12, 24.0));
+        let fmt = PixelFormat::RGBA8;
+
+        let mut looped_video = VideoData::from_cels(vec![Cel::blank(fmt)], vec![CelId::EMPTY; 12], 24.0);
+        looped_video.live_loop = VideoLoop {
+            mode: VideoLoopMode::PingPong,
+            from: 1,
+            to: 4,
+            repeats: Some(3),
+            start_offset: 2,
+            after_end: VideoLoopAfterEnd::Blank,
+        };
+        let mut looped_layer = Layer::raster("Looped", fmt);
+        looped_layer.video = Some(looped_video);
+
+        let mut off_layer = Layer::raster("PlainVideo", fmt);
+        off_layer.video = Some(VideoData::from_cels(vec![Cel::blank(fmt)], vec![CelId::EMPTY; 6], 24.0));
+
+        doc.layers.push(looped_layer);
+        doc.layers.push(off_layer);
+
+        let bytes = crate::save_to_bytes(&doc, &crate::SaveOptions::default()).expect("save live loop");
+        let manifest = crate::read_manifest(&bytes).expect("read manifest");
+
+        let off_json = serde_json::to_string(manifest.document.layers[1].video.as_ref().expect("off video")).expect("off video json");
+        assert!(!off_json.contains("live_loop"), "Off live_loop must be omitted from manifest JSON");
+
+        let loaded = crate::load_from_bytes(&bytes).expect("load live loop");
+        let lv = loaded.layers[0].video.as_ref().expect("loaded video");
+        assert_eq!(
+            lv.live_loop,
+            VideoLoop {
+                mode: VideoLoopMode::PingPong,
+                from: 1,
+                to: 4,
+                repeats: Some(3),
+                start_offset: 2,
+                after_end: VideoLoopAfterEnd::Blank,
+            }
+        );
+        assert_eq!(loaded.layers[1].video.as_ref().expect("plain").live_loop, VideoLoop::default());
+
+        // Legacy VideoDataM JSON omitting `live_loop` deserializes cleanly as Off.
+        let mut v_val = serde_json::to_value(manifest.document.layers[0].video.as_ref().expect("manifest video")).expect("video json");
+        v_val.as_object_mut().expect("video obj").remove("live_loop");
+        let legacy: crate::manifest::VideoDataM = serde_json::from_value(v_val).expect("deserialize legacy VideoDataM");
+        assert_eq!(legacy.live_loop, VideoLoop::default());
+        assert!(legacy.live_loop.is_off());
     }
 }

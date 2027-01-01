@@ -223,6 +223,17 @@ fn default_one_usize() -> usize {
     1
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpritePreviewCacheKey {
+    pub doc_id: photocraft_doc::DocId,
+    pub revision: u64,
+    pub from: usize,
+    pub to: usize,
+    pub content_w: u32,
+    pub content_h: u32,
+    pub config: SpriteSheetConfig,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayblastDialogState {
@@ -246,6 +257,8 @@ pub struct PlayblastDialogState {
     pub burn_in_modal_open: bool,
     #[serde(default)]
     pub sprite_sheet: SpriteSheetConfig,
+    #[serde(default, skip)]
+    pub sprite_preview_cache: Option<(SpritePreviewCacheKey, SpriteSheetPreview)>,
     #[serde(default)]
     pub last_export_path: Option<String>,
     #[serde(default, skip)]
@@ -277,6 +290,7 @@ impl Default for PlayblastDialogState {
             burn_in: BurnInConfig::default(),
             burn_in_modal_open: false,
             sprite_sheet: SpriteSheetConfig::default(),
+            sprite_preview_cache: None,
             last_export_path: None,
             ffmpeg_input: String::new(),
             cached_ffmpeg: None,
@@ -449,10 +463,11 @@ struct DialogActions {
     cancel_job: Option<JobId>,
 }
 
-fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> ExportPreviewInfo {
+fn gather_preview_info(app: &PhotocraftApp, dlg: &mut PlayblastDialogState) -> ExportPreviewInfo {
     let running_job = app.session.jobs().into_iter().find(|j| j.command == "file.export.playblast");
     let configured_ffmpeg = app.session.prefs().export.ffmpeg_path.clone();
     let Some(st) = app.session.active() else {
+        dlg.sprite_preview_cache = None;
         return ExportPreviewInfo {
             doc_id: None,
             stem: "playblast".into(),
@@ -517,10 +532,28 @@ fn gather_preview_info(app: &PhotocraftApp, dlg: &PlayblastDialogState) -> Expor
     };
     let has_camera = active_cam.is_some()
         || doc.cameras.as_ref().is_some_and(|rig| rig.tracks.iter().any(|c| c.enabled));
-    let sprite_preview = dlg
-        .format
-        .is_sprite_sheet()
-        .then(|| estimate_sprite_sheet_preview(doc, resolved.from, resolved.to, content_w, content_h, &dlg.sprite_sheet));
+    let sprite_preview = if dlg.format.is_sprite_sheet() {
+        let key = SpritePreviewCacheKey {
+            doc_id: doc.id,
+            revision: st.revision,
+            from: resolved.from,
+            to: resolved.to,
+            content_w,
+            content_h,
+            config: dlg.sprite_sheet.clone(),
+        };
+        if let Some((cached_key, cached_pv)) = &dlg.sprite_preview_cache
+            && *cached_key == key
+        {
+            Some(*cached_pv)
+        } else {
+            let pv = estimate_sprite_sheet_preview(doc, resolved.from, resolved.to, content_w, content_h, &dlg.sprite_sheet);
+            dlg.sprite_preview_cache = Some((key, pv));
+            Some(pv)
+        }
+    } else {
+        None
+    };
     ExportPreviewInfo {
         doc_id: Some(doc.id),
         stem,
@@ -1557,7 +1590,7 @@ pub fn show_dialogs(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     if app.ui.timeline.playblast_dialog.open {
         let mut dlg = app.ui.timeline.playblast_dialog.clone();
-        let info = gather_preview_info(app, &dlg);
+        let info = gather_preview_info(app, &mut dlg);
         if dlg.cached_ffmpeg.is_none() {
             dlg.refresh_ffmpeg_cache(&info.configured_ffmpeg);
         }
@@ -1692,6 +1725,7 @@ mod tests {
             burn_in: BurnInConfig::default(),
             burn_in_modal_open: true,
             sprite_sheet: SpriteSheetConfig::default(),
+            sprite_preview_cache: None,
             last_export_path: Some("C:/renders/shot01.mp4".into()),
             ffmpeg_input: "C:/ffmpeg/bin/ffmpeg.exe".into(),
             cached_ffmpeg: Some(Some("C:/ffmpeg/bin/ffmpeg.exe".into())),
@@ -1812,5 +1846,49 @@ mod tests {
         assert!(ss_params.get("burnIn").is_none());
         assert_eq!(ss_params["spriteSheet"]["jsonFormat"], "unity");
         assert_eq!(ss_params["spriteSheet"]["paddingPx"], 4);
+    }
+
+    #[test]
+    fn sprite_preview_cache_hits_on_unchanged_revision_and_invalidates_on_change() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut dlg = PlayblastDialogState {
+            format: PlayblastFormatChoice::SpriteSheet,
+            range: PlayblastRangeChoice::FullScene,
+            ..PlayblastDialogState::default()
+        };
+
+        // No active doc -> cache stays empty.
+        let no_doc_info = gather_preview_info(&app, &mut dlg);
+        assert!(no_doc_info.sprite_preview.is_none());
+        assert!(dlg.sprite_preview_cache.is_none());
+
+        app.session.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+        app.session.execute("timeline.create", json!({"duration": 4, "fps": 24.0})).unwrap();
+        app.session.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+
+        let info1 = gather_preview_info(&app, &mut dlg);
+        let pv1 = info1.sprite_preview.expect("sprite preview");
+        assert!(dlg.sprite_preview_cache.is_some());
+        let first_key = dlg.sprite_preview_cache.as_ref().unwrap().0.clone();
+
+        // Inject a sentinel preview under the same key to prove O(1) cache hit without recomputing.
+        let sentinel = SpriteSheetPreview { est_width: 7777, ..pv1 };
+        dlg.sprite_preview_cache = Some((first_key.clone(), sentinel));
+        let info2 = gather_preview_info(&app, &mut dlg);
+        assert_eq!(info2.sprite_preview, Some(sentinel), "unchanged key must reuse cached SpriteSheetPreview");
+
+        // Changing sprite_sheet config invalidates the cache and recomputes.
+        dlg.sprite_sheet.padding_px = 8;
+        let info3 = gather_preview_info(&app, &mut dlg);
+        assert_ne!(info3.sprite_preview, Some(sentinel), "config change must invalidate cache");
+        assert_eq!(dlg.sprite_preview_cache.as_ref().unwrap().0.config.padding_px, 8);
+
+        // Bumping document revision invalidates the cache and recomputes.
+        let key_after_cfg = dlg.sprite_preview_cache.as_ref().unwrap().0.clone();
+        dlg.sprite_preview_cache = Some((key_after_cfg, sentinel));
+        app.session.execute("animation.insertCel", json!({"frame": 1})).unwrap();
+        let info4 = gather_preview_info(&app, &mut dlg);
+        assert_ne!(info4.sprite_preview, Some(sentinel), "revision change must invalidate cache");
+        assert_eq!(dlg.sprite_preview_cache.as_ref().unwrap().0.revision, app.session.active().unwrap().revision);
     }
 }

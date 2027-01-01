@@ -76,7 +76,8 @@ pub use vector::{
     ClippingPath, FillRule, Knot, LineCap, LineJoin, LiveShape, NamedPath, Path, PathOp, ShapeLayer, ShapeStroke, StrokeAlign, Subpath, VectorMask,
 };
 pub use video::{
-    Cel, CelId, CelKind, FrameOverride, FrameOverrides, LinkedSequence, Marker, MarkerKind, Timeline, VideoData, VideoSource, VideoStats,
+    Cel, CelId, CelKind, FrameOverride, FrameOverrides, LinkedSequence, Marker, MarkerKind, ResolvedVideoFrame, Timeline, VideoData, VideoLoop,
+    VideoLoopAfterEnd, VideoLoopMode, VideoSource, VideoStats,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);

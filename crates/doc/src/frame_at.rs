@@ -88,7 +88,8 @@ impl Document {
     pub fn props_at(&self, layer: &Layer, frame: usize) -> FrameProps {
         let mut props = layer_props(layer);
         let Some(v) = &layer.video else { return props };
-        let Some(o) = v.overrides.at(frame.min(v.len().saturating_sub(1))) else { return props };
+        let Some(at) = v.resolved_source_frame(frame) else { return props };
+        let Some(o) = v.overrides.at(at) else { return props };
         if let Some(visible) = o.visible {
             props.visible = visible;
         }
@@ -260,6 +261,7 @@ impl Document {
             if let Some(v) = &l.video {
                 v.epoch.hash(&mut h);
                 v.exposure.len().hash(&mut h);
+                v.live_loop.hash(&mut h);
             }
             if depth < MAX_GROUP_DEPTH
                 && let LayerContent::Group(g) = &l.content
@@ -356,7 +358,15 @@ fn hash_vector_mask(mask: &Option<VectorMask>, h: &mut impl Hasher) {
 
 fn hash_video_at(v: &VideoData, frame: usize, h: &mut impl Hasher) {
     v.show_altered.hash(h);
-    let at = frame.min(v.len().saturating_sub(1));
+    let Some(at) = v.resolved_source_frame(frame) else {
+        Some(crate::CelId::EMPTY).hash(h);
+        Option::<u32>::None.hash(h);
+        false.hash(h);
+        if let Some(blank) = v.cel(crate::CelId::EMPTY) {
+            hash_surface_ptrs(&blank.surface, h);
+        }
+        return;
+    };
     let cel_id = v.cel_at(at);
     cel_id.hash(h);
     cel_id.and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index).hash(h);
@@ -900,25 +910,34 @@ fn resolve_layer(layer: &mut Layer, frame: usize, depth: usize) {
         return;
     }
     if let Some(v) = &layer.video {
-        let at = frame.min(v.len().saturating_sub(1));
-        let shown = if v.show_altered || v.original_frames.is_none() {
-            v.frame(at)
-        } else {
-            v.original_frames.as_ref().and_then(|f| f.get(at))
-        }
-        .cloned();
-        // Properties come from the frame, before the layer is changed.
-        let props = override_props(v, at, layer_props(layer));
-        if let Some(surface) = shown
-            && let LayerContent::Raster(s) = &mut layer.content
-        {
-            *s = surface;
-        }
-        layer.visible = props.visible;
-        layer.opacity = props.opacity;
-        layer.blend = props.blend;
-        if let Some(fx) = layer.anim_fx.as_deref_mut() {
-            fx.enabled = props.fx_enabled;
+        match v.resolved_source_frame(frame) {
+            Some(at) => {
+                let shown = if v.show_altered || v.original_frames.is_none() {
+                    v.frame(at)
+                } else {
+                    v.original_frames.as_ref().and_then(|f| f.get(at))
+                }
+                .cloned();
+                // Properties come from the frame, before the layer is changed.
+                let props = override_props(v, at, layer_props(layer));
+                if let Some(surface) = shown
+                    && let LayerContent::Raster(s) = &mut layer.content
+                {
+                    *s = surface;
+                }
+                layer.visible = props.visible;
+                layer.opacity = props.opacity;
+                layer.blend = props.blend;
+                if let Some(fx) = layer.anim_fx.as_deref_mut() {
+                    fx.enabled = props.fx_enabled;
+                }
+            }
+            None => {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    let fmt = s.format();
+                    *s = v.cel(crate::CelId::EMPTY).map_or_else(|| crate::Surface::new(fmt), |c| c.surface.clone());
+                }
+            }
         }
     }
     if let LayerContent::Group(g) = &mut layer.content {
@@ -1662,5 +1681,50 @@ mod tests {
         doc.cameras.as_mut().expect("rig").tracks[0].particles.wind_px_s = -200.0;
         let stamp_unsynced_b = doc.content_stamp(0);
         assert_eq!(stamp_unsynced_a, stamp_unsynced_b, "unsynced wave must not change stamp when camera wind changes");
+    }
+
+    #[test]
+    fn live_loop_deduplicates_content_stamp_and_resolves_blank_and_overrides() {
+        use crate::{VideoLoop, VideoLoopAfterEnd, VideoLoopMode};
+
+        let mut doc = doc_with(layer_with(
+            vec![red(), blue()],
+            vec![CelId(1), CelId(2), CelId::EMPTY, CelId::EMPTY, CelId::EMPTY, CelId::EMPTY, CelId::EMPTY, CelId::EMPTY],
+        ));
+        doc.timeline = Some(crate::Timeline::new(8, 24.0));
+        let v = doc.layers[0].video.as_mut().expect("video");
+        v.overrides.set(0, FrameOverride { opacity: Some(0.5), ..Default::default() });
+        v.live_loop = VideoLoop {
+            mode: VideoLoopMode::Loop,
+            from: 0,
+            to: 1,
+            repeats: Some(2),
+            start_offset: 2,
+            after_end: VideoLoopAfterEnd::Blank,
+        };
+
+        // Pre-offset frames (0, 1) and post-end Blank frames (6, 7) resolve to blank without overrides.
+        assert_eq!(doc.props_at(&doc.layers[0], 0).opacity, 1.0);
+        assert_eq!(doc.props_at(&doc.layers[0], 6).opacity, 1.0);
+        assert_eq!(doc.frame_at(0).doc().layers[0].surface().map(|s| s.pixel(0, 0)), Some(vec![0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(doc.frame_at(6).doc().layers[0].surface().map(|s| s.pixel(0, 0)), Some(vec![0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(1));
+        assert_eq!(doc.content_stamp(0), doc.content_stamp(6));
+
+        // Cycle 0 (frames 2, 3) and Cycle 1 (frames 4, 5) map to source 0 and 1, sharing identical content_stamp + overrides.
+        assert_eq!(doc.props_at(&doc.layers[0], 2).opacity, 0.5);
+        assert_eq!(doc.props_at(&doc.layers[0], 4).opacity, 0.5);
+        assert_eq!(doc.props_at(&doc.layers[0], 3).opacity, 1.0);
+        assert_eq!(doc.frame_at(2).doc().layers[0].surface().map(|s| s.pixel(0, 0)), Some(vec![1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(doc.frame_at(4).doc().layers[0].surface().map(|s| s.pixel(0, 0)), Some(vec![1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(doc.frame_at(5).doc().layers[0].surface().map(|s| s.pixel(1, 1)), Some(vec![0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(doc.content_stamp(2), doc.content_stamp(4));
+        assert_eq!(doc.content_stamp(3), doc.content_stamp(5));
+        assert_ne!(doc.content_stamp(2), doc.content_stamp(3));
+
+        // Changing live_loop invalidates frame_stamp immediately.
+        let before_fs = doc.frame_stamp(2);
+        doc.layers[0].video.as_mut().expect("video").live_loop.mode = VideoLoopMode::PingPong;
+        assert_ne!(before_fs, doc.frame_stamp(2));
     }
 }

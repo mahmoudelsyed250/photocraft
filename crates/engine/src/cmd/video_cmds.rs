@@ -210,7 +210,9 @@ pub(crate) fn resolve_video_frame_surface_srgb(
     if v.is_empty() {
         return None;
     }
-    let at = frame.min(v.len().saturating_sub(1));
+    let Some(at) = v.resolved_source_frame(frame) else {
+        return v.cel(photocraft_doc::CelId::EMPTY).map(|c| c.surface.clone());
+    };
     if !v.show_altered && v.original_frames.is_some() {
         return v.original_frames.as_ref().and_then(|f| f.get(at)).cloned();
     }
@@ -286,20 +288,18 @@ pub fn sync(doc: &mut Document) {
                 if let Some(v) = &l.video
                     && let Some(seq) = &v.linked
                     && !v.is_empty()
+                    && let Some(at) = v.resolved_source_frame(cur)
+                    && let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                    && !crate::linked_seq_cache::is_cached(seq, idx, doc.size, target_fmt, div)
                 {
-                    let at = cur.min(v.len().saturating_sub(1));
-                    if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-                        && !crate::linked_seq_cache::is_cached(seq, idx, doc.size, target_fmt, div)
-                    {
-                        crate::linked_seq_cache::request_frame_srgb(
-                            std::sync::Arc::clone(seq),
-                            idx,
-                            doc.size,
-                            target_fmt,
-                            div,
-                            doc_is_srgb,
-                        );
-                    }
+                    crate::linked_seq_cache::request_frame_srgb(
+                        std::sync::Arc::clone(seq),
+                        idx,
+                        doc.size,
+                        target_fmt,
+                        div,
+                        doc_is_srgb,
+                    );
                 }
             }
         }
@@ -347,15 +347,19 @@ pub(crate) fn sync_layer_linked_now(
     if v.is_empty() {
         return;
     }
-    let at = cur.min(v.len().saturating_sub(1));
-    let Some(cid) = v.cel_at(at) else { return };
-    let Some(cel) = v.cel(cid) else { return };
-    let resolved = if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
-        let target_fmt = photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true);
-        let div = crate::linked_seq_cache::preview_divisor();
-        crate::linked_seq_cache::resolve_linked_surface_srgb(seq, idx, doc_size, target_fmt, div, doc_is_srgb).ok()
-    } else {
-        Some(cel.surface.clone())
+    let resolved = match v.resolved_source_frame(cur) {
+        None => v.cel(photocraft_doc::CelId::EMPTY).map(|c| c.surface.clone()),
+        Some(at) => {
+            let Some(cid) = v.cel_at(at) else { return };
+            let Some(cel) = v.cel(cid) else { return };
+            if let (Some(idx), Some(seq)) = (cel.linked_index, v.linked.as_ref()) {
+                let target_fmt = photocraft_color::PixelFormat::new(fmt.mode, fmt.sample, true);
+                let div = crate::linked_seq_cache::preview_divisor();
+                crate::linked_seq_cache::resolve_linked_surface_srgb(seq, idx, doc_size, target_fmt, div, doc_is_srgb).ok()
+            } else {
+                Some(cel.surface.clone())
+            }
+        }
     };
     if let Some(surf) = resolved
         && let LayerContent::Raster(s) = &mut l.content
@@ -386,13 +390,18 @@ pub(crate) fn resolve_linked_layers_at_blocking(doc: &mut Document, frame: usize
                 && v.linked.is_some()
                 && !v.is_empty()
             {
-                let at = frame.min(v.len().saturating_sub(1));
-                let is_linked_cel = v.cel_at(at).and_then(|cid| v.cel(cid)).is_some_and(|c| c.linked_index.is_some());
-                if is_linked_cel
-                    && let Some(surf) = resolve_video_frame_surface_srgb(v, frame, doc_size, fmt, 1, true, doc_is_srgb)
+                if let Some(at) = v.resolved_source_frame(frame) {
+                    let is_linked_cel = v.cel_at(at).and_then(|cid| v.cel(cid)).is_some_and(|c| c.linked_index.is_some());
+                    if is_linked_cel
+                        && let Some(surf) = resolve_video_frame_surface_srgb(v, frame, doc_size, fmt, 1, true, doc_is_srgb)
+                        && let LayerContent::Raster(s) = &mut l.content
+                    {
+                        *s = surf;
+                    }
+                } else if let Some(blank) = v.cel(photocraft_doc::CelId::EMPTY)
                     && let LayerContent::Raster(s) = &mut l.content
                 {
-                    *s = surf;
+                    *s = blank.surface.clone();
                 }
             }
             if let Some(ch) = l.children_mut() {
@@ -426,7 +435,14 @@ where
     if v.is_empty() {
         return;
     }
-    let at = ctx.frame.min(v.len().saturating_sub(1));
+    let Some(at) = v.resolved_source_frame(ctx.frame) else {
+        if let Some(blank) = v.cel(photocraft_doc::CelId::EMPTY)
+            && let LayerContent::Raster(s) = &mut l.content
+        {
+            *s = blank.surface.clone();
+        }
+        return;
+    };
     let resolved = if !v.show_altered && v.original_frames.is_some() {
         v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
     } else {
@@ -499,7 +515,14 @@ fn resolve_layer_linked_for_export(l: &mut Layer, ctx: ExportResolveCtx) {
     if v.is_empty() {
         return;
     }
-    let at = ctx.frame.min(v.len().saturating_sub(1));
+    let Some(at) = v.resolved_source_frame(ctx.frame) else {
+        if let Some(blank) = v.cel(photocraft_doc::CelId::EMPTY)
+            && let LayerContent::Raster(s) = &mut l.content
+        {
+            *s = blank.surface.clone();
+        }
+        return;
+    };
     let resolved = if !v.show_altered && v.original_frames.is_some() {
         v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
     } else {
@@ -589,13 +612,11 @@ pub fn has_uncached_current_linked_frame(doc: &Document) -> bool {
             if let Some(v) = &l.video
                 && let Some(seq) = &v.linked
                 && !v.is_empty()
+                && let Some(at) = v.resolved_source_frame(cur)
+                && let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+                && !crate::linked_seq_cache::is_cached(seq, idx, doc_size, target_fmt, div)
             {
-                let at = cur.min(v.len().saturating_sub(1));
-                if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-                    && !crate::linked_seq_cache::is_cached(seq, idx, doc_size, target_fmt, div)
-                {
-                    return true;
-                }
+                return true;
             }
             if let Some(ch) = l.children()
                 && walk(ch, cur, doc_size, target_fmt, div, depth + 1)
@@ -631,18 +652,17 @@ pub fn all_visible_linked_layers_synced(doc: &Document, frame: usize) -> bool {
             if let Some(v) = &l.video
                 && let Some(seq) = &v.linked
                 && !v.is_empty()
+                && let Some(at) = v.resolved_source_frame(ctx.frame)
+                && let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|cel| cel.linked_index)
             {
-                let at = ctx.frame.min(v.len().saturating_sub(1));
-                if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|cel| cel.linked_index) {
-                    let matched = if ctx.direct_reduced {
-                        crate::linked_seq_cache::is_cached(seq, idx, ctx.doc_size, ctx.target_fmt, ctx.div)
-                    } else {
-                        matches!(&l.content, LayerContent::Raster(shown)
-                            if crate::linked_seq_cache::cached_surface_matches(seq, idx, ctx.doc_size, ctx.target_fmt, ctx.div, shown))
-                    };
-                    if !matched {
-                        return false;
-                    }
+                let matched = if ctx.direct_reduced {
+                    crate::linked_seq_cache::is_cached(seq, idx, ctx.doc_size, ctx.target_fmt, ctx.div)
+                } else {
+                    matches!(&l.content, LayerContent::Raster(shown)
+                        if crate::linked_seq_cache::cached_surface_matches(seq, idx, ctx.doc_size, ctx.target_fmt, ctx.div, shown))
+                };
+                if !matched {
+                    return false;
                 }
             }
             if let Some(ch) = l.children()
@@ -674,13 +694,12 @@ fn layer_tree_needs_linked_sync(
     if let (Some(v), LayerContent::Raster(shown)) = (&l.video, &l.content)
         && let Some(seq) = &v.linked
         && !v.is_empty()
+        && let Some(at) = v.resolved_source_frame(cur)
+        && let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
     {
-        let at = cur.min(v.len().saturating_sub(1));
-        if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index) {
-            match crate::linked_seq_cache::lookup_cached(seq, idx, doc_size, target_fmt, div) {
-                Some(cached) if same_surface_tiles(shown, &cached) => {}
-                _ => return true,
-            }
+        match crate::linked_seq_cache::lookup_cached(seq, idx, doc_size, target_fmt, div) {
+            Some(cached) if same_surface_tiles(shown, &cached) => {}
+            _ => return true,
         }
     }
     if let Some(ch) = l.children() {
@@ -774,14 +793,12 @@ fn has_ready_linked_update(layers: &[Layer], cur: usize, doc_size: photocraft_ge
         if let (Some(v), LayerContent::Raster(shown)) = (&l.video, &l.content)
             && !v.is_empty()
             && let Some(seq) = &v.linked
+            && let Some(at) = v.resolved_source_frame(cur)
+            && let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+            && crate::linked_seq_cache::is_cached(seq, idx, doc_size, target_fmt, div)
+            && !crate::linked_seq_cache::cached_surface_matches(seq, idx, doc_size, target_fmt, div, shown)
         {
-            let at = cur.min(v.len().saturating_sub(1));
-            if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-                && crate::linked_seq_cache::is_cached(seq, idx, doc_size, target_fmt, div)
-                && !crate::linked_seq_cache::cached_surface_matches(seq, idx, doc_size, target_fmt, div, shown)
-            {
-                return true;
-            }
+            return true;
         }
         if let Some(ch) = l.children()
             && has_ready_linked_update(ch, cur, doc_size, fmt, div)
@@ -978,9 +995,9 @@ fn store_layers(layers: &mut [Layer], ctx: StoreCtx) {
         if let (Some(v), LayerContent::Raster(s)) = (&mut l.video, &l.content) {
             // When showing the original, the layer's displayed surface is a preview,
             // not an edit to write over the altered frame (#3060).
-            if v.show_altered || v.original_frames.is_none() {
-                // A playhead past the last drawing edits the last one, as the frame stack did.
-                let at = ctx.cur.min(v.len().saturating_sub(1));
+            if (v.show_altered || v.original_frames.is_none())
+                && let Some(at) = v.resolved_source_frame(ctx.cur)
+            {
                 store_layer_frame(v, l.id.0, at, s, ctx);
             }
         }

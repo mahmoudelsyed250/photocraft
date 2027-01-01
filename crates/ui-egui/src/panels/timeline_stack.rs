@@ -26,10 +26,10 @@ use crate::panels::timeline_ruler;
 use crate::theme::Tokens;
 use crate::timeline_ui::{
     CELL_H, ScrubDragState, SelectionAnchor, StackColumnState, StackLayerDrag, StripActions, StripDrag, TimelineFilterTab, TimelineSelection,
-    TimelineViewMode, clamp_pitch, consume_ctrl_wheel_zoom, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill,
-    paint_coalesced_cel_blocks, paint_fx_override_badge, paint_hidden_frame_badge, paint_move_ghosts, paint_selection_runs, playhead_color,
-    selection_multi_layer_range,
-    selection_targets_value, shift_selection_frames, show_cell_context_menu, start_cell_drag, update_cell_drag,
+    TimelineViewMode, clamp_pitch, consume_ctrl_wheel_zoom, direct_cel_run_tail, empty_slot_fill, expand_draw_bounds, is_contiguous, is_drawn_cel, kind_fill,
+    live_loop_echo_tooltip, live_loop_summary, paint_coalesced_cel_blocks, paint_fx_override_badge, paint_hidden_frame_badge,
+    paint_loop_echo_cell, paint_move_ghosts, paint_selection_runs, playhead_color, selection_multi_layer_range, selection_targets_value,
+    shift_selection_frames, show_cell_context_menu, show_live_loop_submenu, start_cell_drag, update_cell_drag,
 };
 
 const RULER_H: f32 = 18.0;
@@ -636,15 +636,36 @@ fn paint_stack_row_cells_body(
         return;
     }
     let row_sel = selection.layer_frames(row.id);
+    let loop_active = v.live_loop.is_active();
     let mut visual_sel = BTreeSet::new();
     let mut i = draw_start;
     while i <= draw_end {
-        let cid = v.cel_at(i).unwrap_or(CelId::EMPTY);
+        if loop_active {
+            let resolved = v.resolve_frame(i);
+            if !matches!(resolved, photocraft_doc::ResolvedVideoFrame::Direct(_)) {
+                let cell_x0 = row_rect.left() + i as f32 * p;
+                let slot_rect = Rect::from_min_size(pos2(cell_x0, row_rect.top()), vec2(p, ROW_H)).shrink2(vec2(1.0, 2.0));
+                paint_loop_echo_cell(painter, t, v, slot_rect, cell_x0, p, resolved, is_active_row);
+                if row_sel.is_some_and(|s| s.contains(&i)) {
+                    visual_sel.insert(i);
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let src_idx = if loop_active
+            && let photocraft_doc::ResolvedVideoFrame::Direct(s) = v.resolve_frame(i)
+        {
+            s
+        } else {
+            i
+        };
+        let cid = v.cel_at(src_idx).unwrap_or(CelId::EMPTY);
         if cid.is_empty() {
             let slot_rect = Rect::from_min_size(pos2(row_rect.left() + i as f32 * p, row_rect.top()), vec2(p, ROW_H)).shrink2(vec2(1.0, 2.0));
             painter.rect_filled(slot_rect, egui::CornerRadius::from(2.0), empty_slot_fill(t));
             painter.rect_stroke(slot_rect, egui::CornerRadius::from(2.0), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
-            let ov = v.overrides.at(i);
+            let ov = v.overrides.at(src_idx);
             if ov.and_then(|o| o.visible) == Some(false) {
                 paint_hidden_frame_badge(painter, t, slot_rect);
             }
@@ -657,10 +678,7 @@ fn paint_stack_row_cells_body(
             i += 1;
         } else {
             let head = i;
-            let mut tail = i;
-            while tail < draw_end && v.cel_at(tail + 1) == Some(cid) {
-                tail += 1;
-            }
+            let tail = direct_cel_run_tail(v, cid, i, draw_end, loop_active);
             let span = tail - head + 1;
             let preview_span = match active_stretch {
                 Some((h, delta)) if is_active_row && h == head => (span as i32 + delta).max(1) as usize,
@@ -946,6 +964,8 @@ fn show_stack_layer_context_menu(
     resp: &egui::Response,
     ctx: &egui::Context,
     row: &StackRowInfo,
+    video: Option<&VideoData>,
+    selected_range: Option<(usize, usize)>,
     merge_ids: &[u64],
     multi_layer_merge: Option<(Vec<u64>, Vec<usize>)>,
     stack_col: &mut StackColumnState,
@@ -973,6 +993,10 @@ fn show_stack_layer_context_menu(
             out.actions.push(("layer.select", json!({ "layer": row.id.0 })));
             out.actions.push(("layer.new.layer", json!({})));
             ui.close();
+        }
+        if let Some(vid) = video {
+            ui.separator();
+            show_live_loop_submenu(ui, row.id, vid, selected_range, out);
         }
         ui.separator();
         let can_merge = merge_ids.len() >= 2;
@@ -1185,7 +1209,12 @@ fn render_left_header_body(
             .unwrap_or_default()
     };
     let multi_merge = selection_multi_layer_range(selection);
-    show_stack_layer_context_menu(&sel_resp, ui.ctx(), row, &merge_ids, multi_merge, stack_col, out);
+    let layer_video = app.session.active().and_then(|st| st.doc.layer(row.id)).and_then(|l| l.video.as_ref());
+    let sel_range = selection
+        .layer_frames(row.id)
+        .filter(|s| s.len() >= 2)
+        .and_then(|s| Some((*s.first()?, *s.last()?)));
+    show_stack_layer_context_menu(&sel_resp, ui.ctx(), row, layer_video, sel_range, &merge_ids, multi_merge, stack_col, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1243,6 +1272,28 @@ fn render_left_header_row(
         tog_resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, access.clone()));
         if tog_resp.clicked() {
             out.toggle_motion_expand = Some(row.id.0);
+        }
+        body_max_x -= 16.0;
+    }
+    if row.is_video
+        && let Some(lp) = app
+            .session
+            .active()
+            .and_then(|st| st.doc.layer(row.id))
+            .and_then(|l| l.video.as_ref())
+            .map(|v| &v.live_loop)
+            .filter(|lp| lp.is_active())
+    {
+        let lp_rect = Rect::from_min_max(pos2(body_max_x - 16.0, row_rect.top() + 3.0), pos2(body_max_x - 1.0, row_rect.bottom() - 3.0));
+        let lp_resp = ui.interact(lp_rect, ui.make_persistent_id(("tl-row-live-loop", row.id.0)), Sense::click());
+        crate::icons::paint(ui, lp_rect, "rotate-cw", 12.0, t.accent);
+        let tip = live_loop_summary(lp);
+        let lp_resp = lp_resp.on_hover_text(tip);
+        let access = format!("Configure Live Loop {}", row.name);
+        lp_resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, access.clone()));
+        if lp_resp.clicked() {
+            out.stop = true;
+            out.open_live_loop_editor = Some(row.id);
         }
         body_max_x -= 16.0;
     }
@@ -1818,6 +1869,7 @@ fn interact_stack_row_zoomed_out(
             work_cropped,
             selection,
             Some(row.id),
+            v,
             &sel_sorted,
             has_clip,
             is_contiguous(&row_sel) && row_sel.len() >= 2,
@@ -1932,6 +1984,14 @@ fn interact_stack_row(
     };
     let row_name = row.name.clone();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{row_name} frame {}", at + 1)));
+    let resp = if resp.hovered()
+        && let Some(hp) = ui.input(|i| i.pointer.hover_pos())
+        && let Some(echo_tip) = v.and_then(|video| live_loop_echo_tooltip(video, frame_at_x(hp.x)))
+    {
+        resp.on_hover_text(echo_tip)
+    } else {
+        resp
+    };
 
     handle_stack_cell_drag(
         ui,
@@ -1971,6 +2031,7 @@ fn interact_stack_row(
             work_cropped,
             selection,
             Some(row.id),
+            v,
             &sel_sorted,
             has_clip,
             is_contiguous(&row_sel) && row_sel.len() >= 2,

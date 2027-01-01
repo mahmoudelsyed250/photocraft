@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Color32, CursorIcon, Mesh, PointerButton, Pos2, Stroke, pos2};
-use photocraft_doc::{Cel, CelId, CelKind, Document, LayerId, VideoData};
+use photocraft_doc::{Cel, CelId, CelKind, Document, LayerId, ResolvedVideoFrame, VideoData, VideoLoopMode};
 use photocraft_geom::Rect as DRect;
 
 use super::view_xform::ViewXform;
@@ -97,12 +97,173 @@ pub(crate) fn resolve_steps_with_frames(
     if len == 0 || limit == 0 {
         return Vec::new();
     }
+    if let Some(loop_steps) = resolve_loop_steps_with_frames(video, current, mode, forward, limit) {
+        return loop_steps;
+    }
     let cur = current.min(len - 1);
     match mode {
         OnionStepMode::Frames => resolve_frame_steps(video, cur, len, forward, limit),
         OnionStepMode::Instances => resolve_cel_steps(video, cur, len, forward, limit, false),
         OnionStepMode::KeysOnly => resolve_cel_steps(video, cur, len, forward, limit, true),
     }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveLoopCursor {
+    mode: VideoLoopMode,
+    from: usize,
+    span_len: usize,
+    cycle_len: usize,
+    pos: usize,
+    cur_src: usize,
+}
+
+impl ActiveLoopCursor {
+    fn from_video(video: &VideoData, current: usize) -> Option<Self> {
+        if !video.live_loop.is_active() || video.is_empty() {
+            return None;
+        }
+        let last_idx = video.len() - 1;
+        let from = video.live_loop.from.min(last_idx);
+        let to = video.live_loop.to.clamp(from, last_idx);
+        let span_len = to - from + 1;
+        let cur_src = match video.resolve_frame(current) {
+            ResolvedVideoFrame::Looped { source, .. } => source,
+            ResolvedVideoFrame::Direct(src) if (from..=to).contains(&src) => src,
+            _ => return None,
+        };
+        let cycle_len = match video.live_loop.mode {
+            VideoLoopMode::Off => return None,
+            VideoLoopMode::Loop => span_len,
+            VideoLoopMode::PingPong => {
+                if span_len <= 1 {
+                    1
+                } else {
+                    (span_len - 1).saturating_mul(2)
+                }
+            }
+        };
+        let loop_start = from.saturating_add(video.live_loop.start_offset);
+        let pos = match video.live_loop.mode {
+            VideoLoopMode::Loop | VideoLoopMode::Off => cur_src.saturating_sub(from) % cycle_len.max(1),
+            VideoLoopMode::PingPong => {
+                if cycle_len <= 1 {
+                    0
+                } else if current >= loop_start {
+                    (current - loop_start) % cycle_len
+                } else {
+                    cur_src.saturating_sub(from)
+                }
+            }
+        };
+        Some(Self { mode: video.live_loop.mode, from, span_len, cycle_len, pos, cur_src })
+    }
+
+    fn source_at_offset(self, step: usize, forward: bool) -> usize {
+        if self.cycle_len <= 1 {
+            return self.from;
+        }
+        let step_mod = step % self.cycle_len;
+        let next_pos = if forward {
+            (self.pos + step_mod) % self.cycle_len
+        } else {
+            (self.pos + self.cycle_len - step_mod) % self.cycle_len
+        };
+        match self.mode {
+            VideoLoopMode::Loop | VideoLoopMode::Off => self.from + next_pos,
+            VideoLoopMode::PingPong => {
+                let half = self.span_len - 1;
+                if next_pos <= half {
+                    self.from + next_pos
+                } else {
+                    self.from + (self.cycle_len - next_pos)
+                }
+            }
+        }
+    }
+}
+
+fn resolve_loop_steps_with_frames(
+    video: &VideoData,
+    current: usize,
+    mode: OnionStepMode,
+    forward: bool,
+    limit: usize,
+) -> Option<Vec<(usize, usize, CelId)>> {
+    let cursor = ActiveLoopCursor::from_video(video, current)?;
+    let max_walk = cursor.cycle_len.saturating_sub(1);
+    if max_walk == 0 {
+        return Some(Vec::new());
+    }
+    let out = match mode {
+        OnionStepMode::Frames => resolve_loop_frame_steps(video, cursor, forward, limit.min(max_walk)),
+        OnionStepMode::Instances => resolve_loop_cel_steps(video, cursor, forward, limit, max_walk, false),
+        OnionStepMode::KeysOnly => resolve_loop_cel_steps(video, cursor, forward, limit, max_walk, true),
+    };
+    Some(out)
+}
+
+fn resolve_loop_frame_steps(
+    video: &VideoData,
+    cursor: ActiveLoopCursor,
+    forward: bool,
+    max_step: usize,
+) -> Vec<(usize, usize, CelId)> {
+    let mut out = Vec::with_capacity(max_step);
+    for step in 1..=max_step {
+        let src = cursor.source_at_offset(step, forward);
+        if src == cursor.cur_src {
+            continue;
+        }
+        if let Some(cid) = video.cel_at(src)
+            && !cid.is_empty()
+        {
+            out.push((step - 1, src, cid));
+        }
+    }
+    out
+}
+
+fn resolve_loop_cel_steps(
+    video: &VideoData,
+    cursor: ActiveLoopCursor,
+    forward: bool,
+    limit: usize,
+    max_walk: usize,
+    keys_only: bool,
+) -> Vec<(usize, usize, CelId)> {
+    let mut out = Vec::with_capacity(limit);
+    let cur_cid = video.cel_at(cursor.cur_src).unwrap_or(CelId::EMPTY);
+    let mut in_current_hold = !cur_cid.is_empty();
+    let mut last_emitted: Option<CelId> = None;
+
+    for step in 1..=max_walk {
+        if out.len() >= limit {
+            break;
+        }
+        let src = cursor.source_at_offset(step, forward);
+        if src == cursor.cur_src {
+            continue;
+        }
+        let cid = video.cel_at(src).unwrap_or(CelId::EMPTY);
+        if cid.is_empty() {
+            in_current_hold = false;
+            continue;
+        }
+        if in_current_hold && cid == cur_cid {
+            continue;
+        }
+        in_current_hold = false;
+        if cid == cur_cid || last_emitted == Some(cid) {
+            continue;
+        }
+        last_emitted = Some(cid);
+        if keys_only && !video.cel(cid).is_some_and(|cel| cel.kind == CelKind::Key) {
+            continue;
+        }
+        out.push((out.len(), src, cid));
+    }
+    out
 }
 
 /// Resolves up to `max_steps` `(slot_index, CelId)` targets before or after `current` according
@@ -530,8 +691,8 @@ pub fn paint(app: &PhotocraftApp, ctx: &egui::Context, painter: &egui::Painter, 
         if onion.active_layer_only && active_layer_id != Some(layer.id) {
             continue;
         }
-        let cur_frame = tl.current.min(video.len() - 1);
-        let cur_cid = video.cel_at(cur_frame).unwrap_or(CelId::EMPTY);
+        let cur_frame = if video.live_loop.is_active() { tl.current } else { tl.current.min(video.len() - 1) };
+        let cur_cid = video.effective_cel_at(cur_frame).unwrap_or(CelId::EMPTY);
         paint_pinned_frames(ctx, painter, xf, doc, onion, layer.id, video, cur_cid, master);
         paint_direction(ctx, painter, xf, doc, onion, layer.id, video, cur_frame, cur_cid, false, master);
         paint_direction(ctx, painter, xf, doc, onion, layer.id, video, cur_frame, cur_cid, true, master);
@@ -765,5 +926,73 @@ mod tests {
             onion.pinned_frames.iter().map(|p| (p.frame, p.enabled)).collect::<Vec<_>>(),
             [(1, true), (9, true), (12, true)]
         );
+    }
+
+    #[test]
+    fn onion_skin_wraps_around_live_loop_boundaries() {
+        use photocraft_doc::{VideoLoop, VideoLoopMode};
+
+        let fmt = PixelFormat::RGBA8;
+        let mut c1 = Cel::blank(fmt);
+        c1.kind = CelKind::Key;
+        let mut c2 = Cel::blank(fmt);
+        c2.kind = CelKind::InBetween;
+        let mut c3 = Cel::blank(fmt);
+        c3.kind = CelKind::Breakdown;
+        let mut c4 = Cel::blank(fmt);
+        c4.kind = CelKind::Key;
+
+        let (id1, id2, id3, id4) = (CelId(1), CelId(2), CelId(3), CelId(4));
+        let exposure = vec![id1, id2, id3, id4, CelId::EMPTY, CelId::EMPTY, CelId::EMPTY, CelId::EMPTY];
+        let mut video = VideoData::from_cels(vec![Cel::blank(fmt), c1, c2, c3, c4], exposure, 12.0);
+        video.live_loop = VideoLoop {
+            mode: VideoLoopMode::Loop,
+            from: 0,
+            to: 3,
+            repeats: None,
+            start_offset: 0,
+            after_end: photocraft_doc::VideoLoopAfterEnd::HoldLast,
+        };
+
+        // Loop: standing on last loop frame (3, id4), forward wraps to 0 (id1), 1 (id2), 2 (id3) and never self-ghosts id4!
+        assert_eq!(
+            resolve_steps_with_frames(&video, 3, OnionStepMode::Frames, true, 10),
+            [(0, 0, id1), (1, 1, id2), (2, 2, id3)]
+        );
+        // Standing on first loop frame (0, id1), backward wraps to 3 (id4), 2 (id3), 1 (id2).
+        assert_eq!(
+            resolve_steps_with_frames(&video, 0, OnionStepMode::Frames, false, 10),
+            [(0, 3, id4), (1, 2, id3), (2, 1, id2)]
+        );
+        // Standing on looped echo frame 7 (maps to source 3, id4): Instances wraps to id1, id2, id3.
+        assert_eq!(
+            resolve_steps_with_frames(&video, 7, OnionStepMode::Instances, true, 10),
+            [(0, 0, id1), (1, 1, id2), (2, 2, id3)]
+        );
+        // KeysOnly standing on frame 3 (id4 Key) wraps forward to frame 0 (id1 Key) only (no self-ghosting id4).
+        assert_eq!(
+            resolve_steps_with_frames(&video, 3, OnionStepMode::KeysOnly, true, 10),
+            [(0, 0, id1)]
+        );
+        // KeysOnly standing on frame 0 (id1 Key) wraps backward to frame 3 (id4 Key).
+        assert_eq!(
+            resolve_steps_with_frames(&video, 0, OnionStepMode::KeysOnly, false, 10),
+            [(0, 3, id4)]
+        );
+
+        // PingPong (0..=3 -> cycle 0, 1, 2, 3, 2, 1, cycle_len = 6):
+        // Standing on turnaround peak frame 3 (id4): forward reverses to 2 (id3), 1 (id2), 0 (id1), 1 (id2), 2 (id3) — never id4!
+        video.live_loop.mode = VideoLoopMode::PingPong;
+        let pp_fwd = resolve_steps_with_frames(&video, 3, OnionStepMode::Frames, true, 3);
+        assert_eq!(pp_fwd, [(0, 2, id3), (1, 1, id2), (2, 0, id1)]);
+        // Standing on frame 0 (id1): backward reverses to 1 (id2), 2 (id3), 3 (id4) — never id1!
+        let pp_back = resolve_steps_with_frames(&video, 0, OnionStepMode::Frames, false, 3);
+        assert_eq!(pp_back, [(0, 1, id2), (1, 2, id3), (2, 3, id4)]);
+        // Instances on PingPong at frame 3 (id4): forward visits id3, id2, id1 without self-ghosting id4.
+        let pp_inst = resolve_steps_with_frames(&video, 3, OnionStepMode::Instances, true, 10);
+        assert!(pp_inst.iter().all(|&(_, _, cid)| cid != id4), "must never self-ghost current cel");
+        assert_eq!(&pp_inst[..3], &[(0, 2, id3), (1, 1, id2), (2, 0, id1)]);
+        // KeysOnly on PingPong at frame 3 (id4 Key) finds frame 0 (id1 Key).
+        assert_eq!(resolve_steps_with_frames(&video, 3, OnionStepMode::KeysOnly, true, 10), [(0, 0, id1)]);
     }
 }

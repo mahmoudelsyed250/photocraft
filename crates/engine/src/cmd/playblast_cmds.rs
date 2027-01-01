@@ -639,7 +639,7 @@ fn flatten_static_spans_for_export(doc: &mut Document) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn playblast_pool() -> Option<&'static rayon::ThreadPool> {
+pub(super) fn playblast_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
@@ -761,14 +761,12 @@ fn collect_layer_linked_paths_at(
             && let Some(seq) = &v.linked
             && !v.is_empty()
             && (v.show_altered || v.original_frames.is_none())
+            && let Some(at) = v.resolved_source_frame(frame)
+            && let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
+            && let Some(path) = crate::linked_seq_cache::linked_frame_path(seq, idx)
+            && seen.insert(path.clone())
         {
-            let at = frame.min(v.len().saturating_sub(1));
-            if let Some(idx) = v.cel_at(at).and_then(|cid| v.cel(cid)).and_then(|c| c.linked_index)
-                && let Some(path) = crate::linked_seq_cache::linked_frame_path(seq, idx)
-                && seen.insert(path.clone())
-            {
-                out.push(path);
-            }
+            out.push(path);
         }
         if let Some(ch) = l.children() {
             collect_layer_linked_paths_at(doc, ch, frame, depth + 1, seen, out);
@@ -797,7 +795,7 @@ struct PrefetchConsumerState {
 /// Bounded single-thread SSD prefetcher (`pc-playblast-io`) that reads upcoming linked sequence
 /// frame bytes ahead of decoding while keeping buffered memory capped at ~64 MiB.
 #[cfg(not(target_arch = "wasm32"))]
-struct LinkedFilePrefetcher {
+pub(super) struct LinkedFilePrefetcher {
     consumer: std::sync::Mutex<PrefetchConsumerState>,
     budget: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -866,7 +864,7 @@ impl LinkedFilePrefetcher {
         }
     }
 
-    fn start(doc: &Document, from: usize, to: usize, ctx: &JobCtx) -> Option<Self> {
+    pub(super) fn start(doc: &Document, from: usize, to: usize, ctx: &JobCtx) -> Option<Self> {
         let paths = collect_linked_prefetch_paths(doc, from, to);
         if paths.is_empty() {
             return None;
@@ -1366,7 +1364,9 @@ fn composite_fast_layer(
     if let Some(v) = &layer.video
         && !v.is_empty()
     {
-        let at = frame.min(v.len().saturating_sub(1));
+        let Some(at) = v.resolved_source_frame(frame) else {
+            return true;
+        };
         if !v.show_altered && v.original_frames.is_some() {
             if let Some(surf) = v.original_frames.as_ref().and_then(|fs| fs.get(at)) {
                 composite_surface_rgba8(canvas, surf, eff_op);
@@ -1813,21 +1813,36 @@ fn encode_rgba8_frame_bytes(rgba: Vec<u8>, w: u32, h: u32, fmt: PlayblastFormat)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn render_clean_rgba8_frame_with_prefetch(
+    base: &Document,
+    frame: usize,
+    opts: FrameRenderOpts,
+    transparent_bg: bool,
+    prefetcher: Option<&LinkedFilePrefetcher>,
+) -> Vec<u8> {
+    if is_fast_rgba8_eligible(base, opts)
+        && let Some(rgba) = try_composite_fast_rgba8(base, frame, opts, !transparent_bg, prefetcher)
+    {
+        return rgba;
+    }
+    let resolved = prepare_playblast_doc_with_prefetch(base, frame, opts, prefetcher);
+    let buf = compose_playblast_frame(base, resolved.doc(), frame, opts);
+    drop(resolved);
+    if transparent_bg {
+        buffer_to_rgba8_serial(&buf)
+    } else {
+        buffer_to_rgba8_over_white_serial(&buf)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(super) fn render_clean_rgba8_frame(
     base: &Document,
     frame: usize,
     opts: FrameRenderOpts,
     transparent_bg: bool,
 ) -> Vec<u8> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if is_fast_rgba8_eligible(base, opts)
-        && let Some(rgba) = try_composite_fast_rgba8(base, frame, opts, !transparent_bg, None)
-    {
-        return rgba;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let resolved = prepare_playblast_doc_with_prefetch(base, frame, opts, None);
-    #[cfg(target_arch = "wasm32")]
     let resolved = prepare_playblast_doc(base, frame, opts);
     let buf = compose_playblast_frame(base, resolved.doc(), frame, opts);
     drop(resolved);
@@ -1990,7 +2005,7 @@ impl<T: Clone> FrameDedupeCache<T> {
     }
 }
 
-fn dynamic_batch_size(out_w: u32, out_h: u32) -> usize {
+pub(super) fn dynamic_batch_size(out_w: u32, out_h: u32) -> usize {
     let px_bytes = (out_w as usize)
         .saturating_mul(out_h as usize)
         .saturating_mul(std::mem::size_of::<[f32; 4]>())
@@ -2243,41 +2258,117 @@ fn encode_gif_from_rgba8(
     crate::video_cmds::encode_gif_frame_lzw(gf, out_w as usize, out_h as usize)
 }
 
+fn buffers_to_clean_rgba8_batch(
+    buffers: Vec<(u64, photocraft_compose::Buffer)>,
+    transparent_bg: bool,
+) -> Vec<(u64, Arc<Vec<u8>>)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if buffers.len() > 1 {
+        use rayon::prelude::*;
+        return buffers
+            .into_par_iter()
+            .map(|(stamp, buf)| {
+                let rgba = if transparent_bg {
+                    buffer_to_rgba8_serial(&buf)
+                } else {
+                    buffer_to_rgba8_over_white_serial(&buf)
+                };
+                (stamp, Arc::new(rgba))
+            })
+            .collect();
+    }
+    buffers
+        .into_iter()
+        .map(|(stamp, buf)| {
+            let rgba = if transparent_bg { buf.to_rgba8().pixels } else { buffer_to_rgba8_over_white(&buf) };
+            (stamp, Arc::new(rgba))
+        })
+        .collect()
+}
+
+fn stamp_and_encode_gif_batch(
+    items: Vec<(usize, Arc<Vec<u8>>)>,
+    stamp_ctx: &BurnInStampCtx<'_>,
+    delay: u16,
+) -> Result<Vec<crate::video_cmds::EncodedGifFrame>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if items.len() > 1 {
+        use rayon::prelude::*;
+        return items
+            .into_par_iter()
+            .map(|(f, clean)| {
+                let (stamped, sw, sh) = stamp_clean_rgba8_for_frame(stamp_ctx, &clean, f);
+                encode_gif_from_rgba8(&stamped, sw, sh, delay)
+            })
+            .collect();
+    }
+    items
+        .into_iter()
+        .map(|(f, clean)| {
+            let (stamped, sw, sh) = stamp_clean_rgba8_for_frame(stamp_ctx, &clean, f);
+            encode_gif_from_rgba8(&stamped, sw, sh, delay)
+        })
+        .collect()
+}
+
 fn export_playblast_gif_burn_in(cfg: &PlayblastJobConfig, ctx: &JobCtx) -> Result<usize> {
     let delay = (100.0 / cfg.fps).round().clamp(1.0, 65535.0) as u16;
     let total = cfg.to - cfg.from + 1;
     let total_meta_frames = cfg.base.timeline.as_ref().map_or(cfg.to + 1, |t| t.duration.max(cfg.to + 1));
     let opts = FrameRenderOpts::from_cfg(cfg);
+    let batch_size = dynamic_batch_size(cfg.out_w, cfg.out_h);
+    let has_linked = crate::video_cmds::doc_has_linked_video(&cfg.base);
+    #[cfg(not(target_arch = "wasm32"))]
+    let prefetcher = if has_linked { LinkedFilePrefetcher::start(&cfg.base, cfg.from, cfg.to, ctx) } else { None };
+    let stamp_ctx = BurnInStampCtx {
+        base: &cfg.base,
+        total_frames: total_meta_frames,
+        fps: cfg.fps,
+        content_w: cfg.content_w,
+        content_h: cfg.content_h,
+        use_camera: cfg.use_camera,
+        burn_in: &cfg.burn_in,
+        date_str: &cfg.burn_in_date,
+        needs_even: false,
+    };
     let mut unique_rendered = 0usize;
     let res = crate::video_cmds::stream_gif_to_file(&cfg.path, cfg.out_w, cfg.out_h, true, |enc| {
         let mut cache: FrameDedupeCache<Arc<Vec<u8>>> = FrameDedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_MAX_BYTES);
-        for (idx, f) in (cfg.from..=cfg.to).enumerate() {
+        let mut written = 0usize;
+        let mut batch_start = cfg.from;
+        while batch_start <= cfg.to {
             ctx.check()?;
-            let stamp = playblast_frame_stamp(&cfg.base, f);
-            let clean = if let Some(hit) = cache.get(stamp) {
-                hit
+            let batch_end = batch_start.saturating_add(batch_size - 1).min(cfg.to);
+            let BatchFramePlan { batch_stamps, unique_misses } =
+                collect_batch_stamps(&cfg.base, batch_start, batch_end, &mut cache);
+            let produced = if unique_misses.is_empty() {
+                Vec::new()
             } else {
-                let rgba = Arc::new(render_clean_rgba8_frame(&cfg.base, f, opts, cfg.transparent_bg));
-                unique_rendered += 1;
-                cache.insert(stamp, Arc::clone(&rgba), rgba.len());
-                rgba
+                #[cfg(not(target_arch = "wasm32"))]
+                let buffers = compose_batch_buffers(&cfg.base, &unique_misses, opts, has_linked, prefetcher.as_ref(), ctx)?;
+                #[cfg(target_arch = "wasm32")]
+                let buffers = compose_batch_buffers(&cfg.base, &unique_misses, opts, has_linked, ctx)?;
+                let clean_batch = buffers_to_clean_rgba8_batch(buffers, cfg.transparent_bg);
+                unique_rendered += clean_batch.len();
+                for (stamp, rgba) in &clean_batch {
+                    cache.insert(*stamp, Arc::clone(rgba), rgba.len());
+                }
+                clean_batch
             };
-            let stamp_ctx = BurnInStampCtx {
-                base: &cfg.base,
-                total_frames: total_meta_frames,
-                fps: cfg.fps,
-                content_w: cfg.content_w,
-                content_h: cfg.content_h,
-                use_camera: cfg.use_camera,
-                burn_in: &cfg.burn_in,
-                date_str: &cfg.burn_in_date,
-                needs_even: false,
-            };
-            let (stamped, sw, sh) = stamp_clean_rgba8_for_frame(&stamp_ctx, &clean, f);
-            let encoded = encode_gif_from_rgba8(&stamped, sw, sh, delay)?;
-            enc.write_encoded_frame(&encoded, delay)?;
-            let written = idx + 1;
-            ctx.progress(written as f32 / total.max(1) as f32, &format!("Encoding GIF frame {written} / {total}..."));
+            let mut batch_inputs = Vec::with_capacity(batch_stamps.len());
+            for (f, stamp, cached) in batch_stamps {
+                let clean = resolve_batch_payload(stamp, cached, &mut cache, &produced)?;
+                batch_inputs.push((f, clean));
+            }
+            ctx.check()?;
+            let encoded_batch = stamp_and_encode_gif_batch(batch_inputs, &stamp_ctx, delay)?;
+            for encoded in &encoded_batch {
+                ctx.check()?;
+                enc.write_encoded_frame(encoded, delay)?;
+                written += 1;
+                ctx.progress(written as f32 / total.max(1) as f32, &format!("Encoding GIF frame {written} / {total}..."));
+            }
+            batch_start = batch_end.saturating_add(1);
         }
         Ok(())
     });
@@ -3464,7 +3555,10 @@ fn hash_persistent_layer_content(
             0u8.hash(h);
             return;
         }
-        let at = frame.min(v.len().saturating_sub(1));
+        let Some(at) = v.resolved_source_frame(frame) else {
+            0u8.hash(h);
+            return;
+        };
         if !v.show_altered
             && let Some(orig) = v.original_frames.as_ref().and_then(|fs| fs.get(at))
         {
@@ -5991,5 +6085,49 @@ mod tests {
         assert_eq!((img0.width(), img0.height()), (200, 100));
         assert_eq!((img5.width(), img5.height()), (200, 100));
         assert_ne!(img0.data(), img5.data(), "frame 1 (F0001) and frame 6 (F0006) must have distinct stamped pixels");
+    }
+
+    #[test]
+    fn parallel_gif_burn_in_export_preserves_dedupe_and_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 96, "height": 64, "background": "white"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 9, "fps": 12.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+
+        // Draw 3 distinct frames (0, 1, 2) and loop them across 0..=8 (3 full cycles).
+        for (f, color) in [(0usize, "#ff0000"), (1, "#00ff00"), (2, "#0000ff")] {
+            s.execute("timeline.setFrame", json!({"frame": f})).unwrap();
+            s.execute("select.rect", json!({"x": 4, "y": 4, "width": 16, "height": 16})).unwrap();
+            s.execute("edit.fill", json!({"color": color})).unwrap();
+        }
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("animation.loop.set", json!({"mode": "loop", "from": 0, "to": 2})).unwrap();
+
+        let gif_path = dir.path().join("burn_in_loop.gif");
+        let burn_in = BurnInConfig::from_preset(BurnInPreset::FrameCounterOnly);
+        let r = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": gif_path.to_string_lossy(),
+                    "format": "gif",
+                    "from": 0,
+                    "to": 8,
+                    "burnIn": burn_in,
+                }),
+            )
+            .expect("parallel gif burn-in export");
+        assert_eq!(r["frames"], 9);
+        assert_eq!(r["uniqueRendered"], 3, "3-frame live loop over 9 frames must render only 3 unique clean frames: {r}");
+        let bytes = std::fs::read(&gif_path).expect("read gif");
+        assert!(bytes.starts_with(b"GIF89a"), "output must be valid GIF89a");
+        let mut frame_count = 0usize;
+        let _ = photocraft_io::import_gif_frames("burn_in_loop.gif", &bytes, &mut |_doc, _delay| {
+            frame_count += 1;
+            Ok(())
+        })
+        .expect("decode exported GIF frames");
+        assert_eq!(frame_count, 9, "exported GIF must contain all 9 ordered frames");
     }
 }

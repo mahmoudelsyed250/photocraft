@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use photocraft_doc::{Cel, CelId, CelKind, Document, FrameOverride, LayerId, PixelFormat, Surface, VideoData};
+use photocraft_doc::{
+    Cel, CelId, CelKind, Document, FrameOverride, LayerId, PixelFormat, ResolvedVideoFrame, Surface, VideoData, VideoLoop, VideoLoopAfterEnd, VideoLoopMode,
+};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
@@ -36,6 +38,17 @@ fn has_video(s: &Session) -> std::result::Result<(), String> {
             _ => Err("select an animation layer".into()),
         },
         None => Err("no document".into()),
+    }
+}
+
+fn has_any_video(s: &Session) -> std::result::Result<(), String> {
+    let Some(st) = s.active() else {
+        return Err("no document".into());
+    };
+    if st.doc.has_video_layers() {
+        Ok(())
+    } else {
+        Err("select an animation layer".into())
     }
 }
 
@@ -1534,6 +1547,202 @@ fn exposure_info(s: &Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+fn parse_optional_layer_id(cmd: &str, p: &Value) -> Result<Option<LayerId>> {
+    match p.get("layer") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(|n| Some(LayerId(n)))
+            .ok_or_else(|| bad(cmd, "`layer` must be a layer id")),
+    }
+}
+
+fn parse_loop_mode_opt(cmd: &str, p: &Value) -> Result<Option<VideoLoopMode>> {
+    match p.get("mode") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "off" => Ok(Some(VideoLoopMode::Off)),
+            "loop" => Ok(Some(VideoLoopMode::Loop)),
+            "pingPong" | "pingpong" => Ok(Some(VideoLoopMode::PingPong)),
+            other => Err(bad(cmd, format!("unknown live loop mode `{other}`"))),
+        },
+        Some(v) => Err(bad(cmd, format!("`mode` must be \"off\", \"loop\", or \"pingPong\", got {v}"))),
+    }
+}
+
+fn parse_loop_after_end_opt(cmd: &str, p: &Value) -> Result<Option<VideoLoopAfterEnd>> {
+    match p.get("afterEnd") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "holdLast" => Ok(Some(VideoLoopAfterEnd::HoldLast)),
+            "blank" => Ok(Some(VideoLoopAfterEnd::Blank)),
+            "continue" => Ok(Some(VideoLoopAfterEnd::Continue)),
+            other => Err(bad(cmd, format!("unknown live loop afterEnd `{other}`"))),
+        },
+        Some(v) => Err(bad(cmd, format!("`afterEnd` must be \"holdLast\", \"blank\", or \"continue\", got {v}"))),
+    }
+}
+
+fn parse_loop_usize_opt(cmd: &str, p: &Value, key: &str) -> Result<Option<usize>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= photocraft_doc::video::MAX_FRAMES)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number 0..={}, got {v}", photocraft_doc::video::MAX_FRAMES))),
+    }
+}
+
+fn parse_loop_repeats_opt(cmd: &str, p: &Value) -> Result<Option<Option<u32>>> {
+    let Some(val) = p.get("repeats") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let max_rep = photocraft_doc::video::MAX_FRAMES as u64;
+    val.as_u64()
+        .filter(|&n| (1..=max_rep).contains(&n))
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| Some(Some(n)))
+        .ok_or_else(|| bad(cmd, format!("`repeats` must be null or 1..={max_rep}, got {val}")))
+}
+
+fn loop_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.loop.set";
+    object_param(cmd, p)?;
+    let layer_opt = parse_optional_layer_id(cmd, p)?;
+    let mode_opt = parse_loop_mode_opt(cmd, p)?;
+    let from_opt = parse_loop_usize_opt(cmd, p, "from")?;
+    let to_opt = parse_loop_usize_opt(cmd, p, "to")?;
+    let repeats_opt = parse_loop_repeats_opt(cmd, p)?;
+    let start_offset_opt = parse_loop_usize_opt(cmd, p, "startOffset")?;
+    let after_end_opt = parse_loop_after_end_opt(cmd, p)?;
+
+    s.edit("Set Live Loop", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let target_id = layer_opt.or(*active).ok_or_else(|| bad(cmd, "select an animation layer"))?;
+        let layer = doc.layer_mut(target_id).ok_or(EngineError::NoLayer(target_id))?;
+        let v = layer.video.as_mut().ok_or_else(no_cels)?;
+        let was_off = !v.live_loop.is_active();
+        if let Some(m) = mode_opt {
+            v.live_loop.mode = m;
+        }
+        if was_off && v.live_loop.is_active() && from_opt.is_none() && to_opt.is_none() {
+            let (df, dt) = v.drawn_frame_span().unwrap_or((0, v.len().saturating_sub(1)));
+            v.live_loop.from = df;
+            v.live_loop.to = dt;
+        }
+        if let Some(f) = from_opt {
+            v.live_loop.from = f;
+        }
+        if let Some(t) = to_opt {
+            v.live_loop.to = t;
+            if from_opt.is_none() && v.live_loop.from > t {
+                v.live_loop.from = t;
+            }
+        }
+        if let Some(r) = repeats_opt {
+            v.live_loop.repeats = r;
+        }
+        if let Some(off) = start_offset_opt {
+            v.live_loop.start_offset = off;
+        }
+        if let Some(ae) = after_end_opt {
+            v.live_loop.after_end = ae;
+        }
+        v.live_loop.sanitize(v.len());
+        let out_loop = v.live_loop;
+        v.touch();
+        crate::video_cmds::sync(doc);
+        Ok(json!({ "layer": target_id.0, "liveLoop": out_loop }))
+    })
+}
+
+fn materialize_baked_frame(
+    v: &mut VideoData,
+    snapshot: &VideoData,
+    f: usize,
+    cycle_cels: &mut std::collections::HashMap<(usize, CelId), CelId>,
+) {
+    let (baked_cid, src_for_override) = match snapshot.resolve_frame(f) {
+        ResolvedVideoFrame::Blank => (CelId::EMPTY, None),
+        ResolvedVideoFrame::Direct(src) => (snapshot.cel_at(src).unwrap_or(CelId::EMPTY), Some(src)),
+        ResolvedVideoFrame::Looped { source, cycle_index, .. } => {
+            let orig_cid = snapshot.cel_at(source).unwrap_or(CelId::EMPTY);
+            let cid = if orig_cid.is_empty() {
+                CelId::EMPTY
+            } else if let Some(&existing) = cycle_cels.get(&(cycle_index, orig_cid)) {
+                existing
+            } else if let Some(orig_cel) = snapshot.cel(orig_cid) {
+                let cloned = v.push_cel(orig_cel.clone());
+                cycle_cels.insert((cycle_index, orig_cid), cloned);
+                cloned
+            } else {
+                CelId::EMPTY
+            };
+            (cid, Some(source))
+        }
+    };
+    if let Some(slot) = v.exposure.get_mut(f) {
+        *slot = baked_cid;
+    }
+    if let Some(ov) = src_for_override.and_then(|src| snapshot.overrides.at(src)) {
+        v.overrides.set(f, ov.clone());
+    } else {
+        v.overrides.clear(f);
+    }
+}
+
+fn loop_bake(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "animation.loop.bake";
+    object_param(cmd, p)?;
+    let layer_opt = parse_optional_layer_id(cmd, p)?;
+    let until_opt = match p.get("untilFrame") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < photocraft_doc::video::MAX_FRAMES)
+                .ok_or_else(|| bad(cmd, format!("`untilFrame` must be 0..{}, got {v}", photocraft_doc::video::MAX_FRAMES)))?,
+        ),
+    };
+
+    s.edit("Bake Loop to Frames", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let fmt = doc.pixel_format();
+        let target_id = layer_opt.or(*active).ok_or_else(|| bad(cmd, "select an animation layer"))?;
+        let tl_last = doc.timeline.as_ref().map(|t| t.duration.saturating_sub(1));
+        let layer = doc.layer_mut(target_id).ok_or(EngineError::NoLayer(target_id))?;
+        let v = layer.video.as_mut().ok_or_else(no_cels)?;
+        if !v.live_loop.is_active() {
+            return Err(bad(cmd, "live loop is not active on this layer"));
+        }
+        let default_until = tl_last.unwrap_or_else(|| v.len().saturating_sub(1));
+        let target_end = until_opt.unwrap_or(default_until).min(photocraft_doc::video::MAX_FRAMES - 1);
+        let snapshot = v.clone();
+        if v.exposure.len() <= target_end {
+            v.resize(target_end + 1, fmt);
+        }
+        let mut cycle_cels: std::collections::HashMap<(usize, CelId), CelId> = std::collections::HashMap::new();
+        for f in 0..=target_end {
+            materialize_baked_frame(v, &snapshot, f, &mut cycle_cels);
+        }
+        v.live_loop = VideoLoop::default();
+        v.compact();
+        v.touch();
+        let new_len = v.len();
+        let cels_count = v.cels.len();
+        if let Some(t) = &mut doc.timeline {
+            crate::video_cmds::grow_duration(t, new_len);
+        }
+        crate::video_cmds::sync(doc);
+        Ok(json!({ "layer": target_id.0, "bakedFrames": target_end + 1, "cels": cels_count }))
+    })
+}
+
 macro_rules! spec {
     ($id:expr, $label:expr, $params:expr, $en:expr, $run:expr) => {
         CommandSpec { id: $id, label: $label, menu: &[], shortcut: None, params: $params, enabled: $en, journal: false, run: $run }
@@ -1654,6 +1863,20 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{frame?:current, exposure?:false} → {frames, cels, drawings, …}"#,
             has_video,
             |s, p| exposure_info(s, p)
+        ),
+        spec!(
+            "animation.loop.set",
+            "Set Live Loop",
+            r#"{layer?:id, mode?:"off"|"loop"|"pingPong", from?:usize, to?:usize, repeats?:u32|null, startOffset?:usize, afterEnd?:"holdLast"|"blank"|"continue"} → {layer, liveLoop}"#,
+            has_any_video,
+            |s, p| loop_set(s, p)
+        ),
+        spec!(
+            "animation.loop.bake",
+            "Bake Loop to Frames",
+            r#"{layer?:id, untilFrame?:usize} → {layer, bakedFrames, cels}"#,
+            has_any_video,
+            |s, p| loop_bake(s, p)
         ),
     ]
 }
@@ -2218,5 +2441,66 @@ mod tests {
         assert_eq!(doc_g.layer(l1).unwrap().video.as_ref().unwrap().len(), 9);
         assert_eq!(doc_g.layer(l2).unwrap().video.as_ref().unwrap().len(), 9);
         assert_eq!(doc_g.timeline.as_ref().unwrap().duration, 9);
+    }
+
+    #[test]
+    fn animation_loop_set_echo_paint_and_bake_cow_atomic_undo() {
+        let mut s = session();
+        // Paint red on frame 0 and blue on frame 1 (held across frame 2 -> [R, B, B]).
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("animation.cel.stretch", json!({"frame": 1, "delta": 1})).unwrap();
+
+        // Activate Live Loop with auto-detected drawn span (0..=2).
+        let set_res = s.execute("animation.loop.set", json!({"mode": "loop"})).unwrap();
+        assert_eq!(set_res["liveLoop"]["mode"], "loop");
+        assert_eq!(set_res["liveLoop"]["from"], 0);
+        assert_eq!(set_res["liveLoop"]["to"], 2);
+
+        // Navigate to echo frame 3 (cycle 1, source 0) and paint green pixel at (8, 8): updates source 0 and cycle 2 (frame 6).
+        s.execute("timeline.setFrame", json!({"frame": 3})).unwrap();
+        s.execute("select.rect", json!({"x": 8, "y": 8, "width": 2, "height": 2})).unwrap();
+        s.execute("edit.fill", json!({"color": "#00ff00"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        assert!(video(&s).frame(0).unwrap().rgba(8, 8)[1] > 0.9, "echo paint writes directly into source cel 0");
+        assert!(s.active().unwrap().doc.frame_at(6).doc().layer(layer_id(&s)).unwrap().surface().unwrap().rgba(8, 8)[1] > 0.9);
+
+        // Start offset = 2: frame 0 is Blank; painting on frame 0 must NOT corrupt source frame 0!
+        s.execute("animation.loop.set", json!({"startOffset": 2})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 0})).unwrap();
+        s.execute("select.rect", json!({"x": 12, "y": 12, "width": 2, "height": 2})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ffffff"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        assert!(video(&s).frame(0).unwrap().rgba(12, 12)[3] < 0.05, "painting on pre-offset Blank slot must not overwrite source 0");
+
+        // Restore startOffset = 0 and bake 9 frames (0..=8 -> 3 cycles of 0..=2).
+        s.execute("animation.loop.set", json!({"startOffset": 0})).unwrap();
+        let bake_res = s.execute("animation.loop.bake", json!({"untilFrame": 8})).unwrap();
+        assert_eq!(bake_res["bakedFrames"], 9);
+        let v_baked = video(&s);
+        assert!(v_baked.live_loop.is_off());
+        // Held frames inside cycle 1 (frames 4 and 5) share one CelId, distinct from cycle 0 (frames 1 and 2).
+        assert_eq!(v_baked.cel_at(1), v_baked.cel_at(2));
+        assert_eq!(v_baked.cel_at(4), v_baked.cel_at(5));
+        assert_ne!(v_baked.cel_at(1), v_baked.cel_at(4));
+        assert_ne!(v_baked.cel_at(0), v_baked.cel_at(3));
+
+        // Painting cycle 1 (frame 3) after bake does not mutate cycle 0 (frame 0).
+        s.execute("timeline.setFrame", json!({"frame": 3})).unwrap();
+        s.execute("select.rect", json!({"x": 10, "y": 10, "width": 2, "height": 2})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ffff00"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        assert!(video(&s).frame(3).unwrap().rgba(10, 10)[0] > 0.9);
+        assert!(video(&s).frame(0).unwrap().rgba(10, 10)[3] < 0.05);
+
+        // Undo paint, then 1 atomic Undo restores live_loop!
+        assert!(s.undo());
+        assert!(s.undo());
+        assert_eq!(video(&s).live_loop.mode, VideoLoopMode::Loop);
+        assert_eq!((video(&s).live_loop.from, video(&s).live_loop.to), (0, 2));
     }
 }

@@ -1419,7 +1419,9 @@ fn non_linked_video_empty_at(v: &photocraft_doc::VideoData, frame: usize) -> boo
     if v.is_empty() {
         return true;
     }
-    let at = frame.min(v.len().saturating_sub(1));
+    let Some(at) = v.resolved_source_frame(frame) else {
+        return true;
+    };
     if !v.show_altered
         && let Some(orig) = &v.original_frames
     {
@@ -1473,8 +1475,9 @@ fn can_use_direct_reduced_playback_at(doc: &photocraft_doc::Document, cur: usize
             if v.is_empty() || is_pure_translation(seq.transform).is_none() || (!v.show_altered && v.original_frames.is_some()) {
                 return false;
             }
-            let at = cur.min(v.len().saturating_sub(1));
-            if v.cel_at(at).is_some_and(|cid| !cid.is_empty() && v.cel(cid).is_some_and(|c| c.linked_index.is_none())) {
+            if let Some(at) = v.resolved_source_frame(cur)
+                && v.cel_at(at).is_some_and(|cid| !cid.is_empty() && v.cel(cid).is_some_and(|c| c.linked_index.is_none()))
+            {
                 return false;
             }
             saw_linked = true;
@@ -1597,7 +1600,7 @@ pub fn compose_direct_reduced_playback_rgba8(
             let Some(seq) = &v.linked else {
                 continue;
             };
-            let at = frame.min(v.len().saturating_sub(1));
+            let Some(at) = v.resolved_source_frame(frame) else { continue };
             let Some(cid) = v.cel_at(at) else { continue };
             let Some(cel) = v.cel(cid) else { continue };
             if let Some(idx) = cel.linked_index {

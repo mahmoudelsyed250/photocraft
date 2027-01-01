@@ -1186,6 +1186,9 @@ pub struct TimelineUi {
     /// Fallback PNG Sequence + WAV notice when `ffmpeg` is unavailable.
     #[serde(default, skip)]
     pub playblast_fallback: Option<crate::panels::timeline_playblast::PlayblastFallbackNotice>,
+    /// Compact Live Loop configuration modal state (opened from context menu or stack layer icon).
+    #[serde(default, skip)]
+    pub(crate) live_loop_editor: Option<LiveLoopEditorState>,
     /// Confirmation modal visibility before deleting the document timeline.
     #[serde(default, skip)]
     pub delete_confirm_open: bool,
@@ -1398,6 +1401,7 @@ impl Default for TimelineUi {
             stack_layer_drag: None,
             playblast_dialog: crate::panels::timeline_playblast::PlayblastDialogState::default(),
             playblast_fallback: None,
+            live_loop_editor: None,
             delete_confirm_open: false,
             high_step_hold_confirmed: false,
             pending_high_step_confirm: None,
@@ -1949,6 +1953,128 @@ pub(crate) fn paint_selection_runs(
     }
 }
 
+/// Paints diagonal hatch lines clipped inside `rect` for Live Loop echo cells.
+pub(crate) fn paint_loop_echo_hatch(painter: &egui::Painter, t: &Tokens, rect: Rect) {
+    let clipped = painter.with_clip_rect(rect);
+    let stroke = Stroke::new(1.0, t.accent_border.gamma_multiply(0.55));
+    let step = 6.0_f32;
+    let h = rect.height().max(1.0);
+    let mut x = rect.left() - h;
+    while x < rect.right() + h {
+        clipped.line_segment([pos2(x, rect.bottom()), pos2(x + h, rect.top())], stroke);
+        x += step;
+    }
+}
+
+/// Paints a single Live Loop echo cell (`Looped` or `Blank`) inside `body_rect`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_loop_echo_cell(
+    painter: &egui::Painter,
+    t: &Tokens,
+    v: &VideoData,
+    body_rect: Rect,
+    cell_left_x: f32,
+    p: f32,
+    resolved: photocraft_doc::ResolvedVideoFrame,
+    is_active_row: bool,
+) {
+    match resolved {
+        photocraft_doc::ResolvedVideoFrame::Blank => {
+            painter.rect_filled(body_rect, egui::CornerRadius::from(2.0), empty_slot_fill(t).gamma_multiply(0.65));
+            painter.rect_stroke(body_rect, egui::CornerRadius::from(2.0), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
+        }
+        photocraft_doc::ResolvedVideoFrame::Looped { source, is_cycle_start, .. } => {
+            let src_cid = v.cel_at(source).unwrap_or(CelId::EMPTY);
+            let drawn = is_drawn_cel(Some(v), src_cid);
+            if drawn {
+                let kind = v.cel(src_cid).map_or(CelKind::Key, |c| c.kind);
+                let alpha = if is_active_row { 0.45 } else { 0.32 };
+                let fill = kind_fill(t, kind).gamma_multiply(alpha);
+                painter.rect_filled(body_rect, egui::CornerRadius::from(t.radius_sm), fill);
+                painter.rect_stroke(body_rect, egui::CornerRadius::from(t.radius_sm), Stroke::new(1.0, t.accent_border), StrokeKind::Inside);
+            } else {
+                painter.rect_filled(body_rect, egui::CornerRadius::from(2.0), empty_slot_fill(t).gamma_multiply(0.75));
+                painter.rect_stroke(body_rect, egui::CornerRadius::from(2.0), Stroke::new(0.5, t.field_border), StrokeKind::Inside);
+            }
+            if p >= 4.0 {
+                paint_loop_echo_hatch(painter, t, body_rect);
+            }
+            if is_cycle_start {
+                painter.line_segment(
+                    [pos2(cell_left_x + 0.75, body_rect.top()), pos2(cell_left_x + 0.75, body_rect.bottom())],
+                    Stroke::new(1.5, t.accent),
+                );
+            }
+        }
+        photocraft_doc::ResolvedVideoFrame::Direct(_) => {}
+    }
+}
+
+/// Concise hover tooltip text for a Live Loop echo slot, or `None` for non-echo frames.
+pub(crate) fn live_loop_echo_tooltip(v: &VideoData, frame: usize) -> Option<String> {
+    if !v.live_loop.is_active() {
+        return None;
+    }
+    match v.resolve_frame(frame) {
+        photocraft_doc::ResolvedVideoFrame::Looped { source, cycle_index, .. } => Some(format!(
+            "Loop echo of F{} (cycle {}) - paint edits F{}",
+            source + 1,
+            cycle_index + 1,
+            source + 1
+        )),
+        _ => None,
+    }
+}
+
+/// Compact summary string for a layer's active Live Loop (used in tooltips & headers).
+pub(crate) fn live_loop_summary(lp: &photocraft_doc::VideoLoop) -> String {
+    let mode = match lp.mode {
+        photocraft_doc::VideoLoopMode::Off => "Off",
+        photocraft_doc::VideoLoopMode::Loop => "Loop",
+        photocraft_doc::VideoLoopMode::PingPong => "Ping-Pong",
+    };
+    let rep = match lp.repeats {
+        None => "Forever".to_string(),
+        Some(n) => format!("x{n}"),
+    };
+    format!("Live Loop: {mode} F{}..F{} ({rep})", lp.from + 1, lp.to + 1)
+}
+
+/// Resolves `(cid, is_echo, is_cycle_start)` at frame `i` for zoomed-out coalesced strip rendering.
+fn coalesced_slot_info(v: &VideoData, i: usize, loop_on: bool) -> (CelId, bool, bool) {
+    if !loop_on {
+        return (v.cel_at(i).unwrap_or(CelId::EMPTY), false, false);
+    }
+    match v.resolve_frame(i) {
+        photocraft_doc::ResolvedVideoFrame::Direct(s) => (v.cel_at(s).unwrap_or(CelId::EMPTY), false, false),
+        photocraft_doc::ResolvedVideoFrame::Looped { source, is_cycle_start, .. } => {
+            (v.cel_at(source).unwrap_or(CelId::EMPTY), true, is_cycle_start)
+        }
+        photocraft_doc::ResolvedVideoFrame::Blank => (CelId::EMPTY, true, false),
+    }
+}
+
+/// Finds the inclusive end frame of a contiguous direct-exposure run for `cid` starting at `head`.
+pub(crate) fn direct_cel_run_tail(v: &VideoData, cid: CelId, head: usize, draw_end: usize, loop_active: bool) -> usize {
+    let mut tail = head;
+    while tail < draw_end {
+        let next_f = tail + 1;
+        let next_src = if loop_active {
+            match v.resolve_frame(next_f) {
+                photocraft_doc::ResolvedVideoFrame::Direct(s) => s,
+                _ => break,
+            }
+        } else {
+            next_f
+        };
+        if v.cel_at(next_src) != Some(cid) {
+            break;
+        }
+        tail = next_f;
+    }
+    tail
+}
+
 /// Paints coalesced drawn-cel blocks for zoomed-out strips (`p < 4.0`), merging gaps smaller than `1px`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_coalesced_cel_blocks(
@@ -1963,43 +2089,50 @@ pub(crate) fn paint_coalesced_cel_blocks(
     draw_end: usize,
     is_active_row: bool,
 ) {
-    let mut pending: Option<(f32, f32, CelKind)> = None;
-    let flush = |block: (f32, f32, CelKind)| {
+    let mut pending: Option<(f32, f32, CelKind, bool)> = None;
+    let flush = |block: (f32, f32, CelKind, bool)| {
         let base = kind_fill(t, block.2);
-        let fill = if is_active_row { base } else { base.gamma_multiply(0.68) };
+        let alpha = match (block.3, is_active_row) {
+            (true, true) => 0.45,
+            (true, false) => 0.32,
+            (false, true) => 1.0,
+            (false, false) => 0.68,
+        };
+        let fill = if alpha < 0.99 { base.gamma_multiply(alpha) } else { base };
         let rect = Rect::from_min_max(pos2(block.0, body_top), pos2(block.1.max(block.0 + 1.0), body_bottom));
         painter.rect_filled(rect, egui::CornerRadius::from(1.0), fill);
     };
     let stride = if p < 1.0 { (1.0 / p.max(1e-4)).floor().max(1.0) as usize } else { 1 };
+    let loop_on = v.live_loop.is_active();
     let mut i = draw_start;
     while i <= draw_end {
-        let cid = v.cel_at(i).unwrap_or(CelId::EMPTY);
+        let (cid, is_echo, is_cycle_start) = coalesced_slot_info(v, i, loop_on);
+        if is_cycle_start {
+            let cx = origin_x + i as f32 * p + 0.75;
+            painter.line_segment([pos2(cx, body_top), pos2(cx, body_bottom)], Stroke::new(1.5, t.accent));
+        }
         if !is_drawn_cel(Some(v), cid) {
             i = i.saturating_add(stride);
             continue;
         }
         let head = i;
-        let tail = if stride > 1 {
+        let tail = if stride > 1 || loop_on {
             i.saturating_add(stride - 1).min(draw_end)
         } else {
-            let mut t_end = i;
-            while t_end < draw_end && v.cel_at(t_end + 1) == Some(cid) {
-                t_end += 1;
-            }
-            t_end
+            direct_cel_run_tail(v, cid, i, draw_end, false)
         };
         let kind = v.cel(cid).map_or(CelKind::Key, |c| c.kind);
         let x0 = origin_x + head as f32 * p;
         let x1 = (origin_x + (tail + 1) as f32 * p).max(x0 + 1.0);
         match pending {
-            Some((px0, px1, pkind)) if x0 - px1 < 1.0 && pkind == kind => {
-                pending = Some((px0, px1.max(x1), pkind));
+            Some((px0, px1, pkind, pecho)) if x0 - px1 < 1.0 && pkind == kind && pecho == is_echo => {
+                pending = Some((px0, px1.max(x1), pkind, pecho));
             }
             Some(prev) => {
                 flush(prev);
-                pending = Some((x0, x1, kind));
+                pending = Some((x0, x1, kind, is_echo));
             }
-            None => pending = Some((x0, x1, kind)),
+            None => pending = Some((x0, x1, kind, is_echo)),
         }
         i = tail.saturating_add(1);
     }
@@ -3753,6 +3886,7 @@ pub(crate) struct StripActions {
     pub(crate) set_puppet_live_preview: Option<Option<crate::panels::layer_motion_panel::PuppetLivePreview>>,
     pub(crate) set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
     pub(crate) open_layer_graph: Option<LayerId>,
+    pub(crate) open_live_loop_editor: Option<LayerId>,
 }
 
 impl StripActions {
@@ -4010,13 +4144,37 @@ fn paint_strip_visuals(
         _ => None,
     };
 
+    let loop_active = v.is_some_and(|video| video.live_loop.is_active());
     let mut visual_sel = BTreeSet::new();
     let mut i = draw_start;
     while i <= draw_end {
-        let cid = v.and_then(|video| video.cel_at(i)).unwrap_or(CelId::EMPTY);
+        if loop_active
+            && let Some(video) = v
+        {
+            let resolved = video.resolve_frame(i);
+            if !matches!(resolved, photocraft_doc::ResolvedVideoFrame::Direct(_)) {
+                let cell_x0 = strip_rect.left() + i as f32 * p;
+                let body_rect = Rect::from_min_size(pos2(cell_x0, strip_rect.top() + SUBHEADER_H), vec2(p, CELL_H - SUBHEADER_H)).shrink2(vec2(1.0, 1.5));
+                paint_loop_echo_cell(painter, t, video, body_rect, cell_x0, p, resolved, true);
+                if selected_frames.contains(&i) {
+                    visual_sel.insert(i);
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let src_idx = if loop_active
+            && let Some(video) = v
+            && let photocraft_doc::ResolvedVideoFrame::Direct(s) = video.resolve_frame(i)
+        {
+            s
+        } else {
+            i
+        };
+        let cid = v.and_then(|video| video.cel_at(src_idx)).unwrap_or(CelId::EMPTY);
         if cid.is_empty() {
             let sel = selected_frames.contains(&i);
-            let ov = v.and_then(|video| video.overrides.at(i));
+            let ov = v.and_then(|video| video.overrides.at(src_idx));
             let hidden = ov.and_then(|o| o.visible) == Some(false);
             let fx_ov = ov.and_then(|o| o.fx_enabled);
             paint_empty_slot(painter, t, strip_rect, p, i, hidden, fx_ov);
@@ -4026,12 +4184,7 @@ fn paint_strip_visuals(
             i += 1;
         } else {
             let head = i;
-            let mut tail = i;
-            if let Some(video) = v {
-                while tail < draw_end && video.cel_at(tail + 1) == Some(cid) {
-                    tail += 1;
-                }
-            }
+            let tail = v.map_or(i, |video| direct_cel_run_tail(video, cid, i, draw_end, loop_active));
             paint_drawn_block(painter, t, strip_rect, p, v, cid, head, tail, selected_frames, active_stretch, &mut visual_sel);
             i = tail + 1;
         }
@@ -4376,6 +4529,69 @@ fn cell_menu_timing_items(
     let _ = ctx_at;
 }
 
+/// Adds the `Live Loop` submenu for a video layer in cell or stack-layer context menus.
+pub(crate) fn show_live_loop_submenu(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    video: &VideoData,
+    selected_range: Option<(usize, usize)>,
+    out: &mut StripActions,
+) {
+    ui.menu_button(tl!("Live Loop"), |ui| {
+        ui.set_min_width(195.0);
+        if ui.button(tl!("Off")).clicked() {
+            out.stop = true;
+            out.actions.push(("animation.loop.set", json!({ "layer": layer_id.0, "mode": "off" })));
+            ui.close();
+        }
+        let drawn = video.drawn_frame_span();
+        if let Some((from, to)) = selected_range {
+            if ui.button(tl!("Loop (Selected Range)")).clicked() {
+                out.stop = true;
+                out.actions.push(("animation.loop.set", json!({ "layer": layer_id.0, "mode": "loop", "from": from, "to": to })));
+                ui.close();
+            }
+            if ui.button(tl!("Ping-Pong (Selected Range)")).clicked() {
+                out.stop = true;
+                out.actions.push(("animation.loop.set", json!({ "layer": layer_id.0, "mode": "pingPong", "from": from, "to": to })));
+                ui.close();
+            }
+        }
+        if ui.button(tl!("Loop (Drawn Range)")).clicked() {
+            out.stop = true;
+            let payload = match drawn {
+                Some((df, dt)) => json!({ "layer": layer_id.0, "mode": "loop", "from": df, "to": dt }),
+                None => json!({ "layer": layer_id.0, "mode": "loop" }),
+            };
+            out.actions.push(("animation.loop.set", payload));
+            ui.close();
+        }
+        if ui.button(tl!("Ping-Pong (Drawn Range)")).clicked() {
+            out.stop = true;
+            let payload = match drawn {
+                Some((df, dt)) => json!({ "layer": layer_id.0, "mode": "pingPong", "from": df, "to": dt }),
+                None => json!({ "layer": layer_id.0, "mode": "pingPong" }),
+            };
+            out.actions.push(("animation.loop.set", payload));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(tl!("Configure Live Loop...")).clicked() {
+            out.stop = true;
+            out.open_live_loop_editor = Some(layer_id);
+            ui.close();
+        }
+        if ui
+            .add_enabled(video.live_loop.is_active(), egui::Button::new(tl!("Bake Loop to Frames")))
+            .clicked()
+        {
+            out.stop = true;
+            out.actions.push(("animation.loop.bake", json!({ "layer": layer_id.0 })));
+            ui.close();
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_cell_context_menu(
     resp: &egui::Response,
@@ -4384,6 +4600,7 @@ pub(crate) fn show_cell_context_menu(
     work_cropped: bool,
     selection: &TimelineSelection,
     layer_id: Option<LayerId>,
+    video: Option<&VideoData>,
     sel_sorted: &[usize],
     has_clip: bool,
     can_range: bool,
@@ -4410,6 +4627,10 @@ pub(crate) fn show_cell_context_menu(
         if work_cropped && ui.button(tl!("Reset Loop Range")).clicked() {
             out.actions.push(("timeline.setProps", json!({ "workStart": 0, "workEnd": len })));
             ui.close();
+        }
+        if let (Some(lid), Some(vid)) = (layer_id, video) {
+            let sel_range = (sel_sorted.len() >= 2).then_some((loop_from, loop_to));
+            show_live_loop_submenu(ui, lid, vid, sel_range, out);
         }
         let (sel_from, sel_to) = selection.frame_bounds().unwrap_or((loop_from, loop_to));
         if ui.button(tl!("Export Selected Frames (Playblast)...")).clicked() {
@@ -4570,6 +4791,7 @@ fn interact_strip_zoomed_out(
             work_cropped,
             selection,
             Some(layer_id),
+            v,
             &sel_sorted,
             has_clip,
             is_contiguous(row_sel) && row_sel.len() >= 2,
@@ -4610,6 +4832,9 @@ fn apply_strip_row_hover(
         Some(cel) => format!("{frame_label} ({})", kind_name(cel.kind)),
         None => frame_label,
     };
+    if let Some(echo_tip) = v.and_then(|video| live_loop_echo_tooltip(video, hat)) {
+        tip = format!("{tip} | {echo_tip}");
+    }
     if let Some(doc) = doc_opt
         && let Some(summary) = crate::panels::timeline_stack::stack_tooltip_summary(doc, hat)
     {
@@ -4727,6 +4952,7 @@ fn interact_strip_cells(
             work_cropped,
             selection,
             Some(layer_id),
+            v,
             &sel_sorted,
             has_clip,
             is_contiguous(row_sel) && row_sel.len() >= 2,
@@ -5427,6 +5653,7 @@ struct TimelineFrameCollect {
     set_puppet_live_preview: Option<Option<crate::panels::layer_motion_panel::PuppetLivePreview>>,
     set_post_fx_preview: Option<Option<crate::canvas::camera_overlay::CameraPostFxLivePreview>>,
     open_layer_graph: Option<LayerId>,
+    open_live_loop_editor: Option<LayerId>,
     open_playblast_dialog: bool,
     open_playblast_selected: Option<(usize, usize)>,
     clear_playback_cache: bool,
@@ -7432,6 +7659,7 @@ fn merge_strip_actions(collected: &mut TimelineFrameCollect, mut strip_out: Stri
         collected.set_post_fx_preview = strip_out.set_post_fx_preview;
     }
     collected.open_layer_graph = collected.open_layer_graph.or(strip_out.open_layer_graph);
+    collected.open_live_loop_editor = collected.open_live_loop_editor.or(strip_out.open_live_loop_editor);
     collected.open_playblast_selected = collected.open_playblast_selected.or(strip_out.open_playblast_selected);
     collected.open_seq_import = collected.open_seq_import.take().or(strip_out.open_seq_import);
     collected.open_popover = collected.open_popover.or(strip_out.open_popover);
@@ -8610,6 +8838,12 @@ fn apply_collected(app: &mut PhotocraftApp, ctx: &egui::Context, tl: &Option<pho
     if let Some(lid) = c.open_layer_graph {
         focus_layer_graph(app, ctx, lid, None);
     }
+    if let Some(lid) = c.open_live_loop_editor
+        && let Some(st) = app.session.active()
+        && let Some(v) = st.doc.layer(lid).and_then(|l| l.video.as_ref())
+    {
+        app.ui.timeline.live_loop_editor = Some(LiveLoopEditorState::from_video(lid, v));
+    }
     if let Some(marker_id_opt) = c.open_marker_editor
         && let Some(st) = app.session.active()
         && let Some(t) = st.doc.timeline.as_ref()
@@ -9282,6 +9516,217 @@ fn clear_stale_studio_rects(app: &mut PhotocraftApp, cur_frame: u64) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveLoopEditorState {
+    pub layer_id: LayerId,
+    pub mode: photocraft_doc::VideoLoopMode,
+    pub from_1: usize,
+    pub to_1: usize,
+    pub forever: bool,
+    pub repeats: u32,
+    pub start_offset: usize,
+    pub after_end: photocraft_doc::VideoLoopAfterEnd,
+}
+
+impl LiveLoopEditorState {
+    pub(crate) fn from_video(layer_id: LayerId, v: &VideoData) -> Self {
+        let max_idx = v.len().saturating_sub(1);
+        let (from_0, to_0) = if v.live_loop.is_active() {
+            (v.live_loop.from.min(max_idx), v.live_loop.to.clamp(v.live_loop.from.min(max_idx), max_idx))
+        } else {
+            v.drawn_frame_span().unwrap_or((0, max_idx))
+        };
+        Self {
+            layer_id,
+            mode: if v.live_loop.is_active() { v.live_loop.mode } else { photocraft_doc::VideoLoopMode::Loop },
+            from_1: from_0 + 1,
+            to_1: to_0 + 1,
+            forever: v.live_loop.repeats.is_none(),
+            repeats: v.live_loop.repeats.unwrap_or(2).max(1),
+            start_offset: v.live_loop.start_offset,
+            after_end: v.live_loop.after_end,
+        }
+    }
+}
+
+fn live_loop_mode_label(mode: photocraft_doc::VideoLoopMode) -> &'static str {
+    match mode {
+        photocraft_doc::VideoLoopMode::Off => "Off",
+        photocraft_doc::VideoLoopMode::Loop => "Loop",
+        photocraft_doc::VideoLoopMode::PingPong => "Ping-Pong",
+    }
+}
+
+fn live_loop_mode_api(mode: photocraft_doc::VideoLoopMode) -> &'static str {
+    match mode {
+        photocraft_doc::VideoLoopMode::Off => "off",
+        photocraft_doc::VideoLoopMode::Loop => "loop",
+        photocraft_doc::VideoLoopMode::PingPong => "pingPong",
+    }
+}
+
+fn live_loop_after_end_label(ae: photocraft_doc::VideoLoopAfterEnd) -> &'static str {
+    match ae {
+        photocraft_doc::VideoLoopAfterEnd::HoldLast => "Hold Last",
+        photocraft_doc::VideoLoopAfterEnd::Blank => "Blank",
+        photocraft_doc::VideoLoopAfterEnd::Continue => "Continue",
+    }
+}
+
+fn live_loop_after_end_api(ae: photocraft_doc::VideoLoopAfterEnd) -> &'static str {
+    match ae {
+        photocraft_doc::VideoLoopAfterEnd::HoldLast => "holdLast",
+        photocraft_doc::VideoLoopAfterEnd::Blank => "blank",
+        photocraft_doc::VideoLoopAfterEnd::Continue => "continue",
+    }
+}
+
+fn draw_live_loop_modal_fields(ui: &mut egui::Ui, t: &Tokens, ed: &mut LiveLoopEditorState, max_frames: usize) {
+    ed.from_1 = ed.from_1.clamp(1, max_frames);
+    ed.to_1 = ed.to_1.clamp(ed.from_1, max_frames);
+    egui::Grid::new(egui::Id::unique("live-loop-editor-grid"))
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new(tl!("Mode")).color(t.text_dim));
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique("live-loop-mode"))
+                .selected_text(tl!(live_loop_mode_label(ed.mode)))
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for m in [
+                        photocraft_doc::VideoLoopMode::Off,
+                        photocraft_doc::VideoLoopMode::Loop,
+                        photocraft_doc::VideoLoopMode::PingPong,
+                    ] {
+                        ui.selectable_value(&mut ed.mode, m, tl!(live_loop_mode_label(m)));
+                    }
+                });
+            ui.end_row();
+
+            let from_lbl = ui.label(RichText::new(tl!("From")).color(t.text_dim));
+            let from_resp = ui
+                .add(egui::DragValue::new(&mut ed.from_1).range(1..=max_frames).speed(0.25))
+                .labelled_by(from_lbl.id);
+            if from_resp.changed() && ed.from_1 > ed.to_1 {
+                ed.to_1 = ed.from_1;
+            }
+            ui.end_row();
+
+            let to_lbl = ui.label(RichText::new(tl!("To")).color(t.text_dim));
+            let to_resp = ui
+                .add(egui::DragValue::new(&mut ed.to_1).range(1..=max_frames).speed(0.25))
+                .labelled_by(to_lbl.id);
+            if to_resp.changed() && ed.to_1 < ed.from_1 {
+                ed.from_1 = ed.to_1;
+            }
+            ui.end_row();
+
+            ui.label(RichText::new(tl!("Repeats")).color(t.text_dim));
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut ed.forever, tl!("Forever"));
+                if !ed.forever {
+                    let rep_lbl = ui.label(RichText::new(tl!("Count")).size(11.0).color(t.text_dim));
+                    ui.add(egui::DragValue::new(&mut ed.repeats).range(1..=9999).speed(0.2))
+                        .labelled_by(rep_lbl.id);
+                }
+            });
+            ui.end_row();
+
+            let off_lbl = ui.label(RichText::new(tl!("Start Offset")).color(t.text_dim));
+            ui.add(egui::DragValue::new(&mut ed.start_offset).range(0..=9999).speed(0.25))
+                .labelled_by(off_lbl.id);
+            ui.end_row();
+
+            ui.label(RichText::new(tl!("After End")).color(t.text_dim));
+            ui.add_enabled_ui(!ed.forever, |ui| {
+                craft_ui::ComboBox::from_id_salt(egui::Id::unique("live-loop-after-end"))
+                    .selected_text(tl!(live_loop_after_end_label(ed.after_end)))
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for ae in [
+                            photocraft_doc::VideoLoopAfterEnd::HoldLast,
+                            photocraft_doc::VideoLoopAfterEnd::Blank,
+                            photocraft_doc::VideoLoopAfterEnd::Continue,
+                        ] {
+                            ui.selectable_value(&mut ed.after_end, ae, tl!(live_loop_after_end_label(ae)));
+                        }
+                    });
+            });
+            ui.end_row();
+        });
+}
+
+fn show_live_loop_modal(app: &mut PhotocraftApp, ctx: &egui::Context, t: &Tokens) {
+    let Some(mut ed) = app.ui.timeline.live_loop_editor.clone() else {
+        return;
+    };
+    let Some((layer_name, max_frames, is_currently_active)) = app.session.active().and_then(|st| {
+        let l = st.doc.layer(ed.layer_id)?;
+        let v = l.video.as_ref()?;
+        Some((l.name.clone(), v.len().max(1), v.live_loop.is_active()))
+    }) else {
+        app.ui.timeline.live_loop_editor = None;
+        return;
+    };
+
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.ui.timeline.live_loop_editor = None;
+        return;
+    }
+
+    let mut close = false;
+    let mut pending_cmd: Option<(&'static str, Value)> = None;
+
+    egui::Modal::new(egui::Id::unique("timeline-live-loop-modal"))
+        .backdrop_color(egui::Color32::from_black_alpha(48))
+        .show(ctx, |ui| {
+            ui.set_width(290.0);
+            ui.label(RichText::new(format!("Live Loop - {layer_name}")).font(crate::theme::semibold(14.5)));
+            ui.add_space(6.0);
+            crate::widgets::hairline(ui);
+            ui.add_space(8.0);
+
+            draw_live_loop_modal_fields(ui, t, &mut ed, max_frames);
+
+            ui.add_space(10.0);
+            if ui
+                .add_enabled(is_currently_active, egui::Button::new(tl!("Bake Loop to Frames")))
+                .clicked()
+            {
+                pending_cmd = Some(("animation.loop.bake", json!({ "layer": ed.layer_id.0 })));
+                close = true;
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::widgets::primary_button(ui, tl!("Apply"), 80.0).clicked() {
+                    let repeats_val = if ed.forever { Value::Null } else { json!(ed.repeats.max(1)) };
+                    pending_cmd = Some((
+                        "animation.loop.set",
+                        json!({
+                            "layer": ed.layer_id.0,
+                            "mode": live_loop_mode_api(ed.mode),
+                            "from": ed.from_1.saturating_sub(1),
+                            "to": ed.to_1.saturating_sub(1),
+                            "repeats": repeats_val,
+                            "startOffset": ed.start_offset,
+                            "afterEnd": live_loop_after_end_api(ed.after_end),
+                        }),
+                    ));
+                    close = true;
+                }
+                if crate::widgets::secondary_button(ui, tl!("Cancel"), 80.0).clicked() {
+                    close = true;
+                }
+            });
+        });
+
+    app.ui.timeline.live_loop_editor = if close { None } else { Some(ed) };
+    if let Some((cmd, params)) = pending_cmd {
+        app.ui.timeline.playing = false;
+        let _ = app.run(cmd, params);
+    }
+}
+
 fn update_timeline_focus_on_press(app: &mut PhotocraftApp, ctx: &egui::Context, any_studio_open: bool) {
     if !any_studio_open {
         app.ui.timeline.focused = false;
@@ -9838,6 +10283,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if any_studio_open
         || app.ui.timeline.pending_audio_drop.is_some()
         || app.ui.timeline.marker_editor.is_some()
+        || app.ui.timeline.live_loop_editor.is_some()
         || app.ui.timeline.anim_fx_ui.pin_brush_active
         || app.ui.timeline.anim_fx_pin_stroke.is_some()
         || app.ui.timeline.anim_fx_gizmo_drag.is_some()
@@ -9864,6 +10310,7 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
         for (cmd, p) in marker_out.actions {
             let _ = app.run(cmd, p);
         }
+        show_live_loop_modal(app, ctx, &t);
         crate::panels::timeline_stack::cross_section_popover(app, ctx);
         let _ = handle_timeline_escape(app, ctx);
     }

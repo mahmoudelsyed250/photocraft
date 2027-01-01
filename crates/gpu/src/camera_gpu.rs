@@ -2004,34 +2004,43 @@ fn clone_layer_for_frame(layer: &Layer, frame: usize, depth: usize) -> Layer {
     let mut blend = layer.blend;
     let mut anim_fx = layer.anim_fx.clone();
     if let Some(v) = &layer.video {
-        let at = frame.min(v.len().saturating_sub(1));
-        let shown = if !v.show_altered && v.original_frames.is_some() {
-            v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
-        } else {
-            v.cel_at(at)
-                .and_then(|cid| v.cel(cid))
-                .filter(|c| c.linked_index.is_none())
-                .map(|c| c.surface.clone())
-        };
-        if let Some(surf) = shown
-            && let LayerContent::Raster(s) = &mut content
-        {
-            *s = surf;
-        }
-        if let Some(o) = v.overrides.at(at) {
-            if let Some(vis) = o.visible {
-                visible = vis;
+        match v.resolved_source_frame(frame) {
+            Some(at) => {
+                let shown = if !v.show_altered && v.original_frames.is_some() {
+                    v.original_frames.as_ref().and_then(|f| f.get(at)).cloned()
+                } else {
+                    v.cel_at(at)
+                        .and_then(|cid| v.cel(cid))
+                        .filter(|c| c.linked_index.is_none())
+                        .map(|c| c.surface.clone())
+                };
+                if let Some(surf) = shown
+                    && let LayerContent::Raster(s) = &mut content
+                {
+                    *s = surf;
+                }
+                if let Some(o) = v.overrides.at(at) {
+                    if let Some(vis) = o.visible {
+                        visible = vis;
+                    }
+                    if let Some(op) = o.opacity.filter(|op| op.is_finite()) {
+                        opacity = op.clamp(0.0, 1.0);
+                    }
+                    if let Some(b) = o.blend {
+                        blend = b;
+                    }
+                    if let Some(fx_en) = o.fx_enabled
+                        && let Some(fx) = anim_fx.as_deref_mut()
+                    {
+                        fx.enabled = fx_en;
+                    }
+                }
             }
-            if let Some(op) = o.opacity.filter(|op| op.is_finite()) {
-                opacity = op.clamp(0.0, 1.0);
-            }
-            if let Some(b) = o.blend {
-                blend = b;
-            }
-            if let Some(fx_en) = o.fx_enabled
-                && let Some(fx) = anim_fx.as_deref_mut()
-            {
-                fx.enabled = fx_en;
+            None => {
+                if let LayerContent::Raster(s) = &mut content {
+                    let fmt = s.format();
+                    *s = v.cel(photocraft_doc::CelId::EMPTY).map_or_else(|| photocraft_doc::Surface::new(fmt), |c| c.surface.clone());
+                }
             }
         }
     }
