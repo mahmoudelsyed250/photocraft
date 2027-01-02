@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::motion::ScalarTrack;
+use crate::motion::{ScalarTrack, ScalarTrackClip};
 
 /// Maximum number of puppet pins stored on a single layer.
 pub const MAX_PUPPET_PINS: usize = 64;
@@ -161,6 +161,36 @@ impl AnimPuppetDensity {
 #[serde(transparent)]
 pub struct PuppetPinId(pub u32);
 
+fn deserialize_stiffness<'de, D: serde::Deserializer<'de>>(de: D) -> Result<f32, D::Error> {
+    struct StiffnessVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StiffnessVisitor {
+        type Value = f32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a stiffness float in 0..=1 or a legacy boolean")
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<f32, E> {
+            Ok(if v { 1.0 } else { 0.0 })
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f32, E> {
+            Ok(if v.is_finite() { (v as f32).clamp(0.0, 1.0) } else { 0.0 })
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f32, E> {
+            Ok((v as f32).clamp(0.0, 1.0))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f32, E> {
+            Ok((v as f32).clamp(0.0, 1.0))
+        }
+    }
+
+    de.deserialize_any(StiffnessVisitor)
+}
+
 /// One animated puppet pin: rest position (`src`), draw depth, rotation lock, hierarchy/IK rig
 /// settings, and keyable offsets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,8 +214,8 @@ pub struct PuppetPinTrack {
     pub ik_flip_bend: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_world_angle: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stiff: bool,
+    #[serde(default, alias = "stiff", deserialize_with = "deserialize_stiffness", skip_serializing_if = "is_zero_f32")]
+    pub stiffness: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub influence_radius: f32,
     #[serde(default = "default_joint_softness", skip_serializing_if = "is_default_joint_softness")]
@@ -211,7 +241,7 @@ impl Default for PuppetPinTrack {
             ik_enabled: false,
             ik_flip_bend: false,
             keep_world_angle: false,
-            stiff: false,
+            stiffness: 0.0,
             influence_radius: 0.0,
             joint_softness: DEFAULT_PUPPET_JOINT_SOFTNESS,
             dx: ScalarTrack::default(),
@@ -229,6 +259,7 @@ impl PuppetPinTrack {
             finite_clamp(self.src[1], 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
         ];
         self.depth = self.depth.clamp(-MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH);
+        self.stiffness = finite_clamp(self.stiffness, 0.0, 0.0, 1.0);
         self.influence_radius = finite_clamp(self.influence_radius, 0.0, 0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX);
         self.joint_softness = finite_clamp(self.joint_softness, DEFAULT_PUPPET_JOINT_SOFTNESS, 0.0, 1.0);
         self.dx.normalize(0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
@@ -250,6 +281,7 @@ impl PuppetPinTrack {
         let rot = f64::from(self.rotate.eval_at_f64(frame, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG));
         let world_rotate_deg = if self.fixed_rotate || self.keep_world_angle { rot } else { 0.0 };
         let rotate = (self.fixed_rotate || self.keep_world_angle).then_some(world_rotate_deg);
+        let stiffness = f64::from(finite_clamp(self.stiffness, 0.0, 0.0, 1.0));
         let influence_radius = f64::from(finite_clamp(self.influence_radius, 0.0, 0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX));
         let joint_softness = f64::from(finite_clamp(self.joint_softness, DEFAULT_PUPPET_JOINT_SOFTNESS, 0.0, 1.0));
         EvaluatedPuppetPin {
@@ -260,7 +292,7 @@ impl PuppetPinTrack {
             depth: self.depth.clamp(-MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH),
             parent_id: self.parent_id,
             rigid_bone: self.rigid_bone,
-            stiff: self.stiff,
+            stiffness,
             influence_radius,
             joint_softness,
             world_rotate_deg,
@@ -283,10 +315,35 @@ pub struct EvaluatedPuppetPin {
     pub depth: i32,
     pub parent_id: Option<PuppetPinId>,
     pub rigid_bone: bool,
-    pub stiff: bool,
+    pub stiffness: f64,
     pub influence_radius: f64,
     pub joint_softness: f64,
     pub world_rotate_deg: f64,
+}
+
+/// Extracted relative-frame keyframe slice for one [`PuppetPinTrack`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PuppetPinClip {
+    pub pin_id: PuppetPinId,
+    pub dx: ScalarTrackClip,
+    pub dy: ScalarTrackClip,
+    pub rotate: ScalarTrackClip,
+}
+
+/// Extracted relative-frame keyframe slice for a [`LayerPuppet`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LayerPuppetClip {
+    pub pins: Vec<PuppetPinClip>,
+}
+
+impl LayerPuppetClip {
+    pub fn is_empty(&self) -> bool {
+        self.pins
+            .iter()
+            .all(|p| p.dx.keys.is_empty() && p.dy.keys.is_empty() && p.rotate.keys.is_empty())
+    }
 }
 
 /// Non-destructive keyframed Puppet Warp rig attached to a [`crate::Layer`].
@@ -777,7 +834,7 @@ impl LayerPuppet {
                     depth: pin.depth.clamp(-MAX_PUPPET_DEPTH, MAX_PUPPET_DEPTH),
                     parent_id: pin.parent_id,
                     rigid_bone: pin.rigid_bone && pin.parent_id.is_some(),
-                    stiff: pin.stiff,
+                    stiffness: f64::from(finite_clamp(pin.stiffness, 0.0, 0.0, 1.0)),
                     influence_radius: f64::from(finite_clamp(pin.influence_radius, 0.0, 0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX)),
                     joint_softness: f64::from(finite_clamp(pin.joint_softness, DEFAULT_PUPPET_JOINT_SOFTNESS, 0.0, 1.0)),
                     world_rotate_deg: wrot,
@@ -840,7 +897,8 @@ impl LayerPuppet {
             (pin.fixed_rotate || pin.keep_world_angle).hash(h);
             pin.parent_id.hash(h);
             pin.rigid_bone.hash(h);
-            pin.stiff.hash(h);
+            let stiff = finite_clamp(pin.stiffness, 0.0, 0.0, 1.0);
+            canon_f32_bits(stiff).hash(h);
             canon_f32_bits(inf).hash(h);
             canon_f32_bits(soft).hash(h);
         }
@@ -873,10 +931,115 @@ impl LayerPuppet {
             p.depth.hash(h);
             p.parent_id.hash(h);
             p.rigid_bone.hash(h);
-            p.stiff.hash(h);
+            canon_f64_bits(p.stiffness).hash(h);
             canon_f64_bits(p.influence_radius).hash(h);
             canon_f64_bits(p.joint_softness).hash(h);
         }
+    }
+
+    /// Extracts all pin `dx`/`dy`/`rotate` keyframes inside `from..=to` rebased to `0..=(to - from)`.
+    pub fn extract_range(&self, from: u32, to: u32) -> LayerPuppetClip {
+        if to < from {
+            return LayerPuppetClip::default();
+        }
+        let mut pins = Vec::new();
+        for pin in &self.pins {
+            let dx = pin.dx.extract_range(from, to);
+            let dy = pin.dy.extract_range(from, to);
+            let rotate = pin.rotate.extract_range(from, to);
+            if !dx.keys.is_empty() || !dy.keys.is_empty() || !rotate.keys.is_empty() {
+                pins.push(PuppetPinClip { pin_id: pin.id, dx, dy, rotate });
+            }
+        }
+        LayerPuppetClip { pins }
+    }
+
+    /// Shifts all pin keyframes at `frame >= at` forward by `count`.
+    pub fn ripple_insert(&mut self, at: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        for pin in &mut self.pins {
+            pin.dx.ripple_insert(at, count);
+            pin.dy.ripple_insert(at, count);
+            pin.rotate.ripple_insert(at, count);
+        }
+    }
+
+    /// Removes pin keyframes in `from..=to` and shifts downstream keyframes left by `to - from + 1`.
+    pub fn ripple_delete(&mut self, from: u32, to: u32) {
+        if to < from {
+            return;
+        }
+        for pin in &mut self.pins {
+            pin.dx.ripple_delete(from, to);
+            pin.dy.ripple_delete(from, to);
+            pin.rotate.ripple_delete(from, to);
+        }
+    }
+
+    /// Clears pin keyframes inside `from..=to` without shifting downstream keyframes.
+    pub fn clear_range(&mut self, from: u32, to: u32) {
+        if to < from {
+            return;
+        }
+        for pin in &mut self.pins {
+            pin.dx.keys.retain(|k| !(from..=to).contains(&k.frame));
+            pin.dy.keys.retain(|k| !(from..=to).contains(&k.frame));
+            pin.rotate.keys.retain(|k| !(from..=to).contains(&k.frame));
+        }
+    }
+
+    /// Pastes a [`LayerPuppetClip`] at `at` over `span` frames (inserting with ripple or replacing).
+    pub fn paste_range(&mut self, at: u32, clip: &LayerPuppetClip, insert: bool, span: u32) {
+        if insert && span > 0 {
+            self.ripple_insert(at, span);
+        } else if !insert && span > 0 {
+            self.clear_range(at, at.saturating_add(span.saturating_sub(1)));
+        }
+        for pclip in &clip.pins {
+            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pclip.pin_id) {
+                pin.dx.paste_range(at, &pclip.dx, false, 0, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+                pin.dy.paste_range(at, &pclip.dy, false, 0, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+                pin.rotate.paste_range(at, &pclip.rotate, false, 0, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+            }
+        }
+    }
+
+    /// Duplicates all pin keyframes inside `from..=to` immediately after `to`.
+    pub fn duplicate_range(&mut self, from: u32, to: u32, insert: bool) {
+        if to < from {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        let clip = self.extract_range(from, to);
+        self.paste_range(to.saturating_add(1), &clip, insert, span);
+    }
+
+    /// Repeats all pin keyframes inside `from..=to` `repeats` additional times after `to` with ripple.
+    pub fn cycle_range(&mut self, from: u32, to: u32, repeats: usize, ping_pong: bool) {
+        if to < from || repeats == 0 {
+            return;
+        }
+        for pin in &mut self.pins {
+            pin.dx.cycle_range(from, to, repeats, ping_pong, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            pin.dy.cycle_range(from, to, repeats, ping_pong, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
+            pin.rotate.cycle_range(from, to, repeats, ping_pong, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
+        }
+    }
+
+    /// Reverses all pin `dx`/`dy`/`rotate` keyframes inside `from..=to`.
+    pub fn reverse_range(&mut self, from: u32, to: u32) -> usize {
+        if to <= from {
+            return 0;
+        }
+        let mut count = 0usize;
+        for pin in &mut self.pins {
+            count += pin.dx.reverse_range(from, to);
+            count += pin.dy.reverse_range(from, to);
+            count += pin.rotate.reverse_range(from, to);
+        }
+        count
     }
 
     /// Appends a new pin at `src`, returning its unique [`PuppetPinId`] or `None` when at [`MAX_PUPPET_PINS`].

@@ -374,6 +374,15 @@ fn ensure_explicit_pin_exists(cmd: &str, puppet: Option<&LayerPuppet>, pin_id: O
     Ok(())
 }
 
+fn opt_stiffness(cmd: &str, obj: &Map<String, Value>) -> Result<Option<f32>> {
+    let raw = obj.get("stiffness").or_else(|| obj.get("stiff"));
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(if *b { 1.0 } else { 0.0 })),
+        Some(v) => Ok(Some(parse_f32_in_range(cmd, "stiffness", v, 0.0, 1.0)?)),
+    }
+}
+
 // ---------- command 1: animation.puppet.addPin ----------
 
 fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
@@ -395,7 +404,7 @@ fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let parent_id = opt_pin_id(cmd, Some(obj), "parentId")?;
     let rigid_bone = opt_bool(cmd, obj, "rigidBone")?.unwrap_or(false);
     let keep_world_angle = opt_bool(cmd, obj, "keepWorldAngle")?.unwrap_or(false);
-    let stiff = opt_bool(cmd, obj, "stiff")?.unwrap_or(false);
+    let stiffness = opt_stiffness(cmd, obj)?.unwrap_or(0.0);
     let influence_radius = opt_influence_radius(cmd, obj)?.unwrap_or(0.0);
     let joint_softness = opt_joint_softness(cmd, obj)?.unwrap_or(DEFAULT_PUPPET_JOINT_SOFTNESS);
     let mode = opt_mode(cmd, obj)?;
@@ -441,9 +450,14 @@ fn puppet_add_pin(s: &mut Session, p: &Value) -> Result<Value> {
             pin.parent_id = parent_id;
             pin.rigid_bone = rigid_bone;
             pin.keep_world_angle = keep_world_angle;
-            pin.stiff = stiff;
+            pin.stiffness = stiffness;
             pin.influence_radius = influence_radius;
             pin.joint_softness = joint_softness;
+        }
+        if let Some(pid) = parent_id
+            && let Some(parent) = puppet.pin_mut(pid)
+        {
+            parent.fixed_rotate = true;
         }
         puppet.sanitize();
         let (pin_name, pin_src, pin_parent) = puppet
@@ -518,7 +532,7 @@ struct PinPropsPatch {
     bake_frame: Option<u32>,
     ik_flip_bend: Option<bool>,
     keep_world_angle: Option<bool>,
-    stiff: Option<bool>,
+    stiffness: Option<f32>,
     influence_radius: Option<f32>,
     joint_softness: Option<f32>,
 }
@@ -534,7 +548,7 @@ impl PinPropsPatch {
             && self.ik_enabled.is_none()
             && self.ik_flip_bend.is_none()
             && self.keep_world_angle.is_none()
-            && self.stiff.is_none()
+            && self.stiffness.is_none()
             && self.influence_radius.is_none()
             && self.joint_softness.is_none()
     }
@@ -566,7 +580,7 @@ fn parse_pin_props_patch(cmd: &str, obj: &Map<String, Value>) -> Result<PinProps
         bake_frame: opt_frame(cmd, Some(obj), "bakeFrame")?,
         ik_flip_bend: opt_bool(cmd, obj, "ikFlipBend")?,
         keep_world_angle: opt_bool(cmd, obj, "keepWorldAngle")?,
-        stiff: opt_bool(cmd, obj, "stiff")?,
+        stiffness: opt_stiffness(cmd, obj)?,
         influence_radius: opt_influence_radius(cmd, obj)?,
         joint_softness: opt_joint_softness(cmd, obj)?,
     };
@@ -636,8 +650,8 @@ fn apply_pin_props_patch(cmd: &str, puppet: &mut LayerPuppet, pin_id: PuppetPinI
         if let Some(kwa) = patch.keep_world_angle {
             pin.keep_world_angle = kwa;
         }
-        if let Some(stiff) = patch.stiff {
-            pin.stiff = stiff;
+        if let Some(stiff) = patch.stiffness {
+            pin.stiffness = stiff;
         }
         if let Some(rad) = patch.influence_radius {
             pin.influence_radius = rad;
@@ -645,6 +659,11 @@ fn apply_pin_props_patch(cmd: &str, puppet: &mut LayerPuppet, pin_id: PuppetPinI
         if let Some(soft) = patch.joint_softness {
             pin.joint_softness = soft;
         }
+    }
+    if let Some(Some(pid)) = patch.parent_id
+        && let Some(parent) = puppet.pin_mut(pid)
+    {
+        parent.fixed_rotate = true;
     }
     if let Some(ik) = patch.ik_enabled {
         if ik {
@@ -681,7 +700,8 @@ fn pin_props_response(layer_id: LayerId, pin: &PuppetPinTrack, changed: bool) ->
         "ikEnabled": pin.ik_enabled,
         "ikFlipBend": pin.ik_flip_bend,
         "keepWorldAngle": pin.keep_world_angle,
-        "stiff": pin.stiff,
+        "stiff": pin.stiffness >= 0.5,
+        "stiffness": pin.stiffness,
         "influenceRadius": pin.influence_radius,
         "jointSoftness": pin.joint_softness,
     })
@@ -1444,7 +1464,7 @@ fn build_puppet_rig_solver(mesh: PuppetMesh, puppet: &LayerPuppet, pin_src: &[[f
         .map(|p| PuppetPinRigOpt {
             influence_radius: f64::from(p.influence_radius),
             joint_softness: f64::from(p.joint_softness),
-            stiff: p.stiff,
+            stiffness: f64::from(p.stiffness),
         })
         .collect();
     let rigid_bones: Vec<(usize, usize)> = puppet
@@ -1907,7 +1927,8 @@ fn puppet_get(s: &mut Session, p: &Value) -> Result<Value> {
                 "ikEnabled": pin.ik_enabled,
                 "ikFlipBend": pin.ik_flip_bend,
                 "keepWorldAngle": pin.keep_world_angle,
-                "stiff": pin.stiff,
+                "stiff": pin.stiffness >= 0.5,
+                "stiffness": pin.stiffness,
                 "influenceRadius": pin.influence_radius,
                 "jointSoftness": pin.joint_softness,
                 "canIk": puppet.ik_chain(pin.id).is_some(),
@@ -2151,7 +2172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Add Puppet Pin",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"x":f32,"y":f32,"name":str?,"depth":i32=0,"fixedRotate":bool=false,"parentId":u32?,"rigidBone":bool=false,"keepWorldAngle":bool=false,"stiff":bool=false,"influenceRadius":0..2000?,"jointSoftness":0..1?,"mode":"rigid|normal|distort"?,"density":"fewer|normal|more"?,"expansion":-200..200?}"##,
+            params: r##"{"layer":id?,"x":f32,"y":f32,"name":str?,"depth":i32=0,"fixedRotate":bool=false,"parentId":u32?,"rigidBone":bool=false,"keepWorldAngle":bool=false,"stiff":bool|f32=0.0,"stiffness":0..1?,"influenceRadius":0..2000?,"jointSoftness":0..1?,"mode":"rigid|normal|distort"?,"density":"fewer|normal|more"?,"expansion":-200..200?}"##,
             enabled: has_layer_target,
             run: puppet_add_pin,
             journal: true,
@@ -2171,7 +2192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Puppet Pin Properties",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"pinId":u32,"src":[x,y]?,"name":str?,"depth":i32?,"fixedRotate":bool?,"parentId":u32|null?,"rigidBone":bool?,"ikEnabled":bool?,"bakeFrame":u32?,"ikFlipBend":bool?,"keepWorldAngle":bool?,"stiff":bool?,"influenceRadius":0..2000?,"jointSoftness":0..1?}"##,
+            params: r##"{"layer":id?,"pinId":u32,"src":[x,y]?,"name":str?,"depth":i32?,"fixedRotate":bool?,"parentId":u32|null?,"rigidBone":bool?,"ikEnabled":bool?,"bakeFrame":u32?,"ikFlipBend":bool?,"keepWorldAngle":bool?,"stiff":bool|f32?,"stiffness":0..1?,"influenceRadius":0..2000?,"jointSoftness":0..1?}"##,
             enabled: has_layer_target,
             run: puppet_set_pin_props,
             journal: true,
@@ -2826,7 +2847,64 @@ mod tests {
             assert_eq!(p1.dx.len(), 2);
             assert_eq!(p1.dy.len(), 2);
             assert_eq!(p2.dx.len(), 2);
+            assert_eq!(p2.dy.len(), 2);
             assert_eq!(p2.rotate.len(), 2);
         }
+    }
+
+    #[test]
+    fn puppet_autochain_rest_pose_keep_angle_and_continuous_stiffness_compat() {
+        use photocraft_doc::puppet::PuppetPinTrack;
+
+        let mut s = new_doc_session(128, 128);
+        let lid = active_layer_id(&s);
+
+        // 1) Auto-Chain addPin with parentId automatically enables fixed_rotate on parent in same Undo step.
+        s.execute("animation.puppet.addPin", json!({ "x": 20.0, "y": 40.0, "name": "Root" })).unwrap();
+        assert!(
+            !s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(1)).unwrap().fixed_rotate
+        );
+        let past_chain = s.active().unwrap().history.past_len();
+        s.execute("animation.puppet.addPin", json!({ "x": 60.0, "y": 40.0, "name": "Mid", "parentId": 1 })).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_chain + 1);
+        assert!(
+            s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(1)).unwrap().fixed_rotate,
+            "Auto-Chain addPin with parentId must set fixed_rotate = true on parent"
+        );
+
+        // 2) Parenting via setPinProps also enables fixed_rotate on parent in same Undo step.
+        s.execute("animation.puppet.addPin", json!({ "x": 100.0, "y": 40.0, "name": "Tip" })).unwrap();
+        assert!(
+            !s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(2)).unwrap().fixed_rotate
+        );
+        let past_parent = s.active().unwrap().history.past_len();
+        s.execute("animation.puppet.setPinProps", json!({ "pinId": 3, "parentId": 2, "stiffness": 0.65 })).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), past_parent + 1);
+        {
+            let rig = s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap();
+            assert!(rig.pin(PuppetPinId(2)).unwrap().fixed_rotate, "parenting via setPinProps must set fixed_rotate = true on parent");
+            assert!((rig.pin(PuppetPinId(3)).unwrap().stiffness - 0.65).abs() < 1e-4);
+        }
+
+        // Legacy boolean "stiff": true/false accepted in setPinProps AND in serde JSON deserialization.
+        s.execute("animation.puppet.setPinProps", json!({ "pinId": 3, "stiff": true })).unwrap();
+        assert!(
+            (s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(3)).unwrap().stiffness - 1.0).abs()
+                < 1e-4
+        );
+        s.execute("animation.puppet.setPinProps", json!({ "pinId": 3, "stiff": false })).unwrap();
+        assert!(
+            s.active().unwrap().doc.layer(lid).unwrap().anim_puppet.as_deref().unwrap().pin(PuppetPinId(3)).unwrap().stiffness.abs() < 1e-4
+        );
+
+        let legacy_true: PuppetPinTrack =
+            serde_json::from_str(r#"{"id":1,"name":"A","src":[10.0,20.0],"stiff":true}"#).expect("legacy stiff:true");
+        assert!((legacy_true.stiffness - 1.0).abs() < 1e-6);
+        let legacy_false: PuppetPinTrack =
+            serde_json::from_str(r#"{"id":2,"name":"B","src":[10.0,20.0],"stiff":false}"#).expect("legacy stiff:false");
+        assert!(legacy_false.stiffness.abs() < 1e-6);
+        let cont_json = serde_json::to_string(&PuppetPinTrack { stiffness: 0.42, ..legacy_true }).unwrap();
+        let cont_back: PuppetPinTrack = serde_json::from_str(&cont_json).unwrap();
+        assert!((cont_back.stiffness - 0.42).abs() < 1e-5);
     }
 }

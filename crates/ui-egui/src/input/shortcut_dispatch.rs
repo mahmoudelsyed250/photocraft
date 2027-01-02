@@ -292,7 +292,11 @@ fn try_dispatch_timeline_pre_keys(app: &mut PhotocraftApp, ctx: &egui::Context) 
                 .walk()
                 .into_iter()
                 .rev()
-                .filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id.0))
+                .filter_map(|(_, _, l)| {
+                    let is_precomp = matches!(&l.content, photocraft_doc::LayerContent::Smart(sm) if sm.precomp.is_some());
+                    let is_keyed = crate::panels::timeline_ui::layer_is_keyframed_non_video(l);
+                    (l.visible && (l.video.is_some() || is_keyed || is_precomp)).then_some(l.id.0)
+                })
                 .collect();
             if list.is_empty() {
                 return None;
@@ -924,7 +928,7 @@ pub(crate) fn dispatch_camera_graph_insert_key(app: &mut PhotocraftApp, ctx: &eg
     }
 }
 
-fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, all_tracks: bool) -> bool {
+pub(crate) fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, all_tracks: bool) -> bool {
     use crate::timeline_ui::{TimelineFilterTab, TimelineSelection};
     let Some(st) = app.session.active() else { return false };
     let Some(tl) = st.doc.timeline.as_ref() else { return false };
@@ -978,7 +982,13 @@ fn dispatch_timeline_select_all(app: &mut PhotocraftApp, ctx: &egui::Context, al
     }
     let max_f = tl.duration.saturating_sub(1);
     let layers: Vec<_> = if all_tracks {
-        st.doc.walk().into_iter().filter_map(|(_, _, l)| (l.visible && l.video.is_some()).then_some(l.id)).collect()
+        st.doc
+            .walk()
+            .into_iter()
+            .filter_map(|(_, _, l)| {
+                (l.visible && (l.video.is_some() || crate::panels::timeline_ui::layer_is_keyframed_non_video(l))).then_some(l.id)
+            })
+            .collect()
     } else {
         let preferred = match &app.ui.timeline.selection {
             TimelineSelection::Drawing(map) if map.len() == 1 => map.keys().next().copied(),

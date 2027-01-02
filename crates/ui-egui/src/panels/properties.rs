@@ -87,9 +87,42 @@ enum AdjResetAction {
     Defaults,
     AtFrame,
     ClearAllKeys,
+    KeyAll,
+}
+
+fn adjustment_channel_value(adj: &photocraft_doc::Adjustment, ch: photocraft_doc::AnimChannelId) -> f32 {
+    use photocraft_doc::{Adjustment, AnimChannelId};
+    match (adj, ch) {
+        (Adjustment::Exposure { exposure, .. }, AnimChannelId::AdjExposure) => *exposure,
+        (Adjustment::Exposure { offset, .. }, AnimChannelId::AdjExposureOffset) => *offset,
+        (Adjustment::Exposure { gamma, .. }, AnimChannelId::AdjExposureGamma) => *gamma,
+        (Adjustment::HueSaturation { hue, .. }, AnimChannelId::AdjHue) => *hue,
+        (Adjustment::HueSaturation { saturation, .. }, AnimChannelId::AdjSaturation) => *saturation,
+        (Adjustment::HueSaturation { lightness, .. }, AnimChannelId::AdjLightness) => *lightness,
+        (Adjustment::BrightnessContrast { brightness, .. }, AnimChannelId::AdjBrightness) => *brightness,
+        (Adjustment::BrightnessContrast { contrast, .. }, AnimChannelId::AdjContrast) => *contrast,
+        (Adjustment::ColorBalance { shadows, .. }, AnimChannelId::AdjCbShadowsR) => shadows[0],
+        (Adjustment::ColorBalance { shadows, .. }, AnimChannelId::AdjCbShadowsG) => shadows[1],
+        (Adjustment::ColorBalance { shadows, .. }, AnimChannelId::AdjCbShadowsB) => shadows[2],
+        (Adjustment::ColorBalance { midtones, .. }, AnimChannelId::AdjCbMidtonesR) => midtones[0],
+        (Adjustment::ColorBalance { midtones, .. }, AnimChannelId::AdjCbMidtonesG) => midtones[1],
+        (Adjustment::ColorBalance { midtones, .. }, AnimChannelId::AdjCbMidtonesB) => midtones[2],
+        (Adjustment::ColorBalance { highlights, .. }, AnimChannelId::AdjCbHighlightsR) => highlights[0],
+        (Adjustment::ColorBalance { highlights, .. }, AnimChannelId::AdjCbHighlightsG) => highlights[1],
+        (Adjustment::ColorBalance { highlights, .. }, AnimChannelId::AdjCbHighlightsB) => highlights[2],
+        (Adjustment::Vibrance { vibrance, .. }, AnimChannelId::AdjVibrance) => *vibrance,
+        (Adjustment::Vibrance { saturation, .. }, AnimChannelId::AdjVibranceSat) => *saturation,
+        (Adjustment::PhotoFilter { density, .. }, AnimChannelId::AdjPhotoFilterDensity) => (*density * 100.0).clamp(0.0, 100.0),
+        (Adjustment::Threshold { level }, AnimChannelId::AdjThresholdLevel) => (*level * 255.0).round().clamp(1.0, 255.0),
+        (Adjustment::Posterize { levels }, AnimChannelId::AdjPosterizeLevels) => (*levels as f32).clamp(2.0, 255.0),
+        _ => ch.bounds().0,
+    }
 }
 
 fn adjustment_reset_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
+    let has_timeline = app.session.active().is_some_and(|s| s.doc.timeline.is_some());
+    let adj_channels = photocraft_doc::AnimChannelId::adjustment_channels_for(adj);
+    let can_key_all = has_timeline && !adj_channels.is_empty();
     let has_adj_keys = app
         .session
         .active()
@@ -100,12 +133,30 @@ fn adjustment_reset_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: Lay
     let mut action = None;
     if has_adj_keys {
         ui.horizontal(|ui| {
-            let bw = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(80.0);
+            let gap = ui.spacing().item_spacing.x;
+            let key_w = if can_key_all { 58.0 } else { 0.0 };
+            let gaps = if can_key_all { gap * 2.0 } else { gap };
+            let bw = ((ui.available_width() - key_w - gaps) * 0.5).max(60.0);
             if widgets::secondary_button(ui, tl!("Reset at Frame"), bw).clicked() {
                 action = Some(AdjResetAction::AtFrame);
             }
             if widgets::secondary_button(ui, tl!("Clear All Keys"), bw).clicked() {
                 action = Some(AdjResetAction::ClearAllKeys);
+            }
+            if can_key_all && widgets::secondary_button(ui, tl!("Key All"), key_w).clicked() {
+                action = Some(AdjResetAction::KeyAll);
+            }
+        });
+    } else if can_key_all {
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let key_w = 62.0;
+            let reset_w = (ui.available_width() - key_w - gap).max(80.0);
+            if widgets::secondary_button(ui, tl!("Reset to defaults"), reset_w).clicked() {
+                action = Some(AdjResetAction::Defaults);
+            }
+            if widgets::secondary_button(ui, tl!("Key All"), key_w).clicked() {
+                action = Some(AdjResetAction::KeyAll);
             }
         });
     } else if widgets::secondary_button(ui, tl!("Reset to defaults"), ui.available_width()).clicked() {
@@ -163,6 +214,28 @@ fn adjustment_reset_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: Lay
                 .unwrap_or_default();
             if !channels.is_empty() {
                 let _ = app.run("animation.motion.clearTrack", json!({ "layer": id.0, "channels": channels }));
+            }
+            app.live_adjust = None;
+        }
+        Some(AdjResetAction::KeyAll) => {
+            let info = app.session.active().and_then(|s| {
+                let frame = s.doc.timeline.as_ref()?.current;
+                let eff = s
+                    .doc
+                    .layer(id)
+                    .and_then(|l| l.anim_motion.as_deref())
+                    .map_or(std::borrow::Cow::Borrowed(adj), |m| m.eval_adjustment_at(adj, frame));
+                let mut channels = serde_json::Map::new();
+                for &ch in adj_channels {
+                    channels.insert(ch.id().to_string(), json!(adjustment_channel_value(&eff, ch)));
+                }
+                (!channels.is_empty()).then_some((frame as u32, channels))
+            });
+            if let Some((frame, channels)) = info {
+                let _ = app.run(
+                    "animation.motion.setKey",
+                    json!({ "layer": id.0, "frame": frame, "channels": serde_json::Value::Object(channels) }),
+                );
             }
             app.live_adjust = None;
         }

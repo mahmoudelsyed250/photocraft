@@ -5,7 +5,7 @@ use std::f64::consts::{PI, TAU};
 
 use egui::{CornerRadius, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use photocraft_doc::puppet::{
-    LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH, MAX_PUPPET_ROTATION_DEG, PuppetPinId, PuppetPinTrack,
+    LayerPuppet, MAX_PUPPET_COORD_PX, MAX_PUPPET_DEPTH, MAX_PUPPET_INFLUENCE_RADIUS_PX, MAX_PUPPET_ROTATION_DEG, PuppetPinId, PuppetPinTrack,
 };
 use photocraft_doc::{Document, Layer, LayerId};
 use photocraft_geom::{Affine, Point};
@@ -24,6 +24,7 @@ const ROT_HANDLE_HIT_PX: f32 = 9.0;
 pub(crate) enum PuppetPinDragKind {
     Move,
     Rotate,
+    Radius,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +34,11 @@ pub(crate) struct PuppetPinDrag {
     pub frame: usize,
     pub pin_id: PuppetPinId,
     pub kind: PuppetPinDragKind,
+    pub rest_pose: bool,
+    pub start_src: [f32; 2],
+    pub current_src: [f32; 2],
+    pub start_radius: f32,
+    pub current_radius: f32,
     pub start_dx: f32,
     pub start_dy: f32,
     pub start_rotate: f32,
@@ -54,12 +60,13 @@ struct PuppetPinScreen {
     src_scr: Pos2,
     dst_scr: Pos2,
     rot_handle_scr: Option<Pos2>,
+    radius_handle_scr: Option<Pos2>,
     depth: i32,
     fixed_rotate: bool,
     rigid_bone: bool,
     ik_enabled: bool,
     in_ik_chain: bool,
-    stiff: bool,
+    stiffness: f32,
     influence_radius_scr: Option<f32>,
     keyed: bool,
 }
@@ -81,7 +88,6 @@ fn pin_menu_ids(doc_id: u64, layer_id: LayerId) -> (egui::Id, egui::Id) {
 fn puppet_mode_target(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
     let tl = &app.ui.timeline;
     if !tl.layer_motion_ui.puppet_edit_on_canvas
-        || tl.layer_motion_ui.rest_pose
         || tl.camera_view_active
         || tl.camera_edit_on_canvas
         || tl.layer_motion_ui.edit_on_canvas
@@ -130,6 +136,9 @@ fn effective_layer_puppet(app: &PhotocraftApp, doc: &Document, layer: &Layer, fr
 /// Computes the effective world affine for `layer_id` at `frame`, combining ancestor transforms
 /// with the active layer's effective local affine (honoring `layer_motion_live_preview`).
 fn effective_layer_world_affine(app: &PhotocraftApp, doc: &Document, layer_id: LayerId, frame: usize) -> Affine {
+    if app.ui.timeline.layer_motion_ui.rest_pose {
+        return Affine::IDENTITY;
+    }
     let Some(layer) = doc.layer(layer_id) else {
         return Affine::IDENTITY;
     };
@@ -180,6 +189,7 @@ fn collect_pins_screen(
     xf: &ViewXform,
     frame: usize,
     selected: Option<PuppetPinId>,
+    rest_pose: bool,
 ) -> Vec<PuppetPinScreen> {
     let f = frame as u32;
     let evaluated = puppet.eval_at(frame);
@@ -197,18 +207,25 @@ fn collect_pins_screen(
         let Some(src_scr) = to_screen_pt(world, xf, ev.src) else {
             continue;
         };
-        let Some(dst_scr) = to_screen_pt(world, xf, ev.dst) else {
+        let active_local = if rest_pose { ev.src } else { ev.dst };
+        let Some(dst_scr) = to_screen_pt(world, xf, active_local) else {
             continue;
         };
         let is_selected = selected == Some(pin.id);
-        let rot_handle_scr = (is_selected && (pin.fixed_rotate || pin.keep_world_angle))
+        let rot_handle_scr = (!rest_pose && is_selected && (pin.fixed_rotate || pin.keep_world_angle))
             .then(|| pin_rot_handle_screen(world, xf, ev.dst, dst_scr, ev.world_rotate_deg));
-        let influence_radius_scr = (is_selected && pin.influence_radius > 0.0).then(|| {
-            let r = f64::from(pin.influence_radius);
-            let rx = to_screen_pt(world, xf, [ev.dst[0] + r, ev.dst[1]]).map_or(0.0, |p| p.distance(dst_scr));
-            let ry = to_screen_pt(world, xf, [ev.dst[0], ev.dst[1] + r]).map_or(0.0, |p| p.distance(dst_scr));
-            0.5 * (rx + ry)
-        }).filter(|&r| r.is_finite() && r > 1.0);
+        let influence_radius_scr = (is_selected && pin.influence_radius > 0.0)
+            .then(|| {
+                let r = f64::from(pin.influence_radius);
+                let rx = to_screen_pt(world, xf, [active_local[0] + r, active_local[1]]).map_or(0.0, |p| p.distance(dst_scr));
+                let ry = to_screen_pt(world, xf, [active_local[0], active_local[1] + r]).map_or(0.0, |p| p.distance(dst_scr));
+                0.5 * (rx + ry)
+            })
+            .filter(|&r| r.is_finite() && r > 1.0);
+        let radius_handle_scr = (rest_pose && is_selected).then(|| {
+            let handle_r = influence_radius_scr.unwrap_or(20.0);
+            dst_scr + vec2(handle_r, 0.0)
+        });
         let keyed = committed.and_then(|c| c.pin(pin.id)).is_some_and(|cp| {
             cp.dx.key_at(f).is_some()
                 || cp.dy.key_at(f).is_some()
@@ -220,17 +237,37 @@ fn collect_pins_screen(
             src_scr,
             dst_scr,
             rot_handle_scr,
+            radius_handle_scr,
             depth: pin.depth,
             fixed_rotate: pin.fixed_rotate || pin.keep_world_angle,
             rigid_bone: pin.rigid_bone && pin.parent_id.is_some(),
             ik_enabled: pin.ik_enabled,
             in_ik_chain: ik_bone_children.contains(&pin.id),
-            stiff: pin.stiff,
+            stiffness: pin.stiffness,
             influence_radius_scr,
             keyed,
         });
     }
     out
+}
+
+fn hit_test_puppet_screen(
+    pointer_scr: Pos2,
+    pins: &[PuppetPinScreen],
+    selected: Option<PuppetPinId>,
+) -> Option<(PuppetPinId, PuppetPinDragKind)> {
+    if !pointer_scr.x.is_finite() || !pointer_scr.y.is_finite() {
+        return None;
+    }
+    if let Some(sel_id) = selected
+        && let Some(p) = pins.iter().find(|p| p.id == sel_id)
+        && let Some(rad_pos) = p.radius_handle_scr
+        && pointer_scr.distance(rad_pos) <= ROT_HANDLE_HIT_PX
+    {
+        return Some((sel_id, PuppetPinDragKind::Radius));
+    }
+    let hit_tuples = pins_hit_tuples(pins);
+    hit_test_puppet_pins(pointer_scr, &hit_tuples, selected)
 }
 
 fn pins_hit_tuples(pins: &[PuppetPinScreen]) -> Vec<(PuppetPinId, Pos2, Option<Pos2>)> {
@@ -281,6 +318,38 @@ pub(crate) fn compute_puppet_pin_drag(snap: &mut PuppetPinDrag, cur_doc: [f64; 2
         return false;
     }
     match snap.kind {
+        PuppetPinDragKind::Move if snap.rest_pose => {
+            let raw_dx = cur_local.x - snap.start_pointer_local[0];
+            let raw_dy = cur_local.y - snap.start_pointer_local[1];
+            let (dx, dy) = if mods.shift {
+                if raw_dx.abs() >= raw_dy.abs() { (raw_dx, 0.0) } else { (0.0, raw_dy) }
+            } else {
+                (raw_dx, raw_dy)
+            };
+            let nx = (f64::from(snap.start_src[0]) + dx) as f32;
+            let ny = (f64::from(snap.start_src[1]) + dy) as f32;
+            if nx.is_finite() && ny.is_finite() {
+                snap.current_src = [
+                    nx.clamp(-MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
+                    ny.clamp(-MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX),
+                ];
+                if (snap.current_src[0] - snap.start_src[0]).abs() > 1e-4
+                    || (snap.current_src[1] - snap.start_src[1]).abs() > 1e-4
+                {
+                    snap.moved = true;
+                }
+            }
+        }
+        PuppetPinDragKind::Radius => {
+            let r = (cur_local.x - f64::from(snap.start_src[0])).hypot(cur_local.y - f64::from(snap.start_src[1])) as f32;
+            if r.is_finite() {
+                let next_r = if r < 4.0 { 0.0 } else { r.clamp(0.0, MAX_PUPPET_INFLUENCE_RADIUS_PX) };
+                if (next_r - snap.start_radius).abs() > 1e-3 {
+                    snap.current_radius = next_r;
+                    snap.moved = true;
+                }
+            }
+        }
         PuppetPinDragKind::Move => {
             let raw_dx = cur_local.x - snap.start_pointer_local[0];
             let raw_dy = cur_local.y - snap.start_pointer_local[1];
@@ -351,9 +420,38 @@ pub(crate) fn compute_puppet_pin_drag(snap: &mut PuppetPinDrag, cur_doc: [f64; 2
 }
 
 fn preview_from_drag(snap: &PuppetPinDrag, dragging: bool) -> PuppetLivePreview {
+    if snap.rest_pose && snap.kind == PuppetPinDragKind::Move {
+        let mut next = snap.base_puppet.clone();
+        if let Some(pin) = next.pin_mut(snap.pin_id) {
+            pin.src = snap.current_src;
+        }
+        next.sanitize();
+        return PuppetLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: snap.layer_id,
+            frame: snap.frame,
+            puppet: next,
+            dragging,
+        };
+    }
+    if snap.kind == PuppetPinDragKind::Radius {
+        let mut next = snap.base_puppet.clone();
+        if let Some(pin) = next.pin_mut(snap.pin_id) {
+            pin.influence_radius = snap.current_radius;
+        }
+        next.sanitize();
+        return PuppetLivePreview {
+            doc_id: snap.doc_id,
+            layer_id: snap.layer_id,
+            frame: snap.frame,
+            puppet: next,
+            dragging,
+        };
+    }
     let (dx, dy, rot) = match snap.kind {
         PuppetPinDragKind::Move => (Some(snap.current_dx), Some(snap.current_dy), None),
         PuppetPinDragKind::Rotate => (None, None, Some(snap.current_rotate)),
+        PuppetPinDragKind::Radius => (None, None, None),
     };
     preview_puppet_with_pin_keys(
         snap.doc_id,
@@ -373,6 +471,28 @@ pub(crate) fn commit_puppet_pin_drag(app: &mut PhotocraftApp, snap: PuppetPinDra
         app.ui.timeline.puppet_live_preview = snap.pre_drag_preview;
         return;
     }
+    if snap.rest_pose && snap.kind == PuppetPinDragKind::Move {
+        app.ui.timeline.puppet_live_preview = None;
+        if let Err(err) = app.run(
+            "animation.puppet.setPinProps",
+            json!({ "layer": snap.layer_id, "pinId": snap.pin_id.0, "src": [snap.current_src[0], snap.current_src[1]] }),
+        ) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+        return;
+    }
+    if snap.kind == PuppetPinDragKind::Radius {
+        app.ui.timeline.puppet_live_preview = None;
+        if let Err(err) = app.run(
+            "animation.puppet.setPinProps",
+            json!({ "layer": snap.layer_id, "pinId": snap.pin_id.0, "influenceRadius": snap.current_radius }),
+        ) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+        return;
+    }
     let frame_u32 = snap.frame as u32;
     let committed_has_key = app
         .session
@@ -383,6 +503,7 @@ pub(crate) fn commit_puppet_pin_drag(app: &mut PhotocraftApp, snap: PuppetPinDra
         .is_some_and(|pin| match snap.kind {
             PuppetPinDragKind::Move => pin.dx.key_at(frame_u32).is_some() || pin.dy.key_at(frame_u32).is_some(),
             PuppetPinDragKind::Rotate => pin.rotate.key_at(frame_u32).is_some(),
+            PuppetPinDragKind::Radius => false,
         });
 
     if app.ui.timeline.layer_motion_ui.auto_key || committed_has_key {
@@ -401,6 +522,7 @@ pub(crate) fn commit_puppet_pin_drag(app: &mut PhotocraftApp, snap: PuppetPinDra
                 "pinId": snap.pin_id.0,
                 "rotate": snap.current_rotate,
             }),
+            PuppetPinDragKind::Radius => return,
         };
         if let Err(err) = app.run("animation.puppet.setKey", payload) {
             app.ui.status = err;
@@ -428,6 +550,13 @@ fn update_active_pin_drag(
         .is_some_and(|d| d.doc_id != doc_id || d.layer_id != layer_id.0 || d.frame != frame);
     if stale {
         app.ui.timeline.puppet_pin_drag = None;
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if let Some(snap) = app.ui.timeline.puppet_pin_drag.take() {
+            app.ui.timeline.puppet_live_preview = snap.pre_drag_preview;
+            ctx.request_repaint();
+        }
         return;
     }
     if response.drag_stopped() || !ctx.input(|i| i.pointer.primary_down()) {
@@ -458,7 +587,7 @@ struct PinDragStartCtx<'a> {
     target: (u64, LayerId, usize),
     world_inv: Affine,
     puppet: &'a LayerPuppet,
-    pins_hit: &'a [(PuppetPinId, Pos2, Option<Pos2>)],
+    pins_scr: &'a [PuppetPinScreen],
 }
 
 fn pin_drag_start_offsets(puppet: &LayerPuppet, pin: &PuppetPinTrack, frame: usize) -> (f32, f32, [f64; 2]) {
@@ -501,7 +630,7 @@ fn try_start_pin_drag(app: &mut PhotocraftApp, start: &PinDragStartCtx<'_>) {
         return;
     }
     let selected = app.ui.timeline.layer_motion_ui.selected_puppet_pin.map(PuppetPinId);
-    let Some((pin_id, kind)) = hit_test_puppet_pins(start_scr, start.pins_hit, selected) else {
+    let Some((pin_id, kind)) = hit_test_puppet_screen(start_scr, start.pins_scr, selected) else {
         return;
     };
     let Some(pin) = start.puppet.pin(pin_id) else {
@@ -512,6 +641,7 @@ fn try_start_pin_drag(app: &mut PhotocraftApp, start: &PinDragStartCtx<'_>) {
     if !start_local.x.is_finite() || !start_local.y.is_finite() {
         return;
     }
+    let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
     let f = frame as f64;
     let (start_dx, start_dy, dst) = pin_drag_start_offsets(start.puppet, pin, frame);
     let start_rotate = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
@@ -523,6 +653,11 @@ fn try_start_pin_drag(app: &mut PhotocraftApp, start: &PinDragStartCtx<'_>) {
         frame,
         pin_id,
         kind,
+        rest_pose,
+        start_src: pin.src,
+        current_src: pin.src,
+        start_radius: pin.influence_radius,
+        current_radius: pin.influence_radius,
         start_dx,
         start_dy,
         start_rotate,
@@ -672,9 +807,10 @@ pub(crate) fn handle_puppet_canvas_input(
     };
     let eff_puppet = effective_layer_puppet(app, &doc_arc, layer, frame);
     let selected = app.ui.timeline.layer_motion_ui.selected_puppet_pin.map(PuppetPinId);
+    let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
     let pins_scr = eff_puppet
         .as_ref()
-        .map(|p| collect_pins_screen(p, layer.anim_puppet.as_deref(), &world, xf, frame, selected))
+        .map(|p| collect_pins_screen(p, layer.anim_puppet.as_deref(), &world, xf, frame, selected, rest_pose))
         .unwrap_or_default();
     let pins_hit = pins_hit_tuples(&pins_scr);
 
@@ -691,7 +827,7 @@ pub(crate) fn handle_puppet_canvas_input(
                 target,
                 world_inv,
                 puppet,
-                pins_hit: &pins_hit,
+                pins_scr: &pins_scr,
             },
         );
         return true;
@@ -783,6 +919,14 @@ fn paint_puppet_pins_visuals(painter: &egui::Painter, pins: &[PuppetPinScreen], 
         if let Some(rad_scr) = pin.influence_radius_scr {
             paint_dashed_circle(painter, pin.dst_scr, rad_scr, Stroke::new(1.0, t.accent.gamma_multiply(0.55)));
         }
+        if let Some(rh) = pin.radius_handle_scr {
+            let r_scr = pin.influence_radius_scr.unwrap_or(20.0);
+            if pin.influence_radius_scr.is_none() {
+                paint_dashed_circle(painter, pin.dst_scr, r_scr, Stroke::new(0.8, t.text_dim.gamma_multiply(0.45)));
+            }
+            painter.circle_filled(rh, 4.2, t.accent_soft);
+            painter.circle_stroke(rh, 4.2, Stroke::new(1.3, t.accent));
+        }
         if pin.src_scr.distance(pin.dst_scr) > 2.0 {
             paint_dashed_line(painter, pin.src_scr, pin.dst_scr, Stroke::new(1.0, t.text_dim));
             painter.circle_stroke(pin.src_scr, 3.0, Stroke::new(1.0, t.text_dim));
@@ -806,7 +950,7 @@ fn paint_puppet_pins_visuals(painter: &egui::Painter, pins: &[PuppetPinScreen], 
         let fill_col = if is_sel { t.accent_soft } else { t.card };
         painter.circle_filled(pin.dst_scr, 5.5, fill_col);
         painter.circle_stroke(pin.dst_scr, if is_sel { 7.0 } else { 5.5 }, Stroke::new(1.6, ring_col));
-        if pin.stiff {
+        if pin.stiffness > 0.01 {
             let sr = Rect::from_center_size(pin.dst_scr, vec2(4.5, 4.5));
             painter.rect_stroke(sr, CornerRadius::ZERO, Stroke::new(1.2, t.text), egui::StrokeKind::Inside);
         }
@@ -872,10 +1016,22 @@ fn render_pin_rig_context_items(
         out.commands.push(("animation.puppet.setPinProps", Value::Object(body)));
         clicked = true;
     }
+    let elbow_ik_tip = rig
+        .pins
+        .iter()
+        .find(|t| t.ik_enabled && rig.ik_chain(t.id).is_some_and(|(_, m, _)| m == pin.id));
     if pin.ik_enabled && ui.button(tl!("Flip Bend")).clicked() {
         out.commands.push((
             "animation.puppet.setPinProps",
             json!({ "layer": layer_id.0, "pinId": pin.id.0, "ikFlipBend": !pin.ik_flip_bend }),
+        ));
+        clicked = true;
+    } else if let Some(tip) = elbow_ik_tip
+        && ui.button(tl!("Flip Bend")).clicked()
+    {
+        out.commands.push((
+            "animation.puppet.setPinProps",
+            json!({ "layer": layer_id.0, "pinId": tip.id.0, "ikFlipBend": !tip.ik_flip_bend }),
         ));
         clicked = true;
     }
@@ -904,11 +1060,12 @@ fn render_pin_rig_context_items(
             clicked = true;
         }
     }
-    let stiff_lbl = if pin.stiff { tl!("Unfreeze / Soften Pin") } else { tl!("Stiff / Freeze Pin") };
+    let is_stiff = pin.stiffness > 0.01;
+    let stiff_lbl = if is_stiff { tl!("Unfreeze / Soften Pin") } else { tl!("Stiff / Freeze Pin") };
     if ui.button(stiff_lbl).clicked() {
         out.commands.push((
             "animation.puppet.setPinProps",
-            json!({ "layer": layer_id.0, "pinId": pin.id.0, "stiff": !pin.stiff }),
+            json!({ "layer": layer_id.0, "pinId": pin.id.0, "stiffness": if is_stiff { 0.0 } else { 1.0 } }),
         ));
         clicked = true;
     }
@@ -953,7 +1110,7 @@ fn render_pin_context_menu_items(
         payload.insert("pinId".to_owned(), json!(pin.id.0));
         payload.insert("dx".to_owned(), json!(dx));
         payload.insert("dy".to_owned(), json!(dy));
-        if pin.fixed_rotate {
+        if pin.fixed_rotate || pin.keep_world_angle {
             payload.insert("rotate".to_owned(), json!(rot));
         }
         out.commands.push(("animation.puppet.setKey", Value::Object(payload)));
@@ -1128,7 +1285,7 @@ fn commit_unkeyed_puppet_preview_key_now(app: &mut PhotocraftApp, doc_id: u64, l
         obj.insert("pinId".to_owned(), json!(pin.id.0));
         obj.insert("dx".to_owned(), json!(dx));
         obj.insert("dy".to_owned(), json!(dy));
-        if pin.fixed_rotate {
+        if pin.fixed_rotate || pin.keep_world_angle {
             let rot = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
             obj.insert("rotate".to_owned(), json!(rot));
         }
@@ -1148,7 +1305,9 @@ fn commit_unkeyed_puppet_preview_key_now(app: &mut PhotocraftApp, doc_id: u64, l
             let cdx = cp.dx.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
             let cdy = cp.dy.eval_at_f64(f, 0.0, -MAX_PUPPET_COORD_PX, MAX_PUPPET_COORD_PX);
             let crot = cp.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
-            (pdx - cdx).abs() > 1e-4 || (pdy - cdy).abs() > 1e-4 || (pin.fixed_rotate && (prot - crot).abs() > 1e-4)
+            (pdx - cdx).abs() > 1e-4
+                || (pdy - cdy).abs() > 1e-4
+                || ((pin.fixed_rotate || pin.keep_world_angle) && (prot - crot).abs() > 1e-4)
         })
         .map(build_entry)
         .collect();
@@ -1196,6 +1355,77 @@ fn apply_overlay_collect(app: &mut PhotocraftApp, doc_id: u64, layer_id: LayerId
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_ik_flip_pills(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    puppet: &LayerPuppet,
+    pins_scr: &[PuppetPinScreen],
+    selected: Option<PuppetPinId>,
+    hovered_pin: Option<PuppetPinId>,
+    layer_id: LayerId,
+    t: &Tokens,
+    out: &mut PuppetOverlayCollect,
+) -> Option<Rect> {
+    let mut union_rect: Option<Rect> = None;
+    for tip_pin in &puppet.pins {
+        if !tip_pin.ik_enabled {
+            continue;
+        }
+        let Some((root_id, mid_id, tip_id)) = puppet.ik_chain(tip_pin.id) else {
+            continue;
+        };
+        let active = selected == Some(tip_id)
+            || selected == Some(mid_id)
+            || hovered_pin == Some(tip_id)
+            || hovered_pin == Some(mid_id);
+        if !active {
+            continue;
+        }
+        let Some(mid_scr) = pins_scr.iter().find(|p| p.id == mid_id).map(|p| p.dst_scr) else {
+            continue;
+        };
+        let offset = match (
+            pins_scr.iter().find(|p| p.id == root_id).map(|p| p.dst_scr),
+            pins_scr.iter().find(|p| p.id == tip_id).map(|p| p.dst_scr),
+        ) {
+            (Some(r), Some(tp)) => {
+                let chord_mid = pos2((r.x + tp.x) * 0.5, (r.y + tp.y) * 0.5);
+                let away = mid_scr - chord_mid;
+                if away.length_sq() > 4.0 {
+                    away.normalized() * 24.0
+                } else {
+                    vec2(18.0, -18.0)
+                }
+            }
+            _ => vec2(18.0, -18.0),
+        };
+        let pill_rect = Rect::from_center_size(mid_scr + offset, vec2(44.0, 18.0));
+        let resp = ui.interact(pill_rect, ui.make_persistent_id(("puppet-ik-flip", layer_id.0, tip_id.0)), Sense::click());
+        let bg = if resp.hovered() { t.warning } else { t.card };
+        let fg = if resp.hovered() { t.primary_text } else { t.warning };
+        painter.rect_filled(pill_rect, CornerRadius::from(4.0), bg);
+        painter.rect_stroke(pill_rect, CornerRadius::from(4.0), Stroke::new(1.2, t.warning), egui::StrokeKind::Inside);
+        let icon_rect = Rect::from_min_size(pos2(pill_rect.left() + 4.0, pill_rect.top() + 3.0), vec2(12.0, 12.0));
+        crate::icons::paint(ui, icon_rect, "arrow-left-right", 10.5, fg);
+        painter.text(
+            pos2(icon_rect.right() + 2.0, pill_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            tl!("Flip"),
+            egui::FontId::monospace(9.0),
+            fg,
+        );
+        if resp.on_hover_text(tl!("Flip 2-Bone IK elbow bend direction")).clicked() {
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer_id.0, "pinId": tip_id.0, "ikFlipBend": !tip_pin.ik_flip_bend }),
+            ));
+        }
+        union_rect = Some(union_rect.map_or(pill_rect, |u| u.union(pill_rect)));
+    }
+    union_rect
+}
+
 /// Paints Puppet Warp pins, rotation ring, right-click context menu, top-center `PUPPET WARP`
 /// banner, and Auto-Key OFF dirty strip on the primary canvas.
 pub(crate) fn paint_puppet_overlay(
@@ -1218,19 +1448,27 @@ pub(crate) fn paint_puppet_overlay(
         return;
     };
 
+    let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
     let eff_puppet = effective_layer_puppet(app, doc, layer, frame);
     let selected = app.ui.timeline.layer_motion_ui.selected_puppet_pin.map(PuppetPinId);
     let mut pins_hit = Vec::new();
+    let mut collect = PuppetOverlayCollect::default();
+    let mut flip_pill_union: Option<Rect> = None;
     if !app.ui.timeline.playing
         && let Some(puppet) = eff_puppet.as_ref()
     {
         let world = effective_layer_world_affine(app, doc, layer_id, frame);
-        let pins_scr = collect_pins_screen(puppet, layer.anim_puppet.as_deref(), &world, xf, frame, selected);
+        let pins_scr = collect_pins_screen(puppet, layer.anim_puppet.as_deref(), &world, xf, frame, selected, rest_pose);
         paint_puppet_pins_visuals(painter, &pins_scr, selected, t);
         pins_hit = pins_hit_tuples(&pins_scr);
+        if !rest_pose && app.ui.timeline.puppet_pin_drag.is_none() {
+            let hover_pin = ui
+                .input(|i| i.pointer.hover_pos())
+                .and_then(|hp| hit_test_puppet_pins(hp, &pins_hit, selected).map(|(id, _)| id));
+            flip_pill_union = paint_ik_flip_pills(ui, painter, puppet, &pins_scr, selected, hover_pin, layer_id, t, &mut collect);
+        }
     }
 
-    let mut collect = PuppetOverlayCollect::default();
     handle_pin_context_menu(
         app,
         ui,
@@ -1246,7 +1484,13 @@ pub(crate) fn paint_puppet_overlay(
     );
 
     let pin_count = eff_puppet.as_ref().map_or(0, |p| p.pins.len());
-    let mode_tag = if app.ui.timeline.layer_motion_ui.auto_key { "AUTO-KEY" } else { "PREVIEW" };
+    let mode_tag = if rest_pose {
+        "REST POSE"
+    } else if app.ui.timeline.layer_motion_ui.auto_key {
+        "AUTO-KEY"
+    } else {
+        "PREVIEW"
+    };
     let layer_name = sanitize_ascii_truncated(&layer.name, 20);
     let label = format!("PUPPET WARP: {layer_name} ({mode_tag}) [{pin_count} pins]");
     let label_g = painter.layout_no_wrap(label, crate::theme::semibold(10.5), t.accent_text);
@@ -1284,6 +1528,10 @@ pub(crate) fn paint_puppet_overlay(
     } else {
         bar_rect
     };
+    let banner_union = match flip_pill_union {
+        Some(fr) => banner_union.union(fr),
+        None => banner_union,
+    };
     app.ui.timeline.puppet_banner_rect = Some(banner_union);
 
     apply_overlay_collect(app, doc_id, layer_id, frame, collect);
@@ -1309,12 +1557,13 @@ pub(crate) fn puppet_owns_cursor(
     let Some(puppet) = effective_layer_puppet(app, doc, layer, frame) else {
         return Some(CursorIcon::Crosshair);
     };
+    let rest_pose = app.ui.timeline.layer_motion_ui.rest_pose;
     let world = effective_layer_world_affine(app, doc, layer_id, frame);
     let selected = app.ui.timeline.layer_motion_ui.selected_puppet_pin.map(PuppetPinId);
-    let pins_scr = collect_pins_screen(&puppet, layer.anim_puppet.as_deref(), &world, xf, frame, selected);
-    let pins_hit = pins_hit_tuples(&pins_scr);
-    match hit_test_puppet_pins(hover, &pins_hit, selected) {
+    let pins_scr = collect_pins_screen(&puppet, layer.anim_puppet.as_deref(), &world, xf, frame, selected, rest_pose);
+    match hit_test_puppet_screen(hover, &pins_scr, selected) {
         Some((_, PuppetPinDragKind::Move)) if mods.alt => Some(CursorIcon::NotAllowed),
+        Some((_, PuppetPinDragKind::Radius)) => Some(CursorIcon::ResizeHorizontal),
         Some(_) => Some(CursorIcon::Grab),
         None => Some(CursorIcon::Crosshair),
     }
@@ -1346,6 +1595,11 @@ mod tests {
             frame: 0,
             pin_id,
             kind,
+            rest_pose: false,
+            start_src: src,
+            current_src: src,
+            start_radius: 0.0,
+            current_radius: 0.0,
             start_dx,
             start_dy,
             start_rotate,

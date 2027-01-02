@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use photocraft_doc::{
-    Cel, CelId, CelKind, Document, FrameOverride, LayerId, PixelFormat, ResolvedVideoFrame, Surface, VideoData, VideoLoop, VideoLoopAfterEnd, VideoLoopMode,
+    Cel, CelId, CelKind, Document, FrameOverride, Layer, LayerId, LayerMotion, LayerPuppet, PixelFormat, ResolvedVideoFrame, Surface, VideoData, VideoLoop,
+    VideoLoopAfterEnd, VideoLoopMode,
 };
 use serde_json::{Value, json};
 
@@ -52,6 +53,22 @@ fn has_any_video(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
+/// True when `layer` carries any keyframed Layer Motion (transform/FX/adjustment) or Puppet keys.
+pub(crate) fn layer_has_keyframes(layer: &Layer) -> bool {
+    layer.anim_motion.as_deref().is_some_and(LayerMotion::has_any_keys)
+        || layer.anim_puppet.as_deref().is_some_and(LayerPuppet::has_any_keys)
+}
+
+pub(crate) fn has_video_or_keyed(s: &Session) -> std::result::Result<(), String> {
+    match s.active() {
+        Some(st) => match st.active_layer.and_then(|id| st.doc.layer(id)) {
+            Some(l) if l.video.is_some() || layer_has_keyframes(l) => Ok(()),
+            _ => Err("select an animation or keyframed layer".into()),
+        },
+        None => Err("no document".into()),
+    }
+}
+
 pub(crate) fn has_video_or_video_group(s: &Session) -> std::result::Result<(), String> {
     let Some(st) = s.active() else {
         return Err("no document".into());
@@ -62,13 +79,172 @@ pub(crate) fn has_video_or_video_group(s: &Session) -> std::result::Result<(), S
     let Some(l) = st.doc.layer(id) else {
         return Err("select an animation layer or folder".into());
     };
-    if l.video.is_some() {
+    if l.video.is_some() || layer_has_keyframes(l) {
         return Ok(());
     }
     if l.is_group() && !group_unlocked_video_layers(&st.doc, id).is_empty() {
         return Ok(());
     }
     Err("select an animation layer or folder with animation layers".into())
+}
+
+pub(crate) fn unlocked_keyed_non_video_layers(doc: &Document, exclude: &[LayerId]) -> Vec<LayerId> {
+    let mut out = Vec::new();
+    for (_, _, layer) in doc.walk() {
+        if layer.video.is_none() && layer_has_keyframes(layer) && !exclude.contains(&layer.id) {
+            let locks = doc.effective_locks(layer.id);
+            if !locks.all && !locks.position {
+                out.push(layer.id);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn ripple_insert_layer_keys(layer: &mut Layer, at: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let at_u32 = u32::try_from(at).unwrap_or(u32::MAX);
+    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+    if let Some(m) = layer.anim_motion.as_deref_mut() {
+        m.ripple_insert(at_u32, count_u32);
+    }
+    if let Some(p) = layer.anim_puppet.as_deref_mut() {
+        p.ripple_insert(at_u32, count_u32);
+    }
+}
+
+pub(crate) fn ripple_delete_layer_keys(layer: &mut Layer, from: usize, to: usize) {
+    if to < from {
+        return;
+    }
+    let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+    let to_u32 = u32::try_from(to).unwrap_or(u32::MAX);
+    if let Some(m) = layer.anim_motion.as_deref_mut() {
+        m.ripple_delete(from_u32, to_u32);
+    }
+    if let Some(p) = layer.anim_puppet.as_deref_mut() {
+        p.ripple_delete(from_u32, to_u32);
+    }
+}
+
+pub(crate) fn ripple_delete_indices_layer_keys(layer: &mut Layer, indices_asc: &[usize]) {
+    for &f in indices_asc.iter().rev() {
+        ripple_delete_layer_keys(layer, f, f);
+    }
+}
+
+pub(crate) fn clear_frames_layer_keys(layer: &mut Layer, frames: &[usize]) {
+    for &f in frames {
+        let f_u32 = u32::try_from(f).unwrap_or(u32::MAX);
+        if let Some(m) = layer.anim_motion.as_deref_mut() {
+            m.clear_range(f_u32, f_u32);
+        }
+        if let Some(p) = layer.anim_puppet.as_deref_mut() {
+            p.clear_range(f_u32, f_u32);
+        }
+    }
+}
+
+pub(crate) fn duplicate_layer_keys(layer: &mut Layer, frames: &[usize], block_mode: bool, step_n: usize) {
+    let Some(&first) = frames.first() else { return };
+    let last = frames.last().copied().unwrap_or(first);
+    if block_mode {
+        let from_u32 = u32::try_from(first).unwrap_or(u32::MAX);
+        let to_u32 = u32::try_from(last).unwrap_or(u32::MAX);
+        if let Some(m) = layer.anim_motion.as_deref_mut() {
+            m.duplicate_range(from_u32, to_u32, true);
+        }
+        if let Some(p) = layer.anim_puppet.as_deref_mut() {
+            p.duplicate_range(from_u32, to_u32, true);
+        }
+    } else {
+        for &f in frames.iter().rev() {
+            let f_u32 = u32::try_from(f).unwrap_or(u32::MAX);
+            for _ in 0..step_n {
+                if let Some(m) = layer.anim_motion.as_deref_mut() {
+                    m.duplicate_range(f_u32, f_u32, true);
+                }
+                if let Some(p) = layer.anim_puppet.as_deref_mut() {
+                    p.duplicate_range(f_u32, f_u32, true);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn cycle_layer_keys(layer: &mut Layer, from: usize, to: usize, repeats: usize) {
+    if to < from || repeats == 0 {
+        return;
+    }
+    let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+    let to_u32 = u32::try_from(to).unwrap_or(u32::MAX);
+    if let Some(m) = layer.anim_motion.as_deref_mut() {
+        m.cycle_range(from_u32, to_u32, repeats, false);
+    }
+    if let Some(p) = layer.anim_puppet.as_deref_mut() {
+        p.cycle_range(from_u32, to_u32, repeats, false);
+    }
+}
+
+pub(crate) fn reverse_layer_keys(layer: &mut Layer, from: usize, to: usize) {
+    if to <= from {
+        return;
+    }
+    let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+    let to_u32 = u32::try_from(to).unwrap_or(u32::MAX);
+    if let Some(m) = layer.anim_motion.as_deref_mut() {
+        m.reverse_range(from_u32, to_u32);
+    }
+    if let Some(p) = layer.anim_puppet.as_deref_mut() {
+        p.reverse_range(from_u32, to_u32);
+    }
+}
+
+pub(crate) fn ripple_linked_keyed_layers_insert(doc: &mut Document, exclude: &[LayerId], at: usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let ids = unlocked_keyed_non_video_layers(doc, exclude);
+    let mut updated = 0usize;
+    for tid in ids {
+        if let Some(l) = doc.layer_mut(tid) {
+            ripple_insert_layer_keys(l, at, count);
+            updated += 1;
+        }
+    }
+    updated
+}
+
+pub(crate) fn ripple_linked_keyed_layers_delete(doc: &mut Document, exclude: &[LayerId], from: usize, to: usize) -> usize {
+    if to < from {
+        return 0;
+    }
+    let ids = unlocked_keyed_non_video_layers(doc, exclude);
+    let mut updated = 0usize;
+    for tid in ids {
+        if let Some(l) = doc.layer_mut(tid) {
+            ripple_delete_layer_keys(l, from, to);
+            updated += 1;
+        }
+    }
+    updated
+}
+
+pub(crate) fn ripple_linked_keyed_layers_delete_indices(doc: &mut Document, exclude: &[LayerId], indices_asc: &[usize]) -> usize {
+    if indices_asc.is_empty() {
+        return 0;
+    }
+    let ids = unlocked_keyed_non_video_layers(doc, exclude);
+    let mut updated = 0usize;
+    for tid in ids {
+        if let Some(l) = doc.layer_mut(tid) {
+            ripple_delete_indices_layer_keys(l, indices_asc);
+            updated += 1;
+        }
+    }
+    updated
 }
 
 /// The optional `frame` param: a whole frame number the timeline could hold. The layer's own range
@@ -389,8 +565,31 @@ fn duplicate_cel_multi(s: &mut Session, cmd: &str, p: &Value, targets: Vec<(Laye
         let mut layers_updated = 0usize;
         let mut duplicated = 0usize;
         let mut last_at = None;
+        let mut extra_duration = 0usize;
+        let timeline_len = doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
         for (lid, frames) in targets {
             ensure_layer_unlocked(doc, lid)?;
+            let is_video = doc.layer(lid).is_some_and(|l| l.video.is_some());
+            if !is_video {
+                let is_keyed = doc.layer(lid).is_some_and(layer_has_keyframes);
+                if !is_keyed {
+                    return Err(no_cels());
+                }
+                for &f in &frames {
+                    if f >= timeline_len {
+                        return Err(bad(cmd, format!("frame {f} is outside the timeline's {timeline_len} frames")));
+                    }
+                }
+                let added = if block_mode { frames.len() } else { frames.len().saturating_mul(step_n) };
+                if let Some(l) = doc.layer_mut(lid) {
+                    duplicate_layer_keys(l, &frames, block_mode, step_n);
+                }
+                duplicated += added;
+                extra_duration = extra_duration.max(added);
+                last_at = Some(frames.last().copied().unwrap_or(0) + 1);
+                layers_updated += 1;
+                continue;
+            }
             let v = doc.layer_mut(lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
             for &f in &frames {
                 in_range(cmd, v, f)?;
@@ -425,6 +624,9 @@ fn duplicate_cel_multi(s: &mut Session, cmd: &str, p: &Value, targets: Vec<(Laye
                     copy_original(v, src_f, insert_at + off, format);
                 }
                 v.touch();
+                if let Some(l) = doc.layer_mut(lid) {
+                    duplicate_layer_keys(l, &frames, true, step_n);
+                }
                 duplicated += added;
                 last_at = Some(insert_at);
             } else {
@@ -449,8 +651,18 @@ fn duplicate_cel_multi(s: &mut Session, cmd: &str, p: &Value, targets: Vec<(Laye
                     last_at = Some(at);
                 }
                 v.touch();
+                if let Some(l) = doc.layer_mut(lid) {
+                    duplicate_layer_keys(l, &frames, false, step_n);
+                }
             }
             layers_updated += 1;
+        }
+        if !doc.has_video_layers()
+            && extra_duration > 0
+            && let Some(t) = &mut doc.timeline
+        {
+            let target = t.duration.saturating_add(extra_duration).min(photocraft_doc::video::MAX_FRAMES);
+            crate::video_cmds::grow_duration(t, target);
         }
         finish_linked_timing(doc, false, last_at);
         Ok(json!({ "duplicated": duplicated, "layersUpdated": layers_updated, "mode": mode }))
@@ -471,17 +683,47 @@ fn duplicate_cel(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let after = bool_opt(cmd, p, "after", false)?;
     let use_step = bool_opt(cmd, p, "useStep", false)?;
-    edit_cels_playhead(s, cmd, "Duplicate Cel", p, move |v, frame, doc_step, format| {
-        in_range(cmd, v, frame)?;
+    let requested = frame_param(cmd, p)?;
+    let format = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
+    s.edit("Duplicate Cel", move |doc, active| {
+        crate::video_cmds::store(doc);
+        let frame = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+        let doc_step = doc.timeline.as_ref().map_or(1, |t| t.step as usize).clamp(1, photocraft_doc::video::MAX_STEP as usize);
         let count = if use_step { doc_step } else { 1 };
+        let id = active.ok_or(EngineError::NoDocument)?;
+        ensure_layer_unlocked(doc, id)?;
+        let is_video = doc.layer(id).is_some_and(|l| l.video.is_some());
+        if !is_video {
+            if !doc.layer(id).is_some_and(layer_has_keyframes) {
+                return Err(no_cels());
+            }
+            let tl_len = doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
+            if frame >= tl_len {
+                return Err(bad(cmd, format!("frame {frame} is outside the timeline's {tl_len} frames")));
+            }
+            if let Some(l) = doc.layer_mut(id) {
+                duplicate_layer_keys(l, &[frame], false, count);
+            }
+            if !doc.has_video_layers()
+                && let Some(t) = &mut doc.timeline
+            {
+                let target = t.duration.saturating_add(count).min(photocraft_doc::video::MAX_FRAMES);
+                crate::video_cmds::grow_duration(t, target);
+            }
+            finish_linked_timing(doc, false, after.then_some(frame + 1));
+            return Ok(json!({"frame": frame + 1, "duplicated": count, "layersUpdated": 1}));
+        }
+        let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let v = l.video.as_mut().ok_or_else(no_cels)?;
+        in_range(cmd, v, frame)?;
         if v.len().saturating_add(count) > photocraft_doc::video::MAX_FRAMES {
             return Err(too_many_frames(cmd));
         }
-        let cel = v.cel_at(frame).and_then(|id| v.cel(id)).cloned().ok_or_else(|| bad(cmd, format!("the drawing at frame {frame} is missing")))?;
+        let cel = v.cel_at(frame).and_then(|cid| v.cel(cid)).cloned().ok_or_else(|| bad(cmd, format!("the drawing at frame {frame} is missing")))?;
         let at = if after { after_slot(v, frame) } else { (frame + 1).min(v.len()) };
         copy_original(v, frame, at, format);
-        let id = v.push_cel(cel);
-        v.exposure.insert(at, id);
+        let nid = v.push_cel(cel);
+        v.exposure.insert(at, nid);
         if count > 1 {
             let extra = (count - 1).min(photocraft_doc::video::MAX_FRAMES.saturating_sub(v.len()));
             v.extend_hold_by(at, extra);
@@ -490,8 +732,12 @@ fn duplicate_cel(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         v.touch();
+        let frames_len = v.len();
+        let cels_len = v.cels.len();
+        duplicate_layer_keys(l, &[frame], false, count);
         let move_to = after.then_some(at);
-        Ok((json!({"frame": at, "cel": id.0, "frames": v.len(), "cels": v.cels.len()}), move_to))
+        finish_linked_timing(doc, false, move_to);
+        Ok(json!({"frame": at, "cel": nid.0, "frames": frames_len, "cels": cels_len}))
     })
 }
 
@@ -635,10 +881,15 @@ pub(crate) fn group_unlocked_video_layers(doc: &Document, group_id: LayerId) -> 
 }
 
 fn finish_linked_timing(doc: &mut Document, shrink_duration: bool, next_playhead: Option<usize>) {
-    let max_len = crate::video_cmds::max_video_len(doc).max(1);
+    let has_vid = doc.has_video_layers();
+    let max_len = if has_vid {
+        crate::video_cmds::max_video_len(doc).max(1)
+    } else {
+        doc.timeline.as_ref().map_or(1, |t| t.duration.max(1))
+    };
     if let Some(t) = &mut doc.timeline {
         let old = t.duration;
-        if shrink_duration {
+        if shrink_duration && has_vid {
             t.duration = max_len;
             if t.work_end >= old || t.work_end > t.duration {
                 t.work_end = t.duration;
@@ -651,7 +902,9 @@ fn finish_linked_timing(doc: &mut Document, shrink_duration: bool, next_playhead
         }
         t.clamp();
     }
-    crate::video_cmds::sync_other_video_lengths(doc, max_len);
+    if has_vid {
+        crate::video_cmds::sync_other_video_lengths(doc, max_len);
+    }
     crate::video_cmds::sync(doc);
 }
 
@@ -848,8 +1101,30 @@ fn hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usize>)>, b
         let active_id = active.ok_or(EngineError::NoDocument)?;
         let extra_layers: Vec<LayerId> = if linked { unlocked_video_layers(doc, active_id) } else { Vec::new() };
         let mut primary_heads: Vec<usize> = Vec::new();
+        let timeline_len = doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
         for (lid, frames) in &targets {
             ensure_layer_unlocked(doc, *lid)?;
+            let is_video = doc.layer(*lid).is_some_and(|l| l.video.is_some());
+            if !is_video {
+                if !doc.layer(*lid).is_some_and(layer_has_keyframes) {
+                    return Err(no_cels());
+                }
+                for &f in frames {
+                    if f >= timeline_len {
+                        return Err(bad(cmd, format!("frame {f} is outside the timeline's {timeline_len} frames")));
+                    }
+                }
+                if *lid == active_id || primary_heads.is_empty() {
+                    primary_heads = frames.clone();
+                }
+                if let Some(l) = doc.layer_mut(*lid) {
+                    for &f in frames.iter().rev() {
+                        ripple_insert_layer_keys(l, f.saturating_add(1), by);
+                    }
+                }
+                updated += 1;
+                continue;
+            }
             let v = doc.layer_mut(*lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
             for &f in frames {
                 in_range(cmd, v, f)?;
@@ -858,21 +1133,38 @@ fn hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usize>)>, b
             if *lid == active_id || primary_heads.is_empty() {
                 primary_heads = heads.clone();
             }
-            for head in heads.into_iter().rev() {
+            for &head in heads.iter().rev() {
                 extend_layer_hold(v, cmd, head, by, format)?;
+            }
+            if let Some(l) = doc.layer_mut(*lid) {
+                for &head in heads.iter().rev() {
+                    ripple_insert_layer_keys(l, head.saturating_add(1), by);
+                }
             }
             updated += 1;
         }
         if linked {
             let target_ids: BTreeSet<LayerId> = targets.iter().map(|(id, _)| *id).collect();
+            let mut touched: Vec<LayerId> = target_ids.iter().copied().collect();
             for tid in extra_layers.into_iter().filter(|id| !target_ids.contains(id)) {
                 let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else { continue };
+                let mut shifted_heads = Vec::new();
                 for &head in primary_heads.iter().rev() {
                     if head < v.len() {
                         extend_layer_hold(v, cmd, head, by, format)?;
+                        shifted_heads.push(head);
                     }
                 }
+                if let Some(l) = doc.layer_mut(tid) {
+                    for head in shifted_heads {
+                        ripple_insert_layer_keys(l, head.saturating_add(1), by);
+                    }
+                }
+                touched.push(tid);
                 updated += 1;
+            }
+            for &head in primary_heads.iter().rev() {
+                updated += ripple_linked_keyed_layers_insert(doc, &touched, head.saturating_add(1), by);
             }
         }
         finish_linked_timing(doc, false, None);
@@ -894,10 +1186,43 @@ fn hold(s: &mut Session, p: &Value) -> Result<Value> {
         if active_is_group {
             return hold_group(s, cmd, p, by);
         }
-        return edit_cels(s, cmd, "Hold Cel", p, move |v, frame, format| {
+        let requested = frame_param(cmd, p)?;
+        let format = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
+        return s.edit("Hold Cel", move |doc, active| {
+            crate::video_cmds::store(doc);
+            let frame = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+            let lid = active.ok_or(EngineError::NoDocument)?;
+            ensure_layer_unlocked(doc, lid)?;
+            let is_video = doc.layer(lid).is_some_and(|l| l.video.is_some());
+            if !is_video {
+                if !doc.layer(lid).is_some_and(layer_has_keyframes) {
+                    return Err(no_cels());
+                }
+                let tl_len = doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
+                if frame >= tl_len {
+                    return Err(bad(cmd, format!("frame {frame} is outside the timeline's {tl_len} frames")));
+                }
+                if let Some(l) = doc.layer_mut(lid) {
+                    ripple_insert_layer_keys(l, frame.saturating_add(1), by);
+                }
+                if !doc.has_video_layers()
+                    && let Some(t) = &mut doc.timeline
+                {
+                    let target = t.duration.saturating_add(by).min(photocraft_doc::video::MAX_FRAMES);
+                    crate::video_cmds::grow_duration(t, target);
+                }
+                finish_linked_timing(doc, false, None);
+                return Ok(json!({"frame": frame, "layersUpdated": 1}));
+            }
+            let l = doc.layer_mut(lid).ok_or(EngineError::NoLayer(lid))?;
+            let v = l.video.as_mut().ok_or_else(no_cels)?;
             in_range(cmd, v, frame)?;
-            let id = extend_layer_hold(v, cmd, frame, by, format)?;
-            Ok(json!({"frame": frame, "cel": id.0, "frames": v.len(), "cels": v.cels.len()}))
+            let cid = extend_layer_hold(v, cmd, frame, by, format)?;
+            let frames_len = v.len();
+            let cels_len = v.cels.len();
+            ripple_insert_layer_keys(l, frame.saturating_add(1), by);
+            finish_linked_timing(doc, false, None);
+            Ok(json!({"frame": frame, "cel": cid.0, "frames": frames_len, "cels": cels_len}))
         });
     }
 
@@ -916,7 +1241,8 @@ fn hold(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out_active = None;
         let mut updated = 0usize;
 
-        for tid in targets {
+        for tid in &targets {
+            let tid = *tid;
             let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else {
                 if tid == active_id {
                     return Err(no_cels());
@@ -929,11 +1255,16 @@ fn hold(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let id = extend_layer_hold(v, cmd, cur, by, format)?;
+            let active_stats = (tid == active_id).then(|| (id.0, v.len(), v.cels.len()));
+            if let Some(l) = doc.layer_mut(tid) {
+                ripple_insert_layer_keys(l, cur.saturating_add(1), by);
+            }
             updated += 1;
-            if tid == active_id {
-                out_active = Some((id.0, v.len(), v.cels.len()));
+            if let Some(stats) = active_stats {
+                out_active = Some(stats);
             }
         }
+        updated += ripple_linked_keyed_layers_insert(doc, &targets, cur.saturating_add(1), by);
         finish_linked_timing(doc, false, None);
         if let Some((cel, frames, cels)) = out_active {
             Ok(json!({"frame": cur, "cel": cel, "frames": frames, "cels": cels, "linked": true, "layersUpdated": updated}))
@@ -951,8 +1282,31 @@ fn reduce_hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usiz
         let active_id = active.ok_or(EngineError::NoDocument)?;
         let extra_layers: Vec<LayerId> = if linked { unlocked_video_layers(doc, active_id) } else { Vec::new() };
         let mut primary_heads: Vec<usize> = Vec::new();
+        let timeline_len = doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
         for (lid, frames) in &targets {
             ensure_layer_unlocked(doc, *lid)?;
+            let is_video = doc.layer(*lid).is_some_and(|l| l.video.is_some());
+            if !is_video {
+                if !doc.layer(*lid).is_some_and(layer_has_keyframes) {
+                    return Err(no_cels());
+                }
+                for &f in frames {
+                    if f >= timeline_len {
+                        return Err(bad(cmd, format!("frame {f} is outside the timeline's {timeline_len} frames")));
+                    }
+                }
+                if *lid == active_id || primary_heads.is_empty() {
+                    primary_heads = frames.clone();
+                }
+                if let Some(l) = doc.layer_mut(*lid) {
+                    for &f in frames.iter().rev() {
+                        ripple_delete_layer_keys(l, f.saturating_add(1), f.saturating_add(by));
+                    }
+                }
+                any_removed = true;
+                updated += 1;
+                continue;
+            }
             let v = doc.layer_mut(*lid).and_then(|l| l.video.as_mut()).ok_or_else(no_cels)?;
             for &f in frames {
                 in_range(cmd, v, f)?;
@@ -962,10 +1316,19 @@ fn reduce_hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usiz
                 primary_heads = heads.clone();
             }
             let mut layer_changed = false;
-            for head in heads.into_iter().rev() {
+            let mut removed_runs = Vec::new();
+            for &head in heads.iter().rev() {
                 let (changed, removed) = reduce_layer_hold(v, head, by);
                 layer_changed |= changed;
                 any_removed |= removed > 0;
+                if removed > 0 {
+                    removed_runs.push((head, removed));
+                }
+            }
+            if let Some(l) = doc.layer_mut(*lid) {
+                for (head, removed) in removed_runs {
+                    ripple_delete_layer_keys(l, head.saturating_add(1), head.saturating_add(removed));
+                }
             }
             if layer_changed {
                 updated += 1;
@@ -973,18 +1336,32 @@ fn reduce_hold_multi(s: &mut Session, cmd: &str, targets: Vec<(LayerId, Vec<usiz
         }
         if linked && any_removed {
             let target_ids: BTreeSet<LayerId> = targets.iter().map(|(id, _)| *id).collect();
+            let mut touched: Vec<LayerId> = target_ids.iter().copied().collect();
             for tid in extra_layers.into_iter().filter(|id| !target_ids.contains(id)) {
                 let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else { continue };
                 let mut layer_changed = false;
+                let mut removed_runs = Vec::new();
                 for &head in primary_heads.iter().rev() {
                     if head < v.len() {
-                        let (changed, _) = reduce_layer_hold(v, head, by);
+                        let (changed, removed) = reduce_layer_hold(v, head, by);
                         layer_changed |= changed;
+                        if removed > 0 {
+                            removed_runs.push((head, removed));
+                        }
                     }
                 }
+                if let Some(l) = doc.layer_mut(tid) {
+                    for (head, removed) in removed_runs {
+                        ripple_delete_layer_keys(l, head.saturating_add(1), head.saturating_add(removed));
+                    }
+                }
+                touched.push(tid);
                 if layer_changed {
                     updated += 1;
                 }
+            }
+            for &head in primary_heads.iter().rev() {
+                updated += ripple_linked_keyed_layers_delete(doc, &touched, head.saturating_add(1), head.saturating_add(by));
             }
         }
         if any_removed {
@@ -1013,6 +1390,22 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
             crate::video_cmds::store(doc);
             let cur = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
             let id = active.ok_or(EngineError::NoDocument)?;
+            ensure_layer_unlocked(doc, id)?;
+            let is_video = doc.layer(id).is_some_and(|l| l.video.is_some());
+            if !is_video {
+                if !doc.layer(id).is_some_and(layer_has_keyframes) {
+                    return Err(no_cels());
+                }
+                let tl_len = doc.timeline.as_ref().map_or(1, |t| t.duration.max(1));
+                if cur >= tl_len {
+                    return Err(bad(cmd, format!("frame {cur} is outside the timeline's {tl_len} frames")));
+                }
+                if let Some(l) = doc.layer_mut(id) {
+                    ripple_delete_layer_keys(l, cur.saturating_add(1), cur.saturating_add(by));
+                }
+                finish_linked_timing(doc, false, None);
+                return Ok(json!({"frame": cur, "reduced": true, "layersUpdated": 1}));
+            }
             let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
             let v = layer.video.as_mut().ok_or_else(no_cels)?;
             in_range(cmd, v, cur)?;
@@ -1020,6 +1413,7 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
             let frames = v.len();
             let cels = v.cels.len();
             if removed > 0 {
+                ripple_delete_layer_keys(layer, cur.saturating_add(1), cur.saturating_add(removed));
                 let max_len = crate::video_cmds::max_video_len(doc).max(1);
                 if let Some(t) = &mut doc.timeline {
                     let old = t.duration;
@@ -1051,7 +1445,8 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
         let mut updated = 0usize;
         let mut out_active = None;
 
-        for tid in targets {
+        for tid in &targets {
+            let tid = *tid;
             let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else {
                 if tid == active_id {
                     return Err(no_cels());
@@ -1063,6 +1458,11 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
                 let (changed, removed) = reduce_layer_hold(v, cur, by);
+                if removed > 0
+                    && let Some(l) = doc.layer_mut(tid)
+                {
+                    ripple_delete_layer_keys(l, cur.saturating_add(1), cur.saturating_add(removed));
+                }
                 if changed {
                     updated += 1;
                 }
@@ -1070,18 +1470,33 @@ fn reduce_hold(s: &mut Session, p: &Value) -> Result<Value> {
             } else if tid == active_id {
                 in_range(cmd, v, cur)?;
                 let (changed, removed) = reduce_layer_hold(v, cur, by);
+                let (v_len, cels_len) = (v.len(), v.cels.len());
                 active_removed = removed;
                 any_removed = removed > 0;
+                if removed > 0
+                    && let Some(l) = doc.layer_mut(tid)
+                {
+                    ripple_delete_layer_keys(l, cur.saturating_add(1), cur.saturating_add(removed));
+                }
                 if changed {
                     updated += 1;
                 }
-                out_active = Some((changed, v.len(), v.cels.len()));
+                out_active = Some((changed, v_len, cels_len));
             } else if cur < v.len() && active_removed > 0 {
-                let (changed, _) = reduce_layer_hold(v, cur, active_removed);
+                let (changed, removed) = reduce_layer_hold(v, cur, active_removed);
+                if removed > 0
+                    && let Some(l) = doc.layer_mut(tid)
+                {
+                    ripple_delete_layer_keys(l, cur.saturating_add(1), cur.saturating_add(removed));
+                }
                 if changed {
                     updated += 1;
                 }
             }
+        }
+        let linked_del = if active_is_group { by } else { active_removed };
+        if any_removed && linked_del > 0 {
+            updated += ripple_linked_keyed_layers_delete(doc, &targets, cur.saturating_add(1), cur.saturating_add(linked_del));
         }
         if any_removed {
             finish_linked_timing(doc, true, None);
@@ -1313,14 +1728,29 @@ fn stretch_cel(s: &mut Session, p: &Value) -> Result<Value> {
     let clear_only = bool_opt(cmd, p, "clearOnly", false)?;
     let linked = bool_opt(cmd, p, "linked", false)?;
     if !linked {
-        return edit_cels_playhead(s, cmd, "Stretch Cel Hold", p, move |v, frame, _step, format| {
+        let requested = frame_param(cmd, p)?;
+        let format = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
+        return s.edit("Stretch Cel Hold", move |doc, active| {
+            crate::video_cmds::store(doc);
+            let frame = requested.unwrap_or_else(|| doc.timeline.as_ref().map_or(0, |t| t.current));
+            let lid = active.ok_or(EngineError::NoDocument)?;
+            let l = doc.layer_mut(lid).ok_or(EngineError::NoLayer(lid))?;
+            let v = l.video.as_mut().ok_or_else(no_cels)?;
             in_range(cmd, v, frame)?;
             let id = v.cel_at(frame).ok_or_else(|| bad(cmd, format!("frame {frame} is outside the layer's {} frames", v.len())))?;
             if id.is_empty() {
                 return Err(bad(cmd, format!("frame {frame} is empty; draw or duplicate a cel before stretching")));
             }
-            let (head, span, new_playhead, _pushed, _removed) = apply_stretch_drawn(cmd, v, frame, id, delta, clear_only, format)?;
-            Ok((json!({"frame": head, "frames": v.len(), "cels": v.cels.len(), "span": span}), new_playhead))
+            let (head, span, new_playhead, pushed, removed) = apply_stretch_drawn(cmd, v, frame, id, delta, clear_only, format)?;
+            let frames_len = v.len();
+            let cels_len = v.cels.len();
+            if pushed > 0 {
+                ripple_insert_layer_keys(l, head.saturating_add(1), pushed);
+            } else if !clear_only && removed > 0 {
+                ripple_delete_layer_keys(l, head.saturating_add(1), head.saturating_add(removed));
+            }
+            finish_linked_timing(doc, delta < 0 && !clear_only && removed > 0, new_playhead);
+            Ok(json!({"frame": head, "frames": frames_len, "cels": cels_len, "span": span}))
         });
     }
 
@@ -1336,7 +1766,8 @@ fn stretch_cel(s: &mut Session, p: &Value) -> Result<Value> {
         let mut active_removed = 0usize;
         let mut updated = 0usize;
 
-        for tid in targets {
+        for tid in &targets {
+            let tid = *tid;
             let Some(v) = doc.layer_mut(tid).and_then(|l| l.video.as_mut()) else {
                 if tid == active_id {
                     return Err(no_cels());
@@ -1350,14 +1781,35 @@ fn stretch_cel(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(bad(cmd, format!("frame {frame} is empty; draw or duplicate a cel before stretching")));
                 }
                 let (head, span, new_playhead, pushed, removed) = apply_stretch_drawn(cmd, v, frame, id, delta, clear_only, format)?;
+                let (v_len, cels_len) = (v.len(), v.cels.len());
+                if pushed > 0
+                    && let Some(l) = doc.layer_mut(tid)
+                {
+                    ripple_insert_layer_keys(l, head.saturating_add(1), pushed);
+                } else if !clear_only
+                    && removed > 0
+                    && let Some(l) = doc.layer_mut(tid)
+                {
+                    ripple_delete_layer_keys(l, head.saturating_add(1), head.saturating_add(removed));
+                }
                 active_pushed = pushed;
                 active_removed = removed;
-                active_info = Some((head, v.len(), v.cels.len(), span, new_playhead));
+                active_info = Some((head, v_len, cels_len, span, new_playhead));
                 updated += 1;
             } else if frame < v.len() {
                 let cid = v.cel_at(frame).unwrap_or(CelId::EMPTY);
                 if !cid.is_empty() {
-                    let _ = apply_stretch_drawn(cmd, v, frame, cid, delta, clear_only, format)?;
+                    let (head, _, _, pushed, removed) = apply_stretch_drawn(cmd, v, frame, cid, delta, clear_only, format)?;
+                    if pushed > 0
+                        && let Some(l) = doc.layer_mut(tid)
+                    {
+                        ripple_insert_layer_keys(l, head.saturating_add(1), pushed);
+                    } else if !clear_only
+                        && removed > 0
+                        && let Some(l) = doc.layer_mut(tid)
+                    {
+                        ripple_delete_layer_keys(l, head.saturating_add(1), head.saturating_add(removed));
+                    }
                     updated += 1;
                 } else if delta > 0 && active_pushed > 0 {
                     if v.len().saturating_add(active_pushed) > photocraft_doc::video::MAX_FRAMES {
@@ -1369,19 +1821,34 @@ fn stretch_cel(s: &mut Session, p: &Value) -> Result<Value> {
                         let opos = pos.min(orig.len());
                         orig.splice(opos..opos, std::iter::repeat_n(Surface::new(format), active_pushed));
                     }
+                    if let Some(l) = doc.layer_mut(tid) {
+                        ripple_insert_layer_keys(l, pos, active_pushed);
+                    }
                     updated += 1;
                 } else if delta < 0 && !clear_only && active_removed > 0 {
                     let mut left = active_removed;
+                    let mut actual_removed = 0usize;
                     while left > 0 && v.len() > 1 && frame < v.len() && v.cel_at(frame) == Some(VideoData::EMPTY) {
                         v.remove_frames_at(frame, 1);
                         trim_original(v, frame, 1);
                         left -= 1;
+                        actual_removed += 1;
+                    }
+                    if actual_removed > 0
+                        && let Some(l) = doc.layer_mut(tid)
+                    {
+                        ripple_delete_layer_keys(l, frame, frame.saturating_add(actual_removed.saturating_sub(1)));
                     }
                     updated += 1;
                 }
             }
         }
         let (head, frames, cels, span, new_playhead) = active_info.ok_or_else(no_cels)?;
+        if active_pushed > 0 {
+            updated += ripple_linked_keyed_layers_insert(doc, &targets, head.saturating_add(1), active_pushed);
+        } else if !clear_only && active_removed > 0 {
+            updated += ripple_linked_keyed_layers_delete(doc, &targets, head.saturating_add(1), head.saturating_add(active_removed));
+        }
         finish_linked_timing(doc, delta < 0 && !clear_only && active_removed > 0, new_playhead);
         Ok(json!({"frame": head, "frames": frames, "cels": cels, "span": span, "linked": true, "layersUpdated": updated}))
     })
@@ -1762,7 +2229,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "animation.duplicateCel",
             "Duplicate Cel",
             r#"{frame?:current, after?:false, useStep?:false} → {frame, cel, frames, cels}"#,
-            has_video,
+            has_video_or_keyed,
             |s, p| duplicate_cel(s, p)
         ),
         spec!(

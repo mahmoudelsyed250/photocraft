@@ -297,7 +297,14 @@ pub enum StripDrag {
     Stretch { head: usize, start_x: f32, delta: i32 },
     RangeSelect { anchor_layer: LayerId, anchor_frame: usize, additive: bool },
     MoveSelection { grab_layer: LayerId, grab_frame: usize, delta: i32, target_layer: Option<LayerId> },
-    PreCompOffset { layer_id: LayerId, orig_offset: i32, start_x: f32, delta_frames: i32 },
+    PreCompOffset {
+        layer_id: LayerId,
+        orig_offset: i32,
+        start_x: f32,
+        delta_frames: i32,
+        last_applied_delta: i32,
+        mutated: bool,
+    },
 }
 
 /// Anchor cell `(layer, frame)` for Shift+Click / Ctrl+Shift+Click range selection.
@@ -918,6 +925,9 @@ pub struct TimelineUi {
     /// Visual-only waveform display zoom (`0.25..=4.0`, never modifies PCM or mix gain).
     #[serde(default = "default_one_f32")]
     pub audio_waveform_gain: f32,
+    /// Configurable Quick Duck ramp duration in seconds (`0.02..=2.0`, default `0.25`).
+    #[serde(default, skip)]
+    pub audio_quick_duck_ramp_sec: f64,
     /// Live mouse-drag state on an audio clip (Move, Trim, Fade, Slip).
     #[serde(default, skip)]
     pub audio_clip_drag: Option<AudioClipDrag>,
@@ -1312,6 +1322,7 @@ impl Default for TimelineUi {
             playback_speed: 1.0,
             marker_editor: None,
             audio_waveform_gain: 1.0,
+            audio_quick_duck_ramp_sec: crate::panels::timeline_audio::DEFAULT_QUICK_DUCK_RAMP_SEC,
             audio_clip_drag: None,
             selected_audio_vol_point: None,
             audio_rename: None,
@@ -1720,8 +1731,18 @@ impl TimelineUi {
     }
 }
 
+/// True for non-video, non-Pre-Comp, non-group layers that carry Motion keys, Puppet keys, or Anim FX.
+pub(crate) fn layer_is_keyframed_non_video(l: &photocraft_doc::Layer) -> bool {
+    l.video.is_none()
+        && !l.is_group()
+        && !matches!(&l.content, photocraft_doc::LayerContent::Smart(sm) if sm.precomp.is_some())
+        && (l.anim_motion.as_deref().is_some_and(photocraft_doc::LayerMotion::has_any_keys)
+            || l.anim_puppet.as_deref().is_some_and(photocraft_doc::LayerPuppet::has_any_keys)
+            || l.anim_fx.is_some())
+}
+
 /// Returns `Some(Value::Array([{"layer": id, "frames": [...]}, ...]))` when the timeline
-/// Drawing selection covers 2+ cells or 2+ animation layers.
+/// Drawing selection covers 2+ cells or 2+ animation/keyframed layers.
 pub(crate) fn multi_frame_targets_json(app: &PhotocraftApp) -> Option<Value> {
     let st = app.session.active()?;
     let TimelineSelection::Drawing(map) = &app.ui.timeline.selection else {
@@ -1730,7 +1751,12 @@ pub(crate) fn multi_frame_targets_json(app: &PhotocraftApp) -> Option<Value> {
     let mut layers: Vec<Value> = Vec::new();
     let mut total_cells = 0usize;
     for (lid, frames) in map {
-        if frames.is_empty() || st.doc.layer(*lid).is_none_or(|l| l.video.is_none()) {
+        if frames.is_empty()
+            || st
+                .doc
+                .layer(*lid)
+                .is_none_or(|l| l.video.is_none() && !layer_is_keyframed_non_video(l))
+        {
             continue;
         }
         total_cells += frames.len();
@@ -1740,7 +1766,7 @@ pub(crate) fn multi_frame_targets_json(app: &PhotocraftApp) -> Option<Value> {
     (total_cells > 1 || layers.len() > 1).then_some(Value::Array(layers))
 }
 
-/// Returns all animation `LayerId`s included in a multi-cell/multi-layer `TimelineSelection::Drawing`.
+/// Returns all animation/keyframed `LayerId`s included in a multi-cell/multi-layer `TimelineSelection::Drawing`.
 pub(crate) fn selected_drawing_video_layers(app: &PhotocraftApp) -> Vec<LayerId> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let TimelineSelection::Drawing(map) = &app.ui.timeline.selection else {
@@ -1749,7 +1775,12 @@ pub(crate) fn selected_drawing_video_layers(app: &PhotocraftApp) -> Vec<LayerId>
     let mut out = Vec::new();
     let mut total_cells = 0usize;
     for (lid, frames) in map {
-        if frames.is_empty() || st.doc.layer(*lid).is_none_or(|l| l.video.is_none()) {
+        if frames.is_empty()
+            || st
+                .doc
+                .layer(*lid)
+                .is_none_or(|l| l.video.is_none() && !layer_is_keyframed_non_video(l))
+        {
             continue;
         }
         total_cells += frames.len();
@@ -4674,6 +4705,8 @@ pub(crate) fn show_cell_context_menu(
     work_cropped: bool,
     selection: &TimelineSelection,
     layer_id: Option<LayerId>,
+    layer: Option<&photocraft_doc::Layer>,
+    layer_locked: bool,
     video: Option<&VideoData>,
     sel_sorted: &[usize],
     has_clip: bool,
@@ -4705,6 +4738,9 @@ pub(crate) fn show_cell_context_menu(
         if let (Some(lid), Some(vid)) = (layer_id, video) {
             let sel_range = (sel_sorted.len() >= 2).then_some((loop_from, loop_to));
             show_live_loop_submenu(ui, lid, vid, sel_range, out);
+        }
+        if let Some(l) = layer {
+            crate::panels::timeline_motion_row::show_repeat_keyframes_submenu(ui, l, layer_locked, out);
         }
         let (sel_from, sel_to) = selection.frame_bounds().unwrap_or((loop_from, loop_to));
         if ui.button(tl!("Export Selected Frames (Playblast)...")).clicked() {
@@ -4850,14 +4886,16 @@ fn interact_strip_zoomed_out(
         motion_ui,
         out,
     );
-    if v.is_some() {
+    let layer_ref = app.session.active().and_then(|s| s.doc.layer(layer_id));
+    let layer_locked = app.session.active().is_some_and(|s| {
+        let locks = s.doc.effective_locks(layer_id);
+        locks.all || locks.pixels
+    });
+    let is_keyed = layer_ref.is_some_and(layer_is_keyframed_non_video);
+    if v.is_some() || is_keyed {
         let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
         let ctx_at = context_frame.unwrap_or(at);
-        let has_anim_fx = app
-            .session
-            .active()
-            .and_then(|s| s.doc.layer(layer_id))
-            .is_some_and(|l| l.anim_fx.is_some());
+        let has_anim_fx = layer_ref.is_some_and(|l| l.anim_fx.is_some());
         show_cell_context_menu(
             &resp,
             len,
@@ -4865,6 +4903,8 @@ fn interact_strip_zoomed_out(
             work_cropped,
             selection,
             Some(layer_id),
+            layer_ref,
+            layer_locked,
             v,
             &sel_sorted,
             has_clip,
@@ -5013,12 +5053,16 @@ fn interact_strip_cells(
         out,
     );
 
-    if v.is_some() {
+    let layer_ref = doc_opt.and_then(|doc| doc.layer(layer_id));
+    let layer_locked = doc_opt.is_some_and(|doc| {
+        let locks = doc.effective_locks(layer_id);
+        locks.all || locks.pixels
+    });
+    let is_keyed = layer_ref.is_some_and(layer_is_keyframed_non_video);
+    if v.is_some() || is_keyed {
         let sel_sorted: Vec<usize> = row_sel.iter().copied().collect();
         let ctx_at = context_frame.unwrap_or(at);
-        let has_anim_fx = doc_opt
-            .and_then(|doc| doc.layer(layer_id))
-            .is_some_and(|l| l.anim_fx.is_some());
+        let has_anim_fx = layer_ref.is_some_and(|l| l.anim_fx.is_some());
         show_cell_context_menu(
             &resp,
             len,
@@ -5026,6 +5070,8 @@ fn interact_strip_cells(
             work_cropped,
             selection,
             Some(layer_id),
+            layer_ref,
+            layer_locked,
             v,
             &sel_sorted,
             has_clip,
@@ -9470,6 +9516,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     let mut selected_audio_vol_point = app.ui.timeline.selected_audio_vol_point;
     let mut audio_rename = app.ui.timeline.audio_rename.clone();
     let mut audio_wf_gain = app.ui.timeline.audio_waveform_gain;
+    let mut audio_quick_duck_ramp = app.ui.timeline.audio_quick_duck_ramp_sec;
     let mut audio_track_rects = std::mem::take(&mut app.ui.timeline.audio_track_rects);
     let has_audio_cb = app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty());
     let mut audio_ui = AudioUiState {
@@ -9478,6 +9525,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
         selected_vol_point: &mut selected_audio_vol_point,
         rename: &mut audio_rename,
         waveform_gain: &mut audio_wf_gain,
+        quick_duck_ramp_sec: &mut audio_quick_duck_ramp,
         track_rects: &mut audio_track_rects,
         new_track_drop_rect: None,
         has_clipboard: has_audio_cb,
@@ -9582,6 +9630,7 @@ fn render_timeline_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, wrap_panel:
     app.ui.timeline.selected_audio_vol_point = selected_audio_vol_point;
     app.ui.timeline.audio_rename = audio_rename;
     app.ui.timeline.audio_waveform_gain = audio_wf_gain.clamp(0.25, 4.0);
+    app.ui.timeline.audio_quick_duck_ramp_sec = audio_quick_duck_ramp.clamp(0.02, 2.0);
     app.ui.timeline.audio_track_rects = audio_track_rects;
     app.ui.timeline.audio_track_rects_frame = ui.ctx().cumulative_frame_nr();
     app.ui.timeline.camera_key_anchor = cam_key_anchor;
@@ -9907,6 +9956,7 @@ fn render_floating_timeline_window(
     let mut selected_audio_vol_point = app.ui.timeline.selected_audio_vol_point;
     let mut audio_rename = app.ui.timeline.audio_rename.clone();
     let mut audio_wf_gain = app.ui.timeline.audio_waveform_gain;
+    let mut audio_quick_duck_ramp = app.ui.timeline.audio_quick_duck_ramp_sec;
     let mut audio_track_rects = std::mem::take(&mut app.ui.timeline.audio_track_rects);
     let has_audio_cb = app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty());
     let mut audio_ui = AudioUiState {
@@ -9915,6 +9965,7 @@ fn render_floating_timeline_window(
         selected_vol_point: &mut selected_audio_vol_point,
         rename: &mut audio_rename,
         waveform_gain: &mut audio_wf_gain,
+        quick_duck_ramp_sec: &mut audio_quick_duck_ramp,
         track_rects: &mut audio_track_rects,
         new_track_drop_rect: None,
         has_clipboard: has_audio_cb,
@@ -10027,6 +10078,7 @@ fn render_floating_timeline_window(
     app.ui.timeline.selected_audio_vol_point = selected_audio_vol_point;
     app.ui.timeline.audio_rename = audio_rename;
     app.ui.timeline.audio_waveform_gain = audio_wf_gain.clamp(0.25, 4.0);
+    app.ui.timeline.audio_quick_duck_ramp_sec = audio_quick_duck_ramp.clamp(0.02, 2.0);
     app.ui.timeline.audio_track_rects = audio_track_rects;
     app.ui.timeline.audio_track_rects_frame = ctx.cumulative_frame_nr();
     app.ui.timeline.camera_key_anchor = cam_key_anchor;

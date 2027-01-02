@@ -1631,7 +1631,7 @@ mod tests {
         let p_tip = puppet.add_pin([50.0, 32.0], Some("Hand".into())).expect("tip pin");
         if let Some(root) = puppet.pin_mut(p_root) {
             root.depth = -2;
-            root.stiff = true;
+            root.stiffness = 0.75;
             root.influence_radius = 42.5;
             root.joint_softness = 0.25;
             root.dx.set_key(
@@ -1723,7 +1723,25 @@ mod tests {
         assert!(!legacy_pin.ik_enabled);
         assert!(!legacy_pin.ik_flip_bend);
         assert!(!legacy_pin.keep_world_angle);
-        assert!(!legacy_pin.stiff);
+        assert_eq!(legacy_pin.stiffness, 0.0);
+
+        // Legacy boolean `stiff: true` / `stiff: false` deserialize cleanly to 1.0 / 0.0.
+        let legacy_stiff_true: PuppetPinTrack = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "name": "LegacyStiff",
+            "src": [5.0, 6.0],
+            "stiff": true
+        }))
+        .expect("deserialize legacy stiff: true");
+        assert!((legacy_stiff_true.stiffness - 1.0).abs() < 1e-6);
+        let legacy_stiff_false: PuppetPinTrack = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "name": "LegacySoft",
+            "src": [5.0, 6.0],
+            "stiff": false
+        }))
+        .expect("deserialize legacy stiff: false");
+        assert_eq!(legacy_stiff_false.stiffness, 0.0);
         assert_eq!(legacy_pin.influence_radius, 0.0);
         assert!((legacy_pin.joint_softness - DEFAULT_PUPPET_JOINT_SOFTNESS).abs() < 1e-6);
 
@@ -1988,7 +2006,7 @@ mod tests {
     #[test]
     fn precomp_timing_round_trips_in_pcraft_and_legacy_defaults_none() {
         use photocraft_color::{ColorMode, SampleType};
-        use photocraft_doc::{PreCompTimeMode, PreCompTiming};
+        use photocraft_doc::{PreCompAfterEnd, PreCompTimeMode, PreCompTiming};
         use photocraft_geom::{Affine, Size};
 
         let mut doc = Document::new("precomp-io", Size::new(16, 16), ColorMode::Rgb, SampleType::U8);
@@ -2006,6 +2024,7 @@ mod tests {
             hold_frame: 2,
             source_frames: 8,
             source_fps: 12.0,
+            play_after_end: PreCompAfterEnd::Blank,
         });
         let plain_sm = SmartObject::new(
             SmartSource::Embedded { file_name: "still.pcraft".into(), bytes: Arc::new(vec![9, 8, 7]) },
@@ -2032,10 +2051,17 @@ mod tests {
                 hold_frame: 2,
                 source_frames: 8,
                 source_fps: 12.0,
+                play_after_end: PreCompAfterEnd::Blank,
             })
         );
         let LayerContent::Smart(loaded_plain) = &loaded.layers[1].content else { panic!("expected plain smart") };
         assert_eq!(loaded_plain.precomp, None);
+
+        // Legacy PreCompTiming JSON omitting `playAfterEnd` defaults to HoldLast.
+        let mut legacy_pc_val = serde_json::to_value(loaded_pc.precomp.unwrap()).expect("precomp json");
+        legacy_pc_val.as_object_mut().expect("precomp obj").remove("playAfterEnd");
+        let legacy_pc: PreCompTiming = serde_json::from_value(legacy_pc_val).expect("deserialize legacy PreCompTiming");
+        assert_eq!(legacy_pc.play_after_end, PreCompAfterEnd::HoldLast);
 
         // Legacy ContentM::Smart JSON omitting `precomp` deserializes cleanly as None.
         let mut sm_val = serde_json::to_value(&manifest.document.layers[0].content).expect("smart json");

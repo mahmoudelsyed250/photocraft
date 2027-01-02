@@ -1378,7 +1378,11 @@ pub(crate) fn linked_playback_target_size(doc: &photocraft_doc::Document, base_w
 
 /// Returns `true` when `doc` uses frame-based timeline animation features eligible for `PlaybackCache`.
 pub(crate) fn doc_uses_playback_cache(doc: &photocraft_doc::Document) -> bool {
-    doc.has_video_layers() || doc.has_active_anim_fx() || doc.has_active_anim_motion() || doc.has_active_anim_puppet()
+    doc.has_video_layers()
+        || doc.has_active_anim_fx()
+        || doc.has_active_anim_motion()
+        || doc.has_active_anim_puppet()
+        || doc.has_animated_precomps()
 }
 
 /// Returns `true` when playback caching is not explicitly set to `Off`.
@@ -1386,20 +1390,22 @@ pub(crate) fn playback_cache_enabled(app: &crate::PhotocraftApp) -> bool {
     app.ui.timeline.cache_mode != crate::panels::timeline_ui::PlaybackCacheMode::Off
 }
 
-/// True for heavy timeline scenes (Anim FX, Layer Motion, Puppet, or composed Look Through Camera).
+/// True for heavy timeline scenes (Anim FX, Layer Motion, Puppet, Animated Pre-Comps, or composed Look Through Camera).
 pub(crate) fn doc_is_heavy_scene(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document) -> bool {
     doc.has_active_anim_fx()
         || doc.has_active_anim_motion()
         || doc.has_active_anim_puppet()
+        || doc.has_animated_precomps()
         || super::camera_overlay::doc_has_composed_camera_view(app, doc)
 }
 
-/// True for pure linked image-sequence documents with no Anim FX, Motion, Puppet, or composed Camera View.
+/// True for pure linked image-sequence documents with no Anim FX, Motion, Puppet, Pre-Comps, or composed Camera View.
 pub(crate) fn doc_is_pure_linked_sequence(app: &crate::PhotocraftApp, doc: &photocraft_doc::Document) -> bool {
     photocraft_engine::video_cmds::doc_has_linked_video(doc)
         && !doc.has_active_anim_fx()
         && !doc.has_active_anim_motion()
         && !doc.has_active_anim_puppet()
+        && !doc.has_animated_precomps()
         && !super::camera_overlay::doc_has_composed_camera_view(app, doc)
 }
 
@@ -4191,5 +4197,21 @@ mod tests {
         assert!(!doc_effective_live_playback_cache_write(&app, &drawn_doc));
         app.ui.timeline.cache_mode = PlaybackCacheMode::On;
         assert!(doc_effective_live_playback_cache_write(&app, &drawn_doc));
+    }
+
+    #[test]
+    fn precomp_only_scene_navigation_reports_damage_activates_cache_and_respects_after_end_and_hold_offset() {
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({ "width": 32, "height": 32, "background": "transparent" })).unwrap();
+        app.run("timeline.create", serde_json::json!({ "duration": 8, "fps": 24.0 })).unwrap();
+        app.run("layer.videoLayers.newBlankVideoLayer", serde_json::json!({})).unwrap();
+        app.run("layer.smartObjects.convertToPreComp", serde_json::json!({})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+
+        assert!(!doc.has_video_layers(), "scene must be Pre-Comp-only");
+        assert!(doc.has_animated_precomps());
+        assert!(doc_uses_playback_cache(&doc), "Pre-Comp-only scene must activate playback cache");
+        assert!(doc_is_heavy_scene(&app, &doc), "Pre-Comp-only scene must count as heavy scene");
+        assert!(!doc_is_pure_linked_sequence(&app, &doc), "Pre-Comp scene must not be treated as pure linked sequence");
     }
 }

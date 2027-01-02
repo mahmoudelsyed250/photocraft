@@ -285,7 +285,7 @@ fn detect_empty_video_frame(layer: &Layer, frame: usize) -> (bool, Option<usize>
         return (false, None, frame);
     }
     let at = frame.min(v.len().saturating_sub(1));
-    let cur_cid = v.cel_at(at).unwrap_or(photocraft_doc::VideoData::EMPTY);
+    let cur_cid = v.effective_cel_at(at).unwrap_or(photocraft_doc::VideoData::EMPTY);
     if crate::panels::timeline_ui::is_drawn_cel(Some(v), cur_cid) {
         return (false, None, at);
     }
@@ -981,7 +981,7 @@ fn render_motion_path_and_orient_bar(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-        let path_enabled = !snap.camera_view_active && !state.rest_pose;
+        let path_enabled = !state.rest_pose;
         if compact_icon_pill_button(
             ui,
             t,
@@ -2237,7 +2237,7 @@ fn puppet_key_pins_payload(layer_id: LayerId, frame: usize, puppet: &LayerPuppet
             obj.insert("pinId".to_owned(), json!(pin.id.0));
             obj.insert("dx".to_owned(), json!(dx));
             obj.insert("dy".to_owned(), json!(dy));
-            if pin.fixed_rotate {
+            if pin.fixed_rotate || pin.keep_world_angle {
                 let rot = pin.rotate.eval_at_f64(f, 0.0, -MAX_PUPPET_ROTATION_DEG, MAX_PUPPET_ROTATION_DEG);
                 obj.insert("rotate".to_owned(), json!(rot));
             }
@@ -3007,24 +3007,6 @@ fn render_puppet_pin_rig_controls(
                 json!({ "layer": layer.id.0, "pinId": pin.id.0, "keepWorldAngle": !pin.keep_world_angle }),
             ));
         }
-
-        if compact_pill_button(
-            ui,
-            t,
-            tl!("Stiff"),
-            pin.stiff,
-            false,
-            !layer.locked,
-            tl!("Freeze / stiffen triangles around this pin to resist warping"),
-        )
-        .clicked()
-        {
-            out.set_puppet_live_preview = Some(None);
-            out.commands.push((
-                "animation.puppet.setPinProps",
-                json!({ "layer": layer.id.0, "pinId": pin.id.0, "stiff": !pin.stiff }),
-            ));
-        }
     });
 }
 
@@ -3128,6 +3110,54 @@ fn render_puppet_pin_stiffness_controls(
             out.commands.push((
                 "animation.puppet.setPinProps",
                 json!({ "layer": layer.id.0, "pinId": pin.id.0, "jointSoftness": (v / 100.0).clamp(0.0, 1.0) }),
+            ));
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_sized(
+            vec2(54.0, 20.0),
+            egui::Label::new(RichText::new(tl!("Stiff")).size(11.0).color(t.text_dim)),
+        )
+        .on_hover_text(tl!("Freeze / stiffen triangles around this pin to resist warping (0% = soft, 100% = rigid)"));
+        let id = egui::Id::unique(("layer-motion-puppet-stiffness", snap.doc_id, layer.id.0, pin.id.0));
+        let res = drag_f32_control(
+            ui,
+            t,
+            DragFieldSpec {
+                id,
+                stored: (pin.stiffness * 100.0).clamp(0.0, 100.0),
+                other_stored: 0.0,
+                speed: 1.0,
+                range: 0.0..=100.0,
+                decimals: 0,
+                suffix: " %",
+                width: field_w,
+                state: ChannelKeyState::Static,
+                enabled: !layer.locked,
+            },
+        );
+        if res.dragging {
+            let mut next = eff.clone();
+            if let Some(p) = next.pin_mut(pin.id) {
+                p.stiffness = (res.value / 100.0).clamp(0.0, 1.0);
+            }
+            next.sanitize();
+            out.set_puppet_live_preview = Some(Some(PuppetLivePreview {
+                doc_id: snap.doc_id,
+                layer_id: layer.id.0,
+                frame: snap.frame,
+                puppet: next,
+                dragging: true,
+            }));
+        } else if res.cancelled {
+            out.set_puppet_live_preview = Some(None);
+        } else if let Some(v) = res.committed {
+            out.set_puppet_live_preview = Some(None);
+            out.commands.push((
+                "animation.puppet.setPinProps",
+                json!({ "layer": layer.id.0, "pinId": pin.id.0, "stiffness": (v / 100.0).clamp(0.0, 1.0) }),
             ));
         }
     });
@@ -3384,7 +3414,6 @@ pub(crate) fn set_puppet_edit_on_canvas(app: &mut PhotocraftApp, enabled: bool) 
         tl.layer_motion_gizmo_drag = None;
         tl.motion_path_drag = None;
         tl.layer_motion_banner_rect = None;
-        tl.layer_motion_ui.rest_pose = false;
         tl.camera_edit_on_canvas = false;
         tl.camera_drag = None;
         tl.camera_drag_to_frame = false;
@@ -3430,9 +3459,7 @@ pub(crate) fn set_rest_pose(app: &mut PhotocraftApp, enabled: bool) {
         app.ui.timeline.layer_motion_gizmo_drag = None;
         app.ui.timeline.motion_path_drag = None;
         app.ui.timeline.layer_motion_banner_rect = None;
-        app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas = false;
         app.ui.timeline.puppet_pin_drag = None;
-        app.ui.timeline.puppet_banner_rect = None;
     }
 }
 
@@ -4159,5 +4186,64 @@ mod tests {
         let motion = doc.layer(lid).and_then(|l| l.anim_motion.as_deref()).expect("layer motion");
         assert_eq!(motion.track(AnimChannelId::PosX).unwrap().key_at(0).unwrap().interp, flat);
         assert_eq!(motion.track(AnimChannelId::PosY).unwrap().key_at(0).unwrap().interp, flat);
+    }
+
+    #[test]
+    fn puppet_autochain_rest_pose_keep_angle_and_continuous_stiffness_compat() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 96, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", json!({ "duration": 6, "fps": 12.0 })).unwrap();
+        let lid = app.session.active().unwrap().active_layer.unwrap();
+        app.run("animation.puppet.addPin", json!({ "layer": lid.0, "x": 20.0, "y": 32.0, "name": "Root" })).unwrap();
+        app.run(
+            "animation.puppet.addPin",
+            json!({ "layer": lid.0, "x": 60.0, "y": 32.0, "name": "Child", "parentId": 1, "keepWorldAngle": true }),
+        )
+        .unwrap();
+
+        // Rest Pose must keep Edit Pins active (decoupled).
+        set_puppet_edit_on_canvas(&mut app, true);
+        set_rest_pose(&mut app, true);
+        assert!(app.ui.timeline.layer_motion_ui.rest_pose);
+        assert!(app.ui.timeline.layer_motion_ui.puppet_edit_on_canvas, "Rest Pose must not disable Edit Pins");
+        set_puppet_edit_on_canvas(&mut app, true);
+        assert!(app.ui.timeline.layer_motion_ui.rest_pose, "Enabling Edit Pins must not disable Rest Pose");
+
+        // Key Pins payload includes rotate for keep_world_angle pins even when fixed_rotate is false.
+        let eff = build_snapshot(&app).unwrap().active_layer.unwrap().effective_puppet.unwrap();
+        let payload = puppet_key_pins_payload(lid, 0, &eff);
+        let pins = payload["pins"].as_array().unwrap();
+        let child = pins.iter().find(|p| p["pinId"] == 2).expect("child pin in Key Pins payload");
+        assert!(child.get("rotate").is_some(), "Key Pins must key rotation for keep_world_angle pins");
+    }
+
+    #[test]
+    fn motion_path_in_camera_view_and_live_loop_echo_not_empty() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64, "background": "transparent" })).unwrap();
+        app.run("timeline.create", json!({ "duration": 8, "fps": 12.0 })).unwrap();
+        let lid = LayerId(app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap()["layer"].as_u64().unwrap());
+
+        // Paint frame 0 & 1 and enable Live Loop across 0..=1.
+        app.run("select.rect", json!({ "x": 4, "y": 4, "width": 8, "height": 8 })).unwrap();
+        app.run("edit.fill", json!({ "color": "#ff0000" })).unwrap();
+        app.run("select.deselect", json!({})).unwrap();
+        app.run("animation.loop.set", json!({ "mode": "loop", "from": 0, "to": 1 })).unwrap();
+
+        // Echoed frame 4 must NOT be detected as an empty video frame.
+        let doc = &app.session.active().unwrap().doc;
+        let layer = doc.layer(lid).unwrap();
+        let (is_empty, _, _) = detect_empty_video_frame(layer, 4);
+        assert!(!is_empty, "Live Loop echoed frame must not report Empty frame");
+
+        // Motion Path remains enabled/active when Look Through Camera is active.
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 0, "channel": "posX", "value": 0.0 })).unwrap();
+        app.run("animation.motion.setKey", json!({ "layer": lid.0, "frame": 4, "channel": "posX", "value": 24.0 })).unwrap();
+        app.ui.timeline.layer_motion_ui.show_motion_path = true;
+        app.ui.timeline.camera_view_active = true;
+        assert!(
+            crate::canvas::layer_motion_overlay::motion_path_display_target(&app).is_some(),
+            "Show Path must stay active when camera_view_active == true"
+        );
     }
 }

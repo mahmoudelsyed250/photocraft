@@ -62,9 +62,11 @@ pub use effects::{
 pub use frame::Frame;
 pub use frame_at::{FrameAt, FrameProps};
 pub use mode::{ColorTable, Duotone, DuotoneInk, StackMode};
-pub use motion::{AnimChannelId, InfinityMode, LayerMotion, LayerTransformPose, ScalarKey, ScalarTrack};
+pub use motion::{AnimChannelId, InfinityMode, LayerMotion, LayerMotionClip, LayerTransformPose, ScalarKey, ScalarTrack, ScalarTrackClip};
 pub use pattern::Pattern;
-pub use puppet::{AnimPuppetDensity, AnimPuppetMode, EvaluatedPuppetPin, LayerPuppet, PuppetPinId, PuppetPinTrack};
+pub use puppet::{
+    AnimPuppetDensity, AnimPuppetMode, EvaluatedPuppetPin, LayerPuppet, LayerPuppetClip, PuppetPinClip, PuppetPinId, PuppetPinTrack,
+};
 pub use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
 pub use photocraft_geom::{Affine, Rect, Size};
 pub use photocraft_raster::Surface;
@@ -583,6 +585,41 @@ impl PreCompTimeMode {
     }
 }
 
+/// Behavior after the final child frame when an Animated Pre-Comp is in [`PreCompTimeMode::Play`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreCompAfterEnd {
+    /// Hold the final child frame past the end of `source_frames`.
+    #[default]
+    HoldLast,
+    /// Render blank/transparent past the end of `source_frames`.
+    Blank,
+}
+
+impl PreCompAfterEnd {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::HoldLast => "holdLast",
+            Self::Blank => "blank",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "holdLast" => Some(Self::HoldLast),
+            "blank" => Some(Self::Blank),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HoldLast => "Hold Last",
+            Self::Blank => "Blank",
+        }
+    }
+}
+
 fn default_precomp_speed() -> f32 {
     1.0
 }
@@ -612,6 +649,9 @@ pub struct PreCompTiming {
     /// Cached child timeline FPS.
     #[serde(default = "default_precomp_source_fps")]
     pub source_fps: f32,
+    /// Behavior past `source_frames` when `mode == PreCompTimeMode::Play`.
+    #[serde(default)]
+    pub play_after_end: PreCompAfterEnd,
 }
 
 impl Default for PreCompTiming {
@@ -623,6 +663,7 @@ impl Default for PreCompTiming {
             hold_frame: 0,
             source_frames: 1,
             source_fps: 24.0,
+            play_after_end: PreCompAfterEnd::HoldLast,
         }
     }
 }
@@ -658,15 +699,24 @@ impl PreCompTiming {
     }
 
     /// Maps `parent_frame` (at `parent_fps`) to a 0-based child frame index, or `None` when blank
-    /// before `start_offset`.
+    /// before `start_offset` or after the end in `Play + Blank` mode.
     pub fn resolve_child_frame(&self, parent_frame: usize, parent_fps: f32) -> Option<usize> {
         let n = self.source_frames.max(1);
         if self.mode == PreCompTimeMode::HoldFrame {
+            if (parent_frame as i64) < i64::from(self.start_offset) {
+                return None;
+            }
             return Some(self.hold_frame.min(n - 1));
         }
         let idx = self.scaled_index(parent_frame, parent_fps)?;
         match self.mode {
-            PreCompTimeMode::Play => Some(idx.min(n - 1)),
+            PreCompTimeMode::Play => {
+                if idx >= n && self.play_after_end == PreCompAfterEnd::Blank {
+                    None
+                } else {
+                    Some(idx.min(n - 1))
+                }
+            }
             PreCompTimeMode::Loop => Some(idx % n),
             PreCompTimeMode::PingPong => {
                 if n == 1 {
@@ -2302,8 +2352,18 @@ mod tests {
         assert_eq!(pp_seq, [Some(0), Some(1), Some(2), Some(3), Some(2), Some(1), Some(0), Some(1), Some(2), Some(3)]);
         assert_eq!((0..10).filter(|&f| pp.is_cycle_start(f, 24.0)).collect::<Vec<_>>(), [3, 6, 9]);
 
+        let play_blank = PreCompTiming {
+            mode: PreCompTimeMode::Play,
+            start_offset: 2,
+            source_frames: 4,
+            play_after_end: PreCompAfterEnd::Blank,
+            ..PreCompTiming::default()
+        };
+        let play_blank_seq: Vec<Option<usize>> = (0..8).map(|f| play_blank.resolve_child_frame(f, 24.0)).collect();
+        assert_eq!(play_blank_seq, [None, None, Some(0), Some(1), Some(2), Some(3), None, None]);
+
         let hold = PreCompTiming { mode: PreCompTimeMode::HoldFrame, start_offset: 5, hold_frame: 99, source_frames: 4, ..PreCompTiming::default() };
-        assert_eq!([hold.resolve_child_frame(0, 24.0), hold.resolve_child_frame(10, 24.0)], [Some(3), Some(3)]);
+        assert_eq!([hold.resolve_child_frame(0, 24.0), hold.resolve_child_frame(4, 24.0), hold.resolve_child_frame(5, 24.0), hold.resolve_child_frame(10, 24.0)], [None, None, Some(3), Some(3)]);
         assert!(!hold.is_cycle_start(4, 24.0));
     }
 
@@ -2329,6 +2389,7 @@ mod tests {
             hold_frame: 50,
             source_frames: 0,
             source_fps: -5.0,
+            play_after_end: PreCompAfterEnd::HoldLast,
         };
         dirty.sanitize();
         assert_eq!((dirty.source_frames, dirty.source_fps, dirty.speed, dirty.start_offset, dirty.hold_frame), (1, 24.0, 1.0, 100_000, 0));

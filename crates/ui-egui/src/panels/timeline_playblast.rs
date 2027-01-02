@@ -719,25 +719,44 @@ fn draw_sprite_sheet_section(ui: &mut egui::Ui, t: &Tokens, dlg: &mut PlayblastD
             ui.end_row();
 
             ui.label(RichText::new(tl!("Pivot")).color(t.text_dim));
-            craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-ss-pivot"))
-                .selected_text(tl!(dlg.sprite_sheet.pivot.label()))
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    for pv in [
-                        SpriteSheetPivotPreset::Center,
-                        SpriteSheetPivotPreset::BottomCenter,
-                        SpriteSheetPivotPreset::TopLeft,
-                    ] {
-                        ui.selectable_value(&mut dlg.sprite_sheet.pivot, pv, tl!(pv.label()));
-                    }
-                });
+            ui.horizontal(|ui| {
+                let custom_xy = match dlg.sprite_sheet.pivot {
+                    SpriteSheetPivotPreset::Custom(xy) => xy,
+                    other => other.coords(),
+                };
+                craft_ui::ComboBox::from_id_salt(egui::Id::unique("playblast-ss-pivot"))
+                    .selected_text(tl!(dlg.sprite_sheet.pivot.label()))
+                    .width(if matches!(dlg.sprite_sheet.pivot, SpriteSheetPivotPreset::Custom(_)) { 115.0 } else { 240.0 })
+                    .show_ui(ui, |ui| {
+                        for pv in [
+                            SpriteSheetPivotPreset::Center,
+                            SpriteSheetPivotPreset::BottomCenter,
+                            SpriteSheetPivotPreset::TopLeft,
+                        ] {
+                            ui.selectable_value(&mut dlg.sprite_sheet.pivot, pv, tl!(pv.label()));
+                        }
+                        let is_custom = matches!(dlg.sprite_sheet.pivot, SpriteSheetPivotPreset::Custom(_));
+                        if ui.selectable_label(is_custom, tl!("Custom")).clicked() && !is_custom {
+                            dlg.sprite_sheet.pivot = SpriteSheetPivotPreset::Custom(custom_xy);
+                        }
+                    });
+                if let SpriteSheetPivotPreset::Custom(ref mut xy) = dlg.sprite_sheet.pivot {
+                    let lx = ui.label(RichText::new("X").size(11.0).color(t.text_dim));
+                    ui.add(egui::DragValue::new(&mut xy[0]).range(0.0..=1.0).speed(0.01).fixed_decimals(2))
+                        .labelled_by(lx.id);
+                    let ly = ui.label(RichText::new("Y").size(11.0).color(t.text_dim));
+                    ui.add(egui::DragValue::new(&mut xy[1]).range(0.0..=1.0).speed(0.01).fixed_decimals(2))
+                        .labelled_by(ly.id);
+                }
+            });
             ui.end_row();
         });
 
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut dlg.sprite_sheet.trim_transparent, tl!("Trim Transparent"));
         ui.checkbox(&mut dlg.sprite_sheet.deduplicate, tl!("Deduplicate Frames"));
+        ui.checkbox(&mut dlg.sprite_sheet.merge_holds, tl!("Merge Holds into Duration"));
         let pad_lbl = ui.label(RichText::new(tl!("Padding")).size(11.5).color(t.text_dim));
         ui.add(egui::DragValue::new(&mut dlg.sprite_sheet.padding_px).range(0..=64).suffix(" px"))
             .labelled_by(pad_lbl.id);
@@ -1413,8 +1432,8 @@ fn draw_burn_in_preview(ui: &mut egui::Ui, t: &Tokens, cfg: &BurnInConfig, info:
         frame_1based: info.from + 1,
         total_frames: info.duration.max(info.to + 1),
         fps: info.fps,
-        content_w: info.content_w.max(1920),
-        content_h: info.content_h.max(1080),
+        content_w: info.content_w.max(1),
+        content_h: info.content_h.max(1),
         date_str: &date_str,
     };
     let top_slots = [cfg.top_left, cfg.top_center, cfg.top_right];
@@ -1799,6 +1818,7 @@ mod tests {
                 trim_transparent: true,
                 padding_px: 4,
                 deduplicate: true,
+                merge_holds: true,
                 json_format: SpriteSheetJsonFormat::Unity,
                 pivot: SpriteSheetPivotPreset::BottomCenter,
             },
@@ -1890,5 +1910,69 @@ mod tests {
         let info4 = gather_preview_info(&app, &mut dlg);
         assert_ne!(info4.sprite_preview, Some(sentinel), "revision change must invalidate cache");
         assert_eq!(dlg.sprite_preview_cache.as_ref().unwrap().0.revision, app.session.active().unwrap().revision);
+    }
+
+    #[test]
+    fn sprite_sheet_merge_holds_duration_custom_pivot_and_burn_in_preview_dims() {
+        // 1) Custom pivot + merge_holds round-trip cleanly in PlayblastDialogState and params.
+        let dlg = PlayblastDialogState {
+            format: PlayblastFormatChoice::SpriteSheet,
+            sprite_sheet: SpriteSheetConfig {
+                merge_holds: true,
+                pivot: SpriteSheetPivotPreset::Custom([0.25, 0.75]),
+                ..SpriteSheetConfig::default()
+            },
+            ..PlayblastDialogState::default()
+        };
+        let encoded = serde_json::to_string(&dlg).expect("serialize");
+        let restored: PlayblastDialogState = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(restored.sprite_sheet.merge_holds);
+        assert_eq!(restored.sprite_sheet.pivot, SpriteSheetPivotPreset::Custom([0.25, 0.75]));
+        let params = build_playblast_params(&restored, 0, 5, "sheet.png".into());
+        assert_eq!(params["spriteSheet"]["mergeHolds"], true);
+        assert_eq!(params["spriteSheet"]["pivot"], json!({ "custom": [0.25, 0.75] }));
+
+        // 2) Burn-In preview preserves 512x512 and 1280x720 without clamping up to 1920x1080.
+        for (w, h, expected_label) in [(512u32, 512u32, "512x512"), (1280u32, 720u32, "1280x720")] {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            app.session.execute("file.new", json!({"width": w, "height": h, "background": "transparent"})).unwrap();
+            app.session.execute("timeline.create", json!({"duration": 4, "fps": 24.0})).unwrap();
+            let mut bdlg = PlayblastDialogState {
+                format: PlayblastFormatChoice::PngSequence,
+                quality: PlayblastQualityChoice::Original,
+                burn_in: BurnInConfig {
+                    enabled: true,
+                    top_left: BurnInSlot::Resolution,
+                    ..BurnInConfig::default()
+                },
+                ..PlayblastDialogState::default()
+            };
+            let info = gather_preview_info(&app, &mut bdlg);
+            assert_eq!((info.content_w, info.content_h), (w, h));
+
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+            let t = Tokens::get(&ctx);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_burn_in_preview(ui, &t, &bdlg.burn_in, &info);
+                });
+            });
+            let mut texts = Vec::new();
+            fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect_text(s, out)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                collect_text(&c.shape, &mut texts);
+            }
+            assert!(
+                texts.iter().any(|s| s.contains(expected_label)),
+                "Burn-In preview must render actual resolution {expected_label}, got {texts:?}"
+            );
+        }
     }
 }

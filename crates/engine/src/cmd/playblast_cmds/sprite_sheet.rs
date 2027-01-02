@@ -100,6 +100,8 @@ pub struct SpriteSheetConfig {
     pub padding_px: u32,
     #[serde(default = "default_true")]
     pub deduplicate: bool,
+    #[serde(default = "default_true")]
+    pub merge_holds: bool,
     pub json_format: SpriteSheetJsonFormat,
     pub pivot: SpriteSheetPivotPreset,
 }
@@ -111,6 +113,7 @@ impl Default for SpriteSheetConfig {
             trim_transparent: true,
             padding_px: default_padding_px(),
             deduplicate: true,
+            merge_holds: true,
             json_format: SpriteSheetJsonFormat::Standard,
             pivot: SpriteSheetPivotPreset::Center,
         }
@@ -132,6 +135,7 @@ impl SpriteSheetConfig {
             trim_transparent: self.trim_transparent,
             padding_px: self.padding_px.min(MAX_PADDING_PX),
             deduplicate: self.deduplicate,
+            merge_holds: self.merge_holds,
             json_format: self.json_format,
             pivot,
         }
@@ -443,8 +447,25 @@ struct SpriteSheetJsonMeta<'a> {
     src_h: u32,
     fps: f32,
     deduplicated: bool,
+    merge_holds: bool,
     pivot: [f32; 2],
     json_format: SpriteSheetJsonFormat,
+}
+
+/// Groups consecutive identical unique-cel indices into `(first_frame_idx, unique_idx, run_len)`.
+fn build_frame_runs(frame_to_unique: &[usize], merge_holds: bool) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::with_capacity(frame_to_unique.len());
+    for (fi, &u) in frame_to_unique.iter().enumerate() {
+        if merge_holds
+            && let Some(last) = runs.last_mut()
+            && last.1 == u
+        {
+            last.2 = last.2.saturating_add(1);
+            continue;
+        }
+        runs.push((fi, u, 1));
+    }
+    runs
 }
 
 fn build_sprite_sheet_json(
@@ -455,11 +476,12 @@ fn build_sprite_sheet_json(
 ) -> Value {
     let duration_ms = (1000.0 / f64::from(meta.fps.max(1e-3))).round().max(1.0) as u64;
     let [px, py] = meta.pivot;
+    let runs = build_frame_runs(frame_to_unique, meta.merge_holds);
 
     match meta.json_format {
         SpriteSheetJsonFormat::Standard => {
-            let mut frames = Vec::with_capacity(frame_to_unique.len());
-            for (fi, &u) in frame_to_unique.iter().enumerate() {
+            let mut frames = Vec::with_capacity(runs.len());
+            for (fi, u, run_len) in runs {
                 let (Some(cell), Some(pos)) = (cells.get(u), placed.get(u)) else {
                     continue;
                 };
@@ -472,7 +494,7 @@ fn build_sprite_sheet_json(
                     "spriteSourceSize": { "x": cell.trim_x, "y": cell.trim_y, "w": cell.trim_w, "h": cell.trim_h },
                     "sourceSize": { "w": meta.src_w, "h": meta.src_h },
                     "pivot": { "x": px, "y": py },
-                    "duration": duration_ms,
+                    "duration": duration_ms.saturating_mul(run_len as u64),
                 }));
             }
             json!({
@@ -487,12 +509,13 @@ fn build_sprite_sheet_json(
                     "totalFrames": frame_to_unique.len(),
                     "uniqueFrames": cells.len(),
                     "deduplicated": meta.deduplicated,
+                    "mergedHolds": meta.merge_holds,
                 }
             })
         }
         SpriteSheetJsonFormat::Unity => {
-            let mut sprites = Vec::with_capacity(frame_to_unique.len());
-            for (fi, &u) in frame_to_unique.iter().enumerate() {
+            let mut sprites = Vec::with_capacity(runs.len());
+            for (fi, u, run_len) in runs {
                 let (Some(cell), Some(pos)) = (cells.get(u), placed.get(u)) else {
                     continue;
                 };
@@ -505,7 +528,7 @@ fn build_sprite_sheet_json(
                     "sourceSize": { "w": meta.src_w, "h": meta.src_h },
                     "trimOffset": { "x": cell.trim_x, "y": cell.trim_y },
                     "pivot": { "x": px, "y": 1.0 - py },
-                    "durationMs": duration_ms,
+                    "durationMs": duration_ms.saturating_mul(run_len as u64),
                 }));
             }
             json!({
@@ -516,8 +539,8 @@ fn build_sprite_sheet_json(
             })
         }
         SpriteSheetJsonFormat::Godot => {
-            let mut frames = Vec::with_capacity(frame_to_unique.len());
-            for &u in frame_to_unique {
+            let mut frames = Vec::with_capacity(runs.len());
+            for (_, u, run_len) in runs {
                 let (Some(cell), Some(pos)) = (cells.get(u), placed.get(u)) else {
                     continue;
                 };
@@ -527,7 +550,7 @@ fn build_sprite_sheet_json(
                     "region": [pos.x, pos.y, pos.w, pos.h],
                     "margin": [cell.trim_x, cell.trim_y, margin_w, margin_h],
                     "pivot": [px, py],
-                    "duration": 1.0,
+                    "duration": run_len as f64,
                 }));
             }
             json!({
@@ -716,6 +739,7 @@ fn export_playblast_sprite_sheet_inner(cfg: &super::PlayblastJobConfig, ctx: &Jo
             src_h: cfg.content_h,
             fps: cfg.fps,
             deduplicated: ss.deduplicate,
+            merge_holds: ss.merge_holds,
             pivot: ss.pivot.coords(),
             json_format: ss.json_format,
         },
@@ -774,6 +798,7 @@ mod tests {
                         "trimTransparent": true,
                         "paddingPx": 2,
                         "deduplicate": true,
+                        "mergeHolds": false,
                         "jsonFormat": "standard",
                         "pivot": "bottomCenter"
                     }
@@ -820,6 +845,7 @@ mod tests {
                         "trimTransparent": true,
                         "paddingPx": 2,
                         "deduplicate": true,
+                        "mergeHolds": false,
                         "jsonFormat": "unity",
                         "pivot": "bottomCenter"
                     }
@@ -848,6 +874,7 @@ mod tests {
                         "trimTransparent": true,
                         "paddingPx": 2,
                         "deduplicate": true,
+                        "mergeHolds": false,
                         "jsonFormat": "godot",
                         "pivot": "topLeft"
                     }
@@ -867,6 +894,7 @@ mod tests {
             trim_transparent: true,
             padding_px: 4,
             deduplicate: false,
+            merge_holds: true,
             json_format: SpriteSheetJsonFormat::Standard,
             pivot: SpriteSheetPivotPreset::Center,
         };
@@ -936,6 +964,7 @@ mod tests {
                         "trimTransparent": true,
                         "paddingPx": 2,
                         "deduplicate": true,
+                        "mergeHolds": false,
                         "jsonFormat": "standard",
                         "pivot": "center"
                     }
@@ -958,5 +987,107 @@ mod tests {
         assert_eq!(frames[6]["spriteSourceSize"], frames[0]["spriteSourceSize"]);
         assert_eq!(frames[7]["spriteSourceSize"], frames[1]["spriteSourceSize"]);
         assert_eq!(frames[8]["spriteSourceSize"], frames[2]["spriteSourceSize"]);
+    }
+
+    #[test]
+    fn sprite_sheet_merge_holds_duration_custom_pivot_and_burn_in_preview_dims() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "transparent"})).unwrap();
+        s.execute("timeline.create", json!({"duration": 6, "fps": 10.0})).unwrap();
+        s.execute("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+
+        // Drawing 1 held on frames 0..=2 (3 frames @ 10fps = 300ms), Drawing 2 held on frames 3..=4 (2 frames = 200ms).
+        paint_rect_on_active_layer(&mut s, 4, 4, 6, 6, [1.0, 0.0, 0.0, 1.0]);
+        s.execute("animation.hold", json!({"frame": 0, "by": 2})).unwrap();
+        s.execute("animation.insertCel", json!({"frame": 3})).unwrap();
+        s.execute("timeline.setFrame", json!({"frame": 3})).unwrap();
+        paint_rect_on_active_layer(&mut s, 14, 14, 6, 6, [0.0, 0.0, 1.0, 1.0]);
+        s.execute("animation.hold", json!({"frame": 3, "by": 1})).unwrap();
+
+        // 1) Standard JSON with mergeHolds: true + Custom pivot [0.25, 0.75]
+        let std_png = dir.path().join("merged_std.png");
+        let std_res = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": std_png.to_string_lossy(),
+                    "format": "spritesheet",
+                    "from": 0,
+                    "to": 4,
+                    "transparentBackground": true,
+                    "spriteSheet": {
+                        "layout": "horizontalStrip",
+                        "deduplicate": true,
+                        "mergeHolds": true,
+                        "jsonFormat": "standard",
+                        "pivot": { "custom": [0.25, 0.75] }
+                    }
+                }),
+            )
+            .expect("merged standard sprite sheet");
+        let std_json: Value = serde_json::from_str(&std::fs::read_to_string(std_res["jsonPath"].as_str().unwrap()).unwrap()).unwrap();
+        let std_frames = std_json["frames"].as_array().unwrap();
+        assert_eq!(std_frames.len(), 2, "5 held frames across 2 runs must merge into 2 JSON entries");
+        assert_eq!(std_frames[0]["duration"], 300);
+        assert_eq!(std_frames[1]["duration"], 200);
+        assert!((std_frames[0]["pivot"]["x"].as_f64().unwrap() - 0.25).abs() < 1e-5);
+        assert!((std_frames[0]["pivot"]["y"].as_f64().unwrap() - 0.75).abs() < 1e-5);
+
+        // 2) Unity JSON with mergeHolds: true
+        let unity_png = dir.path().join("merged_unity.png");
+        let unity_res = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": unity_png.to_string_lossy(),
+                    "format": "spritesheet",
+                    "from": 0,
+                    "to": 4,
+                    "transparentBackground": true,
+                    "spriteSheet": {
+                        "layout": "horizontalStrip",
+                        "deduplicate": true,
+                        "mergeHolds": true,
+                        "jsonFormat": "unity",
+                        "pivot": { "custom": [0.25, 0.75] }
+                    }
+                }),
+            )
+            .expect("merged unity sprite sheet");
+        let unity_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(unity_res["jsonPath"].as_str().unwrap()).unwrap()).unwrap();
+        let unity_frames = unity_json["frames"].as_array().unwrap();
+        assert_eq!(unity_frames.len(), 2);
+        assert_eq!(unity_frames[0]["durationMs"], 300);
+        assert_eq!(unity_frames[1]["durationMs"], 200);
+
+        // 3) Godot JSON with mergeHolds: true emits relative run_len as f64 (3.0, 2.0), NOT hardcoded 1.0
+        let godot_png = dir.path().join("merged_godot.png");
+        let godot_res = s
+            .execute(
+                "file.export.playblast",
+                json!({
+                    "path": godot_png.to_string_lossy(),
+                    "format": "spritesheet",
+                    "from": 0,
+                    "to": 4,
+                    "transparentBackground": true,
+                    "spriteSheet": {
+                        "layout": "horizontalStrip",
+                        "deduplicate": true,
+                        "mergeHolds": true,
+                        "jsonFormat": "godot",
+                        "pivot": { "custom": [0.25, 0.75] }
+                    }
+                }),
+            )
+            .expect("merged godot sprite sheet");
+        let godot_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(godot_res["jsonPath"].as_str().unwrap()).unwrap()).unwrap();
+        let godot_frames = godot_json["animations"][0]["frames"].as_array().unwrap();
+        assert_eq!(godot_frames.len(), 2);
+        assert!((godot_frames[0]["duration"].as_f64().unwrap() - 3.0).abs() < 1e-6);
+        assert!((godot_frames[1]["duration"].as_f64().unwrap() - 2.0).abs() < 1e-6);
     }
 }

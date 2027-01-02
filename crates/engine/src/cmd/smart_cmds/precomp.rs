@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use photocraft_color::{BlendMode, PixelFormat};
 use photocraft_doc::{
-    Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, PreCompTimeMode, PreCompTiming, SmartObject, SmartSource, Timeline,
+    Document, Layer, LayerContent, LayerId, MAX_GROUP_DEPTH, PreCompAfterEnd, PreCompTimeMode, PreCompTiming, SmartObject, SmartSource, Timeline,
 };
 use photocraft_geom::{Affine, Rect};
 use photocraft_raster::Surface;
@@ -481,6 +481,7 @@ fn build_precomp_layer(doc: &Document, name: &str, inner_layers: Vec<Layer>, out
         hold_frame: 0,
         source_frames,
         source_fps: parent_fps,
+        play_after_end: PreCompAfterEnd::HoldLast,
     };
     timing.sanitize();
     sm.precomp = Some(timing);
@@ -583,6 +584,8 @@ struct TimingPatch {
     start_offset: Option<i32>,
     speed: Option<f32>,
     hold_frame: Option<usize>,
+    after_end: Option<PreCompAfterEnd>,
+    coalesce: bool,
 }
 
 fn parse_timing_patch(p: &Value) -> Result<TimingPatch> {
@@ -621,7 +624,19 @@ fn parse_timing_patch(p: &Value) -> Result<TimingPatch> {
             Some(n)
         }
     };
-    Ok(TimingPatch { mode, start_offset, speed, hold_frame })
+    let after_end = match p.get("afterEnd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            Some(PreCompAfterEnd::from_id(s).ok_or_else(|| bad(CMD, format!("unknown afterEnd `{s}`")))?)
+        }
+        Some(v) => return Err(bad(CMD, format!("`afterEnd` must be a string, got {v}"))),
+    };
+    let coalesce = match p.get("coalesce") {
+        None | Some(Value::Null) | Some(Value::String(_)) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(bad(CMD, format!("`coalesce` must be a boolean or string, got {v}"))),
+    };
+    Ok(TimingPatch { mode, start_offset, speed, hold_frame, after_end, coalesce })
 }
 
 pub(super) fn set_precomp_timing(s: &mut Session, p: &Value) -> Result<Value> {
@@ -633,7 +648,11 @@ pub(super) fn set_precomp_timing(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(other("the layer is not an Animated Pre-Comp"));
         }
     }
-    let timing = s.edit("Pre-Comp Timing", |doc, _| {
+    let prev_coalesce = s.coalesce_request.clone();
+    if patch.coalesce && s.coalesce_request.is_none() {
+        s.coalesce_request = Some(format!("precomp-timing:{}", id.0));
+    }
+    let edit_res = s.edit("Pre-Comp Timing", |doc, _| {
         let sm = smart_mut(doc, id)?;
         let pc = sm.precomp.as_mut().ok_or_else(|| other("the layer is not an Animated Pre-Comp"))?;
         if let Some(m) = patch.mode {
@@ -648,6 +667,9 @@ pub(super) fn set_precomp_timing(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(hf) = patch.hold_frame {
             pc.hold_frame = hf;
         }
+        if let Some(ae) = patch.after_end {
+            pc.play_after_end = ae;
+        }
         pc.sanitize();
         let saved = *pc;
         let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
@@ -661,7 +683,9 @@ pub(super) fn set_precomp_timing(s: &mut Session, p: &Value) -> Result<Value> {
             sm.cache = Some(rendered);
         }
         Ok(saved)
-    })?;
+    });
+    s.coalesce_request = prev_coalesce;
+    let timing = edit_res?;
     Ok(json!({ "layer": id.0, "timing": timing }))
 }
 
@@ -882,5 +906,75 @@ mod tests {
             digests_after_first,
             "repeated syncs on the same embedded Arc<Vec<u8>> must reuse memoized BLAKE3 digest"
         );
+    }
+
+    #[test]
+    fn precomp_only_scene_navigation_reports_damage_activates_cache_and_respects_after_end_and_hold_offset() {
+        use photocraft_doc::PreCompAfterEnd;
+
+        let mut s = make_two_frame_video_session();
+        let pc = LayerId(s.execute("layer.smartObjects.convertToPreComp", json!({})).unwrap()["layer"].as_u64().unwrap());
+        assert!(!s.active().unwrap().doc.has_video_layers(), "scene must be Pre-Comp-only");
+        assert!(s.active().unwrap().doc.has_animated_precomps());
+
+        // 1) Navigation on a Pre-Comp-only scene must report full-canvas damage (None), never Rect::EMPTY.
+        s.execute("timeline.setFrame", json!({"frame": 1})).unwrap();
+        assert!(s.active().unwrap().last_damage.is_none(), "timeline.setFrame must not return Some(Rect::EMPTY)");
+        s.execute("timeline.nextFrame", json!({})).unwrap();
+        assert!(s.active().unwrap().last_damage.is_none(), "timeline.nextFrame must not return Some(Rect::EMPTY)");
+
+        // 2) smarts_cmp / step_damage detects PreCompTiming edits even if cache wasn't compared.
+        let before_doc = s.active().unwrap().doc.clone();
+        let past_before = s.active().unwrap().history.past_len();
+        s.execute(
+            "layer.smartObjects.setPreCompTiming",
+            json!({"layer": pc.0, "mode": "play", "afterEnd": "blank", "startOffset": 1, "coalesce": true}),
+        )
+        .unwrap();
+        s.execute(
+            "layer.smartObjects.setPreCompTiming",
+            json!({"layer": pc.0, "startOffset": 2, "coalesce": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.active().unwrap().history.past_len(),
+            past_before + 1,
+            "continuous coalesced Pre-Comp offset drags must produce 1 Undo step"
+        );
+        let after_doc = s.active().unwrap().doc.clone();
+        assert_ne!(
+            crate::layer_multi_cmds::step_damage(&before_doc, &after_doc),
+            Some(photocraft_geom::Rect::EMPTY),
+            "step_damage / smarts_cmp must detect PreCompTiming changes"
+        );
+
+        // 3) Play + Blank returns None past source_frames (and before offset); HoldFrame returns None before positive start_offset.
+        let timing_play_blank = PreCompTiming {
+            source_frames: 3,
+            source_fps: 24.0,
+            mode: PreCompTimeMode::Play,
+            start_offset: 2,
+            speed: 1.0,
+            hold_frame: 1,
+            play_after_end: PreCompAfterEnd::Blank,
+        };
+        assert_eq!(timing_play_blank.resolve_child_frame(1, 24.0), None);
+        assert_eq!(timing_play_blank.resolve_child_frame(2, 24.0), Some(0));
+        assert_eq!(timing_play_blank.resolve_child_frame(4, 24.0), Some(2));
+        assert_eq!(timing_play_blank.resolve_child_frame(5, 24.0), None);
+
+        let timing_hold = PreCompTiming {
+            source_frames: 3,
+            source_fps: 24.0,
+            mode: PreCompTimeMode::HoldFrame,
+            start_offset: 2,
+            speed: 1.0,
+            hold_frame: 1,
+            play_after_end: PreCompAfterEnd::HoldLast,
+        };
+        assert_eq!(timing_hold.resolve_child_frame(0, 24.0), None);
+        assert_eq!(timing_hold.resolve_child_frame(1, 24.0), None);
+        assert_eq!(timing_hold.resolve_child_frame(2, 24.0), Some(1));
+        assert_eq!(timing_hold.resolve_child_frame(6, 24.0), Some(1));
     }
 }

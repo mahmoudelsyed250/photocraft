@@ -140,7 +140,8 @@ fn navigate_playhead(s: &mut Session, mv: PlayheadMove) -> Result<Value> {
     let has_frame_dependent = st.doc.has_video_layers()
         || st.doc.has_active_anim_fx()
         || st.doc.has_active_anim_motion()
-        || st.doc.has_active_anim_puppet();
+        || st.doc.has_active_anim_puppet()
+        || st.doc.has_animated_precomps();
     let generation = photocraft_raster::spill::read_error_generation();
     let Some(mut doc) = crate::video_cmds::take_unique_doc(&mut st.doc) else {
         return with_timeline_inner(s, true, |t| {

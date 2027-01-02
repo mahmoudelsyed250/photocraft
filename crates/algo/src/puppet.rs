@@ -752,13 +752,13 @@ pub struct PuppetPinRigOpt {
     pub influence_radius: f64,
     /// Falloff softness in `0.0..=1.0` (`0.0` = uniform, `1.0` = smoothstep).
     pub joint_softness: f64,
-    /// When `true`, triangles around the pin resist warping and stretching.
-    pub stiff: bool,
+    /// Continuous stiffness in `0.0..=1.0` (`0.0` = flexible, `1.0` = rigid/frozen).
+    pub stiffness: f64,
 }
 
 impl Default for PuppetPinRigOpt {
     fn default() -> Self {
-        Self { influence_radius: 0.0, joint_softness: 0.5, stiff: false }
+        Self { influence_radius: 0.0, joint_softness: 0.5, stiffness: 0.0 }
     }
 }
 
@@ -791,8 +791,8 @@ pub struct PuppetSolver {
     bound: Vec<Bound>,
     /// Weighted triangles influenced by each pin's fixed rotation or stiffness: `(tri_idx, weight)`.
     pin_tris: Vec<Vec<(usize, f64)>>,
-    /// Per-pin stiffness flag.
-    pin_stiff: Vec<bool>,
+    /// Per-pin continuous stiffness in `0.0..=1.0`.
+    pin_stiffness: Vec<f64>,
     /// Rigid bone corridors between parent-child pin pairs.
     rigid_bones: Vec<RigidBoneStrip>,
     /// Vertices of components without pins (held at rest).
@@ -839,9 +839,9 @@ fn build_pin_tris(
     pin_src: &[[f64; 2]],
     fixed_rotation: &[bool],
     pin_opts: &[PuppetPinRigOpt],
-) -> (Vec<Vec<(usize, f64)>>, Vec<bool>) {
+) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
     let spacing = mesh.spacing.max(1.0);
-    let mut pin_stiff = Vec::with_capacity(bound.len());
+    let mut pin_stiffness = Vec::with_capacity(bound.len());
     let pin_tris = bound
         .iter()
         .zip(pin_src)
@@ -849,13 +849,14 @@ fn build_pin_tris(
         .map(|(k, (b, p))| {
             let opt = pin_opts.get(k).copied().unwrap_or_default();
             let is_fixed = fixed_rotation.get(k).copied().unwrap_or(false);
-            pin_stiff.push(opt.stiff);
-            if !is_fixed && !opt.stiff {
+            let stiff = if opt.stiffness.is_finite() { opt.stiffness.clamp(0.0, 1.0) } else { 0.0 };
+            pin_stiffness.push(stiff);
+            if !is_fixed && stiff <= 1e-4 {
                 return Vec::new();
             }
             let radius = if opt.influence_radius.is_finite() && opt.influence_radius > 0.0 {
                 opt.influence_radius
-            } else if opt.stiff {
+            } else if stiff > 1e-4 {
                 2.5 * spacing
             } else {
                 0.0
@@ -882,7 +883,7 @@ fn build_pin_tris(
             mesh.tris.iter().enumerate().filter(|(_, t)| t.contains(&v)).map(|(i, _)| (i, 1.0)).collect()
         })
         .collect();
-    (pin_tris, pin_stiff)
+    (pin_tris, pin_stiffness)
 }
 
 fn build_rigid_bones(
@@ -1000,7 +1001,7 @@ impl PuppetSolver {
                 [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0]
             })
             .collect();
-        let (pin_tris, pin_stiff) = build_pin_tris(&mesh, &tri_centroids, &bound, pin_src, fixed_rotation, opts.pin_opts);
+        let (pin_tris, pin_stiffness) = build_pin_tris(&mesh, &tri_centroids, &bound, pin_src, fixed_rotation, opts.pin_opts);
         let rigid_bones = build_rigid_bones(&mesh, &tri_centroids, pin_src, opts);
 
         let mut trip: Vec<(usize, usize, f64)> = Vec::with_capacity(mesh.tris.len() * 12 + nv);
@@ -1031,7 +1032,7 @@ impl PuppetSolver {
         }
         let matrix = Csr::from_triplets(nv, trip);
         let chol = BandChol::new(&matrix);
-        PuppetSolver { mesh, w, bound, pin_tris, pin_stiff, rigid_bones, anchored, matrix, chol, pin_weight }
+        PuppetSolver { mesh, w, bound, pin_tris, pin_stiffness, rigid_bones, anchored, matrix, chol, pin_weight }
     }
 
     /// The ARAP energy of `v` for the given per-triangle linear maps (plus the pin terms).
@@ -1116,11 +1117,14 @@ impl PuppetSolver {
                         blend_mat(cur, target, w);
                     }
                 }
-            } else if self.pin_stiff.get(k).copied().unwrap_or(false) {
-                let target = [1.0, 0.0, 0.0, 1.0];
-                for &(t, w) in tris {
-                    if let Some(cur) = rots.get_mut(t) {
-                        blend_mat(cur, target, w);
+            } else {
+                let s = self.pin_stiffness.get(k).copied().unwrap_or(0.0);
+                if s > 1e-4 {
+                    let target = [1.0, 0.0, 0.0, 1.0];
+                    for &(t, w) in tris {
+                        if let Some(cur) = rots.get_mut(t) {
+                            blend_mat(cur, target, (w * s).clamp(0.0, 1.0));
+                        }
                     }
                 }
             }
@@ -1714,9 +1718,9 @@ mod tests {
 
         // Rig solver with rigid bone on (1 -> 2) and stiff shoulder pin (0) with custom radius & softness.
         let pin_opts = [
-            PuppetPinRigOpt { influence_radius: 26.0, joint_softness: 0.25, stiff: true },
-            PuppetPinRigOpt { influence_radius: 0.0, joint_softness: 0.5, stiff: false },
-            PuppetPinRigOpt { influence_radius: 0.0, joint_softness: 0.5, stiff: false },
+            PuppetPinRigOpt { influence_radius: 26.0, joint_softness: 0.25, stiffness: 1.0 },
+            PuppetPinRigOpt { influence_radius: 0.0, joint_softness: 0.5, stiffness: 0.0 },
+            PuppetPinRigOpt { influence_radius: 0.0, joint_softness: 0.5, stiffness: 0.0 },
         ];
         let rigid_bones = [(0, 1), (1, 2)];
         let rig = PuppetSolver::new_with_rig(mesh.clone(), &pin_src, &[false; 3], &PuppetRigSolverOpts { pin_opts: &pin_opts, rigid_bones: &rigid_bones });

@@ -359,7 +359,23 @@ pub(crate) fn track_matte_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, la
         ui.add_space(ROW_GAP);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if widgets::secondary_button(ui, tl!("Invert"), 0.0).clicked() {
+            let is_inverted = matches!(
+                cur_mode,
+                photocraft_doc::TrackMatteMode::AlphaInverted | photocraft_doc::TrackMatteMode::LumaInverted
+            );
+            let t = Tokens::get(ui.ctx());
+            let inv_btn = if is_inverted {
+                egui::Button::new(egui::RichText::new(tl!("Invert")).color(t.accent))
+                    .fill(t.accent_soft)
+                    .stroke(Stroke::new(1.0, t.accent))
+                    .corner_radius(egui::CornerRadius::from(t.radius_sm))
+            } else {
+                egui::Button::new(egui::RichText::new(tl!("Invert")).color(t.text))
+                    .fill(t.field)
+                    .stroke(Stroke::new(1.0, t.field_border))
+                    .corner_radius(egui::CornerRadius::from(t.radius_sm))
+            };
+            if ui.add_sized([0.0, 22.0], inv_btn).clicked() {
                 pending = Some(json!({"layer": layer.id.0, "invert": true}));
             }
             let mut bypassed = !cur_enabled;
@@ -449,6 +465,19 @@ pub(crate) fn precomp_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer:
     if !section(ui, "precomp", tl!("Animated Pre-Comp")) {
         return;
     }
+    let (cur_frame, cur_fps) = app
+        .session
+        .active()
+        .and_then(|st| st.doc.timeline.as_ref())
+        .map_or((0usize, 24.0f32), |tl| (tl.current, tl.fps));
+    let status_text = match pc.resolve_child_frame(cur_frame, cur_fps) {
+        Some(cf) => format!("{}: F{} / {}", tl!("Showing"), cf.saturating_add(1), pc.source_frames.max(1)),
+        None if (cur_frame as i64) < i64::from(pc.start_offset) => format!("{}: {}", tl!("Showing"), tl!("Blank (before offset)")),
+        None => format!("{}: {}", tl!("Showing"), tl!("Blank (after end)")),
+    };
+    let t = Tokens::get(ui.ctx());
+    ui.label(egui::RichText::new(status_text).size(11.0).color(t.text_dim));
+    ui.add_space(ROW_GAP);
     let mut pending: Option<(&'static str, Value)> = None;
     let modes = [
         photocraft_doc::PreCompTimeMode::Play,
@@ -466,6 +495,25 @@ pub(crate) fn precomp_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer:
                 }
             }
         });
+    if pc.mode == photocraft_doc::PreCompTimeMode::Play {
+        ui.add_space(ROW_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_sized([54.0, 20.0], egui::Label::new(egui::RichText::new(tl!("After End")).color(t.text_dim)));
+            let combo_w = (ui.available_width()).max(72.0);
+            let after_ends = [photocraft_doc::PreCompAfterEnd::HoldLast, photocraft_doc::PreCompAfterEnd::Blank];
+            craft_ui::ComboBox::from_id_salt(egui::Id::unique(("precomp-after-end", layer.id.0)))
+                .width(combo_w)
+                .selected_text(tl!(pc.play_after_end.label()))
+                .show_ui(ui, |ui| {
+                    for ae in after_ends {
+                        if ui.selectable_label(pc.play_after_end == ae, tl!(ae.label())).clicked() && pc.play_after_end != ae {
+                            pending = Some(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer.id.0, "afterEnd": ae.id() })));
+                        }
+                    }
+                });
+        });
+    }
     ui.add_space(ROW_GAP);
     if let Some(off) = precomp_i32_field(ui, egui::Id::unique(("precomp-offset", layer.id.0)), tl!("Offset"), pc.start_offset, -100_000..=100_000, " f") {
         pending = Some(("layer.smartObjects.setPreCompTiming", json!({ "layer": layer.id.0, "startOffset": off })));

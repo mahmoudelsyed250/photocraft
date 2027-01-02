@@ -14,7 +14,8 @@ use crate::PhotocraftApp;
 use crate::panels::timeline_audio::{
     AUDIO_COLOR_PRESETS, AUDIO_DROP_ZONE_H, AUDIO_ROW_H, AudioClipDrag, AudioMenuResult, AudioPanelSource,
     AudioToolbarOpts, AudioUiState, PLAYBACK_SPEEDS, ScrubOptions, audio_scrub_settings_ui, audio_scroll_frames,
-    db_to_volume, format_db, paint_audio_drag_overlay, paint_audio_track_row, paint_ms_toggle,
+    audio_track_live_height_preview, audio_tracks_hit_envelope, db_to_volume, effective_audio_track_height,
+    format_db, paint_audio_drag_overlay, paint_audio_track_height_handle, paint_audio_track_row, paint_ms_toggle,
     paint_new_track_drop_zone, paint_pan_drag_pill, paint_ruler_markers, paint_track_add_button,
     paint_track_menu_button, paint_wf_gain_pill, render_audio_inline_rename, volume_to_db,
 };
@@ -783,26 +784,29 @@ fn paint_studio_header(
     if collapsed {
         return;
     }
-    let bot_row = Rect::from_min_max(pos2(row_rect.left(), row_rect.top() + 24.0), pos2(row_rect.right(), (row_rect.top() + 48.0).min(row_rect.bottom())));
-    let by = bot_row.center().y - 8.0;
-    let menu_rect = Rect::from_min_size(pos2(bot_row.right() - 18.0, by), vec2(15.0, 16.0));
-    let add_rect = Rect::from_min_size(pos2(menu_rect.left() - 17.0, by), vec2(15.0, 16.0));
-    let avail_left = bot_row.left() + 4.0;
-    let avail_right = (add_rect.left() - 3.0).max(avail_left + 40.0);
-    let span = (avail_right - avail_left).max(40.0);
-    let vol_w = (span * 0.48).max(40.0);
-    let pan_w = (span * 0.25).max(22.0);
-    let wf_w = (span - vol_w - pan_w - 4.0).max(20.0);
+    if row_rect.height() >= 38.0 {
+        let bot_row = Rect::from_min_max(pos2(row_rect.left(), row_rect.top() + 24.0), pos2(row_rect.right(), (row_rect.top() + 46.0).min(row_rect.bottom() - 2.0)));
+        let by = bot_row.center().y - 8.0;
+        let menu_rect = Rect::from_min_size(pos2(bot_row.right() - 18.0, by), vec2(15.0, 16.0));
+        let add_rect = Rect::from_min_size(pos2(menu_rect.left() - 17.0, by), vec2(15.0, 16.0));
+        let avail_left = bot_row.left() + 4.0;
+        let avail_right = (add_rect.left() - 3.0).max(avail_left + 40.0);
+        let span = (avail_right - avail_left).max(40.0);
+        let vol_w = (span * 0.48).max(40.0);
+        let pan_w = (span * 0.25).max(22.0);
+        let wf_w = (span - vol_w - pan_w - 4.0).max(20.0);
 
-    let vol_rect = Rect::from_min_size(pos2(avail_left, by), vec2(vol_w, 16.0));
-    let pan_rect = Rect::from_min_size(pos2(vol_rect.right() + 2.0, by), vec2(pan_w, 16.0));
-    let wf_rect = Rect::from_min_size(pos2(pan_rect.right() + 2.0, by), vec2(wf_w, 16.0));
+        let vol_rect = Rect::from_min_size(pos2(avail_left, by), vec2(vol_w, 16.0));
+        let pan_rect = Rect::from_min_size(pos2(vol_rect.right() + 2.0, by), vec2(pan_w, 16.0));
+        let wf_rect = Rect::from_min_size(pos2(pan_rect.right() + 2.0, by), vec2(wf_w, 16.0));
 
-    paint_flat_volume_bar(ui, t, vol_rect, track, out);
-    paint_pan_drag_pill(ui, t, pan_rect, track, out);
-    paint_wf_gain_pill(ui, t, wf_rect, track.id, audio_ui.waveform_gain);
-    paint_track_add_button(ui, t, add_rect, track, out);
-    paint_track_menu_button(ui, t, menu_rect, track, AudioPanelSource::AudioStudio, audio_ui.rename, out);
+        paint_flat_volume_bar(ui, t, vol_rect, track, out);
+        paint_pan_drag_pill(ui, t, pan_rect, track, out);
+        paint_wf_gain_pill(ui, t, wf_rect, track.id, audio_ui.waveform_gain);
+        paint_track_add_button(ui, t, add_rect, track, out);
+        paint_track_menu_button(ui, t, menu_rect, track, AudioPanelSource::AudioStudio, audio_ui.rename, out);
+    }
+    paint_audio_track_height_handle(ui, t, row_rect, track, row_rect.height(), audio_ui.source, out);
 }
 
 fn handle_studio_nav(
@@ -998,6 +1002,7 @@ fn handle_empty_canvas_scrub(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_and_drag_shared_playhead(
     ui: &mut egui::Ui,
     ctx: &TracksBodyCtx<'_>,
@@ -1005,6 +1010,7 @@ fn paint_and_drag_shared_playhead(
     content_x0: f32,
     max_sx: f32,
     has_clip_drag: bool,
+    track_rects: &[(AudioTrackId, Rect)],
     out: &mut StudioCollect,
 ) -> Option<f32> {
     let ph_x = content_x0 + (ctx.cur as f32 + 0.5) * ctx.pitch;
@@ -1012,6 +1018,14 @@ fn paint_and_drag_shared_playhead(
         .with_clip_rect(lane_rect)
         .line_segment([pos2(ph_x, lane_rect.top()), pos2(ph_x, lane_rect.bottom())], Stroke::new(1.5, playhead_color(ctx.t)));
     if has_clip_drag || !(lane_rect.left() - 5.0..=lane_rect.right() + 5.0).contains(&ph_x) {
+        return None;
+    }
+    let px_per_sec = f64::from(ctx.tl.fps.max(1e-3)) * f64::from(ctx.pitch);
+    let ptr_pos = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.hover_pos()).or_else(|| i.pointer.interact_pos()));
+    let is_scrubbing_ph = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("as-scrubbing"))).unwrap_or(false);
+    if !is_scrubbing_ph
+        && ptr_pos.is_some_and(|pos| audio_tracks_hit_envelope(ctx.audio, track_rects, content_x0, px_per_sec, pos))
+    {
         return None;
     }
     let hit_bottom = (lane_rect.bottom() - 12.0).max(lane_rect.top());
@@ -1111,11 +1125,16 @@ fn render_tracks_body(
         .as_ref()
         .is_some_and(|d| d.source() == audio_ui.source && matches!(d, AudioClipDrag::Move { .. }));
 
+    let live_h = audio_track_live_height_preview(ui.ctx(), audio_ui.source);
     let mut row_offsets: Vec<(&AudioTrack, f32, f32, bool)> = Vec::with_capacity(visible_tracks.len());
     let mut y_acc = 0.0_f32;
     for tr in &visible_tracks {
         let is_col = collapsed_set.contains(&tr.id);
-        let h = if is_col { COLLAPSED_ROW_H } else { ctx.row_h };
+        let h = if is_col {
+            COLLAPSED_ROW_H
+        } else {
+            effective_audio_track_height(tr, live_h, Some(ctx.row_h))
+        };
         row_offsets.push((tr, y_acc, h, is_col));
         y_acc += h;
     }
@@ -1214,7 +1233,16 @@ fn render_tracks_body(
     let mut ph_edge_sx = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(lane_rect), |ui| {
         paint_lane_work_area_shading(&ui.painter().with_clip_rect(lane_rect), ctx, lane_rect, final_content_x0);
-        ph_edge_sx = paint_and_drag_shared_playhead(ui, ctx, lane_rect, final_content_x0, actual_max_sx, audio_ui.clip_drag.is_some(), out);
+        ph_edge_sx = paint_and_drag_shared_playhead(
+            ui,
+            ctx,
+            lane_rect,
+            final_content_x0,
+            actual_max_sx,
+            audio_ui.clip_drag.is_some(),
+            audio_ui.track_rects,
+            out,
+        );
     });
 
     let mut scroll_changed = false;
@@ -1433,6 +1461,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut selected_vol_point = app.ui.timeline.selected_audio_vol_point;
     let mut rename = app.ui.timeline.audio_rename.clone();
     let mut wf_gain = app.ui.timeline.audio_waveform_gain;
+    let mut quick_duck_ramp = app.ui.timeline.audio_quick_duck_ramp_sec;
     let mut track_rects = std::mem::take(&mut app.ui.timeline.audio_studio_track_rects);
     let has_cb = app.session.audio_clipboard.as_ref().is_some_and(|c| !c.entries.is_empty());
     let mut audio_ui = AudioUiState {
@@ -1441,6 +1470,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         selected_vol_point: &mut selected_vol_point,
         rename: &mut rename,
         waveform_gain: &mut wf_gain,
+        quick_duck_ramp_sec: &mut quick_duck_ramp,
         track_rects: &mut track_rects,
         new_track_drop_rect: None,
         has_clipboard: has_cb,
@@ -1636,6 +1666,7 @@ pub(crate) fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.timeline.selected_audio_vol_point = selected_vol_point;
     app.ui.timeline.audio_rename = rename;
     app.ui.timeline.audio_waveform_gain = wf_gain.clamp(0.25, 4.0);
+    app.ui.timeline.audio_quick_duck_ramp_sec = quick_duck_ramp.clamp(0.02, 2.0);
     app.ui.timeline.audio_studio_track_rects = track_rects;
     app.ui.timeline.audio_studio_track_rects_frame = frame_nr;
 

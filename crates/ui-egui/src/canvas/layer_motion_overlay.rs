@@ -980,7 +980,7 @@ pub(crate) fn paint_layer_motion_overlay(
     t: &Tokens,
 ) {
     app.ui.timeline.layer_motion_banner_rect = None;
-    paint_motion_path_overlay(app, painter, xf, doc, t);
+    paint_motion_path_overlay(app, ui, painter, xf, doc, t);
     let Some((doc_id, layer_id, frame)) = layer_motion_mode_target(app) else {
         return;
     };
@@ -999,7 +999,7 @@ pub(crate) fn paint_layer_motion_overlay(
 
     let empty_video_frame = layer.video.as_ref().filter(|v| !v.is_empty()).is_some_and(|v| {
         let at = frame.min(v.len().saturating_sub(1));
-        let cur_cid = v.cel_at(at).unwrap_or(photocraft_doc::VideoData::EMPTY);
+        let cur_cid = v.effective_cel_at(at).unwrap_or(photocraft_doc::VideoData::EMPTY);
         !crate::panels::timeline_ui::is_drawn_cel(Some(v), cur_cid)
     });
     let mode_tag = if app.ui.timeline.layer_motion_ui.auto_key { "AUTO-KEY" } else { "PREVIEW" };
@@ -1126,9 +1126,9 @@ pub(crate) fn layer_motion_owns_cursor(app: &PhotocraftApp, xf: &ViewXform, resp
 
 // ----------------------------------------------------------------------------- on-canvas motion path
 
-fn motion_path_display_target(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
+pub(crate) fn motion_path_display_target(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
     let tl = &app.ui.timeline;
-    if !tl.layer_motion_ui.show_motion_path || tl.layer_motion_ui.rest_pose || tl.camera_view_active {
+    if !tl.layer_motion_ui.show_motion_path || tl.layer_motion_ui.rest_pose {
         return None;
     }
     let st = app.session.active()?;
@@ -1141,6 +1141,27 @@ fn motion_path_display_target(app: &PhotocraftApp) -> Option<(u64, LayerId, usiz
         return None;
     }
     Some((doc.id.0, layer_id, frame))
+}
+
+fn motion_path_camera_view_affine(app: &PhotocraftApp, doc: &Document, layer_id: LayerId, frame: usize) -> Affine {
+    if !app.ui.timeline.camera_view_active || doc.layer(layer_id).is_some_and(|l| l.ignore_camera) {
+        return Affine::IDENTITY;
+    }
+    let Some(cam) = super::camera_overlay::active_camera_for_preview(doc, frame) else {
+        return Affine::IDENTITY;
+    };
+    if !cam.enabled {
+        return Affine::IDENTITY;
+    }
+    let fps = doc.timeline.as_ref().map_or(24.0, |t| t.fps);
+    let pose = if app.ui.timeline.playing {
+        cam.eval_at(frame)
+    } else {
+        super::camera_overlay::effective_edit_pose(app, cam, frame, fps)
+    };
+    pose.doc_from_viewport_affine(doc.size, doc.size)
+        .inverse()
+        .unwrap_or(Affine::IDENTITY)
 }
 
 fn motion_path_edit_ready(app: &PhotocraftApp) -> Option<(u64, LayerId, usize)> {
@@ -1192,12 +1213,13 @@ fn eval_motion_path_scr(
     layer_id: LayerId,
     motion: &LayerMotion,
     pivot_local: [f32; 2],
+    cam_view: &Affine,
     f: f64,
     xf: &ViewXform,
 ) -> Option<Pos2> {
     let pos = motion.eval_position_at_f64(f);
     let piv_parent = Point::new(f64::from(pivot_local[0]) + f64::from(pos[0]), f64::from(pivot_local[1]) + f64::from(pos[1]));
-    let parent_world = layer_parent_world_affine(doc, layer_id, f.round().max(0.0) as usize);
+    let parent_world = layer_parent_world_affine(doc, layer_id, f.round().max(0.0) as usize).then(cam_view);
     let w = parent_world.apply(piv_parent);
     if !w.x.is_finite() || !w.y.is_finite() {
         return None;
@@ -1206,11 +1228,13 @@ fn eval_motion_path_scr(
     (s.x.is_finite() && s.y.is_finite()).then_some(s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_selected_path_handles(
     doc: &Document,
     layer_id: LayerId,
     motion: &LayerMotion,
     pivot_local: [f32; 2],
+    cam_view: &Affine,
     pos_frames: &[u32],
     sel_kf: u32,
     xf: &ViewXform,
@@ -1224,7 +1248,7 @@ fn build_selected_path_handles(
         f64::from(pivot_local[0]) + f64::from(cur_pos[0]),
         f64::from(pivot_local[1]) + f64::from(cur_pos[1]),
     ];
-    let parent_world = layer_parent_world_affine(doc, layer_id, sel_kf as usize);
+    let parent_world = layer_parent_world_affine(doc, layer_id, sel_kf as usize).then(cam_view);
     let aw = parent_world.apply(Point::new(anchor_parent[0], anchor_parent[1]));
     let anchor_scr = xf.to_screen(aw.x as f32, aw.y as f32);
     if !anchor_scr.x.is_finite() || !anchor_scr.y.is_finite() {
@@ -1289,6 +1313,7 @@ fn compute_motion_path_geom(
     let default_pivot = photocraft_compose::default_layer_pivot(layer, canvas_bounds);
     let pivot_local = effective_motion.pivot.unwrap_or([default_pivot[0] as f32, default_pivot[1] as f32]);
 
+    let cam_view = motion_path_camera_view_affine(app, doc, layer_id, frame);
     let span = hi.saturating_sub(lo);
     let stride = span.saturating_add(1).div_ceil(MAX_PATH_DOTS).max(1);
     let sub_steps = stride == 1 && span <= 120 && !effective_motion.spatial_handles.is_empty();
@@ -1297,7 +1322,7 @@ fn compute_motion_path_geom(
 
     let mut f = lo;
     loop {
-        if let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, f64::from(f), xf) {
+        if let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, &cam_view, f64::from(f), xf) {
             polyline_scr.push(pt);
             if pos_frames.binary_search(&f).is_err() && dots_scr.len() < MAX_PATH_DOTS as usize {
                 dots_scr.push(pt);
@@ -1305,7 +1330,7 @@ fn compute_motion_path_geom(
         }
         if sub_steps && f < hi {
             for frac in [0.25_f64, 0.5, 0.75] {
-                if let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, f64::from(f) + frac, xf) {
+                if let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, &cam_view, f64::from(f) + frac, xf) {
                     polyline_scr.push(pt);
                 }
             }
@@ -1319,7 +1344,7 @@ fn compute_motion_path_geom(
     let mut keys_scr = Vec::new();
     for &kf in &pos_frames {
         if (lo..=hi).contains(&kf)
-            && let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, f64::from(kf), xf)
+            && let Some(pt) = eval_motion_path_scr(doc, layer_id, &effective_motion, pivot_local, &cam_view, f64::from(kf), xf)
         {
             keys_scr.push((kf, pt));
         }
@@ -1332,9 +1357,9 @@ fn compute_motion_path_geom(
         .selected_path_key_frame
         .filter(|kf| (lo..=hi).contains(kf))
         .map_or_else(Vec::new, |sel_kf| {
-            build_selected_path_handles(doc, layer_id, &effective_motion, pivot_local, &pos_frames, sel_kf, xf)
+            build_selected_path_handles(doc, layer_id, &effective_motion, pivot_local, &cam_view, &pos_frames, sel_kf, xf)
         });
-    let cur_parent_world = layer_parent_world_affine(doc, layer_id, frame);
+    let cur_parent_world = layer_parent_world_affine(doc, layer_id, frame).then(&cam_view);
     Some(MotionPathGeom {
         effective_motion,
         polyline_scr,
@@ -1394,8 +1419,103 @@ fn hit_test_motion_path_geom(pointer_scr: Pos2, geom: &MotionPathGeom, shift_hel
     hit_test_motion_path(pointer_scr, &handles, &geom.keys_scr, &geom.polyline_scr, shift_held)
 }
 
+fn motion_path_menu_ids(doc_id: u64, layer_id: LayerId) -> (egui::Id, egui::Id) {
+    let menu_id = egui::Id::unique(("motion-path-kf-ctx-menu", doc_id, layer_id.0));
+    (menu_id, menu_id.with("state"))
+}
+
+fn handle_motion_path_context_menu(
+    app: &mut PhotocraftApp,
+    ui: &egui::Ui,
+    doc_id: u64,
+    layer_id: LayerId,
+    geom: &MotionPathGeom,
+) {
+    let (menu_id, state_id) = motion_path_menu_ids(doc_id, layer_id);
+    if app.ui.timeline.playing || app.ui.timeline.motion_path_drag.is_some() {
+        ui.ctx().data_mut(|d| d.remove::<(u32, Pos2)>(state_id));
+        return;
+    }
+    if ui.input(|i| i.pointer.secondary_clicked())
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        && let Some(MotionPathHit::Keyframe(kf)) = hit_test_motion_path_geom(pos, geom, false)
+    {
+        app.ui.canvas_tool_menu = None;
+        app.ui.timeline.layer_motion_ui.selected_path_key_frame = Some(kf);
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, (kf, pos)));
+        crate::canvas_popup::mark_open(ui.ctx(), menu_id);
+    }
+    let Some((kf, menu_pos)) = ui.ctx().data(|d| d.get_temp::<(u32, Pos2)>(state_id)) else {
+        return;
+    };
+    let cur_interp = geom
+        .effective_motion
+        .track(AnimChannelId::PosX)
+        .and_then(|tr| tr.key_at(kf))
+        .or_else(|| geom.effective_motion.track(AnimChannelId::PosY).and_then(|tr| tr.key_at(kf)))
+        .map(|k| k.interp);
+    let mut cmds: Vec<(&'static str, Value)> = Vec::new();
+    let mut item_clicked = false;
+    let area = egui::Area::new(menu_id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(menu_pos)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(160.0);
+                for (label, mode_id, variant) in [
+                    ("Auto", "auto", CameraInterp::Auto),
+                    ("Hold", "hold", CameraInterp::Hold),
+                    ("Linear", "linear", CameraInterp::Linear),
+                    ("Ease In", "easeIn", CameraInterp::EaseIn),
+                    ("Ease Out", "easeOut", CameraInterp::EaseOut),
+                    ("Ease In-Out", "easeInOut", CameraInterp::EaseInOut),
+                ] {
+                    if ui.selectable_label(cur_interp == Some(variant), tl!(label)).clicked() {
+                        cmds.push((
+                            "animation.motion.setInterp",
+                            json!({
+                                "layer": layer_id.0,
+                                "frames": [kf],
+                                "channels": ["posX", "posY"],
+                                "interp": mode_id,
+                            }),
+                        ));
+                        item_clicked = true;
+                    }
+                }
+                ui.separator();
+                if ui.button(tl!("Reset Spatial Handles")).clicked() {
+                    cmds.push((
+                        "animation.motion.setSpatialHandle",
+                        json!({ "layer": layer_id.0, "frame": kf, "clear": true }),
+                    ));
+                    item_clicked = true;
+                }
+                if ui.button(tl!("Delete Keyframe")).clicked() {
+                    cmds.push((
+                        "animation.motion.deleteKey",
+                        json!({ "layer": layer_id.0, "frames": [kf], "channels": ["posX", "posY"] }),
+                    ));
+                    item_clicked = true;
+                }
+            });
+        });
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if item_clicked || esc || crate::canvas_popup::outside_pressed(ui.ctx(), menu_id, area.response.rect) {
+        ui.ctx().data_mut(|d| d.remove::<(u32, Pos2)>(state_id));
+    }
+    for (cmd, params) in cmds {
+        app.ui.timeline.layer_motion_live_preview = None;
+        if let Err(err) = app.run(cmd, params) {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+    }
+}
+
 fn paint_motion_path_overlay(
-    app: &PhotocraftApp,
+    app: &mut PhotocraftApp,
+    ui: &egui::Ui,
     painter: &egui::Painter,
     xf: &ViewXform,
     doc: &Document,
@@ -1444,6 +1564,22 @@ fn paint_motion_path_overlay(
             painter.circle_filled(h.tip_scr, 4.0, t.warning);
             painter.circle_stroke(h.tip_scr, 4.0, Stroke::new(1.1, t.card));
         }
+    }
+    if !app.ui.timeline.playing
+        && app.ui.timeline.motion_path_drag.is_none()
+        && let Some(hp) = ui.input(|i| i.pointer.hover_pos())
+        && !app.ui.timeline.layer_motion_banner_rect.is_some_and(|r| r.contains(hp))
+        && matches!(hit_test_motion_path_geom(hp, &geom, true), Some(MotionPathHit::PathSegment))
+    {
+        let hint = tl!("Shift+Drag path to move all keys");
+        let g = painter.layout_no_wrap(hint.to_string(), egui::FontId::proportional(10.0), t.text_dim);
+        let pill = Rect::from_min_size(hp + vec2(12.0, -20.0), g.size() + vec2(10.0, 6.0));
+        painter.rect_filled(pill, CornerRadius::from(3.0), t.card.gamma_multiply(0.92));
+        painter.rect_stroke(pill, CornerRadius::from(3.0), Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+        painter.galley(pill.min + vec2(5.0, 3.0), g, t.text_dim);
+    }
+    if motion_path_edit_ready(app).is_some() {
+        handle_motion_path_context_menu(app, ui, doc_id, layer_id, &geom);
     }
 }
 
@@ -1699,8 +1835,9 @@ fn start_motion_path_drag_for_hit(
         MotionPathHit::Keyframe(kf) => {
             app.ui.timeline.layer_motion_ui.selected_path_key_frame = Some(kf);
             let start_pos = geom.effective_motion.eval_position_at_f64(f64::from(kf));
+            let cam_view = motion_path_camera_view_affine(app, doc, layer_id, frame);
             (
-                layer_parent_world_affine(doc, layer_id, kf as usize),
+                layer_parent_world_affine(doc, layer_id, kf as usize).then(&cam_view),
                 MotionPathDragKind::Keyframe { key_frame: kf, start_pos, current_pos: start_pos },
             )
         }

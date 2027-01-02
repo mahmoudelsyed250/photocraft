@@ -108,6 +108,7 @@ fn smarts_cmp(a: &photocraft_doc::SmartObject, b: &photocraft_doc::SmartObject, 
         && a.stack_mode == b.stack_mode
         && a.perspective == b.perspective
         && a.warp == b.warp
+        && a.precomp == b.precomp
         && match (&a.source, &b.source) {
             (photocraft_doc::SmartSource::Embedded { file_name: x, bytes: xb }, photocraft_doc::SmartSource::Embedded { file_name: y, bytes: yb }) => {
                 x == y && blob_equal(xb, yb)
@@ -478,9 +479,12 @@ fn timeline_anim_key(doc: &Document) -> Option<(usize, u32, usize)> {
     doc.timeline.as_ref().map(|t| (t.current, t.fps.to_bits(), t.duration))
 }
 
-/// Whether `l` carries time-varying procedural Anim FX, keyframed motion curves, or animated Puppet Warp.
+/// Whether `l` carries time-varying procedural Anim FX, keyframed motion curves, animated Puppet Warp, or an Animated Pre-Comp.
 fn layer_has_time_anim(l: &Layer) -> bool {
-    l.has_active_anim_fx() || l.has_active_anim_motion() || l.has_active_anim_puppet()
+    l.has_active_anim_fx()
+        || l.has_active_anim_motion()
+        || l.has_active_anim_puppet()
+        || matches!(&l.content, LayerContent::Smart(sm) if sm.precomp.is_some())
 }
 
 fn layer_uses_whole_damage(x: &Layer, y: &Layer, a: &Document, b: &Document, spans_frame: bool) -> bool {

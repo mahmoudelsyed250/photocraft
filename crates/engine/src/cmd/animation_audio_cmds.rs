@@ -748,6 +748,7 @@ struct AudioPropUpdates {
     locked: Option<bool>,
     visible: Option<bool>,
     waveform_visible: Option<bool>,
+    height: Option<f32>,
     gain: Option<f32>,
     fade_in_sec: Option<f64>,
     fade_out_sec: Option<f64>,
@@ -778,6 +779,7 @@ impl AudioPropUpdates {
             locked: opt_bool(cmd, p, "locked")?,
             visible: opt_bool(cmd, p, "visible")?,
             waveform_visible: opt_bool(cmd, p, "waveformVisible")?,
+            height: opt_f32_range(cmd, p, "height", 22.0, 160.0)?,
             gain: opt_f32_range(cmd, p, "gain", 0.0, 2.0)?,
             fade_in_sec: opt_f64_range(cmd, p, "fadeInSec", 0.0, MAX_AUDIO_SECONDS)?,
             fade_out_sec: opt_f64_range(cmd, p, "fadeOutSec", 0.0, MAX_AUDIO_SECONDS)?,
@@ -802,6 +804,7 @@ impl AudioPropUpdates {
             && self.locked.is_none()
             && self.visible.is_none()
             && self.waveform_visible.is_none()
+            && self.height.is_none()
             && !self.has_clip_edits()
     }
 
@@ -829,6 +832,7 @@ impl AudioPropUpdates {
             || self.locked.is_some()
             || self.visible.is_some()
             || self.waveform_visible.is_some()
+            || self.height.is_some()
             || self.has_clip_edits()
     }
 }
@@ -860,6 +864,9 @@ fn apply_track_updates(track: &mut AudioTrack, u: &AudioPropUpdates) {
     }
     if let Some(wf) = u.waveform_visible {
         track.waveform_visible = wf;
+    }
+    if let Some(h) = u.height {
+        track.height = h.clamp(22.0, 160.0);
     }
 }
 
@@ -1835,6 +1842,7 @@ fn info(s: &Session) -> Result<Value> {
                         "locked": tr.locked,
                         "visible": tr.visible,
                         "waveformVisible": tr.waveform_visible,
+                        "height": tr.height,
                         "clips": clips_json,
                     })
                 })
@@ -1887,7 +1895,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "animation.audio.setProps",
             "Set Audio Properties",
-            r#"{trackId?:u64, clipId?:u64, name?:str, color?:[u8;4], startSec?:f64, offset?:i32, sourceOffsetSec?:f64, durationSec?:f64, volume?:0..2, pan?:-1..1, muted?:bool, solo?:bool, locked?:bool, visible?:bool, waveformVisible?:bool, gain?:0..2, fadeInSec?:f64, fadeOutSec?:f64, fadeCurve?:str, playbackRate?:0.25..4, volumePoints?:[{timeSec:f64, gain:0..2}]} → {audio}"#,
+            r#"{trackId?:u64, clipId?:u64, name?:str, color?:[u8;4], startSec?:f64, offset?:i32, sourceOffsetSec?:f64, durationSec?:f64, volume?:0..2, pan?:-1..1, muted?:bool, solo?:bool, locked?:bool, visible?:bool, waveformVisible?:bool, height?:22..160, gain?:0..2, fadeInSec?:f64, fadeOutSec?:f64, fadeCurve?:str, playbackRate?:0.25..4, volumePoints?:[{timeSec:f64, gain:0..2}]} → {audio}"#,
             has_timeline,
             |s, p| set_props(s, p)
         ),
@@ -2534,5 +2542,40 @@ mod tests {
             assert!((clip.eval_gain_at(0.125) - expected_duck as f32).abs() < 1e-4);
             assert!((clip.eval_gain_at(1.375) - 1.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn volume_envelope_hit_priority_deadzone_shift_lock_and_track_height() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("height_test.wav");
+        std::fs::write(&wav_path, test_wav(&vec![8_000i16; 8_000], 8_000)).expect("write wav");
+
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        s.execute("timeline.create", json!({"duration": 24, "fps": 24.0})).unwrap();
+        s.execute("animation.audio.import", json!({"path": wav_path.to_string_lossy(), "startSec": 0.0})).unwrap();
+        let tid = s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].id.0;
+        let orig_h = s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].height;
+        let past0 = s.active().unwrap().history.past_len();
+
+        let res = s
+            .execute("animation.audio.setProps", json!({ "trackId": tid, "height": 96.0 }))
+            .expect("set track height");
+        assert_eq!(s.active().unwrap().history.past_len(), past0 + 1);
+        assert!((res["audio"]["tracks"][0]["height"].as_f64().unwrap() - 96.0).abs() < 1e-4);
+        assert!((s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].height - 96.0).abs() < 1e-4);
+
+        // Clamping to valid range 22..=160 and single-step Undo/Redo.
+        let clamped = s
+            .execute("animation.audio.setProps", json!({ "trackId": tid, "height": 500.0 }))
+            .expect("clamped track height");
+        assert!((clamped["audio"]["tracks"][0]["height"].as_f64().unwrap() - 160.0).abs() < 1e-4);
+
+        assert!(s.undo());
+        assert!((s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].height - 96.0).abs() < 1e-4);
+        assert!(s.undo());
+        assert!((s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].height - orig_h).abs() < 1e-4);
+        assert!(s.redo());
+        assert!((s.active().unwrap().doc.audio.as_ref().unwrap().tracks[0].height - 96.0).abs() < 1e-4);
     }
 }

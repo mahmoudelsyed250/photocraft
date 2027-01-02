@@ -598,6 +598,8 @@ fn show_motion_key_context_menu(
                 ui.close();
             }
             ui.separator();
+            show_repeat_keyframes_submenu(ui, params.layer, locked, out);
+            ui.separator();
             open_motion_panel_menu_items(ui, lid, params.is_active_layer, out);
         } else {
             if ui.add_enabled(!locked, egui::Button::new(tl!("Key All Transform Channels Here"))).clicked() {
@@ -622,6 +624,7 @@ fn show_motion_key_context_menu(
                 ));
                 ui.close();
             }
+            show_repeat_keyframes_submenu(ui, params.layer, locked, out);
             open_motion_panel_menu_items(ui, lid, params.is_active_layer, out);
             ui.separator();
             if ui.add_enabled(!locked, egui::Button::new(tl!("Clear All Motion Keys"))).clicked() {
@@ -633,6 +636,78 @@ fn show_motion_key_context_menu(
                 ui.close();
             }
         }
+    });
+}
+
+/// Shared Repeat Keyframes (post-infinity) submenu for Motion sub-rows and KEYED layer menus.
+pub(crate) fn show_repeat_keyframes_submenu(ui: &mut egui::Ui, layer: &Layer, locked: bool, out: &mut StripActions) {
+    let motion_channels: Vec<photocraft_doc::AnimChannelId> = layer
+        .anim_motion
+        .as_deref()
+        .map(|m| m.tracks.iter().filter(|(_, tr)| !tr.is_empty()).map(|(&ch, _)| ch).collect())
+        .unwrap_or_default();
+    let mut puppet_channels: Vec<(u32, &'static str)> = Vec::new();
+    if let Some(p) = layer.anim_puppet.as_deref() {
+        for pin in &p.pins {
+            if !pin.dx.is_empty() {
+                puppet_channels.push((pin.id.0, "dx"));
+            }
+            if !pin.dy.is_empty() {
+                puppet_channels.push((pin.id.0, "dy"));
+            }
+            if !pin.rotate.is_empty() {
+                puppet_channels.push((pin.id.0, "rotate"));
+            }
+        }
+    }
+    if motion_channels.is_empty() && puppet_channels.is_empty() {
+        return;
+    }
+    let cur_mode = layer
+        .anim_motion
+        .as_deref()
+        .and_then(|m| m.tracks.values().find(|tr| !tr.is_empty()).map(|tr| tr.post_infinity))
+        .or_else(|| {
+            layer.anim_puppet.as_deref().and_then(|p| {
+                p.pins.iter().find_map(|pin| {
+                    if !pin.dx.is_empty() {
+                        Some(pin.dx.post_infinity)
+                    } else if !pin.dy.is_empty() {
+                        Some(pin.dy.post_infinity)
+                    } else if !pin.rotate.is_empty() {
+                        Some(pin.rotate.post_infinity)
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+    let choices = [
+        (photocraft_doc::InfinityMode::Constant, "Off (Constant)", "constant"),
+        (photocraft_doc::InfinityMode::Cycle, "Loop (Cycle)", "cycle"),
+        (photocraft_doc::InfinityMode::Oscillate, "Ping-Pong (Oscillate)", "oscillate"),
+    ];
+    ui.add_enabled_ui(!locked, |ui| {
+        ui.menu_button(tl!("Repeat Keyframes"), |ui| {
+            for (mode, label, mode_id) in choices {
+                if ui.selectable_label(cur_mode == Some(mode), tl!(label)).clicked() {
+                    out.stop = true;
+                    for &ch in &motion_channels {
+                        out.actions.push((
+                            "animation.motion.setInfinity",
+                            json!({ "layer": layer.id.0, "channel": ch.id(), "post": mode_id }),
+                        ));
+                    }
+                    for &(pin_id, ch_name) in &puppet_channels {
+                        out.actions.push((
+                            "animation.puppet.setInfinity",
+                            json!({ "layer": layer.id.0, "pinId": pin_id, "channel": ch_name, "post": mode_id }),
+                        ));
+                    }
+                    ui.close();
+                }
+            }
+        });
     });
 }
 
@@ -842,6 +917,7 @@ mod tests {
             is_group: false,
             has_anim_fx: false,
             has_motion_keys,
+            has_puppet_keys: false,
             motion_enabled,
             depth: 0,
             collapsed: false,

@@ -1791,6 +1791,7 @@ mod tests {
             hold_frame: 0,
             source_frames: 4,
             source_fps: 24.0,
+            ..PreCompTiming::default()
         });
         let mut doc = doc_with(Layer::new("PreComp", LayerContent::Smart(sm)));
         doc.timeline = Some(crate::Timeline::new(12, 24.0));

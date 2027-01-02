@@ -329,7 +329,7 @@ fn solve_puppet_core(
                     .map(|p| PuppetPinRigOpt {
                         influence_radius: f64::from(p.influence_radius),
                         joint_softness: f64::from(p.joint_softness),
-                        stiff: p.stiff,
+                        stiffness: f64::from(p.stiffness),
                     })
                     .collect();
                 let rigid_bones: Vec<(usize, usize)> = puppet

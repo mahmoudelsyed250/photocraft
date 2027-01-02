@@ -31,6 +31,29 @@ pub const MIN_MOTION_SCALE: f32 = 0.01;
 pub const MAX_MOTION_SCALE: f32 = 100.0;
 /// Maximum absolute unwrapped rotation angle in degrees.
 pub const MAX_MOTION_ROTATION_DEG: f32 = 36_000.0;
+/// Maximum valid frame index for scalar keyframe tracks (`0..=MAX_KEY_FRAME`).
+pub const MAX_KEY_FRAME: u32 = crate::video::MAX_FRAMES.saturating_sub(1) as u32;
+
+/// Extracted relative-frame slice of a [`ScalarTrack`] for copy/paste/duplicate/cycle operations.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScalarTrackClip {
+    pub keys: Vec<ScalarKey>,
+}
+
+/// Extracted relative-frame slice of a [`LayerMotion`] (all channels + spatial path handles).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LayerMotionClip {
+    pub tracks: BTreeMap<AnimChannelId, ScalarTrackClip>,
+    pub spatial_handles: BTreeMap<u32, SpatialPathHandle>,
+}
+
+impl LayerMotionClip {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.values().all(|t| t.keys.is_empty()) && self.spatial_handles.is_empty()
+    }
+}
 
 fn finite_clamp(v: f32, fallback: f32, min: f32, max: f32) -> f32 {
     let base = if v.is_finite() {
@@ -492,6 +515,119 @@ impl ScalarTrack {
             }
         }
         count
+    }
+
+    /// Extracts keyframes in `from..=to` rebased to relative offsets `0..=(to - from)`,
+    /// preserving `CameraInterp`, Bezier handles, and breakdown flags.
+    pub fn extract_range(&self, from: u32, to: u32) -> ScalarTrackClip {
+        if to < from {
+            return ScalarTrackClip::default();
+        }
+        let keys = self
+            .keys
+            .iter()
+            .copied()
+            .filter(|k| (from..=to).contains(&k.frame))
+            .map(|mut k| {
+                k.frame = k.frame.saturating_sub(from);
+                k
+            })
+            .collect();
+        ScalarTrackClip { keys }
+    }
+
+    /// Shifts all keyframes at `frame >= at` forward by `count`, clamping to `0..=MAX_KEY_FRAME`.
+    pub fn ripple_insert(&mut self, at: u32, count: u32) {
+        if count == 0 || self.keys.is_empty() {
+            return;
+        }
+        for k in &mut self.keys {
+            if k.frame >= at {
+                k.frame = k.frame.saturating_add(count).min(MAX_KEY_FRAME);
+            }
+        }
+        self.keys.sort_by_key(|k| k.frame);
+        let mut deduped: Vec<ScalarKey> = Vec::with_capacity(self.keys.len());
+        for k in self.keys.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.frame == k.frame
+            {
+                *last = k;
+            } else {
+                deduped.push(k);
+            }
+        }
+        self.keys = deduped;
+    }
+
+    /// Removes keyframes in `from..=to` and shifts all keyframes at `frame > to` left by `to - from + 1`.
+    pub fn ripple_delete(&mut self, from: u32, to: u32) {
+        if to < from || self.keys.is_empty() {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        self.keys.retain(|k| !(from..=to).contains(&k.frame));
+        for k in &mut self.keys {
+            if k.frame > to {
+                k.frame = k.frame.saturating_sub(span);
+            }
+        }
+    }
+
+    /// Pastes a [`ScalarTrackClip`] at `at` covering `span` frames.
+    ///
+    /// When `insert` is true, downstream keys `>= at` ripple right by `span`. When `insert` is
+    /// false, existing keys in `at..at+span` are replaced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_range(&mut self, at: u32, clip: &ScalarTrackClip, insert: bool, span: u32, default: f32, min: f32, max: f32) {
+        if insert {
+            self.ripple_insert(at, span);
+        } else if span > 0 {
+            let end_incl = at.saturating_add(span.saturating_sub(1));
+            self.keys.retain(|k| !(at..=end_incl).contains(&k.frame));
+        }
+        for &(mut k) in &clip.keys {
+            k.frame = at.saturating_add(k.frame).min(MAX_KEY_FRAME);
+            self.set_key(k, default, min, max);
+        }
+    }
+
+    /// Duplicates keyframes inside `from..=to` immediately after `to` (`to + 1`).
+    pub fn duplicate_range(&mut self, from: u32, to: u32, insert: bool, default: f32, min: f32, max: f32) {
+        if to < from {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        let clip = self.extract_range(from, to);
+        self.paste_range(to.saturating_add(1), &clip, insert, span, default, min, max);
+    }
+
+    /// Repeats keyframes inside `from..=to` `repeats` additional times right after `to` with
+    /// downstream ripple, optionally alternating reversed copies when `ping_pong` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cycle_range(&mut self, from: u32, to: u32, repeats: usize, ping_pong: bool, default: f32, min: f32, max: f32) {
+        if to < from || repeats == 0 {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        let total_extra = span.saturating_mul(u32::try_from(repeats).unwrap_or(u32::MAX));
+        let clip = self.extract_range(from, to);
+        let rev_clip = if ping_pong {
+            let mut tmp = ScalarTrack { keys: clip.keys.clone(), ..ScalarTrack::default() };
+            if span > 1 {
+                tmp.reverse_range(0, span.saturating_sub(1));
+            }
+            ScalarTrackClip { keys: tmp.keys }
+        } else {
+            clip.clone()
+        };
+        let insert_at = to.saturating_add(1);
+        self.ripple_insert(insert_at, total_extra);
+        for r in 0..repeats {
+            let dst = insert_at.saturating_add(span.saturating_mul(r as u32));
+            let chosen = if ping_pong && r.is_multiple_of(2) { &rev_clip } else { &clip };
+            self.paste_range(dst, chosen, false, span, default, min, max);
+        }
     }
 
     /// Feeds the entire track into a hasher.
@@ -1149,6 +1285,190 @@ impl LayerMotion {
                 || tracks.get(&AnimChannelId::PosY).is_some_and(|t| t.key_at(frame).is_some());
             !h.is_zero() && has_pos
         });
+    }
+
+    /// Extracts keyframes and spatial path handles inside `from..=to` rebased to `0..=(to - from)`.
+    pub fn extract_range(&self, from: u32, to: u32) -> LayerMotionClip {
+        if to < from {
+            return LayerMotionClip::default();
+        }
+        let mut tracks = BTreeMap::new();
+        for (&ch, tr) in &self.tracks {
+            let clip = tr.extract_range(from, to);
+            if !clip.keys.is_empty() {
+                tracks.insert(ch, clip);
+            }
+        }
+        let mut spatial_handles = BTreeMap::new();
+        for (&f, &h) in &self.spatial_handles {
+            if (from..=to).contains(&f) {
+                spatial_handles.insert(f.saturating_sub(from), h);
+            }
+        }
+        LayerMotionClip { tracks, spatial_handles }
+    }
+
+    /// Shifts all channel keyframes and spatial handles at `frame >= at` forward by `count`.
+    pub fn ripple_insert(&mut self, at: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        for tr in self.tracks.values_mut() {
+            tr.ripple_insert(at, count);
+        }
+        if !self.spatial_handles.is_empty() {
+            let old = std::mem::take(&mut self.spatial_handles);
+            for (f, h) in old {
+                let nf = if f >= at { f.saturating_add(count).min(MAX_KEY_FRAME) } else { f };
+                self.spatial_handles.insert(nf, h);
+            }
+        }
+        self.sanitize();
+    }
+
+    /// Removes keyframes and spatial handles in `from..=to` and shifts downstream frames left.
+    pub fn ripple_delete(&mut self, from: u32, to: u32) {
+        if to < from {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        for tr in self.tracks.values_mut() {
+            tr.ripple_delete(from, to);
+        }
+        if !self.spatial_handles.is_empty() {
+            let old = std::mem::take(&mut self.spatial_handles);
+            for (f, h) in old {
+                if (from..=to).contains(&f) {
+                    continue;
+                }
+                let nf = if f > to { f.saturating_sub(span) } else { f };
+                self.spatial_handles.insert(nf, h);
+            }
+        }
+        self.sanitize();
+    }
+
+    /// Clears keyframes and spatial handles inside `from..=to` without shifting downstream frames.
+    pub fn clear_range(&mut self, from: u32, to: u32) {
+        if to < from {
+            return;
+        }
+        for tr in self.tracks.values_mut() {
+            tr.keys.retain(|k| !(from..=to).contains(&k.frame));
+        }
+        self.spatial_handles.retain(|&f, _| !(from..=to).contains(&f));
+        self.sanitize();
+    }
+
+    /// Pastes a [`LayerMotionClip`] at `at` over `span` frames (inserting with ripple or replacing).
+    pub fn paste_range(&mut self, at: u32, clip: &LayerMotionClip, insert: bool, span: u32) {
+        if insert && span > 0 {
+            self.ripple_insert(at, span);
+        } else if !insert && span > 0 {
+            self.clear_range(at, at.saturating_add(span.saturating_sub(1)));
+        }
+        for (&ch, tr_clip) in &clip.tracks {
+            if tr_clip.keys.is_empty() {
+                continue;
+            }
+            let (def, min, max) = ch.bounds();
+            if !self.tracks.contains_key(&ch) && self.tracks.len() < MAX_MOTION_CHANNELS {
+                self.tracks.insert(ch, ScalarTrack::default());
+            }
+            if let Some(tr) = self.tracks.get_mut(&ch) {
+                tr.paste_range(at, tr_clip, false, 0, def, min, max);
+            }
+        }
+        for (&rel_f, &h) in &clip.spatial_handles {
+            let nf = at.saturating_add(rel_f).min(MAX_KEY_FRAME);
+            self.spatial_handles.insert(nf, h);
+        }
+        self.sanitize();
+    }
+
+    /// Duplicates all keyframes and spatial handles inside `from..=to` at `to + 1`.
+    pub fn duplicate_range(&mut self, from: u32, to: u32, insert: bool) {
+        if to < from {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        let clip = self.extract_range(from, to);
+        self.paste_range(to.saturating_add(1), &clip, insert, span);
+    }
+
+    /// Repeats keyframes and spatial handles in `from..=to` `repeats` additional times after `to`.
+    pub fn cycle_range(&mut self, from: u32, to: u32, repeats: usize, ping_pong: bool) {
+        if to < from || repeats == 0 {
+            return;
+        }
+        let span = to.saturating_sub(from).saturating_add(1);
+        let total_extra = span.saturating_mul(u32::try_from(repeats).unwrap_or(u32::MAX));
+        let clip = self.extract_range(from, to);
+        let mut rev_handles = BTreeMap::new();
+        if ping_pong {
+            let max_rel = span.saturating_sub(1);
+            for (&rf, &h) in &clip.spatial_handles {
+                let swapped = SpatialPathHandle {
+                    in_tan: h.out_tan,
+                    out_tan: h.in_tan,
+                    broken: h.broken,
+                };
+                rev_handles.insert(max_rel.saturating_sub(rf), swapped);
+            }
+        }
+        for (&ch, tr) in &mut self.tracks {
+            let (def, min, max) = ch.bounds();
+            tr.cycle_range(from, to, repeats, ping_pong, def, min, max);
+        }
+        let insert_at = to.saturating_add(1);
+        if !self.spatial_handles.is_empty() || !clip.spatial_handles.is_empty() {
+            let old = std::mem::take(&mut self.spatial_handles);
+            for (f, h) in old {
+                let nf = if f >= insert_at { f.saturating_add(total_extra).min(MAX_KEY_FRAME) } else { f };
+                self.spatial_handles.insert(nf, h);
+            }
+            for r in 0..repeats {
+                let dst = insert_at.saturating_add(span.saturating_mul(r as u32));
+                let handles = if ping_pong && r.is_multiple_of(2) { &rev_handles } else { &clip.spatial_handles };
+                for (&rf, &h) in handles {
+                    self.spatial_handles.insert(dst.saturating_add(rf).min(MAX_KEY_FRAME), h);
+                }
+            }
+        }
+        self.sanitize();
+    }
+
+    /// Reverses all tracks and spatial handles inside `from..=to`, returning total reversed keys.
+    pub fn reverse_range(&mut self, from: u32, to: u32) -> usize {
+        if to <= from {
+            return 0;
+        }
+        let mut count = 0usize;
+        for tr in self.tracks.values_mut() {
+            count += tr.reverse_range(from, to);
+        }
+        if !self.spatial_handles.is_empty() {
+            let mut inside = Vec::new();
+            self.spatial_handles.retain(|&f, &mut h| {
+                if (from..=to).contains(&f) {
+                    inside.push((f, h));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (f, h) in inside {
+                let nf = from.saturating_add(to.saturating_sub(f));
+                let swapped = SpatialPathHandle {
+                    in_tan: h.out_tan,
+                    out_tan: h.in_tan,
+                    broken: h.broken,
+                };
+                self.spatial_handles.insert(nf, swapped);
+            }
+        }
+        self.sanitize();
+        count
     }
 
     fn eval_scalar_position(&self, frame: f64) -> [f32; 2] {
